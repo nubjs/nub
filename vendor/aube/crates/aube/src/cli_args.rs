@@ -62,6 +62,40 @@ impl LockfileArgs {
     }
 }
 
+/// What an install, or a command that ends in one, may take from the network.
+#[derive(usage_rs::Args, Debug, Default, Clone, Copy)]
+#[usage(next_help_heading = "Cache")]
+pub struct OfflineArgs {
+    /// Fail if any metadata or tarball isn't already in the local cache.
+    ///
+    /// Never hits the network.
+    #[usage(long, conflicts = "--prefer-offline")]
+    pub offline: bool,
+
+    /// Prefer cached metadata over revalidation; only hit the network on a miss.
+    #[usage(long, conflicts = "--offline")]
+    pub prefer_offline: bool,
+}
+
+impl OfflineArgs {
+    pub fn mode(&self) -> aube_registry::NetworkMode {
+        if self.offline {
+            aube_registry::NetworkMode::Offline
+        } else if self.prefer_offline {
+            aube_registry::NetworkMode::PreferOffline
+        } else {
+            aube_registry::NetworkMode::Online
+        }
+    }
+
+    /// Wire the mode into the process-global slot, which every registry client
+    /// and every install a command starts by itself take it from. Call once at
+    /// the start of run().
+    pub fn install_overrides(&self) {
+        commands::set_global_network_mode(self.mode());
+    }
+}
+
 #[derive(usage_rs::Args, Debug, Default, Clone)]
 #[usage(next_help_heading = "Network")]
 pub struct NetworkArgs {

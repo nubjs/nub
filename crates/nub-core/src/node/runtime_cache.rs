@@ -63,7 +63,7 @@
 //!   share). Not "delete all non-current", so two versions in active use (a global
 //!   install + an `npx nub@<old>`) don't evict each other.
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -123,6 +123,10 @@ const INTEGRITY_ENFORCE: bool = false;
 /// Memoized result of the (at most once) extraction for this process.
 static EXTRACTED: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// The hold on that directory. This process outlives the program it starts, except
+/// where it becomes the program ([`keep_across_exec`]).
+static IN_USE: OnceLock<File> = OnceLock::new();
+
 /// Ensure the embedded runtime is extracted and return the dir holding
 /// `preload.mjs` / `addons/` / `node_modules/`. Runs the work at most once per
 /// process (OnceLock), returning a cheap clone afterward. `None` only on a
@@ -130,6 +134,14 @@ static EXTRACTED: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// without augmentation, exactly as it would for a not-found sidecar.
 pub(crate) fn ensure_runtime() -> Option<PathBuf> {
     EXTRACTED.get_or_init(extract_once).clone()
+}
+
+/// Leave the hold on the runtime to the program this process is about to become.
+#[cfg(unix)]
+pub(crate) fn keep_across_exec() {
+    if let Some(handle) = IN_USE.get() {
+        unpacked::keep_across_exec(handle);
+    }
 }
 
 fn extract_once() -> Option<PathBuf> {
@@ -141,8 +153,9 @@ fn extract_once() -> Option<PathBuf> {
         dir = extract_with(&candidates)?;
         in_use = unpacked::hold(&dir);
     }
-    // Held until this process ends, and it outlives the program it starts.
-    std::mem::forget(in_use);
+    if let Some(handle) = in_use {
+        let _ = IN_USE.set(handle);
+    }
     // The addon is a Mach-O with no `codesign` step, so macOS refuses to
     // `dlopen` it once quarantined — and `transform-core.mjs` swallows that
     // load failure into a null handle it then calls unguarded, making every

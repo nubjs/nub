@@ -2,7 +2,7 @@ use super::body::{
     TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, read_body_capped,
     read_body_capped_streaming_sha512, retry_after_from,
 };
-use super::cache::cached_is_fresh;
+use super::cache::{CacheTrust, now_secs};
 use super::{RegistryClient, encoded_name};
 use crate::{Error, NetworkMode};
 
@@ -13,7 +13,7 @@ impl RegistryClient {
     /// an owned `String` (not `&str`) because a route lookup borrows through a
     /// lock guard that can't outlive the call — the default (empty-map) path is
     /// behaviorally identical to the old `&str` return.
-    pub(super) fn registry_url_for(&self, name: &str) -> String {
+    pub fn registry_url_for(&self, name: &str) -> String {
         if let Ok(routes) = self.named_routes.read()
             && let Some(url) = routes.get(name)
         {
@@ -59,28 +59,58 @@ impl RegistryClient {
     /// install would ask the wrong registry, and without the checksum it refuses
     /// the bytes.
     pub fn is_pinned_elsewhere(&self, name: &str, tarball_url: Option<&str>) -> bool {
-        let configured = self.config.registry_for(name);
         tarball_url.is_some_and(|url| {
-            let share = |registry: &str| crate::registry_share(url, registry);
-            let named = self.named_registries.iter().filter_map(|it| share(it));
+            let url = &self.locked_tarball_url(url);
+            let configured = self.config.registry_for(name);
             crate::registry_host_key(url) != crate::registry_host_key(configured)
-                || named.max() > share(configured)
+                || self.named_registry_of(name, url).is_some()
         })
     }
 
-    pub(super) fn force_cache(&self) -> bool {
-        matches!(
-            self.network_mode,
-            NetworkMode::PreferOffline | NetworkMode::Offline
-        )
+    /// [`NpmConfig::locked_tarball_url`](crate::config::NpmConfig::locked_tarball_url)
+    /// of the project's config.
+    pub fn locked_tarball_url<'a>(&self, recorded: &'a str) -> std::borrow::Cow<'a, str> {
+        self.config.locked_tarball_url(recorded)
     }
 
-    pub(super) fn trust_cached_packument(
-        &self,
-        fetched_at: u64,
-        max_age_secs: Option<u64>,
-    ) -> bool {
-        self.force_cache() || cached_is_fresh(fetched_at, max_age_secs)
+    /// The project's named registry that `tarball_url` is in, unless
+    /// [`Self::config_registry_for`] has more of the address.
+    pub fn named_registry_of(&self, name: &str, tarball_url: &str) -> Option<&str> {
+        let share = |registry: &str| crate::registry_share(tarball_url, registry);
+        let named = self
+            .named_registries
+            .iter()
+            .filter_map(|it| Some((share(it)?, it)));
+        let (most, registry) = named.max_by_key(|(share, _)| *share)?;
+        (Some(most) > share(self.config.registry_for(name))).then_some(registry)
+    }
+
+    /// A cached document can be older than the version somebody asks for, within its
+    /// freshness window as well. Call this when the document of `name` has no answer:
+    /// from then on only one fetched later passes. Returns whether another fetch may tell
+    /// more, which is once for each package, and never with `--offline`.
+    pub fn distrust_cached(&self, name: &str) -> bool {
+        if self.network_mode == NetworkMode::Offline {
+            return false;
+        }
+        let mut distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
+        if distrusted.contains_key(name) {
+            return false;
+        }
+        distrusted.insert(name.to_string(), now_secs());
+        true
+    }
+
+    pub(super) fn cache_trust(&self, name: &str) -> CacheTrust {
+        if self.network_mode == NetworkMode::Offline {
+            return CacheTrust::AnyAge;
+        }
+        let distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
+        match (distrusted.get(name), self.network_mode) {
+            (Some(then), _) => CacheTrust::FreshSince(*then),
+            (None, NetworkMode::PreferOffline) => CacheTrust::AnyAge,
+            (None, _) => CacheTrust::Fresh,
+        }
     }
 
     /// Build `{registry}/{encoded_name}` — the packument route. Scoped
@@ -433,6 +463,17 @@ impl RegistryClient {
         unreachable!("retry loop exited without returning; max_attempts was {max_attempts}")
     }
 
+    /// Send a request of an npm command, trying again as `fetchRetries` says. One
+    /// that may not reach the registry twice, as when it creates a token, is sent
+    /// by itself.
+    pub async fn send_retried(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let copy = || request.try_clone().expect("no request streams its body");
+        Ok(self.send_with_retry_timed(copy).await?.0)
+    }
+
     /// Metadata-request wrapper around [`Self::send_with_retry_timed`]
     /// that records a slow-metadata entry when total wall-clock
     /// (including any retry backoff) exceeds `fetchWarnTimeoutMs`. `0`
@@ -562,12 +603,13 @@ impl RegistryClient {
         &self,
         label: &str,
         cap: u64,
+        retries: u32,
         build: F,
     ) -> Result<(bytes::Bytes, std::time::Duration), Error>
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
-        let max_attempts = self.fetch_policy.retries.saturating_add(1);
+        let max_attempts = retries.saturating_add(1);
         let mut timeout_retries: u32 = 0;
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;

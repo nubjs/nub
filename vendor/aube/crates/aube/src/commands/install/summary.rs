@@ -126,22 +126,21 @@ fn print_direct_dependency_section(
 }
 
 /// The version a direct dependency is listed at. pnpm records no version for
-/// a local package, so one read back from its lockfile carries a `0.0.0`
-/// placeholder; the installed manifest has the version a fresh resolve shows.
+/// a local package, so one read back from its lockfile has a stand-in; the
+/// installed manifest has the version a fresh resolve shows.
 fn displayed_version(
     importer_dir: &std::path::Path,
     dep: &aube_lockfile::DirectDep,
     pkg: &aube_lockfile::LockedPackage,
 ) -> Option<String> {
-    if pkg.local_source.is_none() || pkg.version != "0.0.0" {
-        return Some(pkg.version.clone());
+    if let Some(version) = pkg.recorded_version() {
+        return Some(version.to_string());
     }
     let manifest = importer_dir
         .join("node_modules")
         .join(&dep.name)
         .join("package.json");
-    let manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
+    let manifest: serde_json::Value = aube_util::package_json::load(manifest).ok()?;
     Some(manifest.get("version")?.as_str()?.to_string())
 }
 

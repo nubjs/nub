@@ -34,7 +34,8 @@
     "platform.js",
     "postinstall.js",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "optionalDependencies": {
     "@nubjs/nub-darwin-arm64": "0.11.8",

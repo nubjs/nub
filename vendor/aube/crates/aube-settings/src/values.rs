@@ -302,11 +302,18 @@ pub fn string_from_npmrc(setting: &str, entries: &[(String, String)]) -> Option<
         return None;
     }
     for (key, raw) in entries.iter().rev() {
-        if meta.npmrc_keys.contains(&key.as_str()) {
+        if meta.npmrc_keys.contains(&key.as_str()) && names_a_value(meta, raw) {
             return Some(raw.clone());
         }
     }
     None
+}
+
+/// Whether `raw` is a value of `meta`. A blank path is none: joined to the
+/// project it would be the project itself, and an install or `prune` deletes
+/// what it finds in `modulesDir` and `virtualStoreDir`.
+fn names_a_value(meta: &meta::SettingMeta, raw: &str) -> bool {
+    meta.type_ != "path" || !raw.trim().is_empty()
 }
 
 /// Whether the workspace-YAML source family is suppressed for this
@@ -380,7 +387,7 @@ pub fn string_from_workspace_yaml(
             continue;
         };
         match val {
-            yaml_serde::Value::String(s) => return Some(s.clone()),
+            yaml_serde::Value::String(s) if names_a_value(meta, s) => return Some(s.clone()),
             yaml_serde::Value::Number(n) => return Some(n.to_string()),
             yaml_serde::Value::Bool(b) => return Some(b.to_string()),
             _ => {}
@@ -686,7 +693,9 @@ pub fn string_from_env(setting: &str, env: &[(String, String)]) -> Option<String
     if !is_stringish(meta.type_) {
         return None;
     }
-    raw_from_env(meta, env).map(ToOwned::to_owned)
+    raw_from_env(meta, env)
+        .filter(|raw| names_a_value(meta, raw))
+        .map(ToOwned::to_owned)
 }
 
 /// Resolve an `int` setting from a captured environment snapshot.
@@ -811,7 +820,7 @@ pub fn string_from_cli(setting: &str, cli: &[(String, String)]) -> Option<String
     if !is_stringish(meta.type_) {
         return None;
     }
-    cli_raw_for(meta, cli, |_| true).map(ToOwned::to_owned)
+    cli_raw_for(meta, cli, |raw| names_a_value(meta, raw)).map(ToOwned::to_owned)
 }
 
 /// Resolve an `int` setting from a parsed CLI flag bag.
@@ -2267,6 +2276,30 @@ mod tests {
             Some("/tmp/from-global-config".to_string()),
             "global config.yaml must win over user .npmrc"
         );
+    }
+
+    #[test]
+    fn a_blank_path_is_not_set_in_any_source() {
+        let blank = entries(&[("modules-dir", " "), ("script-shell", "")]);
+        let user = entries(&[("modules-dir", "deps")]);
+        let ws = raw_yaml("modulesDir: ''\n");
+        let env = entries(&[("npm_config_modules_dir", "")]);
+        let ctx = |user_npmrc| ResolveCtx {
+            managed_aube_config: &[],
+            project_aube_config: &[],
+            project_npmrc: &blank,
+            project_config: &[],
+            user_aube_config: &[],
+            user_npmrc,
+            workspace_yaml: &ws,
+            global_config_yaml: empty_yaml_map(),
+            env: &env,
+            cli: &blank,
+            embedder_defaults: &[],
+        };
+        assert_eq!(resolved::modules_dir(&ctx(&[])), "node_modules");
+        assert_eq!(resolved::modules_dir(&ctx(&user)), "deps");
+        assert_eq!(resolved::script_shell(&ctx(&[])), None);
     }
 
     #[test]

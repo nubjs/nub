@@ -73,9 +73,9 @@ pub(super) fn parse_classic_str(
         // `github:owner/repo#7.0.0` spec resolves to a `…/tar.gz/<sha>`
         // archive) — so the classifier needs it to build a `LocalSource::Git`.
         let resolved = block.fields.get("resolved").map(String::as_str);
-        let sources = installed_specs(block.specs.iter().collect(), &resolution_targets);
-        let mut classic_src = sources
-            .into_iter()
+        let installed = installed_specs(block.specs.iter().collect(), &resolution_targets);
+        let mut classic_src = installed
+            .iter()
             .map(|spec| classic_local_source(spec, &name, resolved))
             .find(|source| *source != ClassicSource::Registry)
             .unwrap_or(ClassicSource::Registry);
@@ -93,7 +93,7 @@ pub(super) fn parse_classic_str(
                 classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
             }
         }
-        let mut local_source = match classic_src {
+        let local_source = match classic_src {
             ClassicSource::Registry => None,
             ClassicSource::Local(src) => Some(src),
             ClassicSource::Unsupported(protocol) => {
@@ -121,36 +121,47 @@ pub(super) fn parse_classic_str(
             let deps = [&mut block.dependencies, &mut block.optional_dependencies];
             reread_local_ranges(deps, dir, project_dir);
         }
-        // Yarn merges an npm alias into the block of the package it names
-        // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
-        // Each name in the key gets a package of its own, as the npm and berry
-        // readers give an alias one, so a spec always resolves to a package of
-        // its own name. An alias keeps its name (it keys node_modules/<alias>/)
-        // and carries the registry name in `alias_of`.
-        let mut by_name: Vec<(String, Vec<&String>)> = Vec::new();
-        for spec in &block.specs {
-            let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
-            match by_name.iter_mut().find(|(n, _)| *n == spec_name) {
-                Some((_, specs)) => specs.push(spec),
-                None => by_name.push((spec_name, vec![spec])),
-            }
-        }
         // What follows `#` in `resolved` is an archive's SHA-1, but a git
         // source's commit.
-        let is_archive = match &local_source {
-            None => true,
-            Some(LocalSource::RemoteTarball(tarball)) => !tarball.git_hosted,
-            Some(_) => false,
+        let (is_archive, in_repository) = match &local_source {
+            None => (true, false),
+            Some(LocalSource::RemoteTarball(tarball)) => (!tarball.git_hosted, tarball.git_hosted),
+            Some(source) => (false, matches!(source, LocalSource::Git(_))),
         };
         let integrity = block.fields.get("integrity").cloned().or_else(|| {
             is_archive
                 .then(|| resolved.and_then(resolved_sha1_integrity))
                 .flatten()
         });
-        if let Some(LocalSource::RemoteTarball(tarball)) = &mut local_source {
-            tarball.integrity = integrity.clone().unwrap_or_default();
+        // Yarn merges an npm alias into the block of the package it names
+        // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
+        // Each name in the key gets a package of its own, as the npm and berry
+        // readers give an alias one, so a spec always resolves to a package of
+        // its own name. An alias keeps its name (it keys node_modules/<alias>/)
+        // and carries the registry name in `alias_of`. So does each directory of
+        // a git repository, which Yarn merges with the repository's root.
+        let mut packages_of_block: Vec<(String, Option<LocalSource>, Vec<&String>)> = Vec::new();
+        for spec in &block.specs {
+            let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
+            let mut source = local_source.clone();
+            if in_repository
+                && installed.contains(&spec)
+                && let ClassicSource::Local(own) = classic_local_source(spec, &spec_name, resolved)
+            {
+                source = Some(own);
+            }
+            if let Some(LocalSource::RemoteTarball(tarball)) = &mut source {
+                tarball.integrity = integrity.clone().unwrap_or_default();
+            }
+            match packages_of_block
+                .iter_mut()
+                .find(|(n, s, _)| *n == spec_name && *s == source)
+            {
+                Some((.., specs)) => specs.push(spec),
+                None => packages_of_block.push((spec_name, source, vec![spec])),
+            }
         }
-        for (name, specs) in by_name {
+        for (name, local_source, specs) in packages_of_block {
             let alias_of = installed_specs(specs.clone(), &resolution_targets)
                 .into_iter()
                 .find_map(|s| parse_npm_alias_real_name(s))
@@ -198,6 +209,10 @@ pub(super) fn parse_classic_str(
                     LockedPackage {
                         name: name.clone(),
                         version: version.clone(),
+                        version_unrecorded: super::stands_in_for_a_version(
+                            local_source.as_ref(),
+                            &version,
+                        ),
                         integrity: integrity.clone(),
                         tarball_url,
                         // Store raw "name@range" pairs for now; resolve below.
@@ -236,25 +251,25 @@ pub(super) fn parse_classic_str(
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
-    if let Some(workspaces) = &manifest.workspaces {
-        for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
-            let member_pj_path = project_dir.join(&member_dir).join("package.json");
-            let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
-                continue;
-            };
-            if let Some(name) = &member_pj.name {
-                member_versions.insert(
-                    name.clone(),
-                    member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
-                );
-                member_dirs.insert(name.clone(), member_dir.clone());
-            }
-            member_manifests.push((member_dir, member_pj));
+    let workspaces = manifest.workspaces.as_ref();
+    let patterns = workspaces.map(|it| aube_workspace::yarn_1_patterns(it.patterns()));
+    for member_dir in super::discover_workspace_members(project_dir, patterns) {
+        let member_pj_path = project_dir.join(&member_dir).join("package.json");
+        let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
+            continue;
+        };
+        if let Some(name) = &member_pj.name {
+            member_versions.insert(
+                name.clone(),
+                member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
+            );
+            member_dirs.insert(name.clone(), member_dir.clone());
         }
+        member_manifests.push((member_dir, member_pj));
     }
 
     // A dep on a workspace SIBLING links to the local member rather than
-    // a registry tarball. Mirror the resolver's `try_workspace_link`
+    // a registry tarball. Mirror the resolver's `names_a_member`
     // (aube-resolver `driver.rs`): a `workspace:`/`link:`/`portal:` spec
     // binds unconditionally for the `*`/`^`/`~`/empty sigils, and a bare
     // semver range binds when the member's version satisfies it. We emit
@@ -318,7 +333,7 @@ pub(super) fn parse_classic_str(
                 // Keep the edge, pointing at nothing, as every reader does, so
                 // `check_required_entries` reports it. An optional one stays too:
                 // Yarn 1 resolves either kind from the registry instead of failing
-                // (`fill_yarn_classic_holes` in the engine).
+                // (`fill_missing_entries` in the engine).
                 range.to_string()
             };
             if optional {
@@ -712,21 +727,52 @@ fn installed_specs<'a>(mut specs: Vec<&'a String>, targets: &BTreeSet<String>) -
     specs
 }
 
-/// The root's `resolutions` as package names and targets. Yarn 1 keys a resolution
-/// by a dependency path (`parent/**/name`), whose last segment, with its scope, is
-/// the name.
-fn resolutions(manifest: &aube_manifest::PackageJson) -> Vec<(String, &str)> {
+/// One of the root's `resolutions`. Yarn 1 keys it by a glob for a dependency path
+/// (`parent/**/name`), whose last segment, with its scope, is the name. A bare name
+/// stands for `**/name`.
+struct Resolution<'a> {
+    name: String,
+    path: Vec<&'a str>,
+    target: &'a str,
+}
+
+impl Resolution<'_> {
+    /// Where in the path the package `name` leads from any place in `at`, and past its
+    /// end where the path names that package.
+    fn enter(&self, at: &BTreeSet<usize>, name: &str) -> BTreeSet<usize> {
+        name.split('/').fold(at.clone(), |at, segment| {
+            let mut next = BTreeSet::new();
+            for mut place in at {
+                while self.path.get(place) == Some(&"**") {
+                    next.insert(place);
+                    place += 1;
+                }
+                let glob = self.path.get(place).map(|it| glob::Pattern::new(it));
+                if glob.is_some_and(|it| it.is_ok_and(|it| it.matches(segment))) {
+                    next.insert(place + 1);
+                }
+            }
+            next
+        })
+    }
+}
+
+fn resolutions(manifest: &aube_manifest::PackageJson) -> Vec<Resolution<'_>> {
     let Some(serde_json::Value::Object(rules)) = manifest.extra.get("resolutions") else {
         return Vec::new();
     };
-    let rules = rules.iter().filter_map(|(path, target)| {
-        let mut segments = path.rsplit('/');
-        let last = segments.next().unwrap_or_default();
-        let name = match segments.next() {
-            Some(scope) if scope.starts_with('@') => format!("{scope}/{last}"),
-            _ => last.to_string(),
+    let rules = rules.iter().filter_map(|(key, target)| {
+        let mut path: Vec<&str> = key.split('/').collect();
+        let name = match path.as_slice() {
+            [.., scope, last] if scope.starts_with('@') => format!("{scope}/{last}"),
+            [.., last] => last.to_string(),
+            [] => return None,
         };
-        Some((name, target.as_str()?))
+        if name == *key {
+            path.insert(0, "**");
+        }
+        let target = target.as_str()?;
+        Some(Resolution { name, path, target })
     });
     rules.collect()
 }
@@ -734,7 +780,7 @@ fn resolutions(manifest: &aube_manifest::PackageJson) -> Vec<(String, &str)> {
 fn resolution_targets(manifest: &aube_manifest::PackageJson) -> BTreeSet<String> {
     let rules = resolutions(manifest).into_iter();
     rules
-        .map(|(name, target)| format!("{name}@{target}"))
+        .map(|rule| format!("{}@{}", rule.name, rule.target))
         .collect()
 }
 
@@ -742,7 +788,7 @@ fn resolution_targets(manifest: &aube_manifest::PackageJson) -> BTreeSet<String>
 /// sent to two different places is left out.
 fn local_resolutions(manifest: &aube_manifest::PackageJson) -> BTreeMap<String, String> {
     let mut targets: BTreeMap<String, Option<&str>> = BTreeMap::new();
-    for (name, target) in resolutions(manifest) {
+    for Resolution { name, target, .. } in resolutions(manifest) {
         if !["link:", "file:", "portal:"]
             .iter()
             .any(|p| target.starts_with(p))
@@ -858,7 +904,7 @@ pub(super) fn classic_local_source(
     let git = || {
         classic_git_source(resolved).map_or_else(
             || ClassicSource::Unsupported("git".to_string()),
-            ClassicSource::Local,
+            |source| ClassicSource::Local(crate::source::with_declared_subpath(source, range)),
         )
     };
     match range.split_once(':') {
@@ -993,15 +1039,18 @@ struct Request {
     key: String,
 }
 
-/// What each project asks yarn for, the root first. The root's `manifest` may hold an
-/// unsaved edit. For a member that can't be read the lockfile's specifier stands in, which
-/// can be an override's.
+/// What each project asks yarn for, the root first, and what yarn looks up for the root's
+/// `resolutions`: the target of each, whatever the dependents ask for. The root's
+/// `manifest` may hold an unsaved edit. For a member that can't be read the lockfile's
+/// specifier stands in, which can be an override's.
 fn project_requests(
     graph: &LockfileGraph,
+    canonical: &BTreeMap<String, &LockedPackage>,
     manifest: &aube_manifest::PackageJson,
     root: &Path,
 ) -> VecDeque<Request> {
     let mut requests = VecDeque::new();
+    let mut direct = Vec::new();
     for (importer, deps) in &graph.importers {
         let member = (importer != ".")
             .then(|| root.join(importer).join("package.json"))
@@ -1016,7 +1065,13 @@ fn project_requests(
                 .map(|(name, range, _)| (name.as_str(), range.as_str()))
                 .collect()
         });
+        let project = (importer != ".").then(|| {
+            let name = member.as_ref().and_then(|member| member.name.clone());
+            name.unwrap_or_default()
+        });
         for dep in deps {
+            let key = crate::npm::canonical_key_from_dep_path(&dep.dep_path);
+            direct.push((project.clone(), dep.name.as_str(), key));
             let range = match &declared {
                 Some(declared) => declared.get(dep.name.as_str()).copied(),
                 None => dep.specifier.as_deref(),
@@ -1031,7 +1086,94 @@ fn project_requests(
             }
         }
     }
+    let rules = resolutions(manifest);
+    let locked = resolved_to(&rules, &direct, canonical, root);
+    for (rule, locked) in rules.into_iter().zip(locked) {
+        let answers = |(_, pkg): &(&String, &&LockedPackage)| {
+            pkg.name == rule.name && graph.may_be_pick(pkg, rule.target)
+        };
+        // yarn looks up one that names no dependency too.
+        let named = canonical.iter().filter(|(key, _)| locked.contains(*key));
+        let newest =
+            |found: &(&String, &&LockedPackage)| node_semver::Version::parse(&found.1.version).ok();
+        let pick = named.filter(answers).max_by_key(newest);
+        let pick = pick.or_else(|| canonical.iter().filter(answers).max_by_key(newest));
+        if let Some((key, _)) = pick {
+            requests.push_back(Request {
+                asker: None,
+                key: key.clone(),
+                range: rule.target.to_string(),
+                name: rule.name,
+            });
+        }
+    }
     requests
+}
+
+/// The keys of the packages that the dependencies each of `rules` decides are locked to.
+/// The first rule that names a dependency decides it.
+///
+/// `direct` has the dependencies of the projects, with the project's name for a member.
+/// yarn puts a package of its own above the members, so only a path that opens with `**`
+/// names what is below one. What the root itself depends on is not up for resolution.
+fn resolved_to(
+    rules: &[Resolution],
+    direct: &[(Option<String>, &str, String)],
+    canonical: &BTreeMap<String, &LockedPackage>,
+    root: &Path,
+) -> Vec<BTreeSet<String>> {
+    let mut locked = vec![BTreeSet::new(); rules.len()];
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, rule) in rules.iter().enumerate() {
+        by_name.entry(&rule.name).or_default().push(index);
+    }
+    let mut below: BTreeMap<String, Vec<(&str, String)>> = BTreeMap::new();
+    for (name, indexes) in by_name {
+        let enter = |at: &[BTreeSet<usize>], package: &str| -> Vec<BTreeSet<usize>> {
+            let rules = indexes.iter().map(|index| &rules[*index]);
+            rules
+                .zip(at)
+                .map(|(rule, at)| rule.enter(at, package))
+                .collect()
+        };
+        let top = vec![BTreeSet::from([0]); indexes.len()];
+        let mut seen = BTreeSet::new();
+        let mut queue: Vec<_> = direct
+            .iter()
+            .map(|(project, dep, key)| {
+                let above = match project {
+                    Some(project) => enter(&enter(&top, "workspace-aggregator"), project),
+                    None => top.clone(),
+                };
+                (above, project.is_some(), *dep, key.clone())
+            })
+            .collect();
+        while let Some((above, resolvable, dep, key)) = queue.pop() {
+            let at = enter(&above, dep);
+            if resolvable && dep == name {
+                let mut ends = indexes.iter().zip(&at);
+                if let Some((index, _)) = ends.find(|(i, at)| at.contains(&rules[**i].path.len())) {
+                    locked[*index].insert(key.clone());
+                }
+            }
+            if at.iter().all(BTreeSet::is_empty) || !seen.insert((key.clone(), at.clone())) {
+                continue;
+            }
+            let Some(pkg) = canonical.get(&key) else {
+                continue;
+            };
+            let edges = below.entry(key).or_insert_with(|| {
+                let edges = classic_edges(pkg, canonical, root).into_iter();
+                edges.map(|(name, (_, to))| (name, to)).collect()
+            });
+            queue.extend(
+                edges
+                    .iter()
+                    .map(|(dep, to)| (at.clone(), true, *dep, to.clone())),
+            );
+        }
+    }
+    locked
 }
 
 /// What `pkg`'s entry lists under its dependencies: by name, the range asked for and the
@@ -1049,14 +1191,12 @@ fn classic_edges<'a>(
     edges
         .filter(|(name, _)| !pkg.is_peer_edge(name))
         .filter_map(|(name, tail)| {
-            let key = crate::npm::child_canonical_key(name, tail);
+            let key = crate::npm::canonical_child(canonical, name, tail)?;
             let range = match pkg.declared_dependencies.get(name) {
                 Some(range) => super::classic_range(range, &folder, root).into_owned(),
-                None => canonical.get(&key)?.exact_range(),
+                None => canonical[&key].exact_range(),
             };
-            canonical
-                .contains_key(&key)
-                .then_some((name.as_str(), (range, key)))
+            Some((name.as_str(), (range, key)))
         })
         .collect()
 }
@@ -1090,19 +1230,27 @@ fn classic_resolved(
             _ => return Ok(Some(archive.url.clone())),
         },
         Some(archive @ LocalSource::Tarball(_)) => {
-            return Ok(Some(
-                match super::is_path(range) || range.starts_with('.') {
-                    true => range.to_string(),
-                    false => archive.specifier(),
-                },
-            ));
+            return Ok(Some(match super::is_path(range) {
+                true => range.to_string(),
+                false => archive.specifier(),
+            }));
         }
         Some(_) => return Ok(None),
     };
+    let name = &pkg.name;
+    if let Some(subpath) = &git.subpath {
+        return Err(Error::parse(
+            path,
+            format!(
+                "dependency `{name}` is the directory `{subpath}` of a git repository, which \
+                 yarn v1 can't install: it would install the repository's root instead. Depend \
+                 on a published version of it before migrating to yarn."
+            ),
+        ));
+    }
     if is_git_range(range) {
         return Ok(yarn_git_resolved(&git, range));
     }
-    let name = &pkg.name;
     Err(Error::parse(
         path,
         format!(
@@ -1124,23 +1272,25 @@ pub fn write_classic(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let text = render_classic(path, graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Yarn)
+}
+
+/// The text [`write_classic`] puts in the file.
+pub(crate) fn render_classic(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
     let root = path.parent().unwrap_or_else(|| Path::new("."));
-    // One package for a registry version, whatever its peers, and one for each source.
-    let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
-    for (dep_path, pkg) in &graph.packages {
-        let key = match pkg.local_source {
-            Some(_) => crate::npm::canonical_key_from_dep_path(dep_path),
-            None => pkg.spec_key(),
-        };
-        canonical.entry(key).or_insert(pkg);
-    }
+    let canonical = super::canonical_packages(path, graph, crate::LockfileKind::Yarn)?;
 
     // The lookups yarn makes, from the projects down, and the entry that answers each. A
     // pattern has one version, so where two dependents got different ones the first
     // stands. Another package's entry then asks for the version it got, which yarn
     // follows. A project's manifest can't, so it gets the first one's, as in
     // `yarn import`, and what only its own needs is not looked up.
-    let mut requests = project_requests(graph, manifest, root);
+    let mut requests = project_requests(graph, &canonical, manifest, root);
     let mut answered: BTreeMap<String, String> = BTreeMap::new();
     let mut overruled: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut entries: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();
@@ -1264,7 +1414,5 @@ pub fn write_classic(
     out.push_str("# yarn lockfile v1\n\n\n");
     let blocks: Vec<String> = blocks.into_values().collect();
     out.push_str(&blocks.join("\n"));
-
-    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::Yarn)?;
-    Ok(())
+    Ok(out)
 }

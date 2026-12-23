@@ -56,6 +56,7 @@ mod compat_db;
 pub mod config_scope;
 mod duplicate_home;
 mod expo_compat;
+pub(crate) mod git_checkout;
 pub mod identity;
 pub mod info_family;
 pub mod install_family;
@@ -86,8 +87,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
-use aube_util::PeerHoisting;
+use aube_manifest::workspace::WorkspaceRule;
 use aube_util::overrides::OverrideSelection;
+use aube_util::pkg::{MemberPick, PlainRanges};
+use aube_util::{
+    AddConvention, CheckoutSettings, PeerHoisting, PnpmSettings, TagStandIn, WorkspaceMembership,
+};
 
 /// Serializes tests that touch the process-global engine state — the
 /// `aube_util` embedder profile (`set_embedder`, set-once) and the
@@ -101,35 +106,34 @@ use aube_util::overrides::OverrideSelection;
 #[cfg(test)]
 pub(crate) static ENGINE_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Environment a frontend adds to every lifecycle-script spawn of this
-/// process's one install, on top of the runtime-augmentation overlay
-/// [`apply_lifecycle_augmentation`] builds. Set once, before the engine
-/// session opens; the npm-routing shim fills it with npm's
-/// `NODE_ENV=production` under an effective `omit=dev`. Per child, never the
-/// process environment (A19).
-static LIFECYCLE_ENV_EXTRA: std::sync::OnceLock<Vec<(std::ffi::OsString, std::ffi::OsString)>> =
-    std::sync::OnceLock::new();
-
-pub fn set_lifecycle_env(pairs: Vec<(String, String)>) {
-    let _ = LIFECYCLE_ENV_EXTRA.set(
-        pairs
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect(),
-    );
+/// How the lifecycle scripts of an install that took over a typed `npm
+/// install` or `npm ci` run, which is npm's contract for them. Set by the
+/// npm-routing shim before the engine session opens.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RoutedLifecycle {
+    /// Run them under the Node on PATH: no pin lookup, no provisioning, no
+    /// augmentation. The user typed `npm ci` / `npm install` (or the npm-ci
+    /// GitHub Action did), so a project's `.nvmrc` pointing at a Node the
+    /// machine lacks must neither download one nor build native addons against
+    /// a different Node than the one the job's `node` is.
+    pub node_from_path: bool,
+    /// Environment for every script, on top of the runtime-augmentation overlay
+    /// [`apply_lifecycle_augmentation`] builds: npm's `NODE_ENV=production`
+    /// under an effective `omit=dev`. Per child, never the process environment
+    /// (A19).
+    pub env: Vec<(String, String)>,
 }
 
-/// Lifecycle scripts run under the Node on PATH — no pin lookup, no
-/// provisioning, no augmentation — which is npm's contract for them. Set by the
-/// npm-routing shim before the engine session opens: the user typed `npm ci` /
-/// `npm install` (or the npm-ci GitHub Action did), so a project's `.nvmrc`
-/// pointing at a Node the machine lacks must neither download one nor build
-/// native addons against a different Node than the one the job's `node` is.
-static LIFECYCLE_NODE_FROM_PATH: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ROUTED_LIFECYCLE: std::sync::OnceLock<RoutedLifecycle> = std::sync::OnceLock::new();
 
-pub fn set_lifecycle_node_from_path() {
-    LIFECYCLE_NODE_FROM_PATH.store(true, std::sync::atomic::Ordering::Relaxed);
+impl RoutedLifecycle {
+    pub fn apply(self) {
+        let _ = ROUTED_LIFECYCLE.set(self);
+    }
+
+    fn current() -> Self {
+        ROUTED_LIFECYCLE.get().cloned().unwrap_or_default()
+    }
 }
 
 /// The four engine verb families. One module per family; each family module
@@ -693,9 +697,11 @@ pub(crate) struct EngineSession {
     /// on the virgin install (and never over an existing `devEngines` pin).
     /// Always `false` on a detached session, which has no project to stamp.
     pub(crate) truly_fresh: bool,
-    /// The resolved working directory the session ran in (after `--dir`). The
-    /// install family writes the virgin `devEngines` stamp relative to it.
+    /// The resolved working directory the session ran in (after `--dir`).
     pub(crate) cwd: PathBuf,
+    /// The project the command acts on ([`install_root`]), or `cwd` with none around
+    /// it. What the install family writes itself, it writes here.
+    pub(crate) root: PathBuf,
     /// Built by [`engine_session_global_install`] or [`engine_session_scratch`]:
     /// the command installs or links into a directory nub owns, never the project at `cwd`, so the install
     /// family's post-steps that write the project (the engine stamp, the
@@ -806,6 +812,22 @@ pub(crate) fn engine_session_scratch(dir: Option<&Path>) -> Result<EngineSession
     )
 }
 
+/// [`engine_session`] for a git dependency's checkout, in the process that
+/// installs it ([`git_checkout`]). The checkout is a project of its own, but not
+/// one the user keeps: nothing it says about itself warns or refuses, a Yarn
+/// Plug'n'Play repository included, whose `prepare` runs from a `node_modules`
+/// tree here.
+fn engine_session_git_checkout(dir: &Path) -> Result<EngineSession> {
+    engine_session_inner(
+        Some(dir),
+        ConfigScopeNoise::Silent,
+        IdentityStrictness::Lenient,
+        VirtualStoreLocality::Default,
+        InstallConfig::Project,
+        SessionTarget::Checkout,
+    )
+}
+
 /// [`engine_session`] for the read-only PROJECT-GRAPH families that resolve
 /// the project's dependency tree from its lockfile (`list`, `why`, `outdated`,
 /// `query`, `audit`, `licenses`, `deprecations`, `peers`, `check`). The
@@ -912,12 +934,15 @@ enum InstallConfig {
 /// and `Scratch` ([`engine_session_scratch`]) are detached from the CWD
 /// project: no identity, no project override sources, a fresh Nub directory's
 /// defaults, no project Plug'n'Play loader. Only `Scratch` keeps the project's
-/// registry config.
+/// registry config. `Checkout` ([`engine_session_git_checkout`]) is a project,
+/// except for what it takes from the one that asked for it
+/// ([`git_checkout::Requester`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionTarget {
     Project,
     Global,
     Scratch,
+    Checkout,
 }
 
 fn engine_session_inner(
@@ -948,6 +973,7 @@ fn engine_session_inner(
     // the closure). On for users; a no-op only under the same internal A/B seam.
     // Idempotent set-once.
     crate::dynamic_phantom::register();
+    git_checkout::register();
     // Initialize the diagnostics recorder from NUB_DIAG_* env vars so that
     // `NUB_DIAG_SUMMARY=1 nub install` surfaces the same per-phase/per-op
     // spans + summary table that `AUBE_DIAG_SUMMARY=1 aube install` does. The
@@ -959,6 +985,9 @@ fn engine_session_inner(
     // exhausts macOS's stingy default soft limit (256) and dies with
     // `Too many open files (os error 24)`.
     resource_limits::raise_nofile_limit();
+    if let Some(on) = crate::cli::color_choice() {
+        aube::set_color(on);
+    }
     apply_dir(dir)?;
     // Install-family `-C/--dir` is verb-local, so this is the first point at
     // which its final effective cwd is known. Initialize exactly one project
@@ -971,11 +1000,12 @@ fn engine_session_inner(
         engine_brand_preflight();
     }
     let cwd = std::env::current_dir()?;
-    let detached = target != SessionTarget::Project;
+    let root = install_root(&cwd).unwrap_or_else(|| cwd.clone());
+    let detached = matches!(target, SessionTarget::Global | SessionTarget::Scratch);
     let detected = if detached {
         None
     } else {
-        resolve_identity_walk_up(&cwd, strictness)?
+        resolve_project_identity(&cwd, strictness)?
     };
     // Role-first lifecycle UA (two-mode model, the maintainer 2026-06-10): in compat
     // mode nub plays the incumbent PM's role completely, so the UA dep
@@ -984,7 +1014,9 @@ fn engine_session_inner(
     // project the first token is nub's. Lifecycle-only — the registry UA and
     // stream-time tool naming stay on the `nub/<ver>` product identity set in
     // [`engine_brand_preflight`] (telemetry never lies).
-    let lifecycle_ua = lifecycle_ua_product(detected.as_ref(), &cwd, target);
+    let requester = git_checkout::requester().filter(|_| target == SessionTarget::Checkout);
+    let node_from = requester.map_or(cwd.as_path(), |requester| &requester.node_from);
+    let lifecycle_ua = lifecycle_ua_product(detected.as_ref(), &cwd, node_from, target);
     aube_util::update_engine_context(|c| c.lifecycle_user_agent_product = Some(lifecycle_ua));
     // Config-scoping policy (CP-3): mirror the active PM's graph-shaping
     // config (pins/catalogs), never silently. Computed AFTER identity
@@ -995,7 +1027,7 @@ fn engine_session_inner(
     if detached {
         apply_detached_config_scope();
     } else {
-        apply_config_scope(detected.as_ref(), &cwd, noise)?;
+        apply_config_scope(detected.as_ref(), &root, noise)?;
     }
     // Abort the install when the project requests Plug'n'Play (nodeLinker: pnp
     // in .yarnrc.yml, or Yarn Berry's default): nub installs a node_modules
@@ -1016,17 +1048,17 @@ fn engine_session_inner(
     // `truly_fresh` proves no other PM owns the project (the symmetric brand
     // boundary). `nub pm use nub@<exact>` remains the explicit opt-in for the
     // hard `packageManager: nub@<v>` pin.
-    let truly_fresh = !detached && is_truly_fresh_project(&cwd, detected.as_ref());
+    let truly_fresh = !detached && is_truly_fresh_project(&root, detected.as_ref());
     // Set-unless-user-set: ranks below CLI flags, env vars, and every
     // config file in the engine's settings precedence. A detached session's
     // target is a directory nub made, so it gets a fresh Nub directory's.
     let mut setting_defaults = if detached {
-        setting_defaults_for(None, true, store_locality)
+        setting_defaults_for(None, "nub", store_locality)
     } else {
-        nub_setting_defaults(detected.as_ref(), truly_fresh, &cwd, store_locality)
+        nub_setting_defaults(detected.as_ref(), truly_fresh, &root, store_locality)
     };
     // A detached session installs into a directory nub made, so nub owns it.
-    let native_mode = detached || native_pm_mode(detected.as_ref(), truly_fresh, &cwd);
+    let native_mode = detached || native_pm_mode(detected.as_ref(), truly_fresh, &root);
     // The `nub.jsonc` layout fields apply under every identity. Resolution
     // fields remain Nub-identity-only in `scoped_install_settings`. Quiet
     // project-graph readers apply the same split without warning.
@@ -1058,9 +1090,13 @@ fn engine_session_inner(
         && noise == ConfigScopeNoise::Warn
         && let Some(install) = install
     {
-        warn_install_config_scoped_out(install, detected.as_ref(), &cwd);
+        warn_install_config_scoped_out(install, detected.as_ref(), &root);
     }
-    let scoped = scoped_install_settings(&native_install, native_mode, store_locality);
+    let mut scoped = scoped_install_settings(&native_install, native_mode, store_locality);
+    if let Some(requester) = requester {
+        requester.apply_release_age(&mut scoped);
+    }
+    git_checkout::set_requester(node_from, &scoped);
     aube_settings::set_embedder_defaults(setting_defaults);
     aube_util::update_engine_context(move |c| c.project_config_settings = scoped);
     // `runtimeOnFail`, new in pnpm 11, is read here and not as a setting: Nub doesn't
@@ -1087,9 +1123,14 @@ fn engine_session_inner(
     // share one source. Closes the ABI bug where dep build scripts (node-gyp)
     // compiled against ambient Node instead of the project's. Default-empty
     // overlay when augmentation can't engage ⇒ behavior preserved.
-    apply_lifecycle_augmentation(&cwd, detached)?;
-    if let Some(extra) = LIFECYCLE_ENV_EXTRA.get() {
-        let extra = extra.clone();
+    let detached_scripts = detached || target == SessionTarget::Checkout;
+    apply_lifecycle_augmentation(node_from, detached_scripts)?;
+    let extra = RoutedLifecycle::current().env;
+    let extra: Vec<_> = extra
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    if !extra.is_empty() {
         aube_util::update_engine_context(move |c| c.env_overlay.extend(extra));
     }
     apply_lifecycle_script_shell();
@@ -1098,6 +1139,7 @@ fn engine_session_inner(
         runtime: build_runtime()?,
         truly_fresh,
         cwd,
+        root,
         detached,
     })
 }
@@ -1218,9 +1260,10 @@ fn native_pm_mode(detected: Option<&DetectedLockfile>, truly_fresh: bool, cwd: &
 /// [`native_pm_mode`] for the project at or above `cwd`, for a caller with no
 /// session of its own for that project.
 fn nub_manages(cwd: &Path) -> bool {
-    let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Lenient).unwrap_or(None);
-    let truly_fresh = is_truly_fresh_project(cwd, detected.as_ref());
-    native_pm_mode(detected.as_ref(), truly_fresh, cwd)
+    let root = install_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let detected = resolve_project_identity(cwd, IdentityStrictness::Lenient).unwrap_or(None);
+    let truly_fresh = is_truly_fresh_project(&root, detected.as_ref());
+    native_pm_mode(detected.as_ref(), truly_fresh, &root)
 }
 
 /// The engine settings this project's own `nub.jsonc` supplies, plus whether
@@ -1241,13 +1284,14 @@ fn nub_manages(cwd: &Path) -> bool {
 /// write the install would have honored — a false refusal, which is the worst
 /// failure this guard has, since it breaks a configuration that works.
 pub(crate) fn project_supplied_settings(cwd: &Path) -> (Vec<String>, bool) {
-    let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Lenient).unwrap_or(None);
-    let truly_fresh = is_truly_fresh_project(cwd, detected.as_ref());
-    let native_mode = native_pm_mode(detected.as_ref(), truly_fresh, cwd);
+    let root = install_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let detected = resolve_project_identity(cwd, IdentityStrictness::Lenient).unwrap_or(None);
+    let truly_fresh = is_truly_fresh_project(&root, detected.as_ref());
+    let native_mode = native_pm_mode(detected.as_ref(), truly_fresh, &root);
     let defaults = nub_setting_defaults(
         detected.as_ref(),
         truly_fresh,
-        cwd,
+        &root,
         VirtualStoreLocality::Default,
     );
     // The config verbs dispatch through `lookup_verb` and RETURN before the
@@ -1532,6 +1576,29 @@ fn apply_detached_config_scope() {
     });
 }
 
+/// [`apply_config_scope`] for a project whose pin was just written. The lockfiles
+/// beside it are still those of the package manager it had before.
+pub(crate) fn scope_config_to_pin(root: &Path) -> Result<()> {
+    apply_config_scope(None, root, ConfigScopeNoise::Silent)
+}
+
+/// [`apply_config_scope`] for the `pnpm-lock.yaml` that `nub import` writes. pnpm's is
+/// the config it goes with, unless the project is pinned to Nub: the lockfile being
+/// read still makes it a project of the package manager it leaves.
+pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
+    use nub_core::pm::resolve::{declared_pm_raw, declared_pm_version};
+    if declared_pm_raw(root).is_some_and(|(name, _)| name == "nub") {
+        return scope_config_to_pin(root);
+    }
+    let version = declared_pm_version(root, "pnpm");
+    let selections = version.as_deref().and_then(override_selections_of);
+    aube_util::update_engine_context(|c| {
+        c.read_branded_pnpm_config = true;
+        c.override_selections = selections.unwrap_or(&OverrideSelection::ALL);
+    });
+    apply_config_scope_as(config_scope::Role::Pnpm, root, ConfigScopeNoise::Silent)
+}
+
 /// Apply the config-scoping policy for one verb invocation: resolve the
 /// active-PM role, scope the manifest's graph-shaping override fields to
 /// that role's dialect, register the scoped source + trusted-deps toggle on
@@ -1546,22 +1613,12 @@ fn apply_detached_config_scope() {
 /// at their upstream defaults.
 fn apply_config_scope(
     detected: Option<&DetectedLockfile>,
-    cwd: &Path,
+    root: &Path,
     noise: ConfigScopeNoise,
 ) -> Result<()> {
     use config_scope::Role;
 
-    // The nearest lockfile is the project's own in a workspace that keeps one per
-    // project, whose graph-shaping config is still the root's.
-    let dir = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
-    let workspace = aube::commands::install::unshared_lockfile_workspace_root(dir);
-    let root = workspace.as_deref().unwrap_or(dir);
-    let manifest_path = root.join("package.json");
-    let Some(manifest) = cached_aube_manifest(&manifest_path) else {
-        return Ok(());
-    };
-
-    let declared = nub_core::pm::resolve::declared_pm_raw(cwd);
+    let declared = nub_core::pm::resolve::declared_pm_raw(root);
     let role = config_scope::role_of(
         declared.as_ref().map(|(n, _)| n.as_str()),
         detected.map(|d| d.kind),
@@ -1569,25 +1626,51 @@ fn apply_config_scope(
     // Fresh, undeclared, no lockfile: nub identity (its un-branded
     // cross-tool fields), matching the brand-symmetric default.
     .unwrap_or(Role::Nub);
+    // The nearest lockfile is the project's own in a workspace that keeps one per
+    // project, whose graph-shaping config is still the root's.
+    let dir = detected.map(|d| d.dir.as_path()).unwrap_or(root);
+    let workspace = aube::commands::install::unshared_lockfile_workspace_root(dir);
+    apply_config_scope_as(role, workspace.as_deref().unwrap_or(dir), noise)
+}
+
+/// [`apply_config_scope`] for the project at `root` as one of `role`'s package manager.
+fn apply_config_scope_as(
+    role: config_scope::Role,
+    root: &Path,
+    noise: ConfigScopeNoise,
+) -> Result<()> {
+    use config_scope::Role;
+
+    let manifest = cached_aube_manifest(&root.join("package.json"));
+    let overrides_home = config_scope::overrides_home(role, manifest.as_deref());
+    aube_util::update_engine_context(|c| c.overrides_home = overrides_home);
+    // A pnpm workspace root can do without a `package.json`.
+    let Some(manifest) = manifest else {
+        return Ok(());
+    };
     // The version declared for the role's own tool, so a multi-tool `devEngines`
     // array (no single pin; the lockfile picked the role) still gives a major.
-    let (major, minor) = nub_core::pm::resolve::declared_pm_version(cwd, role.display())
+    let (major, minor) = nub_core::pm::resolve::declared_pm_version(root, role.display())
         .map(|v| parse_major_minor(&v))
         .unwrap_or((None, None));
 
     // Scope the override sources to the role's dialect.
-    let tagged = config_scope::gather_tagged_overrides(&manifest);
-    let (effective, ignored) = config_scope::scope_overrides(role, major, minor, &tagged);
+    let (effective, ignored) = if role == Role::Bun {
+        config_scope::scope_bun_overrides(&manifest, bun_scopes_overrides(root))
+    } else {
+        let tagged = config_scope::gather_tagged_overrides(&manifest);
+        config_scope::scope_overrides(role, major, minor, &tagged)
+    };
     // Scope packageExtensions the same way: the top-level home is nub's neutral
     // surface, honored only under nub identity and dropped under a compat role
     // whose incumbent ignores it (see `scope_package_extensions`).
-    let (effective_pe, pe_ignored) = config_scope::scope_package_extensions(role, &manifest);
+    let (effective_pe, pe_ignored) = config_scope::scope_package_extensions(role, major, &manifest);
 
     // Register the scoped sources as the engine's sole override / packageExtensions
     // sources, and the trusted-deps toggle (only bun honors `trustedDependencies`).
     let trusted = config_scope::honors_trusted_dependencies(role);
     aube_util::update_engine_context(|c| {
-        c.embedder_overrides = Some(effective);
+        c.embedder_overrides = Some(effective.clone());
         c.trusted_dependencies_honored = trusted;
         c.embedder_package_extensions = Some(effective_pe);
     });
@@ -1608,13 +1691,28 @@ fn apply_config_scope(
         // (npm/yarn/bun, pnpm<9) must mirror the real PM and refuse, rather
         // than silently mis-resolve. nub-branded, role-named.
         if !role_honors_catalog(role, major, minor)
-            && let Some(spec) = first_catalog_specifier(&manifest, root)
+            && let Some(spec) = first_catalog_specifier(&manifest, &effective, root)
         {
             return Err(catalog_unsupported_error(role, &spec));
         }
         let mut ignored = ignored;
         ignored.extend(pe_ignored);
-        emit_scope_warnings(role, &ignored);
+        let mut pm = role.display().to_string();
+        if role == Role::Pnpm {
+            let workspace = |key: &str| {
+                let raw = aube_manifest::workspace::load_raw(root).ok()?;
+                serde_json::to_value(raw.get(key)?).ok()
+            };
+            config_scope::drop_fields_the_workspace_repeats(&mut ignored, &manifest, &workspace);
+            ignored.extend(config_scope::pnpm_manifest_settings_ignored(
+                role, major, &manifest, &workspace,
+            ));
+            // pnpm 10 applied some of these.
+            if let Some(major) = major.filter(|m| *m >= 11) {
+                pm = format!("pnpm {major}");
+            }
+        }
+        emit_scope_warnings(&pm, &ignored);
 
         // Curated unsupported-config scan: FATAL-abort on the genuinely-hard
         // load-bearing fields nub can't honor (a different graph the user
@@ -1622,7 +1720,9 @@ fn apply_config_scope(
         // set. Runs last so the override scoping above is already applied.
         match unsupported_config::scan_unsupported_config(role, root) {
             unsupported_config::ScanResult::Fatal(err) => return Err(err),
-            unsupported_config::ScanResult::Warn(extra) => emit_scope_warnings(role, &extra),
+            unsupported_config::ScanResult::Warn(extra) => {
+                emit_scope_warnings(role.display(), &extra)
+            }
         }
     }
     Ok(())
@@ -1675,9 +1775,13 @@ fn role_honors_catalog(role: config_scope::Role, major: Option<u64>, minor: Opti
 ///      peer range, see `aube-resolver/src/resolve/seed.rs`);
 ///   2. EVERY workspace-member manifest's same three dep maps (the seed iterates
 ///      all importers);
-///   3. `overrides` VALUES like `{"pkg": "catalog:"}` (root-level; handled by the
-///      override path in `aube-resolver/src/catalog.rs`).
-fn first_catalog_specifier(manifest: &aube_manifest::PackageJson, root: &Path) -> Option<String> {
+///   3. the VALUES of the `overrides` in force, like `{"pkg": "catalog:"}`
+///      (root-level; handled by the override path in `aube-resolver/src/catalog.rs`).
+fn first_catalog_specifier(
+    manifest: &aube_manifest::PackageJson,
+    overrides: &aube_util::overrides::OverrideMap,
+    root: &Path,
+) -> Option<String> {
     // (1) root manifest dep maps.
     if let Some(hit) = first_catalog_in_dep_maps(manifest) {
         return Some(hit);
@@ -1685,9 +1789,9 @@ fn first_catalog_specifier(manifest: &aube_manifest::PackageJson, root: &Path) -
 
     // (3) override values (root only — npm/pnpm/bun read overrides from the root
     // manifest). A `catalog:`-valued override is a real catalog reference.
-    for o in config_scope::gather_tagged_overrides(manifest) {
-        if o.value.starts_with("catalog:") {
-            return Some(format!("override {}: {}", o.key, o.value));
+    for (key, value) in overrides {
+        if value.starts_with("catalog:") {
+            return Some(format!("override {key}: {value}"));
         }
     }
 
@@ -1827,15 +1931,30 @@ pub(crate) fn parse_major_minor(version: &str) -> (Option<u64>, Option<u64>) {
     (major, minor)
 }
 
-/// Whether an exact pnpm pin is older than 11.28.7. A partial version or a range
-/// is not, so it gets the current behavior.
-fn predates_pnpm_11_28_7(version: &str) -> bool {
+/// The release an exact pin names. A partial version or a range names none, and gets
+/// the current behavior.
+fn pinned_release(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
     let mut next = || parts.next().flatten();
-    matches!(
-        (next(), next(), next()),
-        (Some(major), Some(minor), Some(patch)) if (major, minor, patch) < (11, 28, 7)
-    )
+    Some((next()?, next()?, next()?))
+}
+
+/// Whether an exact pin is older than `release`.
+fn predates(version: &str, release: (u64, u64, u64)) -> bool {
+    pinned_release(version).is_some_and(|pinned| pinned < release)
+}
+
+/// Whether this pnpm installs a project its workspace doesn't list by itself, with a
+/// lockfile of its own: from 11.27.1 and 12.6.0 on (each release measured). pnpm 10
+/// installs the workspace around it.
+fn pnpm_leaves_out_unlisted_projects(version: &str) -> bool {
+    match pinned_release(version) {
+        Some(release) if release.0 == 11 => release >= (11, 27, 1),
+        Some(release) => release >= (12, 6, 0),
+        None => parse_major_minor(version)
+            .0
+            .is_some_and(|major| major >= 11),
+    }
 }
 
 /// Whether an exact Bun pin is older than 1.4.
@@ -1849,6 +1968,16 @@ fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]>
     let version = node_semver::Version::parse(version).ok()?;
     let release = (version.major, version.minor, version.patch);
     Some(OverrideSelection::of_pnpm(release))
+}
+
+/// Whether the Bun of the project at `dir` applies override rules that have a range
+/// or a parent, as 1.4 and later do. Only an exact pin says that it is older, and not
+/// beside a `bun.lock` such a version fails on.
+fn bun_scopes_overrides(dir: &Path) -> bool {
+    let older = nub_core::pm::resolve::declared_pm_version(dir, "bun")
+        .and_then(|version| node_semver::Version::parse(version).ok())
+        .is_some_and(|version| (version.major, version.minor) < (1, 4));
+    !older || aube_lockfile::bun::written_since_1_4(&dir.join("bun.lock"))
 }
 
 /// The declared incumbent pnpm major, or `None` when the project does not
@@ -1876,6 +2005,10 @@ pub(crate) fn register_incumbent_probe() {
         declared_pm_name: |dir| aube_lockfile::declared_package_manager(dir).map(|d| d.name),
         member_npmrc: |dir| {
             workspace_npmrc_model(&resolve_config_surface(dir), declared_pnpm_major_in(dir))
+        },
+        install_root,
+        enclosing_workspace: |dir| {
+            workspace_rule(&resolve_config_surface(dir), dir).enclosing_workspace(dir)
         },
         user_npmrc: || {
             ensure_engine_config_policy();
@@ -1918,11 +2051,10 @@ fn pnpm_npmrc_key_policy(major: Option<u64>) -> NpmrcKeyPolicy {
 /// active PM's dialect. Color-gated: dim only when stderr is a terminal (or
 /// `FORCE_COLOR` set) and `NO_COLOR` is unset; otherwise plain. Suppressed
 /// entirely when nothing was ignored (the common, portable case).
-fn emit_scope_warnings(role: config_scope::Role, ignored: &[config_scope::IgnoredField]) {
+fn emit_scope_warnings(pm: &str, ignored: &[config_scope::IgnoredField]) {
     if ignored.is_empty() {
         return;
     }
-    let pm = role.display();
     let dim = scope_warning_uses_dim();
     for f in ignored {
         let line = format!(
@@ -1989,13 +2121,14 @@ pub(crate) fn project_store_dir() -> String {
 fn lifecycle_ua_product(
     detected: Option<&DetectedLockfile>,
     cwd: &Path,
+    node_from: &Path,
     target: SessionTarget,
 ) -> String {
-    let node_version = nub_core::node::discovery::discover_node(cwd)
+    let node_version = nub_core::node::discovery::discover_node(node_from)
         .map(|n| n.version.to_string())
         .unwrap_or_else(|_| "?".to_string());
     match target {
-        SessionTarget::Project => compose_lifecycle_ua(
+        SessionTarget::Project | SessionTarget::Checkout => compose_lifecycle_ua(
             nub_core::pm::resolve::declared_pm_raw(cwd),
             detected.map(|d| d.kind),
             &node_version,
@@ -2018,7 +2151,10 @@ fn lifecycle_ua_product(
 /// (a malformed/ambiguous lockfile is surfaced loudly elsewhere; the UA must
 /// never panic a script spawn).
 pub(crate) fn run_lifecycle_ua_product(cwd: &Path, node_version: &str) -> String {
-    let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Lenient)
+    // A lockfile's name can depend on `pnpm-workspace.yaml`, which only a pnpm
+    // project has read.
+    ensure_engine_config_policy();
+    let detected = resolve_project_identity(cwd, IdentityStrictness::Lenient)
         .ok()
         .flatten();
     compose_lifecycle_ua(
@@ -2176,11 +2312,11 @@ fn augmentation_to_lifecycle_overlay(
 /// caches, must be the root's pin rather than whichever member the shell sits
 /// in. Anchoring at the raw cwd instead lets a member's own `.nvmrc` flip the
 /// engine key against a root-anchored state file, thrashing the warm path.
-/// `detect_project` walks up by the same rule aube's root does. Shares
-/// [`crate::install_engine::anchor`] so the engine stamp an install records
-/// sits at the same root as the Node it names.
+/// [`install_root`] is that root, and the engine stamp an install records sits there
+/// too. A project its workspace doesn't list has a tree of its own, built for the
+/// Node its own scripts run on.
 fn lifecycle_node_anchor(cwd: &Path) -> PathBuf {
-    crate::install_engine::anchor(cwd).unwrap_or_else(|| cwd.to_path_buf())
+    install_root(cwd).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// Install nub's runtime augmentation onto the engine's lifecycle-script spawn
@@ -2191,7 +2327,9 @@ fn lifecycle_node_anchor(cwd: &Path) -> PathBuf {
 /// re-entrant / broken install); the resolved Node *version* is published to the
 /// engine either way. Called once per command from [`engine_session`].
 fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
-    if LIFECYCLE_NODE_FROM_PATH.load(std::sync::atomic::Ordering::Relaxed) {
+    use nub_core::node::discovery::DiscoveryError;
+    use nub_core::node::version::VersionPin;
+    if RoutedLifecycle::current().node_from_path {
         return apply_lifecycle_path_node(cwd);
     }
     let anchor = lifecycle_node_anchor(cwd);
@@ -2207,9 +2345,26 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     // two majors silently share one store entry. Deliberately left unset when
     // discovery FAILS: build scripts then fall back to a bare `node`, so the
     // PATH probe is the honest answer and a fabricated version would not be.
-    if let Ok(node) = &discovered {
-        let version = node.version.to_string();
-        aube_util::update_engine_context(|c| c.runtime_node_version = Some(version));
+    // A pin that isn't downloaded yet is still what the project will run on, so
+    // the `engines` checks take that.
+    match &discovered {
+        Ok(node) => {
+            let version = node.version.to_string();
+            aube_util::update_engine_context(|c| {
+                c.runtime_node_version = Some(version);
+                c.pending_node = None;
+            });
+        }
+        Err(DiscoveryError::PinnedNotFound { pin, .. }) => {
+            let version = match pin.parse() {
+                Ok(VersionPin::Exact(version)) => Some(version.to_string()),
+                _ => None,
+            };
+            aube_util::update_engine_context(|c| {
+                c.pending_node = Some(aube_util::PendingNode { version });
+            });
+        }
+        Err(_) => {}
     }
     let Ok(nub_binary) = nub_core::node::spawn::current_nub_binary() else {
         return Ok(());
@@ -2283,7 +2438,7 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     Ok(())
 }
 
-/// The npm-routed install's lifecycle Node ([`set_lifecycle_node_from_path`]):
+/// The npm-routed install's lifecycle Node ([`RoutedLifecycle::node_from_path`]):
 /// the `node` on PATH, as npm hands it to scripts. No shim dir goes on PATH, so
 /// a script's `node` is the same binary the shell's `node` is, and nothing is
 /// provisioned. The version is still published so the engine keys its build
@@ -2371,8 +2526,7 @@ fn busybox_script_shell(busybox: &str) -> aube_util::ScriptShell {
     aube_util::ScriptShell {
         program: PathBuf::from(busybox),
         args: crate::cli::BUSYBOX_SH_ARGS.map(str::to_string).to_vec(),
-        // busybox-w32 up-cases every environment name it loads.
-        restore_env_casing: true,
+        busybox: true,
     }
 }
 
@@ -2390,13 +2544,81 @@ pub(crate) fn apply_dir(dir: Option<&Path>) -> Result<()> {
 
 pub(crate) struct DetectedLockfile {
     pub(crate) kind: LockfileKind,
-    /// Directory the identity resolved in (project / workspace root).
+    /// The project the command acts on ([`install_root`]), or from
+    /// [`resolve_identity_walk_up`] the directory that names the kind.
     pub(crate) dir: PathBuf,
-    /// True when no lockfile exists on disk yet: the kind comes from the
-    /// manifest declaration alone (`ResolvedLockfileKind::DeclaredFresh`) or
-    /// from a `.yarnrc.yml` beside `package.json`. The yarn write gate branches
-    /// on this: a fresh Yarn install would *create* yarn.lock, which is gated.
+    /// True when `dir` holds no lockfile yet: the kind comes from the
+    /// manifest declaration alone (`ResolvedLockfileKind::DeclaredFresh`),
+    /// from a `.yarnrc.yml` beside `package.json`, or from a project around this
+    /// one. The yarn write gate branches on this: a fresh Yarn install would
+    /// *create* yarn.lock, which is gated.
     pub(crate) fresh: bool,
+}
+
+/// The project a package-manager command run from `cwd` acts on: its workspace's root,
+/// or the nearest `package.json`, which is also where a project the workspace doesn't
+/// list installs by itself. `None` with no project around `cwd`.
+///
+/// Read from the files alone, so it can be asked before the engine's policy is applied.
+/// Node discovery, `nub.jsonc` and `nub run` keep asking
+/// [`nub_core::workspace::detect::detect_project`]: they take what the enclosing
+/// workspace configures, listed or not.
+pub(crate) fn install_root(cwd: &Path) -> Option<PathBuf> {
+    workspace_rule(&resolve_config_surface(cwd), cwd).find_install_root(cwd)
+}
+
+/// Which folders below a workspace the package manager of `surface` counts as its
+/// projects. Read from single directories: [`nub_core::pm::resolve`] asks
+/// [`install_root`] where to look for a declaration.
+fn workspace_rule(surface: &ConfigSurface, cwd: &Path) -> WorkspaceRule {
+    use WorkspaceMembership::{EveryProject, ListedByAny, ListedByNearest};
+    let is_yarn_1 = matches!(surface, ConfigSurface::NonPnpmCompat { role: "yarn", dir }
+        if yarn_surface_is_classic(dir));
+    let membership = match surface {
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => ListedByNearest,
+        _ if is_yarn_1 => ListedByNearest,
+        ConfigSurface::NonPnpmCompat { .. } | ConfigSurface::NubIdentity(_) => ListedByAny,
+        ConfigSurface::PnpmOrFresh => {
+            let version = cwd
+                .ancestors()
+                .take(16)
+                .filter(|dir| speaks_for_project(dir, cwd))
+                .find_map(|dir| aube_lockfile::declared_version_for(dir, "pnpm"));
+            match version {
+                Some(version) if pnpm_leaves_out_unlisted_projects(&version) => ListedByNearest,
+                _ => EveryProject,
+            }
+        }
+    };
+    WorkspaceRule {
+        pnpm_yaml: matches!(surface, ConfigSurface::PnpmOrFresh),
+        exclusions: !is_yarn_1,
+        membership,
+    }
+}
+
+/// The package manager of the project a command run from `cwd` acts on. Which project
+/// comes first: a member's stray lockfile doesn't speak for its workspace, and a lockfile
+/// above the project names its package manager without being its lockfile.
+fn resolve_project_identity(
+    cwd: &Path,
+    strictness: IdentityStrictness,
+) -> Result<Option<DetectedLockfile>> {
+    let Some(root) = install_root(cwd) else {
+        return resolve_identity_walk_up(cwd, strictness);
+    };
+    let found = match resolve_identity_walk_up(&root, strictness)? {
+        // A workspace that keeps a lockfile per project can have none that says it.
+        None if aube::commands::install::unshared_lockfile_workspace_root(cwd).is_some() => {
+            resolve_identity_walk_up(cwd, strictness)?
+        }
+        found => found,
+    };
+    Ok(found.map(|found| DetectedLockfile {
+        fresh: found.fresh || found.dir != root,
+        dir: root,
+        ..found
+    }))
 }
 
 /// Resolve the project's PM identity, walking up like the PM-redirect
@@ -2573,12 +2795,13 @@ pub(crate) fn engine_brand_preflight() {
 static CONFIG_POLICY_APPLIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The project's config policy for a package-manager download that runs
-/// before any engine verb (`nub pm which`, `nub pm update`, a cold shim): the
-/// same engine context [`engine_brand_preflight`] sets, so the download reads
-/// the registry and user rc an install in this project would, without the
-/// preflight's ignored-config warnings. A no-op once the policy is applied.
-fn ensure_engine_config_policy() {
+/// The project's config policy for a read outside any engine verb: a
+/// package-manager download (`nub pm which`, `nub pm update`, a cold shim), or
+/// what `nub run` starts a script with. It sets the engine context
+/// [`engine_brand_preflight`] does, so the read takes the registry and user rc
+/// an install in this project would, without the preflight's ignored-config
+/// warnings. A no-op once the policy is applied.
+pub(crate) fn ensure_engine_config_policy() {
     if !CONFIG_POLICY_APPLIED.load(std::sync::atomic::Ordering::Acquire) {
         apply_engine_config_policy();
     }
@@ -2643,16 +2866,21 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     // root-level config migrated by `nub pm use nub` is the native surface.
     // `pnpmfile_default_enabled` gates the cwd-default `.pnpmfile` and the
     // `pnpmfile`/`globalPnpmfile` settings; true only in the PnpmOrFresh arm.
-    // The probe is engine-free (plain manifest/lockfile-presence reads): ONE
-    // walk up the tree, ONE `current_dir()` read (see [`resolve_config_surface`]).
+    // The probe is engine-free (plain manifest/lockfile-presence reads), with
+    // ONE `current_dir()` read (see [`resolve_config_surface`]). The package
+    // manager named nearest to the cwd says which project the command acts on
+    // ([`install_root`]), and that project then speaks for itself.
     let cwd = std::env::current_dir().ok();
-    let surface = match target {
-        SessionTarget::Global => ConfigSurface::NubIdentity(cwd.clone().unwrap_or_default()),
-        SessionTarget::Project | SessionTarget::Scratch => cwd
-            .as_deref()
-            .map(resolve_config_surface)
-            .unwrap_or(ConfigSurface::PnpmOrFresh),
+    let mut surface = match (target, cwd.as_deref()) {
+        (SessionTarget::Global, _) => ConfigSurface::NubIdentity(cwd.clone().unwrap_or_default()),
+        (_, Some(cwd)) => resolve_config_surface(cwd),
+        (_, None) => ConfigSurface::PnpmOrFresh,
     };
+    let rule = workspace_rule(&surface, cwd.as_deref().unwrap_or(Path::new("")));
+    let root = cwd.as_deref().and_then(|cwd| rule.find_install_root(cwd));
+    if let Some(root) = root.as_deref().filter(|_| target != SessionTarget::Global) {
+        surface = resolve_config_surface(root);
+    }
     let read_branded_pnpm_config = matches!(surface, ConfigSurface::PnpmOrFresh);
     let pnpm_v11_incumbent = cwd
         .as_deref()
@@ -2705,19 +2933,75 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         _ if pnpm_10_or_older => PeerHoisting::Pnpm10,
         ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => PeerHoisting::Pnpm11,
     };
+    let checkout_settings = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => CheckoutSettings::Set,
+        _ if pnpm_10_or_older => CheckoutSettings::SetAndRegistry,
+        _ => CheckoutSettings::None,
+    };
     let pnpm_version = read_branded_pnpm_config
         .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
         .flatten();
-    let frozen_accepts_local_drift =
-        pnpm_10_or_older || pnpm_version.as_deref().is_some_and(predates_pnpm_11_28_7);
+    let pnpm_predates = |release| {
+        let version = pnpm_version.as_deref();
+        version.is_some_and(|version| predates(version, release))
+    };
+    let frozen_accepts_local_drift = pnpm_10_or_older || pnpm_predates((11, 28, 7));
+    let takes_deprecated_latest = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
+            nub_core::pm::resolve::declared_pm_version(dir, "bun")
+                .is_some_and(|version| predates(&version, (1, 4, 4)))
+        }
+        _ => pnpm_10_or_older || pnpm_predates((11, 28, 0)),
+    };
+    // Nub limits the age by default, so by pnpm's rule a project that set nothing
+    // would get a prerelease of a major that came out today.
+    let tag_stand_in = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => TagStandIn::Npm,
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } | ConfigSurface::NubIdentity(_) => {
+            TagStandIn::Bun
+        }
+        ConfigSurface::NonPnpmCompat { .. } => TagStandIn::Yarn,
+        _ if pnpm_10_or_older || pnpm_predates((11, 28, 3)) => TagStandIn::Pnpm10,
+        ConfigSurface::PnpmOrFresh => TagStandIn::Pnpm,
+    };
+    let pnpm_settings = if pnpm_v11_incumbent {
+        PnpmSettings::Workspace
+    } else if pnpm_predates((10, 5, 0)) {
+        PnpmSettings::Manifest
+    } else if pnpm_predates((10, 5, 1)) {
+        PnpmSettings::ManifestOverrides
+    } else {
+        PnpmSettings::ManifestFirst
+    };
+    let declared_pnpm = pnpm_version.as_deref().and_then(aube_semver::Range::parse);
+    // pnpm 9 turned `linkWorkspacePackages` off by default.
+    let from_9 = aube_semver::Range::parse(">=9.0.0-0").expect("a valid range");
+    let reaches_9 = (declared_pnpm.as_ref()).is_none_or(|pin| pin.intersects(&from_9));
+    let plain_ranges = match read_branded_pnpm_config {
+        true if reaches_9 => PlainRanges::Registry,
+        true => PlainRanges::Projects,
+        false => PlainRanges::Members,
+    };
+    let member_pick = match declared_pnpm_major() {
+        _ if !read_branded_pnpm_config => MemberPick::Member,
+        Some(12..) => MemberPick::Pnpm12,
+        Some(11) => MemberPick::Pnpm11,
+        Some(_) | None => MemberPick::Pnpm10,
+    };
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
     let override_selections: &'static [OverrideSelection] = match &surface {
         ConfigSurface::PnpmOrFresh => pnpm_version
             .as_deref()
             .and_then(override_selections_of)
             .unwrap_or(&OverrideSelection::ALL),
-        ConfigSurface::NubIdentity(_) => &[OverrideSelection::CURRENT],
-        ConfigSurface::NonPnpmCompat { role: "bun", .. } => &[OverrideSelection::BUN],
+        ConfigSurface::NubIdentity(_) => &[OverrideSelection::NUB],
+        ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
+            if bun_scopes_overrides(dir) {
+                &[OverrideSelection::BUN]
+            } else {
+                &[OverrideSelection::BUN_NAMES]
+            }
+        }
         ConfigSurface::NonPnpmCompat { .. } => &[OverrideSelection::NPM],
     };
     let workspace_npmrc = match workspace_npmrc_model(&surface, declared_pnpm_major()) {
@@ -2738,7 +3022,9 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     };
     let bunfig = match &surface {
         ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
-            bun_config::load_bunfig_npmrc_entries(dir)
+            let project = root.as_deref().unwrap_or(dir);
+            let around = rule.enclosing_workspace(project);
+            bun_config::load_bunfig_npmrc_entries(project, dir, around.as_deref())
         }
         _ => bun_config::BunfigNpmrcEntries::default(),
     };
@@ -2755,18 +3041,30 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     // incumbent; under any other surface those Bun-named env vars are another
     // tool's state and must not be read (name-based policy, like `read_yarn_config`).
     let read_bun_config = read_bun_config_for_surface(&surface);
-    // npm save-prefix convention: only under an npm incumbent does a bare-exact
-    // `add pkg@1.2.3` get npm's `^` save-prefix (`"^1.2.3"`). pnpm/bun/nub-identity
-    // preserve the literal bare version — matching each PM's real behavior.
-    let npm_save_prefix_on_bare_exact =
-        matches!(surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
+    let add_convention = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => AddConvention::Npm,
+        ConfigSurface::NonPnpmCompat { .. } => AddConvention::Bun,
+        ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => AddConvention::Pnpm,
+    };
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
+        c.pnpm_settings = pnpm_settings;
+        c.plain_ranges = plain_ranges;
+        c.member_pick = member_pick;
+        c.checks_locked_versions = pnpm_v11_incumbent;
+        c.ci_freezes_preferred_lockfile = pnpm_v11_incumbent;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
+        c.checkout_settings = checkout_settings;
+        c.takes_deprecated_latest = takes_deprecated_latest;
+        c.tag_stand_in = tag_stand_in;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
+        c.pins_github_tag_ids =
+            matches!(&surface, ConfigSurface::NonPnpmCompat { role: "bun", .. });
+        c.declared_pnpm = declared_pnpm;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
+        c.patches_record_path = !pnpm_v11_incumbent;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         c.list_covers_workspace = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
@@ -2775,6 +3073,8 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.override_selections = override_selections;
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
+        c.workspace_membership = rule.membership;
+        c.pnpm_yaml_marks_workspaces = rule.pnpm_yaml;
         c.invocation_dir = cwd.clone();
         // `config.yaml` and `auth.ini` are pnpm-NAMED global files. Read them
         // only for a provable pnpm-v11+ incumbent; unknown majors use the v10
@@ -2803,7 +3103,10 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.synthetic_user_npmrc_entries = bunfig.user;
         c.synthetic_project_npmrc_entries = bunfig.project;
         c.synthetic_npmrc_wins = bunfig_wins;
-        c.npm_save_prefix_on_bare_exact = npm_save_prefix_on_bare_exact;
+        c.add_convention = add_convention;
+        let is_npm = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
+        c.replaces_registry_host = is_npm;
+        c.npm_release_age = is_npm;
         // pnpm's `namedRegistries` alias routing is a pnpm-compat surface, so it
         // engages under the same posture as the pnpm-branded config reads
         // (pnpm incumbent or fresh nub-as-pnpm-drop-in). Distinct EngineContext
@@ -2974,6 +3277,18 @@ fn pnpm_v11_surface(surface: &ConfigSurface, cwd: &Path) -> bool {
         && nub_core::pm::resolve::declared_pm_version(cwd, "pnpm")
             .and_then(|version| parse_major_minor(&version).0)
             .is_some_and(|major| major >= 11)
+}
+
+/// Whether an install of the project at `dir` reads pnpm's own files, for the
+/// commands that start without the engine.
+pub(crate) fn reads_pnpm_files(dir: &Path) -> bool {
+    matches!(resolve_config_surface(dir), ConfigSurface::PnpmOrFresh)
+}
+
+/// Whether an install of the project at `dir` takes settings from `.npmrc`,
+/// which pnpm 11 reads for registries, credentials and the network alone.
+pub(crate) fn reads_npmrc_settings(dir: &Path) -> bool {
+    !pnpm_v11_surface(&resolve_config_surface(dir), dir)
 }
 
 /// Engine-free, single-walk resolution of the project's [`ConfigSurface`]
@@ -3182,13 +3497,14 @@ fn yarn_surface_is_classic(dir: &Path) -> bool {
             return true;
         }
     }
-    // No lockfile signal: fall back to the declared identity. `berry == false`
-    // on a yarn identity (e.g. `packageManager: yarn@1.22.x`) is classic; an
-    // absent/ambiguous identity stays NOT classic (conservative — Berry-leaning).
-    matches!(
-        nub_core::pm::resolve::project_pm_identity(dir),
-        Some(id) if id.name == "yarn" && !id.berry
-    )
+    // No lockfile signal: fall back to what this directory declares. Yarn with a
+    // major below 2 or no usable version (`packageManager: yarn@1.22.x`) is classic;
+    // an absent/ambiguous identity stays NOT classic (conservative — Berry-leaning).
+    // Not the project's pin: that one is looked up by [`install_root`], which asks here.
+    let major = aube_lockfile::declared_version_for(dir, "yarn")
+        .and_then(|version| nub_core::pm::resolve::yarn_range_major(&version));
+    aube_lockfile::declared_package_manager(dir).is_some_and(|it| it.name == "yarn")
+        && major.is_none_or(|major| major < 2)
 }
 
 /// Read up to `max_bytes` from the start of `path` as UTF-8 (lossy). Used for a
@@ -3358,22 +3674,36 @@ fn yarnrc_node_linker(root: &Path) -> Option<String> {
 ///   DOES veto GVS under the profile (per-project + hidden tree, always). A
 ///   higher-precedence CLI/environment values still win over native config;
 ///   incumbent projects keep resolving their own PM config unchanged.
-/// - Fresh-write lockfile format: a TRULY-fresh project (no PM-preference
-///   signal of any kind — `truly_fresh`) writes nub's neutral `nub.lock`
-///   (`defaultLockfileFormat=nub`); every other surface writes `pnpm-lock.yaml`,
-///   keeping a pnpm-incumbent / mixed project drop-in interoperable. A
-///   user-set `defaultLockfileFormat` (env/.npmrc/yaml) still wins on either
-///   path — this is only the embedder-tier default.
+/// - Fresh-write lockfile format ([`fresh_lockfile_format`]). A user-set
+///   `defaultLockfileFormat` (env/.npmrc/yaml) still wins; this is only the
+///   embedder-tier default.
 fn nub_setting_defaults(
     detected: Option<&DetectedLockfile>,
     truly_fresh: bool,
-    cwd: &Path,
+    root: &Path,
     store_locality: VirtualStoreLocality,
 ) -> Vec<(String, String)> {
-    // The incumbent's root when detected, else the cwd — a fresh project
-    // (`detected.is_none()`) is rooted at the cwd.
-    let root = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
-    setting_defaults_for(Some(root), truly_fresh, store_locality)
+    let fresh_format = fresh_lockfile_format(detected.map(|d| d.kind), truly_fresh);
+    setting_defaults_for(Some(root), fresh_format, store_locality)
+}
+
+/// The format of the first lockfile a project gets, by the package manager that
+/// [`resolve_project_identity`] found for it, perhaps in a project around it. A
+/// TRULY-fresh project (no PM-preference signal of any kind) gets Nub's neutral
+/// `nub.lock`; one with only a file named for pnpm gets `pnpm-lock.yaml`.
+///
+/// `nub`, not `aube`: same format, but the value is user-visible — `nub
+/// config` lists it — so the engine's brand must not be the answer to "what
+/// will the first install write". The engine accepts both spellings.
+fn fresh_lockfile_format(kind: Option<LockfileKind>, truly_fresh: bool) -> &'static str {
+    match kind {
+        Some(LockfileKind::Aube) => "nub",
+        Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap) => "npm",
+        Some(LockfileKind::Bun) => "bun",
+        Some(LockfileKind::Yarn | LockfileKind::YarnBerry) => "yarn",
+        None if truly_fresh => "nub",
+        Some(LockfileKind::Pnpm) | None => "pnpm",
+    }
 }
 
 /// [`nub_setting_defaults`] for the project rooted at `project`, or, for a
@@ -3381,13 +3711,9 @@ fn nub_setting_defaults(
 /// defaults every Nub directory gets apply.
 fn setting_defaults_for(
     project: Option<&Path>,
-    truly_fresh: bool,
+    fresh_format: &str,
     store_locality: VirtualStoreLocality,
 ) -> Vec<(String, String)> {
-    // `nub`, not `aube`: same format, but the value is user-visible — `nub
-    // config` lists it — so the engine's brand must not be the answer to "what
-    // will the first install write". The engine accepts both spellings.
-    let fresh_format = if truly_fresh { "nub" } else { "pnpm" };
     // The phantom-adapter disk-materialize list is no longer hand-curated: the
     // dynamic per-version scanner (`dynamic_phantom` → `phantom_closure`, on by
     // default) detects undeclared-import phantoms per content-fingerprint and
@@ -4090,6 +4416,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bun_scopes_overrides_unless_an_exact_pin_and_the_lockfile_are_older() {
+        let flat = r#"{"lockfileVersion": 1, "overrides": {"a": "1", "b@^1": "2"},}"#;
+        let grouped = r#"{"lockfileVersion": 1, "overrides": {"a": {"b": "1"}}}"#;
+        let version_2 = r#"{"lockfileVersion": 2}"#;
+        for (pin, lockfile, scoped) in [
+            ("bun@1.3.14", None, false),
+            ("bun@1.3.14", Some(flat), false),
+            ("bun@1.3.14", Some(grouped), true),
+            ("bun@1.3.14", Some(version_2), true),
+            ("bun@1.4.0", Some(flat), true),
+            ("bun@1.3", None, true),
+            ("bun", None, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = format!(r#"{{"packageManager": "{pin}"}}"#);
+            std::fs::write(dir.path().join("package.json"), manifest).unwrap();
+            if let Some(lockfile) = lockfile {
+                std::fs::write(dir.path().join("bun.lock"), lockfile).unwrap();
+            }
+            let read = bun_scopes_overrides(dir.path());
+            assert_eq!(read, scoped, "{pin} with {lockfile:?}");
+        }
+    }
+
     fn get<'a>(defaults: &'a [(String, String)], key: &str) -> Option<&'a str> {
         defaults
             .iter()
@@ -4734,6 +5085,33 @@ mod tests {
         assert_eq!(declared_pnpm_major_in(&member), Some(11));
     }
 
+    /// pnpm 11 and later save build approvals in a `pnpm-workspace.yaml`, which a project
+    /// that its workspace doesn't list then has beside its lockfile.
+    #[test]
+    fn a_yaml_for_approvals_leaves_a_project_its_workspaces_pnpm() {
+        register_incumbent_probe();
+        let approvals = "allowBuilds: { leaf: true }\n";
+        for (manifest, yaml, major) in [
+            ("{}", approvals, Some(12)),
+            ("{}", "packages: [sub]\n", None),
+            (r#"{"packageManager":"pnpm@11.29.1"}"#, approvals, Some(11)),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let x = root.path().join("x");
+            std::fs::create_dir(&x).unwrap();
+            for (file, text) in [
+                ("package.json", r#"{"packageManager":"pnpm@12.30.1"}"#),
+                ("pnpm-workspace.yaml", "packages: [packages/*]\n"),
+                ("x/package.json", manifest),
+                ("x/pnpm-workspace.yaml", yaml),
+                ("x/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            ] {
+                std::fs::write(root.path().join(file), text).unwrap();
+            }
+            assert_eq!(declared_pnpm_major_in(&x), major, "{manifest} {yaml}");
+        }
+    }
+
     #[test]
     fn setting_defaults_pick_the_layout_from_the_lockfile_kind() {
         let dir = tempfile::tempdir().unwrap();
@@ -4986,57 +5364,41 @@ mod tests {
     }
 
     #[test]
-    fn fresh_write_format_flips_with_truly_fresh() {
-        let dir = tempfile::tempdir().unwrap();
-        // A truly-fresh project writes nub's neutral `nub.lock`
-        // (`defaultLockfileFormat=nub`); every other surface keeps the
-        // pnpm-lock fresh-write default for drop-in interop. The value is
-        // spelled `nub`, not the engine's `aube`, because `nub config` lists
-        // it — both spellings select the same format.
-        assert_eq!(
-            get(
-                &nub_setting_defaults(None, true, dir.path(), VirtualStoreLocality::Default),
-                "defaultLockfileFormat"
-            ),
-            Some("nub"),
-            "truly-fresh must write nub's nub.lock"
-        );
-        assert_eq!(
-            get(
-                &nub_setting_defaults(None, false, dir.path(), VirtualStoreLocality::Default),
-                "defaultLockfileFormat"
-            ),
-            Some("pnpm"),
-            "a project with a pnpm signal keeps the pnpm-lock fresh-write default"
-        );
-        let pnpm = DetectedLockfile {
-            kind: LockfileKind::Pnpm,
-            dir: dir.path().to_path_buf(),
-            fresh: false,
-        };
-        assert_eq!(
-            get(
-                &nub_setting_defaults(
-                    Some(&pnpm),
-                    false,
-                    dir.path(),
-                    VirtualStoreLocality::Default
-                ),
-                "defaultLockfileFormat"
-            ),
-            Some("pnpm"),
-            "an incumbent lockfile is never the truly-fresh path"
-        );
+    fn a_first_lockfile_is_the_projects_package_managers_own() {
+        // Spelled `nub`, not the engine's `aube`, because `nub config` lists it.
+        for (detected, truly_fresh, expected) in [
+            (None, true, "nub"),
+            (None, false, "pnpm"),
+            (Some(LockfileKind::Pnpm), false, "pnpm"),
+            (Some(LockfileKind::Aube), false, "nub"),
+            (Some(LockfileKind::Npm), false, "npm"),
+            (Some(LockfileKind::Bun), false, "bun"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = detected.map(|kind| DetectedLockfile {
+                kind,
+                dir: dir.path().to_path_buf(),
+                fresh: true,
+            });
+            let defaults = nub_setting_defaults(
+                project.as_ref(),
+                truly_fresh,
+                dir.path(),
+                VirtualStoreLocality::Default,
+            );
+            assert_eq!(
+                get(&defaults, "defaultLockfileFormat"),
+                Some(expected),
+                "{detected:?}"
+            );
+        }
     }
 
     #[test]
     fn setting_defaults_always_carry_the_nub_identity_settings() {
         // Every engine command gets the `.store` store/state location and the
-        // nub-namespaced global dirs regardless of detection; the non-truly-
-        // fresh surfaces also get the pnpm lockfile fresh-write default (the
-        // truly-fresh `nub`/`nub.lock` flip is covered separately). (These
-        // ride the engine's
-        // embedder-defaults tier, so any user source overrides them —
+        // nub-namespaced global dirs regardless of detection. (These ride the
+        // engine's embedder-defaults tier, so any user source overrides them —
         // precedence is covered by the engine's own tests and the
         // install_engine integration tests.)
         for detected in [None, Some(LockfileKind::Npm), Some(LockfileKind::Pnpm)] {
@@ -5046,17 +5408,12 @@ mod tests {
                 dir: dir.path().to_path_buf(),
                 fresh: false,
             });
-            // `truly_fresh = false` here: this exercises the
-            // identity-settings invariants for the non-truly-fresh surfaces
-            // (the truly-fresh lockfile-format flip is covered separately in
-            // `fresh_write_format_flips_with_truly_fresh`).
             let defaults = nub_setting_defaults(
                 detected.as_ref(),
                 false,
                 dir.path(),
                 VirtualStoreLocality::Default,
             );
-            assert_eq!(get(&defaults, "defaultLockfileFormat"), Some("pnpm"));
             assert_eq!(
                 get(&defaults, "minimumReleaseAge"),
                 Some("1440"),
@@ -5950,8 +6307,13 @@ mod tests {
         dir
     }
 
-    fn root_manifest(root: &Path) -> aube_manifest::PackageJson {
-        aube_manifest::PackageJson::from_path(&root.join("package.json")).unwrap()
+    /// What the preflight finds in `root` for npm, which reads `overrides`.
+    fn catalog_specifier_in(root: &Path) -> Option<String> {
+        let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json")).unwrap();
+        let tagged = config_scope::gather_tagged_overrides(&manifest);
+        let (overrides, _) =
+            config_scope::scope_overrides(config_scope::Role::Npm, Some(11), None, &tagged);
+        first_catalog_specifier(&manifest, &overrides, root)
     }
 
     #[test]
@@ -5960,7 +6322,7 @@ mod tests {
         // in the root's dependencies is found.
         let d = workspace(&[("package.json", r#"{"dependencies":{"debug":"catalog:"}}"#)]);
         assert_eq!(
-            first_catalog_specifier(&root_manifest(d.path()), d.path()),
+            catalog_specifier_in(d.path()),
             Some("debug: catalog:".to_string())
         );
 
@@ -5973,8 +6335,7 @@ mod tests {
                 r#"{"name":"pkg-a","dependencies":{"debug":"catalog:"}}"#,
             ),
         ]);
-        let hit = first_catalog_specifier(&root_manifest(d.path()), d.path())
-            .expect("member catalog: must be found");
+        let hit = catalog_specifier_in(d.path()).expect("member catalog: must be found");
         assert!(
             hit.contains("pkg-a") && hit.contains("debug: catalog:"),
             "member hit should name the member and the spec: {hit}"
@@ -5985,12 +6346,18 @@ mod tests {
             "package.json",
             r#"{"name":"root","overrides":{"left-pad":"catalog:"}}"#,
         )]);
-        let hit = first_catalog_specifier(&root_manifest(d.path()), d.path())
-            .expect("override catalog: value must be found");
+        let hit = catalog_specifier_in(d.path()).expect("override catalog: value must be found");
         assert!(
             hit.contains("override") && hit.contains("left-pad") && hit.contains("catalog:"),
             "override hit should name the key and the spec: {hit}"
         );
+
+        // npm reads no `pnpm.overrides`.
+        let d = workspace(&[(
+            "package.json",
+            r#"{"name":"root","pnpm":{"overrides":{"left-pad":"catalog:"}}}"#,
+        )]);
+        assert_eq!(catalog_specifier_in(d.path()), None);
 
         // Exclusion: peerDependencies are NOT seeded with catalog refs by the
         // resolver, so a `catalog:` peer must NOT trip the preflight (matches
@@ -6000,7 +6367,7 @@ mod tests {
             r#"{"peerDependencies":{"react":"catalog:"}}"#,
         )]);
         assert_eq!(
-            first_catalog_specifier(&root_manifest(d.path()), d.path()),
+            catalog_specifier_in(d.path()),
             None,
             "a catalog: in peerDependencies must not trip the preflight"
         );
@@ -6024,7 +6391,7 @@ mod tests {
                 r#"{"name":"pkg-a","dependencies":{"debug":"catalog:"}}"#,
             ),
         ]);
-        let spec = first_catalog_specifier(&root_manifest(d.path()), d.path()).unwrap();
+        let spec = catalog_specifier_in(d.path()).unwrap();
         let err = catalog_unsupported_error(Role::Npm, &spec).to_string();
         assert!(err.contains("npm"), "error must name the npm role: {err}");
         assert!(
@@ -6036,7 +6403,7 @@ mod tests {
             "package.json",
             r#"{"name":"root","packageManager":"npm@10.0.0","overrides":{"left-pad":"catalog:"}}"#,
         )]);
-        let spec = first_catalog_specifier(&root_manifest(d.path()), d.path()).unwrap();
+        let spec = catalog_specifier_in(d.path()).unwrap();
         let err = catalog_unsupported_error(Role::Npm, &spec).to_string();
         assert!(err.contains("npm") && err.contains("left-pad"), "{err}");
     }
@@ -6083,9 +6450,8 @@ mod tests {
             "package.json",
             r#"{"name":"root","packageManager":"bun@1.2.3","workspaces":{"packages":["pkgs/*"],"catalog":{"is-odd":"3.0.1"}},"dependencies":{"is-odd":"catalog:"}}"#,
         )]);
-        let m = root_manifest(d.path());
         // The specifier is present...
-        assert!(first_catalog_specifier(&m, d.path()).is_some());
+        assert!(catalog_specifier_in(d.path()).is_some());
         // ...but a catalog-honoring bun does not refuse it.
         assert!(role_honors_catalog(Role::Bun, Some(1), Some(2)));
 
@@ -6134,8 +6500,7 @@ mod tests {
             "package.json",
             r#"{"name":"root","packageManager":"yarn@4.10.0","dependencies":{"is-odd":"catalog:"}}"#,
         )]);
-        let m = root_manifest(d.path());
-        assert!(first_catalog_specifier(&m, d.path()).is_some());
+        assert!(catalog_specifier_in(d.path()).is_some());
         assert!(role_honors_catalog(Role::Yarn, Some(4), Some(10)));
     }
 
@@ -6189,7 +6554,7 @@ mod tests {
              environment every build tool inherits. Both mistakes are invisible off Windows."
         );
         assert!(
-            spec.restore_env_casing,
+            spec.busybox,
             "busybox-w32 up-cases environment names, so `$npm_package_name` in a lifecycle \
              body expands to nothing unless the spawn re-binds the lowercase names"
         );

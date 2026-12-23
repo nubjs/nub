@@ -19,16 +19,13 @@
 //!   and the `npm_lifecycle_event` re-entry guard stops the inner `node`s a
 //!   running script spawns from re-checking (matching npm/pnpm).
 //!
-//! Policy lives in the neutral `.npmrc` key `verify-deps-before-run` (with the
-//! `NUB_VERIFY_DEPS` env override); nub's default is `warn`. That is a
-//! deliberate divergence from the vendored engine's (and pnpm 11's) `install`
+//! Policy lives in a pnpm project's YAML files (`verifyDepsBeforeRun`) and in
+//! the neutral `.npmrc` key `verify-deps-before-run`, with the `NUB_VERIFY_DEPS`
+//! env override (see `resolve_policy` for the order); nub's default is `warn`.
+//! That is a deliberate divergence from the vendored engine's (and pnpm 11's) `install`
 //! default, wired through nub's OWN resolution so the engine's default is
 //! untouched: running an install the user never asked for reshapes a tree
 //! another package manager may own. `install` is honored when set explicitly.
-//! Under a pnpm-**11+** incumbent the key lives SOLELY in
-//! `pnpm-workspace.yaml` — v11 dropped `.npmrc` support for it entirely — so
-//! `resolve_policy` reads whichever home the detected incumbent major actually
-//! uses (see its doc).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -101,6 +98,8 @@ pub(crate) fn gate_with_members(cwd: &Path, members: &[Project], compat_mode: bo
     // No manifest here or above → nothing to verify (a bare `nub foo.ts` in a
     // non-project dir stays on the fast path).
     let project = nub_core::workspace::detect::detect_project(cwd)?;
+    let policy = resolve_policy(&project);
+    let project = with_install_root(project);
 
     // Static phantom-dependency nudge — warn-only, and independent of the
     // staleness policy below (a project can want phantom warnings without the
@@ -108,7 +107,6 @@ pub(crate) fn gate_with_members(cwd: &Path, members: &[Project], compat_mode: bo
     // once-per-command guards. It never aborts the run.
     crate::phantom_scan::scan_and_warn(&project);
 
-    let policy = resolve_policy(&project);
     if policy == Policy::Off {
         return None;
     }
@@ -211,15 +209,11 @@ pub(crate) fn gate_if_installing(cwd: &Path, compat_mode: bool) -> Option<i32> {
 /// read below the snapshot branch would rank the variable BELOW a project
 /// `nub.jsonc`, which is the precedence inversion this consolidation removes.
 ///
-/// The incumbent's home is per-major (mirrors the pnpm-version-aware routing
-/// `pm_engine::store_config_family` already established for scalar config, per
-/// AGENTS.md's "Compat targets are PER-MAJOR-VERSION" position): a pnpm-**11+**
-/// incumbent reads `verifyDepsBeforeRun` SOLELY from `pnpm-workspace.yaml` (v11
-/// dropped `.npmrc` support for this key entirely, so a stale `.npmrc` leftover
-/// from a pre-v11 migration must never shadow the yaml value); pnpm ≤10, the
-/// unknown-pnpm-version default, and every non-pnpm incumbent keep reading the
-/// neutral project `.npmrc` — unchanged from before this key was yaml-aware.
+/// A pnpm project's YAML files come first, then the neutral `.npmrc`. pnpm 11
+/// dropped `.npmrc` for this key, so there a line left over from an older pnpm
+/// counts for nothing.
 fn resolve_policy(project: &Project) -> Policy {
+    use crate::pm_engine::unsupported_config::{npmrc_scalar_value, pnpm_yaml_setting};
     use crate::project_config::{ConfigKey, ConfigSourceKind};
 
     if let Some(config) = crate::project_config::effective_config()
@@ -229,22 +223,15 @@ fn resolve_policy(project: &Project) -> Policy {
     {
         return project_config_policy(value);
     }
-    let workspace_root = project.workspace_root.as_deref().unwrap_or(&project.root);
-    if let PnpmIncumbency::Major(major) = pnpm_incumbency(workspace_root)
-        && major >= 11
+    if let Some(policy) = pnpm_yaml_setting(&project.root, "verifyDepsBeforeRun")
+        .and_then(|value| parse_policy_value(&value))
     {
-        return workspace_yaml_policy(workspace_root).unwrap_or(Policy::Warn);
+        return policy;
     }
-    if let Some(p) = crate::pm_engine::unsupported_config::npmrc_scalar_value(
-        &project.root,
-        "verify-deps-before-run",
-        true,
-    )
-    .and_then(|v| parse_policy(&v))
-    {
-        return p;
-    }
-    Policy::Warn
+    npmrc_scalar_value(&project.root, "verify-deps-before-run", true)
+        .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
+        .and_then(|value| parse_policy(&value))
+        .unwrap_or(Policy::Warn)
 }
 
 /// Total, and infallible by construction: every layer that can reach the
@@ -260,55 +247,6 @@ fn project_config_policy(value: &crate::project_config::VerifyDeps) -> Policy {
         VerifyDeps::Enabled(true) | VerifyDeps::Warn => Policy::Warn,
         VerifyDeps::Install => Policy::Install,
     }
-}
-
-/// pnpm incumbency + declared major at `workspace_root`, gating whether
-/// `pnpm-workspace.yaml` may be read at all (the brand-boundary rule: a
-/// pnpm-named file is never read unless pnpm is genuinely the incumbent —
-/// AGENTS.md "pnpm-NAMED files ... NEVER read unless pnpm is the incumbent
-/// PM"). Reuses the same declared-then-lockfile identity resolution
-/// (`pm_engine::config_scope::role_of`) and the name-gated major extraction
-/// `pm_engine::store_config_family::project_scalar_home` already use for this
-/// exact per-major config-home question, rather than re-deriving it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PnpmIncumbency {
-    /// Not pnpm (or unresolved) — `pnpm-workspace.yaml` must never be read.
-    NotPnpm,
-    /// pnpm is incumbent but no pin names a major — falls back to the
-    /// `.npmrc` default (the dominant, safest target for an unpinned
-    /// v9/v10-era project).
-    UnknownVersion,
-    Major(u64),
-}
-
-fn pnpm_incumbency(workspace_root: &Path) -> PnpmIncumbency {
-    let declared = nub_core::pm::resolve::declared_pm_raw(workspace_root);
-    let kind = aube_lockfile::detect_existing_lockfile_kind(workspace_root);
-    let role =
-        crate::pm_engine::config_scope::role_of(declared.as_ref().map(|(n, _)| n.as_str()), kind);
-    if role != Some(crate::pm_engine::config_scope::Role::Pnpm) {
-        return PnpmIncumbency::NotPnpm;
-    }
-    // Only the version declared FOR pnpm counts — `role_of` maps an
-    // unrecognized declared tool through the lockfile fallback too, and that
-    // tool's version string is not a pnpm major.
-    let major = nub_core::pm::resolve::declared_pm_version(workspace_root, "pnpm")
-        .and_then(|v| crate::pm_engine::parse_major_minor(&v).0);
-    match major {
-        Some(m) => PnpmIncumbency::Major(m),
-        None => PnpmIncumbency::UnknownVersion,
-    }
-}
-
-/// The `verifyDepsBeforeRun` value from `<workspace_root>/pnpm-workspace.yaml`.
-/// `None` on a missing file, unparseable yaml, or an absent/unrecognized key —
-/// callers fall through to the `warn` default, never to `.npmrc` (a real
-/// pnpm-11 incumbent doesn't read `.npmrc` for this key either).
-fn workspace_yaml_policy(workspace_root: &Path) -> Option<Policy> {
-    let yaml = crate::pm_engine::use_nub::read_workspace_yaml(workspace_root)
-        .ok()
-        .flatten()?;
-    yaml.get("verifyDepsBeforeRun").and_then(parse_policy_value)
 }
 
 /// Map a pnpm-mirroring surface's textual value (`.npmrc`, and the strings in
@@ -365,11 +303,6 @@ fn parse_policy_value(value: &serde_json::Value) -> Option<Policy> {
 /// at all, and aborting a run that works today would be a regression. Returns
 /// the failure's exit code, which the `install` policy turns into an abort.
 fn repair_engine_mismatch(project: &Project, policy: Policy) -> Option<i32> {
-    // The install root, derived from the `project` the gate already walked —
-    // NOT a fresh `install_engine::anchor()` call, which would re-run
-    // `detect_project` (a whole manifest-tree walk, and a cache miss when the
-    // run is invoked from a subdir) on every run of a nub project. Same value
-    // `anchor()` computes (`workspace_root.unwrap_or(root)`), zero extra I/O.
     let anchor = install_root(project);
     // Anchored at the install root, matching how the installer resolved the
     // Node it built against (`pm_engine::apply_lifecycle_augmentation`). Only a
@@ -408,8 +341,21 @@ fn repair_engine_mismatch(project: &Project, policy: Policy) -> Option<i32> {
     Some(code)
 }
 
-/// The install root for `project`: the workspace root, else the project root —
-/// what `install_engine::anchor()` computes, from the walk the gate already did.
+/// `project` with the root its install acts on for its workspace root: the tree the
+/// gate judges, and reinstalls, is the one there. That is the project itself where the
+/// workspace doesn't list it. Asked only inside a workspace, so a run outside one pays
+/// for no second walk.
+fn with_install_root(mut project: Project) -> Project {
+    let inside = |workspace: &std::path::PathBuf| *workspace != project.root;
+    if project.workspace_root.as_ref().is_some_and(inside)
+        && let Some(root) = crate::pm_engine::install_root(&project.root)
+    {
+        project.workspace_root = Some(root);
+    }
+    project
+}
+
+/// The install root for `project`, from [`with_install_root`].
 fn install_root(project: &Project) -> std::path::PathBuf {
     project
         .workspace_root
@@ -606,9 +552,8 @@ fn override_pinned_names(project: &Project) -> HashSet<String> {
         .workspace_root
         .as_deref()
         .filter(|ws| *ws != project.root.as_path())
-        .and_then(|ws| std::fs::read_to_string(ws.join("package.json")).ok())
-        .and_then(|text| {
-            serde_json::from_str::<serde_json::Value>(nub_core::strip_utf8_bom(&text)).ok()
+        .and_then(|ws| {
+            nub_core::package_json::load::<serde_json::Value>(ws.join("package.json")).ok()
         });
     // `pnpm.overrides` is a pnpm-BRANDED field, so it is honored only when pnpm
     // is genuinely the incumbent (AGENTS.md's pnpm-named gate). The free presence
@@ -623,8 +568,7 @@ fn override_pinned_names(project: &Project) -> HashSet<String> {
             }
         }
         if let Some(obj) = pnpm_overrides(manifest)
-            && *pnpm_honored
-                .get_or_insert_with(|| pnpm_incumbency(anchor) != PnpmIncumbency::NotPnpm)
+            && *pnpm_honored.get_or_insert_with(|| crate::pm_engine::reads_pnpm_files(anchor))
         {
             collect_override_names(obj, &mut names);
         }
@@ -700,9 +644,8 @@ fn resolve_installed_manifest(start: &Path, name: &str) -> Option<InstalledPkg> 
     while let Some(d) = dir {
         let candidate = d.join("node_modules").join(name).join("package.json");
         if candidate.is_file() {
-            let version = std::fs::read_to_string(&candidate)
+            let version = nub_core::package_json::load::<serde_json::Value>(&candidate)
                 .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|j| j.get("version").and_then(|v| v.as_str()).map(String::from));
             return Some(InstalledPkg { version });
         }

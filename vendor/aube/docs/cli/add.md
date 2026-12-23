@@ -17,6 +17,9 @@ Add a dependency
 
   Installs into the aube/pnpm global directory and links its binaries into the global bin directory. Mirrors `pnpm add -g`.
 - **`-O --save-optional`** — Add as optional dependency.
+- **`-P --save-prod`** — Add to `dependencies`.
+
+  That is where a new package goes anyway. A dependency the project already has stays in its section unless a flag names another one, so this moves one there from `devDependencies` or `optionalDependencies`.
 - **`--allow-build=<PKG>`** — Pre-approve a dependency's lifecycle scripts as part of the add.
 
   Writes `allowBuilds: { <pkg>: true }` into the workspace yaml (or `package.json#aube.allowBuilds`) before the install runs, so the named package's `preinstall` / `install` / `postinstall` scripts execute on this invocation. Repeatable — pass the flag once per package. Mirrors `pnpm add --allow-build=<pkg>`.
@@ -50,14 +53,14 @@ Add a dependency
   Forces the manifest specifier into a registry-style spec (`^<version>`) for this invocation, even when `linkWorkspacePackages` matched a local sibling. The install pipeline still prefers the local workspace copy at resolve time — this flag only controls what's written to `package.json`. Mirrors `pnpm add --no-save-workspace-protocol`.
 - **`--save-catalog`** — Save the new dependency into the workspace's default catalog.
 
-  Writes `catalog:` into `package.json` and seeds/upserts the resolved range under `catalog:` in the workspace yaml. Mirrors `pnpm add --save-catalog`.
+  `package.json` gets `catalog:`, and a package the catalog doesn't list yet gets an entry with the range. An entry that has the package in another range stays, and the range goes to `package.json`. Mirrors `pnpm add --save-catalog`.
 
-  Workspace and aliased specs (`workspace:*`, `npm:`, `jsr:`) are never catalogized — the manifest gets the original spec and the catalog yaml is left alone. If the package is already in the target catalog, the existing entry is preserved (never overwritten); the manifest then gets `catalog:` only when the existing entry is compatible with the user's range.
+  Packages of the workspace and paths stay out of catalogs.
 
-  Conflicts with `--no-save`: catalog mutations write to the workspace yaml, which the `--no-save` restore path doesn't snapshot — combining the two would silently leave an orphaned catalog entry behind.
+  Conflicts with `--no-save`.
 - **`--save-catalog-name <NAME>`** — Save the new dependency into a *named* catalog.
 
-  Writes the entry to `catalogs.<name>` in the workspace yaml and `catalog:<name>` into `package.json`. Same workspace/alias exclusions and `--no-save` conflict as `--save-catalog`. Mirrors `pnpm add --save-catalog-name=<name>`.
+  Like `--save-catalog`, for the catalog `catalogs.<name>`: `package.json` gets `catalog:<name>`. Mirrors `pnpm add --save-catalog-name=<name>`.
 - **`--save-peer`** — Add as a peer dependency (written to `peerDependencies` in package.json).
 
   By convention you usually pair this with `--save-dev` so the peer is also installed for local development; that's what pnpm does.

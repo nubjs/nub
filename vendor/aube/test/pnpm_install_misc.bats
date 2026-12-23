@@ -128,7 +128,7 @@ JSON
 	assert_file_exists project/node_modules/is-odd/index.js
 }
 
-@test "aube add: saves the dependency spec verbatim (no rewriting tilde to caret)" {
+@test "aube add: keeps the operator of the range (no rewriting tilde to caret)" {
 	# Ported from pnpm/test/install/misc.ts:150 ('install save new dep with
 	# the specified spec'). is-positive@~3.1.0 substituted with is-odd@~3.0.0.
 	cat >package.json <<'JSON'
@@ -142,7 +142,7 @@ JSON
 	assert_success
 
 	run cat package.json
-	assert_output --partial '"is-odd": "~3.0.0"'
+	assert_output --partial '"is-odd": "~3.0.1"'
 	refute_output --partial '"is-odd": "^'
 }
 
@@ -294,8 +294,7 @@ JSON
 	# 100+-package real-world workspace; we use the minimal shape that
 	# reproduces the cycle (two workspace packages peer-depending on each
 	# other) to keep the test hermetic. The regression guard is the
-	# resolver actually terminating — bounded by the fixed-point loop in
-	# aube-resolver/src/peer_context.rs (bounded by graph size).
+	# resolver actually terminating.
 	mkdir -p packages/a packages/b
 	cat >pnpm-workspace.yaml <<'YAML'
 packages:

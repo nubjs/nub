@@ -21,7 +21,7 @@ Install all dependencies
   Leaves everything else pinned at its locked version. Unchanged specs keep their existing version and integrity hash; only drifted entries (and any new transitives they pull in) get re-resolved.
 - **`--force`** — Force reinstall, ignoring lockfile/state freshness.
 
-  Bypasses the `node_modules/.aube-state` freshness check and re-resolves the lockfile even when nothing has drifted. Mirrors pnpm's `install --force`.
+  Bypasses the `node_modules/.aube-state` freshness check and resolves again even when nothing has drifted, keeping the versions the lockfile has. Mirrors pnpm's `install --force`.
 - **`--global-pnpmfile <PATH>`** — Add a global pnpmfile that runs before the local one.
 
   Mirrors pnpm's `--global-pnpmfile <path>`. Relative paths resolve against the project root. The global hook runs first and the local hook (if any) runs second, so local mutations win on conflicts — matching pnpm's composition order.

@@ -53,9 +53,12 @@ mod classic;
 
 use crate::{Error, LockfileGraph};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
 
+pub(crate) use berry::render_berry;
 pub use berry::write_berry;
+pub(crate) use classic::render_classic;
 pub use classic::write_classic;
 
 /// Parse a yarn.lock file into a LockfileGraph, dispatching between
@@ -64,11 +67,19 @@ pub use classic::write_classic;
 /// The manifest is needed to identify direct dependencies (yarn.lock has
 /// no notion of direct vs transitive).
 pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<LockfileGraph, Error> {
-    let content = crate::read_lockfile(path)?;
-    if is_berry(&content) {
-        berry::parse_berry_str(path, &content, manifest)
+    parse_str(path, &crate::read_lockfile(path)?, manifest)
+}
+
+/// Parse `content`, which `path` names in errors.
+pub(crate) fn parse_str(
+    path: &Path,
+    content: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<LockfileGraph, Error> {
+    if is_berry(content) {
+        berry::parse_berry_str(path, content, manifest)
     } else {
-        classic::parse_classic_str(path, &content, manifest)
+        classic::parse_classic_str(path, content, manifest)
     }
 }
 
@@ -118,49 +129,43 @@ pub fn is_berry_path(path: &Path) -> bool {
         .any(|(i, w)| w == needle && (i == 0 || buf[i - 1] == b'\n'))
 }
 
-/// Expand the root manifest's `workspaces` globs against the on-disk
-/// tree, returning each member's project-relative directory (POSIX
-/// `/`-separated, the importer-key form) that contains a `package.json`.
-/// Mirrors npm/yarn workspace globbing: a `packages/*` pattern matches
-/// direct child directories; an explicit `packages/app` matches that one
-/// directory. Shared by both the classic and berry readers to reconstruct
-/// member importers from disk (a berry yarn.lock records members but merges
-/// their dep types; classic records no member structure at all).
-pub(super) fn discover_workspace_members(project_dir: &Path, patterns: &[String]) -> Vec<String> {
-    let mut members: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for pattern in patterns {
-        // Negation patterns (`!packages/excluded`) and the root itself
-        // aren't member sources here.
-        if pattern.starts_with('!') || pattern == "." {
-            continue;
-        }
-        let glob_pat = project_dir.join(pattern);
-        let Some(glob_str) = glob_pat.to_str() else {
-            continue;
+/// The importer keys of the workspace's members on disk. `patterns` are yarn's, of
+/// `package.json`; without them another package manager's list counts, since `import`
+/// reads a lockfile the project has left behind. Neither format records which projects
+/// depend on what: classic holds no member at all, and Berry merges a member's
+/// `dependencies` and `devDependencies`.
+pub(super) fn discover_workspace_members(
+    project_dir: &Path,
+    patterns: Option<Vec<String>>,
+) -> Vec<String> {
+    let found = match patterns {
+        Some(yarn) => aube_workspace::packages_matching(project_dir, &yarn, Default::default()),
+        None => aube_workspace::find_workspace_packages(project_dir),
+    };
+    let found = found.unwrap_or_default();
+    let keys = found
+        .iter()
+        .map(|dir| aube_workspace::relative_key(dir, project_dir));
+    keys.filter(|key| !key.is_empty()).collect()
+}
+
+/// The packages a `yarn.lock` has entries for: one for a registry version, whatever
+/// its peers, and one for each source.
+fn canonical_packages<'g>(
+    path: &Path,
+    graph: &'g LockfileGraph,
+    kind: crate::LockfileKind,
+) -> Result<BTreeMap<String, &'g crate::LockedPackage>, Error> {
+    let mut canonical = BTreeMap::new();
+    for (dep_path, pkg) in &graph.packages {
+        let key = match pkg.local_source {
+            Some(_) => crate::npm::canonical_key_from_dep_path(dep_path),
+            None => pkg.spec_key(),
         };
-        let Ok(paths) = glob::glob(glob_str) else {
-            continue;
-        };
-        for entry in paths.flatten() {
-            if !entry.is_dir() || !entry.join("package.json").is_file() {
-                continue;
-            }
-            let Ok(rel) = entry.strip_prefix(project_dir) else {
-                continue;
-            };
-            // Importer keys are POSIX-relative (`packages/app`), never
-            // the host's `\`-separated form.
-            let rel_posix = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            if !rel_posix.is_empty() {
-                members.insert(rel_posix);
-            }
-        }
+        canonical.entry(key).or_insert(pkg);
     }
-    members.into_iter().collect()
+    crate::npm::check_edges(path, graph, kind, &canonical)?;
+    Ok(canonical)
 }
 
 /// The range `yarn.lock` lists for one that the manifest in `dir` declares, by the
@@ -183,17 +188,17 @@ pub fn classic_range<'a>(range: &'a str, dir: &str, root: &Path) -> Cow<'a, str>
     Cow::Owned(format!("{protocol}{dot}{relative}"))
 }
 
+/// Whether `version` is what Yarn writes for a folder it links to, whose own
+/// version it leaves out: `0.0.0` in a v1 lockfile, `0.0.0-use.local` in Berry's.
+pub(super) fn stands_in_for_a_version(source: Option<&crate::LocalSource>, version: &str) -> bool {
+    use crate::LocalSource::{Link, Portal};
+    matches!(source, Some(Link(_) | Portal(_))) && matches!(version, "0.0.0" | "0.0.0-use.local")
+}
+
 /// The package standing for a workspace that a published package depends on.
 /// It carries no version of its own: the tree links to the folder.
 pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPackage {
-    let source = crate::LocalSource::Link(dir.to_path_buf());
-    crate::LockedPackage {
-        name: name.to_string(),
-        version: "0.0.0".to_string(),
-        dep_path: source.dep_path(name),
-        local_source: Some(source),
-        ..Default::default()
-    }
+    crate::LockedPackage::without_version(name, crate::LocalSource::Link(dir.to_path_buf()))
 }
 
 /// A project's own required peers that none of its sections declares, linked
@@ -291,6 +296,7 @@ fn is_path(range: &str) -> bool {
     ["file:", "link:", "portal:"]
         .iter()
         .any(|protocol| range.starts_with(protocol))
+        || aube_util::pkg::is_path_spec(range)
 }
 
 /// Every package the importers' declared dependencies reach, through any

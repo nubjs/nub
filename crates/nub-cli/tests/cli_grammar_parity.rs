@@ -31,9 +31,8 @@
 //! A runtime failure (no lockfile, bin-not-found → exit 127) is NOT a parse
 //! reject and does not fail a row; only the clap reject markers do.
 //!
-//! KNOWN-STILL-BROKEN rows (forms pnpm documents but nub rejects today) live in
-//! `#[ignore]`d tests below, each naming its follow-up, so the gap is
-//! documented-not-silently-missing.
+//! A form pnpm documents but nub rejects goes in an `#[ignore]`d test that names
+//! its follow-up, so the gap is documented-not-silently-missing.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -208,14 +207,8 @@ fn install_family_grammar_accepts_documented_forms() {
                 &["install", "express", "--no-save-types"],
                 "pnpm --no-save-types",
             ),
-            (
-                &["install", "express", "-p"],
-                "pnpm -p / --save-prod (add default)",
-            ),
-            (
-                &["install", "express", "--save-prod"],
-                "pnpm --save-prod (add default)",
-            ),
+            (&["install", "express", "-p"], "pnpm -p / --save-prod"),
+            (&["install", "express", "--save-prod"], "pnpm --save-prod"),
             (
                 &["install", "express", "-P"],
                 "pnpm -P on an add (save to deps, default)",
@@ -436,6 +429,8 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "-O"], "pnpm -O / --save-optional"),
             (&["add", "foo", "--save-optional"], "pnpm --save-optional"),
             (&["add", "foo", "--save-peer"], "pnpm --save-peer"),
+            (&["add", "foo", "-P"], "pnpm -P / --save-prod"),
+            (&["add", "foo", "--save-prod"], "pnpm --save-prod"),
             (&["add", "foo", "--save-types"], "pnpm --save-types"),
             (&["add", "foo", "--no-save-types"], "pnpm --no-save-types"),
             (&["add", "foo", "--no-save"], "pnpm --no-save"),
@@ -460,6 +455,11 @@ fn engine_add_grammar_accepts_documented_forms() {
             (
                 &["add", "foo", "--ignore-pnpmfile"],
                 "pnpm add --ignore-pnpmfile",
+            ),
+            (&["add", "foo", "--offline"], "pnpm add --offline"),
+            (
+                &["add", "foo", "--prefer-offline"],
+                "pnpm add --prefer-offline",
             ),
             // Output-verbosity flags (#179), forwarded via EngineGlobals.
             (&["add", "foo", "--silent"], "pnpm --silent"),
@@ -489,6 +489,11 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["remove", "foo", "-g"], "pnpm remove -g"),
             (&["remove", "foo", "-D"], "remove from devDependencies"),
             (&["remove", "foo", "-r"], "pnpm -r remove"),
+            (&["remove", "foo", "--offline"], "pnpm 12 remove --offline"),
+            (
+                &["remove", "foo", "--prefer-offline"],
+                "pnpm 12 remove --prefer-offline",
+            ),
             // update + its aliases / flags.
             (&["update", "foo"], "pnpm update <pkg>"),
             (&["up", "foo"], "pnpm up (alias)"),
@@ -498,6 +503,11 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["update", "-L"], "pnpm -L / --latest"),
             (&["update", "-i"], "pnpm -i (interactive)"),
             (&["update", "-r"], "pnpm -r update"),
+            (&["update", "--offline"], "pnpm update --offline"),
+            (
+                &["update", "--prefer-offline"],
+                "pnpm update --prefer-offline",
+            ),
         ],
     );
 }
@@ -509,6 +519,11 @@ fn engine_misc_verbs_grammar_accepts_documented_forms() {
         &[
             (&["dedupe"], "pnpm dedupe"),
             (&["dedupe", "-r"], "pnpm -r dedupe"),
+            (&["dedupe", "--offline"], "pnpm dedupe --offline"),
+            (
+                &["dedupe", "--prefer-offline"],
+                "pnpm dedupe --prefer-offline",
+            ),
             (&["link", "foo"], "pnpm link <dir>"),
             (&["unlink", "foo"], "pnpm unlink"),
             (&["why", "foo"], "pnpm why <pkg>"),
@@ -549,35 +564,6 @@ fn exec_dlx_grammar_accepts_documented_forms() {
             (
                 &["x", "-p", "cowsay", "cowsay"],
                 "nub x -p (dlx alias, --package short)",
-            ),
-        ],
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// KNOWN-STILL-BROKEN — forms pnpm documents that nub rejects today. Kept
-// (ignored) so the gap is visible, not silently missing. When the named
-// fork-side follow-up lands, drop the `#[ignore]` and the row joins the passing
-// table.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// E (fork-side, `nubjs/aube`): aube's `AddArgs` lacks `-p`/`--save-prod`,
-/// `--offline`, `--prefer-offline` — all DOCUMENTED by `pnpm add --help`. The
-/// fix adds the flags to aube's `AddArgs` (default-preserving) via the nub-fork
-/// workflow, then this test un-ignores. The install→add routing already DROPS a
-/// translated `-p`/`-P`/`--save-prod` (save-to-deps is the add default), so the
-/// gap is only on the bare engine `add` verb, not on `install <pkg> --save-prod`.
-#[test]
-#[ignore = "E: aube AddArgs missing --save-prod/--offline/--prefer-offline (fork-side, nubjs/aube)"]
-fn engine_add_pnpm_only_flags_blocked_on_fork() {
-    assert_all_accepted(
-        "add (fork-blocked)",
-        &[
-            (&["add", "foo", "--save-prod"], "pnpm add -p / --save-prod"),
-            (&["add", "foo", "--offline"], "pnpm add --offline"),
-            (
-                &["add", "foo", "--prefer-offline"],
-                "pnpm add --prefer-offline",
             ),
         ],
     );

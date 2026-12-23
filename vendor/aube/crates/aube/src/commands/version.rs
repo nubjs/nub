@@ -62,7 +62,7 @@ pub struct VersionArgs {
 pub async fn run(args: VersionArgs) -> miette::Result<()> {
     let cwd = crate::dirs::project_root()?;
     let manifest_path = cwd.join("package.json");
-    let raw = std::fs::read_to_string(&manifest_path)
+    let raw = aube_util::package_json::read(&manifest_path)
         .into_diagnostic()
         .wrap_err("failed to read package.json")?;
 
@@ -110,7 +110,7 @@ pub async fn run(args: VersionArgs) -> miette::Result<()> {
     // related fields, …). Using the pre-hook `raw` for
     // `replace_version` would silently discard those edits on the
     // atomic write.
-    let raw = std::fs::read_to_string(&manifest_path)
+    let raw = aube_util::package_json::read(&manifest_path)
         .into_diagnostic()
         .wrap_err("failed to read package.json")?;
 

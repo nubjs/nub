@@ -57,6 +57,11 @@ cp "$REPO_ROOT/crates/nub-launcher/target/release/nub-launcher" \
    "$PKG_DIR/bin/nub-launcher-${PLATFORM}-${ARCH}"
 chmod +x "$PKG_DIR/bin/nub-launcher-${PLATFORM}-${ARCH}"
 
+# 4. The license files, as in release.yml.
+mkdir -p "$PKG_DIR/share/licenses/nub"
+cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/npm/nub/THIRD_PARTY_NOTICES.md" "$PKG_DIR/share/licenses/nub/"
+node "$REPO_ROOT/scripts/crate-licenses.mts" "$(rustc -vV | sed -n 's/^host: //p')" "$PKG_DIR/share/licenses/nub/RUST_CRATES.txt"
+
 echo ""
 echo "✓ Platform package ready: $PKG_DIR ($(du -sh "$PKG_DIR" | cut -f1))"
 echo ""

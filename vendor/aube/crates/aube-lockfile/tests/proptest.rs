@@ -1,6 +1,7 @@
 use aube_lockfile::{
     DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph, LockfileKind,
-    LockfileSettings, parse_git_spec, shared_local_dep_path,
+    LockfileSettings, RemoteTarballSource, git_source_identity, parse_git_spec,
+    shared_local_dep_path,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -111,6 +112,45 @@ fn graph_from_shape(shape: GraphShape) -> (LockfileGraph, aube_manifest::Package
     }
 
     (graph, manifest)
+}
+
+/// A source pnpm's format can hold, and whether its entry has a `version:`.
+fn pnpm_sources() -> impl Strategy<Value = (LocalSource, bool)> {
+    let name = "[a-z][a-z0-9-]{0,8}";
+    let host = prop_oneof![Just("github.com"), Just("gitlab.com"), Just("h.example")];
+    let git = (0usize..5, host, name, name, "[0-9a-f]{40}").prop_map(
+        |(form, host, owner, repo, resolved)| {
+            let url = match form {
+                0 => format!("https://{host}/{owner}/{repo}.git"),
+                1 => format!("ssh://git@{host}/{owner}/{repo}.git"),
+                // Anywhere else this spelling is a path, not a git address.
+                2 if host != "h.example" => format!("git@{host}:{owner}/{repo}.git"),
+                3 => format!("ssh://git@{host}:{owner}/{repo}.git"),
+                _ => format!("git://{host}/{owner}/{repo}.git"),
+            };
+            LocalSource::Git(GitSource {
+                url,
+                committish: None,
+                resolved,
+                integrity: None,
+                subpath: None,
+            })
+        },
+    );
+    let remote = name.prop_map(|file| {
+        LocalSource::RemoteTarball(RemoteTarballSource {
+            url: format!("https://h.example/{file}.tgz"),
+            integrity: "sha512-remote".to_string(),
+            git_hosted: false,
+        })
+    });
+    prop_oneof![
+        git.prop_map(|source| (source, true)),
+        remote.prop_map(|source| (source, true)),
+        name.prop_map(|file| (LocalSource::Tarball(format!("{file}.tgz").into()), true)),
+        name.prop_map(|dir| (LocalSource::Directory(dir.into()), false)),
+        name.prop_map(|dir| (LocalSource::Link(dir.into()), false)),
+    ]
 }
 
 fn package_name(idx: usize) -> String {
@@ -398,10 +438,116 @@ proptest! {
         }
     }
 
+    /// A build rule for a repository is compared by this, so a spelling with an
+    /// identity of its own would be a rule that silently doesn't hold.
+    #[test]
+    fn a_hosted_repository_has_one_identity_in_every_spelling(
+        (host, archive) in prop_oneof![
+            Just(("github.com", "https://codeload.github.com/{o}/{r}/tar.gz/{c}")),
+            Just(("gitlab.com", "https://gitlab.com/{o}/{r}/-/archive/{c}/{r}-{c}.tar.gz")),
+            Just(("bitbucket.org", "https://bitbucket.org/{o}/{r}/get/{c}.tar.gz")),
+        ],
+        owner in "[A-Za-z0-9][A-Za-z0-9-]{0,12}",
+        repo in "[A-Za-z0-9][A-Za-z0-9_-]{0,12}",
+        commit in "[0-9a-f]{40}",
+    ) {
+        let repository = format!("git+https://{host}/{owner}/{repo}").to_ascii_lowercase();
+        let pinned = Some(format!("{repository}#{commit}"));
+        for address in [
+            format!("https://{host}/{owner}/{repo}"),
+            format!("https://me:token@{host}/{owner}/{repo}"),
+            format!("git+https://{host}/{owner}/{repo}"),
+            format!("ssh://git@{host}/{owner}/{repo}"),
+            format!("git+ssh://git@{host}/{owner}/{repo}"),
+            format!("git@{host}:{owner}/{repo}"),
+        ] {
+            for end in ["", ".git"] {
+                let spelled = format!("{address}{end}");
+                prop_assert_eq!(git_source_identity(&spelled), Some(repository.clone()), "{}", spelled);
+                let spelled = format!("{spelled}#{commit}");
+                prop_assert_eq!(git_source_identity(&spelled), pinned.clone(), "{}", spelled);
+            }
+        }
+        let archive = archive
+            .replace("{o}", &owner)
+            .replace("{r}", &repo)
+            .replace("{c}", &commit);
+        prop_assert_eq!(git_source_identity(&archive), pinned, "{}", archive);
+    }
+
     #[test]
     fn pnpm_lockfile_roundtrips_generated_registry_graph(shape in graph_shapes()) {
         let (graph, manifest) = graph_from_shape(shape);
         prop_assert_eq!(roundtrip(&graph, &manifest, LockfileKind::Pnpm), normalize(&graph));
+    }
+
+    /// Whether a version is the package's own or a stand-in survives the
+    /// lockfile, for a direct dependency and for one only a package has.
+    #[test]
+    fn pnpm_lockfile_keeps_what_it_knows_of_a_sources_version(
+        (source, has_version_field) in pnpm_sources(),
+        version in proptest::option::of("[0-9]{1,2}\\.[0-9]{1,2}\\.[0-9]{1,2}(-rc\\.[0-9])?"),
+        direct in any::<bool>(),
+    ) {
+        let key = source.dep_path("dep");
+        let dep = LockedPackage {
+            name: "dep".to_string(),
+            version: version.clone().unwrap_or_else(|| "0.0.0".to_string()),
+            version_unrecorded: version.is_none(),
+            dep_path: key.clone(),
+            local_source: Some(source.clone()),
+            ..Default::default()
+        };
+        let parent = LockedPackage {
+            name: "parent".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Some("sha512-parent".to_string()),
+            dep_path: "parent@1.0.0".to_string(),
+            dependencies: BTreeMap::from([("dep".to_string(), key["dep@".len()..].to_string())]),
+            ..Default::default()
+        };
+        let mut manifest = aube_manifest::PackageJson::default();
+        let mut deps = Vec::new();
+        let mut require = |name: &str, dep_path: &str, specifier: String| {
+            manifest.dependencies.insert(name.to_string(), specifier.clone());
+            deps.push(DirectDep {
+                name: name.to_string(),
+                dep_path: dep_path.to_string(),
+                dep_type: DepType::Production,
+                specifier: Some(specifier),
+            });
+        };
+        if direct {
+            require("dep", &key, source.pnpm_specifier());
+        }
+        require("parent", "parent@1.0.0", "1.0.0".to_string());
+        let graph = LockfileGraph {
+            importers: BTreeMap::from([(".".to_string(), deps)]),
+            packages: BTreeMap::from([
+                (key.clone(), dep),
+                (parent.dep_path.clone(), parent),
+            ]),
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |graph: &LockfileGraph| {
+            aube_lockfile::write_lockfile_as(dir.path(), graph, &manifest, LockfileKind::Pnpm)
+                .expect("write lockfile");
+            std::fs::read_to_string(dir.path().join("pnpm-lock.yaml")).expect("read lockfile")
+        };
+        let written = write(&graph);
+        let read = aube_lockfile::parse_lockfile(dir.path(), &manifest).expect("parse lockfile");
+        let Some(dep) = read.packages.get(&key) else {
+            return Err(TestCaseError::fail(format!("no {key} in\n{written}")));
+        };
+        prop_assert_eq!(
+            dep.recorded_version(),
+            version.as_deref().filter(|_| has_version_field),
+            "{}",
+            &written
+        );
+        prop_assert_eq!(write(&read), written);
     }
 
     #[test]

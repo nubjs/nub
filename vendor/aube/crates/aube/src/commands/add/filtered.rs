@@ -2,7 +2,7 @@ use super::build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, reject_conflicting_build_flags,
 };
 use super::manifest::{AddManifestOptions, update_manifest_for_add};
-use super::{AddArgs, install, rollback, supply_chain};
+use super::{AddArgs, install, request, rollback, supply_chain};
 use miette::miette;
 
 pub(super) async fn run(
@@ -47,13 +47,14 @@ pub(super) async fn run(
         }
 
         // OSV / downloads gates fire once against the workspace root
-        // — every filter-matched importer shares the same
-        // `args.packages` list. The Bun-style `securityScanner` is
-        // NOT called here: it runs post-resolve from `install::run`
-        // against the full resolved graph.
+        // for what any filter-matched importer doesn't have yet. The
+        // Bun-style `securityScanner` is NOT called here: it runs
+        // post-resolve from `install::run` against the full resolved graph.
+        let manifest_opts = AddManifestOptions::from_args(&args);
+        let dirs = matched.iter().map(|pkg| pkg.dir.as_path());
         supply_chain::run_cli_name_gates(
             &root,
-            &args.packages,
+            &request::new_to_some(dirs, &args.packages, &manifest_opts)?,
             crate::commands::add_supply_chain::ReputationOverrides {
                 similar_name: args.allow_similar_name,
                 new_name: args.allow_new_name,
@@ -64,19 +65,19 @@ pub(super) async fn run(
         )
         .await?;
 
-        for pkg in &matched {
-            update_manifest_for_add(
-                &pkg.dir,
-                &args.packages,
-                AddManifestOptions::from_args(&args),
-                !args.no_save,
-            )
-            .await?;
-        }
-
         let mut install_opts = install::InstallOptions::with_mode(
             crate::commands::chained_frozen_mode(install::FrozenMode::Fix),
         );
+        for pkg in &matched {
+            let picks = update_manifest_for_add(
+                &pkg.dir,
+                &args.packages,
+                manifest_opts.clone(),
+                !args.no_save,
+            )
+            .await?;
+            super::install_picks(&mut install_opts, &pkg.dir, picks)?;
+        }
         super::apply_dangerously_allow_all_builds(
             &mut install_opts,
             super::manifest::flag_pair(
@@ -103,6 +104,8 @@ pub(super) async fn run(
         Ok(())
     }
     .await;
+    let mut ignored_builds = None;
+    let result = super::install::defer_ignored_builds(result, &mut ignored_builds);
 
     let restore_errors = if args.no_save || result.is_err() {
         let restored = snapshot.restore();
@@ -126,5 +129,5 @@ pub(super) async fn run(
     if let Some(first) = restore_errors.into_iter().next() {
         return Err(first);
     }
-    Ok(())
+    ignored_builds.map_or(Ok(()), Err)
 }

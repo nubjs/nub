@@ -376,6 +376,15 @@ pub struct AgeGateFlags {
     /// package you still need exempt.
     #[usage(long, value_name = "PKG")]
     pub minimum_release_age_exclude: Vec<String>,
+
+    /// Install the versions in the lockfile without checking their age, as
+    /// `trustLockfile: true` in config does.
+    #[usage(long, overrides = "--no-trust-lockfile")]
+    pub trust_lockfile: bool,
+
+    /// Check them for this run, whatever `trustLockfile` in config says.
+    #[usage(long, hide, overrides = "--trust-lockfile")]
+    pub no_trust_lockfile: bool,
 }
 
 impl AgeGateFlags {
@@ -396,6 +405,9 @@ impl AgeGateFlags {
                 "minimumReleaseAgeExclude".to_string(),
                 self.minimum_release_age_exclude.join(","),
             ));
+        }
+        if self.trust_lockfile || self.no_trust_lockfile {
+            out.push(("trustLockfile".to_string(), self.trust_lockfile.to_string()));
         }
         out
     }

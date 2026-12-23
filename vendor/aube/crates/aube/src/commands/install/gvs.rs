@@ -5,17 +5,15 @@ use std::path::{Path, PathBuf};
 pub(super) fn resolve_global_virtual_store_override(
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     manifests: &[(String, aube_manifest::PackageJson)],
-    env_snapshot: &[(String, String)],
 ) -> Option<bool> {
     let explicit = aube_settings::resolved::enable_global_virtual_store(settings_ctx);
     explicit.or_else(|| {
         let triggers =
             aube_settings::resolved::disable_global_virtual_store_for_packages(settings_ctx);
         let triggered_by = super::settings::find_gvs_incompatible_trigger(manifests, &triggers);
-        let ci_mode = env_snapshot.iter().any(|(k, _)| k == "CI");
         let virtual_store_only_setting = aube_settings::resolved::virtual_store_only(settings_ctx);
         if let Some(name) = triggered_by
-            && !ci_mode
+            && !aube_util::env::is_ci()
             && !virtual_store_only_setting
         {
             // The notice is unactionable by the end user (the only fix is an
@@ -53,10 +51,8 @@ pub(super) fn resolve_global_virtual_store_override(
 
 pub(super) fn planned_global_virtual_store(
     use_global_virtual_store_override: Option<bool>,
-    env_snapshot: &[(String, String)],
 ) -> bool {
-    use_global_virtual_store_override
-        .unwrap_or_else(|| !env_snapshot.iter().any(|(k, _)| k == "CI"))
+    use_global_virtual_store_override.unwrap_or_else(|| !aube_util::env::is_ci())
 }
 
 /// How the isolated-layout `.aube/<dep_path>` entries are materialized on disk —
@@ -651,10 +647,10 @@ pub(super) fn legacy_vite_patches_are_current(aube_dir: &Path) -> bool {
         };
         for package in packages.flatten() {
             let package_dir = package.path();
-            let Ok(bytes) = std::fs::read(package_dir.join("package.json")) else {
+            let Ok(raw) = aube_util::package_json::read(package_dir.join("package.json")) else {
                 continue;
             };
-            let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            let Ok(manifest) = aube_util::package_json::parse::<serde_json::Value>(&raw) else {
                 return false;
             };
             if manifest.get("name").and_then(serde_json::Value::as_str) != Some("vite") {

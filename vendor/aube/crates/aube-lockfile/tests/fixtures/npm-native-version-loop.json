@@ -1,0 +1,35 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "tool": "1.0.0"
+      }
+    },
+    "node_modules/tool": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/tool/-/tool-1.0.0.tgz",
+      "integrity": "sha512-KUX+Oh98m+2/+fnVNDdoFvsuPv8Av+dqwPZPeKoWqzDE2x7ShSHDvFARfmUE5Bm7URy+DuNj461cTo30iavLtw==",
+      "dependencies": {
+        "tool": "2.0.0"
+      }
+    },
+    "node_modules/tool/node_modules/tool": {
+      "version": "2.0.0",
+      "resolved": "https://registry.npmjs.org/tool/-/tool-2.0.0.tgz",
+      "integrity": "sha512-peQjiK/dj5+7k9QaHISeJbZtmD2FrlM0TCq3AV8wtJeybiMl/afA+IME3gnBOook1WoptaOuwQveBbE/uJqTyg==",
+      "dependencies": {
+        "tool": "1.0.0"
+      }
+    },
+    "node_modules/tool/node_modules/tool/node_modules/tool": {
+      "resolved": "node_modules/tool",
+      "link": true
+    }
+  }
+}

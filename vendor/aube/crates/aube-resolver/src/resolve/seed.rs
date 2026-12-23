@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// npm's, the root links every member under its name: a declaration of that
 /// name is the link, whatever its specifier, and a member the root does not
 /// declare gets the unspecified production row the npm reader records for it.
+/// `installs_peer` says of an importer's own peer whether it is a dependency too.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn seed_direct_deps(
     manifests: &[(String, PackageJson)],
     ignored_optional_dependencies: &BTreeSet<String>,
     precedence: SectionPrecedence,
     workspace_members: &BTreeMap<String, String>,
-    auto_install_peers: bool,
+    installs_peer: impl Fn(&str, &PackageJson, &str) -> bool,
     queue: &mut VecDeque<ResolveTask>,
     importers: &mut BTreeMap<String, Vec<DirectDep>>,
 ) {
@@ -61,25 +63,23 @@ pub(super) fn seed_direct_deps(
                 queue.push_back(task);
             }
         }
-        if auto_install_peers {
-            for (name, range) in &manifest.peer_dependencies {
-                if manifest.peer_dependency_is_optional(name)
-                    || manifest.dependencies.contains_key(name)
-                    || manifest.dev_dependencies.contains_key(name)
-                    || manifest.optional_dependencies.contains_key(name)
-                    || member(name).is_some()
-                {
-                    continue;
-                }
-                // pnpm materializes an importer's own required peers in its
-                // dependencies section when autoInstallPeers is enabled.
-                queue.push_back(ResolveTask::root(
-                    name.clone(),
-                    range.clone(),
-                    DepType::Production,
-                    importer_path.clone(),
-                ));
+        for (name, range) in &manifest.peer_dependencies {
+            if !installs_peer(importer_path, manifest, name)
+                || manifest.dependencies.contains_key(name)
+                || manifest.dev_dependencies.contains_key(name)
+                || manifest.optional_dependencies.contains_key(name)
+                || member(name).is_some()
+            {
+                continue;
             }
+            // pnpm lists an importer's own peers among its dependencies when
+            // autoInstallPeers is on.
+            queue.push_back(ResolveTask::root(
+                name.clone(),
+                range.clone(),
+                DepType::Production,
+                importer_path.clone(),
+            ));
         }
     }
 }

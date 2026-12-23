@@ -14,6 +14,7 @@ aube-codes = { workspace = true }
 aube-semver = { workspace = true, features = ["node-semver"] }
 node-semver = { workspace = true }
 nub-host-guard = { workspace = true }
+nub-package-json = { workspace = true }
 rustc-hash = { workspace = true }
 foldhash = { workspace = true }
 indexmap = { workspace = true }

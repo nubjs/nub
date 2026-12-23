@@ -1639,6 +1639,66 @@ fn test_hoisted_duplicates_same_dep_path_at_multiple_sites() {
     }
 }
 
+/// `a@1` needs `b@1`, that `a@2`, that `b@2`, and that `a@1` again: nested copies would
+/// never end. The copy of `b` that would open the second round is a link to the first.
+#[test]
+fn test_hoisted_ends_a_loop_of_versions_with_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let store = Store::at(dir.path().join("store/files"));
+    let mut indices = BTreeMap::new();
+    let mut graph = LockfileGraph::default();
+    for (name, version, dep, dep_version) in [
+        ("a", "1.0.0", "b", "1.0.0"),
+        ("b", "1.0.0", "a", "2.0.0"),
+        ("a", "2.0.0", "b", "2.0.0"),
+        ("b", "2.0.0", "a", "1.0.0"),
+    ] {
+        let dep_path = format!("{name}@{version}");
+        indices.insert(dep_path.clone(), package_index(&store, "{}", &dep_path));
+        let package = LockedPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            dep_path: dep_path.clone(),
+            dependencies: [(dep.to_string(), dep_version.to_string())].into(),
+            ..Default::default()
+        };
+        graph.packages.insert(dep_path, package);
+    }
+    let root = DirectDep {
+        name: "a".to_string(),
+        dep_path: "a@1.0.0".to_string(),
+        dep_type: DepType::Production,
+        specifier: None,
+    };
+    graph.importers.insert(".".to_string(), vec![root]);
+
+    let linker = Linker::new(&store, LinkStrategy::Copy).with_node_linker(NodeLinker::Hoisted);
+    for _ in 0..2 {
+        linker.link_all(&project_dir, &graph, &indices).unwrap();
+        // Twice around, looking each package up from the one before it as Node does.
+        let mut at = project_dir.join("node_modules/a");
+        for (name, id) in [
+            ("b", "b@1.0.0"),
+            ("a", "a@2.0.0"),
+            ("b", "b@2.0.0"),
+            ("a", "a@1.0.0"),
+        ]
+        .repeat(2)
+        {
+            at = at
+                .ancestors()
+                .map(|dir| dir.join("node_modules").join(name))
+                .find(|dir| dir.exists())
+                .unwrap()
+                .canonicalize()
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(at.join("index.js")).unwrap(), id);
+        }
+    }
+}
+
 #[test]
 fn test_hoisted_workspace_shares_dep_at_root_and_nests_conflict() {
     // Issue #484: under `nodeLinker=hoisted` a workspace must plan ONE

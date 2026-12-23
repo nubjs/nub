@@ -15,7 +15,7 @@ use std::ops::Range;
  */
 pub fn redact_url(url: &str) -> String {
     let after_userinfo = redact_userinfo(url);
-    redact_query_tokens(&after_userinfo)
+    redact_query(&after_userinfo)
 }
 
 /// An HTTP(S) `url` without the login in it, which says how to reach a resource
@@ -57,7 +57,7 @@ fn userinfo(url: &str) -> Option<Range<usize>> {
  * Replace the value of any well-known credential query parameter with
  * `***`. Matching is case-insensitive on the parameter name.
  */
-fn redact_query_tokens(url: &str) -> String {
+pub fn redact_query(url: &str) -> String {
     let Some(qpos) = url.find('?') else {
         return url.to_string();
     };

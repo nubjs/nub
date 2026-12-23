@@ -267,6 +267,25 @@ pub(crate) fn get(field: &Field, scope: Scope, json: bool) -> anyhow::Result<i32
     Ok(0)
 }
 
+/// Every field that the project's file, or the global one, sets, as `get` prints it.
+pub(crate) fn listed(scope: Scope) -> anyhow::Result<Vec<(String, String)>> {
+    let mut entries = Vec::new();
+    for field in FIELDS {
+        let path = match scope {
+            Scope::Global => match global_file(field) {
+                Ok(path) => path,
+                Err(_) => continue,
+            },
+            _ if field.global_only => continue,
+            _ => project_file(),
+        };
+        if let Some(value) = read_at(&path, field)? {
+            entries.push((field.address.to_string(), render(&value)));
+        }
+    }
+    Ok(entries)
+}
+
 /// Validate `raw` against the schema, then write it.
 pub(crate) fn set(field: &Field, raw: &str, scope: Scope) -> anyhow::Result<i32> {
     let path = write_target(field, scope)?;
@@ -348,8 +367,7 @@ fn write_target(field: &Field, scope: Scope) -> anyhow::Result<PathBuf> {
 /// `nub.jsonc` that shadows nothing.
 ///
 /// A workspace materializes ONE tree under ONE resolved engine, so its settings
-/// belong to the root rather than to whichever member happened to be the cwd —
-/// the same anchor [`crate::install_engine::anchor`] keys an install's tree at.
+/// belong to the root rather than to whichever member happened to be the cwd.
 /// Going through [`detect_project`] rather than a second walk keeps the
 /// pnpm-incumbency gate on `pnpm-workspace.yaml` in one place. A member that
 /// wants its own config still gets one: discovery above takes the nearest file.

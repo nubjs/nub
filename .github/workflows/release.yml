@@ -226,7 +226,7 @@ jobs:
     timeout-minutes: 20
     # Must match what vendor/aube/crates/aube-resolver/build.rs computes for a
     # `--release` build, because TOP/CAP form the on-disk primer filename
-    # (`primer-top{TOP}-v{CAP}-s{SCHEMA}.rkyv.{zst,json}`) the build jobs' build.rs
+    # (`primer-top{TOP}-v{CAP}-s{SCHEMA}.json`) the build jobs' build.rs
     # looks for. TOP=2000 == build.rs RELEASE_TOP; CAP=100 == build.rs DEFAULT_VERSION_CAP.
     env:
       AUBE_PRIMER_TOP: "2000"
@@ -368,7 +368,7 @@ jobs:
             echo "::error::failed to parse PRIMER_DATA_SCHEMA from vendor/aube/crates/aube-resolver/build.rs"
             exit 1
           fi
-          out="crates/aube-resolver/data/primer-top${AUBE_PRIMER_TOP}-v${AUBE_PRIMER_VERSION_CAP}-s${schema}.rkyv.json"
+          out="crates/aube-resolver/data/primer-top${AUBE_PRIMER_TOP}-v${AUBE_PRIMER_VERSION_CAP}-s${schema}.json"
           popular_out="crates/aube-resolver/data/popular-top100000-v1.json"
           attempt=0
           until node scripts/generate-primer.mjs \
@@ -444,7 +444,7 @@ jobs:
           set -euo pipefail
           cd vendor/aube
           shopt -s nullglob
-          primers=(crates/aube-resolver/data/primer-*-s*.rkyv.zst crates/aube-resolver/data/primer-*-s*.rkyv.json)
+          primers=(crates/aube-resolver/data/primer-*-s*.json)
           if [ "${#primers[@]}" -ne 1 ]; then
             echo "::error::expected exactly one metadata primer file, found ${#primers[@]}"
             printf '%s\n' "${primers[@]}"
@@ -471,7 +471,7 @@ jobs:
         with:
           name: metadata-primer
           path: |
-            vendor/aube/crates/aube-resolver/data/primer-*-s*.rkyv.*
+            vendor/aube/crates/aube-resolver/data/primer-*-s*.json
             vendor/aube/crates/aube-resolver/data/popular-top100000-v1.json
           if-no-files-found: error
 
@@ -624,8 +624,7 @@ jobs:
 
       # Pull the metadata primer generated ONCE by the `primer` job into the dir
       # vendor/aube/crates/aube-resolver/build.rs reads. It lands as the
-      # `primer-top{TOP}-v{CAP}-s<schema>.rkyv.json` file build.rs's
-      # `source.with_extension("json")` branch compresses+embeds — so EVERY
+      # `primer-top{TOP}-v{CAP}-s<schema>.json` file build.rs embeds — so EVERY
       # platform (including the node-LESS cross containers for musl/arm) embeds
       # the real primer instead of the empty fallback. With AUBE_REQUIRE_PRIMER=1
       # (workflow env), a missing artifact here fails the build loud rather than
@@ -850,17 +849,12 @@ jobs:
         run: (cd crates/nub-alias && cargo build --locked --release --target "$MATRIX_TARGET")
         shell: bash
 
-      # CI GATE: the built binary must embed a NON-EMPTY metadata primer.
-      # vendor/aube's build.rs generates a PRIMER_INDEX of package-NAME string
-      # literals (crates/aube-resolver/src/primer.rs `include!`s it and references
-      # it at runtime, so the names survive release stripping in the binary's
-      # rodata). An EMPTY primer => empty index => none of these names are present.
-      # This is exactly the 0.0.37 failure (cross containers shipped write_package_blob(&[]));
-      # this gate would have caught it. It mirrors the addon-presence gate in the
-      # assemble step and runs per-target, so a degraded cross build fails HERE
-      # rather than silently shipping. (Enabling this BEFORE the artifact-share fix
-      # would correctly fail the cross builds — it lands together with the fix.)
-      - name: Gate — binary embeds a non-empty primer
+      # CI GATE: the built binary must embed the metadata primer. An empty one works,
+      # only slower, so nothing else would notice: 0.0.37 shipped it from every cross
+      # container. build.rs refuses to build without a primer when AUBE_REQUIRE_PRIMER
+      # is set, and this catches the variable not reaching it. The checksums are the one
+      # part that is stored as it is, so a sample of them has to be in the binary.
+      - name: Gate — binary embeds the metadata primer
         shell: bash
         env:
           MATRIX_TARGET: ${{ matrix.target }}
@@ -870,42 +864,46 @@ jobs:
             win32-*) BIN="target/$MATRIX_TARGET/release/nub.exe" ;;
             *)       BIN="target/$MATRIX_TARGET/release/nub" ;;
           esac
-          # A handful of packages near-certain to be in any "top npm packages"
-          # primer; require at least one to be embedded as a string literal in the
-          # binary's rodata (the PRIMER_INDEX names survive release stripping). An
-          # EMPTY primer => empty index => none present. `grep -a` scans the binary
-          # as text, so this needs no `strings` binary (not guaranteed on the
-          # Windows runner). The patterns are distinctive enough not to collide
-          # with unrelated rodata.
-          # `typescript` and `@types/node` are NOT usable markers: crates/nub-cli/src/init.rs
-          # writes both literals into the `nub init` scaffold, so they sit in every
-          # binary's rodata whether the primer has 100 000 entries or zero — which
-          # is precisely the bug this gate exists to catch.
-          if grep -aqE 'react-dom|@babel/core' "$BIN"; then
-            echo "✓ $MATRIX_PLATFORM: binary embeds a non-empty primer"
-          else
-            echo "::error::$MATRIX_PLATFORM: binary does NOT embed a populated primer — the primer index is empty (the 0.0.37 cross-build bug). The 'Download metadata primer' step or the AUBE_* cross passthrough is broken."
-            exit 1
-          fi
+          node - "$BIN" vendor/aube/crates/aube-resolver/data/primer-*-s*.json <<'NODE'
+          const fs = require('node:fs');
+          const [binary, primer] = process.argv.slice(2).map((path) => fs.readFileSync(path));
+          const digests = Object.values(JSON.parse(primer))
+            .map((seed) => seed.p.v.at(-1)?.m.dt?.i)
+            .filter((sri) => sri?.startsWith('sha512-'))
+            .map((sri) => Buffer.from(sri.slice('sha512-'.length), 'base64'));
+          const sample = digests.filter((_, i) => i % Math.ceil(digests.length / 20) === 0);
+          const embedded = sample.filter((digest) => binary.includes(digest));
+          console.log(`${embedded.length} of ${sample.length} sampled packages are in the binary`);
+          // build.rs may leave out a package it cannot store.
+          if (sample.length < 10 || embedded.length < sample.length * 0.9) {
+            console.log('::error::the binary does not embed the metadata primer: the "Download metadata primer" step or the AUBE_* passthrough in Cross.toml is broken');
+            process.exit(1);
+          }
+          NODE
 
-      - name: Assemble platform package (single binary — bin/ only)
+      - name: Assemble platform package (single binary)
         shell: bash
         env:
           MATRIX_TARGET: ${{ matrix.target }}
           MATRIX_PLATFORM: ${{ matrix.platform }}
         run: |
           # The runtime is EMBEDDED in the binary (staged + built above), so the
-          # platform package ships ONLY bin/ — no runtime/ sidecar. And ONE binary,
-          # not two: the launcher passes the verb in `__NUB_ARGV0` rather than relying
-          # on a separately-named `nubx` file (npm/nub/bin/launch.js,
-          # Argv0::capture_argv0_override). This is what keeps every platform package
-          # under cnpm/npmmirror's 80 MiB sync cap. The release archive is tarred from
-          # THIS directory further down and adds the nubx/nubr aliases itself — as
-          # symlinks on Unix and as the ~300 KB nub-alias stub on Windows — so it
-          # too carries one copy of the binary.
+          # platform package ships only bin/ and the license files in share/ — no
+          # runtime/ sidecar. And ONE binary, not two: the launcher passes the verb
+          # in `__NUB_ARGV0` rather than relying on a separately-named `nubx` file
+          # (npm/nub/bin/launch.js, Argv0::capture_argv0_override). This is what keeps
+          # every platform package under cnpm/npmmirror's 80 MiB sync cap. The release
+          # archive is tarred from THIS directory further down and adds the nubx/nubr
+          # aliases itself — as symlinks on Unix and as the ~300 KB nub-alias stub on
+          # Windows — so it too carries one copy of the binary.
           PKG="npm/nub-$MATRIX_PLATFORM"
           EXE=""; [[ "$MATRIX_PLATFORM" == win32-* ]] && EXE=".exe"
           mkdir -p "$PKG/bin"
+          # Not at the top: the installers unpack the release archives into
+          # NUB_INSTALL_DIR, and a shared one can have a LICENSE of its own there.
+          mkdir -p "$PKG/share/licenses/nub"
+          cp LICENSE npm/nub/THIRD_PARTY_NOTICES.md "$PKG/share/licenses/nub/"
+          node scripts/crate-licenses.mts "$MATRIX_TARGET" "$PKG/share/licenses/nub/RUST_CRATES.txt"
           if [[ "$MATRIX_PLATFORM" == win32-* ]]; then
             cp "target/$MATRIX_TARGET/release/nub.exe" "$PKG/bin/nub.exe"
             # Bundle the arch-appropriate busybox-w32 POSIX-sh sidecar next to
@@ -913,15 +911,25 @@ jobs:
             # and crates/nub-cli/src/cli.rs resolve_bundled_busybox). Verify the
             # vendored bytes against upstream's published SHA-256 before shipping —
             # a mismatch means the vendored binary drifted and MUST block the release.
+            # x64 gets two builds, and nub picks one by the Windows version.
+            ship_shell() {
+              local src="vendor/busybox-w32/$1" name="$2" sha="$3"
+              echo "$sha  $src" | sha256sum -c - \
+                || { echo "::error::vendored busybox ($src) failed its pinned SHA-256 — refusing to ship a drifted shell binary"; exit 1; }
+              cp "$src" "$PKG/bin/$name"
+            }
             case "$MATRIX_PLATFORM" in
-              win32-x64)   SRC=vendor/busybox-w32/busybox64.exe;  SHA=07bb1e5b095b00d68a695481f9240879f33c5724b40aa2308f999d54ed78f075 ;;
-              win32-arm64) SRC=vendor/busybox-w32/busybox64a.exe; SHA=e67f873d19d58c535cc9f0c4965ffd622e19b7bab87e3da89cb2185fb54464d7 ;;
+              win32-x64)
+                ship_shell busybox64.exe busybox.exe 95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0
+                ship_shell busybox64u.exe busybox-unicode.exe 36b266923fc5765b42f5f981319f39568498fba60b53ccf26e8fc1e575e2a9a9 ;;
+              win32-arm64)
+                ship_shell busybox64a.exe busybox.exe ef426a4967f0a4657343242e85c290a8fb3272c6145c230439c587a0a97f9969 ;;
             esac
-            echo "$SHA  $SRC" | sha256sum -c - \
-              || { echo "::error::vendored busybox ($SRC) failed its pinned SHA-256 — refusing to ship a drifted shell binary"; exit 1; }
-            cp "$SRC" "$PKG/bin/busybox.exe"
+            # busybox is GPLv2: its license and the address of its source go with it.
+            { printf 'Every busybox program in this directory is busybox-w32, unmodified. Its source: https://github.com/nubjs/nub/tree/%s/vendor/busybox-w32\n\n' "$GITHUB_SHA"
+              cat vendor/busybox-w32/LICENSE; } > "$PKG/bin/busybox-LICENSE.txt"
             # The alias stub travels in the artifact OUTSIDE bin/: the npm platform
-            # package publishes bin/ alone and stays one binary (its launcher carries
+            # package leaves alias/ out and stays one binary (its launcher carries
             # the verb), while the release zip gets the stub as bin/nubx.exe and
             # bin/nubr.exe in the packaging job (see "Package release archives").
             STUB="crates/nub-alias/target/$MATRIX_TARGET/release/nub-alias.exe"
@@ -937,7 +945,7 @@ jobs:
           # compile::launcher::locate looks for — that sibling relationship is
           # the distribution contract, and it carries the template through every
           # channel for free: the npm platform package ships all of bin/
-          # (`files: ["bin"]`), and github-release tars this same bin/ for install.sh
+          # (`files` in its package.json), and github-release tars this same bin/ for install.sh
           # / install.ps1 / `nub upgrade`. No +x: it is data to be injected into, not
           # a command.
           LAUNCHER="crates/nub-launcher/target/$MATRIX_TARGET/release/nub-launcher$EXE"
@@ -945,8 +953,8 @@ jobs:
             || { echo "::error::missing nub-launcher template for $MATRIX_PLATFORM at $LAUNCHER — 'nub compile' would ship unable to find its launcher on this platform."; exit 1; }
           cp "$LAUNCHER" "$PKG/bin/nub-launcher-$MATRIX_PLATFORM$EXE"
           # Test-only copy for the native pre-publish compile gate. The artifact
-          # carries it between jobs, but platform npm manifests publish only bin/
-          # and GitHub release archives explicitly package only bin/ + runtime/,
+          # carries it between jobs, but platform npm manifests publish only bin/ and
+          # share/, and GitHub release archives add only runtime/ to those,
           # so this path never reaches a distribution channel.
           mkdir -p "$PKG/test"
           cp runtime/addons/nub-native.node "$PKG/test/compile-native.node"
@@ -1904,7 +1912,8 @@ jobs:
 
       - name: Package release archives (single binary)
         run: |
-          # Per-platform archives containing bin/ plus a VESTIGIAL EMPTY runtime/.
+          # Per-platform archives containing bin/, the license files in
+          # share/licenses/nub/, and a VESTIGIAL EMPTY runtime/.
           # nub is a single self-contained binary that embeds its runtime and
           # JIT-extracts it on first run, so the new binary needs no runtime/ sidecar.
           # The empty runtime/ exists SOLELY for transitional back-compat with the
@@ -1923,6 +1932,9 @@ jobs:
           # upgrade channel (`nub upgrade`) can verify the download before swapping it
           # into place. Format is `sha256sum`'s `<hex>  <name>`; `nub upgrade` reads
           # the first field.
+          # Nub's own share/licenses/nub/ has an entry, share/ and share/licenses/ have
+          # none: somebody can unpack an archive over a shared directory such as
+          # ~/.local, and tar then applies the mode of an entry to what is there.
           # Normalize payload metadata before packaging. Immutable-release
           # reconciliation byte-compares reruns, so stable ordering, timestamps,
           # modes, archive ownership, and compression headers are required.
@@ -1944,7 +1956,7 @@ jobs:
             # below skips. Windows: the nub-alias stub under each name (a symlink
             # there needs Developer Mode, and a third copy of a 50 MB binary is not
             # an archive); the build job stages it outside bin/ so the npm platform
-            # package, which publishes bin/ alone, stays one binary.
+            # package, which leaves alias/ out, stays one binary.
             for alias in nubx nubr; do
               if [[ "$platform" == win32-* ]]; then
                 cp "$PKG/alias/nub-alias.exe" "$PKG/bin/$alias.exe"
@@ -1955,11 +1967,12 @@ jobs:
             find "$PKG/bin" -type d -exec chmod 755 {} +
             find "$PKG/bin" -type f -exec chmod 755 {} +
             chmod 755 "$PKG/runtime"
-            find "$PKG/runtime" -type f -exec chmod 644 {} +
-            find "$PKG/bin" "$PKG/runtime" -exec touch -h -d "@$ARCHIVE_MTIME" {} +
+            find "$PKG/share" -type d -exec chmod 755 {} +
+            find "$PKG/runtime" "$PKG/share" -type f -exec chmod 644 {} +
+            find "$PKG/bin" "$PKG/runtime" "$PKG/share" -exec touch -h -d "@$ARCHIVE_MTIME" {} +
             if [[ "$platform" == win32-* ]]; then
               archive="nub-$platform.zip"
-              (cd "$PKG" && LC_ALL=C find bin runtime -print | LC_ALL=C sort | TZ=UTC zip -X -q "$GITHUB_WORKSPACE/release-archives/$archive" -@)
+              (cd "$PKG" && LC_ALL=C find bin runtime share/licenses/nub -print | LC_ALL=C sort | TZ=UTC zip -X -q "$GITHUB_WORKSPACE/release-archives/$archive" -@)
             else
               # Re-apply +x BEFORE tarring: the build job's chmod (assemble step)
               # does NOT survive the upload-artifact → download-artifact round-trip
@@ -1970,18 +1983,20 @@ jobs:
               # ("command not found" after upgrade). Ship 0755 in the archive so both
               # the curl|sh installer and `nub upgrade` get an executable binary.
               archive="nub-$platform.tar.gz"
-              (cd "$PKG" && tar --sort=name --mtime="@$ARCHIVE_MTIME" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - bin runtime | gzip -n > "$GITHUB_WORKSPACE/release-archives/$archive")
+              (cd "$PKG" && tar --sort=name --mtime="@$ARCHIVE_MTIME" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - bin runtime share/licenses/nub | gzip -n > "$GITHUB_WORKSPACE/release-archives/$archive")
             fi
             (cd release-archives && sha256sum "$archive" > "$archive.sha256")
             # Prove the aliases are in the archive as shipped — a symlink entry on
             # Unix, a file on Windows. A channel that takes them from the archive
-            # would otherwise lose both names on the next release, silently.
+            # would otherwise lose both names on the next release, silently. No
+            # `grep -q`: it closes the pipe at the match, and pipefail then reports
+            # the lister's broken pipe as a missing alias.
             for alias in nubx nubr; do
               if [[ "$platform" == win32-* ]]; then
-                unzip -l "release-archives/$archive" | grep -qE " bin/$alias\.exe$" \
+                unzip -l "release-archives/$archive" | grep -E " bin/$alias\.exe$" > /dev/null \
                   || { echo "::error::$archive lacks bin/$alias.exe"; exit 1; }
               else
-                tar -tzvf "release-archives/$archive" | grep -qE " bin/$alias -> nub$" \
+                tar -tzvf "release-archives/$archive" | grep -E " bin/$alias -> nub$" > /dev/null \
                   || { echo "::error::$archive lacks the bin/$alias -> nub symlink"; exit 1; }
               fi
             done

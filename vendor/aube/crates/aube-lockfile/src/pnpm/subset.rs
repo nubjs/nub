@@ -374,7 +374,7 @@ impl<'a> Parser<'a> {
             self.consume_line(&line);
             let imp = if let Some(inline) = rest {
                 if inline == b"{}" {
-                    default_importer()
+                    RawImporter::default()
                 } else {
                     return None;
                 }
@@ -387,10 +387,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_importer_body(&mut self) -> Option<RawImporter> {
-        let mut dependencies = None;
-        let mut dev_dependencies = None;
-        let mut optional_dependencies = None;
-        let mut skipped_optional_dependencies = None;
+        let mut importer = RawImporter::default();
         while let Some(line) = self.peek_line() {
             if line.indent < 4 {
                 break;
@@ -399,28 +396,39 @@ impl<'a> Parser<'a> {
                 return None;
             }
             let (key, rest) = split_key(line.body)?;
-            if rest.is_some() {
-                return None;
-            }
-            self.consume_line(&line);
-            let specs = self.parse_dep_specs(6)?;
-            match key {
-                b"dependencies" => dependencies = Some(specs),
-                b"devDependencies" => dev_dependencies = Some(specs),
-                b"optionalDependencies" => optional_dependencies = Some(specs),
-                b"skippedOptionalDependencies" => skipped_optional_dependencies = Some(specs),
+            let specs = match key {
+                b"dependencies" => &mut importer.dependencies,
+                b"devDependencies" => &mut importer.dev_dependencies,
+                b"optionalDependencies" => &mut importer.optional_dependencies,
+                b"skippedOptionalDependencies" => &mut importer.skipped_optional_dependencies,
+                b"dependenciesMeta" if rest.is_none() => {
+                    self.consume_line(&line);
+                    let meta = dedent(&self.take_block(6)?, 6)?;
+                    importer.dependencies_meta = Some(yaml_serde::from_str(&meta).ok()?);
+                    continue;
+                }
+                b"linkDirectory" | b"publishDirectory" => {
+                    self.consume_line(&line);
+                    let value = std::str::from_utf8(rest?).ok()?;
+                    let value = yaml_serde::from_str(value).ok()?;
+                    match key {
+                        b"linkDirectory" => importer.link_directory = value,
+                        _ => importer.publish_directory = value,
+                    }
+                    continue;
+                }
                 _ => {
                     core::hint::cold_path();
                     return None;
                 }
+            };
+            if rest.is_some() {
+                return None;
             }
+            self.consume_line(&line);
+            *specs = Some(self.parse_dep_specs(6)?);
         }
-        Some(RawImporter {
-            dependencies,
-            dev_dependencies,
-            optional_dependencies,
-            skipped_optional_dependencies,
-        })
+        Some(importer)
     }
 
     /// Parse a block of `<pkg>:` entries each with `specifier:` /
@@ -609,15 +617,6 @@ fn default_package_info() -> RawPackageInfo {
     // a constant through serde with an `.expect` on each call. A
     // differential test pins this equivalence to serde's `{}` parse.
     RawPackageInfo::default()
-}
-
-fn default_importer() -> RawImporter {
-    RawImporter {
-        dependencies: None,
-        dev_dependencies: None,
-        optional_dependencies: None,
-        skipped_optional_dependencies: None,
-    }
 }
 
 fn default_snapshot() -> RawSnapshot {

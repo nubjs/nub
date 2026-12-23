@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const COMMAND: &str = "cargo run -p aube-settings --bin generate-settings-docs";
+const PAGE: &str = "docs/settings/index.md";
 
 struct SettingRef<'a> {
     meta: &'a SettingMeta,
@@ -11,9 +12,16 @@ struct SettingRef<'a> {
 }
 
 fn main() {
-    let root = workspace_root();
+    let path = workspace_root().join(PAGE);
+    let out_dir = path.parent().unwrap();
+    fs::create_dir_all(out_dir)
+        .unwrap_or_else(|e| panic!("failed to create {}: {e}", out_dir.display()));
+    fs::write(&path, page()).unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
+    println!("generated {PAGE}");
+}
+
+fn page() -> String {
     let settings_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("settings.toml");
-    let out_dir = root.join("docs/settings");
     let raw = fs::read_to_string(&settings_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", settings_path.display()));
 
@@ -29,14 +37,7 @@ fn main() {
         })
         .collect::<Vec<_>>();
 
-    fs::create_dir_all(&out_dir)
-        .unwrap_or_else(|e| panic!("failed to create {}: {e}", out_dir.display()));
-
-    let markdown = render_page(&ordered);
-    let path = out_dir.join("index.md");
-    fs::write(&path, markdown)
-        .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
-    println!("generated {}", path.strip_prefix(&root).unwrap().display());
+    render_page(&ordered)
 }
 
 fn workspace_root() -> PathBuf {
@@ -294,6 +295,20 @@ fn markdown_text_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// By line, because a Windows checkout can have CRLF.
+    #[test]
+    fn the_committed_page_matches_the_registry() {
+        let committed = fs::read_to_string(workspace_root().join(PAGE)).unwrap();
+        let differs = (committed.lines().map(Some).chain([None]))
+            .zip(page().lines().map(Some).chain([None]))
+            .position(|(committed, generated)| committed != generated);
+        assert!(
+            differs.is_none(),
+            "{PAGE} differs from settings.toml from line {} on. Run `{COMMAND}` in vendor/aube.",
+            differs.unwrap_or_default() + 1
+        );
+    }
 
     #[test]
     fn code_span_leaves_angle_brackets_for_markdown_to_escape() {

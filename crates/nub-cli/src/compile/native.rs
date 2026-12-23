@@ -645,10 +645,7 @@ impl NativeAddons {
         // code is inlined wherever it is reached unless it ships as files, and
         // then it needs that directory to itself.
         for (rel, dir, reached_from) in shadowed {
-            let Some(manifest) = std::fs::read_to_string(dir.join("package.json"))
-                .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            else {
+            let Some(manifest) = read_package_json(&dir) else {
                 continue;
             };
             if !manifest_runs_on(&manifest, &self.target)
@@ -780,10 +777,7 @@ impl NativeAddons {
             // was foreign would compile clean and die on the user's machine.
             // Measured: sharp for linux against a macOS-only install produced a
             // 31 MB artifact that failed at run time.
-            if let Some(manifest) = std::fs::read_to_string(dir.join("package.json"))
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            {
+            if let Some(manifest) = read_package_json(&dir) {
                 if !manifest_runs_on(&manifest, &self.target) {
                     // The ROOT is different from a dependency: the bundle has
                     // already externalised its specifier, so an artifact without
@@ -818,10 +812,7 @@ impl NativeAddons {
                 .or_default()
                 .push(rel.clone());
 
-            let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
-                continue;
-            };
-            let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
+            let Some(manifest) = read_package_json(&dir) else {
                 continue;
             };
             // The ROOT is what the eject rule convicted; every other member is
@@ -1277,10 +1268,7 @@ impl NativeAddons {
         let Some(root) = resolve_package_root(Path::new(importer), specifier) else {
             return false;
         };
-        let Ok(text) = std::fs::read_to_string(root.join("package.json")) else {
-            return false;
-        };
-        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
+        let Some(manifest) = read_package_json(&root) else {
             return false;
         };
         // The user's word beats the rules in both directions. Forcing a package
@@ -1514,18 +1502,17 @@ struct Selected {
     reached: BTreeSet<String>,
 }
 
+fn read_package_json(package: &Path) -> Option<serde_json::Value> {
+    nub_core::package_json::load(package.join("package.json")).ok()
+}
+
 /// The package a module belongs to: the nearest directory whose manifest has a name,
 /// since a `dist/esm/package.json` holding only `type` is not one.
 fn owning_package(module: &Path) -> Option<PathBuf> {
     module
         .ancestors()
         .skip(1)
-        .find(|dir| {
-            std::fs::read_to_string(dir.join("package.json"))
-                .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .is_some_and(|manifest| manifest["name"].is_string())
-        })
+        .find(|dir| read_package_json(dir).is_some_and(|manifest| manifest["name"].is_string()))
         .map(Path::to_path_buf)
 }
 
@@ -1569,11 +1556,7 @@ fn same_instance(a: &Path, b: &Path) -> bool {
         if a == b || !seen.insert((a.clone(), b.clone())) {
             return true;
         }
-        let manifest = |dir: &Path| {
-            let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
-            serde_json::from_str::<serde_json::Value>(&text).ok()
-        };
-        let (Some(left), Some(right)) = (manifest(&a), manifest(&b)) else {
+        let (Some(left), Some(right)) = (read_package_json(&a), read_package_json(&b)) else {
             return false;
         };
         if left != right || !same_files(&a, &b) {
