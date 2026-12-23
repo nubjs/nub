@@ -1327,6 +1327,15 @@ pub fn write_berry(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let text = render_berry(graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::YarnBerry)
+}
+
+/// The text [`write_berry`] puts in the file.
+pub(crate) fn render_berry(
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
     // Collapse peer-context variants to one entry per canonical
     // `(name, version)` — same as the classic writer. The canonical
     // key is `name@version`; we need it to look up a package's extra
@@ -1564,8 +1573,7 @@ pub fn write_berry(
         out.push_str(block);
     }
 
-    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::YarnBerry)?;
-    Ok(())
+    Ok(out)
 }
 
 /// The canonical header-spec used for a berry block's first

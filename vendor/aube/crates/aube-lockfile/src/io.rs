@@ -1,4 +1,4 @@
-use crate::{LockedPackage, LockfileGraph, bun, npm, pnpm, yarn};
+use crate::{LocalSource, LockedPackage, LockfileGraph, bun, npm, pnpm, yarn};
 use aube_util::pkg::PlainRanges;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -444,39 +444,26 @@ fn write_lockfile_with(
     // a not-yet-migrated project from writing anything: a graph-equal install /
     // `--force` re-resolve leaves the old lockfile exactly as-is (no rename, no
     // new file). The rename rides ONLY a real change (the write below).
-    if no_churn
-        && let Some(replaced) = replaced
-        && let Some(existing) = &existing
-        && lockfile_write_is_noop(existing, kind, graph)
-    {
-        tracing::debug!(
-            "no-churn: resolved graph matches existing {}; skipping rewrite",
-            replaced
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&filename)
-        );
+    let text = match existing.as_ref().filter(|_| no_churn) {
+        Some(existing) => changed_text(&path, existing, graph, manifest, kind)?,
+        None => Some(render(&path, graph, manifest, kind)?),
+    };
+    let Some(text) = text else {
+        tracing::debug!("no-churn: resolved graph matches the existing lockfile; skipping rewrite");
         // Never leave two canonical lockfiles: when the CURRENT-name file is
         // the one we matched (it exists), a pre-rename dup beside it is
         // redundant cruft (reads resolve to the current name) — prune it.
         // When only the legacy exists, it stays untouched (the no-op
         // contract: a no-op op on a not-yet-migrated project changes
         // nothing).
-        if *replaced == path {
+        if replaced == Some(&path) {
             for lp in &legacy_present {
                 let _ = std::fs::remove_file(lp);
             }
         }
         return Ok(path);
-    }
-
-    match kind {
-        LockfileKind::Aube | LockfileKind::Pnpm => pnpm::write(&path, graph, manifest)?,
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::write(&path, graph, manifest)?,
-        LockfileKind::Yarn => yarn::write_classic(&path, graph, manifest)?,
-        LockfileKind::YarnBerry => yarn::write_berry(&path, graph, manifest)?,
-        LockfileKind::Bun => bun::write(&path, graph, manifest)?,
-    }
+    };
+    atomic_write_lockfile(&path, text.as_bytes(), kind)?;
 
     // A real canonical write just landed under the CURRENT name; complete the
     // one-time rename by removing any pre-rename LEGACY file so the project ends
@@ -486,6 +473,46 @@ fn write_lockfile_with(
         let _ = std::fs::remove_file(lp);
     }
     Ok(path)
+}
+
+/// What a `kind` lockfile at `path` gets for `graph`, or `None` when `existing`, read
+/// from the file it would replace, says the same.
+///
+/// A resolve and a reader spell parts of one graph differently: npm's and Bun's readers
+/// add a package for each project of a workspace, and a resolve records the version an
+/// override put in place of a declared range. So a graph that differs from the file's is
+/// written out and read back before the two are compared again. For `bun.lock` nothing less
+/// will do, as it records more of a project than a graph holds, such as all of its peers.
+fn changed_text(
+    path: &Path,
+    existing: &LockfileGraph,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    kind: LockfileKind,
+) -> Result<Option<String>, Error> {
+    if kind != LockfileKind::Bun && lockfile_write_is_noop(existing, kind, graph) {
+        return Ok(None);
+    }
+    let text = render(path, graph, manifest, kind)?;
+    let read_back = parse_one(path, text.clone(), kind, manifest, ParseOptions::default());
+    let same = read_back.is_ok_and(|graph| records_the_same(existing, kind, &graph));
+    Ok((!same).then_some(text))
+}
+
+/// The text of a `kind` lockfile at `path` that holds `graph`.
+fn render(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    kind: LockfileKind,
+) -> Result<String, Error> {
+    match kind {
+        LockfileKind::Aube | LockfileKind::Pnpm => pnpm::render(path, graph, manifest),
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::render(path, graph, manifest),
+        LockfileKind::Yarn => yarn::render_classic(path, graph, manifest),
+        LockfileKind::YarnBerry => yarn::render_berry(graph, manifest),
+        LockfileKind::Bun => bun::render(path, graph, manifest),
+    }
 }
 
 /// The `package.json` of `importer`, read from disk: a lockfile records what
@@ -635,6 +662,28 @@ fn lockfile_write_is_noop(
     let no_build = |_: &LockedPackage| false;
     crate::graph_hash::graph_identity_hash(graph, &no_build)
         == crate::graph_hash::graph_identity_hash(existing, &no_build)
+}
+
+/// Whether two graphs read from `kind` lockfiles, the one on disk and the one that
+/// would replace it, say the same. Both hold what a resolved graph leaves out: what
+/// the `package.json` files of a workspace's own projects say of them. The root's name
+/// alone is no reason to write: Bun leaves the old one in `bun.lock` as well.
+fn records_the_same(existing: &LockfileGraph, kind: LockfileKind, new: &LockfileGraph) -> bool {
+    fn project_fields(graph: &LockfileGraph) -> impl Iterator<Item = impl PartialEq> {
+        let projects = graph.workspace_extra_fields.iter();
+        projects
+            .flat_map(|(path, fields)| fields.iter().map(move |field| (path.as_str(), field)))
+            .filter(|(path, (field, _))| (*path, field.as_str()) != (".", "name"))
+    }
+    fn project_peers(graph: &LockfileGraph) -> impl Iterator<Item = impl PartialEq> {
+        let packages = graph.packages.values();
+        packages
+            .filter(|pkg| matches!(pkg.local_source, Some(LocalSource::Link(_))))
+            .map(|pkg| &pkg.peer_dependencies)
+    }
+    lockfile_write_is_noop(existing, kind, new)
+        && project_fields(existing).eq(project_fields(new))
+        && project_peers(existing).eq(project_peers(new))
 }
 
 /// Whether `a` and `b` record the same config in a `kind` lockfile.
@@ -1430,8 +1479,7 @@ mod tests {
                 for (before, after) in [(&without, &with), (&with, &without)] {
                     let dir = tempfile::tempdir().unwrap();
                     let path = super::rewrite_lockfile_as(dir.path(), before, &manifest, kind);
-                    let existing = parsed(&path.unwrap(), kind);
-                    let noop = |graph| super::lockfile_write_is_noop(&existing, kind, graph);
+                    let noop = |graph| is_noop(path.as_ref().unwrap(), graph, &manifest, kind);
                     assert!(noop(before), "{kind:?}, change {index}, as it is");
                     assert!(!noop(after), "{kind:?}, change {index}");
                 }
@@ -1463,12 +1511,11 @@ mod tests {
         for (kind, same) in [(LockfileKind::Bun, true), (LockfileKind::Pnpm, false)] {
             let dir = tempfile::tempdir().unwrap();
             let path = super::rewrite_lockfile_as(dir.path(), &patched, &depends, kind).unwrap();
-            let existing = parsed(&path, kind);
-            assert!(super::lockfile_write_is_noop(&existing, kind, &patched));
+            assert!(is_noop(&path, &patched, &depends, kind));
             let mut edited = patched.clone();
             let hashes = &mut edited.patched_dependency_hashes;
             hashes.insert("foo@1.0.0".into(), "b".repeat(64));
-            let noop = super::lockfile_write_is_noop(&existing, kind, &edited);
+            let noop = is_noop(&path, &edited, &depends, kind);
             assert_eq!(noop, same, "{kind:?} with another patch in the same file");
         }
         // npm's format records none of it, so the file is left alone.
@@ -1477,16 +1524,110 @@ mod tests {
         let path = super::rewrite_lockfile_as(dir.path(), &without, &manifest, kind).unwrap();
         let mut with = without.clone();
         override_one(&mut with);
-        let existing = parsed(&path, kind);
-        assert!(super::lockfile_write_is_noop(&existing, kind, &with));
+        assert!(is_noop(&path, &with, &manifest, kind));
         // Only the reader's record says that the file has a member as a package.
-        let mut existing = existing;
+        let mut existing = parsed(&path, kind);
         existing.unlinked_members.insert(crate::UnlinkedMember {
             name: "lib".into(),
             version: "1.0.5".into(),
             dir: "packages/lib".into(),
         });
-        assert!(!super::lockfile_write_is_noop(&existing, kind, &with));
+        let text = super::changed_text(&path, &existing, &with, &manifest, kind);
+        assert!(text.unwrap().is_some());
+    }
+
+    /// Whether a no-churn write of `graph` leaves the lockfile at `path` alone.
+    fn is_noop(
+        path: &Path,
+        graph: &LockfileGraph,
+        manifest: &aube_manifest::PackageJson,
+        kind: LockfileKind,
+    ) -> bool {
+        let content = super::read_lockfile(path).unwrap();
+        let options = super::ParseOptions::default();
+        let existing = super::parse_one(path, content, kind, manifest, options);
+        super::changed_text(path, &existing.unwrap(), graph, manifest, kind)
+            .unwrap()
+            .is_none()
+    }
+
+    /// A project's own package.json has no place in a resolved graph, and an
+    /// override is in one as the version it gives.
+    #[test]
+    fn a_workspace_and_an_overridden_dependency_are_written_only_when_they_change() {
+        let root = serde_json::json!({
+            "name": "p",
+            "workspaces": ["packages/*"],
+            "dependencies": {"foo": "^1.0.0"},
+            "overrides": {"foo": "2.0.0"},
+        });
+        let root: aube_manifest::PackageJson = serde_json::from_value(root).unwrap();
+        let foo = LockedPackage {
+            name: "foo".into(),
+            version: "2.0.0".into(),
+            dep_path: "foo@2.0.0".into(),
+            integrity: Some("sha512-AAA==".into()),
+            ..Default::default()
+        };
+        let mut graph = LockfileGraph::default();
+        graph.overrides.insert("foo".into(), "2.0.0".into());
+        graph.packages.insert("foo@2.0.0".into(), foo);
+        let resolved = DirectDep {
+            name: "foo".into(),
+            dep_path: "foo@2.0.0".into(),
+            dep_type: DepType::Production,
+            specifier: Some("2.0.0".into()),
+        };
+        graph.importers.insert(".".into(), vec![resolved]);
+        graph.importers.insert("packages/a".into(), Vec::new());
+        // Nothing installs this one, so only the project's own entry names it.
+        let peers = |range: &str| serde_json::json!({"bar": range});
+        let member = serde_json::json!({
+            "name": "a",
+            "version": "1.0.0",
+            "peerDependencies": peers(">=1"),
+        });
+        for kind in [LockfileKind::Bun, LockfileKind::Npm] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("packages/a")).unwrap();
+            let declare = |member: &serde_json::Value| {
+                let path = dir.path().join("packages/a/package.json");
+                std::fs::write(path, member.to_string()).unwrap();
+            };
+            declare(&member);
+            let path = super::rewrite_lockfile_as(dir.path(), &graph, &root, kind).unwrap();
+            assert!(is_noop(&path, &graph, &root, kind), "{kind:?} as it is");
+            for (field, value) in [
+                ("version", serde_json::json!("1.0.1")),
+                ("peerDependencies", peers(">=2")),
+            ] {
+                let mut edited = member.clone();
+                edited[field] = value;
+                declare(&edited);
+                let noop = is_noop(&path, &graph, &root, kind);
+                assert!(!noop, "{kind:?} with another {field}");
+            }
+        }
+    }
+
+    /// A peer that a project declares is not in its graph. Neither is the root's name,
+    /// which Bun leaves as it was until something else changes.
+    #[test]
+    fn a_peer_of_a_bun_project_is_written_and_another_name_is_not() {
+        let manifest = |name: &str, peers: serde_json::Value| -> aube_manifest::PackageJson {
+            let manifest = serde_json::json!({"name": name, "peerDependencies": peers});
+            serde_json::from_value(manifest).unwrap()
+        };
+        let mut graph = LockfileGraph::default();
+        graph.importers.insert(".".into(), Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let kind = LockfileKind::Bun;
+        let before = manifest("p", serde_json::json!({}));
+        let path = super::rewrite_lockfile_as(dir.path(), &graph, &before, kind).unwrap();
+        let renamed = manifest("q", serde_json::json!({}));
+        assert!(is_noop(&path, &graph, &renamed, kind));
+        let with_peer = manifest("p", serde_json::json!({"foo": "^1.0.0"}));
+        assert!(!is_noop(&path, &graph, &with_peer, kind));
     }
 
     fn parsed(path: &Path, kind: LockfileKind) -> LockfileGraph {
@@ -1736,11 +1877,7 @@ mod tests {
             let kind = LockfileKind::Pnpm;
             let path = super::rewrite_lockfile_as(dir.path(), on_disk, &manifest, kind).unwrap();
             let written = std::fs::read_to_string(&path).unwrap();
-            assert_eq!(
-                super::lockfile_write_is_noop(&parsed(&path, kind), kind, graph),
-                noop,
-                "{written}"
-            );
+            assert_eq!(is_noop(&path, graph, &manifest, kind), noop, "{written}");
         }
     }
 

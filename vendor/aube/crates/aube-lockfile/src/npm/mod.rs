@@ -27,6 +27,7 @@ pub(crate) use layout::{
 pub(crate) use read::parse_str;
 pub use read::{parse, unlinked_members};
 pub(crate) use source::local_git_source_from_resolved;
+pub(crate) use write::render;
 pub use write::write;
 
 #[cfg(test)]

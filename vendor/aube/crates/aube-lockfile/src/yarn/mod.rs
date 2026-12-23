@@ -55,7 +55,9 @@ use crate::{Error, LockfileGraph};
 use std::borrow::Cow;
 use std::path::Path;
 
+pub(crate) use berry::render_berry;
 pub use berry::write_berry;
+pub(crate) use classic::render_classic;
 pub use classic::write_classic;
 
 /// Parse a yarn.lock file into a LockfileGraph, dispatching between

@@ -19,6 +19,7 @@ pub use env::{
 };
 pub(crate) use read::parse_str;
 pub use read::{parse, parse_with_options};
+pub(crate) use write::render;
 pub use write::write;
 
 /// Benchmark-only shims comparing the byte-cursor subset parser against
