@@ -59,13 +59,15 @@ pub(crate) struct TaggedOverride {
     pub(crate) source: OverrideSource,
     pub(crate) key: String,
     pub(crate) value: String,
+    /// Written in npm's nested form, `{"parent": {"child": "1"}}`.
+    pub(crate) nested: bool,
 }
 
 /// Gather the manifest's override entries as a flat, source-tagged list — no
 /// merge, no precedence, no `$name` resolution. Order within each source is
 /// declaration order; order across sources is `resolutions`, then
 /// `pnpm.overrides`, then top-level `overrides` (matching the engine's own
-/// fold precedence). Malformed keys (empty) and non-string values are dropped.
+/// fold precedence).
 /// Reads the manifest's raw `extra` map directly — the neutral seam the engine
 /// used to expose as `PackageJson::tagged_overrides`.
 pub(crate) fn gather_tagged_overrides(manifest: &PackageJson) -> Vec<TaggedOverride> {
@@ -73,16 +75,13 @@ pub(crate) fn gather_tagged_overrides(manifest: &PackageJson) -> Vec<TaggedOverr
     let push = |out: &mut Vec<TaggedOverride>,
                 source: OverrideSource,
                 obj: &serde_json::Map<String, serde_json::Value>| {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str()
-                && !k.is_empty()
-            {
-                out.push(TaggedOverride {
-                    source,
-                    key: k.clone(),
-                    value: s.to_string(),
-                });
-            }
+        for (key, value) in aube_manifest::flatten_overrides(obj) {
+            out.push(TaggedOverride {
+                source,
+                nested: !obj.get(&key).is_some_and(serde_json::Value::is_string),
+                key,
+                value,
+            });
         }
     };
 
@@ -286,7 +285,14 @@ pub(crate) fn scope_overrides(
         OverrideSource::NamespacedOverrides => honors_namespaced_overrides(role),
     };
 
-    let kept: Vec<TaggedOverride> = tagged.iter().filter(|t| keep(t.source)).cloned().collect();
+    // Only npm's `overrides` nests. pnpm fails on an object, and Bun skips one
+    // before 1.4 and reads it by rules of its own since.
+    let nests = |source| source == OverrideSource::Overrides && role != Role::Bun;
+    let kept: Vec<TaggedOverride> = tagged
+        .iter()
+        .filter(|t| keep(t.source) && (!t.nested || nests(t.source)))
+        .cloned()
+        .collect();
     let effective = fold_tagged_overrides(kept);
 
     // Which graph-shaping *fields* were present but dropped. Branded
@@ -419,6 +425,7 @@ mod tests {
             source,
             key: key.to_string(),
             value: value.to_string(),
+            nested: false,
         }
     }
 
@@ -434,6 +441,27 @@ mod tests {
         );
         assert_eq!(role_of(None, Some(LockfileKind::Aube)), Some(Role::Nub));
         assert_eq!(role_of(None, None), None);
+    }
+
+    #[test]
+    fn nested_overrides_apply_only_where_npms_do() {
+        let manifest: PackageJson = serde_json::from_str(
+            r#"{
+                "overrides": {"foo": {".": "1", "bar": "2"}, "bar": "3"},
+                "pnpm": {"overrides": {"foo": {"bar": "2"}, "baz": "4"}}
+            }"#,
+        )
+        .unwrap();
+        let tagged = gather_tagged_overrides(&manifest);
+        for (role, want) in [
+            (Role::Npm, &["foo", "foo>**>bar", "bar"][..]),
+            (Role::Nub, &["foo", "foo>**>bar", "bar"]),
+            (Role::Bun, &["bar"]),
+            (Role::Pnpm, &["baz"]),
+        ] {
+            let (effective, _) = scope_overrides(role, None, None, &tagged);
+            assert_eq!(effective.keys().collect::<Vec<_>>(), want, "{role:?}");
+        }
     }
 
     #[test]

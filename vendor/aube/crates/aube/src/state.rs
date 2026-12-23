@@ -215,10 +215,13 @@ pub struct InstallState {
     /// for a local package. The next one must not warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
-    /// `local_directory_hashes` covers `file:` tarballs. Older state covers
-    /// only directories, so it cannot tell a rebuilt archive apart.
-    #[serde(default)]
-    pub local_archives_hashed: bool,
+    /// The checksum each `file:` tarball was installed at, keyed like
+    /// `local_directory_hashes`: the integrity the lockfile records for it,
+    /// which the install verified or computed. A rebuild can keep the size,
+    /// mtime and mode, so the warm path hashes the bytes rather than stat
+    /// them. `None` means older state, which the install path checks once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_archive_integrity: Option<BTreeMap<String, String>>,
     /// Whether the install handed its git dependencies' nested installs an
     /// explicit `--ignore-scripts=false`, or `None` with no git dependency.
     /// See [`git_prepare_flag`].
@@ -281,8 +284,8 @@ struct FreshnessState {
     workspace_selection_recorded: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_drift_accepted: bool,
-    #[serde(default)]
-    local_archives_hashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_archive_integrity: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_prepare_forced: Option<bool>,
 }
@@ -432,7 +435,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
-            local_archives_hashed: state.local_archives_hashed,
+            local_archive_integrity: state.local_archive_integrity.clone(),
             git_prepare_forced: state.git_prepare_forced,
         }
     }
@@ -900,11 +903,6 @@ fn check_needs_install_compute(
         return Some("no lockfile found".into());
     }
 
-    // Which packages are archives is only known from the lockfile, so every
-    // older state is checked once. Install path only, as above.
-    if cli_flags.is_some() && !state.local_archives_hashed {
-        return Some("local archive fingerprints not recorded".to_string());
-    }
     let Some(local_directory_hashes) = state.local_directory_hashes.as_mut() else {
         return Some("local dependency fingerprints not recorded".to_string());
     };
@@ -941,6 +939,33 @@ fn check_needs_install_compute(
                 return Some(format!("local dependency {rel} is unreadable"));
             }
         }
+    }
+    // Archives are hashed, not stat'd: a rebuild can keep the size, mtime and
+    // mode. Last, so the hash runs only when it decides the answer. Which
+    // packages are archives is only known from the lockfile, so older state,
+    // which records none, is checked once on the install path.
+    match &state.local_archive_integrity {
+        Some(archives) => {
+            for (rel, integrity) in archives {
+                let path = project_dir.join(rel);
+                match aube_store::local_archive_matches(&path, integrity) {
+                    Ok(true) => {}
+                    Ok(false) => return Some(format!("local dependency {rel} has changed")),
+                    Err(err) => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            error = %err,
+                            "local archive read failed"
+                        );
+                        return Some(format!("local dependency {rel} is unreadable"));
+                    }
+                }
+            }
+        }
+        None if cli_flags.is_some() => {
+            return Some("local archive checksums not recorded".to_string());
+        }
+        None => {}
     }
     if (refreshed_metadata || refreshed_lockfile_meta)
         && let Err(err) = write_fresh_state(&state_path, &state)
@@ -1353,6 +1378,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
     // to verify; empty for the default shared layout.
     let (member_lockfile_hashes, member_lockfile_meta) = collect_member_lockfile_state(project_dir);
     let local_directory_hashes = collect_local_directory_hashes(project_dir, layout.graph)?;
+    let local_archive_integrity = collect_local_archive_integrity(project_dir, layout.graph)?;
     let license_fingerprint = license_state_fingerprint(&graph_lthash, &package_content_hashes);
 
     let state = InstallState {
@@ -1380,7 +1406,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection,
         workspace_selection_recorded: true,
         local_drift_accepted,
-        local_archives_hashed: true,
+        local_archive_integrity: Some(local_archive_integrity),
         git_prepare_forced,
     };
 
@@ -1472,7 +1498,6 @@ fn collect_local_directory_hashes(
     for pkg in graph.packages.values() {
         let rel = match pkg.local_source.as_ref() {
             Some(aube_lockfile::LocalSource::Directory(rel))
-            | Some(aube_lockfile::LocalSource::Tarball(rel))
             | Some(aube_lockfile::LocalSource::Portal(rel)) => rel,
             _ => continue,
         };
@@ -1493,6 +1518,30 @@ fn collect_local_directory_hashes(
         );
     }
     Ok(hashes)
+}
+
+/// What [`InstallState::local_archive_integrity`] records. An entry that
+/// came from a lockfile with no checksum yet is hashed here.
+fn collect_local_archive_integrity(
+    project_dir: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Result<BTreeMap<String, String>, std::io::Error> {
+    let mut archives = BTreeMap::new();
+    for pkg in graph.packages.values() {
+        let Some(aube_lockfile::LocalSource::Tarball(rel)) = &pkg.local_source else {
+            continue;
+        };
+        let key = rel.to_string_lossy().replace('\\', "/");
+        if archives.contains_key(&key) {
+            continue;
+        }
+        let integrity = match &pkg.integrity {
+            Some(integrity) => integrity.clone(),
+            None => aube_store::sha512_integrity(&std::fs::read(project_dir.join(rel))?),
+        };
+        archives.insert(key, integrity);
+    }
+    Ok(archives)
 }
 
 fn snapshot_active_lockfile(
@@ -2278,6 +2327,64 @@ fn no_integrity_binding_file(dir: &Path, url: &str) -> PathBuf {
     ))
 }
 
+/// What a no-integrity package's binding is kept under. `None` for a package the
+/// lockfile pins to another host, since the registry can hold other bytes for the
+/// same version.
+pub fn no_integrity_binding_key(
+    client: &aube_registry::client::RegistryClient,
+    registry_name: &str,
+    version: &str,
+    tarball_url: Option<&str>,
+) -> Option<String> {
+    (!client.is_pinned_elsewhere(registry_name, tarball_url))
+        .then(|| no_integrity_source(client, registry_name, version, tarball_url))
+}
+
+/// Where a no-integrity package comes from: its tarball on the configured registry,
+/// and the lockfile's own address if that is another one. Several registries can
+/// share a host, each under a path of its own, and a frozen install checks such an
+/// address against the project's registry. So one accepted under another registry
+/// answers for nothing here.
+fn no_integrity_source(
+    client: &aube_registry::client::RegistryClient,
+    registry_name: &str,
+    version: &str,
+    tarball_url: Option<&str>,
+) -> String {
+    let registry = client.tarball_url(registry_name, version);
+    match tarball_url {
+        Some(url) if url != registry => format!("{registry} {url}"),
+        _ => registry,
+    }
+}
+
+/// The [`no_integrity_source`] of each registry package without a checksum, by dep path.
+/// It takes the checksum's part in the name of the package's folder in the global
+/// virtual store: two registries can hold other bytes for one version, and the
+/// name has to be known before the download.
+pub fn no_integrity_sources(
+    project_dir: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+) -> BTreeMap<String, String> {
+    let mut packages = graph
+        .packages
+        .iter()
+        .filter(|(_, pkg)| pkg.integrity.is_none() && pkg.local_source.is_none())
+        .peekable();
+    if packages.peek().is_none() {
+        return BTreeMap::new();
+    }
+    let client = crate::commands::make_client(project_dir);
+    packages
+        .map(|(dep_path, pkg)| {
+            let pinned = pkg.tarball_url.as_deref();
+            let name = pkg.registry_name();
+            let source = no_integrity_source(&client, name, &pkg.version, pinned);
+            (dep_path.clone(), source)
+        })
+        .collect()
+}
+
 /// Read the global no-integrity binding for one resolved tarball `url`: the
 /// sha512 some install computed for it, or `None` if nothing is bound. Used
 /// directly by the streaming-resolve path (which resolves packages one at a
@@ -2298,15 +2405,15 @@ pub fn read_no_integrity_binding(dir: &Path, url: &str) -> Option<String> {
 ///
 /// A no-integrity package's binding is keyed by the registry tarball URL it
 /// resolves to, derived from THIS project's configured registry (`.npmrc`)
-/// via `client.tarball_url` — NOT the lockfile's baked `resolved` field. The
-/// user's registry config, never a copied or hostile lockfile, defines the
-/// trust domain. The same coordinate resolved from a different registry
-/// hashes to a different key, so a project scoped to a locked-down registry
-/// can never link bytes another project bound from a different registry
-/// (the #212/#220 closure). A globally-shared binding for the SAME URL is
-/// intentional: it matches npm's and pnpm's per-URL global caches and is
-/// what lets a second project — and a `node_modules`-wiped relink — reuse
-/// the bytes without a re-fetch.
+/// via `client.tarball_url` — never by the lockfile's baked `resolved` field
+/// alone ([`no_integrity_binding_key`]). The user's registry config, never a
+/// copied or hostile lockfile, defines the trust domain. The same coordinate
+/// resolved from a different registry hashes to a different key, so a project
+/// scoped to a locked-down registry can never link bytes another project
+/// bound from a different registry (the #212/#220 closure). A globally-shared
+/// binding for the SAME URL is intentional: it matches npm's and pnpm's
+/// per-URL global caches and is what lets a second project — and a
+/// `node_modules`-wiped relink — reuse the bytes without a re-fetch.
 pub fn read_no_integrity_index_for<'a, I>(project_dir: &Path, pkgs: I) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = &'a aube_lockfile::LockedPackage>,
@@ -2320,9 +2427,11 @@ where
     pkgs.into_iter()
         .filter(|pkg| pkg.integrity.is_none() && pkg.local_source.is_none())
         .filter_map(|pkg| {
-            let url = client.tarball_url(pkg.registry_name(), &pkg.version);
-            read_no_integrity_binding_in(&dirs, &url)
-                .map(|sri| (format!("{}@{}", pkg.registry_name(), pkg.version), sri))
+            let name = pkg.registry_name();
+            let pinned = pkg.tarball_url.as_deref();
+            let key = no_integrity_binding_key(&client, name, &pkg.version, pinned)?;
+            read_no_integrity_binding_in(&dirs, &key)
+                .map(|sri| (format!("{name}@{}", pkg.version), sri))
         })
         .collect()
 }
@@ -3261,7 +3370,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
 
@@ -3835,7 +3944,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
@@ -3894,7 +4003,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
@@ -3948,7 +4057,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
@@ -4165,6 +4274,32 @@ mod tests {
         assert_eq!(resolved_sha512(&b).as_deref(), Some("sha512-from-b"));
     }
 
+    /// One host can serve several registries, each under a path of its own. A lockfile
+    /// that names another one's tarball gets neither registry's binding.
+    #[test]
+    fn a_lockfiles_own_address_counts_only_beside_the_projects_registry() {
+        let store = temp_project_dir("ni-path-store");
+        let one = no_integrity_project("ni-path-one", "https://reg.test/one/", &store);
+        let two = no_integrity_project("ni-path-two", "https://reg.test/two/", &store);
+        bind(&one, "sha512-one");
+        bind(&two, "sha512-two");
+
+        let tarball = |registry| format!("https://reg.test/{registry}/foo/-/foo-1.0.0.tgz");
+        let mut pkg = no_integrity_pkg();
+        pkg.tarball_url = Some(tarball("one"));
+        let mut graph = aube_lockfile::LockfileGraph::default();
+        graph.packages.insert(pkg.dep_path.clone(), pkg.clone());
+        for (project, checksum, source) in [
+            (&one, Some("sha512-one"), tarball("one")),
+            (&two, None, format!("{} {}", tarball("two"), tarball("one"))),
+        ] {
+            let bound = super::read_no_integrity_index_for(project, [&pkg]);
+            assert_eq!(bound.get("foo@1.0.0").map(String::as_str), checksum);
+            let sources = super::no_integrity_sources(project, &graph);
+            assert_eq!(sources["foo@1.0.0"], source);
+        }
+    }
+
     #[test]
     fn stale_in_node_modules_binding_is_ignored() {
         let store = temp_project_dir("ni-migrate-store");
@@ -4241,7 +4376,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
         let reformatted = r#"{
@@ -4311,7 +4446,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
 
@@ -4396,7 +4531,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
 
@@ -4460,7 +4595,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
 
@@ -4782,7 +4917,7 @@ mod tests {
                 workspace_selection: None,
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,
-                local_archives_hashed: true,
+                local_archive_integrity: Some(BTreeMap::new()),
                 git_prepare_forced: None,
             }
         }

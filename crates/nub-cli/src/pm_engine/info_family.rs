@@ -27,24 +27,6 @@
 //! channel — the engine prints query results directly, exactly as `aube`
 //! itself would.
 //!
-//! # No-lockfile pre-flight (brand boundary)
-//!
-//! The engine's lockfile-reading query verbs handle a missing lockfile with
-//! a *direct* `eprintln!("No lockfile found. Run `aube install` …")` and
-//! exit 0 — text that never becomes a `miette::Report`, so the presentation
-//! rewrite can't touch it. To keep that engine spelling off nub's stderr,
-//! each of those verbs pre-flights: resolve the directory whose lockfile the
-//! engine will read (replicating the engine's private `dirs::project_root` /
-//! `workspace_or_project_root` walk — see [`EngineRoot`]), and when it holds
-//! no lockfile, emit the same message through [`super::present::info`]
-//! (which rebrands the `aube install` hint) and exit 0 without entering the
-//! engine. Known divergences, all confined to never-installed projects and
-//! all exit-0-with-an-actionable-message: a `--filter` run that would have
-//! reported "No projects matched…" (or errored under `--fail-if-no-match`)
-//! reports "No lockfile found…" instead, because the engine only checks
-//! selectors before the lockfile read and replicating selector resolution
-//! here is not worth the drift risk.
-//!
 //! # Write gate
 //!
 //! `audit --fix=update` rewrites the lockfile (the only write in this
@@ -83,7 +65,7 @@
 //!   (`aube-workspace.yaml` → `pnpm-workspace.yaml`, `why`'s
 //!   `.aube/<dep_path>` example → `.store/<dep_path>`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use anyhow::Result;
@@ -302,19 +284,6 @@ fn run_list(typed: &str, args: &[String], force_long: bool) -> Result<i32> {
     } else {
         super::engine_session_quiet(cli.dir.as_deref())?
     };
-    // `--json` (or `--format json`) must emit a parseable empty array on
-    // stdout in the never-installed state, not empty-stdout + a prose note.
-    let want_json = cli.args.json || cli.args.format == aube::commands::list::ListFormat::Json;
-    let empty = if want_json {
-        EmptyState::ListJson
-    } else {
-        EmptyState::Prose(MSG_POPULATE)
-    };
-    if !cli.args.global
-        && let Some(code) = no_lockfile_short_circuit(EngineRoot::WorkspaceOrProject, empty)?
-    {
-        return Ok(code);
-    }
     let filter = effective_filter(&cli.filter);
     finish(
         session
@@ -329,11 +298,6 @@ fn run_why(typed: &str, args: &[String]) -> Result<i32> {
         Parsed::Exit(code) => return Ok(code),
     };
     let session = super::engine_session_quiet(cli.dir.as_deref())?;
-    if let Some(code) =
-        no_lockfile_short_circuit(EngineRoot::WorkspaceOrProject, EmptyState::Prose(MSG_FIRST))?
-    {
-        return Ok(code);
-    }
     let filter = effective_filter(&cli.filter);
     finish(
         session
@@ -353,26 +317,6 @@ fn run_outdated(typed: &str, args: &[String]) -> Result<i32> {
         super::engine_session_quiet(cli.dir.as_deref())?
     };
     let filter = effective_filter(&cli.filter);
-    // The engine reads at the project root, except: a `--filter` run
-    // re-roots at the workspace root (`select_workspace_packages`), and `-w`
-    // retargets to the workspace root when one exists.
-    let root = if !filter.is_empty() || cli.args.workspace_root {
-        EngineRoot::WorkspaceOrProject
-    } else {
-        EngineRoot::Project
-    };
-    // `--json` must emit a parseable empty object on stdout in the
-    // never-installed state, not empty-stdout + a prose note.
-    let empty = if cli.args.json {
-        EmptyState::OutdatedJson
-    } else {
-        EmptyState::Prose(MSG_FIRST)
-    };
-    if !cli.args.global
-        && let Some(code) = no_lockfile_short_circuit(root, empty)?
-    {
-        return Ok(code);
-    }
     finish_code(
         session
             .runtime
@@ -386,11 +330,6 @@ fn run_query(typed: &str, args: &[String]) -> Result<i32> {
         Parsed::Exit(code) => return Ok(code),
     };
     let session = super::engine_session_quiet(cli.dir.as_deref())?;
-    if let Some(code) =
-        no_lockfile_short_circuit(EngineRoot::WorkspaceOrProject, EmptyState::Prose(MSG_FIRST))?
-    {
-        return Ok(code);
-    }
     let filter = effective_filter(&cli.filter);
     finish(
         session
@@ -422,8 +361,6 @@ fn run_audit(typed: &str, args: &[String]) -> Result<i32> {
              \x20\x20overrides only), or apply the update with yarn directly."
         ));
     }
-    // Missing lockfile is a miette error here (`load_graph`), not a direct
-    // eprintln — the presentation rewrite covers it; no pre-flight needed.
     finish_code(
         session
             .runtime
@@ -438,11 +375,6 @@ fn run_licenses(typed: &str, args: &[String]) -> Result<i32> {
         Parsed::Exit(code) => return Ok(code),
     };
     let session = super::engine_session_quiet(cli.dir.as_deref())?;
-    if let Some(code) =
-        no_lockfile_short_circuit(EngineRoot::Project, EmptyState::Prose(MSG_FIRST))?
-    {
-        return Ok(code);
-    }
     finish(
         session
             .runtime
@@ -456,11 +388,6 @@ fn run_deprecations(typed: &str, args: &[String]) -> Result<i32> {
         Parsed::Exit(code) => return Ok(code),
     };
     let session = super::engine_session_quiet(cli.dir.as_deref())?;
-    if let Some(code) =
-        no_lockfile_short_circuit(EngineRoot::Project, EmptyState::Prose(MSG_FIRST))?
-    {
-        return Ok(code);
-    }
     // `--exit-code` ⇒ Some(1) when deprecations are found.
     finish_code(
         session
@@ -594,124 +521,10 @@ fn run_root(typed: &str, args: &[String]) -> Result<i32> {
     )
 }
 
-// ── no-lockfile pre-flight ──────────────────────────────────────────────────
-
-/// Upstream literals from the engine's no-lockfile `eprintln!` paths. The
-/// `aube install` spelling is intentional: the message goes out through
-/// `present::info`, whose rewrite rebrands it — keeping the text
-/// byte-identical to upstream apart from the brand.
-const MSG_POPULATE: &str = "No lockfile found. Run `aube install` to populate node_modules.";
-const MSG_FIRST: &str = "No lockfile found. Run `aube install` first.";
-
-/// Which directory the engine will read the lockfile from — mirrors the
-/// engine's private `dirs::project_root()` / `dirs::workspace_or_project_root()`
-/// (vendor/aube/crates/aube/src/dirs.rs), which this file replicates because
-/// `aube::dirs` is crate-private at the pinned API.
-enum EngineRoot {
-    /// Nearest ancestor with a `package.json` (licenses, deprecations,
-    /// unfiltered outdated).
-    Project,
-    /// Workspace root when one exists, else the project root (list, why,
-    /// query; outdated under `--filter`/`-w`).
-    WorkspaceOrProject,
-}
-
-/// What the no-lockfile short-circuit emits in place of running the engine.
-/// The default `Prose` path prints the engine's rebranded "No lockfile found…"
-/// note to stderr (exit 0). The JSON variants exist because a `--json` query
-/// must ALWAYS emit parseable JSON on stdout — never empty-stdout + a prose
-/// stderr note — so `nub list --json | jq` / `nub outdated --json | jq`
-/// behave like pnpm's, which emit the empty shape (an array of importer
-/// headers for `list`, `{}` for `outdated`) in the never-installed state.
-enum EmptyState<'a> {
-    /// Rebranded engine note to stderr; exit 0 (`why`, `query`, `licenses`,
-    /// `deprecations`, and the non-JSON `list`/`outdated` paths).
-    Prose(&'a str),
-    /// Empty `list --json` shape: a JSON array with one importer header
-    /// (`{name, version, path}`) on stdout; exit 0.
-    ListJson,
-    /// Empty `outdated --json` shape: `{}` on stdout; exit 0.
-    OutdatedJson,
-}
-
-/// When the engine's read directory holds no lockfile, emit the no-install
-/// empty state (see [`EmptyState`]) and exit 0 — exactly what the engine
-/// would do, minus the brand leak and the missing-JSON divergence. `None`
-/// means "let the engine run": either a lockfile exists, no root resolves
-/// (the engine's own error is brand-clean), or only a binary `bun.lockb`
-/// exists (the engine's actionable error is brand-clean too).
-fn no_lockfile_short_circuit(root: EngineRoot, empty: EmptyState<'_>) -> Result<Option<i32>> {
-    let cwd = std::env::current_dir()?;
-    let dir = match root {
-        EngineRoot::Project => find_project_root(&cwd),
-        EngineRoot::WorkspaceOrProject => {
-            find_workspace_root(&cwd).or_else(|| find_project_root(&cwd))
-        }
-    };
-    let Some(dir) = dir else {
-        return Ok(None);
-    };
-    if aube_lockfile::detect_existing_lockfile_kind(&dir).is_none()
-        && !dir.join("bun.lockb").exists()
-    {
-        match empty {
-            EmptyState::Prose(msg) => present::info(msg),
-            EmptyState::OutdatedJson => println!("{{}}"),
-            EmptyState::ListJson => println!("{}", empty_list_json(&dir)),
-        }
-        return Ok(Some(0));
-    }
-    Ok(None)
-}
-
-/// Build the empty `list --json` shape: a one-element array whose object
-/// carries the project's `name`/`version`/`path`, matching the importer
-/// header nub's populated `list --json` emits (and pnpm's empty-state array).
-/// Reads the project's `package.json` at `dir`; falls back to `(unnamed)` and
-/// omits `version` when the manifest is missing/unreadable, mirroring the
-/// engine's own `unwrap_or_else` for the name field.
-fn empty_list_json(dir: &Path) -> String {
-    let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok();
-    let mut importer = serde_json::Map::new();
-    importer.insert(
-        "name".to_string(),
-        serde_json::Value::String(
-            manifest
-                .as_ref()
-                .and_then(|m| m.name.clone())
-                .unwrap_or_else(|| "(unnamed)".to_string()),
-        ),
-    );
-    if let Some(v) = manifest.as_ref().and_then(|m| m.version.clone()) {
-        importer.insert("version".to_string(), serde_json::Value::String(v));
-    }
-    importer.insert(
-        "path".to_string(),
-        serde_json::Value::String(dir.display().to_string()),
-    );
-    serde_json::to_string_pretty(&serde_json::Value::Array(vec![serde_json::Value::Object(
-        importer,
-    )]))
-    .unwrap_or_else(|_| "[]".to_string())
-}
-
-/// Replica of the engine's `dirs::find_project_root`: nearest ancestor with
-/// a `package.json`, over the same bounded walk.
-fn find_project_root(start: &Path) -> Option<PathBuf> {
-    aube_util::path::project_ancestors(start)
-        .find(|dir| dir.join("package.json").is_file())
-        .map(Path::to_path_buf)
-}
-
-/// The engine's `dirs::find_workspace_root` minus its process cache: nearest
-/// ancestor with a workspace yaml or a `package.json` carrying a `workspaces`
-/// field, under the same home boundary.
-fn find_workspace_root(start: &Path) -> Option<PathBuf> {
-    aube_manifest::workspace::find_workspace_root(start)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     /// Parse a wrapper's argv (the words AFTER the verb), panicking on any
@@ -734,12 +547,15 @@ mod tests {
     /// nub-side additions (-C, filter flags) coexist on every verb.
     #[test]
     fn wrappers_parse_the_engine_arg_surface() {
-        let list = parse!(ListCli, &["lodash", "--json", "-r", "--depth", "2"]);
-        assert_eq!(list.args.pattern.as_deref(), Some("lodash"));
+        let list = parse!(
+            ListCli,
+            &["lodash", "zod@3", "--json", "-r", "--depth", "2"]
+        );
+        assert_eq!(list.args.packages, ["lodash", "zod@3"]);
         assert!(list.args.json && list.filter.recursive);
 
-        let why = parse!(WhyCli, &["debug", "--parseable", "-F", "app..."]);
-        assert_eq!(why.args.package, "debug");
+        let why = parse!(WhyCli, &["debug", "ms", "--parseable", "-F", "app..."]);
+        assert_eq!(why.args.packages, ["debug", "ms"]);
         assert!(why.args.parseable);
         assert_eq!(why.filter.filter, vec!["app..."]);
 
@@ -858,45 +674,5 @@ mod tests {
                 "{name} help must be brand-clean: {help}"
             );
         }
-    }
-
-    /// The engine-root replica: a workspace member resolves to itself as
-    /// project root and to the yaml dir as workspace root. (The `$HOME` walk
-    /// boundary is environment-dependent and stays untested.)
-    #[test]
-    fn engine_root_replicas_resolve_like_the_engine() {
-        // `find_workspace_root` discovers `pnpm-workspace.yaml` only when the
-        // engine context's `read_branded_pnpm_config` posture is on (the
-        // upstream default). That posture is process-global (a last-write-wins
-        // RwLock) and other tests in this binary flip it to `false` by driving
-        // `engine_brand_preflight` through a family dispatch. Serialize against
-        // them on the shared lock and set the posture true while we hold it, so
-        // the global state is stable for this test's reads.
-        let _guard = crate::pm_engine::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        aube_util::update_engine_context(|c| {
-            c.read_branded_pnpm_config = true;
-            c.read_manifest_root_config = false;
-        });
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("pnpm-workspace.yaml"),
-            "packages:\n  - 'pkgs/*'\n",
-        )
-        .unwrap();
-        let member = root.path().join("pkgs/app");
-        std::fs::create_dir_all(&member).unwrap();
-        std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
-
-        assert_eq!(find_project_root(&member), Some(member.clone()));
-        assert_eq!(
-            find_workspace_root(&member),
-            Some(root.path().to_path_buf())
-        );
-        // No markers anywhere up to the boundary ⇒ None (engine errors out
-        // with its own brand-clean message; we let it run).
-        let bare = tempfile::tempdir().unwrap();
-        assert_eq!(find_project_root(bare.path()), None);
     }
 }

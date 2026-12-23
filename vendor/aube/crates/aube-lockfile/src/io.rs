@@ -26,17 +26,32 @@ pub enum LockfileKind {
     Bun,
 }
 
-/// Options that affect lockfile parsing without changing the graph
-/// shape. Defaults preserve the historic strict parser behavior.
+/// What the project knows and its lockfile doesn't say. Defaults preserve the
+/// historic strict parser behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseOptions {
     pub strict_store_integrity: bool,
+    /// Any project by default: only an install goes by its own settings, since only it
+    /// refuses a lockfile that lacks a package.
+    pub plain_range_links: PlainRangeLinks,
+}
+
+/// Which projects of the workspace an install links to a plain range (`^1.0.0`).
+/// `excludeLinksFromLockfile` leaves such a link out of the lockfile, and so says
+/// nothing of a range that has no row: a link, or a package added since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlainRangeLinks {
+    Never,
+    /// Every project but the one at the root.
+    Members,
+    Every,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             strict_store_integrity: true,
+            plain_range_links: PlainRangeLinks::Every,
         }
     }
 }
@@ -168,6 +183,34 @@ impl LockfileKind {
             | LockfileKind::Yarn
             | LockfileKind::YarnBerry => true,
             LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => false,
+        }
+    }
+
+    /// Whether the format records the range a package declares each dependency with.
+    /// pnpm's has the version it got, and lists a dependency that is a peer as well
+    /// the way it lists any peer.
+    pub fn records_declared_ranges(self) -> bool {
+        match self {
+            LockfileKind::Aube | LockfileKind::Pnpm => false,
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => true,
+        }
+    }
+
+    /// Whether an entry has to say where its archive is. Yarn 1 takes one that
+    /// doesn't for no entry at all, and picks a version afresh.
+    pub fn requires_tarball_url(self) -> bool {
+        match self {
+            LockfileKind::Yarn => true,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
         }
     }
 
@@ -342,7 +385,11 @@ fn write_lockfile_with(
     // looks removed, and any real change drops it.
     let mut graph = std::borrow::Cow::Borrowed(graph);
     if let Some(existing) = &existing {
-        graph.to_mut().overlay_metadata_from(existing);
+        let graph = graph.to_mut();
+        graph.overlay_metadata_from(existing);
+        if kind == LockfileKind::Bun {
+            bun::keep_github_entries(graph, existing);
+        }
     }
     if !graph.runtimes.is_empty() {
         settle_runtime_pins(graph.to_mut(), project_dir, manifest);

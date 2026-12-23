@@ -12,8 +12,8 @@ use crate::{
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
-use aube_util::overrides::{OverrideMap, OverrideSelection};
-use std::collections::{BTreeMap, HashMap};
+use aube_util::overrides::{Above, Blocks, OverrideMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 impl Resolver {
@@ -64,17 +64,11 @@ impl Resolver {
             .collect();
         let with_linked;
         let manifests = if self.npm_links {
-            let from_disk = |path: &std::path::Path| PackageJson::from_path(path).ok();
-            let read: &(dyn Fn(&std::path::Path) -> Option<PackageJson> + Sync) =
-                match self.linked_manifest_reader.as_deref() {
-                    Some(read) => read,
-                    None => &from_disk,
-                };
             let found = crate::npm_linked_directories(
                 &self.project_root,
                 manifests,
                 &self.workspace_members,
-                read,
+                self.linked_manifest_reader(),
             );
             self.linked_directories = found.links;
             if found.importers.is_empty() {
@@ -123,9 +117,10 @@ impl Resolver {
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = workspace_packages
-            .get(name)
-            .is_some_and(|ws_v| version_satisfies(ws_v, range));
+        let workspace_hit = self.unlinked_workspace_root.as_deref() != Some(name)
+            && workspace_packages
+                .get(name)
+                .is_some_and(|ws_v| version_satisfies(ws_v, range));
         !aube_util::pkg::is_workspace_spec(range)
             && !aube_util::pkg::is_catalog_spec(range)
             && !aube_util::pkg::is_npm_spec(range)
@@ -133,16 +128,6 @@ impl Resolver {
             && !is_non_registry_specifier(range)
             && !self.overrides.contains_key(name)
             && !workspace_hit
-    }
-
-    /// What an override's `parent>child` takes the project at `path` to be. To
-    /// npm only a workspace member is one, not the root project.
-    fn importer_ident(&self, path: &str, manifest: &PackageJson) -> Option<(String, String)> {
-        if path == "." && self.override_selection == OverrideSelection::NPM {
-            return None;
-        }
-        let version = manifest.version.clone().unwrap_or_default();
-        Some((manifest.name.clone()?, version))
     }
 
     /// Whether an override decides `name`, for which the project at `path` asks
@@ -156,10 +141,57 @@ impl Resolver {
     ) -> bool {
         let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
         let range = catalog.as_ref().map_or(spec, |(_, range)| range);
-        let importer = self.importer_ident(path, manifest);
+        let importer = aube_lockfile::project_ident(path, manifest, self.override_selection);
+        let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
+        let above = Above {
+            parents: importer.as_slice(),
+            blocks: &blocks.remove(path).unwrap_or_default(),
+        };
         self.override_selection
-            .pick(&self.override_rules, name, spec, range, importer.as_slice())
+            .pick(&self.override_rules, name, spec, range, above)
             .is_some()
+    }
+
+    fn linked_manifest_reader(&self) -> &(dyn Fn(&Path) -> Option<PackageJson> + Sync) {
+        self.linked_manifest_reader
+            .as_deref()
+            .unwrap_or(&|path| PackageJson::from_path(path).ok())
+    }
+
+    /// The nested overrides in force in each of `projects`, a linked directory
+    /// among them. An update hands over the projects it resolves, so the rest of
+    /// the workspace is read.
+    fn project_blocks(&self, projects: &[(String, PackageJson)]) -> BTreeMap<String, Blocks> {
+        if self.override_rules.iter().all(|rule| rule.block.is_empty()) {
+            return BTreeMap::new();
+        }
+        let members: BTreeSet<&String> = self.workspace_members.values().collect();
+        // A linked directory is no member, which a range could stand for.
+        let mut manifests: Vec<_> = projects
+            .iter()
+            .filter(|(path, _)| !self.linked_directories.contains(path) || members.contains(path))
+            .cloned()
+            .collect();
+        for path in self.workspace_member_importers.values() {
+            if manifests.iter().any(|(known, _)| known == path) {
+                continue;
+            }
+            let manifest = self.project_root.join(path).join("package.json");
+            if let Ok(manifest) = PackageJson::from_path(&manifest) {
+                manifests.push((path.clone(), manifest));
+            }
+        }
+        let projects = aube_lockfile::Projects {
+            root: &self.project_root,
+            manifests: &manifests,
+            read: self.linked_manifest_reader(),
+        };
+        aube_lockfile::project_blocks(
+            &self.override_rules,
+            self.override_selection,
+            projects,
+            self.section_precedence,
+        )
     }
 
     /// The overrides a lockfile records: pnpm stores catalog-expanded values in
@@ -173,7 +205,8 @@ impl Resolver {
         for rule in &self.override_rules {
             let Some(catalog_name) = rule
                 .replacement
-                .strip_prefix("catalog:")
+                .as_deref()
+                .and_then(|value| value.strip_prefix("catalog:"))
                 .map(|name| if name.is_empty() { "default" } else { name })
             else {
                 continue;
@@ -255,6 +288,7 @@ impl Resolver {
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
             hoisting: self.peer_hoisting,
+            lockfile_per_project: self.lockfile_per_project,
         };
 
         // Second pass: temporarily hoist every auto-installed peer to its
@@ -322,14 +356,11 @@ impl Resolver {
         if !self.named_registries.is_empty() {
             for pkg in contextualized.packages.values_mut() {
                 if pkg.local_source.is_none()
-                    && let Some(url) = pkg.tarball_url.as_deref()
+                    && self
+                        .client
+                        .is_pinned_elsewhere(pkg.registry_name(), pkg.tarball_url.as_deref())
                 {
-                    let config_registry = self.client.config_registry_for(pkg.registry_name());
-                    if aube_registry::registry_host_key(url)
-                        != aube_registry::registry_host_key(&config_registry)
-                    {
-                        pkg.force_tarball_url = true;
-                    }
+                    pkg.force_tarball_url = true;
                 }
             }
         }

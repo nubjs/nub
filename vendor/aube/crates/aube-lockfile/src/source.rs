@@ -220,9 +220,11 @@ impl LocalSource {
     ///
     /// A `file:` or `link:` source is named as pnpm names it (`dep@file:dep`),
     /// which is also how the lockfile hands it back. `BuildPolicy` normalizes
-    /// the keys it is configured with, so any spelling of the path matches.
+    /// the keys it is configured with, so any spelling of the path matches, and
+    /// a key that holds a login, which none of these does.
     pub fn source_approval_keys(&self, name: &str) -> Vec<String> {
         let specifier = self.pnpm_specifier();
+        let specifier = aube_util::url::without_login(&specifier);
         let mut keys = vec![format!("{name}@{specifier}")];
         if matches!(self, LocalSource::Git(_)) && !specifier.starts_with("git+") {
             keys.push(format!("{name}@git+{specifier}"));
@@ -240,6 +242,7 @@ impl LocalSource {
             LocalSource::RemoteTarball(t) => t.as_hosted_git_source()?.url,
             _ => return None,
         };
+        let url = aube_util::url::without_login(&url);
         Some(format!(
             "{name}@git+{}",
             url.strip_prefix("git+").unwrap_or(&url)
@@ -516,7 +519,8 @@ pub fn resolve_dep_edge(name: &str, tail: &str, contains: impl Fn(&str) -> bool)
 /// - `https://host/user/repo.git[#ref]` (only when ending in `.git`)
 /// - `https://github.com/user/repo[/tree/ref]`, `https://gitlab.com/group/repo`,
 ///   `https://bitbucket.org/user/repo` (a hosted repo's web address, see
-///   [`hosted_web_git_url`]) → `https://host/…/repo.git`
+///   [`hosted_web_git_url`]) → `https://host/…/repo.git`, or `ssh://` for one
+///   given over SSH
 /// - `user@host:path[.git][#ref]` (scp-form, only for github.com / gitlab.com /
 ///   bitbucket.org — matches pnpm 11 behavior, where unknown SCP hosts are
 ///   treated as local paths) → `ssh://user@host/path[.git]`
@@ -626,8 +630,26 @@ fn is_gitlab_file_route(path: &str) -> bool {
     })
 }
 
+/// The group, with its subgroups, and the repository that a path on gitlab.com
+/// names. One without `.git` can be a file that GitLab serves.
+fn gitlab_repository(path: &str) -> Option<(&str, &str)> {
+    let is_file = path.contains("/-/")
+        || path.contains("/archive.tar.gz")
+        || path.starts_with("api/")
+        || is_gitlab_file_route(path);
+    if is_file && !path.ends_with(".git") {
+        return None;
+    }
+    path.rsplit_once('/')
+}
+
 fn strip_dot_git(path: &str) -> &str {
     path.strip_suffix(".git").unwrap_or(path)
+}
+
+/// A URL's `user:password@`, or an empty string, and its host.
+fn split_login(authority: &str) -> (&str, &str) {
+    authority.split_at(authority.rfind('@').map_or(0, |at| at + 1))
 }
 
 /// pnpm reads an `http(s)://` URL on GitHub, GitLab or Bitbucket through
@@ -636,6 +658,8 @@ fn strip_dot_git(path: &str) -> &str {
 /// GitHub takes `/<user>/<repo>[/tree/<ref>]` over https or http, GitLab
 /// `/<group>[/<subgroup>…]/<repo>` without `/-/` or `/archive.tar.gz`, and
 /// Bitbucket `/<user>/<repo>` without a `/get/` archive, both over https only.
+/// `ssh://` names the same repositories, and a login in the URL
+/// (`https://<user>:<token>@…`) stays in it.
 /// Anything else (`/tarball/…`, `/archive/…`, codeload) stays a tarball.
 /// Two deliberate divergences, where the GitLab and Bitbucket rules accept
 /// any path under a repository:
@@ -651,16 +675,16 @@ fn strip_dot_git(path: &str) -> &str {
 ///
 /// Returns the clone URL and, for GitHub's `/tree/<ref>`, that ref.
 fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
-    let (rest, https) = match body.strip_prefix("https://") {
-        Some(rest) => (rest, true),
-        None => (body.strip_prefix("http://")?, false),
-    };
-    let (host, path) = rest.split_once('/')?;
+    let (scheme, rest) = body.split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let (login, host) = split_login(authority);
     let host = host.to_ascii_lowercase();
     let host = HostedGitHost::from_domain(host.strip_prefix("www.").unwrap_or(&host))?;
-    if !https && host != HostedGitHost::GitHub {
-        return None;
-    }
+    let scheme = match scheme {
+        "https" | "ssh" => scheme,
+        "http" if host == HostedGitHost::GitHub => "https",
+        _ => return None,
+    };
     let path = path.split_once('?').map_or(path, |(p, _)| p);
     let (owner, repo, tree_ref) = match host {
         HostedGitHost::GitHub => {
@@ -674,14 +698,7 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
             (owner, repo, tree_ref)
         }
         HostedGitHost::GitLab => {
-            if path.contains("/-/")
-                || path.contains("/archive.tar.gz")
-                || path.starts_with("api/")
-                || is_gitlab_file_route(path)
-            {
-                return None;
-            }
-            let (owner, repo) = path.rsplit_once('/')?;
+            let (owner, repo) = gitlab_repository(path)?;
             (owner, repo, None)
         }
         HostedGitHost::Bitbucket => {
@@ -697,12 +714,9 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
     if owner.is_empty() || repo.is_empty() {
         return None;
     }
-    let hosted = HostedGit {
-        host,
-        owner: owner.to_string(),
-        repo: repo.to_string(),
-    };
-    Some((hosted.https_url(), tree_ref))
+    let domain = host.host_domain();
+    let url = format!("{scheme}://{login}{domain}/{owner}/{repo}.git");
+    Some((url, tree_ref))
 }
 
 /// pnpm's `correctUrl`: in `ssh://git@host:owner/repo.git` the colon starts an
@@ -744,8 +758,7 @@ fn correct_scp_like_ssh_url(url: &str) -> Cow<'_, str> {
     ))
 }
 
-/// The URLs to hand `git` for a stored clone URL, in the order to try them,
-/// so two stored URLs name the same repository when their lists are equal.
+/// The URLs to hand `git` for a stored clone URL, in the order to try them.
 /// A hosted repo goes over HTTPS first, so a host with no SSH key can install
 /// a public one, and over SSH second, so a private one installs on a host
 /// whose only credential is an SSH key; npm and pnpm do the same. Anything
@@ -792,6 +805,10 @@ fn is_bare_github_shorthand(body: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedGit {
     pub host: HostedGitHost,
+    /// What an HTTPS URL logs in with, up to its `@`, or empty.
+    pub login: String,
+    /// A user or an organization. On GitLab also a group with its subgroups,
+    /// as in `group/subgroup`.
     pub owner: String,
     pub repo: String,
 }
@@ -805,12 +822,27 @@ pub enum HostedGitHost {
 
 impl HostedGit {
     /// `https://github.com/<owner>/<repo>.git` — the form `git fetch`
-    /// can dial without an SSH key. Used as the runtime fetch URL when
-    /// the lockfile's stored URL is `git+ssh://git@…` (npm canonical
-    /// identity) but the actual install host has no SSH configured.
+    /// can dial without an SSH key, with the stored URL's login if it has
+    /// one. Used as the runtime fetch URL when the lockfile's stored URL is
+    /// `git+ssh://git@…` (npm canonical identity) but the actual install
+    /// host has no SSH configured.
     pub fn https_url(&self) -> String {
-        let host = self.host.host_domain();
-        format!("https://{host}/{}/{}.git", self.owner, self.repo)
+        let (login, host) = (&self.login, self.host.host_domain());
+        format!("https://{login}{host}/{}/{}.git", self.owner, self.repo)
+    }
+
+    /// The URL npm records: its SSH one whatever protocol the spec used, or
+    /// the HTTPS one if that carries a login, which SSH would lose.
+    pub fn npm_url(&self) -> String {
+        if self.login.is_empty() {
+            self.ssh_url()
+        } else {
+            self.https_url()
+        }
+    }
+
+    pub fn same_repository(&self, other: &Self) -> bool {
+        (self.host, &self.owner, &self.repo) == (other.host, &other.owner, &other.repo)
     }
 
     /// `ssh://git@github.com/<owner>/<repo>.git` — the provider's
@@ -829,9 +861,13 @@ impl HostedGit {
     /// commit. Returns `None` unless `committish` is a 40-char hex
     /// SHA, since the codeload path can't be verified after extraction
     /// without `.git/` metadata. Branch / tag names round-trip through
-    /// `git ls-remote` to get pinned to a SHA first.
+    /// `git ls-remote` to get pinned to a SHA first. A repository in a GitLab
+    /// subgroup is cloned, and lockfiles record it as a clone.
     pub fn tarball_url(&self, committish: &str) -> Option<String> {
-        if committish.len() != 40 || !committish.chars().all(|c| c.is_ascii_hexdigit()) {
+        if committish.len() != 40
+            || !committish.chars().all(|c| c.is_ascii_hexdigit())
+            || self.owner.contains('/')
+        {
             return None;
         }
         let sha = committish.to_ascii_lowercase();
@@ -907,32 +943,25 @@ pub fn parse_hosted_git(url: &str) -> Option<HostedGit> {
         let scp_path = parse_scp_url(body)?;
         return parse_hosted_git(&scp_path);
     };
-    // Strip optional `user@` (always `git@` for hosted forms).
-    let host_and_path = match after_scheme.split_once('@') {
-        Some((_, rest)) => rest,
-        None => after_scheme,
-    };
-    let (host, path) = host_and_path.split_once('/')?;
+    let (authority, path) = after_scheme.split_once('/')?;
+    let (login, host) = split_login(authority);
+    // SSH logs in as `git`, with a key.
+    let login = if body.starts_with("http") { login } else { "" };
     let host = HostedGitHost::from_domain(host)?;
-    // Take exactly two path segments: owner and repo. Anything beyond
-    // (subgroup-style GitLab paths) doesn't have a stable HTTPS tarball
-    // form on the three providers we care about, so refuse and let the
-    // caller fall back to clone.
-    let mut segs = path.splitn(3, '/');
-    let owner = segs.next()?;
-    let repo = segs.next()?;
-    if owner.is_empty() || repo.is_empty() || segs.next().is_some() {
-        return None;
-    }
-    let repo = repo
-        .strip_suffix(".git")
-        .unwrap_or(repo)
-        .trim_end_matches('/');
-    if repo.is_empty() {
+    // Only GitLab nests groups. A deeper path elsewhere names no repository.
+    let (owner, repo) = match host {
+        HostedGitHost::GitLab => gitlab_repository(path)?,
+        HostedGitHost::GitHub | HostedGitHost::Bitbucket => path
+            .split_once('/')
+            .filter(|(_, repo)| !repo.contains('/'))?,
+    };
+    let repo = strip_dot_git(repo);
+    if owner.is_empty() || repo.is_empty() {
         return None;
     }
     Some(HostedGit {
         host,
+        login: login.to_string(),
         owner: owner.to_string(),
         repo: repo.to_string(),
     })
@@ -992,6 +1021,7 @@ pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
     Some((
         HostedGit {
             host,
+            login: String::new(),
             owner: owner.to_string(),
             repo: repo.to_string(),
         },
@@ -1336,6 +1366,8 @@ mod tests {
             "https://github.com/org/private",
             "http://github.com/org/private",
             "https://github.com/org/private.git",
+            "https://me:token@github.com/org/private",
+            "ssh://git@github.com/org/private",
             "ssh://git@github.com/org/private.git",
             "git@github.com:org/private.git",
             "git+ssh://git@github.com/org/private.git",
@@ -1465,6 +1497,11 @@ mod tests {
                 "{stored}"
             );
         }
+        for login in ["me", "me:token"] {
+            let https = format!("https://{login}@github.com/npm/cli.git");
+            let ssh = "ssh://git@github.com/npm/cli.git";
+            assert_eq!(git_remote_urls(&format!("git+{https}")), [&https, ssh]);
+        }
         for (stored, remote) in [
             (
                 "git+ssh://git@git.example.com:group/repo.git",
@@ -1488,6 +1525,44 @@ mod tests {
             ),
         ] {
             assert_eq!(git_remote_urls(stored), [remote], "{stored}");
+        }
+    }
+
+    #[test]
+    fn a_repository_in_a_gitlab_subgroup_is_tried_over_https_and_ssh() {
+        for stored in [
+            "https://gitlab.com/group/sub/repo.git",
+            "git+ssh://git@gitlab.com/group/sub/repo.git",
+            "git@gitlab.com:group/sub/repo.git",
+        ] {
+            assert_eq!(
+                git_remote_urls(stored),
+                [
+                    "https://gitlab.com/group/sub/repo.git",
+                    "ssh://git@gitlab.com/group/sub/repo.git"
+                ],
+                "{stored}"
+            );
+            let hosted = parse_hosted_git(stored).unwrap();
+            assert_eq!(hosted.tarball_url(&"a".repeat(40)), None, "{stored}");
+        }
+    }
+
+    proptest::proptest! {
+        // GitLab's own rule for a path, which allows names that look like a file.
+        #[test]
+        fn a_gitlab_clone_url_names_its_repository(
+            group in "[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?(/[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?){0,2}",
+            repo in "(raw|uploads|archive\\.tar\\.gz)?[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9_])?",
+        ) {
+            proptest::prop_assume!(!repo.ends_with(".git"));
+            for url in [
+                format!("https://gitlab.com/{group}/{repo}.git"),
+                format!("git+ssh://git@gitlab.com/{group}/{repo}.git"),
+            ] {
+                let hosted = parse_hosted_git(&url).unwrap();
+                proptest::prop_assert_eq!((&hosted.owner, &hosted.repo), (&group, &repo));
+            }
         }
     }
 
@@ -1527,6 +1602,20 @@ mod tests {
         assert_eq!(
             git("https://bitbucket.org/user/repo").0,
             "https://bitbucket.org/user/repo.git"
+        );
+        assert_eq!(
+            git("https://me:token@gitlab.com/group/repo#main"),
+            (
+                "https://me:token@gitlab.com/group/repo.git".into(),
+                Some("main".into())
+            )
+        );
+        assert_eq!(
+            git("ssh://git@github.com/user/repo#main"),
+            (
+                "ssh://git@github.com/user/repo.git".into(),
+                Some("main".into())
+            )
         );
         // A repository slug may end in a tarball suffix.
         assert_eq!(
@@ -1785,6 +1874,7 @@ mod tests {
         // doesn't depend on which scheme the lockfile happens to record.
         let canonical = HostedGit {
             host: HostedGitHost::GitHub,
+            login: String::new(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
         };
@@ -1817,6 +1907,7 @@ mod tests {
             "git+ssh://git@gitlab.example.com/group/sub/repo.git",
             "https://github.com/owner/repo/sub",
             "https://github.com/owner",
+            "https://gitlab.com/group/sub/repo/-/archive/v1/repo-v1.tar.gz",
         ] {
             assert!(
                 parse_hosted_git(spec).is_none(),
@@ -1841,6 +1932,7 @@ mod tests {
         ] {
             let hosted = HostedGit {
                 host,
+                login: String::new(),
                 owner: "vercel".to_string(),
                 repo: "ms".to_string(),
             };
@@ -1895,6 +1987,7 @@ mod tests {
     fn hosted_tarball_url_only_for_full_sha() {
         let g = HostedGit {
             host: HostedGitHost::GitHub,
+            login: String::new(),
             owner: "o".to_string(),
             repo: "r".to_string(),
         };
@@ -1916,6 +2009,7 @@ mod tests {
         let sha = "abcdef0123456789abcdef0123456789abcdef01";
         let gitlab = HostedGit {
             host: HostedGitHost::GitLab,
+            login: String::new(),
             owner: "g".to_string(),
             repo: "r".to_string(),
         }
@@ -1925,6 +2019,7 @@ mod tests {
         assert!(gitlab.ends_with("/r-abcdef0123456789abcdef0123456789abcdef01.tar.gz"));
         let bitbucket = HostedGit {
             host: HostedGitHost::Bitbucket,
+            login: String::new(),
             owner: "g".to_string(),
             repo: "r".to_string(),
         }

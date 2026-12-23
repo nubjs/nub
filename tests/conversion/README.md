@@ -9,9 +9,9 @@ For each ordered pair (source, target) over {npm, pnpm, bun, yarn}:
 1. **Generate** — the source PM installs into a clean fixture copy, writing its native lockfile.
 2. **Convert** — `nub pm use <target>[@<pin>]` reads the source lockfile and writes the target format.
 3. **Judge** — the target PM frozen-installs from the converted lockfile (the real PM is the honest judge).
-4. **Assert** — every direct dep from `package.json` exists in `node_modules`.
+4. **Assert** — every direct dep from `package.json` exists in `node_modules`, and every project loads the version the source PM locked, as does each package it loads for its own dependencies. A fixture's `older/` holds manifests that pin older releases: the source PM installs from those first, so its lockfile holds versions a target that picks afresh would not install.
 
-**yarn-as-target** converts the source lockfile into a classic (v1) yarn.lock and checks real `yarn install --frozen-lockfile` accepts it unchanged (zero churn + correct node_modules) — the classic writer is proven against real yarn (1.13/1.22 both frozen-accept a nub-written yarn.lock from any source), so this is the normal convert→frozen-accept leg. (This replaced the old "must refuse" contract; the classic-yarn write gate was lifted on the empirical result.) `yarn→yarn` keeps the existing yarn.lock as-is.
+**yarn-as-target** converts the source lockfile into a classic (v1) yarn.lock and checks that real `yarn install --frozen-lockfile` leaves it alone and installs the versions it lists. The second half matters: Yarn 1 exits 0 over an entry without the archive's URL, and picks that package's version afresh. `yarn→yarn` keeps the existing yarn.lock as-is.
 
 **yarn-as-source→yarn-as-target** exercises the "lockfile kept as-is" path — nub should succeed without converting anything.
 
@@ -157,7 +157,8 @@ Requirements: network access to the npm registry (real installs — that is the 
 | `simple` | plain registry deps, direct + transitive overlap (`debug`→`ms` and `ms` direct), devDep |
 | `peers` | peer dependencies — `react-dom@18` with a peerDep on `react@18`, exercising peer resolution across formats |
 | `empty-root-importer` | a workspace whose root declares nothing |
-| `workspace-versions` | three projects that each want another major of `semver`, two of them another `ms` the root lacks; every project must load its own (`tests/lib/declared-versions.mjs`) |
+| `workspace-versions` | three projects that each want another major of `semver`, two of them another `ms` the root lacks; every project must load its own (`tests/lib/declared-versions.mjs`), at the older release its lockfile holds |
+| `project-lockfiles` | a pnpm workspace with `sharedWorkspaceLockfile: false`, where the root's lockfile lists the root alone; pnpm is the only source (`sources`) |
 
 The first two are adapted from `tests/conformance/fixtures/` and kept small for fast iteration.
 
