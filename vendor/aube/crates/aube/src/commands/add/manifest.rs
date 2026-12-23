@@ -5,6 +5,7 @@ use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
 };
 use crate::commands::specifier::{self, Asked};
+use aube_resolver::Pick;
 use aube_settings::resolved::CatalogMode;
 use aube_util::AddConvention;
 use aube_util::pkg::MemberPick;
@@ -187,9 +188,9 @@ fn has_bundled_types(version: &serde_json::Value) -> bool {
         || exports_have_types(root)
 }
 
-/// The version picked for each dependency saved with a range made from it. The
-/// range may admit newer ones, so the install that follows has to be told.
-pub(super) type Picks = BTreeMap<String, String>;
+/// What was picked for each dependency saved with a range that may admit something
+/// else, so that the install that follows has to be told.
+pub(super) type Picks = BTreeMap<String, Pick>;
 
 pub(super) async fn update_manifest_for_add(
     cwd: &Path,
@@ -592,6 +593,16 @@ pub(super) async fn update_manifest_for_add(
         // is skipped (catalogs are for registry deps).
         if let Some(verbatim) = spec.git_spec.as_deref() {
             save_verbatim(&mut manifest, pkg_name_for_manifest, verbatim, &opts);
+            // Adding a git dependency the project has is how npm and pnpm before 12
+            // update it. pnpm 12 and Bun leave that to `update`.
+            let refetches = match convention {
+                AddConvention::Npm => true,
+                AddConvention::Pnpm => !aube_util::engine_context().pnpm_reaches((12, 0, 0)),
+                AddConvention::Bun => false,
+            };
+            if refetches {
+                picks.insert(pkg_name_for_manifest.to_string(), Pick::NewestCommit);
+            }
             continue;
         }
 
@@ -917,7 +928,8 @@ pub(super) async fn update_manifest_for_add(
             && !is_linked
             && !aube_util::pkg::is_catalog_spec(&specifier)
         {
-            picks.insert(pkg_name_for_manifest.to_string(), resolved_version);
+            let picked = Pick::Version(resolved_version);
+            picks.insert(pkg_name_for_manifest.to_string(), picked);
         }
         place(&mut manifest, pkg_name_for_manifest, specifier, &opts);
         if save_types && !is_jsr && !spec.name.starts_with("@types/") {
@@ -1979,7 +1991,23 @@ mod tests {
             let manifest = aube_manifest::PackageJson::from_path(&manifest_path).unwrap();
             assert_eq!(manifest.dev_dependencies["x"], saved, "{case}");
             assert!(manifest.dependencies.is_empty(), "{case}");
-            assert_eq!(picks.get("x").map(String::as_str), picked, "{case}");
+            let picked = picked.map(|version| Pick::Version(version.to_string()));
+            assert_eq!(picks.get("x"), picked.as_ref(), "{case}");
+        }
+
+        // npm fetches a git dependency anew, also when the project has it.
+        for (convention, picked) in [(Pnpm, None), (Npm, Some(&Pick::NewestCommit)), (Bun, None)] {
+            let spec = "github:acme/x#main";
+            let manifest = json!({ "devDependencies": { "x": spec } });
+            std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+            let options = AddManifestOptions {
+                convention,
+                ..AddManifestOptions::for_test()
+            };
+            let typed = [format!("x@{spec}")];
+            let picks = update_manifest_for_add(project, &typed, options, false).await;
+            let picks = picks.unwrap();
+            assert_eq!(picks.get("x"), picked, "{convention:?}");
         }
 
         // An alias is looked up as the package it stands for.
@@ -2055,6 +2083,7 @@ mod tests {
                 manifest.dependencies["x"], saved,
                 "{a} and {b}, add {typed}"
             );
+            let picked = Pick::Version(picked.to_string());
             assert_eq!(picks["x"], picked, "{a} and {b}, add {typed}");
         }
         server.abort();

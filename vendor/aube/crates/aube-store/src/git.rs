@@ -115,19 +115,25 @@ pub fn git_ls_remote(url: &str) -> Result<String, Error> {
 
 /// Runs `op` against each of `remotes`, the URLs one repository answers
 /// at, in order, and returns the first success. A git failure moves on to
-/// the next remote and every one is reported if all fail; anything else
-/// stops at once.
+/// the next remote and every one is reported if all fail, except that a
+/// repository reached without the commit decides; anything else stops at
+/// once.
 fn first_remote<'a, T>(
     remotes: &'a [String],
     mut op: impl FnMut(&'a str) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let mut failures = Vec::new();
+    let mut missing = None;
     for remote in remotes {
         match op(remote) {
             Ok(value) => return Ok(value),
             Err(Error::Git(message)) => failures.push(message),
+            Err(e @ Error::GitCommitMissing { .. }) => missing = Some(e),
             Err(e) => return Err(e),
         }
+    }
+    if let Some(missing) = missing {
+        return Err(missing);
     }
     Err(Error::Git(if failures.is_empty() {
         "no git remote to fetch from".to_string()
@@ -140,6 +146,21 @@ fn first_remote<'a, T>(
 /// that did.
 pub fn git_ls_first_remote(remotes: &[String]) -> Result<(&str, String), Error> {
     first_remote(remotes, |url| Ok((url, git_ls_remote(url)?)))
+}
+
+/// The full SHA of the abbreviated `commit`, where a branch or a tag of the
+/// repository is at it: a host serves no archive for a prefix, and looking one up
+/// in the history takes a clone. Otherwise `commit` as it is.
+pub fn git_expand_commit(remotes: &[String], commit: &str) -> String {
+    let refs = git_ls_first_remote(remotes).map(|(_, refs)| refs);
+    let mut full = refs
+        .iter()
+        .flat_map(|refs| refs.lines())
+        .filter_map(|line| {
+            let sha = line.split('\t').next()?;
+            sha.starts_with(commit).then(|| sha.to_string())
+        });
+    full.next().unwrap_or_else(|| commit.to_string())
 }
 
 /// Resolve a git ref (branch name, tag, or partial commit) to a full
@@ -521,11 +542,18 @@ pub(crate) fn git_shallow_clone_at(
                 // branches lacked `commit`. Forced, because an earlier remote
                 // may have left its own tag of the same name.
                 let wanted = format!("{commit}^{{commit}}");
-                if run_in(&scratch, &["cat-file", "-e", &wanted]).is_err() {
+                let has_commit = || run_in(&scratch, &["cat-file", "-e", &wanted]).is_ok();
+                if !has_commit() {
                     run_in(
                         &scratch,
                         &["fetch", "-q", "--tags", "--force", "--", "origin"],
                     )?;
+                    if !has_commit() {
+                        return Err(Error::GitCommitMissing {
+                            url: redact_url(remote),
+                            commit: commit.to_string(),
+                        });
+                    }
                 }
             }
             // Checked out per remote: a full fetch can succeed from a

@@ -26,15 +26,32 @@ use std::collections::{BTreeMap, HashMap};
 /// registry client classified the failure as a network deny — the one case
 /// where the remedy is environmental and "check auth" would mislead an agent.
 pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette::Report {
+    let report = coded(e, message);
     match e {
-        aube_registry::Error::NetworkDenied(_) => {
-            miette!(
-                help = aube_util::agent_sandbox::network_denied_help(),
-                "{message}"
-            )
-        }
-        _ => miette!("{message}"),
+        aube_registry::Error::NetworkDenied(_) => report
+            .with_help(aube_util::agent_sandbox::network_denied_help())
+            .into(),
+        _ => report.into(),
     }
+}
+
+/// `message` with the code of `error`, which decides the exit status.
+fn coded(error: &dyn miette::Diagnostic, message: String) -> miette::MietteDiagnostic {
+    let report = miette::MietteDiagnostic::new(message);
+    match error.code() {
+        Some(code) => report.with_code(code.to_string()),
+        None => report,
+    }
+}
+
+/// What to do where the repository of git dependency `name` may no longer have the
+/// commit the lockfile holds.
+fn lost_commit_help(name: &str) -> String {
+    format!(
+        "a force-push can remove a commit from a repository; `{} {name}` locks {name} to a \
+         commit that is there now",
+        aube_util::cmd("update")
+    )
 }
 
 /// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files npm
@@ -280,7 +297,15 @@ pub(super) async fn import_local_source(
                 })
                 .await
                 .map_err(|e| miette!("git clone task panicked: {e}{chain}"))?
-                .map_err(|e| miette!("failed to clone {spec}: {e}{chain}"))?;
+                .map_err(|e| {
+                    let report = coded(&e, format!("failed to clone {spec}: {e}{chain}"));
+                    match e {
+                        aube_store::Error::GitCommitMissing { .. } => {
+                            report.with_help(lost_commit_help(pkg_name))
+                        }
+                        _ => report,
+                    }
+                })?;
                 dir
             };
 
@@ -379,7 +404,7 @@ pub(super) async fn import_local_source(
                     (index, archive.map(bytes::Bytes::from))
                 }
                 None => {
-                    let bytes = fetch_remote_tarball(client, t, local, &chain).await?;
+                    let bytes = fetch_remote_tarball(client, t, local, pkg_name, &chain).await?;
                     let index = store.import_tarball(&bytes).map_err(|e| {
                         miette!("failed to import {}: {e}{chain}", local.specifier())
                     })?;
@@ -429,7 +454,7 @@ pub(super) async fn import_local_source(
             let spec = format!("{}#{}", g.url, g.resolved);
             let integrity = (!t.integrity.is_empty()).then(|| t.integrity.clone());
             let checkout = codeload_checkout(
-                client, t, local, &g, integrity, archive, &index, &spec, &chain,
+                client, t, local, &g, integrity, archive, &index, &spec, pkg_name, &chain,
             )
             .await?;
             if !build {
@@ -467,6 +492,7 @@ async fn fetch_remote_tarball(
     client: Option<&std::sync::Arc<aube_registry::client::RegistryClient>>,
     t: &aube_lockfile::RemoteTarballSource,
     local: &aube_lockfile::LocalSource,
+    pkg_name: &str,
     chain: &str,
 ) -> miette::Result<bytes::Bytes> {
     let client = client.ok_or_else(|| {
@@ -476,13 +502,21 @@ async fn fetch_remote_tarball(
         )
     })?;
     let bytes = client.fetch_tarball_bytes(&t.url).await.map_err(|e| {
-        fetch_failure(
-            &e,
-            format!(
-                "failed to fetch {}: {e}{chain}",
-                aube_util::url::redact_url(&t.url)
-            ),
-        )
+        let url = aube_util::url::redact_url(&t.url);
+        let message = format!("failed to fetch {url}: {e}{chain}");
+        match &e {
+            aube_registry::Error::Http(http)
+                if t.as_hosted_git_source().is_some()
+                    && http.status().is_some_and(|status| status == 404) =>
+            {
+                miette!(
+                    code = aube_codes::errors::ERR_AUBE_GIT_ERROR,
+                    help = lost_commit_help(pkg_name),
+                    "{message}"
+                )
+            }
+            _ => fetch_failure(&e, message),
+        }
     })?;
     if t.integrity.is_empty() {
         tracing::warn!(
@@ -579,6 +613,7 @@ async fn codeload_checkout(
     archive: Option<bytes::Bytes>,
     index: &aube_store::PackageIndex,
     spec: &str,
+    pkg_name: &str,
     chain: &str,
 ) -> miette::Result<CodeloadCheckout> {
     if let Some((dir, _)) =
@@ -594,7 +629,7 @@ async fn codeload_checkout(
             // a failure: download it as before.
             Err(e) => {
                 tracing::debug!("{spec}: store copy incomplete, downloading: {e}");
-                fetch_remote_tarball(client, t, local, chain).await?
+                fetch_remote_tarball(client, t, local, pkg_name, chain).await?
             }
         },
     };

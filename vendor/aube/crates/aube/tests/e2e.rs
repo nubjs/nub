@@ -8,6 +8,7 @@
 
 use assert_cmd::Command;
 use predicates::boolean::PredicateBooleanExt;
+use serde_json::json;
 use std::fs;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use tempfile::TempDir;
@@ -1272,39 +1273,53 @@ fn path_without_cp(sbx: &Sandbox) -> std::ffi::OsString {
 
 /// A local git repo holding `files`, committed once, as a `git+file:` URL.
 fn git_repo(sbx: &Sandbox, files: &[(&str, &str)]) -> String {
-    let repo = sbx.home.join("prep-repo");
+    git_commit(sbx, "prep-repo", files)
+}
+
+/// Runs git in the local repo `name` and returns what it prints.
+fn git_in(sbx: &Sandbox, name: &str, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(sbx.home.join(name))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Commits `files` to the local git repo `name`, new or not, and returns its
+/// `git+file:` URL.
+fn git_commit(sbx: &Sandbox, name: &str, files: &[(&str, &str)]) -> String {
+    let repo = sbx.home.join(name);
     fs::create_dir_all(&repo).unwrap();
     for (path, contents) in files {
         fs::write(repo.join(path), contents).unwrap();
     }
-    for args in [
-        &["init", "-q"][..],
-        &["add", "-A"][..],
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "init",
-        ][..],
-    ] {
-        let status = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    }
+    git_in(sbx, name, &["init", "-q"]);
+    git_in(sbx, name, &["add", "-A"]);
+    git_in(sbx, name, &["commit", "-qm", "init"]);
     format!(
         "git+file:///{}",
         repo.to_string_lossy()
             .replace('\\', "/")
             .trim_start_matches('/')
     )
+}
+
+/// What a command reported, without the line breaks that fit it to a terminal.
+fn reported(run: &assert_cmd::assert::Assert) -> String {
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr);
+    let words = stderr.split(|c: char| c.is_whitespace() || c == '│');
+    words
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A local git repo whose `prepare` builds `dist/index.js`.
@@ -1886,7 +1901,7 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
         )],
         &[],
     );
-    let (registry, _) = serve_flaky_registry("esbuild", tarball, Default::default());
+    let (registry, _) = serve_flaky_registry("esbuild", json!({}), tarball, Default::default());
     // Without the age gate nothing builds by default.
     let settings = format!("registry={registry}\ndefaultTrust=true\nminimumReleaseAge=0\n");
     let project = |name: &str, manifest: &str| {
@@ -2343,12 +2358,13 @@ fn member_licenses_read_a_linked_sibling_under_per_project_lockfiles() {
 }
 
 /// Serve a registry of one package, `name`, on loopback: its packument on any
-/// path but its tarball's. While `cut` is set, the next tarball response
-/// promises the whole body and closes the connection halfway through it, as a
-/// dropped download does. Returns the registry URL and the path of every
-/// tarball request.
+/// path but its tarball's, with one version that has `dependencies`. While
+/// `cut` is set, the next tarball response promises the whole body and closes
+/// the connection halfway through it, as a dropped download does. Returns the
+/// registry URL and the path of every tarball request.
 fn serve_flaky_registry(
     name: &str,
+    dependencies: serde_json::Value,
     tarball: Vec<u8>,
     cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
@@ -2372,6 +2388,7 @@ fn serve_flaky_registry(
             "1.0.0": {
                 "name": name,
                 "version": "1.0.0",
+                "dependencies": dependencies,
                 "dist": {
                     "tarball": format!("{url}{name}/-/{name}-1.0.0.tgz"),
                     "integrity": integrity,
@@ -2440,7 +2457,7 @@ fn a_tarball_download_cut_off_mid_body_is_retried() {
         &[],
     );
     let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (registry, requests) = serve_flaky_registry("flaky", tarball, cut.clone());
+    let (registry, requests) = serve_flaky_registry("flaky", json!({}), tarball, cut.clone());
     sbx.write_manifest(
         r#"{ "name": "consumer", "version": "0.0.0", "dependencies": { "flaky": "1.0.0" } }"#,
     );
@@ -2956,6 +2973,215 @@ fn a_git_package_under_another_is_found_and_stays_linked() {
         assert!(
             fetch.contains("Fetching 4 of 4 packages"),
             "{lockfile}: fetch counts leaf:\n{fetch}"
+        );
+    }
+}
+
+/// A git dependency on a branch stays at the commit the lockfile holds until an update
+/// lets it go or the project asks for something else, as the package manager each
+/// lockfile belongs to has it. `tool` is the project's own, and `child` belongs to
+/// `parent`, another git package, whose own branch never moves.
+#[test]
+fn a_git_dependency_keeps_its_commit_until_an_update() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let release = |name: &str, version: &str| {
+        let manifest = format!(r#"{{ "name": "{name}", "version": "{version}" }}"#);
+        git_commit(&sbx, name, &[("package.json", &manifest)])
+    };
+    let tool = release("tool", "1.0.0");
+    let child = release("child", "1.0.0");
+    let main = git_in(&sbx, "tool", &["branch", "--show-current"]);
+    let parent = git_commit(
+        &sbx,
+        "parent",
+        &[(
+            "package.json",
+            &format!(
+                r#"{{ "name": "parent", "version": "1.0.0", "dependencies": {{ "child": "{child}#{main}" }} }}"#
+            ),
+        )],
+    );
+    let manifest = |branch: &str, more: &str| {
+        format!(
+            r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{
+                 "tool": "{tool}#{branch}", "parent": "{parent}#{main}"{more} }} }}"#
+        )
+    };
+
+    let npm = r#"{ "name": "consumer", "version": "0.0.0", "lockfileVersion": 3, "requires": true,
+                   "packages": { "": { "name": "consumer", "version": "0.0.0" } } }"#;
+    let bun =
+        r#"{ "lockfileVersion": 1, "workspaces": { "": { "name": "consumer" } }, "packages": {} }"#;
+    let pnpm = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n";
+    let lockfiles = [
+        ("aube-lock.yaml", None),
+        ("pnpm-lock.yaml", Some(pnpm)),
+        ("package-lock.json", Some(npm)),
+        ("bun.lock", Some(bun)),
+    ];
+    let write = |lockfile: &str, file: &str, contents: &str| {
+        sbx.write_file(&format!("{lockfile}.d/{file}"), contents);
+    };
+    let run = |lockfile: &str, args: &[&str]| {
+        let mut cmd = sbx.cmd();
+        cmd.current_dir(sbx.project.join(format!("{lockfile}.d")));
+        cmd.args(args).assert().success();
+    };
+    // Which release of each the project has.
+    let has = |lockfile: &str| {
+        ["tool", "child"].map(|name| {
+            let installed = format!("{lockfile}.d/node_modules/{name}/package.json");
+            let manifest = fs::read(sbx.project.join(&installed)).unwrap_or_else(|_| {
+                panic!("{installed} is missing");
+            });
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+            manifest["version"].as_str().unwrap()[..1].to_string()
+        })
+    };
+    for (lockfile, seed) in lockfiles {
+        write(lockfile, "package.json", &manifest(&main, ""));
+        write(
+            lockfile,
+            ".npmrc",
+            "nodeLinker=hoisted\nblockExoticSubdeps=false\n",
+        );
+        write(
+            lockfile,
+            "extra/package.json",
+            r#"{ "name": "extra", "version": "1.0.0" }"#,
+        );
+        if let Some(seed) = seed {
+            write(lockfile, lockfile, seed);
+        }
+        run(lockfile, &["install"]);
+        assert_eq!(has(lockfile), ["1", "1"], "{lockfile}");
+    }
+
+    git_in(&sbx, "tool", &["checkout", "-q", "-b", "dev"]);
+    release("tool", "3.0.0");
+    git_in(&sbx, "tool", &["checkout", "-q", &main]);
+    release("tool", "2.0.0");
+    release("child", "2.0.0");
+
+    let tool_again = format!("{tool}#{main}");
+    let mut wrong = Vec::new();
+    for (lockfile, _) in lockfiles {
+        let locked = fs::read_to_string(sbx.project.join(format!("{lockfile}.d/{lockfile}")));
+        let locked = locked.unwrap();
+        let npm = lockfile == "package-lock.json";
+        let extra = r#", "extra": "file:./extra""#;
+        let elsewhere =
+            r#", "extra": "file:./extra" }, "overrides": { "other>tool": "1.0.0", "a": "1.0.0""#;
+        for (branch, more, args, expected) in [
+            (&*main, extra, &["install"][..], ["1", "1"]),
+            (&main, elsewhere, &["install"], ["1", "1"]),
+            (&main, "", &["add", "./extra"], ["1", "1"]),
+            (&main, "", &["update", "tool"], ["2", "1"]),
+            // npm keeps what an updated git package brings.
+            (
+                &main,
+                "",
+                &["update", "parent"],
+                ["1", if npm { "1" } else { "2" }],
+            ),
+            (&main, "", &["update"], ["2", "2"]),
+            ("dev", "", &["install"], ["3", "1"]),
+            (&main, "", &["add", &tool_again], ["1", "1"]),
+            (
+                &main,
+                "",
+                &["dedupe"],
+                match lockfile {
+                    "package-lock.json" | "bun.lock" => ["1", "1"],
+                    _ => ["2", "2"],
+                },
+            ),
+        ] {
+            write(lockfile, lockfile, &locked);
+            write(lockfile, "package.json", &manifest(branch, more));
+            run(lockfile, args);
+            let found = has(lockfile);
+            if found != expected {
+                wrong.push(format!(
+                    "{lockfile}, {args:?} on {branch}: tool and child at {found:?}, not {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A force-push can take the commit a lockfile holds out of the repository. An install
+/// from the lockfile says so and how to go on, and one that resolves goes on by itself,
+/// with a warning. The dependency is the project's own and one of a registry package.
+#[test]
+fn a_locked_commit_that_is_gone_is_replaced_with_a_word() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let repo = |version: &str| {
+        let manifest = format!(r#"{{ "name": "tool", "version": "{version}" }}"#);
+        git_commit(&sbx, "tool", &[("package.json", &manifest)])
+    };
+    let tool = repo("1.0.0");
+    let gone = git_in(&sbx, "tool", &["rev-parse", "HEAD"]);
+    let dependencies = json!({ "tool": tool });
+    let packed = json!({ "name": "parent", "version": "1.0.0", "dependencies": dependencies });
+    let packed = codeload_tarball("package", &[("package.json", &packed.to_string())], &[]);
+    let (registry, _) = serve_flaky_registry("parent", dependencies, packed, Default::default());
+    let settings = format!("registry={registry}\nblockExoticSubdeps=false\n");
+    sbx.write_file(".npmrc", &settings);
+    let manifest = |more: &str| {
+        format!(
+            r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{
+                 "parent": "1.0.0", "tool": "{tool}"{more} }} }}"#
+        )
+    };
+    sbx.write_manifest(&manifest(""));
+    sbx.write_file(
+        "extra/package.json",
+        r#"{ "name": "extra", "version": "1.0.0" }"#,
+    );
+    sbx.cmd().arg("install").assert().success();
+
+    repo("2.0.0");
+    let rewritten = git_in(&sbx, "tool", &["commit-tree", "HEAD^{tree}", "-m", "again"]);
+    git_in(&sbx, "tool", &["reset", "-q", "--hard", &rewritten]);
+    git_in(&sbx, "tool", &["reflog", "expire", "--expire=now", "--all"]);
+    git_in(&sbx, "tool", &["gc", "-q", "--prune=now"]);
+    let lockfile = sbx.project.join("aube-lock.yaml");
+    let locked = fs::read_to_string(&lockfile).unwrap();
+    // Another machine, which has nothing of the old commit.
+    let clone = || {
+        for dir in [&sbx.store, &sbx.cache, &sbx.project.join("node_modules")] {
+            let _ = fs::remove_dir_all(dir);
+        }
+        fs::write(&lockfile, &locked).unwrap();
+    };
+
+    clone();
+    for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        let said = reported(&sbx.cmd().args(args).assert().code(33));
+        let commit = format!("no commit {gone}");
+        for part in ["ERR_AUBE_GIT_ERROR", &commit, "update tool"] {
+            assert!(said.contains(part), "{args:?}: {part} in {said}");
+        }
+    }
+
+    let moved = format!("tool moved from commit {gone} to {rewritten}");
+    let edited = manifest(r#", "extra": "file:./extra""#);
+    for (manifest, args, warning) in [
+        (manifest(""), &["update", "tool"][..], ""),
+        (edited, &["install"], &*moved),
+    ] {
+        clone();
+        sbx.write_manifest(&manifest);
+        let said = reported(&sbx.cmd().args(args).assert().success());
+        assert!(said.contains(warning), "{said}");
+        let written = fs::read_to_string(&lockfile).unwrap();
+        assert!(
+            written.contains(&rewritten) && !written.contains(&gone),
+            "{args:?}: {written}"
         );
     }
 }

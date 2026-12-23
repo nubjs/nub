@@ -259,3 +259,12 @@ pub enum ResolutionMode {
     /// this mode does not apply a publish-date cutoff.
     LowestDirect,
 }
+
+/// What a command picked for a dependency before the resolve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Version(String),
+    /// The newest commit a git dependency's spec leads to, whichever one the lockfile
+    /// holds.
+    NewestCommit,
+}

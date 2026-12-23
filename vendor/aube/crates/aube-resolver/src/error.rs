@@ -21,6 +21,9 @@ pub enum Error {
     ReleaseAgeMissingTime(Box<UndatedDetails>),
     #[error("registry error for {0}: {1}")]
     Registry(String, String),
+    /// A git dependency's repository no longer has the commit asked of it.
+    #[error("{1}")]
+    GitCommitMissing(String, String),
     #[error(
         "{}: catalog reference `{}` does not resolve — catalog `{}` is not defined (add it to `catalog:` / `catalogs.{}:` in pnpm-workspace.yaml, or under `workspaces.catalog` / `pnpm.catalog` in package.json)",
         .0.name, .0.spec, .0.catalog, .0.catalog
@@ -215,7 +218,7 @@ impl miette::Diagnostic for Error {
             Self::NoMatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::AgeGate(_) => ERR_AUBE_NO_MATURE_MATCHING_VERSION,
             Self::ReleaseAgeMissingTime(_) => ERR_AUBE_RELEASE_AGE_MISSING_TIME,
-            Self::Registry(_, _) => ERR_AUBE_REGISTRY_ERROR,
+            Self::Registry(_, _) | Self::GitCommitMissing(_, _) => ERR_AUBE_REGISTRY_ERROR,
             Self::UnknownCatalog(_) => ERR_AUBE_UNKNOWN_CATALOG,
             Self::UnknownCatalogEntry(_) => ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
             Self::BlockedExoticSubdep(_) => ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
@@ -234,7 +237,9 @@ impl miette::Diagnostic for Error {
             Self::NoMatch(d) => Some(Box::new(format_no_match_help(d))),
             Self::AgeGate(d) => Some(Box::new(format_age_gate_help(d))),
             Self::ReleaseAgeMissingTime(d) => Some(Box::new(format_undated_help(d))),
-            Self::Registry(name, msg) => Some(Box::new(format_registry_help(name, msg))),
+            Self::Registry(name, msg) | Self::GitCommitMissing(name, msg) => {
+                Some(Box::new(format_registry_help(name, msg)))
+            }
             Self::UnknownCatalog(d) => Some(Box::new(format_unknown_catalog_help(d))),
             Self::UnknownCatalogEntry(d) => Some(Box::new(format_unknown_catalog_entry_help(d))),
             Self::BlockedExoticSubdep(d) => Some(Box::new(format_exotic_subdep_help(d))),

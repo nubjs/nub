@@ -6,6 +6,7 @@ mod error;
 mod git_workspace;
 mod local_drift;
 mod local_source;
+mod locked_commits;
 mod locked_versions;
 mod named_registry;
 mod npm_links;
@@ -63,7 +64,7 @@ pub use trust::{
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
-    DependencyPolicy, MinimumReleaseAge, PackageExtension, ReadPackageHook, ResolutionMode,
+    DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, ReadPackageHook, ResolutionMode,
     ResolvedPackage,
 };
 
@@ -245,6 +246,8 @@ pub struct Resolver {
     manifest_specifiers: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_highest_preferred_version`].
     highest_preferred_version: bool,
+    /// See [`Resolver::with_locked_commits`].
+    locked_commits: locked_commits::LockedCommits,
     /// See [`Resolver::with_npm_links`].
     npm_links: bool,
     /// See [`Resolver::with_linked_paths`].
@@ -270,8 +273,8 @@ pub struct Resolver {
     /// pick; if not, resolution falls back to the ordinary pick so the
     /// caller can report the advisory as remaining.
     vulnerable_ranges: BTreeMap<String, Vec<String>>,
-    /// See [`Resolver::with_picked_versions`].
-    picked_versions: BTreeMap<String, BTreeMap<String, String>>,
+    /// See [`Resolver::with_picks`].
+    picks: BTreeMap<String, BTreeMap<String, Pick>>,
     /// Hosts for which aube performs shallow git clones, mirroring
     /// pnpm's `git-shallow-hosts`. When a git dep's URL host is in
     /// this list, the store attempts `git fetch --depth 1 origin
