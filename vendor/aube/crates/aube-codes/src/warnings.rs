@@ -45,6 +45,7 @@ pub const WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION: &str =
     "WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION";
 pub const WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE: &str =
     "WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE";
+pub const WARN_AUBE_RELEASE_AGE_MISSING_TIME: &str = "WARN_AUBE_RELEASE_AGE_MISSING_TIME";
 pub const WARN_AUBE_OVERRIDE_MISSING_DEP: &str = "WARN_AUBE_OVERRIDE_MISSING_DEP";
 pub const WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED: &str =
     "WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED";
@@ -54,6 +55,7 @@ pub const WARN_AUBE_INVALID_SAVE_PREFIX: &str = "WARN_AUBE_INVALID_SAVE_PREFIX";
 pub const WARN_AUBE_CONCURRENCY_ENV_INVALID: &str = "WARN_AUBE_CONCURRENCY_ENV_INVALID";
 pub const WARN_AUBE_MANAGED_CONFIG_ENFORCED: &str = "WARN_AUBE_MANAGED_CONFIG_ENFORCED";
 pub const WARN_AUBE_INVALID_NAMED_REGISTRY_URL: &str = "WARN_AUBE_INVALID_NAMED_REGISTRY_URL";
+pub const WARN_AUBE_CATALOG_IN_YARNRC: &str = "WARN_AUBE_CATALOG_IN_YARNRC";
 
 // ── update / prerelease ─────────────────────────────────────────────
 pub const WARN_AUBE_PRERELEASE_CHECK_SKIPPED: &str = "WARN_AUBE_PRERELEASE_CHECK_SKIPPED";
@@ -105,14 +107,16 @@ pub const WARN_AUBE_UNSUPPORTED_PLATFORM_INSTALL: &str = "WARN_AUBE_UNSUPPORTED_
 #[rustfmt::skip] pub const WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION: &str = "WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION";
 #[rustfmt::skip] pub const WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE: &str = "WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE";
 pub const WARN_AUBE_EXOTIC_SUBDEP_SKIPPED: &str = "WARN_AUBE_EXOTIC_SUBDEP_SKIPPED";
-pub const WARN_AUBE_PEER_DEDUPE_COLLISION: &str = "WARN_AUBE_PEER_DEDUPE_COLLISION";
 #[rustfmt::skip] pub const WARN_AUBE_TRUST_DOWNGRADE_SKIPPED: &str = "WARN_AUBE_TRUST_DOWNGRADE_SKIPPED";
 
 // ── lockfile ────────────────────────────────────────────────────────
 pub const WARN_AUBE_LOCKFILE_MERGE_CONFLICT: &str = "WARN_AUBE_LOCKFILE_MERGE_CONFLICT";
 pub const WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED: &str = "WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED";
 pub const WARN_AUBE_LOCKFILE_CONFLICT_MARKERS: &str = "WARN_AUBE_LOCKFILE_CONFLICT_MARKERS";
+pub const WARN_AUBE_LOCKFILE_IGNORED: &str = "WARN_AUBE_LOCKFILE_IGNORED";
 pub const WARN_AUBE_YARN_BERRY_UNSUPPORTED: &str = "WARN_AUBE_YARN_BERRY_UNSUPPORTED";
+#[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE: &str = "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE";
+#[rustfmt::skip] pub const WARN_AUBE_YARN_ONE_VERSION_PER_RANGE: &str = "WARN_AUBE_YARN_ONE_VERSION_PER_RANGE";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE: &str = "WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE";
 pub const WARN_AUBE_LOCKFILE_MALFORMED_PEER_SUFFIX: &str =
     "WARN_AUBE_LOCKFILE_MALFORMED_PEER_SUFFIX";
@@ -140,6 +144,7 @@ pub const WARN_AUBE_ADVISORY_CHECK_FAILED: &str = "WARN_AUBE_ADVISORY_CHECK_FAIL
 pub const WARN_AUBE_OSV_MIRROR_REFRESH_FAILED: &str = "WARN_AUBE_OSV_MIRROR_REFRESH_FAILED";
 pub const WARN_AUBE_OSV_BLOOM_REFRESH_FAILED: &str = "WARN_AUBE_OSV_BLOOM_REFRESH_FAILED";
 pub const WARN_AUBE_SECURITY_SCANNER_FINDING: &str = "WARN_AUBE_SECURITY_SCANNER_FINDING";
+pub const WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY: &str = "WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY";
 
 // ── linker ──────────────────────────────────────────────────────────
 #[rustfmt::skip] pub const WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER: &str = "WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER";
@@ -148,6 +153,9 @@ pub const WARN_AUBE_SECURITY_SCANNER_FINDING: &str = "WARN_AUBE_SECURITY_SCANNER
 #[rustfmt::skip] pub const WARN_AUBE_RUNTIME_VERSION_MISMATCH: &str = "WARN_AUBE_RUNTIME_VERSION_MISMATCH";
 pub const WARN_AUBE_RUNTIME_MISE_FALLBACK: &str = "WARN_AUBE_RUNTIME_MISE_FALLBACK";
 #[rustfmt::skip] pub const WARN_AUBE_RUNTIME_PIN_NOT_RECORDED: &str = "WARN_AUBE_RUNTIME_PIN_NOT_RECORDED";
+
+// ── pack / publish ──────────────────────────────────────────────────
+#[rustfmt::skip] pub const WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED: &str = "WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED";
 
 /// Stable category labels that group codes in the generated docs.
 /// Public so the docs generator can iterate them deterministically.
@@ -170,6 +178,7 @@ pub mod category {
     pub const LINKER: &str = "Linker";
     pub const NODE_RUNTIME: &str = "Node runtime";
     pub const GLOBAL_INSTALLS: &str = "Global installs";
+    pub const PACK_PUBLISH: &str = "Pack / publish";
 }
 
 /// Registry of every warning code with its category and description.
@@ -366,6 +375,12 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: None,
     },
     CodeMeta {
+        name: WARN_AUBE_RELEASE_AGE_MISSING_TIME,
+        category: category::SETTINGS_CONFIG,
+        description: "A registry keeps no publish times, so versions from it passed `minimumReleaseAge` or `trustPolicy` unchecked.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: WARN_AUBE_OVERRIDE_MISSING_DEP,
         category: category::SETTINGS_CONFIG,
         description: "An `overrides` `$ref` pointed at a package not in any of the importer's dependency lists.",
@@ -411,6 +426,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_INVALID_NAMED_REGISTRY_URL,
         category: category::SETTINGS_CONFIG,
         description: "A `namedRegistries` alias mapped to a value that is not a valid http(s) URL. The alias was dropped.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_CATALOG_IN_YARNRC,
+        category: category::SETTINGS_CONFIG,
+        description: "A project that isn't Yarn's takes a catalog entry from a `.yarnrc.yml`, because no other file has it.",
         exit_code: None,
     },
     // Update / prerelease
@@ -590,7 +611,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_INVALID_CLIENT_CERT,
         category: category::REGISTRY_TLS,
-        description: "Per-registry client `cert`/`key` PEM pair didn't parse.",
+        description: "Per-registry client `cert`/`key` PEM pair didn't parse, or its file couldn't be read.",
         exit_code: None,
     },
     // Resolver
@@ -624,12 +645,6 @@ pub const ALL: &[CodeMeta] = &[
         description: "`trustPolicy=no-downgrade` refused the version the range would otherwise resolve to, so an older satisfying version that keeps its trust evidence was installed instead.",
         exit_code: None,
     },
-    CodeMeta {
-        name: WARN_AUBE_PEER_DEDUPE_COLLISION,
-        category: category::RESOLVER,
-        description: "`dedupe-peers=true` would have collapsed a distinct peer-variant; preserved the longer form to avoid dropping it.",
-        exit_code: None,
-    },
     // Lockfile
     CodeMeta {
         name: WARN_AUBE_LOCKFILE_MERGE_CONFLICT,
@@ -646,13 +661,31 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_LOCKFILE_CONFLICT_MARKERS,
         category: category::LOCKFILE,
-        description: "The active lockfile contains Git conflict markers; aube is regenerating it from package.json.",
+        description: "The active lockfile contains Git conflict markers. aube merges its two sides and keeps the versions they lock, or regenerates it from package.json when a side doesn't parse.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_LOCKFILE_IGNORED,
+        category: category::LOCKFILE,
+        description: "The active lockfile can't be read, and `--no-frozen-lockfile`, `--force` or `preferFrozenLockfile: false` asked for a new one, so aube resolved without it.",
         exit_code: None,
     },
     CodeMeta {
         name: WARN_AUBE_YARN_BERRY_UNSUPPORTED,
         category: category::LOCKFILE,
         description: "A Yarn Berry `patch:` / `portal:` / `exec:` protocol — or any unrecognized protocol — was found in `yarn.lock`. Entry was skipped.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+        category: category::LOCKFILE,
+        description: "Converting a lockfile needed what the source one doesn't record (declared ranges, integrity), and neither the store nor the registry had it for some packages.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_YARN_ONE_VERSION_PER_RANGE,
+        category: category::LOCKFILE,
+        description: "Converting to a Yarn v1 `yarn.lock` met one range locked to two versions. Yarn v1 locks a range once, so every dependent gets the first.",
         exit_code: None,
     },
     CodeMeta {
@@ -755,6 +788,12 @@ pub const ALL: &[CodeMeta] = &[
         description: "User-configured `securityScanner` returned a `warn`-level advisory. Install continues — only `fatal`-level advisories block.",
         exit_code: None,
     },
+    CodeMeta {
+        name: WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY,
+        category: category::SUPPLY_CHAIN,
+        description: "The lockfile held a package from the configured registry for a dependency that asks one of the `namedRegistries` for it. It was resolved again from the registry that the dependency names. Or an npm workspace had a registry's package, in the lockfile or in `node_modules`, for one of its members, which was linked instead. An install that ran before may have put the wrong package into `node_modules`.",
+        exit_code: None,
+    },
     // Linker
     CodeMeta {
         name: WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER,
@@ -778,7 +817,14 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_RUNTIME_PIN_NOT_RECORDED,
         category: category::NODE_RUNTIME,
-        description: "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range.",
+        description: "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range. Also printed when a runtime recorded in the lockfile is dropped, because the project now asks for a range that excludes it.",
+        exit_code: None,
+    },
+    // Pack / publish
+    CodeMeta {
+        name: WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED,
+        category: category::PACK_PUBLISH,
+        description: "`bundleDependencies` names packages that are not installed. The tarball is written without them.",
         exit_code: None,
     },
 ];

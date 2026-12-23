@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/nub-cache-key", "crates/nub-cli", "crates/nub-core", "crates/nub-data-formats", "crates/nub-host-guard", "crates/nub-json-guard", "crates/nub-phantom-core", "crates/nub-phantom-scan", "crates/nub-tsconfig"]
+members = ["crates/nub-cache-key", "crates/nub-cli", "crates/nub-core", "crates/nub-data-formats", "crates/nub-given-files", "crates/nub-host-guard", "crates/nub-json-guard", "crates/nub-phantom-core", "crates/nub-phantom-scan", "crates/nub-tsconfig"]
 # vendor/aube is its own Cargo workspace (the vendored aube package manager,
 # plain in-tree files vendored from nubjs/aube). The exclude is load-bearing: nub crates
 # take `path` dependencies into vendor/aube/crates/*, and cargo auto-adopts
@@ -77,14 +77,28 @@ codegen-units = 256
 incremental = true
 
 # Optimize DEPENDENCIES even in dev/fast so the dev binary stays usable at
-# runtime (the oxc transpile + aube install paths are perf-sensitive). Our own
+# runtime (the oxc transpile + package install paths are perf-sensitive). Our own
 # crates stay at the profile opt-level (0) for fast recompiles; deps are cached
-# so this costs nothing incrementally.
-[profile.dev.package."*"]
-opt-level = 2
-
-[profile.fast.package."*"]
-opt-level = 2
+# so this costs nothing incrementally. The vendored engine's crates are path
+# dependencies, which "*" takes in too, but they change as often as our own, so
+# each is listed. `fast` inherits all of it from `dev`.
+[profile.dev.package]
+"*" = { opt-level = 2 }
+aube = { opt-level = 0 }
+aube-codes = { opt-level = 0 }
+aube-linker = { opt-level = 0 }
+aube-lockfile = { opt-level = 0 }
+aube-manifest = { opt-level = 0 }
+aube-npmrc = { opt-level = 0 }
+aube-registry = { opt-level = 0 }
+aube-resolver = { opt-level = 0 }
+aube-runtime = { opt-level = 0 }
+aube-scripts = { opt-level = 0 }
+aube-semver = { opt-level = 0 }
+aube-settings = { opt-level = 0 }
+aube-store = { opt-level = 0 }
+aube-util = { opt-level = 0 }
+aube-workspace = { opt-level = 0 }
 
 # macOS: keep debuginfo in the .o files instead of running dsymutil on every
 # link (a .dSYM bundle build per link is pure dev-iteration overhead).
@@ -92,7 +106,7 @@ opt-level = 2
 split-debuginfo = "unpacked"
 
 [workspace.package]
-version = "0.11.5"
+version = "0.11.8"
 edition = "2024"
 # Workspace floor is 1.95: every member now builds on oxc 0.140 (unified so a
 # `--features compile` build links ONE oxc stack — the oxc-lockstep gate), and
@@ -149,7 +163,12 @@ toml = "1.1"
 console = "0.16"
 yaml-rust2 = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `arbitrary_precision` in every build: the release build has it (the bundler's
+# `rolldown_common` requires the feature, and Cargo unifies it across the binary),
+# and a debug or test build without it reads and writes numbers differently from
+# the binary that ships. Members that nub-launcher, nub-native or nub-phantom also
+# build declare serde_json themselves, so those binaries stay as they are.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.11"
 # blake3 content hash for the transpile-cache key + integrity prefix (SIMD,
 # replaced SHA-256 on the warm path; schema v4).
@@ -178,15 +197,14 @@ liblzma = { version = "0.4", features = ["static"] }
 # reintroduce that break.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tar = "0.4"
-# Windows .zip Node-dist extraction (pure Rust, no shell-out to Expand-Archive /
-# tar.exe). default-features off + `deflate` only: Node's win-<arch>.zip uses
-# DEFLATE, so we skip bzip2/zstd/lzma/aes backends and their C deps. Keeps the
-# checksum-verify-then-extract flow in one process, deterministic across Windows
-# versions. Builds on every target; the .zip path just isn't exercised on unix.
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Some entries above have no consumer in this workspace and are kept for the pin or its reason, and
+# from 1.100 cargo prints seven lines about each on every command.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
 
 # Workspace restriction lints, promoted to warn and inherited by every nub crate
 # (each opts in with `[lints] workspace = true`). CI runs clippy under

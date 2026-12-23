@@ -18,7 +18,7 @@
 # `scripts/set-version.mjs` does not stamp it, same as nub-cache-key.)
 [package]
 name = "nub-core"
-version = "0.11.5"
+version = "0.11.8"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -55,7 +55,6 @@ dirs-next = "2"
 # which is not the case on a Windows runner. A pure-Rust backend removes the whole
 # question, and takes CMake out of the cross-compile path as a bonus.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-glob-match = "0.2"
 hex = "0.4"
 getrandom = "0.3"
 liblzma = { version = "0.4", features = ["static"] }
@@ -85,6 +84,8 @@ aube-npmrc = { path = "../../vendor/aube/crates/aube-npmrc" }
 # The host guard: refuses persistent-environment writes outside temp and
 # third-party downloads off disposable hosts in test and development builds.
 nub-host-guard = { path = "../nub-host-guard" }
+# The files a program gets from nub, which the engine's scripts share.
+nub-given-files = { path = "../nub-given-files" }
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` makes serde_json::Map keep INSERTION order (IndexMap-backed).
 # Load-bearing for the pin writers in `pm::resolve`: a `package.json` round-trip
@@ -99,14 +100,17 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = "0.11"
 sha2 = "0.11"
 tar = "0.4"
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
+# Windows Node archives, unpacked in process (no Expand-Archive, no tar.exe) on
+# Windows and, for a cross-compile, on every other host. They use DEFLATE alone, so
+# the other codecs, AES and `deflate`'s write-only zopfli encoder stay out.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 thiserror = "2"
 tracing = "0.1"
 # Pure-Rust zstd DECODER for inflating the embedded runtime blob on first run
 # (embed-runtime only). Pure-Rust on purpose: no libzstd/C toolchain in the
 # shipped binary; the one-time ~tens-of-ms decode is irrelevant. Encode happens
 # at build time with the `zstd` build-dep (libzstd) — decode never needs it.
-ruzstd = { version = "0.8", optional = true }
+ruzstd = { version = "0.9", optional = true }
 # R2 verify-on-load digest (embed-runtime only). BLAKE3, not SHA-256: the verify
 # re-hashes the ~9 MB addon on EVERY warm load, and software SHA-256 measured ~28 ms
 # on aarch64 (Apple Silicon — no auto HW-SHA there; sha2's `asm` path won't build on
@@ -135,8 +139,14 @@ num_cpus = "1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
-    # `GetConsoleWindow`, for `spawn::process_has_console`.
+    # `GetConsoleWindow`, for `spawn::process_has_console`, and the Ctrl+C handler
+    # in `windows_child`.
     "Win32_System_Console",
+    # The kill-on-close job in `windows_child`. `CreateJobObjectW` names a
+    # `Security` type and the limit struct a `Threading` one, so both gate it.
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }
 
 # Build-time only (embed-runtime): tar + zstd-compress the staged runtime tree
@@ -178,10 +188,6 @@ blake3 = "1"
 # the decode/unpack/rename/GC path). The PRODUCT decodes with pure-Rust `ruzstd`;
 # only the test fixtures need the libzstd encoder, so it stays a dev-dep.
 zstd = "0.13"
-
-[[bench]]
-name = "workspace_filter"
-harness = false
 
 [[bench]]
 name = "cache_hash"

@@ -132,6 +132,8 @@ impl Eq for FileHandle {}
 /// real failure, and the retry count is small so a persistent shortage still
 /// fails fast rather than hanging.
 pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    super::windows_child::stop_if_interrupted();
     use std::io::ErrorKind;
     const MAX_RETRIES: u32 = 5;
     let mut attempt = 0u32;
@@ -155,577 +157,111 @@ pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::proces
     }
 }
 
-/// Terminating-signal forwarding to the current child, registered once per
-/// process. Nub catches SIGINT (Ctrl-C), SIGTERM (docker stop / systemd / CI
-/// cancel) and SIGHUP (terminal hangup) and re-sends the SAME signal to the Node
-/// child, so the child runs its own handler and exits with the matching code —
-/// instead of being reparented to PID 1 and running forever, which is what
-/// happened when only SIGINT was handled. A single background thread signals
-/// every target in a global set that each spawn adds to and removes from on exit,
-/// so sequential / concurrent spawns forward to the right children, and a stray
-/// signal after the last child exits (empty set) is a no-op rather than a kill of
-/// a reused pid.
+/// Start a program that nub waits for, so that the two act as one until
+/// [`untrack_child`].
 ///
-/// The diagnostic signals SIGUSR1, SIGUSR2 and SIGQUIT are forwarded too, for a
-/// different reason than the terminating ones. Node assigns them meaning at the
-/// child: SIGUSR1 activates the inspector / debugger, SIGUSR2 is the conventional
-/// `--report-signal` trigger (and what tools like nodemon send), and SIGQUIT
-/// reaches V8. Their DEFAULT disposition would terminate (SIGUSR1/USR2) or
-/// terminate-and-core (SIGQUIT) the resident Rust PARENT — killing nub before the
-/// child ever sees them. Registering a `signal-hook` handler for each overrides
-/// that default disposition (the parent no longer dies), and the forwarder relays
-/// the same signo to the child. Crucially, nub does NOT exit on these: unlike the
-/// terminating set, nub keeps running and waits for the child after relaying, so
-/// e.g. `kill -USR2 <nub>` writes a diagnostic report in the child and both
-/// processes stay alive — exactly as if `node` had received the signal directly.
-#[cfg(unix)]
-mod ctrl_c {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, MutexGuard, Once};
-
-    // The forward TARGETS, each an argument to `kill(2)`: a POSITIVE pid signals one
-    // process (a bare leaf); a NEGATIVE value signals the whole PROCESS GROUP
-    // `-value` (the script path's `sh -c` child, made a group leader via `setpgid`,
-    // so the signal reaches `sh` AND the `node` it forks — a non-interactive `sh -c`
-    // does NOT relay signals to a forked child, so single-pid delivery left the
-    // workload orphaned under dash). Empty = no child tracked.
-    //
-    // A SET, not one slot: a workspace run executes N members CONCURRENTLY on worker
-    // threads, and its concurrency defaults to `min(4, cpus)` — so several children
-    // are live at once even without `--parallel`. With a single slot each spawn
-    // overwrote the last, so one Ctrl-C reached exactly one child (which one was a
-    // race), every sibling was orphaned, and nub then blocked forever waiting on
-    // them (#685).
-    static TARGETS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-    static REGISTERED: Once = Once::new();
-
-    /// Lock [`TARGETS`], recovering from poisoning. A poisoned lock only means some
-    /// thread panicked while holding it; the payload is a plain `Vec<i32>` with no
-    /// invariant a panic can break, and bailing out here would leave a live child
-    /// unsignalled — the exact failure this module exists to prevent.
-    fn targets() -> MutexGuard<'static, Vec<i32>> {
-        TARGETS.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    // When the controlling terminal's FOREGROUND process group has been handed to
-    // the child (the interactive TTY path — see `foreground_child` in spawn.rs),
-    // the kernel delivers a terminal Ctrl-C straight to the child. nub is no longer
-    // in the foreground group, so it does NOT receive the TTY SIGINT — but a
-    // `kill -INT <nub>` (non-TTY: a parent process, some CI cancels) still reaches
-    // nub directly, and re-forwarding THAT to the foreground child would deliver
-    // SIGINT twice (issue #26). So while the child owns the terminal we SUPPRESS
-    // nub's SIGINT *forward* only: the TTY path is already exactly-once via the
-    // kernel, and a direct `kill -INT <nub>` is intentionally swallowed (the child
-    // is the foreground job; a shell running a foreground job behaves the same —
-    // its own SIGINT isn't relayed to the job). SIGTERM/SIGHUP and the diagnostic
-    // signals are unaffected and always forward. Reset on child exit.
-    static SUPPRESS_SIGINT_FORWARD: AtomicBool = AtomicBool::new(false);
-
-    /// Suppress (or re-enable) forwarding of SIGINT specifically — used while the
-    /// child owns the terminal foreground, where the TTY already delivers Ctrl-C to
-    /// the child directly and a forward would double it (issue #26). All other
-    /// forwarded signals are unaffected.
-    pub(super) fn set_suppress_sigint_forward(suppress: bool) {
-        SUPPRESS_SIGINT_FORWARD.store(suppress, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(super) fn sigint_forward_suppressed() -> bool {
-        SUPPRESS_SIGINT_FORWARD.load(Ordering::SeqCst)
-    }
-
-    /// Add a `kill(2)` target (see [`TARGETS`]), registering the signal handler on
-    /// the first call. Every live target is signalled, so concurrent children each
-    /// add their own on spawn and remove it again on exit.
-    pub(super) fn track(target: i32) {
-        targets().push(target);
-        REGISTERED.call_once(|| {
-            use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
-            use signal_hook::iterator::Signals;
-            // signal-hook delivers the signo on a normal thread (via a self-pipe),
-            // so `kill` here is not in an async-signal context. Forward the EXACT
-            // signal Nub received to the child — TERM→TERM, HUP→HUP, INT→INT, and
-            // the diagnostic USR1/USR2/QUIT→same — so the child runs its own handler
-            // (terminating set exits 128+signo, byte-for-byte with plain Node; the
-            // diagnostic set does whatever Node does with it). Merely listing a signal
-            // in `Signals::new` installs a signal-hook handler for it, which overrides
-            // the kernel's default disposition: that is what stops USR1/USR2 (default:
-            // terminate) and QUIT (default: terminate+core) from killing the resident
-            // parent before they can be relayed. If registration fails we simply don't
-            // forward (the pre-existing no-handler behavior), never crash.
-            if let Ok(mut signals) =
-                Signals::new([SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGQUIT])
-            {
-                // `Builder::spawn` (returns `io::Result`) over `thread::spawn`
-                // (which PANICS on OS thread-create failure): under thread/PID
-                // exhaustion an EAGAIN here would otherwise crash the parent — and
-                // under `panic = "abort"` abort it. On failure we simply don't
-                // install the forwarder, identical to the `Signals::new` error path
-                // (the pre-existing no-handler behavior), never crash.
-                let _ = std::thread::Builder::new()
-                    .name("nub-signal-forward".into())
-                    .spawn(move || {
-                        for signo in signals.forever() {
-                            // While the child owns the terminal foreground, the kernel
-                            // already delivered a TTY Ctrl-C to it directly — so a
-                            // SIGINT forward here would double it (issue #26). Suppress
-                            // SIGINT only; every other signal still forwards.
-                            if signo == SIGINT && SUPPRESS_SIGINT_FORWARD.load(Ordering::SeqCst) {
-                                continue;
-                            }
-                            // Snapshot, then signal outside the lock: a worker thread
-                            // may be adding or removing a target concurrently, and
-                            // nothing here needs the whole fan-out to be atomic.
-                            let live: Vec<i32> = targets().clone();
-                            for target in live {
-                                // SAFETY: kill(2) with a stored-live target + the received
-                                // signal. A positive target signals one process; a negative
-                                // one signals process group `-target`. Benign if the
-                                // child/group already exited (ESRCH); removed on exit.
-                                unsafe {
-                                    libc::kill(target, signo);
-                                }
-                            }
-                        }
-                    });
-            }
-        });
-    }
-
-    /// Drop ONE target once its child exits, leaving every sibling still tracked.
-    /// Removes a single occurrence, so two entries that happen to share a value
-    /// (a recycled pid) can't disarm each other early.
-    pub(super) fn untrack(target: i32) {
-        let mut live = targets();
-        if let Some(pos) = live.iter().rposition(|&t| t == target) {
-            live.remove(pos);
-        }
-    }
-
-    /// Drop every target. Test-only — each production path removes its own.
-    #[cfg(test)]
-    pub(super) fn reset() {
-        targets().clear();
-    }
-
-    #[cfg(test)]
-    pub(super) fn tracked() -> Vec<i32> {
-        targets().clone()
-    }
-}
-
-/// Track a child's process GROUP as the signal-forward target — for the `nub run`
-/// script path, whose child is `sh -c <script>`. The script child is made a group
-/// leader by [`group_on_spawn`], so signaling group `-pid` reaches `sh` AND the
-/// `node` it forks. This is what `spawn_node`'s single-pid tracking can't do for
-/// scripts: a non-interactive `sh -c` does not relay a forwarded signal to a
-/// forked child, so `docker stop` on a `nub run` entrypoint orphaned the workload
-/// (the Nub leader and `sh` exited; the `node` subtree ran on). No-op off Unix.
-pub fn track_child_group(pid: u32) {
-    #[cfg(unix)]
-    ctrl_c::track(-(pid as i32));
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
-/// Stop forwarding to ONE child's group after it exits — pair with
-/// [`track_child_group`], passing the same pid.
+/// On Unix that is the job control in `unix_child.rs`, which reaches the child's whole
+/// process group. A shell does not pass on a signal, so with only the shell to signal,
+/// `docker stop` on a `nub run` ended nub and `sh` and left `node` running.
 ///
-/// Takes the pid rather than clearing a single global slot because a workspace run
-/// holds several children tracked at once: zeroing the slot when the FIRST one
-/// finished disarmed the forward for every still-running sibling, so a later Ctrl-C
-/// reached nothing and nub hung waiting on children it could no longer signal
-/// (#685).
-pub fn untrack_child(pid: u32) {
-    #[cfg(unix)]
-    ctrl_c::untrack(-(pid as i32));
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
-/// Hand the controlling terminal's FOREGROUND process group to a just-spawned
-/// child so an interactive full-screen TUI (Nx, turbo, `vitest --ui`, …) can read
-/// the terminal and receive Ctrl-C directly — restoring nub's own group as
-/// foreground when the returned guard drops (child exit).
-///
-/// Why this exists: #26 (f41f9a3) put the script/file child in its OWN process
-/// group via [`group_on_spawn`] to make a terminal Ctrl-C deliver SIGINT exactly
-/// once. But an own-group child is a BACKGROUND group w.r.t. the controlling TTY,
-/// and a program that reads the terminal in raw mode then gets SIGTTIN and STOPS —
-/// the unkillable "hang" of issue #27. The fix is the missing half of how a shell
-/// runs a foreground job: `tcsetpgrp` the child's group to the terminal's
-/// foreground. Now the TUI can read the terminal, and the kernel delivers Ctrl-C
-/// straight to it — so we also suppress nub's now-redundant SIGINT forward (see
-/// [`ctrl_c::set_suppress_sigint_forward`]) to keep #26's exactly-once.
-///
-/// Only meaningful when stdin is a real TTY and stdio is inherited, which is how
-/// every caller spawns; the TTY half is checked here. Returns `None` (no-op) off a TTY, off Unix,
-/// or if the handoff syscalls fail, in which case behavior is exactly the prior
-/// own-group-without-tcsetpgrp path (correct for non-interactive children).
-#[cfg(unix)]
-#[must_use]
-fn foreground_child(child_pid: u32) -> Option<ForegroundGuard> {
-    // SAFETY: pure FFI reads; STDIN_FILENO is always valid in this process.
-    let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
-    if !stdin_is_tty {
-        return None;
-    }
-    // nub's own (current) foreground group, to restore on the child's exit. If we
-    // can't read it, don't attempt the handoff — we'd have nothing to restore to.
-    // SAFETY: tcgetpgrp on a TTY fd; returns -1 on error, which we treat as opt-out.
-    let nub_pgrp = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
-    if nub_pgrp < 0 {
-        return None;
-    }
-
-    // `tcsetpgrp` from a process whose group is NOT the terminal's foreground
-    // raises SIGTTOU (whose default disposition would STOP us). nub IS currently
-    // the foreground group here, so it wouldn't fire — but ignore SIGTTOU around
-    // the calls defensively (and because the restore on drop runs after we've
-    // backgrounded ourselves, where it genuinely would). Save/restore the prior
-    // disposition so we don't perturb anything else.
-    // SAFETY: signal(2)/tcsetpgrp(3) FFI with valid args; child_pid is the live
-    // group leader (it ran setpgid(0,0) at exec, so its pgid == its pid).
-    unsafe {
-        let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-        let rc = libc::tcsetpgrp(libc::STDIN_FILENO, child_pid as libc::pid_t);
-        libc::signal(libc::SIGTTOU, prev);
-        if rc != 0 {
-            return None;
-        }
-    }
-
-    // The child now owns the terminal: the kernel delivers TTY Ctrl-C to it
-    // directly, so suppress nub's redundant SIGINT forward (#26 exactly-once).
-    ctrl_c::set_suppress_sigint_forward(true);
-
-    // A fast child can already be SIGTTIN-stopped before tcsetpgrp runs.
-    // Foreground ownership does not resume it; continue the whole job after
-    // the handoff so shell descendants can read the terminal too.
-    // SAFETY: child_pid identifies the child's own process group.
-    unsafe {
-        libc::kill(-(child_pid as libc::pid_t), libc::SIGCONT);
-    }
-
-    Some(ForegroundGuard { nub_pgrp })
-}
-
-/// Restores nub's own process group as the terminal foreground on drop, and
-/// re-enables SIGINT forwarding. Pair with [`foreground_child`]; must outlive the
-/// child's `wait()`.
-#[cfg(unix)]
-pub struct ForegroundGuard {
-    nub_pgrp: libc::pid_t,
-}
-
-#[cfg(unix)]
-impl Drop for ForegroundGuard {
-    fn drop(&mut self) {
-        // We are a BACKGROUND group at this point (the child held the foreground),
-        // so `tcsetpgrp` here WOULD raise SIGTTOU — ignore it across the call.
-        // SAFETY: FFI with a saved-valid pgrp and the controlling-TTY fd.
-        unsafe {
-            let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-            libc::tcsetpgrp(libc::STDIN_FILENO, self.nub_pgrp);
-            libc::signal(libc::SIGTTOU, prev);
-        }
-        ctrl_c::set_suppress_sigint_forward(false);
-    }
-}
-
-/// Put the spawned child in its own process group (`setpgid(0, 0)` at exec) so
-/// [`track_child_group`] can signal the whole subtree. On Linux, additionally
-/// arm `PR_SET_PDEATHSIG(SIGTERM)` as the kernel-side backstop for signals the
-/// forwarder structurally cannot relay: SIGKILL on the Nub leader (Playwright's
-/// default `webServer` teardown, `docker kill`, CI cancellation, the OOM killer)
-/// is never delivered to userspace, so the forward thread never runs and the
-/// child subtree would run on orphaned (#463). This guards BOTH callers: the
-/// `nub run` script child (`sh -c` subtree) and the `nub <file>` file-run
-/// `node` leaf — the orphan exposure is identical. With the pdeathsig armed
-/// the kernel itself TERMs the child when Nub's spawning thread dies, no
-/// matter how.
-/// No-op off Unix; macOS has no pdeathsig equivalent, so it keeps the
-/// forwarding-only behavior (the group forward covers every catchable signal).
-pub fn group_on_spawn(cmd: &mut Command) {
+/// On Windows the console delivers Ctrl+C to the child by itself. Nub lives through the
+/// event until the child is done, and a job object ends `reach` if nub is killed.
+pub fn spawn_tracked(
+    cmd: &mut Command,
+    reach: Reach,
+) -> std::io::Result<(std::process::Child, ChildGuard)> {
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
-        // Captured BEFORE fork: the child's TOCTOU re-check below must compare
-        // getppid() against the REAL parent, not a post-fork read that would
-        // already name the reaper if the parent died between fork and prctl.
-        #[cfg(target_os = "linux")]
-        let parent = unsafe { libc::getpid() };
-        // SAFETY: setpgid(0, 0) / prctl / getppid / raise between fork and exec
-        // are all async-signal-safe and touch no parent state.
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::setpgid(0, 0);
-                #[cfg(target_os = "linux")]
-                {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    // The pdeathsig only fires for deaths AFTER registration; if
-                    // the parent died in the fork→prctl window, deliver the same
-                    // signal ourselves instead of running on orphaned.
-                    if libc::getppid() != parent {
-                        libc::raise(libc::SIGTERM);
-                    }
-                }
-                Ok(())
-            });
-        }
+        let _ = reach;
+        Ok((super::unix_child::spawn(cmd)?, ChildGuard {}))
     }
-    #[cfg(not(unix))]
-    let _ = cmd;
-}
-
-/// The disarm byte [`GroupReaper::drop`] writes on the NORMAL teardown path, so
-/// the watcher can tell "Nub reaped the workload and is shutting down cleanly"
-/// (leave any deliberate background survivors alone, matching what plain
-/// node/sh leave behind) from "Nub died" (bare EOF — tear the group down).
-#[cfg(unix)]
-const PDEATH_DISARM: u8 = b'D';
-
-/// macOS backstop for the one signal the forwarder structurally cannot relay
-/// and that Linux's pdeathsig (see [`group_on_spawn`]) covers kernel-side:
-/// SIGKILL of the Nub leader — or of Nub's whole process group — must not
-/// orphan the workload (#480). macOS has no `PR_SET_PDEATHSIG`, so Nub instead
-/// plants a tiny WATCHER process inside the CHILD's process group:
-///
-/// - The watcher holds the read end of a pipe whose only write end lives in
-///   Nub (both ends CLOEXEC; the read end is re-armed by `dup2` for the
-///   watcher alone, so the workload never sees either fd). It blocks in
-///   `read(2)`.
-/// - Nub dying by ANY means — including SIGKILL, where the kernel closes its
-///   fds — delivers EOF, and the watcher SIGTERMs the child's group (the same
-///   signal pdeathsig delivers on Linux) and exits. EOF is level-triggered, so
-///   unlike pdeathsig there is no died-before-registration TOCTOU window to
-///   re-check.
-/// - Living in the CHILD's group is what makes it SIGKILL-proof: a supervisor's
-///   group-kill aimed at Nub's group cannot touch it. Membership also PINS the
-///   pgid — a process group cannot be recycled while a member lives — so the
-///   group kill can never land on a reused pgid.
-///
-/// On the normal path the guard writes [`PDEATH_DISARM`] before closing, and
-/// the watcher exits without signaling anyone. The guard then reaps the
-/// watcher, so nub processes that spawn many sequential children (workspace
-/// `-r` runs) don't accumulate zombies.
-///
-/// Returns `None` off macOS (Linux is already covered kernel-side; a second
-/// mechanism would be redundant) and on any setup failure — the backstop
-/// degrades to the status quo rather than failing the run. Known residual
-/// windows, both milliseconds wide and of the same class as pdeathsig's
-/// fork→prctl gap:
-/// - a group-kill landing between the workload spawn and the watcher's own
-///   `setpgid` still orphans (the watcher dies in Nub's group);
-/// - macOS has no `pipe2(O_CLOEXEC)`, so a CONCURRENT `Command::spawn` on
-///   another thread (workspace `--parallel`) forking between `pipe()` and the
-///   `fcntl` below can duplicate the write end into an unrelated workload,
-///   deferring the watcher's EOF until that workload also dies. The disarm
-///   path is unaffected (the byte travels regardless of extra writers).
-///
-/// Divergence note: on Nub death this TERMs the whole GROUP (matching what
-/// the forwarder does for catchable signals), while Linux's pdeathsig TERMs
-/// only the direct child — a deliberate background survivor outlives a
-/// force-killed nub on Linux but not on macOS. Group scope is what #480 asks
-/// for; the asymmetry is accepted.
-#[cfg(unix)]
-pub fn spawn_group_reaper(child_pid: u32) -> Option<GroupReaper> {
-    use std::os::unix::process::CommandExt;
-    // cfg!(test) guard: nub-core's own in-process unit tests call the spawn
-    // paths directly, where current_exe() is the libtest harness — re-invoking
-    // THAT with watcher argv would re-run any test whose name substring-matches
-    // the argv. The integration suite (pdeath_watch.rs) spawns the real `nub`
-    // binary and exercises the watcher fully.
-    if !cfg!(target_os = "macos") || cfg!(test) {
-        return None;
-    }
-    let mut fds = [0 as libc::c_int; 2];
-    // SAFETY: pipe(2) into a local array; F_SETFD on the two fresh fds.
-    unsafe {
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            return None;
-        }
-        for fd in fds {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    let close_both = || {
-        // SAFETY: closing the two fds this function just opened.
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-    };
-    // `current_exe()` is whatever NAME nub is running under — for any workload
-    // spawned through nub's own PATH shim that is `node`, not `nub`. Select the
-    // watcher with the launcher's private mode env instead of a reserved argv
-    // token, so its PID/read-fd payload stays ordinary process arguments.
-    let Ok(exe) = std::env::current_exe() else {
-        close_both();
-        return None;
-    };
-    let mut cmd = Command::new(exe);
-    cmd.env("__NUB_COMPILED_LAUNCHER_MODE", "pdeath-watch")
-        .arg(child_pid.to_string())
-        .arg("3")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let pgid = child_pid as libc::pid_t;
-    // SAFETY: setpgid / signal / dup2 / fcntl between fork and exec are
-    // async-signal-safe and touch no parent state.
-    unsafe {
-        cmd.pre_exec(move || {
-            // Join the WORKLOAD's group. It exists while its leader lives; if
-            // the workload already exited there is nothing left to protect and
-            // the watcher's membership self-check exits it immediately.
-            libc::setpgid(0, pgid);
-            // Ignore, HERE rather than after exec, everything the watcher can
-            // be hit with as a group member: the forwarder's terminating set
-            // (a docker-stop relay landing before the watcher's main ran would
-            // otherwise kill it and silently drop the backstop — SIG_IGN
-            // dispositions survive execve, unlike handlers) and the job-control
-            // stops (a TTY Ctrl-Z would otherwise STOP it, and the guard's
-            // reaping wait() would then hang on a stopped, never-dead child).
-            for sig in [
-                libc::SIGINT,
-                libc::SIGTERM,
-                libc::SIGHUP,
-                libc::SIGUSR1,
-                libc::SIGUSR2,
-                libc::SIGQUIT,
-                libc::SIGTSTP,
-                libc::SIGTTIN,
-                libc::SIGTTOU,
-            ] {
-                libc::signal(sig, libc::SIG_IGN);
-            }
-            // Re-arm ONLY the read end across the exec, at a fixed fd. dup2
-            // clears CLOEXEC on the destination — except when src == dst, where
-            // it is a no-op and the flag must be cleared explicitly.
-            if read_fd == 3 {
-                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            } else if libc::dup2(read_fd, 3) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    match spawn_with_eagain_retry(&mut cmd) {
-        Ok(watcher) => {
-            // SAFETY: Nub's copy of the read end; the watcher holds its own.
-            unsafe { libc::close(read_fd) };
-            Some(GroupReaper { write_fd, watcher })
-        }
-        Err(_) => {
-            close_both();
-            None
-        }
+    #[cfg(windows)]
+    {
+        let child = spawn_with_eagain_retry(cmd)?;
+        super::windows_child::track();
+        let job = super::windows_child::guard(&child, reach);
+        Ok((child, ChildGuard { job }))
     }
 }
 
-/// Keeps the parent-death watcher's pipe write end open for the workload's
-/// lifetime — hold it across `wait()`, drop it after. See [`spawn_group_reaper`].
-#[cfg(unix)]
-pub struct GroupReaper {
-    write_fd: libc::c_int,
-    watcher: std::process::Child,
-}
-
-#[cfg(unix)]
-impl Drop for GroupReaper {
-    fn drop(&mut self) {
-        // Normal teardown: disarm (so deliberate background survivors in the
-        // workload's group are left running, exactly as plain node/sh leave
-        // them), close Nub's sole write end, and reap the watcher — it exits
-        // within microseconds of the EOF, and reaping here keeps a long-lived
-        // `nub watch` loop from accumulating zombies.
-        // SAFETY: write/close on the fd this guard owns.
-        unsafe {
-            let byte = [PDEATH_DISARM];
-            // EINTR-retry: a lost disarm byte would read as bare EOF — Nub
-            // "died" — and TERM deliberate background survivors on a NORMAL
-            // exit, the exact additivity break the byte exists to prevent.
-            while libc::write(self.write_fd, byte.as_ptr().cast(), 1) < 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-            {}
-            libc::close(self.write_fd);
-        }
-        let _ = self.watcher.wait();
-    }
-}
-
-/// The `pdeath-watch` private launcher mode: `<child-pgid> <read-fd>` — the
-/// watcher half of [`spawn_group_reaper`]. Returns the process exit code.
-#[cfg(unix)]
-pub fn run_pdeath_watch(args: &[String]) -> i32 {
-    let (Some(pgid), Some(fd)) = (
-        args.first().and_then(|s| s.parse::<libc::pid_t>().ok()),
-        args.get(1).and_then(|s| s.parse::<libc::c_int>().ok()),
-    ) else {
-        return 2;
-    };
-    // SAFETY: getpgrp/read/kill FFI on values this process owns.
-    unsafe {
-        // Signal dispositions were already set in the spawner's pre_exec (they
-        // survive execve): the forwarded terminating set and the job-control
-        // stops are all SIG_IGN, so the watcher acts on exactly one stimulus —
-        // the pipe — and exits on its own. (SIGKILL still takes it down with
-        // the group, as it should.)
-        //
-        // Membership self-check: pre_exec's setpgid can only have failed if the
-        // workload group was already gone — nothing to protect. Being a member
-        // is load-bearing (SIGKILL immunity + pgid pinning, see
-        // `spawn_group_reaper`), so never watch from outside the group.
-        if libc::getpgrp() != pgid {
-            return 0;
-        }
-        let mut buf = [0u8; 1];
-        loop {
-            let n = libc::read(fd, buf.as_mut_ptr().cast(), 1);
-            if n == 1 && buf[0] == PDEATH_DISARM {
-                // Nub reaped the workload and is exiting cleanly: stand down
-                // without signaling, leaving any deliberate background
-                // survivors exactly as plain node/sh would.
-                return 0;
-            }
-            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            // EOF (Nub died) — or an unreadable pipe, where killing beats
-            // orphaning.
-            break;
-        }
-        libc::kill(-pgid, libc::SIGTERM);
-    }
-    0
-}
-
-/// Spawn `cmd` in its own process group and wait, forwarding terminating signals
-/// to the whole group while it runs — the signal-faithful, subtree-reaching
-/// equivalent of `cmd.status()` for a `sh -c <script>` child. Use for the `nub
-/// run` script path so `docker stop` / Ctrl-C reach the script and everything it
-/// spawns, not just Nub's leader.
-pub fn status_forwarding_signals(cmd: &mut Command) -> std::io::Result<ExitStatus> {
-    group_on_spawn(cmd);
-    let mut child = spawn_with_eagain_retry(cmd)?;
-    let pid = child.id();
-    track_child_group(pid);
-    // SIGKILL-on-the-leader backstop (#480) — macOS-only inside; see
-    // `spawn_group_reaper`. Held across the wait, dropped (disarmed) after.
+/// Call for ONE child after it exits. A workspace run tracks several at once, and the
+/// first to finish must leave the others reachable (#685).
+pub fn untrack_child(pid: u32, status: Option<&ExitStatus>) {
     #[cfg(unix)]
-    let _reaper = spawn_group_reaper(child.id());
-    // Interactive path (stdin is a TTY + inherited stdio): hand the terminal
-    // foreground to the child so a full-screen TUI can read it / receive Ctrl-C
-    // (issue #27); the guard restores nub's foreground group on drop. No-op off a
-    // TTY — the `kill -INT` forward then stays the sole, correct SIGINT path.
+    super::unix_child::untrack(pid, status);
+    #[cfg(windows)]
+    {
+        let _ = (pid, status);
+        super::windows_child::untrack();
+    }
+}
+
+/// How much of what a child starts has to end when nub is killed, on Windows. On Unix
+/// it is always the child's whole process group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Only the child, for Node and nub, which take their own children with them.
+    /// What Node starts `detached` survives, as it does when plain node is killed.
+    Child,
+    /// The child and everything under it, for a shell or another launcher that
+    /// would leave the program it started running.
+    Tree,
+    /// `Tree` for a `.cmd` or `.bat`, whose interpreter also has to be stopped
+    /// from holding the terminal after Ctrl+C ([`ChildGuard::wait`]).
+    Batch,
+}
+
+impl Reach {
+    /// The reach for a program nub runs as given, which may be a script behind its
+    /// interpreter.
+    pub fn of(cmd: &Command) -> Self {
+        let program = Path::new(cmd.get_program());
+        let is = |part: Option<&OsStr>, names: &[&str]| {
+            part.and_then(OsStr::to_str)
+                .is_some_and(|p| names.iter().any(|n| p.eq_ignore_ascii_case(n)))
+        };
+        if is(program.file_stem(), &["cmd"]) || is(program.extension(), &["cmd", "bat"]) {
+            Self::Batch
+        } else if is(
+            program.file_stem(),
+            &["powershell", "pwsh", "sh", "bash", "busybox", "busybox64"],
+        ) {
+            Self::Tree
+        } else {
+            Self::Child
+        }
+    }
+}
+
+/// From [`spawn_tracked`], to hold until the child is done.
+pub struct ChildGuard {
+    #[cfg(windows)]
+    job: Option<super::windows_child::JobGuard>,
+}
+
+impl ChildGuard {
+    /// `child.wait()`. On Windows a batch file that Ctrl+C interrupted is ended here
+    /// instead of waited for: `cmd` would hold the terminal on "Terminate batch job
+    /// (Y/N)?" with nothing left to terminate.
+    fn wait(&self, child: &mut std::process::Child) -> std::io::Result<ExitStatus> {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.end_interrupted_batch(child);
+        }
+        child.wait()
+    }
+}
+
+pub use nub_given_files::remember as remember_given_files;
+
+/// `cmd.status()` for a program nub runs for the user, so that the two act as one
+/// ([`spawn_tracked`]).
+pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Result<ExitStatus> {
+    let (mut child, guard) = spawn_tracked(cmd, reach)?;
     #[cfg(unix)]
-    let _fg = foreground_child(child.id());
-    let status = child.wait();
-    untrack_child(pid);
+    super::unix_child::offer_terminal(child.id());
+    let status = guard.wait(&mut child);
+    untrack_child(child.id(), status.as_ref().ok());
     status
 }
 
@@ -777,6 +313,9 @@ pub struct SpawnConfig<'a> {
     /// a node bin run via `nub exec -r` executes IN the member, seeing its own
     /// `.env` / Node pin / `.bin` chain rather than the workspace root's.
     pub cwd: &'a Path,
+    /// Whether starting this program is all nub is here for, as it is for the `node`
+    /// on a script's `PATH`. On Unix nub then becomes the program where it can.
+    pub hands_over: bool,
     /// Resolved project/global Node options, already validated against this Node.
     pub runtime_node_options: &'a [String],
     /// Resolved project/global `v8Flags`. Delivered as ARGV, not `NODE_OPTIONS`:
@@ -973,10 +512,21 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             .and_then(|p| p.parent())
             .unwrap_or(config.nub_binary);
         let runtime_dir = preload.as_deref().and_then(|p| Path::new(p).parent());
+        // And to the preload files this launch generated, when they went to the cache.
+        let chain_dir = preload_chain_dir().filter(|dir| {
+            config.runtime_node_options.iter().any(|option| {
+                option
+                    .split_once('=')
+                    .is_some_and(|(_, value)| preload_value_path(value).starts_with(dir))
+            })
+        });
         // Node 20 and 22 abort on a read grant for a directory they already hold
         // one for, so a directory the user granted is not granted again.
         let mut granted = user_read_grants(&permission_flags, config.cwd);
-        for dir in [Some(install_dir), runtime_dir].into_iter().flatten() {
+        for dir in [Some(install_dir), runtime_dir, chain_dir.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             let key = read_grant_key(&dir.to_string_lossy(), config.cwd);
             if !granted.contains(&key) {
                 cmd.arg(format!("--allow-fs-read={}", dir.display()));
@@ -996,8 +546,9 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     let injection = preload
         .as_deref()
         .map(|p| preload_injection(p, &config.node.version));
-    let reentrancy_key = injection.as_ref().map(|i| i.node_options_token());
-    let is_reentrant = is_reentrant_in(node_options.as_deref(), reentrancy_key.as_deref());
+    let is_reentrant = injection
+        .as_ref()
+        .is_some_and(|own| is_reentrant(node_options.as_deref(), own));
 
     // A compat re-entry may arrive through an augmented parent's PATH shim.
     // Restore the environment captured before that parent installed Nub's
@@ -1006,6 +557,18 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     // vanilla instead of merely skipping a second augmentation pass.
     if config.compat_mode {
         restore_compat_environment(&mut cmd);
+        // Where a task runner filtered that capture out, NODE_OPTIONS still names the
+        // parent's preload.
+        if let Some(own) = preload.as_deref()
+            && let Some(inherited) = effective_node_options(&cmd)
+        {
+            let options = without_ancestor_preloads(&inherited, own);
+            if options.is_empty() {
+                cmd.env_remove("NODE_OPTIONS");
+            } else if options != inherited {
+                cmd.env("NODE_OPTIONS", options);
+            }
+        }
     }
 
     // After the restore, so a compat launch reads the value it will start with. The
@@ -1047,7 +610,8 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         )
     };
 
-    if !config.compat_mode && !is_reentrant && preload.is_some() {
+    let sets_up = !config.compat_mode && !is_reentrant && preload.is_some();
+    if sets_up {
         apply_augmentation_restore_markers(|key, value| {
             cmd.env(key, value);
         });
@@ -1122,29 +686,6 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // script path. PnP's install-before-preload ordering is preserved by the
         // NODE_OPTIONS token order (PnP token pushed before the preload token below).
 
-        // Coverage-exclude nub's own runtime (R9). When the user runs the test
-        // runner under `--experimental-test-coverage`, Node instruments every
-        // module it loads — including nub's preloaded runtime/*.mjs — and folds
-        // them into the user's coverage report, tanking the aggregate (a 100% TS
-        // fixture drops to ~55%) and adding phantom rows. Node accepts MULTIPLE
-        // `--test-coverage-exclude=<glob>` flags, so we add one more keyed to the
-        // ABSOLUTE nub runtime dir (the directory holding the preload injected via
-        // NODE_OPTIONS below) — never a broad `**/runtime/**`, which would also
-        // exclude a user's own `runtime/` source. This flag is safe to pass on argv
-        // even though it also rides NODE_OPTIONS: it is repeatable, so a merged
-        // duplicate is two independent exclude tokens (a harmless re-exclude), not a
-        // space-joined single value like the preload/PnP `--require` above.
-        if flags::test_coverage_exclude_supported(&config.node.version) {
-            for glob in coverage_exclude_globs(
-                &config.node.version,
-                node_args,
-                node_options.as_deref(),
-                preload.as_deref(),
-            ) {
-                cmd.arg(glob);
-            }
-        }
-
         // Compile-cache pollution fix (R8). When the user sets NODE_COMPILE_CACHE
         // (or NODE_OPTIONS carries --use-compile-cache), Node enables the V8 code
         // cache AT BOOTSTRAP — *before* the user entry — so every module nub's
@@ -1169,8 +710,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // so under `--experimental-test-coverage` / NODE_V8_COVERAGE the line/branch
         // percentages inflate and ranges collapse vs plain node — silently. So when
         // THIS nub invocation is itself collecting coverage (flag in argv/NODE_OPTIONS,
-        // or NODE_V8_COVERAGE in env — same signal coverage_exclude_glob keys on, plus
-        // the env var), set up NO compile cache at all: no default dir, and don't honor
+        // or NODE_V8_COVERAGE in env), set up NO compile cache at all: no default dir, and don't honor
         // a user-set one for this run either (coverage precision wins over their cache;
         // it's a single coverage run). The complementary case — a coverage child that
         // nub's OWN spawn path never sees because the user's test code spawns it
@@ -1253,24 +793,11 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // here, nor is `--disable-warning=ExperimentalWarning` (floor 20.11), nor
         // `--experimental-webstorage` (floor 22.4); they ride argv, and only argv.
         //
-        // ONE DELIBERATE EXCEPTION REMAINS: `--test-coverage-exclude` (floor 22.5),
-        // pushed just below as a single token carrying nub's own runtime glob — and
-        // deliberately not Node's default test-file pattern, which rides argv instead
-        // (see that site). It breaks the rule knowingly — a descendant below 22.5
-        // aborts on it — because it is the only token here that MUST share a channel
-        // with the preload: a coverage grandchild nub never spawns inherits the preload
-        // through this string alone, so an exclude on argv would not reach it and nub's
-        // own runtime would be instrumented into the user's report. See its own comment
-        // for the full argument.
+        // No exception, `--test-coverage-exclude` (floor 22.5) included: it used to ride
+        // here to keep nub's runtime out of a coverage report, and a host on 22.5+ could
+        // then not run Electron 34 or older (Node 20.18). The runtime files now stay out
+        // by their `//# sourceURL` names, which take no flag at all.
         //
-        // KEPT ON PURPOSE (the maintainer, 2026-08-28), asked and answered when the
-        // webstorage flag was moved off this channel. The known, accepted cost is that
-        // a host on Node 22.5+ still cannot run Electron 34 or older (embedded Node
-        // 20.18.1), which dies exit 9 on this token. The alternatives were to gate the
-        // push on `coverage_active_for_cache` — already computed above, and it would
-        // spare every non-coverage run — or to move it to argv like the rest; both were
-        // declined in favour of keeping coverage reports clean unconditionally. So this
-        // is a settled trade, not an oversight: do NOT "fix" it silently.
         // NODE_OPTIONS is inherited by the whole subtree, and nub's set is matched to
         // the version of the Node it resolved, so
         // any descendant on an OLDER Node aborts at startup — Node rejects an unknown
@@ -1314,67 +841,14 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
                 node_options_token(&pnp.display().to_string())
             ));
         }
-        if let Some(ref inj) = injection {
-            node_opts_parts.push(inj.node_options_token());
-        }
         // Project-config `nodeOptions` entries are quoted like every other value nub
         // writes here. The CLI-side validator rejects whitespace and NUL but NOT a
         // double quote, so an entry such as `--title=a"b` would otherwise reach
         // Node's tokenizer with an unmatched quote and abort startup.
-        node_opts_parts.extend(
-            config
-                .runtime_node_options
-                .iter()
-                .map(|opt| node_option_token(opt)),
-        );
-        // Coverage-exclude nub's own runtime (R9) — via NODE_OPTIONS, not just argv.
-        // The CLI-arg form at the `cmd.arg(glob)` site above only reaches the DIRECT
-        // child nub spawns. But the test-runner coverage fixtures spawn the actual
-        // coverage child via `process.execPath` (their own `spawnSync`), which nub
-        // never sees: that grandchild inherits nub's preload ONLY through NODE_OPTIONS
-        // (carrying `--require=runtime/preload.cjs`), so without the exclude flag ALSO
-        // in NODE_OPTIONS, nub's runtime modules get instrumented into the user's
-        // coverage report — phantom rows + a skewed `all files` aggregate.
-        //
-        // It is NOT gated on `coverage_active`: the parent nub can't observe that the
-        // grandchild will enable coverage (the flag lives in the fixture's own argv),
-        // so we inject the exclude whenever a preload is present AND the target Node
-        // actually has the flag. Node >= 22.5 accepts `--test-coverage-exclude` in
-        // NODE_OPTIONS and treats it as a harmless no-op when coverage is off; below
-        // 22.5 the flag does not exist and is REJECTED in NODE_OPTIONS ("not allowed
-        // in NODE_OPTIONS"), aborting every nub invocation before it runs a line — so
-        // it must be version-gated exactly like --disable-warning / webstorage.
-        if flags::test_coverage_exclude_supported(&config.node.version)
-            && let Some(ref p) = preload
-            && let Some(runtime_dir) = Path::new(p).parent()
-        {
-            // Quote the glob value: the runtime dir can sit under a spacey
-            // install path (Windows `Program Files`, macOS `Application
-            // Support`); an unquoted space would split the flag and either
-            // abort ("not allowed in NODE_OPTIONS" on the fragment) or
-            // silently drop the exclude.
-            node_opts_parts.push(format!(
-                "--test-coverage-exclude={}",
-                node_options_token(&format!("{}/**", runtime_dir.display()))
-            ));
-            // Deliberately WITHOUT Node's default test-file pattern beside it, even
-            // though this exclude is what turns that default off in a grandchild.
-            // Node applies the default only when its exclude list is EMPTY, and a file
-            // is skipped when ANY listed glob matches it (its matchers are built with
-            // `nonegate`, so `!` is literal, not a negation). A grandchild that passes
-            // its own exclude therefore cannot escape a default carried here: its
-            // own pattern is OR-ed on top of one it never sees. Measured on 26.7 with
-            // Node's `--test-coverage-exclude=!test/**` snapshot tests: the default
-            // matched every file (a Node checkout keeps its fixtures under `test/`,
-            // which the pattern's `test/**/*` alternative covers; elsewhere the
-            // source rows would survive) and the literal `!test/**` matched nothing,
-            // so the report was EMPTY. A grandchild that passes no exclude loses the
-            // default instead (test files appear in its report) — the smaller
-            // divergence, and the one shipped before the argv site learned to
-            // restate it. Only a runtime path Node skips on its own (a
-            // `/node_modules/` segment) would remove the exclude, and with it this
-            // trade.
-        }
+        node_opts_parts.extend(own_token_first(
+            injection.as_ref(),
+            config.runtime_node_options,
+        ));
         // Web Storage is deliberately NOT pushed here. Its 22.4 floor is above nub's
         // 18.19 support floor, so on this inherited channel it aborted any descendant
         // older than 22.4 — it rides argv instead, at the site below. A child `node`
@@ -1390,6 +864,10 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             // Preload flags were folded into nub's chainers by the caller
             // (prepare_preload_chain), so forward only what is left — otherwise they
             // ride as a second token of a name nub already emits.
+            let existing = match preload.as_deref() {
+                Some(own) => without_ancestor_preloads(&existing, own),
+                None => existing,
+            };
             let (existing, _, _) = split_inherited_preloads(&existing);
             let stripped = flags::strip_unsupported_node_options(&existing, &config.node.version);
             if !stripped.is_empty() {
@@ -1417,8 +895,9 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
 
     if !config.compat_mode
         && is_reentrant
+        && let Some(own) = injection.as_ref()
         && let Some(node_options) =
-            reentrant_node_options(node_options.as_deref(), config.runtime_node_options)
+            reentrant_node_options(node_options.as_deref(), config.runtime_node_options, own)
     {
         cmd.env("NODE_OPTIONS", &node_options);
         mark_augmented(&mut cmd, "NODE_OPTIONS", Some(OsStr::new(&node_options)));
@@ -1617,49 +1096,26 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
-    // Put the Node child in its OWN process group (setpgid at exec) so an
-    // interactive Ctrl-C is delivered EXACTLY ONCE. Without this the child shares
-    // nub's process group on the controlling TTY, so a terminal Ctrl-C makes the
-    // kernel deliver SIGINT to the WHOLE foreground group — the child receives it
-    // directly — AND nub's forwarder (below) re-sends it, so the child's
-    // `process.on('SIGINT')` fired TWICE per Ctrl-C (issue #26; plain `node` fires
-    // once). With the child in its own group, the TTY signals only nub's group;
-    // nub then forwards once via the group target below — a single delivery that
-    // matches plain Node, while a non-TTY `kill -INT <nub>` still reaches the child
-    // through that same forward (the TTY is not the only path, so own-group is
-    // required for both cases to be correct). Forwarding to the group `-pid` (not a
-    // bare pid) also reaches anything the Node child itself spawns (dev-server
-    // subprocesses). No-op off Unix; Windows has no process-group SIGINT semantics
-    // and keeps its existing behavior.
-    group_on_spawn(&mut cmd);
-
-    let mut child = spawn_with_eagain_retry(&mut cmd)
-        .with_context(|| format!("failed to spawn {}", config.node.path))?;
-
-    // Forward terminating/diagnostic signals to the child's process GROUP.
-    // Registered once; the live targets are held in a global set (see `ctrl_c`).
-    // The child is its own group leader (see `group_on_spawn` above), so the
-    // negative target signals the child and its descendants exactly once.
-    // (No-op off Unix.)
-    let child_pid = child.id();
-    track_child_group(child_pid);
-
-    // SIGKILL-on-the-leader backstop (#480) — macOS-only inside; see
-    // `spawn_group_reaper`. Held across the wait, dropped (disarmed) after.
+    // With nothing set up there is nothing to clean up, and a process in between only
+    // gets in the way: the script's shell would find its program in another process
+    // group, away from the terminal, and git and wget hide their progress there.
     #[cfg(unix)]
-    let _reaper = spawn_group_reaper(child.id());
+    if config.hands_over && !sets_up {
+        use std::os::unix::process::CommandExt;
+        #[cfg(feature = "embed-runtime")]
+        super::runtime_cache::keep_across_exec();
+        // Returns only on failure.
+        let error = cmd.exec();
+        return Err(error).with_context(|| format!("failed to run {}", config.node.path));
+    }
 
-    // Interactive path: hand the terminal foreground to the child (issue #27) so a
-    // `nub <file>` that draws a full-screen TUI can read the terminal and receive
-    // Ctrl-C directly. Gated on stdin being a TTY inside `foreground_child`; the
-    // guard restores nub's foreground group + re-enables SIGINT forward on drop.
-    #[cfg(unix)]
-    let _fg = foreground_child(child.id());
-
-    let status = child.wait().with_context(|| "waiting for Node child")?;
-
-    // Stop forwarding to this (now-exited) group before returning. (No-op off Unix.)
-    untrack_child(child_pid);
+    // A loader or prefix command in front of Node does not take Node with it.
+    let reach = match Reach::of(&cmd) {
+        Reach::Child if config.prefix.is_some() || config.env_owner.is_some() => Reach::Tree,
+        reach => reach,
+    };
+    let status = status_forwarding_signals(&mut cmd, reach)
+        .with_context(|| format!("failed to run {}", config.node.path))?;
 
     Ok(SpawnResult { status })
 }
@@ -2244,11 +1700,13 @@ pub fn compute_augmentation_env(
     let injection = preload
         .as_deref()
         .map(|p| preload_injection(p, &node_version));
-    let reentrancy_key = injection.as_ref().map(|i| i.node_options_token());
     // Read the inherited NODE_OPTIONS once and reuse it for both the re-entrancy
     // check and the NODE_OPTIONS rebuild below — the env value is constant here.
     let node_options = env::var("NODE_OPTIONS").ok();
-    if is_reentrant_in(node_options.as_deref(), reentrancy_key.as_deref()) {
+    if injection
+        .as_ref()
+        .is_some_and(|own| is_reentrant(node_options.as_deref(), own))
+    {
         return None;
     }
     // Nothing to inject if we can't locate our preload (broken install, or a
@@ -2278,12 +1736,9 @@ pub fn compute_augmentation_env(
     // and `strip_unsupported_node_options` rather than by taking the flag off this
     // channel; taking it off is what finally removed the class.
     //
-    // The invariant to preserve: a token belongs here ONLY if its floor is at or below
-    // nub's 18.19 support floor. Anything version-gated goes on argv. This function
-    // now satisfies it with no exceptions — note that is STRICTER than `spawn_node`'s
-    // NODE_OPTIONS, which deliberately keeps `--test-coverage-exclude` (floor 22.5)
-    // because that token has to share a channel with the preload. Do not assume the
-    // two sets match.
+    // The invariant to preserve, here and in `spawn_node`'s NODE_OPTIONS: a token belongs
+    // here ONLY if its floor is at or below nub's 18.19 support floor. Anything
+    // version-gated goes on argv.
     //
     // WHY NOT THE FEATURE FLAGS. `NODE_OPTIONS` is inherited by the ENTIRE process
     // subtree, and nub's flag set is matched to the version of the Node it resolved
@@ -2324,14 +1779,9 @@ pub fn compute_augmentation_env(
             node_options_token(&pnp.display().to_string())
         ));
     }
-    node_opts_parts.push(injection.node_options_token());
     // Quoted for the same reason as the direct-spawn site: the CLI validator lets a
     // double quote through, and an unmatched one aborts Node's NODE_OPTIONS parse.
-    node_opts_parts.extend(
-        runtime_node_options
-            .iter()
-            .map(|opt| node_option_token(opt)),
-    );
+    node_opts_parts.extend(own_token_first(Some(&injection), runtime_node_options));
     // Web Storage is deliberately NOT pushed here (mirrors `spawn_node`). This env
     // is inherited by the whole script subtree, and the flag's 22.4 floor is above
     // nub's 18.19 support floor, so a descendant on an older Node aborted on it. A
@@ -2360,6 +1810,7 @@ pub fn compute_augmentation_env(
         // the child Node can't parse otherwise aborts it with exit 9. See
         // flags::strip_unsupported_node_options.
         // Same fold as the main spawn path — see split_inherited_preloads.
+        let existing = without_ancestor_preloads(&existing, &preload);
         let (existing, _, _) = split_inherited_preloads(&existing);
         let stripped = flags::strip_unsupported_node_options(&existing, &node_version);
         if !stripped.is_empty() {
@@ -3124,6 +2575,10 @@ fn restore_compat_environment(cmd: &mut Command) {
 /// augmentation. Call this for a fresh nested Nub-family user invocation, never
 /// for the `node` PATH shim (which continues the parent's logical invocation).
 ///
+/// A task runner that passes on only the variables it knows drops that capture and keeps
+/// `NODE_OPTIONS`, so what an ancestor's preloads left there goes here too. Every command
+/// then starts from the user's value, whichever way it hands `NODE_OPTIONS` on.
+///
 /// # Safety
 ///
 /// Process-environment mutation is safe only before any other thread can read
@@ -3140,6 +2595,28 @@ pub unsafe fn restore_fresh_invocation_environment() {
                 unsafe { env::remove_var(name) };
             }
         }
+    }
+
+    // Finding the preload can extract the runtime, so only for a value that names one.
+    let Some(inherited) = env::var("NODE_OPTIONS")
+        .ok()
+        .filter(|value| names_nub_preload(value))
+    else {
+        return;
+    };
+    let Some(own) = current_nub_binary()
+        .ok()
+        .and_then(|binary| find_preload(&binary))
+    else {
+        return;
+    };
+    let options = without_ancestor_preloads(&inherited, &own);
+    if options.is_empty() {
+        // SAFETY: upheld by this function's caller.
+        unsafe { env::remove_var("NODE_OPTIONS") };
+    } else if options != inherited {
+        // SAFETY: upheld by this function's caller.
+        unsafe { env::set_var("NODE_OPTIONS", options) };
     }
 }
 
@@ -3197,156 +2674,21 @@ pub fn force_async_tier_env<'a>(
         .then_some((FORCE_ASYNC_TIER_ENV, "1"))
 }
 
-/// Whether Node's test-runner coverage is active for this invocation — i.e. the
-/// user passed `--experimental-test-coverage` directly in argv or via NODE_OPTIONS.
-/// (`nub` has no separate coverage verb; coverage is engaged solely by that flag,
-/// so detecting it in either channel is the complete trigger.)
-fn coverage_active(user_args: &[String], node_options: Option<&str>) -> bool {
-    let inherited = node_options.map(split_node_options).unwrap_or_default();
-    option_enabled(
-        inherited.iter().chain(user_args),
-        "--experimental-test-coverage",
-    )
-}
-
-/// Whether V8 coverage is active for the compile-cache gate — the same
-/// `--experimental-test-coverage` signal `coverage_active` keys on (argv +
-/// NODE_OPTIONS), PLUS a non-empty `NODE_V8_COVERAGE` env. The extra env check is
-/// what `coverage_active` (used only for the R9 exclude-glob, which is itself
-/// keyed to the coverage *flag*) doesn't need but the cache gate does: a user can
-/// engage coverage purely through `NODE_V8_COVERAGE=<dir>` with no flag, and a warm
-/// compile cache corrupts that path's ranges just the same. A user-set
-/// NODE_COMPILE_CACHE is intentionally NOT consulted here — see the call site for
+/// Whether this run collects V8 coverage, for the compile-cache gate: the user passed
+/// `--experimental-test-coverage` on argv or in NODE_OPTIONS, or set `NODE_V8_COVERAGE`,
+/// which engages it with no flag. A warm compile cache corrupts the ranges either way. A
+/// user-set NODE_COMPILE_CACHE is intentionally NOT consulted here — see the call site for
 /// why a coverage run overrides even an explicit cache dir.
 fn coverage_active_for_cache(
     user_args: &[String],
     node_options: Option<&str>,
     node_v8_coverage: Option<&str>,
 ) -> bool {
-    coverage_active(user_args, node_options) || node_v8_coverage.is_some_and(|v| !v.is_empty())
-}
-
-/// Node's own default coverage exclusion, which it applies ONLY when no
-/// `--test-coverage-exclude` is set at all: `kDefaultPattern` in
-/// `lib/internal/test_runner/utils.js`, reached by the
-/// `coverageExcludeGlobs.length === 0` fallback in `parseCommandLine`. nub's
-/// runtime exclude below is itself a `--test-coverage-exclude`, so injecting it
-/// silently switches that default OFF and folds the user's own `*.test.js` back
-/// into their report. Where the target Node HAS that default — 23.5.0 and up, see
-/// `should_restate_default_coverage_exclude` — the argv site re-states the default
-/// beside the runtime exclude, so the union is Node's default behavior plus nub's
-/// runtime exclusion. The NODE_OPTIONS site deliberately does not (see the comment
-/// there). Below 23.5 Node applies no default at all, and the runtime exclude goes
-/// out alone.
-///
-/// The TypeScript extensions are stated unconditionally where Node appends them
-/// only under `--strip-types` (default-on since 22.18 / 23.6). nub transpiles TS
-/// on every supported Node regardless of that flag, so under nub a `*.test.ts` is
-/// a test file on the whole supported band, not just where stock Node could have
-/// loaded one.
-const NODE_DEFAULT_COVERAGE_EXCLUDE: &str =
-    "**/{test,test/**/*,test-*,*[._-]test}.{js,mjs,cjs,ts,mts,cts}";
-
-/// Whether the USER asked for a specific coverage exclusion, on argv or through an
-/// inherited NODE_OPTIONS. Node drops its default pattern the moment any exclude is
-/// present, so nub must drop it too — re-adding it would hide files the user asked
-/// to see. An ancestor nub's NODE_OPTIONS carries ITS runtime exclude (the same
-/// `<runtime dir>/**` glob this process would inject, `own_runtime_glob`), and
-/// that token is nub's, not the user's. It reaches here when the ancestor's
-/// preload token no longer matches ours byte-for-byte — re-quoted in transit by a
-/// tool that re-emits NODE_OPTIONS, or a different tier's preload — so the raw
-/// `contains` re-entrancy check misses and this process injects again; without
-/// the subtraction the default would be dropped and the report would list the
-/// test files. (An exact match is re-entrant and injects nothing at all.)
-///
-/// The comparison is on the token's VALUE after `split_node_options`, not on the
-/// raw string: an inherited token is re-emitted through `node_options_token` as
-/// a whole (see `split_inherited_preloads`), which moves a spacey path's quotes
-/// from the value to the front of the token, and tools such as Next.js re-parse
-/// and re-emit NODE_OPTIONS in their own quoting.
-///
-/// KNOWN LIMIT: the runtime exclude of a DIFFERENT nub install upstream (another
-/// version, another cache dir) names a directory this process does not own, so
-/// it counts as a user exclude here and the default is not restated. And a
-/// grandchild spawned by absolute `process.execPath` never passes through nub at
-/// all, so nothing here can see its argv; see the NODE_OPTIONS site for what that
-/// grandchild gets and why.
-fn user_supplied_coverage_exclude(
-    user_args: &[String],
-    node_options: Option<&str>,
-    own_runtime_glob: Option<&str>,
-) -> bool {
-    let is_exclude = |token: &str| option_name(token) == "--test-coverage-exclude";
-    let is_own = |token: &str| {
-        own_runtime_glob.is_some_and(|glob| {
-            token
-                .strip_prefix("--test-coverage-exclude=")
-                .is_some_and(|value| value == glob)
-        })
-    };
-    user_args.iter().any(|arg| is_exclude(arg))
-        || node_options.is_some_and(|opts| {
-            split_node_options(opts)
-                .iter()
-                .any(|token| is_exclude(token) && !is_own(token))
-        })
-}
-
-/// The `--test-coverage-exclude=<glob>` flags nub injects on argv when coverage is
-/// active — nub's own preloaded runtime modules (R9), plus Node's default test-file
-/// pattern that injecting them would otherwise disable. Empty when coverage isn't
-/// active or the runtime dir can't be resolved. The runtime glob is keyed to the
-/// ABSOLUTE directory holding the injected preload — the same dir `find_preload`
-/// returns the preload from — so it can never accidentally match a user's own
-/// `runtime/` directory the way a relative `**/runtime/**` would.
-///
-/// HONESTY CAVEAT: passing ANY `--test-coverage-exclude` perturbs Node's branch
-/// baseline slightly — Node computes the total branch count over the set of files
-/// it decides to report, so excluding files shifts the `all files` branch %
-/// denominator a hair. This is a stock-Node quirk of `--test-coverage-exclude`,
-/// NOT something nub introduces; a future reader comparing nub's aggregate to a
-/// hand-computed one should not be surprised by a fractional branch-% difference.
-fn coverage_exclude_globs(
-    node_version: &NodeVersion,
-    user_args: &[String],
-    node_options: Option<&str>,
-    preload: Option<&str>,
-) -> Vec<String> {
-    if !coverage_active(user_args, node_options) {
-        return Vec::new();
-    }
-    let Some(runtime_dir) = preload.map(Path::new).and_then(Path::parent) else {
-        return Vec::new();
-    };
-    let runtime_glob = format!("{}/**", runtime_dir.display());
-    let mut globs = vec![format!("--test-coverage-exclude={runtime_glob}")];
-    if should_restate_default_coverage_exclude(
-        node_version,
-        user_args,
-        node_options,
-        Some(&runtime_glob),
-    ) {
-        globs.push(format!(
-            "--test-coverage-exclude={NODE_DEFAULT_COVERAGE_EXCLUDE}"
-        ));
-    }
-    globs
-}
-
-/// Whether nub must re-state Node's default coverage exclusion beside the runtime
-/// exclude it is about to inject. Both conditions are load-bearing and neither
-/// implies the other: the host Node must HAVE that default (23.5+, a strictly
-/// higher floor than the flag's own 22.5 — see
-/// `flags::test_coverage_default_exclusion_applied`), and the user must not have
-/// supplied an exclude of their own, which turns the default off for stock node too.
-fn should_restate_default_coverage_exclude(
-    node_version: &NodeVersion,
-    user_args: &[String],
-    node_options: Option<&str>,
-    own_runtime_glob: Option<&str>,
-) -> bool {
-    flags::test_coverage_default_exclusion_applied(node_version)
-        && !user_supplied_coverage_exclude(user_args, node_options, own_runtime_glob)
+    let inherited = node_options.map(split_node_options).unwrap_or_default();
+    option_enabled(
+        inherited.iter().chain(user_args),
+        "--experimental-test-coverage",
+    ) || node_v8_coverage.is_some_and(|v| !v.is_empty())
 }
 
 /// True when `node_options` already carries OUR specific preload path — i.e. a
@@ -3364,15 +2706,11 @@ fn is_reentrant_in(node_options: Option<&str>, preload: Option<&str>) -> bool {
     }
 }
 
-/// Whether a launch of `version` from this process would count as re-entrant in
-/// [`spawn_node`]. A binary that cannot find its preload passes `NODE_OPTIONS` through
-/// untouched, which also continues the parent's invocation.
-pub fn is_reentrant_launch(nub_binary: &Path, version: &NodeVersion) -> bool {
-    let Some(preload) = find_preload(nub_binary) else {
-        return true;
-    };
-    let key = preload_injection(&preload, version).node_options_token();
-    is_reentrant_in(env::var("NODE_OPTIONS").ok().as_deref(), Some(&key))
+/// Whether a launch adding `own` already runs below one that did: under Nub's plain
+/// preload token, or under a launch file standing in for it ([`launch_file_stem`]).
+fn is_reentrant(node_options: Option<&str>, own: &PreloadInjection) -> bool {
+    is_reentrant_in(node_options, Some(&own.node_options_token()))
+        || is_reentrant_in(node_options, Some(&format!("{}.", launch_file_stem(own))))
 }
 
 /// Strip Windows' verbatim / extended-length path prefixes (`\\?\` and
@@ -3492,6 +2830,37 @@ fn path_to_file_url(path: &str, windows: bool) -> String {
     file_url(path, windows, true)
 }
 
+/// The path a `--require` / `--import` value names, on this platform.
+pub fn preload_value_path(value: &str) -> PathBuf {
+    path_from_file_url(value, cfg!(windows))
+}
+
+/// The inverse of [`path_to_file_url`] for a `file://` URL, and anything else as it is.
+fn path_from_file_url(value: &str, windows: bool) -> PathBuf {
+    let Some(url) = value.strip_prefix("file://") else {
+        return PathBuf::from(value);
+    };
+    let mut bytes = Vec::with_capacity(url.len());
+    let mut rest = url.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let escaped = match tail {
+            [high, low, ..] if *first == b'%' => std::str::from_utf8(&[*high, *low])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok()),
+            _ => None,
+        };
+        bytes.push(escaped.unwrap_or(*first));
+        rest = if escaped.is_some() { &tail[2..] } else { tail };
+    }
+    let path = String::from_utf8_lossy(&bytes).into_owned();
+    match path.strip_prefix('/') {
+        // `/C:/a/b` is a drive; anything else on Windows is `server/share/...`.
+        Some(drive) if windows => PathBuf::from(drive),
+        None if windows => PathBuf::from(format!("//{path}")),
+        _ => PathBuf::from(path),
+    }
+}
+
 fn file_url(path: &str, windows: bool, escape: bool) -> String {
     let encode = |p: &str| {
         if escape {
@@ -3559,15 +2928,6 @@ impl PreloadInjection {
             .as_deref()
             .map(|path| format!("--require={}", node_options_token(path)))
     }
-
-    /// Every token nub writes for this injection: the sidecar's `--require`, when
-    /// there is one, then [`Self::node_options_token`].
-    pub fn node_options_tokens(&self) -> Vec<String> {
-        self.sidecar_token()
-            .into_iter()
-            .chain(std::iter::once(self.node_options_token()))
-            .collect()
-    }
 }
 
 /// Quote a value for safe embedding in NODE_OPTIONS. Node's NODE_OPTIONS
@@ -3584,9 +2944,8 @@ impl PreloadInjection {
 /// escaped; anything else is returned bare, which tokenizes identically while
 /// keeping NODE_OPTIONS readable and argv-like.
 ///
-/// Use this for EVERY value-bearing flag nub writes into NODE_OPTIONS
-/// (`--test-coverage-exclude=`, the preload `--require=`/`--import=` token,
-/// PnP `--require=`).
+/// Use this for EVERY value-bearing flag nub writes into NODE_OPTIONS (the preload
+/// `--require=`/`--import=` token, PnP `--require=`).
 pub fn node_options_token(value: &str) -> String {
     if value.is_empty() || value.chars().any(char::is_whitespace) || value.contains('"') {
         let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
@@ -3644,16 +3003,19 @@ fn is_nub_preload_entry(value: &str) -> bool {
         "preload.mjs" | "preload.cjs" | THREADPOOL_SNAPSHOT_SIDECAR => {
             is_nub_runtime_dir(parent.rsplit('/').next().unwrap_or_default())
         }
-        // The chainer nub synthesizes into `<preload root>/node_modules/.nub/`, whose
-        // name carries a content hash when it holds tsconfig mapper registers. The
-        // runtime's `NUB_CHAIN_MARKER` matches the same `preload-chain.` prefix.
-        _ if file.starts_with("preload-chain.")
-            && (file.ends_with(".mjs") || file.ends_with(".cjs")) =>
-        {
-            parent.ends_with("/.nub")
-        }
-        _ => false,
+        _ => is_preload_chain(value),
     }
+}
+
+/// Whether a slash-normalized `--require` / `--import` value names a preload file nub
+/// generated, in a `node_modules/.nub/` directory: a chainer or a launch file. The
+/// runtime's `NUB_CHAIN_MARKER` matches the same `preload-chain.` prefix.
+fn is_preload_chain(value: &str) -> bool {
+    value.rsplit_once('/').is_some_and(|(parent, file)| {
+        parent.ends_with("/.nub")
+            && file.starts_with("preload-chain.")
+            && (file.ends_with(".mjs") || file.ends_with(".cjs"))
+    })
 }
 
 /// The directory name a nub preload sits in: the dev sidecar's plain `runtime`, or a
@@ -3663,9 +3025,10 @@ fn is_nub_preload_entry(value: &str) -> bool {
 /// carry a prerelease suffix with its own dashes — so the hex suffix is what carries
 /// the discrimination.
 fn is_nub_runtime_dir(dir: &str) -> bool {
-    if dir == "runtime" {
-        return true;
-    }
+    dir == "runtime" || is_runtime_cache_dir(dir)
+}
+
+fn is_runtime_cache_dir(dir: &str) -> bool {
     let Some(rest) = dir.strip_prefix("runtime-") else {
         return false;
     };
@@ -3677,6 +3040,182 @@ fn is_nub_runtime_dir(dir: &str) -> bool {
         && hash8
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// The first characters of a launch file's name, after which comes the hash of the token
+/// it stands in for ([`launch_file_stem`]) and then its body's.
+const LAUNCH_FILE_PREFIX: &str = "preload-chain.runtime-";
+
+/// Where generated preload files go: nub's cache, so a script that deletes `node_modules`
+/// (`npm ci`) takes no file a running process still loads in each child, and a read-only
+/// checkout works. In a `node_modules` of its own there, because Node keeps what is under
+/// one out of a coverage report.
+pub fn preload_chain_dir() -> Option<PathBuf> {
+    super::discovery::cache_dir().map(|cache| {
+        cache
+            .join("preload-chains")
+            .join("node_modules")
+            .join(".nub")
+    })
+}
+
+/// How a generated preload file records what it took out of `NODE_OPTIONS`: a JavaScript
+/// statement assigning a JSON array of options. [`folded_options`] reads it back.
+const FOLDED_RECORD: (&str, &str) = ("const folded = ", ";");
+
+/// The name, up to its body hash, of the file that stands in for Nub's own preload token
+/// `own` when the runtime has the user's preloads to load behind it.
+///
+/// A task runner that passes on only the variables it knows (Turborepo's strict mode)
+/// keeps `NODE_OPTIONS` and drops every `__NUB_*`. So what Nub folds out of
+/// `NODE_OPTIONS` has to be reachable from `NODE_OPTIONS`, and one `--require` per name
+/// is all a consumer that re-parses it leaves (vercel/next.js#96582). Nub's own token
+/// names a file that loads both.
+///
+/// The hash is of the token replaced, so the name alone says whose launch this is: a
+/// re-entrant one finds its own, and another tier's or version's is an ancestor's.
+pub fn launch_file_stem(own: &PreloadInjection) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    own.node_options_token().hash(&mut hasher);
+    format!("{LAUNCH_FILE_PREFIX}{:016x}", hasher.finish())
+}
+
+/// The statement a generated preload file records `options` with.
+pub fn folded_record(options: &[String]) -> String {
+    let (open, close) = FOLDED_RECORD;
+    format!("{open}{}{close}\n", serde_json::json!(options))
+}
+
+/// The options the generated preload file named by `value` (a path or a `file://` URL)
+/// took out of `NODE_OPTIONS`. `None` for anything else, a file that is gone, and one an
+/// older Nub wrote, which has no record.
+fn folded_options(value: &str) -> Option<Vec<String>> {
+    if !is_preload_chain(&value.replace('\\', "/")) {
+        return None;
+    }
+    let body = fs::read_to_string(preload_value_path(value)).ok()?;
+    let (open, close) = FOLDED_RECORD;
+    let record = body
+        .lines()
+        .find_map(|line| line.strip_prefix(open)?.strip_suffix(close))?;
+    serde_json::from_str(record).ok()
+}
+
+/// An inherited `NODE_OPTIONS` as it was before an ancestor Nub added to it, for a launch
+/// that is about to add its own: without that Nub's preload and threadpool sidecar, and
+/// with each preload it folded away back as a flag.
+///
+/// A nested `nub` does this before anything else
+/// ([`restore_fresh_invocation_environment`]). A bare `node` on the other tier needs it
+/// at its launch, where [`is_reentrant`] looks only for the token this launch would add.
+/// One process must not load both tiers' preloads: `preload.cjs` leaves a lazy `Worker`
+/// getter that `preload.mjs`'s polyfill trips over while it is itself loading
+/// (ERR_REQUIRE_CYCLE_MODULE, exit 1).
+///
+/// What it takes out does not come back, so this is stricter than
+/// [`is_nub_preload_entry`]: a plain `runtime` directory counts only when it is
+/// `own_preload`'s, because a user can keep a `runtime/preload.cjs` of their own.
+pub fn without_ancestor_preloads(value: &str, own_preload: &str) -> String {
+    let parent = |path: &str| path.rsplit_once('/').map(|(dir, _)| dir.to_string());
+    let own_dirs = [
+        parent(&own_preload.replace('\\', "/")),
+        parent(&path_to_file_url(own_preload, cfg!(windows))),
+    ];
+    let is_runtime = |value: &str| {
+        let value = value.replace('\\', "/");
+        let Some((dir, file)) = value.rsplit_once('/') else {
+            return false;
+        };
+        matches!(
+            file,
+            "preload.mjs" | "preload.cjs" | THREADPOOL_SNAPSHOT_SIDECAR
+        ) && (is_runtime_cache_dir(dir.rsplit('/').next().unwrap_or_default())
+            || own_dirs.iter().flatten().any(|own| own == dir))
+    };
+    let before_nub = |value: &str| {
+        if is_runtime(value) {
+            Some(Vec::new())
+        } else {
+            folded_options(value)
+        }
+    };
+    replace_preload_options(value, |_, value| before_nub(value))
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// Whether a `NODE_OPTIONS` loads a preload of any Nub's, going by its path alone.
+fn names_nub_preload(value: &str) -> bool {
+    replace_preload_options(value, |_, value| {
+        is_nub_preload_entry(&value.replace('\\', "/")).then(Vec::new)
+    })
+    .is_some()
+}
+
+/// `value` with each preload option `replace` answers for swapped for what it returns, or
+/// `None` when that changes nothing. `replace` gets the flag and its value.
+fn replace_preload_options(
+    value: &str,
+    mut replace: impl FnMut(&str, &str) -> Option<Vec<String>>,
+) -> Option<String> {
+    let tokens = parse_node_options(value).ok()?;
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        let (flag, inline) = match token.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (token.as_str(), None),
+        };
+        if matches!(flag, "--require" | "-r" | "--import")
+            && let Some(with) = inline
+                .or_else(|| tokens.peek().map(String::as_str))
+                .and_then(|value| replace(flag, value))
+        {
+            if inline.is_none() {
+                tokens.next();
+            }
+            changed = true;
+            out.extend(with);
+            continue;
+        }
+        out.push(token);
+    }
+    changed.then(|| {
+        out.iter()
+            .map(|token| node_option_token(token))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+/// Nub's own token for a launch, quoted, ahead of the rest of its options: the launch
+/// file among `options` when there is one, else `own`'s plain token.
+pub fn own_token_first(own: Option<&PreloadInjection>, options: &[String]) -> Vec<String> {
+    let (launch, rest): (Vec<&String>, Vec<&String>) =
+        options.iter().partition(|option| is_launch_option(option));
+    let own = match launch.first() {
+        Some(option) => Some(node_option_token(option)),
+        None => own.map(PreloadInjection::node_options_token),
+    };
+    own.into_iter()
+        .chain(rest.into_iter().map(|option| node_option_token(option)))
+        .collect()
+}
+
+/// Whether an option loads a launch file ([`launch_file_stem`]).
+fn is_launch_option(option: &str) -> bool {
+    option
+        .split_once('=')
+        .is_some_and(|(_, value)| is_launch_file(&value.replace('\\', "/")))
+}
+
+fn is_launch_file(value: &str) -> bool {
+    is_preload_chain(value)
+        && value
+            .rsplit('/')
+            .next()
+            .is_some_and(|file| file.starts_with(LAUNCH_FILE_PREFIX))
 }
 
 /// Preload entries carried by an INHERITED `NODE_OPTIONS`, split out so nub can fold
@@ -3764,64 +3303,57 @@ pub fn split_inherited_preloads(value: &str) -> (String, Vec<String>, Vec<String
     )
 }
 
-/// The `NODE_OPTIONS` for a re-entrant launch whose chainer differs from the inherited
-/// one (its entry brought tsconfig mappers, say), or `None` to leave the inherited
-/// value alone. Chainers are named for their content, so a different one has a
+/// The `NODE_OPTIONS` for a re-entrant launch whose preload files differ from the
+/// inherited ones (its entry brought tsconfig mappers, say), or `None` to leave the
+/// inherited value alone. The files are named for their content, so a different one has a
 /// different name.
 ///
-/// A re-entrant launch otherwise keeps `NODE_OPTIONS` as it is, so a new chainer has to
-/// take the old one's place here or an ordinary spawned grandchild never sees it. It
-/// must REPLACE rather than sit beside the old one: the new chainer holds the whole
-/// effective set in order, and a preload the old one registered first would then be a
-/// module-cache hit, leaving a new mapper above an explicit `preload` entry. Argv was
-/// no alternative, since `spawn` inherits the environment and not `execArgv`. Entries
-/// folded out of the inherited value are in the new chainer too, so they go as well.
-fn reentrant_node_options(existing: Option<&str>, runtime_options: &[String]) -> Option<String> {
-    let chain = runtime_options
+/// A re-entrant launch otherwise keeps `NODE_OPTIONS` as it is, so a new file has to take
+/// the old one's place here or an ordinary spawned grandchild never sees it. It must
+/// REPLACE rather than sit beside the old one: the new files hold the whole effective set
+/// in order, and a preload the old one registered first would then be a module-cache hit,
+/// leaving a new mapper above an explicit `preload` entry. Argv was no alternative, since
+/// `spawn` inherits the environment and not `execArgv`. Entries folded out of the
+/// inherited value are in the new files too, so they go as well.
+fn reentrant_node_options(
+    existing: Option<&str>,
+    runtime_options: &[String],
+    own: &PreloadInjection,
+) -> Option<String> {
+    let launch = runtime_options
         .iter()
-        .find(|token| {
-            token
-                .strip_prefix("--import=")
-                .is_some_and(|value| is_nub_preload_entry(&value.replace('\\', "/")))
-        })?
-        .clone();
-    let (rest, _, _) = split_inherited_preloads(existing?);
-    let tokens = parse_node_options(&rest).ok()?;
-    if tokens.contains(&chain) {
+        .find(|option| is_launch_option(option));
+    let chain = runtime_options.iter().find(|option| {
+        option
+            .strip_prefix("--import=")
+            .is_some_and(|value| is_preload_chain(&value.replace('\\', "/")))
+            && !is_launch_option(option)
+    });
+    if launch.is_none() && chain.is_none() {
         return None;
     }
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 1);
-    let mut placed = false;
-    let mut tokens = tokens.into_iter().peekable();
-    while let Some(token) = tokens.next() {
-        let is_chain = |value: &str| {
-            let value = value.replace('\\', "/");
-            is_nub_preload_entry(&value) && value.ends_with(".mjs")
-        };
-        let inherited_chain = match token.strip_prefix("--import=") {
-            Some(value) => is_chain(value),
-            None if token == "--import" && tokens.peek().is_some_and(|v| is_chain(v)) => {
-                tokens.next();
-                true
-            }
-            None => false,
-        };
-        if !inherited_chain {
-            out.push(token);
-        } else if !placed {
-            out.push(chain.clone());
-            placed = true;
+    let own_value = own.value.replace('\\', "/");
+    let own = launch
+        .cloned()
+        .unwrap_or_else(|| format!("{}={}", own.flag, own.value));
+    let (rest, _, _) = split_inherited_preloads(existing?);
+    let mut own = Some(own);
+    let mut unplaced = chain;
+    let mut out = replace_preload_options(&rest, |flag, value| {
+        let value = value.replace('\\', "/");
+        if value == own_value || is_launch_file(&value) {
+            Some(own.take().into_iter().collect())
+        } else if flag == "--import" && is_preload_chain(&value) {
+            chain.map(|_| unplaced.take().into_iter().cloned().collect())
+        } else {
+            None
         }
+    })?;
+    if let Some(chain) = unplaced {
+        out.push(' ');
+        out.push_str(&node_option_token(chain));
     }
-    if !placed {
-        out.push(chain);
-    }
-    Some(
-        out.iter()
-            .map(|token| node_option_token(token))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    (parse_node_options(&out).ok()? != parse_node_options(&rest).ok()?).then_some(out)
 }
 
 /// `NODE_OPTIONS` read the way Node's `ParseNodeOptionsEnvVar` reads it: only a space
@@ -4283,6 +3815,15 @@ pub fn exit_code(result: &SpawnResult) -> i32 {
     exit_code_from_status(&result.status)
 }
 
+/// End nub as its program ended: with `code`, except after a Ctrl+C the program died
+/// of, which nub on Unix has to die of too.
+pub fn exit(code: i32) -> ! {
+    #[cfg(unix)]
+    super::unix_child::exit(code);
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 /// Clean up this process's active validated PATH shim directory.
 pub fn cleanup_shim() {
     PATH_SHIM_MANAGER.cleanup();
@@ -4466,6 +4007,8 @@ pub fn default_compile_cache_dir() -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::unix_child;
     use super::*;
     use crate::node::version::NodeVersion;
 
@@ -4503,6 +4046,14 @@ mod tests {
     #[test]
     fn a_reentrant_launch_replaces_the_chainer_only_when_it_changes() {
         let ours = "--require=/nub/runtime/preload.cjs";
+        let own = PreloadInjection {
+            flag: "--require",
+            value: "/nub/runtime/preload.cjs".into(),
+            sidecar: None,
+        };
+        let reentrant_node_options = |existing: Option<&str>, options: &[String]| {
+            super::reentrant_node_options(existing, options, &own)
+        };
         let hashed = "--import=file:///p/node_modules/.nub/preload-chain.aaaa.mjs";
         let new = "--import=file:///p/node_modules/.nub/preload-chain.bbbb.mjs";
         // The one name older releases gave every chainer without mappers.
@@ -4540,6 +4091,25 @@ mod tests {
             None
         );
 
+        // A launch file stands where nub's own token was, and gives the place back.
+        let launch = format!("--require=/c/.nub/{}.cccc.cjs", launch_file_stem(&own));
+        assert_eq!(
+            reentrant_node_options(Some(&format!("{ours} --title=x")), &options(&launch))
+                .as_deref(),
+            Some(format!("{launch} --title=x").as_str())
+        );
+        assert_eq!(
+            reentrant_node_options(Some(&format!("{launch} {hashed}")), &options(new)).as_deref(),
+            Some(format!("{ours} {new}").as_str())
+        );
+        assert!(is_reentrant(Some(&launch), &own) && is_reentrant(Some(ours), &own));
+        let other_tier = PreloadInjection {
+            flag: "--import",
+            value: "file:///nub/runtime/preload.mjs".into(),
+            sidecar: None,
+        };
+        assert!(!is_reentrant(Some(&launch), &other_tier));
+
         // A space in the project's path: quoted once, as one token.
         let spaced = "--import=file:///sp ace/node_modules/.nub/preload-chain.bbbb.mjs";
         assert_eq!(
@@ -4571,11 +4141,134 @@ mod tests {
         assert!(requires.is_empty(), "{requires:?}");
 
         assert_eq!(
-            reentrant_node_options(Some(&inherited), &[chain("97573208cbce4ee3")]),
+            reentrant_node_options(
+                Some(&inherited),
+                &[chain("97573208cbce4ee3")],
+                &PreloadInjection {
+                    flag: "--require",
+                    value: r"D:\a\nub\nub\runtime\preload.cjs".into(),
+                    sidecar: None,
+                }
+            ),
             Some(format!(
                 r"--require=D:\a\nub\nub\runtime\preload.cjs --conditions=nub {}",
                 chain("97573208cbce4ee3")
             ))
+        );
+    }
+
+    /// A launch about to add its own preload drops the one an ancestor left: either
+    /// tier's from this Nub, or any from another version, and nothing of the user's.
+    #[test]
+    fn an_ancestors_preload_is_dropped_and_the_users_kept() {
+        // Absolute on the platform running this, as every real preload path is: the
+        // matching file URL is built the platform's way.
+        let (root, url) = if cfg!(windows) {
+            ("C:/src/nub", "file:///C:/src/nub")
+        } else {
+            ("/src/nub", "file:///src/nub")
+        };
+        let own = format!("{root}/runtime/preload.mjs");
+        let shipped = "/c/nub/runtime-0.9.7-0123abcd";
+        for (inherited, kept) in [
+            (
+                format!("--require={root}/runtime/preload.cjs --title=x"),
+                "--title=x",
+            ),
+            (
+                format!(
+                    "--require={root}/runtime/threadpool-snapshot.cjs --import={url}/runtime/preload.mjs"
+                ),
+                "",
+            ),
+            (
+                format!("--require={shipped}/preload.cjs --conditions=nub"),
+                "--conditions=nub",
+            ),
+            (
+                format!("--import file://{shipped}/preload.mjs --title=x"),
+                "--title=x",
+            ),
+            // Not Nub's: another `runtime` directory, and a chainer, whose entries are
+            // the user's.
+            (
+                "--require=/app/runtime/preload.cjs".to_string(),
+                "--require=/app/runtime/preload.cjs",
+            ),
+            (
+                "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs".to_string(),
+                "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs",
+            ),
+        ] {
+            assert_eq!(
+                without_ancestor_preloads(&inherited, &own),
+                kept,
+                "{inherited}"
+            );
+        }
+    }
+
+    /// What nub folds away is on record in the file it leaves in `NODE_OPTIONS`, so the
+    /// next launch reads back the flags as they were, whichever launch wrote the file.
+    #[test]
+    fn folded_preloads_come_back_from_the_files_that_hold_them() {
+        let temp = env::temp_dir().join(format!("nub-folded-{}", std::process::id()));
+        // The characters a URL escapes, in the path the file is read from.
+        let dir = temp.join("a b#c%20").join(".nub");
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, options: &[&str]| {
+            let options: Vec<String> = options.iter().map(|option| option.to_string()).collect();
+            let path = dir.join(name);
+            fs::write(&path, format!("// header\n{}", folded_record(&options))).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let launch = write(
+            "preload-chain.runtime-0123456789abcdef.aa.cjs",
+            &["--require=/agents/one two.cjs"],
+        );
+        let chain = write(
+            "preload-chain.imports-bb.mjs",
+            &["--import=file:///agents/three.mjs"],
+        );
+        let inherited = format!(
+            "--title=x --require={} --conditions=nub --import={} --no-warnings",
+            node_options_token(&launch),
+            node_options_token(&path_to_file_url(&chain, cfg!(windows))),
+        );
+        assert_eq!(
+            without_ancestor_preloads(&inherited, "/nub/runtime/preload.mjs"),
+            "--title=x --require=\"/agents/one two.cjs\" --conditions=nub \
+             --import=file:///agents/three.mjs --no-warnings"
+        );
+        assert!(names_nub_preload(&inherited));
+        assert!(!names_nub_preload("--require=/app/preload.cjs"));
+
+        // Gone, or written by a nub that kept no record: Node answers for the file.
+        fs::remove_file(&launch).unwrap();
+        fs::write(&chain, "await import(\"/agents/three.mjs\");\n").unwrap();
+        assert_eq!(
+            without_ancestor_preloads(&inherited, "/nub/runtime/preload.mjs"),
+            inherited
+        );
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn a_file_url_reads_back_as_the_path_it_was_made_from() {
+        for (path, windows) in [
+            ("/a b/c#d?e%20/\u{e9}.mjs", false),
+            (r"/odd\name", false),
+            ("C:/Users/me/a b.mjs", true),
+            ("//server/share/a.mjs", true),
+        ] {
+            assert_eq!(
+                path_from_file_url(&path_to_file_url(path, windows), windows),
+                PathBuf::from(path)
+            );
+        }
+        assert_eq!(
+            path_from_file_url("/plain%20", false),
+            PathBuf::from("/plain%20")
         );
     }
 
@@ -4980,12 +4673,8 @@ mod tests {
         assert_eq!(force_async_tier_env(&fixed, ["tsx", "x.ts"]), None);
     }
 
-    // `ctrl_c::CURRENT_CHILD` is a process-global AtomicU32. The two tests that
-    // exercise it (`ctrl_c_forwards_*` and `diagnostic_signal_*`) therefore race
-    // when cargo runs them on parallel threads — one test's `track(<real pid>)`
-    // flips the global out from under the other's `current()` assertion (an
-    // intermittent CI failure). Serialize them behind this guard. Poison-tolerant
-    // so a panic in one doesn't cascade into a spurious failure in the other.
+    // The tracked children are process-wide, so tests that track one take turns.
+    #[cfg(unix)]
     static CTRL_C_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(unix)]
@@ -5015,23 +4704,23 @@ mod tests {
         // `nub run -r` Ctrl-C signalled one member and orphaned its concurrent
         // siblings. Only a set satisfies both — every live child is a target, and
         // each removes exactly its own on exit.
-        ctrl_c::reset();
-        ctrl_c::track(111);
-        ctrl_c::track(222);
+        unix_child::reset();
+        unix_child::track(111);
+        unix_child::track(222);
         assert_eq!(
-            ctrl_c::tracked(),
+            unix_child::tracked(),
             vec![111, 222],
             "both concurrent children stay reachable — a later spawn adds, never evicts"
         );
-        ctrl_c::untrack(111);
+        unix_child::untrack(111, None);
         assert_eq!(
-            ctrl_c::tracked(),
+            unix_child::tracked(),
             vec![222],
             "one child exiting must leave its still-running sibling tracked"
         );
-        ctrl_c::untrack(222);
+        unix_child::untrack(222, None);
         assert!(
-            ctrl_c::tracked().is_empty(),
+            unix_child::tracked().is_empty(),
             "a stray signal after the last child exits must find no target"
         );
     }
@@ -5044,38 +4733,18 @@ mod tests {
         // must return the child's real status AND leave the global untracked, so a
         // stray signal after the script exits can't kill a reused pid.
         let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl_c::reset();
-        let status = status_forwarding_signals(Command::new("sh").arg("-c").arg("exit 7"))
-            .expect("spawn sh");
+        unix_child::reset();
+        let status =
+            status_forwarding_signals(Command::new("sh").arg("-c").arg("exit 7"), Reach::Tree)
+                .expect("spawn sh");
         assert_eq!(
             exit_code_from_status(&status),
             7,
             "the child's code passes through"
         );
         assert!(
-            ctrl_c::tracked().is_empty(),
+            unix_child::tracked().is_empty(),
             "the tracked group is removed once the child exits"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn group_targeting_stores_a_negative_pid() {
-        // track_child_group must store `-pid` so the forwarder's kill(2) hits the
-        // process GROUP (sh + the node it forks), not just sh — the orphan the
-        // single-pid path left under a dash that forks its `sh -c` child.
-        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl_c::reset();
-        track_child_group(4321);
-        assert_eq!(
-            ctrl_c::tracked(),
-            vec![-4321],
-            "group target is the negated pid"
-        );
-        untrack_child(4321);
-        assert!(
-            ctrl_c::tracked().is_empty(),
-            "untrack_child takes the same pid and removes that group"
         );
     }
 
@@ -5087,7 +4756,7 @@ mod tests {
         // group on the controlling TTY, so a terminal Ctrl-C delivered SIGINT to the
         // whole foreground group (the child got it directly) AND nub's forwarder
         // re-sent it. The fix puts the child in its OWN process group (`setpgid` via
-        // `group_on_spawn`), so the TTY signals only nub's group and the forwarder's
+        // `spawn_tracked`), so the TTY signals only nub's group and the forwarder's
         // single group-targeted relay is the lone delivery — exactly like plain Node.
         //
         // This test reproduces that topology in-process: a child placed in its own
@@ -5098,7 +4767,7 @@ mod tests {
         // interactive TTY Ctrl-C is not reproducible in CI without a pty; this pins
         // the own-group + single-forward invariant that makes it correct.)
         let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl_c::reset();
+        unix_child::reset();
 
         let marker = env::temp_dir().join(format!(
             "nub-sigint-count-{}-{}.marker",
@@ -5112,19 +4781,15 @@ mod tests {
 
         // On SIGINT: append a line to the marker (so a double delivery would write
         // two), then exit 130. Until then, block on a backgrounded sleep so the trap
-        // fires promptly. The child is its own group leader (`group_on_spawn`).
+        // fires promptly. The child is its own group leader (`spawn_tracked`).
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!(
             "trap 'echo x >>{m}; exit 130' INT; sleep 5 & wait",
             m = marker.display()
         ));
-        group_on_spawn(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn sigint-count child");
-
-        // Forward to the child's GROUP — the single, sole delivery path now that the
-        // child is in its own group (nothing else signals it).
+        let (mut child, _guard) =
+            spawn_tracked(&mut cmd, Reach::Tree).expect("spawn sigint-count child");
         let child_pid = child.id();
-        track_child_group(child_pid);
 
         // Let the trap install before delivering.
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -5136,7 +4801,7 @@ mod tests {
         }
 
         let status = loop_wait(&mut child, std::time::Duration::from_secs(5));
-        untrack_child(child_pid);
+        untrack_child(child_pid, None);
 
         let deliveries = fs::read_to_string(&marker)
             .map(|s| s.lines().count())
@@ -5179,19 +4844,15 @@ mod tests {
 
         // A child that, on SIGUSR2, writes the marker and exits 0; otherwise sleeps.
         // It blocks (`wait`) on a background sleep so the trap can fire promptly.
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "trap 'echo got >{m}; exit 0' USR2; sleep 5 & wait",
-                m = marker.display()
-            ))
-            .spawn()
-            .expect("spawn signal-trap child");
-
-        // Register nub's forwarder for this child (installs the SIGUSR2 handler that
-        // overrides the parent's terminate-on-USR2 default and relays to the child).
-        let tracked_pid = child.id() as i32;
-        ctrl_c::track(tracked_pid);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!(
+            "trap 'echo got >{m}; exit 0' USR2; sleep 5 & wait",
+            m = marker.display()
+        ));
+        // This installs the SIGUSR2 handler that overrides the parent's
+        // terminate-on-USR2 default and relays to the child.
+        let (mut child, _guard) =
+            spawn_tracked(&mut cmd, Reach::Tree).expect("spawn signal-trap child");
 
         // Give the child's `trap` a moment to install before we deliver the signal.
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -5206,7 +4867,7 @@ mod tests {
         // The relay is async (signal-hook self-pipe → forwarder thread → kill child),
         // so poll for the marker / child exit rather than racing it.
         let status = loop_wait(&mut child, std::time::Duration::from_secs(5));
-        ctrl_c::untrack(tracked_pid);
+        untrack_child(child.id(), None);
 
         let marker_written = marker.exists();
         let _ = fs::remove_file(&marker);
@@ -5224,6 +4885,55 @@ mod tests {
         );
         // Reaching here at all is the parent-survival half: a process killed by USR2
         // never runs these assertions.
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_during_a_launch_reaches_the_program() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        unix_child::reset();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        // SAFETY: async-signal-safe calls. They send this process a signal while it waits
+        // for the program to start, and hold the launch open so that it is dealt with first.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::kill(libc::getppid(), libc::SIGUSR2);
+                libc::usleep(200_000);
+                Ok(())
+            });
+        }
+        let (mut child, _guard) = spawn_tracked(&mut cmd, Reach::Tree).expect("spawn sleep");
+        let status = loop_wait(&mut child, std::time::Duration::from_secs(5));
+        untrack_child(child.id(), status.as_ref());
+        assert_eq!(
+            status.and_then(|s| s.signal()),
+            Some(libc::SIGUSR2),
+            "the program never got the signal nub heard while starting it"
+        );
+    }
+
+    /// Such a pipe is not marked closed-on-exec yet, like the one here.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_does_not_get_a_pipe_that_another_thread_is_opening() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        unix_child::reset();
+        remember_given_files();
+        let mut ends = [0; 2];
+        // SAFETY: two files that nothing else owns.
+        let ends = unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            ends.map(|end| OwnedFd::from_raw_fd(end))
+        };
+        for end in &ends {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &format!("[ ! -e /dev/fd/{} ]", end.as_raw_fd())]);
+            let status = status_forwarding_signals(&mut cmd, Reach::Tree).expect("run sh");
+            assert!(status.success(), "the program got nub's pipe");
+        }
     }
 
     #[cfg(unix)]
@@ -5259,7 +4969,7 @@ mod tests {
             let _ = fs::remove_file(m);
         }
 
-        ctrl_c::reset();
+        unix_child::reset();
         let mut children = Vec::new();
         for m in &markers {
             let mut cmd = Command::new("sh");
@@ -5267,10 +4977,8 @@ mod tests {
                 "trap 'echo got >{m}; exit 0' USR2; sleep 5 & wait",
                 m = m.display()
             ));
-            // Own process group, exactly as the real `-r` script path does.
-            group_on_spawn(&mut cmd);
-            let child = cmd.spawn().expect("spawn fan-out child");
-            track_child_group(child.id());
+            let (child, _guard) =
+                spawn_tracked(&mut cmd, Reach::Tree).expect("spawn fan-out child");
             children.push(child);
         }
 
@@ -5295,7 +5003,7 @@ mod tests {
             let _ = fs::remove_file(m);
         }
         for c in &children {
-            untrack_child(c.id());
+            untrack_child(c.id(), None);
         }
 
         assert_eq!(
@@ -5319,501 +5027,16 @@ mod tests {
         // to CLEAR the slot, so the first member of a `-r` run to finish disarmed
         // forwarding for everyone still running. A later Ctrl-C then reached nothing
         // at all. Removing only its own entry is what keeps the survivors reachable.
-        ctrl_c::reset();
-        track_child_group(4321);
-        track_child_group(8765);
-        untrack_child(4321);
+        unix_child::reset();
+        unix_child::track(4321);
+        unix_child::track(8765);
+        untrack_child(4321, None);
         assert_eq!(
-            ctrl_c::tracked(),
-            vec![-8765],
+            unix_child::tracked(),
+            vec![8765],
             "the finished child must remove only ITS OWN group and leave the sibling"
         );
-        ctrl_c::reset();
-    }
-
-    // ---- issue #27: terminal-foreground hand-off to an interactive child ----
-
-    /// The PTY-scenario worker, run as its OWN fresh process (NOT a fork of the
-    /// multithreaded test harness — that hazards a malloc-lock deadlock). The test
-    /// re-execs the test binary with `NUB_PTY_SCENARIO=0|1` set; that re-exec lands
-    /// in `interactive_tui_*`, which calls this immediately and exits with the
-    /// verdict as its process exit code. Here we play the "nub" role on a brand-new
-    /// PTY of our own: `setsid()` for a new session with no controlling terminal,
-    /// open the PTY slave so it becomes this session's controlling terminal, then
-    /// `dup2` the slave onto stdin so `STDIN_FILENO` is that terminal.
-    ///
-    /// Then spawn a `sh` grandchild in its OWN process group (exactly what
-    /// `group_on_spawn` does) that BLOCKS reading the terminal — the TUI's raw-mode
-    /// read. An own-group child is a BACKGROUND group, so that read raises SIGTTIN
-    /// and the child STOPS (the unkillable #27 hang). When `apply_fix` is set we call
-    /// [`foreground_child`] first, handing the terminal to the grandchild's group so
-    /// the read succeeds. Returns the verdict exit code: 0 = child read OK (fix
-    /// works), 1 = child SIGTTIN-stopped / hung (no fix), 2 = setup error.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn pty_scenario_worker(apply_fix: bool) -> i32 {
-        use std::os::unix::io::RawFd;
-
-        // Becoming a session leader with the PTY as controlling terminal means a
-        // hangup on that terminal would SIGHUP us; ignore it so the worker always
-        // runs to its verdict. Do NOT touch SIGTTIN/SIGTTOU here: SIG_IGN is
-        // inherited across exec, and the grandchild MUST keep the default SIGTTIN
-        // disposition for the background-read STOP to reproduce (`foreground_child`
-        // already brackets its own tcsetpgrp with a local SIGTTOU ignore).
-        // SAFETY: signal(2) with a constant disposition.
-        unsafe {
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-        }
-
-        // SAFETY: openpty(3) gives a connected master/slave fd pair.
-        let mut master: RawFd = -1;
-        let mut slave: RawFd = -1;
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return 2;
-        }
-
-        // New session → no controlling terminal, then claim the slave as ours.
-        // SAFETY: setsid()/ioctl(TIOCSCTTY)/dup2 on the fresh session leader (us).
-        unsafe {
-            if libc::setsid() < 0 {
-                return 2;
-            }
-            libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-            libc::dup2(slave, libc::STDIN_FILENO);
-            if slave > 2 {
-                libc::close(slave);
-            }
-        }
-
-        // Spawn the "TUI" grandchild in its OWN process group (like group_on_spawn):
-        // it BLOCKS reading the controlling terminal (stdin). As a background group
-        // that read raises SIGTTIN → STOP, unless we hand it the foreground first.
-        // stdout/stderr go to /dev/null so the worker's own captured output stays
-        // clean; stdin is inherited (our pty slave) — that's the terminal under test.
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg("read x");
-        cmd.stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        group_on_spawn(&mut cmd);
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => return 2,
-        };
-        let child_pid = child.id();
-
-        // Force the child-first ordering: tcsetpgrp alone cannot resume a child
-        // that already stopped on SIGTTIN before the parent ran the handoff.
-        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let stopped = loop {
-            let mut status: libc::c_int = 0;
-            // SAFETY: observe our live child without blocking past the deadline.
-            let r = unsafe {
-                libc::waitpid(
-                    child_pid as libc::pid_t,
-                    &mut status,
-                    libc::WNOHANG | libc::WUNTRACED,
-                )
-            };
-            if r == child_pid as libc::pid_t {
-                break libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTTIN;
-            }
-            if r < 0 || std::time::Instant::now() >= stop_deadline {
-                break false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        if !stopped {
-            let _ = child.kill();
-            let _ = child.wait();
-            // SAFETY: close the live PTY master after reaping the child.
-            unsafe { libc::close(master) };
-            return 2;
-        }
-
-        // Apply the fix under test (or not).
-        let _fg = if apply_fix {
-            foreground_child(child_pid)
-        } else {
-            None
-        };
-
-        // The "keystroke": a newline to the PTY master. With the fix the child is
-        // foreground and reads it → exits 0; without it the child is stopped.
-        // SAFETY: write to the live master fd.
-        unsafe {
-            let nl = b"\n";
-            libc::write(master, nl.as_ptr() as *const libc::c_void, 1);
-        }
-
-        // Observe the child with WUNTRACED so a SIGTTIN STOP is reported, polling ~2s.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let verdict = loop {
-            if !apply_fix {
-                break 1; // the observed SIGTTIN stop is the negative control
-            }
-            let mut status: libc::c_int = 0;
-            // SAFETY: waitpid on our child, non-blocking + report-stops.
-            let r = unsafe {
-                libc::waitpid(
-                    child_pid as libc::pid_t,
-                    &mut status,
-                    libc::WNOHANG | libc::WUNTRACED,
-                )
-            };
-            if r == child_pid as libc::pid_t {
-                if libc::WIFSTOPPED(status) {
-                    break 1; // stopped (SIGTTIN) → the hang
-                }
-                if libc::WIFEXITED(status) {
-                    break if libc::WEXITSTATUS(status) == 0 { 0 } else { 2 };
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                break 1; // never exited → stuck
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-
-        // Clean up the (possibly stopped) grandchild so we never leak it.
-        // SAFETY: SIGKILL + reap; benign if already gone.
-        unsafe {
-            libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
-            libc::close(master);
-        }
-        let _ = child.wait();
-        verdict
-    }
-
-    /// PTY worker proving issue #26's single-SIGINT guarantee STILL HOLDS once the
-    /// #27 foreground hand-off is active — the case `sigint_reaches_an_own_group_child_exactly_once`
-    /// cannot reach (that one forwards a `kill` directly, never exercising the real
-    /// TTY-Ctrl-C routing + the handoff's SIGINT-forward suppression together).
-    ///
-    /// Reproduces nub's FULL interactive topology on a real controlling terminal:
-    /// own-group child (`group_on_spawn`) running a SIGINT trap that COUNTS
-    /// deliveries; nub's signal forwarder registered (`track_child_group` — the path
-    /// that double-delivered in #26); AND `foreground_child` applied (tcsetpgrp +
-    /// SIGINT-forward suppress). Then a literal `^C` (0x03) is written to the PTY
-    /// master: the line discipline (ISIG on by default) turns it into a SIGINT for
-    /// the terminal's FOREGROUND group — which the handoff made the child's group.
-    ///
-    /// The child must see SIGINT EXACTLY ONCE: the kernel delivers it to the
-    /// foreground child directly, nub is now a background group (so the TTY does not
-    /// signal nub), and even if nub's forwarder did fire, the suppress drops the
-    /// redundant forward. A double here would mean the handoff regressed #26.
-    /// Returns: 0 = exactly-once (correct), 3 = zero deliveries (lost SIGINT),
-    /// 4 = two-or-more (the #26 double under the handoff), 2 = setup error.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn pty_sigint_count_worker() -> i32 {
-        use std::os::unix::io::RawFd;
-
-        // SAFETY: ignore SIGHUP so a terminal hangup never kills the worker mid-verdict.
-        unsafe {
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-        }
-
-        // SAFETY: openpty(3) gives a connected master/slave fd pair.
-        let mut master: RawFd = -1;
-        let mut slave: RawFd = -1;
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return 2;
-        }
-
-        // New session, claim the slave as our controlling terminal, put it on stdin.
-        // SAFETY: setsid()/ioctl(TIOCSCTTY)/dup2 on the fresh session leader (us).
-        unsafe {
-            if libc::setsid() < 0 {
-                return 2;
-            }
-            libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-            libc::dup2(slave, libc::STDIN_FILENO);
-            if slave > 2 {
-                libc::close(slave);
-            }
-        }
-
-        // The child counts EVERY SIGINT delivery into a marker file. Crucially the
-        // trap does NOT exit on the first one — it keeps reading — so a SECOND
-        // (doubled) delivery is still counted instead of being masked by an
-        // exit-on-first. A small grace sleep after the first hit absorbs any second
-        // delivery, then the child exits 130 (the SIGINT exit code). Own group via
-        // `group_on_spawn`, exactly like the real path.
-        let marker = std::env::temp_dir().join(format!(
-            "nub-pty-sigint-count-{}.marker",
-            std::process::id()
-        ));
-        // Readiness handshake: the child writes `ready` AFTER installing the INT trap
-        // and BEFORE its `read`. The driver waits for it (below) before sending the
-        // ETX, so the SIGINT can never land before the trap is in place — closing the
-        // verdict-3 race where a fixed grace sleep was too short on a loaded runner and
-        // the default disposition killed the child before it could record the delivery.
-        let ready = std::env::temp_dir().join(format!(
-            "nub-pty-sigint-ready-{}.marker",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&marker);
-        let _ = fs::remove_file(&ready);
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(format!(
-            "trap 'echo x >>{m}' INT; echo r >{r}; read ignored; sleep 0.3; exit 130",
-            m = marker.display(),
-            r = ready.display()
-        ));
-        cmd.stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        group_on_spawn(&mut cmd);
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => return 2,
-        };
-        let child_pid = child.id();
-
-        // The full nub topology: register the forwarder (the #26 double-delivery
-        // path) AND hand the terminal foreground to the child (tcsetpgrp + suppress).
-        ctrl_c::reset();
-        track_child_group(child_pid);
-        let _fg = foreground_child(child_pid);
-
-        // Wait for the child to signal its INT trap is installed (it writes `ready`
-        // AFTER `trap ... INT`). Bounded poll — no fixed-duration timing assumption, so
-        // a loaded runner can't deliver the ETX before the trap is in place (the original
-        // flake: a too-short fixed grace let the SIGINT land pre-trap and the default
-        // disposition killed the child, recording nothing). Once the trap is installed
-        // the SIGINT is caught whether or not the child has yet reached its `read` (ISIG
-        // raises it for the foreground group regardless).
-        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !ready.exists() {
-            if std::time::Instant::now() >= ready_deadline {
-                // SAFETY: reap the child we spawned so the bail-out never leaks it.
-                unsafe {
-                    libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
-                    libc::close(master);
-                }
-                let _ = child.wait();
-                let _ = fs::remove_file(&marker);
-                let _ = fs::remove_file(&ready);
-                return 2; // setup error: child never signalled trap-installed
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-
-        // The "Ctrl-C": ETX on the master. With ISIG (default) the line discipline raises
-        // SIGINT for the terminal's foreground group = the child's group.
-        // SAFETY: write to the live master fd.
-        unsafe {
-            let etx = b"\x03";
-            libc::write(master, etx.as_ptr() as *const libc::c_void, 1);
-        }
-
-        // Gate the verdict on the child's ACTUAL recorded receipt (the line its INT trap
-        // appends to `marker`), polled with a generous deadline that tolerates scheduling
-        // latency on a loaded runner — NOT a fixed-duration window (the verdict-3 flake
-        // fix). The child does not exit on its own: after the trap fires its `read`
-        // restarts (a trapped signal does not make `read` return on dash/sh) and it
-        // blocks until the SIGKILL below, so we cannot wait on its exit. A delivered SIGINT
-        // is recorded in milliseconds; the full window only elapses when the synthetic ETX
-        // failed to raise a signal at all (see the verdict-3 note below).
-        let marker_lines = |p: &Path| {
-            fs::read_to_string(p)
-                .map(|s| s.lines().count())
-                .unwrap_or(0)
-        };
-        let recv_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while marker_lines(&marker) == 0 && std::time::Instant::now() < recv_deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-
-        // Once the first receipt lands, a short bounded settle surfaces a #26 DOUBLE: the
-        // kernel's TTY delivery and nub's redundant forward fire off the SAME ETX,
-        // microseconds apart, so 500ms is ample to catch a second receipt before we read
-        // the authoritative count. No per-run cost when there is no double to see.
-        if marker_lines(&marker) >= 1 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-
-        // Clean up before reading the verdict so we never leak the child.
-        // SAFETY: SIGKILL + reap; benign if already gone.
-        unsafe {
-            libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
-            libc::close(master);
-        }
-        let _ = child.wait();
-        drop(_fg);
-
-        let deliveries = marker_lines(&marker);
-        let _ = fs::remove_file(&marker);
-        let _ = fs::remove_file(&ready);
-
-        match deliveries {
-            1 => 0, // exactly once — #26 preserved under the handoff
-            // Empty marker: the synthetic ETX did not raise a SIGINT at all. In THIS
-            // topology that can ONLY be a pty-stimulus miss, never a nub fault: the
-            // kernel delivers a terminal Ctrl-C to the foreground child independently of
-            // nub (nub's suppression gates only its own *forward*, it cannot eat the TTY
-            // delivery), and the diagnostics confirm the child stays the live foreground
-            // group across the whole window. The miss is persistent for a given pty
-            // instance (resending the ETX does not help), so the DRIVER re-runs a FRESH
-            // worker on this verdict — see the retry loop there.
-            0 => 3,
-            _ => 4, // double (or more) — the #26 regression
-        }
-    }
-
-    /// Re-exec the test binary to run [`pty_scenario_worker`] as a fresh process and
-    /// return its verdict exit code (0 read-OK / 1 hung / 2 error / other = crash).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn run_pty_scenario(apply_fix: bool) -> i32 {
-        let exe = std::env::current_exe().expect("current_exe");
-        let status = Command::new(exe)
-            .args([
-                "--exact",
-                "node::spawn::tests::interactive_tui_child_can_read_terminal_only_with_foreground_handoff",
-            ])
-            .env("NUB_PTY_SCENARIO", if apply_fix { "1" } else { "0" })
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("re-exec test binary for PTY scenario");
-        status.code().unwrap_or(-1)
-    }
-
-    /// Issue #27 PTY repro. Normally (no `NUB_PTY_SCENARIO`) this is the DRIVER: it
-    /// re-execs itself twice — once without the fix (the child must SIGTTIN-hang) and
-    /// once with it (the child must read the terminal and exit). When the re-exec
-    /// sets `NUB_PTY_SCENARIO`, this same `#[test]` instead BECOMES the worker and
-    /// exits with the scenario verdict as its process code (so the worker runs as a
-    /// fresh, non-forked process — avoiding fork-in-a-multithreaded-harness).
-    ///
-    /// The worker re-exec uses `--exact <this test>` so only this test runs in the
-    /// child process; the driver runs in the normal suite.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn interactive_tui_child_can_read_terminal_only_with_foreground_handoff() {
-        // Worker mode: we were re-exec'd to BE the scenario. Run it and exit with the
-        // verdict code so the driver can read it (no normal test-harness teardown).
-        if let Ok(v) = std::env::var("NUB_PTY_SCENARIO") {
-            let code = pty_scenario_worker(v == "1");
-            std::process::exit(code);
-        }
-
-        // Driver mode: spawn the worker twice as fresh processes.
-        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-
-        let without = run_pty_scenario(false);
-        assert_eq!(
-            without, 1,
-            "without the foreground hand-off the own-group TUI child must SIGTTIN-stop \
-             (the #27 hang); worker verdict code {without} (0=read-ok 1=hung 2=setup-err)"
-        );
-
-        let with = run_pty_scenario(true);
-        assert_eq!(
-            with, 0,
-            "with the tcsetpgrp foreground hand-off the TUI child must read the \
-             terminal and exit cleanly (no #27 hang); worker verdict code {with} \
-             (0=read-ok 1=hung 2=setup-err)"
-        );
-    }
-
-    /// Issue #26 single-SIGINT, proven UNDER the #27 foreground hand-off (the gap the
-    /// other #26 test can't cover — it forwards a `kill` directly rather than going
-    /// through the real TTY-Ctrl-C routing + the handoff's forward-suppression).
-    /// Same driver/worker re-exec shape as the #27 pty test: on `NUB_PTY_SIGINT_COUNT`
-    /// this becomes the worker and exits with the verdict; otherwise it drives.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn ctrl_c_under_foreground_handoff_delivers_sigint_to_child_exactly_once() {
-        // Worker mode: run the scenario and exit with its verdict as the process code.
-        if std::env::var("NUB_PTY_SIGINT_COUNT").is_ok() {
-            std::process::exit(pty_sigint_count_worker());
-        }
-
-        // Driver mode: re-exec ourselves as a fresh (non-forked) worker process.
-        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        let exe = std::env::current_exe().expect("current_exe");
-        let run_worker = || -> i32 {
-            Command::new(&exe)
-                .args([
-                    "--exact",
-                    "node::spawn::tests::ctrl_c_under_foreground_handoff_delivers_sigint_to_child_exactly_once",
-                ])
-                .env("NUB_PTY_SIGINT_COUNT", "1")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("re-exec test binary for PTY sigint-count scenario")
-                .code()
-                .unwrap_or(-1)
-        };
-
-        // Verdict 3 = the synthetic ETX did not raise a SIGINT for that pty instance at
-        // all (a pty-stimulus miss, NOT a nub fault — see `pty_sigint_count_worker`). The
-        // miss is persistent for a given pty, so re-run a FRESH worker (fresh openpty) to
-        // get a conclusive verdict. We retry ONLY on 3; a real #26 regression surfaces as
-        // 4 (double) and must fail immediately, never be retried away.
-        let mut code = run_worker();
-        let mut tries = 1;
-        while code == 3 && tries < 8 {
-            code = run_worker();
-            tries += 1;
-        }
-
-        assert_eq!(
-            code, 0,
-            "under the #27 foreground hand-off a terminal Ctrl-C must deliver SIGINT to \
-             the child EXACTLY ONCE (issue #26); final worker verdict {code} after {tries} \
-             attempt(s) (0=exactly-once 3=stimulus-miss 4=double 2=setup-err)"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn foreground_child_is_noop_off_a_tty() {
-        // The non-TTY / CI / piped path must be unchanged: with stdin NOT a TTY,
-        // `foreground_child` returns None (no tcsetpgrp attempted) and does NOT
-        // suppress SIGINT forwarding — so a `kill -INT <nub>` still relays to the
-        // child exactly as before (issue #26's non-TTY contract).
-        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl_c::set_suppress_sigint_forward(false);
-
-        // The cargo test harness runs with stdin redirected (not a TTY), so a direct
-        // call here exercises the off-TTY branch. If a developer somehow runs the
-        // suite attached to a TTY, skip rather than perturb their terminal.
-        // SAFETY: isatty on STDIN_FILENO.
-        if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-            return;
-        }
-        let guard = foreground_child(std::process::id());
-        assert!(
-            guard.is_none(),
-            "foreground_child must be a no-op when stdin is not a TTY"
-        );
-        assert!(
-            !ctrl_c::sigint_forward_suppressed(),
-            "off a TTY, SIGINT forwarding must NOT be suppressed (non-TTY kill -INT \
-             must still reach the child — issue #26)"
-        );
+        unix_child::reset();
     }
 
     /// Wait up to `timeout` for `child` to exit, polling so an async relay has time
@@ -6780,103 +6003,6 @@ mod tests {
     }
 
     #[test]
-    fn coverage_exclude_targets_absolute_runtime_dir_only_when_coverage_active() {
-        let preload = "/opt/nub/runtime/preload.mjs";
-        let runtime = "--test-coverage-exclude=/opt/nub/runtime/**";
-        let default = format!("--test-coverage-exclude={NODE_DEFAULT_COVERAGE_EXCLUDE}");
-        // 26.7 has Node's own default exclusion; 22.15 has the FLAG but no default.
-        let modern = NodeVersion::new(26, 7, 0);
-        let no_default = NodeVersion::new(22, 15, 0);
-
-        // No coverage flag anywhere → no exclude injected.
-        assert!(coverage_exclude_globs(&modern, &[], None, Some(preload)).is_empty());
-
-        // Coverage via argv → exclude keyed to the ABSOLUTE runtime dir (the
-        // preload's parent), with a trailing `/**` — not a broad `**/runtime/**` —
-        // PLUS Node's default test-file pattern, which the runtime exclude would
-        // otherwise disable.
-        let argv = vec![
-            "--test".to_string(),
-            "--experimental-test-coverage".to_string(),
-        ];
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, None, Some(preload)),
-            vec![runtime.to_string(), default.clone()],
-        );
-
-        // Coverage via NODE_OPTIONS is detected the same way.
-        assert_eq!(
-            coverage_exclude_globs(
-                &modern,
-                &[],
-                Some("--experimental-test-coverage"),
-                Some(preload)
-            ),
-            vec![runtime.to_string(), default.clone()],
-        );
-
-        // On a Node with no default exclusion of its own, re-stating the pattern
-        // would EXCLUDE test files stock node reports — the parity break in the
-        // opposite direction. Only the runtime exclude goes out there.
-        assert_eq!(
-            coverage_exclude_globs(&no_default, &argv, None, Some(preload)),
-            vec![runtime.to_string()],
-        );
-
-        // A user exclude turns Node's default off for stock node too, so nub must
-        // not re-add it — on either channel.
-        let mut user_argv = argv.clone();
-        user_argv.push("--test-coverage-exclude=dist/**".to_string());
-        assert_eq!(
-            coverage_exclude_globs(&modern, &user_argv, None, Some(preload)),
-            vec![runtime.to_string()],
-        );
-        assert_eq!(
-            coverage_exclude_globs(
-                &modern,
-                &argv,
-                Some("--test-coverage-exclude=dist/**"),
-                Some(preload)
-            ),
-            vec![runtime.to_string()],
-        );
-
-        // An ancestor nub's NODE_OPTIONS carries the SAME runtime exclude this
-        // process injects, with no matching preload token beside it (re-quoted in
-        // transit, or a different tier's preload). That token is nub's own, not a
-        // user exclude, so the default is still restated; the quoted form
-        // node_options_token emits for a spacey path counts the same.
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(runtime), Some(preload)),
-            vec![runtime.to_string(), default.clone()],
-        );
-        let spacey = "/opt/my nub/runtime/preload.mjs";
-        let spacey_runtime = "--test-coverage-exclude=/opt/my nub/runtime/**";
-        let spacey_opts = format!(
-            "--require=x --test-coverage-exclude={}",
-            node_options_token("/opt/my nub/runtime/**")
-        );
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(&spacey_opts), Some(spacey)),
-            vec![spacey_runtime.to_string(), default.clone()],
-        );
-        // …and after an intermediate re-emit that quotes the WHOLE token (the
-        // passthrough in split_inherited_preloads, or a tool re-parsing
-        // NODE_OPTIONS), where the quotes move to the front of the token.
-        let requoted = format!(
-            "--require=x {}",
-            node_options_token("--test-coverage-exclude=/opt/my nub/runtime/**")
-        );
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(&requoted), Some(spacey)),
-            vec![spacey_runtime.to_string(), default.clone()],
-        );
-
-        // Coverage active but no resolvable preload → nothing to exclude.
-        assert!(coverage_exclude_globs(&modern, &argv, None, None).is_empty());
-    }
-
-    #[test]
     fn compile_cache_coverage_gate_fires_on_every_coverage_channel() {
         // The compile-cache/coverage gate (Fix 3): nub must set up NO compile cache
         // when this run is collecting V8 coverage, because a warm cache collapses
@@ -6902,10 +6028,7 @@ mod tests {
             Some(r#"--no-warnings "--experimental-test-coverage""#),
             None
         ));
-        // (3) Coverage via NODE_V8_COVERAGE env (no flag anywhere) — the channel
-        //     coverage_active (R9 exclude-glob) does NOT cover, but the cache gate
-        //     must, since `NODE_V8_COVERAGE=<dir> node app.js` collects coverage
-        //     with no flag.
+        // (3) Coverage via NODE_V8_COVERAGE env, which collects it with no flag.
         assert!(coverage_active_for_cache(
             &plain_argv,
             None,
@@ -7137,15 +6260,8 @@ mod tests {
         // stays the preload's token alone.
         let compat_linux = preload_injection_for(mjs, &NodeVersion::new(20, 11, 0), false, true);
         assert_eq!(
-            compat_linux.sidecar.as_deref(),
-            Some("/opt/nub/runtime/threadpool-snapshot.cjs")
-        );
-        assert_eq!(
-            compat_linux.node_options_tokens(),
-            vec![
-                "--require=/opt/nub/runtime/threadpool-snapshot.cjs",
-                "--import=file:///opt/nub/runtime/preload.mjs"
-            ]
+            compat_linux.sidecar_token().as_deref(),
+            Some("--require=/opt/nub/runtime/threadpool-snapshot.cjs")
         );
         assert_eq!(
             compat_linux.node_options_token(),
@@ -7153,10 +6269,6 @@ mod tests {
         );
         let fast_linux = preload_injection_for(mjs, &NodeVersion::new(22, 15, 0), false, true);
         assert!(fast_linux.sidecar.is_none());
-        assert_eq!(
-            fast_linux.node_options_tokens(),
-            vec![fast_linux.node_options_token()]
-        );
         assert!(fast.sidecar.is_none(), "no sidecar on the fast tier");
 
         // A clearly-fast version too (24.x).

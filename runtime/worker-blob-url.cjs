@@ -204,3 +204,4 @@ function blobUrlSource(url) {
 }
 
 module.exports = { blobUrlSources, blobUrlSource, installBlobUrlSupport };
+//# sourceURL=nub-runtime/worker-blob-url.cjs

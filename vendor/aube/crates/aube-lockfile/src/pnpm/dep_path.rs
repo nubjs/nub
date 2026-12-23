@@ -12,7 +12,7 @@ pub(super) fn dep_path_tail<'a>(dep_path: &'a str, name: &str) -> &'a str {
 }
 
 pub(super) fn peerless_dep_path(name: &str, value: &str) -> String {
-    version_to_dep_path(name, value.split('(').next().unwrap_or(value))
+    version_to_dep_path(name, remove_suffix(value))
 }
 
 /// Split a dep_path tail's peer suffix into outer-level paren segments,
@@ -105,9 +105,9 @@ pub(super) fn peer_references(dep_path: &str) -> Vec<&str> {
 /// before the first `(` is left untouched — only the parenthesized peer
 /// references are rewritten, and nested suffixes recurse.
 ///
-/// `translate(head)` returns `Some(new_head)` to replace a *flat* peer
-/// reference, or `None` to keep it verbatim. The two boundary passes use
-/// it in opposite directions:
+/// `translate(head)` returns `Some(new_head)` to replace a peer reference's
+/// head, or `None` to keep it verbatim. The two boundary passes use it in
+/// opposite directions:
 ///
 /// * writer: hashed `request@url+<hash>` → spec `request@https://…/tar.gz/<sha>`
 ///   (a `graph.packages` lookup yields the target's `local_source.specifier()`).
@@ -153,10 +153,8 @@ fn warn_unbalanced_peer_suffix(s: &str) {
 }
 
 /// Rewrite a single peer reference (the contents between one pair of
-/// suffix parens). A flat reference (`request@url+<hash>`) is handed to
-/// `translate`; a reference that carries its own nested suffix
-/// (`request-promise@4.2.6(request@url+<hash>)`) keeps its head and
-/// recurses, so the nested git / tarball peer is still translated.
+/// suffix parens): its head (`request@url+<hash>`), and the peers that head
+/// carries itself (`request@url+<hash>(core@1.0.0)`).
 fn rewrite_peer_reference(inner: &str, translate: &impl Fn(&str) -> Option<String>) -> String {
     let Some(nested_start) = inner.find('(') else {
         return translate(inner).unwrap_or_else(|| inner.to_string());
@@ -167,7 +165,8 @@ fn rewrite_peer_reference(inner: &str, translate: &impl Fn(&str) -> Option<Strin
         return inner.to_string();
     }
     let mut out = String::with_capacity(inner.len());
-    out.push_str(&inner[..nested_start]);
+    let head = &inner[..nested_start];
+    out.push_str(&translate(head).unwrap_or_else(|| head.to_string()));
     for seg in segments {
         out.push('(');
         out.push_str(&rewrite_peer_reference(&seg[1..seg.len() - 1], translate));
@@ -185,7 +184,8 @@ pub(super) const PATCH_HASH_MARKER: &str = "(patch_hash=";
 /// identity. Aube carries the patch out of band (on
 /// `patched_dependency_hashes`, folded into the graph hash) and never
 /// puts it in a dep_path, so the reader strips it on the way in and the
-/// writer re-derives it on the way out — one owner per direction.
+/// writer re-derives it on the way out ([`with_patch_hash`],
+/// [`mark_patched_peers`]) — one owner per direction.
 pub(super) fn strip_patch_hash_suffix(value: &str) -> String {
     let mut out = value.to_string();
     while let Some(start) = out.find(PATCH_HASH_MARKER) {
@@ -194,6 +194,49 @@ pub(super) fn strip_patch_hash_suffix(value: &str) -> String {
         };
         let end = start + rel_end + 1;
         out.replace_range(start..end, "");
+    }
+    out
+}
+
+/// pnpm's `removeSuffix`: a dep path's identity ends at the first
+/// top-level `(`, whether that opens a `(patch_hash=…)` marker or a
+/// peer-suffix segment.
+pub(super) fn remove_suffix(dep_path: &str) -> &str {
+    dep_path.split('(').next().unwrap_or(dep_path)
+}
+
+/// Stamp pnpm's `(patch_hash=<hash>)` marker onto a dep-path tail or
+/// snapshots key. pnpm places the patch identity immediately after the
+/// version, before any peer-context suffix:
+/// `1.0.0(patch_hash=<sha256>)(react@19.0.0)`.
+pub(super) fn with_patch_hash(value: &str, hash: Option<&str>) -> String {
+    let Some(hash) = hash else {
+        return value.to_string();
+    };
+    let (head, suffix) = value.split_at(remove_suffix(value).len());
+    format!("{head}{PATCH_HASH_MARKER}{hash}){suffix}")
+}
+
+/// Stamp the marker onto every peer reference in `value`'s suffix that
+/// `hash_of` has a hash for, nested ones included: pnpm repeats a peer's whole
+/// dep path there, and pnpm 11 and later refuse a frozen install where a patched
+/// one lacks its hash.
+pub(super) fn mark_patched_peers<'a>(
+    value: &str,
+    hash_of: &impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let (head, suffix) = value.split_at(remove_suffix(value).len());
+    let peers = outer_paren_segments(suffix);
+    if peers.is_empty() {
+        return value.to_string();
+    }
+    let mut out = head.to_string();
+    for peer in peers {
+        let peer = &peer[1..peer.len() - 1];
+        let marked = with_patch_hash(&mark_patched_peers(peer, hash_of), hash_of(peer));
+        out.push('(');
+        out.push_str(&marked);
+        out.push(')');
     }
     out
 }
@@ -294,7 +337,11 @@ pub(super) fn rewrite_snapshot_alias_deps(
         // A URL-tarball value such as `https://host/…/@next/env` splits at
         // the scope's `@` into a "name" that is really a URL prefix. Only a
         // registry package name can be an alias target.
-        if real_name == *dep_name || !is_package_name(&real_name) {
+        if !is_package_name(&real_name) {
+            continue;
+        }
+        if real_name == *dep_name {
+            *dep_value = dep_path_tail(dep_value, dep_name).to_string();
             continue;
         }
         let peer_suffix = dep_value.find('(').map(|i| &dep_value[i..]).unwrap_or("");

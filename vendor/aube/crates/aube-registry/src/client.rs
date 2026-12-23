@@ -13,6 +13,7 @@ mod lifecycle;
 mod npm_verbs;
 mod packument;
 mod parse;
+mod publish_time;
 mod request;
 mod retry_policy;
 mod tarball;
@@ -31,6 +32,7 @@ pub(crate) use http::probe_client_builder;
 use http::*;
 pub use npm_verbs::{Owner, TokenInfo};
 use parse::{parse_full_response, parse_full_response_seed};
+pub use publish_time::{PublishTime, PublishedVersions};
 
 /// Accept header for packument requests. `vnd.npm.install-v1+json` is the
 /// abbreviated (corgi) format npmjs emits for installs; the `application/json`
@@ -107,4 +109,6 @@ pub struct RegistryClient {
     /// rather than `Mutex` because the map is read on every fetch but written
     /// only once per named-registry spec.
     named_routes: std::sync::RwLock<BTreeMap<String, String>>,
+    /// See [`RegistryClient::with_named_registries`].
+    named_registries: Vec<String>,
 }

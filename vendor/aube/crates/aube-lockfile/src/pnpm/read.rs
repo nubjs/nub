@@ -3,11 +3,12 @@ use super::dep_path::{
     registry_name_from_qualified_version, rewrite_peer_suffix, rewrite_snapshot_alias_deps,
     split_peer_suffix, strip_patch_hash_suffix, version_to_dep_path,
 };
+use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
 use super::raw::{
     RawBinSpec, RawDepSpec, RawPackageInfo, RawPnpmLockfile, RawRuntimeVariant,
     local_source_from_resolution, parse_raw_lockfile,
 };
-use crate::source::{directory_fragment, parse_git_fragment, parse_hosted_git_archive};
+use crate::source::{parse_git_fragment, parse_hosted_git_archive, subpath_fragment};
 use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
     ParseOptions, PeerDepMeta, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match,
@@ -51,12 +52,13 @@ fn is_root_relative_link(specifier: &str, version_path: &Path, importer_path: &s
         && normalize_lexical(&Path::new(importer_path).join(spec_path)) == version_path
 }
 
-/// Lowest `lockfileVersion` this reader understands. pnpm v9 replaced
+/// The `lockfileVersion` major this reader understands. pnpm v9 replaced
 /// the top-level `dependencies:` map and `/name@version` package keys
 /// with `importers:` + `snapshots:`; every pass below assumes that
-/// shape, so older files must be rejected rather than parsed into an
-/// empty graph.
-pub(super) const MIN_LOCKFILE_VERSION: u64 = 9;
+/// shape, so an older file must be rejected rather than parsed into an
+/// empty graph. So must a newer one: pnpm 12's optional v13 format leaves
+/// out fields that v9 always has.
+pub(super) const LOCKFILE_MAJOR: u64 = 9;
 
 /// Major component of a `lockfileVersion`. pnpm has written the value
 /// both as a quoted string (`'9.0'`, `'6.0'`) and as a bare YAML float
@@ -129,14 +131,14 @@ fn strip_patch_hash_markers(raw: &mut RawPnpmLockfile) {
     });
 }
 
-/// Read a package inside a git repository from the key that names it.
+/// Read a directory inside a git repository from the key that names it.
 ///
 /// pnpm records a directory of a hosted repository as the repository's archive
 /// narrowed by a path, `<archive>#path:/sub`, where the graph keeps
 /// `<repo>#<commit>&path:/sub`, the spelling the writer emits. Read as a plain
 /// tarball it would install the repository's root. The key decides because
 /// pnpm before pnpm/pnpm#12344 could leave `path:` out of the `resolution:`
-/// beside it, and only the key has Nub's `workspace=<name>`.
+/// beside it.
 fn read_git_directories(raw: &mut RawPnpmLockfile) {
     respell_dep_paths(raw, respell_git_directory);
     for (key, package) in &mut raw.packages {
@@ -175,9 +177,12 @@ fn respell_git_directory(spelling: &str) -> Option<String> {
             }
         };
         // pnpm writes the directory as it is, so it is encoded to be parsed.
-        let directory = directory_fragment(subpath.trim_start_matches('/'));
-        let subpath = parse_git_fragment(&directory).1?;
-        Some(format!("{repository}#{commit}&{}", subpath.fragment()))
+        let subpath = subpath_fragment(subpath.trim_start_matches('/'));
+        let subpath = parse_git_fragment(&subpath).subpath?;
+        Some(format!(
+            "{repository}#{commit}&{}",
+            subpath_fragment(&subpath)
+        ))
     };
     let respelled = respelled();
     if respelled.is_none() && !peers.contains('#') {
@@ -237,7 +242,18 @@ fn respell_dep_paths(raw: &mut RawPnpmLockfile, respell: impl Fn(&str) -> Option
 }
 
 pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<LockfileGraph, Error> {
-    let content = crate::read_lockfile(path)?;
+    parse_str(path, crate::read_lockfile(path)?, options)
+}
+
+/// Parse `content`, which `path` names in errors.
+pub(crate) fn parse_str(
+    path: &Path,
+    content: String,
+    options: ParseOptions,
+) -> Result<LockfileGraph, Error> {
+    if !super::env::has_main_document(&content) {
+        return Err(Error::NotFound(path.to_path_buf()));
+    }
     // Parse the project document alone when pnpm 11+'s env document leads
     // the file, so the subset fast path still applies. A failure falls
     // back to the whole file so a diagnostic's span points into it.
@@ -257,7 +273,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     // valid YAML that yields zero importers, which would otherwise
     // link nothing and exit 0.
     match lockfile_version_major(&raw.lockfile_version) {
-        Some(major) if major >= MIN_LOCKFILE_VERSION => {}
+        Some(LOCKFILE_MAJOR) => {}
         _ => {
             return Err(Error::UnsupportedPnpmLockfileVersion {
                 path: path.to_path_buf(),
@@ -311,6 +327,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     let mut local_snapshot_keys: BTreeMap<String, String> = BTreeMap::new();
     let mut all_local_snapshot_keys: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut workspace_extra_fields = BTreeMap::new();
     let mut skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>> =
         BTreeMap::new();
     // pnpm v9 encodes npm-aliases implicitly: the importer key is
@@ -328,28 +345,28 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     // (`node: {specifier: runtime:^24.4.0, version: runtime:24.4.1}`).
     // Those are not packages — route them into `graph.runtimes`
     // instead of `DirectDep`s so the resolver/linker never tries to
-    // fetch `node` from the npm registry. Map: runtime name →
-    // (specifier, exact version, came from devDependencies). First
-    // importer to declare a runtime wins (pnpm only writes it on the
-    // importer whose manifest declares devEngines — the root).
-    let mut runtime_imports: BTreeMap<String, (String, String, bool)> = BTreeMap::new();
-    let mut record_runtime = |name: &str, info: &RawDepSpec, dep_type: DepType| -> bool {
-        let Some(version) = info.version.strip_prefix("runtime:") else {
-            return false;
+    // fetch `node` from the npm registry. The artifacts are filled in
+    // from the packages section below.
+    let mut runtimes: BTreeMap<String, BTreeMap<String, RuntimePin>> = BTreeMap::new();
+    let mut record_runtime =
+        |importer: &str, name: &str, info: &RawDepSpec, dep_type: DepType| -> bool {
+            let Some(version) = info.version.strip_prefix("runtime:") else {
+                return false;
+            };
+            let specifier = info
+                .specifier
+                .strip_prefix("runtime:")
+                .unwrap_or(&info.specifier);
+            let pin = RuntimePin {
+                specifier: specifier.to_string(),
+                version: version.to_string(),
+                dev: matches!(dep_type, DepType::Dev),
+                ..Default::default()
+            };
+            let own = runtimes.entry(importer.to_string()).or_default();
+            own.insert(name.to_string(), pin);
+            true
         };
-        let specifier = info
-            .specifier
-            .strip_prefix("runtime:")
-            .unwrap_or(&info.specifier);
-        runtime_imports.entry(name.to_string()).or_insert_with(|| {
-            (
-                specifier.to_string(),
-                version.to_string(),
-                matches!(dep_type, DepType::Dev),
-            )
-        });
-        true
-    };
 
     let mut push_direct = |deps: &mut Vec<DirectDep>,
                            alias_remaps: &mut Vec<(String, String, String, String)>,
@@ -487,7 +504,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 ));
                 alias_dep_path
             } else {
-                version_to_dep_path(name, &info.version)
+                // Nub through 0.11.5 kept the name of a dependency aliased to
+                // itself (`version: foo@1.0.0`), which pnpm leaves out.
+                version_to_dep_path(name, dep_path_tail(&info.version, name))
             };
             deps.push(DirectDep {
                 name: name.to_string(),
@@ -525,7 +544,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
 
         if let Some(ref d) = importer.dependencies {
             for (name, info) in d {
-                if record_runtime(name, info, DepType::Production) {
+                if record_runtime(importer_path, name, info, DepType::Production) {
                     continue;
                 }
                 push_direct(
@@ -540,7 +559,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         }
         if let Some(ref d) = importer.dev_dependencies {
             for (name, info) in d {
-                if record_runtime(name, info, DepType::Dev) {
+                if record_runtime(importer_path, name, info, DepType::Dev) {
                     continue;
                 }
                 push_direct(
@@ -555,7 +574,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         }
         if let Some(ref d) = importer.optional_dependencies {
             for (name, info) in d {
-                if record_runtime(name, info, DepType::Optional) {
+                if record_runtime(importer_path, name, info, DepType::Optional) {
                     continue;
                 }
                 push_direct(
@@ -577,6 +596,19 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 map.insert(name.clone(), info.specifier.clone());
             }
             skipped_optional_dependencies.insert(importer_path.to_string(), map);
+        }
+
+        let fields = [
+            (DEPENDENCIES_META, &importer.dependencies_meta),
+            (LINK_DIRECTORY, &importer.link_directory),
+            (PUBLISH_DIRECTORY, &importer.publish_directory),
+        ];
+        let fields: BTreeMap<_, _> = fields
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
+            .collect();
+        if !fields.is_empty() {
+            workspace_extra_fields.insert(importer_path.to_string(), fields);
         }
 
         importers.insert(importer_path.to_string(), deps);
@@ -701,6 +733,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             // survives `filter_graph` on this host; peers decide what the
             // linker places beside it.
             if let Some(pkg_info) = pkg_info {
+                local_pkg.alias_of = pkg_info.alias_of.clone();
                 local_pkg.os = pkg_info.os.iter().cloned().collect();
                 local_pkg.cpu = pkg_info.cpu.iter().cloned().collect();
                 local_pkg.libc = pkg_info.libc.iter().cloned().collect();
@@ -854,26 +887,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             .and_then(|p| p.resolution.as_ref())
             .is_some_and(|r| r.git_hosted);
 
-        // pnpm writes `version: <semver>` alongside non-registry entries
-        // whose dep-path key is a URL. Prefer that over the URL itself
-        // when the dep-path version isn't a real semver — the install
-        // path uses `pkg.version` for the store-content cross-check,
-        // and comparing a URL to the tarball's declared `2.4.1` would
-        // fail every github override'd package.
-        //
-        // Gated on `tarball_url.is_some()` so the swap only applies to
-        // the remote-tarball case (where the URL is recoverable from
-        // `resolution.tarball` at write time). `git+`/`git://` /
-        // `.git#sha` transitive entries resolve through
-        // `resolution: {type: git, commit, repo}` and keep the URL as
-        // their version so install can fetch the git source.
         let version_is_http_url = version.starts_with("http://") || version.starts_with("https://");
         let dep_path_git_commit = git_commit_from_dep_path_version(&version).map(str::to_string);
-        let version = if version_is_http_url && tarball_url.is_some() {
-            pkg_info.and_then(|p| p.version.clone()).unwrap_or(version)
-        } else {
-            version
-        };
 
         let snapshot = raw.snapshots.get(&dep_path);
         let mut optional_dependencies = snapshot
@@ -944,7 +959,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         // — ordinary pnpm lockfiles never carry it, so this stays
         // `None` on pnpm-authored input and round-trips the resolver-
         // emitted value for aliased packages.
-        let alias_of = pkg_info.and_then(|p| p.alias_of.clone());
+        let alias_of = pkg_info
+            .and_then(|p| p.alias_of.clone())
+            .filter(|real| *real != name);
 
         // Reclassify transitive URL-keyed entries — github forks,
         // pkg.pr.new, `file:` targets — so they round-trip with the
@@ -970,6 +987,18 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             Some(LocalSource::RemoteTarball(_)) if !version_is_http_url => None,
             other => other,
         };
+        // The key of a package from outside the registry ends in where it comes
+        // from, and pnpm writes its version beside the resolution. The install
+        // checks that version against the package's own manifest, where a URL
+        // would fail. A directory has none.
+        let recorded = pkg_info.and_then(|p| p.version.clone());
+        let version = match &local_source {
+            None | Some(LocalSource::RemoteTarball(_)) => {
+                recorded.filter(|_| version_is_http_url && tarball_url.is_some())
+            }
+            Some(_) => recorded.or_else(|| Some("0.0.0".to_string())),
+        }
+        .unwrap_or(version);
         if options.strict_store_integrity
             && integrity.is_none()
             && resolution_requires_integrity(
@@ -1013,6 +1042,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 force_tarball_url: false,
                 alias_of,
                 yarn_checksum: None,
+                bun_git_tag: None,
                 engines,
                 bin,
                 // pnpm's `snapshots:` only records resolved pins, so
@@ -1145,16 +1175,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         };
         // Record the key actually cloned from — `peerless_alias_target`
         // may resolve to a peerless variant rather than `real_dep_path`.
-        // A `file:`-keyed target reaches this branch too (pnpm writes
-        // `version: <real>@file:<path>` for a local dep consumed under
-        // another name, and the local-rename branch above only fires when
-        // that package is ALSO a local direct dep), so gate on
-        // `local_source` here rather than assuming the branch above caught
-        // every local: the writer keys locals by `pkg.name`, so a swept
-        // local canonical is not regenerable from the clone.
-        if real_pkg.local_source.is_none() {
-            alias_clone_sources.insert(real_pkg.dep_path.clone());
-        }
+        alias_clone_sources.insert(real_pkg.dep_path.clone());
         let mut aliased = real_pkg.clone();
         aliased.name = alias_name;
         aliased.dep_path = alias_dep_path.clone();
@@ -1226,6 +1247,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             continue;
         };
         let final_key = format!("{source_key}{}", &key[peerless(&key).len()..]);
+        if alias_clone_sources.remove(&key) {
+            alias_clone_sources.insert(final_key.clone());
+        }
         pkg.dep_path = final_key.clone();
         for dep in importers.values_mut().flatten() {
             if dep.dep_path == key {
@@ -1292,11 +1316,6 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     // are scanned even though the parse loop already folds
     // `optional_dependencies` into `dependencies`: a missed edge would
     // drop a live entry, so the scan errs toward keeping.
-    //
-    // Local (`file:`) targets never enter `alias_clone_sources` (see the
-    // `local_source` gate at the insert), so their canonical entry always
-    // survives — the writer keys locals by `pkg.name`, not `alias_of`, and
-    // could not regenerate one from the clone.
     if !alias_clone_sources.is_empty() {
         let mut referenced: BTreeSet<String> = BTreeSet::new();
         for deps in importers.values() {
@@ -1326,8 +1345,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     // and graph hasher look them up under the FS-safe hashed form
     // (`request@url+<hash>` / `request@git+<hash>`) — the same form
     // `push_direct` already uses for *direct* git/tarball deps. Two
-    // independent rewrites are needed, and both run whenever a git/tarball
-    // dep is present (not only when a peer suffix exists):
+    // independent rewrites are needed, and both run whenever a package from
+    // outside the registry is present (not only when a peer suffix exists):
     //
     //   1. Package keys. A *transitive* git/tarball package keyed by URL
     //      (`<pkg>@https://codeload.…/<sha>`) has its own virtual-store
@@ -1344,6 +1363,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     //      warm path (and emitting a churned lockfile).
     let spec_peer_to_hashed = |head: &str| -> Option<String> {
         let (name, value) = parse_dep_path(head)?;
+        if value.starts_with("file:") {
+            return Some(LocalSource::parse(&value, Path::new(""))?.dep_path(&name));
+        }
         crate::shared_local_dep_path(&name, &value)
     };
     // Canonicalize a git/remote-tarball package's own `name@<url>` head to
@@ -1373,21 +1395,26 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     let has_local_source = packages.values().any(|p| {
         matches!(
             p.local_source,
-            Some(LocalSource::Git(_) | LocalSource::RemoteTarball(_))
+            Some(
+                LocalSource::Git(_)
+                    | LocalSource::RemoteTarball(_)
+                    | LocalSource::Directory(_)
+                    | LocalSource::Tarball(_)
+            )
         )
     });
     if has_local_source {
-        // An importer's edge to an aliased package still has the URL key
-        // `push_direct` gave it, which only that package's own rename knows.
-        let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+        // The importer edge to a renamed one (`dep: real@https://…`) still has the
+        // spelled key; every other importer edge was hashed when it was read.
+        let mut heads: BTreeMap<String, String> = BTreeMap::new();
         let rekeyed: BTreeMap<String, LockedPackage> = std::mem::take(&mut packages)
             .into_iter()
             .map(|(key, mut pkg)| {
-                let head = canonical_local_head(&key, &pkg).unwrap_or_else(|| key.clone());
+                let head = match canonical_local_head(&key, &pkg) {
+                    Some(head) => heads.entry(key).or_insert(head).clone(),
+                    None => key,
+                };
                 let new_key = rewrite_peer_suffix(&head, &spec_peer_to_hashed);
-                if head != key {
-                    renamed.insert(key, new_key.clone());
-                }
                 pkg.dep_path = new_key.clone();
                 pkg.dependencies = pkg
                     .dependencies
@@ -1405,10 +1432,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         packages = rekeyed;
         for deps in importers.values_mut() {
             for dep in deps {
-                dep.dep_path = renamed
-                    .get(&dep.dep_path)
-                    .cloned()
-                    .unwrap_or_else(|| rewrite_peer_suffix(&dep.dep_path, &spec_peer_to_hashed));
+                let head = heads.get(&dep.dep_path).unwrap_or(&dep.dep_path);
+                dep.dep_path = rewrite_peer_suffix(head, &spec_peer_to_hashed);
             }
         }
     }
@@ -1462,6 +1487,10 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         .map(|s| crate::LockfileSettings {
             auto_install_peers: s.auto_install_peers.unwrap_or(true),
             exclude_links_from_lockfile: s.exclude_links_from_lockfile.unwrap_or(false),
+            dedupe_peers: s.dedupe_peers.unwrap_or(false),
+            peers_suffix_max_length: s.peers_suffix_max_length.unwrap_or(1000),
+            inject_workspace_packages: s.inject_workspace_packages.unwrap_or(false),
+            resolution: s.resolution(),
             lockfile_include_tarball_url: s.lockfile_include_tarball_url.unwrap_or(false),
         })
         .unwrap_or_default();
@@ -1517,40 +1546,29 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         }
     }
 
-    // Lift the synthetic runtime importer deps recorded above into
-    // typed pins, pulling the per-platform artifact list out of the
-    // matching `<name>@runtime:<version>` packages entry. A missing or
+    // Pull each pin's per-platform artifact list out of the matching
+    // `<name>@runtime:<version>` packages entry. A missing or
     // variant-less packages entry still yields a pin (version intent
     // survives); installs on platforms not covered by the variant list
     // re-resolve against live SHASUMS.
-    let mut runtimes = BTreeMap::new();
-    for (name, (specifier, version, dev)) in runtime_imports {
-        let pkg_info = raw.packages.get(&format!("{name}@runtime:{version}"));
-        let variants = pkg_info
+    for (name, pin) in runtimes.values_mut().flatten() {
+        let pkg_info = raw.packages.get(&format!("{name}@runtime:{}", pin.version));
+        pin.has_bin = pkg_info.is_none_or(|p| p.has_bin);
+        pin.variants = pkg_info
             .and_then(|p| p.resolution.as_ref())
             .and_then(|r| r.variants.as_ref())
             .map(|vs| {
                 vs.iter()
-                    .map(|v| convert_runtime_variant(&name, v))
+                    .map(|v| convert_runtime_variant(name, v))
                     .collect()
             })
             .unwrap_or_default();
-        let has_bin = pkg_info.map(|p| p.has_bin).unwrap_or(true);
-        runtimes.insert(
-            name,
-            RuntimePin {
-                specifier,
-                version,
-                dev,
-                has_bin,
-                variants,
-            },
-        );
     }
 
-    Ok(LockfileGraph {
+    let mut graph = LockfileGraph {
         importers,
         packages,
+        unlinked_members: BTreeSet::new(),
         settings,
         overrides: raw.overrides.unwrap_or_default(),
         package_extensions_checksum: raw.package_extensions_checksum,
@@ -1564,13 +1582,18 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         skipped_optional_dependencies,
         catalogs,
         bun_config_version: None,
+        bun_lockfile_version: None,
         patched_dependencies,
         patched_dependency_hashes,
-        trusted_dependencies: Vec::new(),
+        trusted_dependencies: None,
         runtimes,
         extra_fields: BTreeMap::new(),
-        workspace_extra_fields: BTreeMap::new(),
-    })
+        workspace_extra_fields,
+        required_peers: BTreeMap::new(),
+    };
+    let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    super::excluded_links::restore(&mut graph, lockfile_dir, options.plain_ranges);
+    Ok(graph)
 }
 
 fn tarball_url_needs_preserve(url: &str) -> bool {

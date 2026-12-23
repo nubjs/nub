@@ -1,5 +1,5 @@
 use super::bin_linking::{
-    LinkAllBinsInput, ManagedBinLinks, link_all_bins, remove_managed_bin_links,
+    LinkAllBinsInput, ManagedBinLinks, link_all_bins, packages_in, remove_managed_bin_links,
     remove_unclaimed_preserved_bin_links,
 };
 use super::dep_selection::DepSelection;
@@ -11,7 +11,7 @@ use super::side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, forget_unbuilt, side_effects_cache_root,
 };
 use super::summary::{print_direct_dependency_summary, should_print_human_install_summary};
-use super::sweep::sweep_orphaned_aube_entries;
+use super::sweep::{linked_entries, sweep_orphaned_aube_entries};
 use super::workspace::importer_project_dir;
 use super::{InstallPhaseTimings, delta, gvs, unreviewed_builds};
 use crate::state;
@@ -71,6 +71,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) side_effects_cache_readonly_setting: bool,
     pub(super) strict_dep_builds_setting: bool,
     pub(super) scripts: crate::commands::LifecycleScripts,
+    pub(super) source_scripts: bool,
+    pub(super) links_to_build: bool,
     pub(super) skip_root_lifecycle: bool,
     /// The lockfile read was npm's, so a `file:` directory link carries
     /// npm's link build pass ([`run_link_lifecycle_scripts`]).
@@ -80,6 +82,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) workspace_selection: Option<std::collections::BTreeSet<String>>,
     /// See [`crate::state::InstallState::local_drift_accepted`].
     pub(super) local_drift_accepted: bool,
+    /// See [`crate::state::InstallState::optional_engines`].
+    pub(super) optional_engines: Option<BTreeMap<String, bool>>,
     /// See [`crate::state::InstallState::advisory_vetting_owed`].
     pub(super) advisory_vetting_owed: bool,
     pub(super) dep_selection: DepSelection,
@@ -285,10 +289,13 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
         scripts,
+        source_scripts,
+        links_to_build,
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
         local_drift_accepted,
+        optional_engines,
         advisory_vetting_owed,
         dep_selection,
         cli_flags,
@@ -412,6 +419,28 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_linked_importers(cwd, &graph_for_link.importers.keys().cloned().collect())
             .into_diagnostic()
             .wrap_err("failed to record the linked importers")?;
+        let default_trust = aube_settings::resolved::default_trust(settings_ctx);
+        let mut build_keys = super::BuildKeys::new(
+            graph_for_link,
+            build_policy,
+            default_trust,
+            default_trust_floor,
+            node_version,
+            source_scripts,
+        );
+        let earlier = state::read_build_keys(cwd);
+        // `rebuild` goes by the install before it, not by this relink. One by an
+        // older version recorded no trust, so none is assumed.
+        if links_to_build {
+            let trusted = earlier.as_ref().map(|keys| keys.trusted.clone());
+            build_keys.trusted = trusted.unwrap_or_default();
+        }
+        if let Some(earlier) = earlier {
+            build_keys = build_keys.keeping(earlier, graph_for_link);
+        }
+        state::write_build_keys(cwd, &build_keys)
+            .into_diagnostic()
+            .wrap_err("failed to record the packages linked to be built")?;
     }
 
     // 7a. Dependency lifecycle scripts (allowBuilds).
@@ -468,7 +497,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 .as_ref()
                 .map_or(BuildCandidates::All, BuildCandidates::Changed),
             Some(tree_change.began()),
-            None,
         )
         .await?;
         // An allowed build the phase could not attempt leaves the tree
@@ -606,7 +634,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             virtual_store_dir_max_length,
             placements_ref,
             None,
-            None,
         )?
     } else {
         super::lifecycle::UnreviewedScan::default()
@@ -639,9 +666,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // next install's delta passes, which would then skip linking and
     // building what this one never touched.
     let records_tree = describes_tree && !virtual_store_only && !dep_selection.is_filtered();
+    let scoped = workspace_selection.is_some();
     if records_tree {
         let phase_start = std::time::Instant::now();
-        let scoped = workspace_selection.is_some();
         // Fingerprint every package in the final graph so the next
         // install can diff and skip unchanged entries. Missing or
         // stale fingerprints fall back to a full install on the
@@ -828,6 +855,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 advisory_vetting_owed,
                 workspace_selection,
                 local_drift_accepted,
+                optional_engines,
             },
         )
         .into_diagnostic()
@@ -845,7 +873,8 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     //     `--prod` / `--dev` / `--no-optional` / `--filter` install
     //     doesn't treat the deps it skipped this run as orphans —
     //     a subsequent full install would otherwise have to re-fetch
-    //     them. Runs best-effort: I/O errors are logged and swallowed
+    //     them. The links of a project that a `--filter` install left as
+    //     it was count too. Runs best-effort: I/O errors are logged and swallowed
     //     so a partial sweep never fails an install that otherwise
     //     succeeded.
     let modules_cache_max_age_minutes =
@@ -857,6 +886,14 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             graph,
             virtual_store_dir_max_length,
             std::time::Duration::from_secs(modules_cache_max_age_minutes.saturating_mul(60)),
+            || {
+                let projects = graph.importers.keys().filter(|_| scoped);
+                let links = projects.flat_map(|importer| {
+                    let dir = importer_project_dir(cwd, importer).join(modules_dir_name);
+                    packages_in(&dir).into_iter().map(|(_, link)| link)
+                });
+                linked_entries(aube_dir, links.collect())
+            },
         );
         if removed > 0 {
             tracing::debug!("modulesCacheMaxAge: swept {removed} orphaned .aube entry/entries");
@@ -1095,6 +1132,7 @@ mod tests {
                 advisory_vetting_owed: false,
                 workspace_selection: None,
                 local_drift_accepted: false,
+                optional_engines: Some(BTreeMap::new()),
             },
         )
         .expect("state should write");

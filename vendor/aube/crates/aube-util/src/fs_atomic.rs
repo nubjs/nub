@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -32,16 +31,10 @@ pub fn is_own_token(token: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('-'))
 }
 
+/// A free name beside `final_path`, without the final name in it: one near the
+/// file system's limit has no room for a suffix.
 pub fn sibling_tempdir(final_path: &Path) -> PathBuf {
-    let mut name: OsString = final_path
-        .file_name()
-        .map(OsString::from)
-        .unwrap_or_else(|| OsString::from("aube-tmp"));
-    name.push(format!(".tmp.{}", unique_token()));
-    match final_path.parent() {
-        Some(parent) => parent.join(name),
-        None => PathBuf::from(name),
-    }
+    final_path.with_file_name(format!(".tmp.{}", unique_token()))
 }
 
 /// `std::fs::rename`, retrying the errors Windows reports while another process
@@ -348,11 +341,13 @@ mod tests {
 
     #[test]
     fn sibling_tempdir_differs_per_call() {
-        let base = Path::new("/tmp/aube-fake-final");
-        let a = sibling_tempdir(base);
-        let b = sibling_tempdir(base);
+        let base = Path::new("/tmp").join("a".repeat(255));
+        let a = sibling_tempdir(&base);
+        let b = sibling_tempdir(&base);
         assert_ne!(a, b);
-        assert_eq!(a.parent(), b.parent());
+        assert_eq!(a.parent(), base.parent());
+        assert_eq!(b.parent(), base.parent());
+        assert!(a.file_name().unwrap().len() < 255);
     }
 
     /// Two containers on one cache volume share pids, so a pid in the token

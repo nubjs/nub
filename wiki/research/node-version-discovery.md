@@ -159,6 +159,26 @@ nub: this project's .nvmrc requests Node v22.15.0, but no
 
 The "you appear to use" line picks the manager with the most installed Nodes — a cheap heuristic with good results.
 
+### A Node this machine cannot start
+
+A Linux build of Node links a few system libraries, and a base image can lack one. The loader then ends the process before Node runs, so discovery treats such a version as not usable here.
+
+What nodejs.org's builds (and the unofficial musl ones) link beyond the C library, read with `readelf -d` from the first and last 18.x, 20.x, 22.x and 24.x and from every 25.x and 26.x up to 26.15.1:
+
+| Build | Libraries | In a stock base image |
+|---|---|---|
+| glibc, x64 and arm64, 18 to 24 | `libstdc++.so.6`, `libgcc_s.so.1` | Yes on Debian, Ubuntu, Rocky Linux and Amazon Linux |
+| glibc, x64 and arm64, 25.0.0 and later | the same and `libatomic.so.1` | `libatomic` is missing on all four |
+| musl, x64 | `libstdc++.so.6`, `libgcc_s.so.1` | Neither is in Alpine |
+| musl, arm64 | `libgcc_s.so.1` | Not in Alpine |
+
+None of them has a RUNPATH, so only the system's own search path counts. Two checks follow (`crates/nub-core/src/node/startup.rs`):
+
+- **Before a download, for a version Nub chooses.** With no pin, or a range pin, a release from 25.0.0 on is passed over when `dlopen("libatomic.so.1")` finds nothing. Asking the loader rather than looking for a file keeps `ld.so.conf`, `LD_LIBRARY_PATH` and each distribution's directories right without knowing them. The `Using` line names the newer release and what it lacks.
+- **On disk, for every version in the store.** The first run starts it once with `--version` and reads the loader's answer. That needs no list, so it covers any library, a C library that is too old, and a mirror's own builds. A start that worked is recorded beside the version, and later runs pay one file check.
+
+A version the user named (exact, major, `lts`, `latest`) is never swapped for another one. It is refused on the second check's evidence, with the package to install on this distribution, and the download stays in the store.
+
 ## 5. Semver resolution for `engines.node`
 
 A range pin (`">=22.15.0 <24"`) has no canonical answer. Strategy:
@@ -185,6 +205,21 @@ Key decisions:
 - **Never error on engines alone.** The `engines.node` field is advisory: if no installed Node satisfies, warn loudly and run with the active Node. The exception is Nub's own augmented-mode floor (Node 22.15+), a hard error with a different message.
 - **Multiple ranges (peer deps).** Out of scope — only the root `package.json` is read. Workspace package.jsons' `engines.node` are ignored; peer-dep range conjunction is npm's job.
 - **The `engines-strict` field in `.npmrc`.** Ignored. It is an npm-install concept and Nub's runtime path doesn't enforce it. Nub may warn on `engines-strict=true` + violation, but does not refuse to run.
+
+### How a range is read
+
+Every range naming a Node or package manager version is read by one type, `nub_core::tool_range::ToolRange`, over the port of npm's `semver` that installs use.
+
+So `>= 20 < 23`, `20 - 22`, `~> 20.11` and `>=20 ||` all mean what npm says they mean.
+
+- Comparators joined by commas (`>=22, <25`) are Cargo's grammar and npm rejects them. Nub accepts them, reads each as Cargo does, and writes npm's spelling back to `package.json`.
+- Picking a version follows npm's prerelease rule: a prerelease is picked only when the range names one of the same version. Checking the Node already active against `engines.node` admits any prerelease in the range, as npm and pnpm do, so `>=20` accepts a `27.0.0-nightly` build.
+- `devEngines.runtime` keeps the plain rule in both cases, as npm does.
+- Installs check a dependency's `engines.node` by the same rule, and an unreadable range is a mismatch.
+- An optional dependency that doesn't match is left out of `node_modules` without a warning and stays in the lockfile, as in npm and pnpm. A package something installed requires is kept, as in pnpm 11 and 12. Bun and Yarn 2 and later install either kind, so in their projects Nub does too. Yarn 1 leaves an optional one out unless `.yarnrc` sets `ignore-engines`; Nub doesn't read that option and installs it. The install records the ranges that kept a package out and runs again once the active Node meets one.
+- A pinned Node that still has to be downloaded answers for `engines` in an install too, not the one on `PATH`. When the pin is a range, nothing is checked until a Node that meets it is there.
+
+`tests/reference-answers/semver.json` records npm's answers for the ranges and versions the tests compare.
 
 ### Alias resolution
 
@@ -260,6 +295,7 @@ What this document settles: the pin-file priority order, the ordering of the dis
 - **A failing command stops a run, not the store commands.** Running code is what the field governs, so a non-zero exit refuses there rather than quietly substituting another binary. The verbs that manage Nub's own version store still list and install: they run no user code, and a machine whose toolchain cannot answer is exactly the machine on which one needs to install a Node.
 - **An explicit binary that is really Nub is refused, but a command is never handed one.** Nub's own `node` shim resolves a version by re-entering discovery, which reads the same setting again, so naming it would recurse until the process died — a hang with no output. A literal path to it is therefore refused outright. A `$(command)` instead runs with the shim directories removed from the `PATH` it sees, so asking a shell for `which node` answers with the first real Node: on a machine where the shim is installed, both honouring the answer and refusing it would be wrong, and the question is only ambiguous because Nub put its own impersonation in the way.
 - **Discovery layer ordering:** PATH match → known-layout scan → not-installed error. Default per-manager scan order: nvm → fnm → Volta → mise → asdf → n → nodenv → nvs → Homebrew.
+- **Where Nub chooses the version, it chooses one that starts here.** No pin and a range pin pass over a release whose system library is missing. A version the user named is kept, and refused with what to install. Shipping the library, or pointing `LD_LIBRARY_PATH` at a copy, was not taken: a child process started with an environment of its own would lose it.
 - **The `engines.node` field is advisory.** Active Node wins if it satisfies; otherwise highest installed satisfier; otherwise warn and run with active.
 - **Cache by pin-file hash + manager-root mtimes + PATH.** Disk cache in the XDG cache dir.
 - **Compat mode still discovers.** Discovery is CLI, not runtime.
@@ -278,3 +314,6 @@ Every revision to this document, with the date and what changed.
 - 2026-11-03 — A PATH `node` that is a version manager's shim is no longer cached by `(path, mtime)`: its version is read on every launch, and the flag caches key on the version too.
 - 2026-11-04 — Recorded how discovery bounds a `node` that leads back to Nub: probes run at the recursion bound and skip such a candidate, every Nub process counts itself into a 64-level bound, and launching a known real Node clears the count.
 - 2026-11-11 — `.nvmrc` and `.node-version` are read with `#` comments and blank lines dropped, as the conventions matrix describes for nvm. A file left with more than one line is not a pin.
+- 2026-12-21 — Ranges are read by npm's grammar everywhere, through one type; recorded the comma form and where a prerelease counts.
+- 2026-12-22 — Recorded that an install leaves out an optional dependency whose `engines.node` the active Node doesn't meet, and which Node answers before a pinned one is downloaded.
+- 2026-12-22 — Recorded which system libraries each Node build links, and how a version this machine cannot start is passed over or refused.

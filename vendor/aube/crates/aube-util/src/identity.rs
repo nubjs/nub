@@ -317,6 +317,11 @@ pub struct Embedder {
     /// Embedder-fixed pluggability (same shape as the other profile hooks); read
     /// through [`effective_cpu_cap`](crate::effective_cpu_cap).
     pub cpu_budget: Option<fn() -> Option<usize>>,
+    /// Runs the program behind `dlx`, `exec` and `node` to completion, in place of
+    /// `process_guard` in the `aube` crate. For an embedder that already ties the
+    /// programs it runs to itself and to the terminal.
+    pub run_child:
+        Option<fn(&mut std::process::Command) -> std::io::Result<std::process::ExitStatus>>,
     /// When `true`, the install progress UI uses the in-place single-line
     /// animated bar by default on an interactive, non-CI terminal; when
     /// `false` (aube's default), it stays append-only there unless
@@ -455,6 +460,7 @@ pub const AUBE: Embedder = Embedder {
     gvs_over_default_hoist: false,
     primer_ttl: None,
     cpu_budget: None,
+    run_child: None,
     // Append-only by default on a TTY; the animated renderer stays an
     // `AUBE_TTY_PROGRESS` opt-in for standalone aube, so default output is
     // unchanged.

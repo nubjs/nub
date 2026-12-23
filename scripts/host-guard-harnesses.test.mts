@@ -88,8 +88,10 @@ const UNSANDBOXED: Record<string, string> = {
   "tests/bench/windows-dispatch/run.sh": "its workflow points the user profile and the npm prefix at RUNNER_TEMP before the install, and run.sh refuses any other prefix",
   "tests/compile-native-islands/driver.mjs": "gives every nub it runs a scratch HOME and XDG dirs of its own",
   "tests/docker-smoke/docker-smoke.sh": "every install runs inside a container it starts",
+  "tests/docker-smoke/run.sh": "every install runs inside a container it starts",
   "tests/launcher/make-fixture.sh": "writes a fixture tree and a fake native under its destination; starts no tool",
   "tests/launcher/run-launcher-matrix.sh": "the markers are `nubx` in result labels; it runs the launcher against its own fixture tree",
+  "tests/lib/side-nodes.sh": "unpacks Node archives into the directory it is given, and runs only `node --version`",
   "tests/pnp/docker-matrix.sh": "every install runs inside a container it starts",
   "tests/registry/start.bash": "starts Verdaccio from tests/registry/node_modules with the repo's config and storage; its curl calls probe localhost",
   "tests/vm/tart-vm.sh": "its one marker is a curl in a probe script that runs inside the guest VM",
@@ -227,15 +229,17 @@ void test("sandboxUserEnv checks where its root resolves before it creates anyth
     const env = sandboxUserEnv(join(scratch, "missing", "root"), {});
     assert.equal(
       env.HOME,
-      join(realpathSync(scratch), "missing", "root", "home"),
+      join(realpathSync.native(scratch), "missing", "root", "home"),
       "a root under temp that does not exist yet is accepted, and the env names its physical path",
     );
     assert.ok(existsSync(env.HOME));
+    // Windows CI: TEMP is a short name (`RUNNER~1`) and a root resolved by its caller is not.
+    assert.equal(sandboxUserEnv(join(realpathSync.native(scratch), "missing", "root"), {}).HOME, env.HOME);
     assert.throws(() => sandboxUserEnv([scratch, "a", "..", "b"].join(sep), {}), /without \. or \.\. segments/);
 
     // The checkout stands in for a persistent location: a symlink to it reads as temp.
-    const repo = realpathSync(ROOT);
-    const tmp = realpathSync(tmpdir());
+    const repo = realpathSync.native(ROOT);
+    const tmp = realpathSync.native(tmpdir());
     if (process.platform !== "win32" && !repo.startsWith(tmp + sep)) {
       symlinkSync(repo, join(scratch, "out"));
       assert.throws(() => sandboxUserEnv(join(scratch, "out", "nub-host-guard-probe"), {}), /must be inside the temp dir/);

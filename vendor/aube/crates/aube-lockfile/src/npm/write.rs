@@ -354,10 +354,25 @@ pub fn write(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let text = render(path, graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Npm)
+}
+
+/// The text [`write`] puts in the file.
+pub(crate) fn render(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
     // Key packages by `name@version` (ignore peer-context suffix) so
     // lookups from parent deps resolve to one canonical entry even if
     // the graph has several contextualized variants.
-    let mut canonical = crate::build_canonical_map(graph);
+    // A link is no entry of that tree. A member that a package's peer reaches is
+    // in the graph as one, at the `name@version` its importers depend on.
+    let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
+    for pkg in graph.packages.values().filter(|pkg| !is_link(pkg)) {
+        canonical.entry(pkg.spec_key()).or_insert(pkg);
+    }
     // npm writes these as ordinary package entries with a `resolved:` of their
     // own, a `file:` tarball included, so they join the hoisted tree under
     // their dep path.
@@ -888,14 +903,12 @@ pub fn write(
         // `peerDependencies` only, so it is emitted there and nowhere else,
         // an optional one included. A name a package declares in both
         // sections keeps both.
-        let placed_peer = |n: &str| -> bool {
-            pkg.peer_dependencies.contains_key(n) && !pkg.declared_dependencies.contains_key(n)
-        };
         let optional_deps: BTreeMap<&str, &str> = pkg
             .optional_dependencies
             .iter()
             .filter(|(n, value)| {
-                !placed_peer(n) && canonical.contains_key(&super::child_canonical_key(n, value))
+                !pkg.is_peer_edge(n)
+                    && canonical.contains_key(&super::child_canonical_key(n, value))
             })
             .map(|(n, value)| {
                 // Prefer the declared range from the package's own
@@ -916,7 +929,7 @@ pub fn write(
             .iter()
             .filter(|(n, value)| {
                 !pkg.optional_dependencies.contains_key(*n)
-                    && !placed_peer(n)
+                    && !pkg.is_peer_edge(n)
                     && canonical.contains_key(&super::child_canonical_key(n, value))
             })
             .map(|(n, value)| {
@@ -1045,8 +1058,7 @@ pub fn write(
         serde_json::to_string_pretty(&doc).map_err(|e| Error::parse(path, e.to_string()))?;
     // npm writes a trailing newline; match it so diffs stay clean.
     body.push('\n');
-    crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Npm)?;
-    Ok(())
+    Ok(body)
 }
 
 /// Read npm's existing top-level install choices before replacing the file.
@@ -1060,7 +1072,7 @@ fn preferred_root_placements(
     let Ok(content) = crate::read_lockfile(path) else {
         return BTreeMap::new();
     };
-    let Ok(raw) = crate::parse_json::<RawNpmLockfile>(path, content) else {
+    let Ok(raw) = crate::parse_json::<RawNpmLockfile>(path, &content) else {
         return BTreeMap::new();
     };
     let mut preferred = BTreeMap::new();
@@ -1491,12 +1503,14 @@ fn non_link_roots(graph: &LockfileGraph, roots: &[DirectDep]) -> Vec<DirectDep> 
 /// Both are emitted out of band, as npm's `link: true` pair, so neither
 /// belongs in the hoisted `name@version` tree.
 fn is_npm_link(graph: &LockfileGraph, dep: &DirectDep) -> bool {
-    graph.packages.get(&dep.dep_path).is_some_and(|pkg| {
-        matches!(
-            pkg.local_source,
-            Some(LocalSource::Link(_) | LocalSource::Directory(_))
-        )
-    })
+    graph.packages.get(&dep.dep_path).is_some_and(is_link)
+}
+
+fn is_link(pkg: &LockedPackage) -> bool {
+    matches!(
+        pkg.local_source,
+        Some(LocalSource::Link(_) | LocalSource::Directory(_))
+    )
 }
 
 /// Where npm links each edge to the importer `target`, whose link records

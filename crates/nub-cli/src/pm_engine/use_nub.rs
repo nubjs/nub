@@ -37,7 +37,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use super::use_align::{self, AlignPlan, NUB_LEGACY_LOCKFILE, NUB_LOCKFILE};
+use super::use_align::{Alignment, NUB_LOCKFILE};
 
 /// Yaml/settings keys whose post-migration home is `.npmrc`, per the audit
 /// table. Spellings are the camelCase yaml forms; emission converts to the
@@ -629,62 +629,7 @@ pub(crate) fn apply_manifest_edits(
 
     write_nub_identity_fields(obj, exact_pin, range_version);
 
-    // workspaces: array vs object form.
-    let has_catalogs = m.catalog.is_some() || m.catalogs.is_some();
-    if m.packages.is_some() || has_catalogs {
-        let existing = obj.get("workspaces").cloned();
-        if let Some(prev) = &existing {
-            let prev_packages = match prev {
-                Value::Array(_) => Some(prev.clone()),
-                Value::Object(o) => o.get("packages").cloned(),
-                _ => None,
-            };
-            if let (Some(prev_p), Some(new_p)) = (&prev_packages, &m.packages)
-                && prev_p != new_p
-            {
-                notes.push(
-                    "workspaces: pnpm-workspace.yaml packages replaced a differing \
-                     package.json#workspaces value (the yaml was authoritative under pnpm)"
-                        .into(),
-                );
-            }
-        }
-        let packages = m.packages.clone().or_else(|| {
-            existing.as_ref().and_then(|prev| match prev {
-                Value::Array(_) => Some(prev.clone()),
-                Value::Object(o) => o.get("packages").cloned(),
-                _ => None,
-            })
-        });
-        // An existing object form is the base, so the keys the yaml does not
-        // carry survive: a bun-style `catalog` the yaml lacks, yarn's
-        // `nohoist`. Only the keys the yaml supplies are replaced.
-        let mut ws = match existing {
-            Some(Value::Object(o)) => o,
-            _ => Map::new(),
-        };
-        if let Some(p) = packages {
-            ws.insert("packages".into(), p);
-        }
-        for (key, new) in [("catalog", &m.catalog), ("catalogs", &m.catalogs)] {
-            let Some(new) = new else { continue };
-            if ws.get(key).is_some_and(|prev| prev != new) {
-                notes.push(format!(
-                    "workspaces.{key}: pnpm-workspace.yaml value replaced a differing \
-                     package.json#workspaces.{key} value (the yaml was authoritative under pnpm)"
-                ));
-            }
-            ws.insert(key.into(), new.clone());
-        }
-        // Membership alone keeps the plain array form.
-        let value = if ws.keys().all(|key| key == "packages") {
-            ws.remove("packages")
-                .unwrap_or_else(|| Value::Array(vec![]))
-        } else {
-            Value::Object(ws)
-        };
-        obj.insert("workspaces".into(), value);
-    }
+    set_workspaces(obj, m, &mut notes);
 
     for (key, entries) in [
         ("overrides", &m.overrides),
@@ -715,6 +660,47 @@ pub(crate) fn apply_manifest_edits(
     }
     obj.remove("pnpm");
     notes
+}
+
+/// Write `m`'s projects and catalogs to `workspaces`: a plain array where only
+/// the projects are listed, else the object form.
+fn set_workspaces(obj: &mut Map<String, Value>, m: &YamlMigration, notes: &mut Vec<String>) {
+    let has_catalogs = m.catalog.is_some() || m.catalogs.is_some();
+    if m.packages.is_none() && !has_catalogs {
+        return;
+    }
+    // What is there is the base, so the keys the yaml does not carry survive: a
+    // bun-style `catalog` the yaml lacks, yarn's `nohoist`. Only the keys the yaml
+    // supplies are replaced.
+    let mut ws = take_workspaces(obj);
+    if let Some(packages) = &m.packages
+        && let Some(prev) = ws.insert("packages".into(), packages.clone())
+        && prev != *packages
+    {
+        notes.push(
+            "workspaces: pnpm-workspace.yaml packages replaced a differing \
+             package.json#workspaces value (the yaml was authoritative under pnpm)"
+                .into(),
+        );
+    }
+    for (key, new) in [("catalog", &m.catalog), ("catalogs", &m.catalogs)] {
+        let Some(new) = new else { continue };
+        if ws.get(key).is_some_and(|prev| prev != new) {
+            notes.push(format!(
+                "workspaces.{key}: pnpm-workspace.yaml value replaced a differing \
+                 package.json#workspaces.{key} value (the yaml was authoritative under pnpm)"
+            ));
+        }
+        ws.insert(key.into(), new.clone());
+    }
+    // Membership alone keeps the plain array form.
+    let value = if ws.keys().all(|key| key == "packages") {
+        ws.remove("packages")
+            .unwrap_or_else(|| Value::Array(vec![]))
+    } else {
+        Value::Object(ws)
+    };
+    obj.insert("workspaces".into(), value);
 }
 
 /// Normalized key set of an existing `.npmrc` body — used to skip (and name)
@@ -780,20 +766,210 @@ pub(crate) fn append_npmrc(
     Ok((appended, skipped))
 }
 
-/// Parse `<root>/pnpm-workspace.yaml` into a JSON object, when present.
-/// Non-mapping yaml (empty file, a bare scalar) reads as an empty mapping.
+/// The settings of `<root>/pnpm-workspace.yaml` as a JSON object, when present.
+/// An empty file reads as an empty mapping.
 pub(crate) fn read_workspace_yaml(root: &Path) -> Result<Option<Map<String, Value>>> {
     let path = root.join("pnpm-workspace.yaml");
     if !path.is_file() {
         return Ok(None);
     }
-    let content =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
-    let json = serde_json::to_value(yaml)
+    let settings =
+        aube_manifest::workspace::read_workspace_yaml(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let json = serde_json::to_value(settings)
         .map_err(|e| anyhow::anyhow!("converting {}: {e}", path.display()))?;
     Ok(Some(json.as_object().cloned().unwrap_or_default()))
+}
+
+/// `.yarnrc.yml`'s `catalog` and `catalogs`, to add to `into`. Only Yarn reads
+/// them there, so leaving Yarn moves them. `catalog` and `catalogs.default` name
+/// one catalog, and pnpm refuses a file with both: its entries go where `into`
+/// has it.
+fn yarnrc_catalogs(root: &Path, into: &Map<String, Value>) -> Map<String, Value> {
+    let mut catalogs = aube_manifest::workspace::YarnCatalogs::load(root).by_name();
+    let named = into.get("catalogs").and_then(|named| named.get("default"));
+    let mut out = Map::new();
+    if named.is_none()
+        && let Some(default) = catalogs.remove("default")
+    {
+        out.insert("catalog".into(), json!(default));
+    }
+    if !catalogs.is_empty() {
+        out.insert("catalogs".into(), json!(catalogs));
+    }
+    out
+}
+
+/// Add what `into` lacks from `from`, entry by entry.
+fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
+    for (key, value) in from {
+        match (into.get_mut(key), value) {
+            (None, _) => {
+                into.insert(key.clone(), value.clone());
+            }
+            (Some(Value::Object(into)), Value::Object(from)) => fill_in(into, from),
+            (Some(_), _) => {}
+        }
+    }
+}
+
+/// Add `.yarnrc.yml`'s catalogs to `workspaces` in `package.json`, where both Nub
+/// and Bun read them, and say whether there were any. [`remove_yarnrc_catalogs`]
+/// completes the move once the lockfile is converted: a switch that failed until
+/// then starts over from a `yarn.lock` that needs them.
+pub(crate) fn add_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Result<bool> {
+    if yarnrc_catalogs(root, &Map::new()).is_empty() {
+        return Ok(false);
+    }
+    nub_core::pm::resolve::edit_root_manifest(root, |manifest| {
+        // Bun stops reading the top-level ones once `workspaces` has any.
+        if to_bun {
+            nest_bun_catalogs(manifest);
+        }
+        let mut workspaces = take_workspaces(manifest);
+        let catalogs = yarnrc_catalogs(root, &workspaces);
+        fill_in(&mut workspaces, &catalogs);
+        manifest.insert("workspaces".into(), Value::Object(workspaces));
+    })?;
+    Ok(true)
+}
+
+/// Take the moved catalogs out of `.yarnrc.yml`, whose comments and other
+/// settings stay.
+pub(crate) fn remove_yarnrc_catalogs(root: &Path) -> Result<()> {
+    let path = root.join(".yarnrc.yml");
+    aube_manifest::workspace::edit_workspace_yaml(&path, |settings| {
+        settings.remove("catalog");
+        settings.remove("catalogs");
+        Ok(())
+    })
+    .map_err(|e| anyhow::anyhow!("editing {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Whether a project pattern names the workspace root, a project in any case.
+fn is_root(pattern: &Value) -> bool {
+    matches!(pattern.as_str(), Some("." | "./"))
+}
+
+/// What `pnpm-workspace.yaml` says about the workspace itself. npm, Yarn and Bun
+/// read that from `workspaces` in `package.json`, so a switch from pnpm moves it
+/// there: the projects, and to Bun the catalogs, which npm and Yarn don't read
+/// from that field.
+pub(crate) struct WorkspaceMove {
+    found: YamlMigration,
+    /// The keys of `found`.
+    moved: Vec<String>,
+    /// The other settings in the file, which only pnpm reads.
+    left: Vec<String>,
+}
+
+impl WorkspaceMove {
+    /// Only for a pnpm project: in any other the file is not read, and may be stale.
+    pub(crate) fn plan(root: &Path, target: &str) -> Result<Option<Self>> {
+        let Some(yaml) = read_workspace_yaml(root)? else {
+            return Ok(None);
+        };
+        let (mut found, mut moved, mut left) = (YamlMigration::default(), vec![], vec![]);
+        for (key, value) in yaml {
+            let slot = match (key.as_str(), &value) {
+                // The root alone is what a project without a list has.
+                ("packages", Value::Array(list)) if list.iter().all(is_root) => continue,
+                ("packages", Value::Array(_)) => &mut found.packages,
+                ("catalog", Value::Object(_)) if target == "bun" => &mut found.catalog,
+                ("catalogs", Value::Object(_)) if target == "bun" => &mut found.catalogs,
+                _ => {
+                    left.push(key);
+                    continue;
+                }
+            };
+            *slot = Some(value);
+            moved.push(key);
+        }
+        Ok(Some(Self { found, moved, left }))
+    }
+
+    /// Add it to `package.json`, before the lockfile is converted: the writers ask
+    /// the new package manager's files for the projects.
+    pub(crate) fn write_manifest(&self, root: &Path) -> Result<()> {
+        if self.moved.is_empty() {
+            return Ok(());
+        }
+        let mut notes = Vec::new();
+        nub_core::pm::resolve::edit_root_manifest(root, |manifest| {
+            set_workspaces(manifest, &self.found, &mut notes);
+        })?;
+        for note in notes {
+            println!("  note: {note}");
+        }
+        Ok(())
+    }
+
+    /// What Yarn 1 makes of the list that pnpm doesn't, once `package.json` has it.
+    pub(crate) fn yarn_1_warnings(&self, root: &Path) -> Result<Vec<String>> {
+        let mut warnings = Vec::new();
+        let Some(Value::Array(list)) = &self.found.packages else {
+            return Ok(warnings);
+        };
+        let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if manifest.extra.get("private") != Some(&Value::Bool(true)) {
+            warnings.push(
+                "Yarn 1 refuses a workspace whose root is not private; \
+                 add \"private\": true to package.json."
+                    .into(),
+            );
+        }
+        let projects = |list: &[String]| {
+            aube_workspace::packages_matching(root, list, Default::default())
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let list = list.iter().filter_map(Value::as_str).map(String::from);
+        let list: Vec<String> = list.collect();
+        let listed = projects(&list)?;
+        let more: Vec<_> = projects(&aube_workspace::yarn_1_patterns(&list))?
+            .iter()
+            .filter(|dir| !listed.contains(dir))
+            .map(|dir| super::use_align::shown(root, dir))
+            .collect();
+        if !more.is_empty() {
+            warnings.push(format!(
+                "Yarn 1 ignores workspace patterns that start with `!`, so it also takes \
+                 these folders for projects: {}. `yarn install` adds what they depend on \
+                 to yarn.lock.",
+                more.join(", ")
+            ));
+        }
+        Ok(warnings)
+    }
+
+    /// Take it out of `pnpm-workspace.yaml`, once nothing can fail any more.
+    pub(crate) fn clear_yaml(self, root: &Path, target: &str) -> Result<()> {
+        let path = root.join("pnpm-workspace.yaml");
+        if !self.moved.is_empty() {
+            println!(
+                "  pnpm-workspace.yaml: {} moved to package.json#workspaces",
+                self.moved.join(", ")
+            );
+        }
+        if self.left.is_empty() {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            println!("  pnpm-workspace.yaml: removed (nothing left in it)");
+            return Ok(());
+        }
+        aube_manifest::workspace::edit_workspace_yaml(&path, |settings| {
+            settings.retain(|key, _| {
+                key.as_str()
+                    .is_some_and(|key| self.left.iter().any(|it| it == key))
+            });
+            Ok(())
+        })
+        .map_err(|e| anyhow::anyhow!("editing {}: {e}", path.display()))?;
+        println!(
+            "  pnpm-workspace.yaml: kept, though {target} doesn't read {}",
+            self.left.join(", ")
+        );
+        Ok(())
+    }
 }
 
 /// Which config home wins when `package.json#pnpm.*` and `pnpm-workspace.yaml`
@@ -894,7 +1070,8 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     super::engine_brand_preflight();
 
     // ── plan everything before writing anything (refuse-early) ──────────
-    let plan = use_align::plan_alignment(root, "nub", false)?;
+    let alignment = Alignment::plan(root, "nub", false)?;
+    let from_bun = aube_util::engine_context().read_bun_config;
 
     let manifest_content = std::fs::read_to_string(root.join("package.json"))
         .with_context(|| format!("reading {}", root.join("package.json").display()))?;
@@ -924,16 +1101,10 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     // warning; nor does a fresh project or a pnpm→nub rename. (Bun's lockfile
     // shape is flat-ish, but it is NOT a hoisting PM for phantom-deps purposes —
     // exclude it here.)
-    let from_hoisting_pm = matches!(
-        &plan,
-        AlignPlan::Convert {
-            from_kind: aube_lockfile::LockfileKind::Npm
-                | aube_lockfile::LockfileKind::NpmShrinkwrap
-                | aube_lockfile::LockfileKind::Yarn
-                | aube_lockfile::LockfileKind::YarnBerry,
-            ..
-        }
-    );
+    let from_hoisting_pm = alignment.converts_from().is_some_and(|kind| {
+        use aube_lockfile::LockfileKind::{Npm, NpmShrinkwrap, Yarn, YarnBerry};
+        matches!(kind, Npm | NpmShrinkwrap | Yarn | YarnBerry)
+    });
     // ── writes ──────────────────────────────────────────────────────────
     // The devEngines range is based on the pinned version when one is named
     // (`nub@<v>`), else the running binary. The exact `packageManager` field is
@@ -947,7 +1118,9 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     // settings with no source left to migrate them from.
     let (appended, skipped) = append_npmrc(root, &migration.npmrc)?;
     let mut manifest_notes = Vec::new();
+    let mut nested = false;
     nub_core::pm::resolve::edit_root_manifest(root, |obj| {
+        nested = from_bun && nest_bun_catalogs(obj);
         manifest_notes = apply_manifest_edits(obj, &migration, exact_pin, range_version);
     })?;
 
@@ -962,6 +1135,9 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
         println!(
             "  package.json: workspaces (packages + catalogs) migrated from pnpm-workspace.yaml"
         );
+    }
+    if nested {
+        println!("  package.json: top-level catalogs moved into workspaces");
     }
     for (key, present) in [
         ("overrides", migration.overrides.is_some()),
@@ -982,51 +1158,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
         println!("  package.json: pnpm namespace removed (unread under nub identity)");
     }
 
-    // Lockfile alignment.
-    match plan {
-        AlignPlan::Fresh => {
-            println!("  no lockfile — the next install writes {NUB_LOCKFILE}");
-        }
-        AlignPlan::Keep { kept, remove } => {
-            let kept_name = kept.file_name().unwrap_or_default().to_string_lossy();
-            // The explicit graduation must leave the project on the current
-            // name: converge a kept LEGACY-named nub lockfile to `nub.lock`
-            // (byte-identical rename), rather than reporting "kept" and leaving
-            // the old filename for a later install to migrate.
-            if kept_name == NUB_LEGACY_LOCKFILE {
-                let to = root.join(NUB_LOCKFILE);
-                std::fs::rename(&kept, &to)
-                    .with_context(|| format!("renaming {kept_name} to {NUB_LOCKFILE}"))?;
-                println!("  {NUB_LOCKFILE}: renamed from {kept_name} (bytes unchanged)");
-            } else {
-                println!("  {kept_name}: kept (already nub's lockfile)");
-            }
-            remove_strays(&remove, &format!("{NUB_LOCKFILE} is authoritative"))?;
-        }
-        AlignPlan::Rename { from, remove } => {
-            let to = root.join(NUB_LOCKFILE);
-            std::fs::rename(&from, &to)
-                .with_context(|| format!("renaming {} to {NUB_LOCKFILE}", from.display()))?;
-            println!(
-                "  {NUB_LOCKFILE}: renamed from {} (bytes unchanged — still pnpm-v9 format)",
-                from.file_name().unwrap_or_default().to_string_lossy()
-            );
-            remove_strays(&remove, "migrated")?;
-        }
-        AlignPlan::Convert {
-            from,
-            from_kind,
-            remove,
-        } => {
-            let written = use_align::convert_lockfile(root, &from, from_kind, "nub")?;
-            println!(
-                "  {}: written (converted from {})",
-                written.file_name().unwrap_or_default().to_string_lossy(),
-                from.file_name().unwrap_or_default().to_string_lossy()
-            );
-            remove_strays(&remove, "migrated")?;
-        }
-    }
+    alignment.apply(root, "nub")?;
 
     // The yaml is ALWAYS deleted (the maintainer, 2026-06-10): every key has been
     // migrated, warn-dropped, or warn-tailed above — leaving the file would
@@ -1035,6 +1167,10 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
         std::fs::remove_file(root.join("pnpm-workspace.yaml"))
             .context("removing pnpm-workspace.yaml")?;
         println!("  pnpm-workspace.yaml: deleted (all keys migrated or named below)");
+    }
+    if add_yarnrc_catalogs_to_manifest(root, false)? {
+        remove_yarnrc_catalogs(root)?;
+        println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
     }
 
     for line in &appended {
@@ -1122,17 +1258,6 @@ fn warn_phantom_dependencies() {
     }
 }
 
-fn remove_strays(paths: &[std::path::PathBuf], why: &str) -> Result<()> {
-    for path in paths {
-        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
-        println!(
-            "  {}: removed ({why})",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        );
-    }
-    Ok(())
-}
-
 /// Fold the two manifest-root build-allowlist spellings into the single map
 /// pnpm reads, with an explicit `false` beating any allow — the same deny-wins
 /// rule the engine applies when one package is named by several sources.
@@ -1159,6 +1284,36 @@ fn merge_root_allow_maps(legacy: Option<&Value>, current: Option<&Value>) -> Opt
     out.map(Value::Object)
 }
 
+/// `workspaces` in its object form, leaving `null` in its place.
+fn take_workspaces(manifest: &mut Map<String, Value>) -> Map<String, Value> {
+    match manifest.get_mut("workspaces").map(Value::take) {
+        Some(Value::Object(workspaces)) => workspaces,
+        Some(packages @ Value::Array(_)) => Map::from_iter([("packages".into(), packages)]),
+        // The bare string form is one pattern.
+        Some(pattern @ Value::String(_)) => Map::from_iter([("packages".into(), json!([pattern]))]),
+        _ => Map::new(),
+    }
+}
+
+/// Move a bun workspace's top-level `catalog` and `catalogs` into `workspaces`,
+/// the one of the two places that Nub reads outside a bun project.
+pub(crate) fn nest_bun_catalogs(obj: &mut Map<String, Value>) -> bool {
+    let manifest = serde_json::from_value(Value::Object(obj.clone()));
+    let nested = manifest
+        .is_ok_and(|manifest: aube_manifest::PackageJson| manifest.top_level_catalogs().is_some());
+    if !nested {
+        return false;
+    }
+    let mut workspaces = take_workspaces(obj);
+    for key in ["catalog", "catalogs"] {
+        if let Some(value) = obj.remove(key) {
+            workspaces.insert(key.into(), value);
+        }
+    }
+    obj.insert("workspaces".into(), Value::Object(workspaces));
+    true
+}
+
 /// The yaml-regeneration half of `nub pm use pnpm` — the exact reverse of
 /// [`run_use_nub`]'s migration: collect the nub-mode homes out of
 /// `package.json` (`workspaces` membership + catalogs, top-level `overrides`
@@ -1168,7 +1323,8 @@ fn merge_root_allow_maps(legacy: Option<&Value>, current: Option<&Value>) -> Opt
 /// `allowBuilds`; the rest keep their spelling), merging into an existing yaml
 /// with package.json values
 /// winning — they were the live config under nub), and remove the migrated
-/// keys from `package.json`. Settings already in `.npmrc` stay there — pnpm
+/// keys from `package.json`. A Yarn project's catalogs come from
+/// `.yarnrc.yml`. Settings already in `.npmrc` stay there — pnpm
 /// reads them too. Returns the summary lines; empty when there was nothing
 /// to move (the idempotent rerun).
 pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
@@ -1213,7 +1369,8 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
     // policy rather than leaving it stranded at a name nothing reads.
     let audit_config = manifest.get("auditConfig").cloned();
 
-    if packages.is_none()
+    if yarnrc_catalogs(root, &Map::new()).is_empty()
+        && packages.is_none()
         && catalog.is_none()
         && catalogs.is_none()
         && overrides.is_none()
@@ -1235,16 +1392,42 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         ("allowBuilds", allow_builds),
         ("auditConfig", audit_config),
     ] {
-        if let Some(value) = value {
+        if let Some(mut value) = value {
+            // A denial or a catalog the manifest does not repeat has to outlast
+            // the switch.
+            if let ("allowBuilds" | "catalog" | "catalogs", Some(new), Some(Value::Object(held))) =
+                (key, value.as_object_mut(), yaml.get(key))
+            {
+                fill_in(new, held);
+            }
             yaml.insert(key.into(), value);
             moved.push(key);
         }
     }
+    let from_manifest = !moved.is_empty();
+    let yarn_catalogs = yarnrc_catalogs(root, &yaml);
+    fill_in(&mut yaml, &yarn_catalogs);
+    for key in ["catalog", "catalogs"] {
+        if yarn_catalogs.contains_key(key) && !moved.contains(&key) {
+            moved.push(key);
+        }
+    }
 
-    let yaml_path = root.join("pnpm-workspace.yaml");
-    let body = serde_yaml::to_string(&serde_json::Value::Object(yaml))
+    let changed = moved
+        .iter()
+        .map(|key| {
+            Ok((
+                serde_yaml::Value::from(*key),
+                aube_manifest::to_yaml_value(&yaml[*key])?,
+            ))
+        })
+        .collect::<Result<serde_yaml::Mapping, serde_yaml::Error>>()
         .context("serializing pnpm-workspace.yaml")?;
-    std::fs::write(&yaml_path, body).with_context(|| format!("writing {}", yaml_path.display()))?;
+    aube_manifest::workspace::edit_workspace_yaml(&root.join("pnpm-workspace.yaml"), |settings| {
+        settings.extend(changed);
+        Ok(())
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     nub_core::pm::resolve::edit_root_manifest(root, |obj| {
         // Only what moved leaves `workspaces`. A key the yaml did not take, such
@@ -1279,7 +1462,13 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         "pnpm-workspace.yaml: written ({})",
         moved.join(", ")
     )];
-    lines.push("package.json: migrated keys moved back into pnpm-workspace.yaml".into());
+    if from_manifest {
+        lines.push("package.json: migrated keys moved back into pnpm-workspace.yaml".into());
+    }
+    if !yarn_catalogs.is_empty() {
+        remove_yarnrc_catalogs(root)?;
+        lines.push(".yarnrc.yml: catalogs moved to pnpm-workspace.yaml".into());
+    }
     Ok(lines)
 }
 
@@ -1641,6 +1830,148 @@ mod tests {
     }
 
     #[test]
+    fn a_bun_workspaces_top_level_catalogs_move_into_workspaces() {
+        let catalog = json!({ "react": "^19.0.0" });
+        for (workspaces, nested) in [
+            (
+                json!(["a"]),
+                json!({ "packages": ["a"], "catalog": catalog }),
+            ),
+            (json!("a"), json!({ "packages": ["a"], "catalog": catalog })),
+            (
+                json!({ "packages": ["a"], "nohoist": ["b"] }),
+                json!({ "packages": ["a"], "nohoist": ["b"], "catalog": catalog }),
+            ),
+        ] {
+            let mut obj = src(json!({ "workspaces": workspaces, "catalog": catalog }));
+            assert!(nest_bun_catalogs(&mut obj));
+            assert_eq!(Value::Object(obj), json!({ "workspaces": nested }));
+        }
+        // Bun reads neither of these.
+        for ignored in [
+            json!({ "catalog": catalog }),
+            json!({ "workspaces": { "packages": [], "catalogs": {} }, "catalog": catalog }),
+        ] {
+            let mut obj = src(ignored.clone());
+            assert!(!nest_bun_catalogs(&mut obj));
+            assert_eq!(Value::Object(obj), ignored);
+        }
+    }
+
+    #[test]
+    fn leaving_pnpm_moves_the_workspace_into_package_json() {
+        let with = |rest: &str| format!("packages:\n  - 'packages/*'\n{rest}");
+        let (catalog, settings) = (
+            "catalog:\n  ms: ^2.0.0\n",
+            "# trusted\nonlyBuiltDependencies: [esbuild]\n",
+        );
+        let listed = json!(["packages/*"]);
+        for (target, yaml, before, after, left) in [
+            ("npm", with(""), Value::Null, listed.clone(), None),
+            (
+                "npm",
+                with(settings),
+                json!(["libs/*"]),
+                listed.clone(),
+                Some(settings),
+            ),
+            (
+                "yarn",
+                with(catalog),
+                Value::Null,
+                listed.clone(),
+                Some(catalog),
+            ),
+            (
+                "yarn",
+                with(""),
+                json!({"nohoist": ["**/ms"]}),
+                json!({"nohoist": ["**/ms"], "packages": listed}),
+                None,
+            ),
+            (
+                "bun",
+                with(catalog),
+                Value::Null,
+                json!({"packages": listed, "catalog": {"ms": "^2.0.0"}}),
+                None,
+            ),
+            // Neither names a project.
+            (
+                "bun",
+                settings.into(),
+                Value::Null,
+                Value::Null,
+                Some(settings),
+            ),
+            (
+                "npm",
+                "packages: ['.']\n".into(),
+                Value::Null,
+                Value::Null,
+                None,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (manifest, file) = ("package.json", "pnpm-workspace.yaml");
+            let mut package = json!({"name": "root"});
+            if !before.is_null() {
+                package["workspaces"] = before;
+            }
+            std::fs::write(dir.path().join(manifest), package.to_string()).unwrap();
+            std::fs::write(dir.path().join(file), &yaml).unwrap();
+            let workspace = WorkspaceMove::plan(dir.path(), target).unwrap().unwrap();
+            workspace.write_manifest(dir.path()).unwrap();
+            workspace.clear_yaml(dir.path(), target).unwrap();
+            let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+            let package: Value = serde_json::from_str(&read(manifest).unwrap()).unwrap();
+            assert_eq!(package["workspaces"], after, "{target}, {yaml}");
+            let kept = read(file);
+            assert_eq!(
+                kept.as_deref().map(str::trim),
+                left.map(str::trim),
+                "{target}, {yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn yarn_1_reads_the_moved_list_differently() {
+        for (list, private, expected) in [
+            (
+                "['packages/*', '!packages/fixture']",
+                true,
+                "packages/fixture",
+            ),
+            ("['packages/*', '!**/test/**']", true, ""),
+            ("['packages/*']", false, "\"private\": true"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let write = |name: &str, text: String| {
+                let path = dir.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write("package.json", json!({"private": private}).to_string());
+            write("pnpm-workspace.yaml", format!("packages: {list}\n"));
+            for name in ["app", "fixture"] {
+                write(&format!("packages/{name}/package.json"), "{}".into());
+            }
+            let workspace = WorkspaceMove::plan(dir.path(), "yarn").unwrap().unwrap();
+            let warnings = workspace.yarn_1_warnings(dir.path()).unwrap();
+            assert_eq!(
+                warnings.is_empty(),
+                expected.is_empty(),
+                "{list}: {warnings:?}"
+            );
+            assert!(
+                warnings.iter().all(|it| it.contains(expected)),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[test]
     fn regenerate_reverses_the_migration_into_a_fresh_yaml() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1683,6 +2014,124 @@ mod tests {
 
         // Idempotent rerun: nothing left to move.
         assert!(regenerate_workspace_yaml(dir.path()).unwrap().is_empty());
+    }
+
+    /// A setting already in the yaml is rewritten as it was, a number as a
+    /// number under the serde_json `arbitrary_precision` every build has.
+    #[test]
+    fn regenerate_keeps_a_numeric_setting_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            json!({ "name": "app", "workspaces": ["packages/*"] }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "minimumReleaseAge: 1440\n",
+        )
+        .unwrap();
+
+        regenerate_workspace_yaml(dir.path()).unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join("pnpm-workspace.yaml")).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(yaml["minimumReleaseAge"], 1440, "{text}");
+        assert_eq!(yaml["packages"][0], "packages/*", "{text}");
+    }
+
+    #[test]
+    fn regenerate_takes_the_catalogs_of_a_yarn_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        std::fs::write(file("package.json"), r#"{ "name": "app" }"#).unwrap();
+        let yarnrc = "# flat\nnodeLinker: node-modules\ncatalog:\n  react: ^18.0.0\n";
+        std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
+
+        let lines = regenerate_workspace_yaml(dir.path()).unwrap();
+        assert_eq!(
+            lines,
+            [
+                "pnpm-workspace.yaml: written (catalog)",
+                ".yarnrc.yml: catalogs moved to pnpm-workspace.yaml",
+            ]
+        );
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        assert_eq!(read("pnpm-workspace.yaml"), "catalog:\n  react: ^18.0.0\n");
+        assert_eq!(read(".yarnrc.yml"), "# flat\nnodeLinker: node-modules\n");
+        assert!(regenerate_workspace_yaml(dir.path()).unwrap().is_empty());
+    }
+
+    /// `catalog` and `catalogs.default` are one catalog, which pnpm refuses to
+    /// read from two places, and bun reads the top-level ones only while
+    /// `workspaces` has none.
+    #[test]
+    fn a_default_catalog_that_is_there_already_takes_in_yarns() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        let yarnrc = "catalog:\n  react: ^18.0.0\n  vue: ^2.0.0\n";
+
+        std::fs::write(file("package.json"), r#"{ "name": "app" }"#).unwrap();
+        std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
+        let named = "catalogs:\n  default:\n    vue: ^3.0.0\n";
+        std::fs::write(file("pnpm-workspace.yaml"), named).unwrap();
+        regenerate_workspace_yaml(dir.path()).unwrap();
+        assert_eq!(
+            read("pnpm-workspace.yaml"),
+            "catalogs:\n  default:\n    vue: ^3.0.0\n    react: ^18.0.0\n"
+        );
+
+        let manifest = json!({ "workspaces": ["a"], "catalog": { "vue": "^3.0.0" } });
+        std::fs::write(file("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
+        assert!(add_yarnrc_catalogs_to_manifest(dir.path(), true).unwrap());
+        let moved: Value = serde_json::from_str(&read("package.json")).unwrap();
+        let catalog = json!({ "vue": "^3.0.0", "react": "^18.0.0" });
+        assert_eq!(
+            moved,
+            json!({ "workspaces": { "packages": ["a"], "catalog": catalog } })
+        );
+    }
+
+    #[test]
+    fn regenerate_adds_to_a_yaml_that_includes_other_files() {
+        // What the yaml may hold depends on the pnpm a sibling test declared.
+        let _guard = crate::pm_engine::ENGINE_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        aube_util::update_engine_context(|c| c.declared_pnpm = None);
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let manifest = json!({
+            "workspaces": {
+                "catalog": { "vue": "^3.0.0" },
+                "catalogs": { "web": { "vue": "^3.0.0" } },
+            },
+            "overrides": { "a": "1.0.0" },
+            "allowScripts": { "b": true },
+        });
+        std::fs::write(file("package.json"), manifest.to_string()).unwrap();
+        let yaml = "# settings\ninclude:\n  ./versions.yaml: [catalog, catalogs.old]\npermissions:\n  c:\n    build: false\n";
+        std::fs::write(file("pnpm-workspace.yaml"), yaml).unwrap();
+        let versions =
+            "# versions\ncatalog:\n  react: ^18.0.0\ncatalogs:\n  old:\n    vue: ^2.0.0\n";
+        std::fs::write(file("versions.yaml"), versions).unwrap();
+
+        regenerate_workspace_yaml(dir.path()).unwrap();
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        assert_eq!(
+            read("pnpm-workspace.yaml"),
+            format!(
+                "{yaml}  b:\n    build: true\ncatalogs:\n  web:\n    vue: ^3.0.0\noverrides:\n  a: 1.0.0\n"
+            )
+        );
+        // The included file has the default catalog, so its new entry goes there.
+        let entry = "  react: ^18.0.0\n";
+        assert_eq!(
+            read("versions.yaml"),
+            versions.replace(entry, &format!("{entry}  vue: ^3.0.0\n"))
+        );
     }
 
     #[test]

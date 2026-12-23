@@ -249,47 +249,50 @@ pub(super) fn checkout_needs_build(
 /// Whether the install's build policy lets a git checkout be built.
 ///
 /// pnpm's `resolvePackageBuildPermission`. The policy is asked under the
-/// checkout's own manifest name, never the alias it is installed under,
-/// and under its source (`<name>@<url>#<commit>`, or the hosted archive
-/// URL) in place of a version. So only an exact source key, a
-/// `<name>@git+<repository>` key or allow-all approves it; a bare name
-/// cannot, since it would approve whatever bytes a repository serves. A
-/// deny skips the build and the checkout installs as it is. No rule at all
-/// fails the install, because an unbuilt checkout is usually a package
-/// with nothing in it to run.
+/// checkout's own manifest name and under its source
+/// (`<name>@<url>#<commit>`, or the hosted archive URL) in place of a
+/// version. So only an exact source key, a `<name>@git+<repository>` key or
+/// allow-all approves it; a bare name cannot, since it would approve
+/// whatever bytes a repository serves. A deny skips the build and the
+/// checkout installs as it is; it counts under `installed_as` too, the name
+/// the project gives the dependency, which pnpm never asks about and which
+/// approves nothing here. No rule at all fails the install, because an
+/// unbuilt checkout is usually a package with nothing in it to run.
 pub(super) fn checkout_build_allowed(
     policy: Option<&aube_scripts::BuildPolicy>,
     local: &aube_lockfile::LocalSource,
+    installed_as: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<bool> {
     let deny_all = aube_scripts::BuildPolicy::deny_all();
     let policy = policy.unwrap_or(&deny_all);
     let name = manifest.name.as_deref().unwrap_or("");
     let source = local.specifier();
-    let repository_key = local.git_repository_approval_key(name);
-    let decisions: Vec<_> = local
-        .source_approval_keys(name)
-        .iter()
-        .map(|key| {
+    let decided = |name: &str, decision: aube_scripts::AllowDecision| {
+        let repository_key = local.git_repository_approval_key(name);
+        local.source_approval_keys(name).iter().any(|key| {
             policy.decide_package_with_git_repository(
                 name,
                 &source,
                 Some(key),
                 repository_key.as_deref(),
-            )
+            ) == decision
         })
-        .collect();
-    if decisions.contains(&aube_scripts::AllowDecision::Deny) {
+    };
+    if [name, installed_as]
+        .iter()
+        .any(|name| decided(name, aube_scripts::AllowDecision::Deny))
+    {
         return Ok(false);
     }
-    if decisions.contains(&aube_scripts::AllowDecision::Allow) {
+    if decided(name, aube_scripts::AllowDecision::Allow) {
         return Ok(true);
     }
     let version = manifest.version.as_deref().unwrap_or("");
     let field = aube_manifest::allow_scripts_field_name();
-    // A source URL can carry `user:pass@` credentials; keep them out of the
-    // terminal and CI logs.
-    let key = format!("{name}@{}", aube_util::url::redact_url(&source));
+    let source_keys = local.source_approval_keys(name);
+    // The keys hold no login; a token in the URL's query stays out of CI logs.
+    let key = aube_util::url::redact_url(source_keys.first().unwrap_or(&source));
     let example = if field == aube_manifest::ROOT_ALLOW_SCRIPTS_KEY {
         format!(
             "Add the package to \"{field}\" in your project's package.json to allow it to run scripts. For example:\n\"{field}\": {{ \"{key}\": true }}"
@@ -322,14 +325,8 @@ const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 /// `ignoreScripts` for itself, so a checkout whose own `.npmrc` turns them
 /// off keeps its `prepare` off, as under pnpm, unless the command line said
 /// `--ignore-scripts=false` ([`LifecycleScripts::nested_flag`]).
-///
-/// `package_dir` is `clone_dir`, or the member of the workspace there that is
-/// being installed: the whole workspace is installed, as Yarn does, since the
-/// member's `workspace:` dependencies are in it, and the member's own scripts
-/// follow.
 pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
-    package_dir: &std::path::Path,
     spec: &str,
     scripts: LifecycleScripts,
     depth: u32,
@@ -366,7 +363,7 @@ pub(super) async fn run_git_dep_prepare(
     opts.cli_flags
         .push(("strictDepBuilds".to_string(), "false".to_string()));
     let spec = spec.to_string();
-    let (dir, package_dir) = (clone_dir.to_path_buf(), package_dir.to_path_buf());
+    let dir = clone_dir.to_path_buf();
     // The outer install waits for these scripts too, on another thread.
     let outer = aube_scripts::CurrentScope::capture();
     tokio::task::spawn_blocking(move || -> miette::Result<()> {
@@ -378,7 +375,7 @@ pub(super) async fn run_git_dep_prepare(
         runtime.block_on(outer.run(async move {
             run(opts).await?;
             // The checkout's own scripts, whatever project's script this run is in.
-            run_prepublish_scripts(scripts.inside_project_script(false), &dir, &package_dir).await
+            run_prepublish_scripts(scripts.inside_project_script(false), &dir).await
         }))
     })
     .await
@@ -481,26 +478,16 @@ fn yarn_spec_is_berry(spec: &str) -> Option<bool> {
     Some(!range.overlaps(&aube_semver::parse_range("<2.0.0-0").ok()?))
 }
 
-/// Run the `prepublish`/`prepack`/`publish` scripts the package declares,
-/// in that order, as pnpm does once its nested install is done. `dir` is the
-/// project that install ran in: it says which package manager is its own, and
-/// its commands are on `PATH` after the package's.
+/// Run the `prepublish`/`prepack`/`publish` scripts the checkout declares,
+/// in that order, as pnpm does once its nested install is done.
 async fn run_prepublish_scripts(
     scripts: LifecycleScripts,
     dir: &std::path::Path,
-    package_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    if !scripts.project_hooks() {
-        return Ok(());
-    }
-    let read_manifest = |dir: &std::path::Path| {
-        aube_manifest::PackageJson::from_path(&dir.join("package.json"))
-            .map_err(miette::Report::new)
-    };
-    let manifest = read_manifest(package_dir)?;
+    let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+        .map_err(miette::Report::new)?;
     let modules_dir_name = crate::commands::resolve_modules_dir_name_for_cwd(dir);
-    let own_bins = package_dir.join(&modules_dir_name).join(".bin");
-    let hooks = runs_pre_post_hooks(dir, &read_manifest(dir)?);
+    let hooks = runs_pre_post_hooks(dir, &manifest);
     for script in PREPUBLISH_SCRIPTS {
         if !has_script(&manifest, script) {
             continue;
@@ -515,18 +502,14 @@ async fn run_prepublish_scripts(
             vec![script.to_string()]
         };
         for stage in stages.iter().filter(|stage| has_script(&manifest, stage)) {
-            aube_scripts::run_script(
-                package_dir,
+            super::lifecycle::run_root_lifecycle_script(
+                scripts,
                 dir,
                 &modules_dir_name,
                 &manifest,
                 stage,
-                &manifest.scripts[stage],
-                &[&own_bins],
-                None,
             )
-            .await
-            .wrap_err_with(|| format!("{stage} script failed"))?;
+            .await?;
         }
     }
     Ok(())
@@ -722,12 +705,13 @@ mod tests {
                 .collect();
             let (policy, warnings) = aube_scripts::BuildPolicy::from_config(&map, &[], &[], false);
             assert!(warnings.is_empty(), "{warnings:?}");
-            checkout_build_allowed(Some(&policy), &local, &manifest)
+            checkout_build_allowed(Some(&policy), &local, "renamed", &manifest)
         };
 
         let exact = format!("demo@https://github.com/acme/demo.git#{SHA}");
         let pnpm_exact = format!("demo@git+https://github.com/acme/demo.git#{SHA}");
         let repository = "demo@git+https://github.com/acme/demo.git";
+        let renamed = format!("renamed@https://github.com/acme/demo.git#{SHA}");
         for key in [exact.as_str(), &pnpm_exact, repository] {
             assert!(decide(&[(key, true)]).unwrap(), "{key} approves the build");
         }
@@ -735,6 +719,8 @@ mod tests {
             &[("demo", false)][..],
             &[(repository, false)][..],
             &[("demo", false), (exact.as_str(), true)][..],
+            &[("renamed", false), (exact.as_str(), true)][..],
+            &[(renamed.as_str(), false), (exact.as_str(), true)][..],
         ] {
             assert!(!decide(rules).unwrap(), "{rules:?} denies the build");
         }
@@ -742,6 +728,7 @@ mod tests {
             checkout_build_allowed(
                 Some(&aube_scripts::BuildPolicy::allow_all()),
                 &local,
+                "renamed",
                 &manifest
             )
             .unwrap()
@@ -752,6 +739,7 @@ mod tests {
             &[("demo", true)][..],
             &[("demo@1.0.0", true)][..],
             &[("*", true)][..],
+            &[(renamed.as_str(), true)][..],
         ] {
             let err = decide(rules).unwrap_err();
             assert_eq!(

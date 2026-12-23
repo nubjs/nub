@@ -1428,6 +1428,189 @@ fn a_command_line_only_v8_flag_is_refused_by_naming_the_field_that_takes_it() {
     );
 }
 
+/// `nodeOptions` and `scriptShell` in a pnpm project's workspace yaml reach a
+/// member's scripts, above `.npmrc`; in any other project the file isn't read.
+/// What it leaves out pnpm 11 takes from the user's `config.yaml`, and pnpm 10
+/// from `.npmrc`. A shell given as a path starts at the workspace yaml, wherever
+/// the script runs.
+#[cfg(unix)]
+#[test]
+fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let member = root.join("packages/app");
+    std::fs::create_dir_all(&member).unwrap();
+    let shell = root.join("shell.sh");
+    std::fs::write(&shell, "#!/bin/sh\nSHELL_USED=custom exec /bin/sh \"$@\"\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let yaml = root.join("pnpm-workspace.yaml");
+    std::fs::write(
+        &yaml,
+        "packages: [packages/*]\nnodeOptions: --max-old-space-size=8192\nscriptShell: ./shell.sh\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".npmrc"), "node-options=--stack-size=1000\n").unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","scripts":{"show":"echo \"[$SHELL_USED] $NODE_OPTIONS\"","postinstall":"echo \"[$SHELL_USED]\" > installed"}}"#,
+    )
+    .unwrap();
+    let show_with = |fields: &str, script_shell: &str| {
+        std::fs::write(
+            root.join("package.json"),
+            format!(r#"{{"name":"root","version":"1.0.0"{fields}}}"#),
+        )
+        .unwrap();
+        let output = Command::new(nub_binary())
+            .current_dir(&member)
+            .args(["run", "show"])
+            .env("npm_config_script_shell", script_shell)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let show = |fields: &str| show_with(fields, "");
+
+    // The environment outranks the file, as it does for an install's scripts.
+    let shown = show_with(r#","packageManager":"pnpm@11.29.1""#, "/bin/sh");
+    assert!(shown.starts_with("[]"), "{shown}");
+
+    // The file alone makes it pnpm's, before a pin or a lockfile does.
+    for fields in [r#","packageManager":"pnpm@11.29.1""#, ""] {
+        let shown = show(fields);
+        assert!(shown.starts_with("[custom]"), "{fields}: {shown}");
+        assert!(shown.contains("--max-old-space-size=8192"), "{shown}");
+        assert!(!shown.contains("--stack-size"), "{shown}");
+    }
+
+    show(r#","packageManager":"pnpm@11.29.1""#);
+    let installed = Command::new(nub_binary())
+        .current_dir(root)
+        .args(["install", "--no-frozen-lockfile"])
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("home/config"))
+        .env("XDG_CACHE_HOME", root.join("home/cache"))
+        .env("XDG_DATA_HOME", root.join("home/data"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let ran = std::fs::read_to_string(member.join("installed")).unwrap();
+    assert_eq!(ran, "[custom]\n", "a member's own install script");
+    // Its lockfile would make every later project pnpm's.
+    std::fs::remove_file(root.join("pnpm-lock.yaml")).unwrap();
+
+    let shown = show(r#","packageManager":"npm@11.0.0","workspaces":["packages/*"]"#);
+    assert!(shown.starts_with("[]"), "{shown}");
+    assert!(!shown.contains("--max-old-space-size"), "{shown}");
+
+    std::fs::write(&yaml, "packages: [packages/*]\n").unwrap();
+    std::fs::write(
+        root.join(".npmrc"),
+        format!(
+            "node-options=--stack-size=1000\nscript-shell={}\n",
+            shell.display()
+        ),
+    )
+    .unwrap();
+    for (pin, read) in [("pnpm@10.34.10", true), ("pnpm@11.29.1", false)] {
+        let shown = show(&format!(r#","packageManager":"{pin}""#));
+        assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
+        assert_eq!(shown.contains("--stack-size=1000"), read, "{pin}: {shown}");
+    }
+
+    std::fs::remove_file(root.join(".npmrc")).unwrap();
+    std::fs::create_dir_all(root.join("config/pnpm")).unwrap();
+    let user = format!(
+        "nodeOptions: --stack-size=900\nscriptShell: {}\n",
+        shell.display()
+    );
+    std::fs::write(root.join("config/pnpm/config.yaml"), user).unwrap();
+    for (pin, read) in [
+        ("pnpm@11.29.1", true),
+        ("pnpm@10.34.10", false),
+        ("npm@11.0.0", false),
+    ] {
+        let shown = show(&format!(r#","packageManager":"{pin}""#));
+        assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
+        assert_eq!(shown.contains("--stack-size=900"), read, "{pin}: {shown}");
+    }
+    std::fs::write(&yaml, "packages: [packages/*]\nscriptShell: /bin/sh\n").unwrap();
+    let shown = show(r#","packageManager":"pnpm@11.29.1""#);
+    assert!(
+        shown.starts_with("[]"),
+        "the project's own file wins: {shown}"
+    );
+}
+
+/// A script gets the registry an install of its own project uses, so a file that
+/// belongs to pnpm counts only where pnpm reads it. `config get` names the same.
+#[test]
+fn a_script_gets_the_registry_its_package_manager_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let (config, app) = (temp.path().join("config"), temp.path().join("app"));
+    std::fs::create_dir_all(config.join("pnpm")).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        config.join("pnpm/auth.ini"),
+        "registry=https://auth-ini.test/\n",
+    )
+    .unwrap();
+    let registry = |manager: &str, yaml: &str| {
+        std::fs::write(
+            app.join("package.json"),
+            format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"{manager}","scripts":{{"show":"node -p process.env.npm_config_registry"}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(app.join("pnpm-workspace.yaml"), yaml).unwrap();
+        [&["run", "show"][..], &["config", "get", "registry"]].map(|args| {
+            let output = Command::new(nub_binary())
+                .current_dir(&app)
+                .args(args)
+                .env("HOME", temp.path())
+                .env("USERPROFILE", temp.path())
+                .env("XDG_CONFIG_HOME", &config)
+                .env_remove("npm_config_registry")
+                .env_remove("NPM_CONFIG_REGISTRY")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            stdout.lines().last().unwrap_or_default().to_string()
+        })
+    };
+
+    let (npm, yaml) = ("https://registry.npmjs.org/", "https://yaml.test/");
+    let (one, map) = (
+        "registry: https://yaml.test/\n",
+        "registries:\n  default: https://yaml.test/\n",
+    );
+    for (manager, text, expected) in [
+        ("npm@11.0.0", map, npm),
+        ("bun@1.5.0", map, npm),
+        ("nub@0.11.5", map, npm),
+        ("pnpm@10.34.10", map, yaml),
+        ("pnpm@10.34.10", one, npm),
+        ("pnpm@11.29.1", one, yaml),
+        ("pnpm@11.29.1", "{}\n", "https://auth-ini.test/"),
+    ] {
+        assert_eq!(registry(manager, text), [expected; 2], "{manager}: {text}");
+    }
+}
+
 /// npm/pnpm parity for the `node-options` npmrc field on `nub run`, plus the two
 /// places it is easy to get wrong. npm and pnpm ASSIGN `NODE_OPTIONS` from this
 /// field and destroy the ambient value; nub appends, so its own augmentation
@@ -1517,10 +1700,8 @@ fn npmrc_node_options_reach_nub_run_without_displacing_augmentation() {
 /// (vercel/next.js#96582). The `.cjs`-only case is the sharp one: nub's preload is
 /// also a `--require`, so before the chainer it was the entry that got dropped.
 ///
-/// Bare specifiers are the reason the chainer is written INSIDE the project: they
-/// resolve through that project's node_modules walk-up from the chainer's own
-/// directory, which is what Node does for a `--require` token and what nub cannot
-/// do itself (its resolver is additive-only and returns null for every bare name).
+/// Nub's own preload is reached through its token or through the launch file that takes
+/// the token's place, so the test asks the process whether it is there.
 #[test]
 fn preload_entries_collapse_to_one_token_per_flag_name() {
     for entries in [
@@ -1551,7 +1732,10 @@ fn preload_entries_collapse_to_one_token_per_flag_name() {
         let mut command = Command::new(nub_binary());
         command
             .current_dir(root)
-            .args(["-e", "process.stdout.write(process.env.NODE_OPTIONS ?? '')"])
+            .args([
+                "-e",
+                "process.stdout.write(`${process.versions.nub} ${process.env.NODE_OPTIONS}`)",
+            ])
             .stdin(Stdio::null());
         let output = command.output().unwrap();
         assert!(
@@ -1567,12 +1751,9 @@ fn preload_entries_collapse_to_one_token_per_flag_name() {
             "preload {entries} emitted {requires} --require and {imports} --import; \
              a repeated flag name is destroyed by NODE_OPTIONS re-parsers: {options}"
         );
-        // Windows emits `runtime\preload.cjs`; compare on a normalized copy so the
-        // assertion is about the TOKEN, not the platform's separator.
-        let normalized = options.replace('\\', "/");
         assert!(
-            normalized.contains("runtime/preload."),
-            "nub's own preload token must always be present for {entries}: {options}"
+            options.starts_with(env!("CARGO_PKG_VERSION")),
+            "nub's own preload must always load for {entries}: {options}"
         );
     }
 }
@@ -1671,7 +1852,7 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
     std::fs::write(
         root.join("app.js"),
         "require(\"node:fs\").appendFileSync(process.env.FOLD_LOG, \"ENTRY\\n\");\n\
-         console.log(process.env.NODE_OPTIONS ?? \"\");",
+         console.log(process.versions.nub, process.env.NODE_OPTIONS);",
     )
     .unwrap();
 
@@ -1700,10 +1881,9 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
         "an inherited preload must be folded, not forwarded as a second token; \
          got {requires} --require and {imports} --import: {options}"
     );
-    let normalized = options.replace('\\', "/");
     assert!(
-        normalized.contains("runtime/preload."),
-        "nub's own preload token must survive the fold: {options}"
+        options.starts_with(env!("CARGO_PKG_VERSION")),
+        "nub's own preload must survive the fold: {options}"
     );
 
     let order = std::fs::read_to_string(&log).unwrap_or_default();
@@ -1713,6 +1893,83 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
         vec!["CFG", "AMB", "ENTRY"],
         "both preloads must run, config before inherited, both before the entry"
     );
+}
+
+/// Nub keeps the files it generates for preloads in its cache, so neither a project nor a
+/// cache it cannot write stops a run that plain Node would start. From Node 22.15 on, the
+/// `.mjs` entry goes through `--import` and the `.cjs` one through `--require`; before
+/// that both go through `--import`.
+#[test]
+fn preloads_run_where_nub_cannot_write() {
+    for state in [
+        "a writable cache",
+        "a relative cache",
+        "a cache below a file",
+        "a cache it may not enter",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let mut cache = temp.path().join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        // A file where the directory would go: no user can create one below it, root
+        // included, on any platform.
+        std::fs::write(root.join("node_modules"), "").unwrap();
+        match state {
+            // Through a link where a user can make one, since Node drops the `..` first.
+            #[cfg(unix)]
+            "a relative cache" => {
+                std::fs::create_dir(&cache).unwrap();
+                std::os::unix::fs::symlink(&cache, root.join("link")).unwrap();
+                cache = "link/../cache".into();
+            }
+            #[cfg(windows)]
+            "a relative cache" => {
+                let drive = cache.components().next().unwrap().as_os_str().to_owned();
+                cache = PathBuf::from(drive).join("cache");
+            }
+            "a cache below a file" => std::fs::write(&cache, "").unwrap(),
+            #[cfg(unix)]
+            "a cache it may not enter" => {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o600)
+                    .create(&cache)
+                    .unwrap();
+            }
+            _ => {}
+        }
+        std::fs::write(root.join("package.json"), r#"{"name":"readonly"}"#).unwrap();
+        std::fs::write(root.join("nub.jsonc"), r#"{ "preload": ["./config.mjs"] }"#).unwrap();
+        for name in ["config.mjs", "ambient.cjs"] {
+            std::fs::write(
+                root.join(name),
+                format!("(globalThis.ran ??= []).push({name:?});\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("app.ts"),
+            "const ran: string[] = (globalThis as any).ran;\nconsole.log(ran.sort().join());\n",
+        )
+        .unwrap();
+        let output = Command::new(nub_binary())
+            .current_dir(&root)
+            .arg("app.ts")
+            .env("XDG_CACHE_HOME", &cache)
+            .env(
+                "NODE_OPTIONS",
+                format!("--require={}", root.join("ambient.cjs").display()),
+            )
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            "ambient.cjs,config.mjs",
+            "{state}: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 /// A project's `preload` runs ahead of the entry, a relative path and a bare

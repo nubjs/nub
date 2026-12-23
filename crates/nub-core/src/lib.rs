@@ -12,11 +12,14 @@ pub mod install_lock;
 pub mod node;
 pub mod pm;
 pub mod pnp;
+pub mod private_path;
 pub mod quarantine;
 pub mod resource_limits;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
+pub mod tool_range;
+pub mod unpacked;
 pub mod version_management;
 #[cfg(windows)]
 #[doc(hidden)]

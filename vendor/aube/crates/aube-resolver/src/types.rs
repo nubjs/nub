@@ -61,9 +61,8 @@ impl Default for MinimumReleaseAge {
 pub struct DependencyPolicy {
     pub package_extensions: Vec<PackageExtension>,
     pub allowed_deprecated_versions: BTreeMap<String, String>,
-    pub trust_policy: TrustPolicy,
-    pub trust_policy_exclude: crate::trust::TrustExcludeRules,
-    pub trust_policy_ignore_after: Option<u64>,
+    /// `trustPolicy: no-downgrade`, or `None` for `off`.
+    pub trust_check: Option<crate::trust::TrustCheck>,
     pub block_exotic_subdeps: bool,
 }
 
@@ -72,9 +71,9 @@ impl Default for DependencyPolicy {
         Self {
             package_extensions: Vec::new(),
             allowed_deprecated_versions: BTreeMap::new(),
-            trust_policy: TrustPolicy::default(),
-            trust_policy_exclude: crate::trust::TrustExcludeRules::default(),
-            trust_policy_ignore_after: None,
+            // As in `crates/aube-settings/settings.toml`, for a library consumer
+            // that builds a `Resolver` without the settings.
+            trust_check: Some(crate::trust::TrustCheck::default()),
             block_exotic_subdeps: true,
         }
     }
@@ -94,18 +93,6 @@ pub struct PackageExtension {
     /// they never reach the peer-context pass.
     /// See `peer_context::database_peer_targets`.
     pub database_peers: BTreeMap<String, String>,
-}
-
-/// Default is `NoDowngrade` to match the user-facing default in
-/// `crates/aube-settings/settings.toml`. The install command overrides
-/// this from the resolved settings anyway, but library consumers
-/// constructing a `Resolver` via [`Resolver::new`] inherit the
-/// documented default behavior without extra plumbing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TrustPolicy {
-    #[default]
-    NoDowngrade,
-    Off,
 }
 
 impl MinimumReleaseAge {
@@ -204,16 +191,17 @@ pub struct ResolvedPackage {
     /// fetchers short-circuit the tarball path and materialize from
     /// disk instead.
     pub local_source: Option<LocalSource>,
-    /// npm `os`/`cpu`/`libc` arrays straight from the packument (or
-    /// lockfile). The streaming fetch coordinator uses them to defer
-    /// tarball downloads for optional natives that won't install on
-    /// the host — a post-resolve catch-up pass after `filter_graph`
+    /// npm `os`/`cpu`/`libc` arrays and `engines` straight from the
+    /// packument (or lockfile). The streaming fetch coordinator uses them
+    /// to defer tarball downloads for optional packages that won't install
+    /// on the host — a post-resolve catch-up pass after `filter_graph`
     /// fetches anything that survived the graph trim but got deferred,
-    /// so required-platform-mismatched packages (which `filter_graph`
-    /// doesn't drop) still get their tarball before link.
+    /// so required mismatched packages (which `filter_graph` doesn't
+    /// drop) still get their tarball before link.
     pub os: aube_lockfile::PlatformList,
     pub cpu: aube_lockfile::PlatformList,
     pub libc: aube_lockfile::PlatformList,
+    pub engines: BTreeMap<String, String>,
     /// Deprecation message from the registry, carried forward so the
     /// install command can render user-facing warnings without a
     /// second packument fetch. Only populated on the fresh-resolve

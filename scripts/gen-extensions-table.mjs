@@ -3,13 +3,13 @@
 // `@nubjs/extensions` package plus npm's weekly download counts.
 //
 // The version is PINNED, not `@latest`, because the blog prose quotes this
-// dataset's own figures (791 packages, 142 from Yarn, 649 from the scan). The
+// dataset's own figures (784 packages, 142 from Yarn, 642 from the scan). The
 // database rebuilds daily and publishes a patch whenever the rules move, so
 // `@latest` would silently put a different row count under a paragraph that
-// states 791. Bumping the pin is a reviewable edit that comes with re-reading
+// states 784. Bumping the pin is a reviewable edit that comes with re-reading
 // the prose. Pass a spec to override:
 //
-//     node scripts/gen-extensions-table.mjs @nubjs/extensions@1.0.5
+//     node scripts/gen-extensions-table.mjs @nubjs/extensions@1.0.6
 //
 // `--reuse-downloads` keeps the counts already in the output file when they
 // cover npm's current week; `--keep-downloads` reuses them without checking,
@@ -44,7 +44,7 @@ const reuse = args.includes('--reuse-downloads');
 // byte-identical and only the reshaped fields move. It is opt-in and says so on
 // stdout, because it is the one path that can emit a count a week old.
 const keep = args.includes('--keep-downloads');
-const spec = args.find((arg) => !arg.startsWith('--')) ?? '@nubjs/extensions@1.0.4';
+const spec = args.find((arg) => !arg.startsWith('--')) ?? '@nubjs/extensions@1.0.5';
 
 // Worst-first inside a row: the edge that can break an install is the one a
 // reader is scanning for, so it leads and the type-only noise trails.
@@ -138,7 +138,7 @@ function cachedDownloads(period, names) {
 /**
  * `dist-tags.latest` for each name, `null` where the registry has none.
  *
- * Only the ranged rows need it, which is ~113 of 791 requests. The abbreviated
+ * Only the ranged rows need it, which is ~113 of 784 requests. The abbreviated
  * packument is asked for by Accept header: the full document carries every
  * version's manifest and is megabytes for a package like `webpack`, where all
  * this needs is one dist-tag.
@@ -272,7 +272,7 @@ for (const finding of data.findings)
   {
     // `-` means "carried from Yarn, never scanned", so a class this script does
     // not know must not fall through to it: the harness also defines a
-    // `deep-path` class that 1.0.4 happens not to ship, and the day it does,
+    // `deep-path` class that 1.0.5 happens not to ship, and the day it does,
     // the row should fail here rather than read as a Yarn rule.
     const code = CLASS_CODE[target.class];
     if (!code) throw new Error(`unknown class "${target.class}" on ${finding.package} -> ${target.target}`);
@@ -366,7 +366,7 @@ const header = {
 };
 
 mkdirSync(dirname(OUT.pathname), { recursive: true });
-// One row per line. 791 rows pretty-printed is an unreviewable 30k-line diff and
+// One row per line. 784 rows pretty-printed is an unreviewable 30k-line diff and
 // one single line is an unreadable 70 KB; a row per line diffs as the rows that
 // actually moved.
 const body = rows.map((row) => `  ${JSON.stringify(row)}`).join(',\n');

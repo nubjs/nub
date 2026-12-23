@@ -65,11 +65,32 @@ impl<'a> LockedIndex<'a> {
         Self { by_name }
     }
 
+    /// Leave out the packages that `keep` turns down.
+    pub fn retain(&mut self, keep: impl Fn(&LockedPackage) -> bool) {
+        for bucket in self.by_name.values_mut() {
+            bucket.retain(|pkg| keep(pkg));
+        }
+    }
+
+    /// Whether the lockfile holds a package under `name`.
+    pub fn has(&self, name: &str) -> bool {
+        !self.bucket(name).is_empty()
+    }
+
     fn bucket(&self, name: &str) -> &[&'a LockedPackage] {
         self.by_name
             .get(name)
             .map(SmallVec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Every variant of `pkg` the lockfile holds, itself included: the same
+    /// version bound to different peers.
+    pub fn variants(&self, pkg: &LockedPackage) -> impl Iterator<Item = &'a LockedPackage> {
+        self.bucket(&pkg.name)
+            .iter()
+            .copied()
+            .filter(move |p| p.version == pkg.version && p.registry_name() == pkg.registry_name())
     }
 
     /// First locked package whose name matches and whose version both
@@ -176,6 +197,11 @@ impl<'a> LockedIndex<'a> {
             .find(|p| version_satisfies(&p.version, range))
     }
 
+    /// Whether the lockfile has `name` at `version`.
+    pub fn holds(&self, name: &str, version: &str) -> bool {
+        self.bucket(name).iter().any(|p| p.version == version)
+    }
+
     /// The specifier behind a hashed local edge (`file+<hash>`, `link+<hash>`),
     /// which is what a reused parent's edge has to be to re-resolve. `None` for
     /// any edge that does not land on a local package.
@@ -255,7 +281,7 @@ fn local_sources_match_for_integrity(old: &LocalSource, new: &LocalSource) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aube_lockfile::{GitSource, GitSubpath};
+    use aube_lockfile::GitSource;
 
     fn locked(name: &str, version: &str) -> LockedPackage {
         LockedPackage {
@@ -467,7 +493,7 @@ mod tests {
             committish: None,
             resolved: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
             integrity: None,
-            subpath: Some(GitSubpath::Directory("packages/dep".to_string())),
+            subpath: Some("packages/dep".to_string()),
         });
         let graph = LockfileGraph {
             packages: BTreeMap::from([(
@@ -488,7 +514,7 @@ mod tests {
             committish: Some("main".to_string()),
             resolved: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
             integrity: None,
-            subpath: Some(GitSubpath::Directory("packages/dep".to_string())),
+            subpath: Some("packages/dep".to_string()),
         });
         let index = LockedIndex::new(Some(&graph));
 

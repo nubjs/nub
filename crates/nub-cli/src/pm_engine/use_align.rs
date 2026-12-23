@@ -9,16 +9,16 @@
 //!
 //! The yarn asterisk: `use yarn` converts only to *classic* (v1) yarn.lock,
 //! the writer proven against real yarn. A Berry yarn.lock under a classic pin,
-//! another manager's lockfile under a Berry pin, or a graph using the
-//! `workspace:` protocol yarn v1 cannot express, is refused before any write —
-//! a pin-only half-switch would leave the declaration and the artifacts
-//! disagreeing. So is a switch to npm, yarn v1 or bun of a graph with a
-//! directory inside a git repository, which none of them can install.
+//! another manager's lockfile under a Berry pin, or a graph with a range npm or
+//! yarn v1 can't read, is refused before any write — a pin-only half-switch would
+//! leave the declaration and the artifacts disagreeing. So is a switch to npm,
+//! yarn v1 or bun of a graph with a directory inside a git repository, which none
+//! of them can install.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use aube_lockfile::LockfileKind;
+use aube_lockfile::{LockfileGraph, LockfileKind};
 
 /// Nub's own lockfile name under nub identity (the two-mode model): the
 /// engine's canonical-lockfile slot under nub's own basename — `nub.lock`,
@@ -54,7 +54,7 @@ const LOCKFILES: &[(&str, &str)] = &[
 
 /// The primary on-disk filename for a target PM — what a conversion writes
 /// and what the summary names for the fresh case.
-pub(crate) fn lockfile_name(target: &str) -> &'static str {
+fn lockfile_name(target: &str) -> &'static str {
     match target {
         "npm" => "package-lock.json",
         "pnpm" => "pnpm-lock.yaml",
@@ -68,10 +68,11 @@ pub(crate) fn lockfile_name(target: &str) -> &'static str {
 /// What `nub pm use <target>` will do to the lockfiles at the project root.
 /// Decided before anything is written; rendered file-by-file in the summary.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum AlignPlan {
+enum AlignPlan {
     /// No lockfile on disk — nothing to align; the next install writes the
-    /// target's format (Axiom 4 / the fresh-with-pin row).
-    Fresh,
+    /// target's format (Axiom 4 / the fresh-with-pin row). `remove` is a file
+    /// that [locks nothing](locks_nothing).
+    Fresh { remove: Vec<PathBuf> },
     /// The target's lockfile is already on disk: kept verbatim (no rewrite),
     /// and it is authoritative — any stray other-format files are removed.
     Keep { kept: PathBuf, remove: Vec<PathBuf> },
@@ -104,19 +105,28 @@ pub(crate) enum AlignPlan {
 ///
 /// A Berry target keeps any yarn.lock: a v1 file is one Yarn 2+ migrates
 /// itself on its first install.
-pub(crate) fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<AlignPlan> {
-    let present: Vec<(PathBuf, &str)> = LOCKFILES
+fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<AlignPlan> {
+    let (mut blank, mut present): (Vec<_>, Vec<_>) = LOCKFILES
         .iter()
         .map(|(file, pm)| (root.join(file), *pm))
         .filter(|(path, _)| path.is_file())
-        .collect();
+        .partition(|(path, _)| locks_nothing(path));
+    // One that locks nothing counts only where there is no other.
     if present.is_empty() {
-        return Ok(AlignPlan::Fresh);
+        present = std::mem::take(&mut blank);
+    }
+    if present.is_empty() {
+        return Ok(AlignPlan::Fresh { remove: vec![] });
     }
 
     let (target_files, foreign): (Vec<_>, Vec<_>) =
         present.into_iter().partition(|(_, pm)| *pm == target);
-    let remove: Vec<PathBuf> = foreign.iter().map(|(p, _)| p.clone()).collect();
+    let stale = blank.iter().filter(|(_, pm)| *pm != target);
+    let remove: Vec<PathBuf> = foreign
+        .iter()
+        .chain(stale)
+        .map(|(p, _)| p.clone())
+        .collect();
 
     if let Some((kept, _)) = target_files.into_iter().next() {
         // Same filename, different format: a Berry yarn.lock under a classic
@@ -136,7 +146,10 @@ pub(crate) fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<A
         }
         return Ok(AlignPlan::Keep { kept, remove });
     }
-    if berry && let Some((from, _)) = foreign.first() {
+    if berry
+        && let Some((from, _)) = foreign.first()
+        && !locks_nothing(from)
+    {
         let file = from.file_name().unwrap_or_default().to_string_lossy();
         bail!(
             "nub can't convert {file} to Yarn 2+'s lockfile format. Delete {file} and \
@@ -204,70 +217,266 @@ pub(crate) fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<A
     })
 }
 
-/// The name of the first dependency in `graph` declared with the
-/// `workspace:` protocol (`workspace:*`, `workspace:^`, …), if any. yarn v1
-/// cannot express this protocol, so a `use yarn` conversion of a graph that
-/// carries it must refuse rather than write a lockfile yarn rejects. The
-/// `specifier` field is populated by the pnpm-v9 and bun readers (the
-/// formats that actually use the protocol); npm/yarn lockfiles never carry
-/// it, so this is `None` for them by construction.
-fn workspace_protocol_consumer(graph: &aube_lockfile::LockfileGraph) -> Option<String> {
-    graph
+/// The ranges in the projects of `graph` that `target`, npm or yarn v1, can't read:
+/// `workspace:*` and `catalog:`, each with its file and field. Neither fails on one it
+/// never looks at. For yarn v1 that is any peer; for npm, a root dependency that names
+/// a project, which it links whatever the range says.
+fn unreadable_ranges(root: &Path, target: &str, graph: &LockfileGraph) -> Vec<String> {
+    let projects: Vec<_> = graph
         .importers
-        .values()
-        .flatten()
-        .find(|dep| {
-            dep.specifier
-                .as_deref()
-                .is_some_and(|s| s.starts_with("workspace:"))
+        .keys()
+        .filter_map(|project| {
+            let file = match project.as_str() {
+                "." => "package.json".to_string(),
+                dir => format!("{dir}/package.json"),
+            };
+            let manifest = aube_manifest::PackageJson::from_path(&root.join(&file)).ok()?;
+            Some((file, manifest))
         })
-        .map(|dep| format!("{}@{}", dep.name, dep.specifier.as_deref().unwrap_or("")))
+        .collect();
+    let is_project = |name: &str| {
+        let mut names = projects
+            .iter()
+            .filter_map(|(_, project)| project.name.as_deref());
+        names.any(|project| project == name)
+    };
+    let mut found = Vec::new();
+    for (file, manifest) in &projects {
+        for (field, ranges) in [
+            ("dependencies", &manifest.dependencies),
+            ("devDependencies", &manifest.dev_dependencies),
+            ("optionalDependencies", &manifest.optional_dependencies),
+            ("peerDependencies", &manifest.peer_dependencies),
+        ] {
+            for (name, range) in ranges {
+                let unread = match target {
+                    "npm" => file == "package.json" && is_project(name),
+                    _ => field == "peerDependencies",
+                };
+                let is_newer =
+                    range.starts_with("workspace:") || aube_util::pkg::is_catalog_spec(range);
+                if is_newer && !unread {
+                    found.push(format!("{file}: {field}.{name} ({range})"));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What `nub pm use <target>` does to every lockfile of a project. All of it is
+/// read and decided before the command writes anything: the pin names another
+/// package manager, whose settings no longer say which projects have a lockfile
+/// of their own.
+pub(crate) struct Alignment {
+    plan: AlignPlan,
+    /// The projects with a lockfile of their own because the root's doesn't list
+    /// them, and what becomes of each one's.
+    projects: Vec<(PathBuf, AlignPlan)>,
+    /// What a conversion writes: the source lockfile, with those projects' in it.
+    source: Option<LockfileGraph>,
+}
+
+impl Alignment {
+    /// The engine's brand preflight must already have run: the lockfiles and the
+    /// workspace are read under the package manager the project has now.
+    pub(crate) fn plan(root: &Path, target: &str, berry: bool) -> Result<Self> {
+        let plan = plan_alignment(root, target, berry)?;
+        let mut alignment = Self {
+            plan,
+            projects: Vec::new(),
+            source: None,
+        };
+        let (from, converts) = match &alignment.plan {
+            AlignPlan::Fresh { .. } => return Ok(alignment),
+            AlignPlan::Keep { kept: from, .. } | AlignPlan::Rename { from, .. } => (from, false),
+            AlignPlan::Convert { from, .. } => (from, true),
+        };
+        // Only pnpm, and Nub like it, can keep a lockfile per project.
+        let per_project = [NUB_LOCKFILE, NUB_LEGACY_LOCKFILE, "pnpm-lock.yaml"];
+        let per_project = per_project.iter().any(|name| from.ends_with(name));
+        if !converts && !per_project {
+            return Ok(alignment);
+        }
+        let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("reading package.json for the lockfile conversion")?;
+        let blank = locks_nothing(from);
+        let mut graph = match parse_source_graph(from, source_kind(from), &manifest) {
+            _ if blank => LockfileGraph {
+                importers: [(".".to_string(), Vec::new())].into(),
+                ..Default::default()
+            },
+            Ok(graph) => graph,
+            // A lockfile that is kept or renamed goes on as it is, broken or not.
+            Err(_) if !converts => return Ok(alignment),
+            Err(e) => return Err(e),
+        };
+        if per_project {
+            let engine = |e| anyhow::anyhow!("{}", super::present::rewrite(&format!("{e:#}")));
+            let missing =
+                aube::commands::install::projects_missing_from(root, &graph).map_err(engine)?;
+            for dir in missing {
+                let plan = plan_alignment(&dir, target, berry)
+                    .with_context(|| format!("in {}", shown(root, &dir)))?;
+                let own = match &plan {
+                    AlignPlan::Fresh { .. } => continue,
+                    AlignPlan::Keep { kept: own, .. }
+                    | AlignPlan::Rename { from: own, .. }
+                    | AlignPlan::Convert { from: own, .. } => own,
+                };
+                if converts && !locks_nothing(own) {
+                    aube::commands::install::fold_project_lockfile(root, &dir, &mut graph)
+                        .map_err(engine)?;
+                }
+                alignment.projects.push((dir, plan));
+            }
+        }
+        if blank
+            && graph.importers.len() == 1
+            && let AlignPlan::Convert { remove, .. } = &alignment.plan
+        {
+            let remove = remove.clone();
+            alignment.plan = AlignPlan::Fresh { remove };
+            return Ok(alignment);
+        }
+        if converts {
+            refuse_unconvertible(root, target, &graph)?;
+            alignment.source = Some(graph);
+        }
+        Ok(alignment)
+    }
+
+    /// The format being converted, if one is.
+    pub(crate) fn converts_from(&self) -> Option<LockfileKind> {
+        match self.plan {
+            AlignPlan::Convert { from_kind, .. } => Some(from_kind),
+            _ => None,
+        }
+    }
+
+    /// Carry it out, and print what happens to each file.
+    pub(crate) fn apply(self, root: &Path, target: &str) -> Result<()> {
+        let converts = self.converts_from().is_some();
+        align(root, root, target, self.plan, self.source)?;
+        for (dir, plan) in self.projects {
+            match plan {
+                // Its lockfile is part of the root's now.
+                AlignPlan::Convert { remove, .. } | AlignPlan::Keep { remove, .. } if converts => {
+                    remove_files(root, &remove, "migrated")?;
+                }
+                AlignPlan::Rename { .. } => align(root, &dir, target, plan, None)?,
+                // Nub reads and writes each project's in the format it has.
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Carry out `plan` for the lockfiles in `dir`, a project of `root`.
+fn align(
+    root: &Path,
+    dir: &Path,
+    target: &str,
+    plan: AlignPlan,
+    source: Option<LockfileGraph>,
+) -> Result<()> {
+    let name = lockfile_name(target);
+    let rename = |from: &Path| -> Result<()> {
+        let to = dir.join(name);
+        std::fs::rename(from, &to)
+            .with_context(|| format!("renaming {} to {name}", from.display()))?;
+        println!(
+            "  {}: renamed from {} (bytes unchanged)",
+            shown(root, &to),
+            shown(dir, from)
+        );
+        Ok(())
+    };
+    match plan {
+        AlignPlan::Fresh { remove } => {
+            println!("  no lockfile — the next install writes {name}");
+            remove_files(root, &remove, "it locks no dependencies")?;
+        }
+        AlignPlan::Keep { kept, remove } => {
+            let mut authoritative = shown(root, &kept);
+            // `use nub` leaves the project on the current name.
+            if kept.ends_with(NUB_LEGACY_LOCKFILE) {
+                rename(&kept)?;
+                authoritative = name.to_string();
+            } else {
+                println!("  {authoritative}: kept (already {target}'s format)");
+            }
+            let why = format!("stale — {authoritative} is authoritative");
+            remove_files(root, &remove, &why)?;
+        }
+        AlignPlan::Rename { from, remove } => {
+            rename(&from)?;
+            remove_files(root, &remove, "migrated")?;
+        }
+        AlignPlan::Convert {
+            from,
+            from_kind,
+            remove,
+        } => {
+            let graph = source.context("a conversion without its source lockfile")?;
+            let written = write_converted(root, graph, from_kind, target)?;
+            println!(
+                "  {}: written (converted from {})",
+                shown(root, &written),
+                shown(root, &from)
+            );
+            // Only after the write succeeded: migrated, not abandoned. A leftover
+            // would recreate the ambiguity.
+            remove_files(root, &remove, "migrated")?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_files(root: &Path, paths: &[PathBuf], why: &str) -> Result<()> {
+    for path in paths {
+        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+        println!("  {}: removed ({why})", shown(root, path));
+    }
+    Ok(())
+}
+
+pub(crate) fn shown(root: &Path, path: &Path) -> String {
+    let path = path.strip_prefix(root).unwrap_or(path);
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// The first package in `graph` that is a directory inside a git repository,
 /// as `name@<repo>#<commit>&path:/dir`. Only pnpm and Nub install one from a
 /// lockfile: npm and yarn v1 install the repository's root in its place, and
 /// bun finds no such commit.
-fn git_directory_package(graph: &aube_lockfile::LockfileGraph) -> Option<String> {
+fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
     graph
         .packages
         .values()
         .find_map(|pkg| match &pkg.local_source {
             Some(source @ aube_lockfile::LocalSource::Git(git)) if git.subpath.is_some() => {
-                Some(format!("{}@{}", pkg.name, source.specifier()))
+                let specifier = source.pnpm_specifier();
+                let specifier = aube_util::url::without_login(&specifier);
+                Some(format!("{}@{specifier}", pkg.name))
             }
             _ => None,
         })
 }
 
-/// Pure pre-write refusal: reject a `use <target>` whose planned action
-/// would convert a source lockfile into a target format that cannot
-/// faithfully represent it. Called BEFORE the manifest is touched (the
-/// spec's "refuse before writing" contract — a half-switch that pins yarn
-/// in package.json but writes no lockfile is exactly what we avoid).
-///
-/// Two cases need it. `use yarn` over a graph that uses the `workspace:`
-/// protocol: yarn v1 has no `workspace:` support and hard-rejects a lockfile
-/// that needs it ("Couldn't find any versions for <pkg> that matches
-/// workspace:*"), where Berry, npm, pnpm, and bun all round-trip the protocol.
-/// And npm, yarn or bun over a graph with a [`git_directory_package`].
-/// Parsing the source here is one cheap read-and-parse that only runs for a
-/// converting `use`; every other plan is a no-op.
-pub(crate) fn refuse_unconvertible(root: &Path, target: &str, plan: &AlignPlan) -> Result<()> {
-    if matches!(target, "pnpm" | "nub") {
-        return Ok(());
-    }
-    let AlignPlan::Convert {
-        from, from_kind, ..
-    } = plan
-    else {
-        return Ok(());
-    };
-    let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("reading package.json for the lockfile conversion preflight")?;
-    let graph = parse_source_graph(from, *from_kind, &manifest)?;
-    if let Some(pkg) = git_directory_package(&graph) {
+/// Reject a conversion for a package manager that can't install `graph`, before the
+/// manifest is touched. npm, yarn and bun can't install a [`git_directory_package`].
+/// And npm and yarn v1 know neither `workspace:` nor `catalog:`: npm fails with
+/// EUNSUPPORTEDPROTOCOL, and yarn v1 installs only as long as nothing has to be
+/// resolved. No target gets a repository's root for a dependency that asks for a
+/// package in it by its workspace name.
+fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Result<()> {
+    aube_resolver::refuse_locked_git_workspace_names(graph, root)?;
+    if !matches!(target, "pnpm" | "nub")
+        && let Some(pkg) = git_directory_package(graph)
+    {
         bail!(
             "{target} can't install a directory inside a git repository from its \
              lockfile, and this project depends on one (`{pkg}`). Depend on a \
@@ -275,21 +484,36 @@ pub(crate) fn refuse_unconvertible(root: &Path, target: &str, plan: &AlignPlan) 
              manager: nub pm use pnpm | nub."
         );
     }
-    // Only pnpm/bun lockfiles carry `workspace:` specifiers, but every source
-    // kind is checked: it is cheap, and the importer scan is authoritative.
-    if target == "yarn"
-        && let Some(pkg) = workspace_protocol_consumer(&graph)
-    {
-        bail!(
-            "yarn v1 does not support the `workspace:` protocol, but this project \
-             uses it (e.g. `{pkg}`). Converting to a yarn.lock would produce a \
-             lockfile yarn rejects (\"Couldn't find any versions … that matches \
-             workspace:*\"). Replace the `workspace:` specifiers with a version \
-             range or `*` in the consuming package.json files before \
-             `nub pm use yarn`, or pick another manager: nub pm use pnpm | npm | bun."
-        );
+    let manager = match target {
+        "npm" => "npm",
+        "yarn" => "yarn v1",
+        _ => return Ok(()),
+    };
+    const SHOWN: usize = 20;
+    let ranges = unreadable_ranges(root, target, graph);
+    if ranges.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut list = ranges[..ranges.len().min(SHOWN)].join("\n  ");
+    if ranges.len() > SHOWN {
+        list.push_str(&format!("\n  and {} more", ranges.len() - SHOWN));
+    }
+    bail!(
+        "{manager} can't read these `workspace:` and `catalog:` ranges:\n  {list}\n\
+         Replace them with version ranges before `nub pm use {target}`, or pick another \
+         manager: nub pm use pnpm | bun | nub."
+    )
+}
+
+/// Whether `path` is pnpm's lockfile, or Nub's, and has nothing about the project
+/// in it: after a first install that failed, pnpm leaves its own document alone
+/// there.
+pub(super) fn locks_nothing(path: &Path) -> bool {
+    [NUB_LOCKFILE, NUB_LEGACY_LOCKFILE, "pnpm-lock.yaml"]
+        .iter()
+        .any(|name| path.ends_with(name))
+        && std::fs::read_to_string(path)
+            .is_ok_and(|content| !aube_lockfile::pnpm::has_main_document(&content))
 }
 
 /// The [`LockfileKind`] of a conversion source file (content-refined for
@@ -326,14 +550,12 @@ fn target_kind(target: &str) -> LockfileKind {
 }
 
 /// Parse a source lockfile into its resolution graph, dispatching by kind.
-/// Errors are brand-rewritten and tagged with the file being parsed — shared
-/// by the conversion preflight ([`refuse_unconvertible`]) and the conversion
-/// itself ([`convert_lockfile`]).
+/// Errors are brand-rewritten and tagged with the file being parsed.
 fn parse_source_graph(
     from: &Path,
     from_kind: LockfileKind,
     manifest: &aube_manifest::PackageJson,
-) -> Result<aube_lockfile::LockfileGraph> {
+) -> Result<LockfileGraph> {
     match from_kind {
         LockfileKind::Pnpm | LockfileKind::Aube => aube_lockfile::pnpm::parse(from),
         LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
@@ -346,33 +568,32 @@ fn parse_source_graph(
     .with_context(|| format!("parsing {}", from.display()))
 }
 
-/// Execute a [`AlignPlan::Convert`]: parse the source lockfile's graph and
-/// write it in the target's format through the engine's gated writers.
-/// Returns the path written. The caller removes the source file(s) only
-/// after this succeeds — a failed conversion must leave the project intact.
+/// Write `graph`, read from a `from_kind` lockfile, in the target's format through
+/// the engine's gated writers, and return the path written. The caller removes the
+/// source file(s) only after this succeeds: a failed conversion must leave the
+/// project intact.
 ///
 /// The brand preflight must already be registered ([`super::engine_session`]
 /// or [`super::engine_brand_preflight`]): the write path reads workspace
 /// config transitively (branch-lockfile naming), and the toggled getters
 /// freeze on first read.
-pub(crate) fn convert_lockfile(
+fn write_converted(
     root: &Path,
-    from: &Path,
+    mut graph: LockfileGraph,
     from_kind: LockfileKind,
     target: &str,
 ) -> Result<PathBuf> {
     let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("reading package.json for the lockfile conversion")?;
-    let mut graph = parse_source_graph(from, from_kind, &manifest)?;
-    super::backfill_imported_graph(&mut graph, from_kind, root)?;
     let to_kind = target_kind(target);
+    super::backfill_imported_graph(&mut graph, from_kind, to_kind, root)?;
     // A pnpm-format lockfile is read back as already peer-resolved, so an npm,
     // yarn or bun source (no peer contexts recorded) gets the pass `nub import`
     // runs; without it the written snapshots lack peer suffixes and the edges
     // of resolved optional peers.
     let graph = if matches!(to_kind, LockfileKind::Pnpm | LockfileKind::Aube) {
-        aube_resolver::peer_pass_for_import(graph, from_kind, root)
+        aube_resolver::peer_pass_for_import(graph, from_kind, root, false)
             .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))
             .context("resolving peers for the lockfile conversion")?
     } else {
@@ -409,7 +630,7 @@ mod tests {
         // none → Fresh.
         assert_eq!(
             plan_alignment(&root("fresh", &[]), "pnpm", false).unwrap(),
-            AlignPlan::Fresh
+            AlignPlan::Fresh { remove: vec![] }
         );
 
         // already the target's format → Keep, nothing removed.
@@ -618,6 +839,113 @@ mod tests {
     }
 
     #[test]
+    fn a_project_with_a_lockfile_of_its_own_is_renamed_with_the_root() {
+        // The root's lockfile lists the root and `c`, so the one in `c` is a stray.
+        let dir = root(
+            "per-project",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"app","workspaces":["a","b","c"]}"#,
+                ),
+                (
+                    "pnpm-lock.yaml",
+                    "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  c: {}\n",
+                ),
+            ],
+        );
+        for (name, manifest) in [
+            ("a", r#"{"name":"a","dependencies":{"b":"workspace:*"}}"#),
+            ("b", r#"{"name":"b"}"#),
+            ("c", r#"{"name":"c"}"#),
+        ] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("package.json"), manifest).unwrap();
+        }
+        let own = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n";
+        let links = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+                     b:\n        specifier: workspace:*\n        version: link:../b\n";
+        std::fs::write(dir.join("a/pnpm-lock.yaml"), links).unwrap();
+        std::fs::write(dir.join("c/pnpm-lock.yaml"), own).unwrap();
+        for (target, from) in [("nub", "pnpm-lock.yaml"), ("pnpm", NUB_LOCKFILE)] {
+            let alignment = Alignment::plan(&dir, target, false).unwrap();
+            alignment.apply(&dir, target).unwrap();
+            for project in [&dir, &dir.join("a")] {
+                assert!(project.join(lockfile_name(target)).is_file(), "{target}");
+                assert!(!project.join(from).exists(), "{target}: {from} is left");
+            }
+            assert!(dir.join("c/pnpm-lock.yaml").is_file(), "{target}");
+        }
+        // What yarn 1 can't read counts wherever it is written down.
+        let Err(err) = Alignment::plan(&dir, "yarn", false) else {
+            panic!("`a` uses the `workspace:` protocol");
+        };
+        let named = "a/package.json: dependencies.b (workspace:*)";
+        assert!(err.to_string().contains(named), "{err}");
+    }
+
+    #[test]
+    fn a_lockfile_with_nothing_about_the_project_is_neither_kept_nor_converted() {
+        let integrity = "sha512-8ND1j3y9/HP94TOvGzr69/FgbkX2ruOldhLEsTWwcJVfo4oRjwemJmJxt7RJkKYH8tz7vYBP9JcKQY8CLuJ90Q==";
+        let env = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n\n---\n";
+        let deps = r#""dependencies":{"one":"1.0.0"}"#;
+        let manifest = format!(r#"{{"name":"app","version":"1.0.0",{deps}}}"#);
+        let npm = format!(
+            r#"{{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{{"":{{"name":"app","version":"1.0.0",{deps}}},"node_modules/one":{{"version":"1.0.0","integrity":"{integrity}"}}}}}}"#
+        );
+        let switch = |dir: &Path, target: &str, berry: bool| {
+            let alignment = Alignment::plan(dir, target, berry).unwrap();
+            alignment.apply(dir, target).unwrap();
+            let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+            ["pnpm-lock.yaml", "package-lock.json", "yarn.lock"].map(read)
+        };
+
+        let alone = [("package.json", &*manifest), ("pnpm-lock.yaml", env)];
+        for (target, berry) in [("npm", false), ("yarn", false), ("yarn", true)] {
+            let files = switch(&root("blank", &alone), target, berry);
+            assert_eq!(files, [None, None, None], "{target} {berry}");
+        }
+
+        // Another lockfile is the project's, under either manager.
+        let beside = [alone[0], alone[1], ("package-lock.json", &*npm)];
+        let files = switch(&root("blank-npm", &beside), "npm", false);
+        assert_eq!(files, [None, Some(npm.clone()), None]);
+        let [pnpm, left, _] = switch(&root("blank-pnpm", &beside), "pnpm", false);
+        let pnpm = pnpm.unwrap();
+        assert!(
+            pnpm.starts_with(env) && pnpm.contains("one@1.0.0"),
+            "{pnpm}"
+        );
+        assert_eq!(left, None);
+
+        // So are the ones its workspace's projects have.
+        let own = format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      one:\n        \
+             specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  one@1.0.0:\n    resolution: \
+             {{integrity: {integrity}}}\n\nsnapshots:\n\n  one@1.0.0: {{}}\n"
+        );
+        let workspace = r#"{"name":"root","version":"1.0.0","workspaces":["a"]}"#;
+        let dir = root(
+            "blank-root",
+            &[("package.json", workspace), ("pnpm-lock.yaml", env)],
+        );
+        std::fs::create_dir(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/package.json"), &manifest).unwrap();
+        std::fs::write(dir.join("a/pnpm-lock.yaml"), own).unwrap();
+        let refused = Alignment::plan(&dir, "yarn", true).err().unwrap();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("in a: nub can't convert"), "{refused}");
+        let [pnpm, npm, _] = switch(&dir, "npm", false);
+        let npm = npm.unwrap();
+        assert!(
+            npm.contains("node_modules/one") && npm.contains(integrity),
+            "{npm}"
+        );
+        assert_eq!(pnpm, None);
+        assert!(!dir.join("a/pnpm-lock.yaml").exists());
+    }
+
+    #[test]
     fn convert_lockfile_carries_resolution_state_into_the_target_format() {
         // No network: a real (in-sync) npm v3 lockfile parses into the graph
         // and writes back as pnpm format — version + integrity preserved,
@@ -652,15 +980,10 @@ mod tests {
                 ),
             ],
         );
-        let written = convert_lockfile(
-            &dir,
-            &dir.join("package-lock.json"),
-            LockfileKind::Npm,
-            "pnpm",
-        )
-        .unwrap();
-        assert_eq!(written, dir.join("pnpm-lock.yaml"));
-        let body = std::fs::read_to_string(&written).unwrap();
+        let alignment = Alignment::plan(&dir, "pnpm", false).unwrap();
+        alignment.apply(&dir, "pnpm").unwrap();
+        assert!(!dir.join("package-lock.json").exists());
+        let body = std::fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
         assert!(
             body.contains("is-positive@3.1.0") || body.contains("is-positive: 3.1.0"),
             "the resolved version must survive the conversion:\n{body}"
@@ -702,9 +1025,9 @@ mod tests {
                 ),
             ],
         );
-        let written =
-            convert_lockfile(&dir, &dir.join("bun.lock"), LockfileKind::Bun, "pnpm").unwrap();
-        let graph = aube_lockfile::pnpm::parse(&written).unwrap();
+        let alignment = Alignment::plan(&dir, "pnpm", false).unwrap();
+        alignment.apply(&dir, "pnpm").unwrap();
+        let graph = aube_lockfile::pnpm::parse(&dir.join("pnpm-lock.yaml")).unwrap();
         let consumer = &graph.packages["consumer@1.0.0(provider@1.0.0)"];
         assert_eq!(
             consumer.dependencies.get("provider").map(String::as_str),
@@ -715,41 +1038,50 @@ mod tests {
     }
 
     #[test]
-    fn use_yarn_refuses_a_workspace_protocol_graph_before_touching_the_manifest() {
-        // A pnpm workspace where one member depends on another via
-        // `workspace:*`. yarn v1 cannot express the protocol, so the
-        // converting `use yarn` must refuse in the pure preflight — no
-        // yarn.lock, manifest untouched.
-        let dir = root("ws-proto", &[]);
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"name":"app","version":"1.0.0","private":true}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("pnpm-lock.yaml"),
-            "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/a:\n    dependencies:\n      b:\n        specifier: workspace:*\n        version: link:../b\n\n  packages/b: {}\n",
-        )
-        .unwrap();
-
-        let plan = plan_alignment(&dir, "yarn", false).unwrap();
-        assert!(matches!(plan, AlignPlan::Convert { .. }));
-        let err = refuse_unconvertible(&dir, "yarn", &plan)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("workspace:") && err.contains("b@workspace:*"),
-            "the refusal must name the protocol and the offending dep, got: {err}"
-        );
-
-        // A non-yarn target converts the same graph fine (pnpm round-trips
-        // the protocol): no refusal.
-        assert!(refuse_unconvertible(&dir, "pnpm", &plan).is_ok());
+    fn a_range_the_target_cannot_read_is_refused_before_touching_the_manifest() {
+        let lockfile = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/a:\n    \
+                        dependencies:\n      b:\n        specifier: workspace:*\n        \
+                        version: link:../b\n\n  packages/b: {}\n";
+        let files = [
+            (
+                "package.json",
+                r#"{"private":true,"devDependencies":{"b":"workspace:*","c":"catalog:old"}}"#,
+            ),
+            ("pnpm-lock.yaml", lockfile),
+        ];
+        let dir = root("unreadable-range", &files);
+        for (project, manifest) in [
+            (
+                "a",
+                r#"{"name":"a","dependencies":{"b":"workspace:*"},"peerDependencies":{"b":"workspace:^"}}"#,
+            ),
+            ("b", r#"{"name":"b"}"#),
+        ] {
+            let project = dir.join("packages").join(project);
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("package.json"), manifest).unwrap();
+        }
+        let linked = "package.json: devDependencies.b (workspace:*)";
+        let catalog = "package.json: devDependencies.c (catalog:old)";
+        let member = "packages/a/package.json: dependencies.b (workspace:*)";
+        let peer = "packages/a/package.json: peerDependencies.b (workspace:^)";
+        for (target, listed) in [
+            ("npm", [catalog, member, peer]),
+            ("yarn", [linked, catalog, member]),
+        ] {
+            let Err(err) = Alignment::plan(&dir, target, false) else {
+                panic!("{target} can't read them");
+            };
+            let listed = format!(":\n  {}\nReplace", listed.join("\n  "));
+            assert!(err.to_string().contains(&listed), "{target}: {err}");
+        }
+        assert!(Alignment::plan(&dir, "bun", false).is_ok());
     }
 
     #[test]
     fn use_refuses_a_git_directory_the_target_cannot_install() {
-        let url = "git+https://git.example.com/mono.git#4ff48cec099f0514c3e9bbca18706c9c21122bfb";
+        let commit = "4ff48cec099f0514c3e9bbca18706c9c21122bfb";
+        let url = format!("git+https://me:token@git.example.com/mono.git#{commit}");
         let dir = root(
             "git-directory",
             &[
@@ -764,26 +1096,28 @@ mod tests {
                          host:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  \
                          host@1.0.0:\n    resolution: {{integrity: sha512-host}}\n\n  \
                          ui@{url}&path:/packages/ui:\n    resolution: {{commit: \
-                         4ff48cec099f0514c3e9bbca18706c9c21122bfb, path: /packages/ui, repo: \
-                         https://git.example.com/mono.git, type: git}}\n    version: 1.0.0\n\n\
+                         {commit}, path: /packages/ui, repo: \
+                         https://me:token@git.example.com/mono.git, type: git}}\n    \
+                         version: 1.0.0\n\n\
                          snapshots:\n\n  host@1.0.0:\n    dependencies:\n      ui: \
                          {url}&path:/packages/ui\n\n  ui@{url}&path:/packages/ui: {{}}\n"
                     ),
                 ),
             ],
         );
-        let plan = plan_alignment(&dir, "npm", false).unwrap();
+        let named = format!("https://git.example.com/mono.git#{commit}&path:/packages/ui`");
         for target in ["npm", "yarn", "bun"] {
-            let err = refuse_unconvertible(&dir, target, &plan)
-                .unwrap_err()
+            let err = Alignment::plan(&dir, target, false)
+                .err()
+                .expect("refused")
                 .to_string();
             assert!(
-                err.starts_with(target) && err.contains("&path:/packages/ui`"),
+                err.starts_with(target) && err.contains(&named),
                 "{target}: {err}"
             );
         }
         for target in ["pnpm", "nub"] {
-            assert!(refuse_unconvertible(&dir, target, &plan).is_ok());
+            assert!(Alignment::plan(&dir, target, false).is_ok());
         }
     }
 

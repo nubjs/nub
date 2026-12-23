@@ -1,0 +1,15 @@
+packages:
+  - packages/*
+catalog:
+  is-odd: 3.0.1
+overrides:
+  is-number: 6.0.0
+  left-pad: 1.3.0
+ignoredOptionalDependencies:
+  - fsevents
+packageExtensions:
+  is-odd:
+    dependencies:
+      ms: 2.1.3
+patchedDependencies:
+  isarray@2.0.5: patches/isarray.patch

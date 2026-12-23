@@ -579,8 +579,8 @@ pub fn load_env_files(project_root: &Path) -> HashMap<String, String> {
 ///
 /// Where Node's parser misreads a file, this one follows dotenv instead: an
 /// empty value followed by spaces does not take the next line, a byte order
-/// mark is dropped, an empty `export KEY=` sets `KEY`, and every line is
-/// trimmed before it is read.
+/// mark is dropped, an empty `export KEY=` sets `KEY`, a line that names no key
+/// sets nothing, and every line is trimmed before it is read.
 pub fn parse_env(content: &str) -> Vec<(String, String)> {
     // Node removes carriage returns before scanning.
     let content = content.replace('\r', "");
@@ -1093,6 +1093,54 @@ mod tests {
             names(Some("staging"), Some("production")),
             vec![".env.staging.local", ".env.local", ".env.staging", ".env"],
         );
+    }
+
+    /// Where a `.env` file is read otherwise than `node --env-file` reads it, on
+    /// purpose: the text, and what it sets here.
+    const UNLIKE_NODE: &[(&str, &[(&str, &str)])] = &[
+        // Node gives an empty value followed by spaces the whole next line.
+        ("A= \nB=1", &[("A", ""), ("B", "1")]),
+        ("A=\t\nB=1", &[("A", ""), ("B", "1")]),
+        // Node sets a variable called `export A`.
+        ("export A=\nB=1", &[("A", ""), ("B", "1")]),
+        ("export A= \nB=1", &[("A", ""), ("B", "1")]),
+        // Node keeps a byte order mark as part of the first name.
+        ("\u{feff}A=1", &[("A", "1")]),
+        // Node reads an indented comment after another one as a variable.
+        ("# c\n  # d=1\nA=1", &[("A", "1")]),
+        // Node sets a variable with no name.
+        ("=", &[]),
+        ("=\nA=1", &[("A", "1")]),
+    ];
+
+    /// Against Node's own answers, recorded by tests/reference-answers/record.mjs.
+    #[test]
+    fn a_file_sets_what_node_reads_from_it() {
+        let recorded: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tests/reference-answers/env.json"))
+                .unwrap();
+        let mut wrong = Vec::new();
+        for row in recorded["files"].as_array().unwrap() {
+            let text = row[0].as_str().unwrap();
+            let ours: serde_json::Value = parse_env(text)
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+            let listed = UNLIKE_NODE.iter().find(|(listed, _)| *listed == text);
+            let want = match listed {
+                Some((_, pairs)) => pairs
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), (*value).into()))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into(),
+                None => row[1].clone(),
+            };
+            if ours != want || (listed.is_some() && ours == row[1]) {
+                wrong.push(format!("{text:?}: ours {ours}, node {}", row[1]));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
     }
 
     #[test]

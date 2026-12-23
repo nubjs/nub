@@ -28,7 +28,9 @@
 //! "already published" error, leaving the registry itself to decide
 //! whether a republish is allowed.
 
-use crate::commands::pack::{BuiltArchive, build_archive_with_package_json, tarball_filename};
+use crate::commands::pack::{
+    BuiltArchive, Purpose, build_archive_with_package_json, tarball_filename,
+};
 use crate::commands::{LifecycleScripts, encode_package_name, ensure_registry_auth_for_package};
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
@@ -314,11 +316,13 @@ async fn run_recursive(
         ));
     }
 
-    let projects = super::select_projects(source_root, &workspace_pkgs, filter, "publish")?;
-    if projects.is_empty() && !filter.is_empty() {
+    let selection = super::select_workspace(source_root, &workspace_pkgs, filter, "publish")?;
+    if selection.selected().is_empty() && !filter.is_empty() {
         return super::no_projects_matched(source_root, filter, super::NoMatchReport::Quiet);
     }
-    let selected = publishable(projects, filter);
+    // Dependencies first, so the registry never offers a package whose own
+    // sibling is not there yet.
+    let selected = publishable(selection.into_ordered(), filter);
     if selected.is_empty() {
         if !filter.is_empty() {
             return Err(miette!(
@@ -482,8 +486,10 @@ async fn publish_one(
     // complete target afterward and recheck the registry if it changed.
     let scripts = LifecycleScripts::for_cwd(pkg_dir, args.ignore_scripts);
     run_publish_lifecycle_pre(scripts, pkg_dir, &manifest).await?;
-    let manifest = super::pack::read_root_manifest(pkg_dir)?;
-    let target = resolve_publish_target(&manifest, pkg_dir, config, args, registry_override)?;
+    let project = super::pack::read_root_manifest(pkg_dir)?;
+    let packed_dir = super::pack::packed_dir(pkg_dir)?;
+    let manifest = super::pack::read_root_manifest(&packed_dir)?;
+    let target = resolve_publish_target(&manifest, &packed_dir, config, args, registry_override)?;
 
     // Pre-flight: ask the registry whether `name@version` is already
     // there. In fanout mode a hit is a silent skip (so `-r publish` is
@@ -515,10 +521,10 @@ async fn publish_one(
     // The tarball build only happens now that we know we're actually
     // going to PUT. A recursive no-op publish still avoids file
     // collection, gzip, and body hashing.
-    let (archive, manifest) = build_archive_for_publish(pkg_dir)?;
+    let (archive, manifest) = build_archive_for_publish(&packed_dir)?;
     super::pack::run_pack_lifecycle_post(scripts, pkg_dir).await?;
 
-    let lifecycle = Some((scripts, pkg_dir));
+    let lifecycle = Some((scripts, pkg_dir, &project));
     publish_archive(archive, manifest, target, client, args, lifecycle).await
 }
 
@@ -548,7 +554,7 @@ async fn publish_archive(
     target: PublishTarget,
     client: &RegistryClient,
     args: &PublishArgs,
-    lifecycle: Option<(LifecycleScripts, &Path)>,
+    lifecycle: Option<(LifecycleScripts, &Path, &PackageJson)>,
 ) -> miette::Result<PublishOutcome> {
     if args.dry_run {
         // Verify ambient OIDC availability without contacting Fulcio/Rekor,
@@ -647,8 +653,8 @@ async fn publish_archive(
         Err(failure) => return Err(publish_failure_report(failure)),
     }
 
-    if let Some((scripts, pkg_dir)) = lifecycle {
-        run_publish_lifecycle_post(scripts, pkg_dir, &manifest).await?;
+    if let Some((scripts, pkg_dir, project)) = lifecycle {
+        run_publish_lifecycle_post(scripts, pkg_dir, project).await?;
     }
 
     Ok(PublishOutcome {
@@ -868,6 +874,7 @@ fn build_archive_for_publish(pkg_dir: &Path) -> miette::Result<(BuiltArchive, Pa
         let mut archive = build_archive_with_package_json(
             pkg_dir,
             Some(serde_json::to_vec_pretty(&manifest_json).into_diagnostic()?),
+            Purpose::Publish,
         )?;
         archive.name = name;
         archive.filename = tarball_filename(&archive.name, &archive.version);
@@ -881,7 +888,8 @@ fn build_archive_for_publish(pkg_dir: &Path) -> miette::Result<(BuiltArchive, Pa
     let mut package_json = serde_json::to_vec_pretty(&manifest_json).into_diagnostic()?;
     package_json.push(b'\n');
 
-    let mut archive = build_archive_with_package_json(pkg_dir, Some(package_json))?;
+    let mut archive =
+        build_archive_with_package_json(pkg_dir, Some(package_json), Purpose::Publish)?;
     archive.name = name;
     normalize_archive_for_publish(&mut archive);
     Ok((archive, rewritten_manifest))

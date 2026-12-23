@@ -1196,7 +1196,7 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
             return Ok(Some(commands::npm_fallback::run("pkg", &args)?));
         }
         Some(Commands::Prefix(args)) => commands::prefix::run(args).await?,
-        Some(Commands::Prune(args)) => commands::prune::run(args).await?,
+        Some(Commands::Prune(args)) => commands::prune::run(args, effective_filter.clone()).await?,
         #[cfg(feature = "publish")]
         Some(Commands::Publish(args)) => {
             commands::publish::run(args, effective_filter.clone()).await?
@@ -1396,7 +1396,9 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
         }
         Some(Commands::Trust(args)) => commands::trust::run(args).await?,
         Some(Commands::Undeprecate(args)) => commands::undeprecate::run(args).await?,
-        Some(Commands::Unlink(args)) => commands::unlink::run(args).await?,
+        Some(Commands::Unlink(args)) => {
+            commands::unlink::run(args, effective_filter.clone()).await?
+        }
         Some(Commands::Unpublish(args)) => commands::unpublish::run(args).await?,
         Some(Commands::Update(args)) => {
             if let Some(code) = commands::update::run(args, effective_filter.clone()).await? {
@@ -1529,8 +1531,8 @@ async fn run_install_command(
     let env = aube_settings::values::capture_env();
     let cli_flags = args.to_cli_flag_bag(global_frozen, global_gvs);
     let ctx = files.ctx(&raw_ws, &env, &cli_flags);
-    let yaml_prefer_frozen = aube_settings::resolved::prefer_frozen_lockfile(&ctx);
-    let mut opts = args.into_options(global_frozen, yaml_prefer_frozen, cli_flags, env);
+    let configured = commands::install::FrozenOverride::configured(&ctx);
+    let mut opts = args.into_options(global_frozen, configured, cli_flags, env);
     opts.workspace_filter = filter;
     commands::install::run(opts).await?;
     Ok(())

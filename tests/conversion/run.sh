@@ -52,7 +52,7 @@ NUB="$(cd "$(dirname "$NUB")" && pwd)/$(basename "$NUB")"
 
 NUB_VERSION="$("$NUB" --version 2>/dev/null || echo '?')"
 
-ALL_FIXTURES=(simple peers empty-root-importer)
+ALL_FIXTURES=(simple peers empty-root-importer workspace-versions project-lockfiles)
 FIXTURES=("$@")
 [ ${#FIXTURES[@]} -gt 0 ] || FIXTURES=("${ALL_FIXTURES[@]}")
 
@@ -105,10 +105,32 @@ wipe_node_modules() {
 }
 
 stage_fixture() {
-  local fixture="$1" proj="$2"
+  local fixture="$1" proj="$2" src_pm="$3"
   rm -rf "$proj"
   mkdir -p "$proj"
-  cp -R "$HERE/fixtures/$fixture/." "$proj/"
+  copy_fixture "$fixture" "$proj" "$src_pm"
+}
+
+copy_fixture() {
+  cp -R "$HERE/fixtures/$1/." "$2/"
+  rm -rf "$2/older" "$2/sources"
+  list_projects_for "$3" "$2"
+}
+
+# list_projects_for <source_pm> <proj> — a workspace fixture lists its projects in
+# pnpm-workspace.yaml and in package.json. Leave the one the source PM reads, so the
+# target finds them only if the switch moved the list.
+list_projects_for() {
+  if [ "$1" != pnpm ]; then
+    rm -f "$2/pnpm-workspace.yaml"
+  elif [ -f "$2/pnpm-workspace.yaml" ]; then
+    node -e '
+      const fs = require("fs"), file = process.argv[1];
+      const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+      delete manifest.workspaces;
+      fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
+    ' "$2/package.json"
+  fi
 }
 
 # assert_node_modules <proj> <log>
@@ -129,6 +151,9 @@ assert_node_modules() {
       failed=1
     fi
   done <<< "$deps"
+  node "$HERE/../lib/declared-versions.mjs" "$proj" >"$log.installed" 2>&1 || failed=1
+  diff "$log.locked" "$log.installed" >>"$log" 2>&1 \
+    || { echo "FAILED: installed other versions (>) than the source lockfile has (<)" >>"$log"; failed=1; }
   return $failed
 }
 
@@ -148,12 +173,9 @@ RESULTS=()
 FAILS=0
 XPASSES=0
 
-# leg <fixture> <source_pm> <target_pm> <proj> <log>
-# Runs one conversion leg: source PM installs → nub converts → target PM frozen-installs.
-leg() {
-  local fixture="$1" src_pm="$2" tgt_pm="$3" proj="$4" log="$5"
-
-  # ── Step 1: source PM writes its lockfile ─────────────────────────────────
+# source_install <source_pm> <proj> <log> — the source PM installs and writes its lockfile.
+source_install() {
+  local src_pm="$1" proj="$2" log="$3"
   case "$src_pm" in
     npm)
       # Run npm in-place (cd), NOT via `npm install --prefix "$proj"`: for a
@@ -190,6 +212,24 @@ leg() {
         || { echo "FAILED: no yarn.lock written" >>"$log"; return 1; }
       ;;
   esac
+}
+
+# leg <fixture> <source_pm> <target_pm> <proj> <log>
+# Runs one conversion leg: source PM installs → nub converts → target PM frozen-installs.
+leg() {
+  local fixture="$1" src_pm="$2" tgt_pm="$3" proj="$4" log="$5"
+
+  # ── Step 1: source PM writes its lockfile ─────────────────────────────────
+  # A fixture's `older/` holds manifests that pin older releases. The lockfile keeps
+  # those under the real ranges, so a target that picks versions afresh shows.
+  if [ -d "$HERE/fixtures/$fixture/older" ]; then
+    cp -R "$HERE/fixtures/$fixture/older/." "$proj/"
+    list_projects_for "$src_pm" "$proj"
+    source_install "$src_pm" "$proj" "$log" || return 1
+    copy_fixture "$fixture" "$proj" "$src_pm"
+  fi
+  source_install "$src_pm" "$proj" "$log" || return 1
+  node "$HERE/../lib/declared-versions.mjs" "$proj" >"$log.locked" 2>&1 || true
 
   # ── Step 2: nub pm use <target> converts the lockfile ─────────────────────
   local nub_pm_arg
@@ -280,6 +320,13 @@ for fixture in "${FIXTURES[@]}"; do
   [ "$HAVE_PNPM" -eq 1 ] && src_pms+=(pnpm)
   [ "$HAVE_BUN"  -eq 1 ] && src_pms+=(bun)
   [ "$HAVE_YARN" -eq 1 ] && src_pms+=(yarn)
+  # A fixture's `sources` names the package managers it is about, when not all.
+  if [ -f "$HERE/fixtures/$fixture/sources" ]; then
+    only=" $(tr '\n' ' ' <"$HERE/fixtures/$fixture/sources")"
+    for i in "${!src_pms[@]}"; do
+      [[ "$only" == *" ${src_pms[$i]} "* ]] || unset "src_pms[$i]"
+    done
+  fi
 
   # Target PMs: npm, pnpm, bun (real frozen judge) + yarn (refusal judge).
   declare -a tgt_pms=()
@@ -289,7 +336,7 @@ for fixture in "${FIXTURES[@]}"; do
   # yarn as target: always test if yarn is available — it's a refusal assertion.
   [ "$HAVE_YARN" -eq 1 ] && tgt_pms+=(yarn)
 
-  for src_pm in "${src_pms[@]}"; do
+  for src_pm in ${src_pms[@]+"${src_pms[@]}"}; do
     for tgt_pm in "${tgt_pms[@]}"; do
       # No need to convert same format — skip (not a conversion).
       # Exception: yarn→yarn exercises the "lockfile kept as-is" path.
@@ -303,7 +350,7 @@ for fixture in "${FIXTURES[@]}"; do
       proj="$SANDBOX_ROOT/runs/$fixture--${src_pm}-to-${tgt_pm}"
       log="$SANDBOX_ROOT/logs/$fixture--${src_pm}-to-${tgt_pm}.log"
       : >"$log"
-      stage_fixture "$fixture" "$proj"
+      stage_fixture "$fixture" "$proj" "$src_pm"
 
       ok=0
       leg "$fixture" "$src_pm" "$tgt_pm" "$proj" "$log" || ok=$?

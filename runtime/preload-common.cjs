@@ -532,8 +532,12 @@ function nodeHookComposeBroken() {
 // nub's OWN preload chainer is not a foreign loader. It rides `--import` like one, so
 // a scan for loader flags finds it and nub forces ITSELF onto the async
 // tier — which spawns a loader worker, and Node re-runs every `--require` preload in
-// that worker's realm, so the CJS chain runs twice. Recognise and skip it.
-const NUB_CHAIN_MARKER = /[\\/]\.nub[\\/]preload-chain\./;
+// that worker's realm, so the CJS chain runs twice. Recognise and skip it. A launch file
+// is not one: it stands in for nub's own preload token, and reads here as that does.
+const NUB_CHAIN_MARKER = /[\\/]\.nub[\\/]preload-chain\.(?!runtime-)/;
+const NUB_LAUNCH_MARKER = /[\\/]\.nub[\\/]preload-chain\.runtime-/;
+// A chainer holding an `--import` the launcher folded out of an inherited NODE_OPTIONS.
+const NUB_IMPORTS_CHAIN_MARKER = /[\\/]\.nub[\\/]preload-chain\.imports-/;
 
 // Memoized like cliAsyncLoaderPresent, and for the same reason: the flags are fixed
 // before any user code runs, and the relabel guard now calls this per import-of-CJS,
@@ -566,21 +570,15 @@ function computeForeignAsyncLoaderFlagPresent() {
 // registers no loader — a small worker-startup cost on a shrinking Node band, never a crash.
 //
 // An inherited `--import` the launcher folded into its preload chainer counts as the flag
-// would. Folding takes it out of NODE_OPTIONS, so the launch records it in the runtime
-// snapshot every descendant carries, whichever path folded it (a file, a script, an
-// install script, a re-entrant `node`). The launcher routes preloads on the same list
-// (`async_tier_coming` in prepare_preload_chain).
+// would, and the chainer's name says it holds one. The launcher routes preloads on the
+// same fact (`async_tier_coming` in prepare_preload_chain).
 function shouldAutoAsyncTierAtPreload() {
   return nodeHookComposeBroken() && (foreignAsyncLoaderFlagPresent() || foldedImportPresent());
 }
 
 function foldedImportPresent() {
-  try {
-    const folded = JSONParse(process.env.__NUB_RUNTIME_CONFIG || "{}").foldedImports;
-    return ArrayIsArray(folded) && folded.length > 0;
-  } catch {
-    return false;
-  }
+  const values = optionValues(splitNodeOptions(process.env.NODE_OPTIONS), LOADER_OPTIONS);
+  return ArrayPrototypeSome(values, (value) => RegExpPrototypeTest(NUB_IMPORTS_CHAIN_MARKER, value));
 }
 
 // Does this Node's load validator refuse a missing source for CommonJS? Measured per
@@ -2691,7 +2689,7 @@ function wrapChildProcessCompileCache(cp) {
 function coverageActiveInProcess() {
   if (process.env.NODE_V8_COVERAGE) return true;
   // By name, so `--experimental_test_coverage` and `=1` count. Node refuses the
-  // switch in NODE_OPTIONS, which carries Nub's own `--test-coverage-exclude`.
+  // switch in NODE_OPTIONS.
   const hasCovFlag = (a) => {
     if (typeof a !== "string") return false;
     const name = optionName(a);
@@ -3408,17 +3406,17 @@ function markerTokens(marker) {
 }
 
 // Could a preload still run after nub's own? True whenever an `--import`/`--loader`
-// token names anything but nub's own preload — a user entry on its own token, or the
-// preload chainer when the spawn path gave it one instead of loading it from inside
-// nub's preload. Deliberately conservative, and deliberately not
-// `foreignAsyncLoaderFlagPresent`, whose question is a different one: it treats the
-// chainer as nub's own (correct for tier selection, wrong here, since the chainer is
-// precisely what must not be front-run) and reads nub's compat-tier `--import` as
-// foreign.
+// token names anything but nub's own preload, or the launch file standing in for it — a
+// user entry on its own token, or the preload chainer when the spawn path gave it one
+// instead of loading it from inside nub's preload. Deliberately conservative, and
+// deliberately not `foreignAsyncLoaderFlagPresent`, whose question is a different one:
+// it treats the chainer as nub's own (correct for tier selection, wrong here, since the
+// chainer is precisely what must not be front-run) and reads nub's compat-tier
+// `--import` as foreign.
 function anotherPreloadMayFollow() {
   const ourDir = dirname(__filename);
   for (const value of optionValues(startupArgs(), LOADER_OPTIONS)) {
-    if (value === "") continue;
+    if (value === "" || RegExpPrototypeTest(NUB_LAUNCH_MARKER, value)) continue;
     let path = value;
     if (path.startsWith("file:")) {
       try { path = fileURLToPath(path); } catch { return true; }
@@ -3775,27 +3773,22 @@ function isPlainish(value) {
 //  2. Loading them here means nub stops GUESSING each entry's module format from its
 //     file extension; Node's own resolver decides at load time.
 //
-// Resolution base is the CWD, not nub's runtime dir. That is what Node does for a
-// `--require`/`--import` specifier (measured: a bare specifier resolves through the
-// node_modules walk-up from the CWD, and fails outside the project), whereas nub's
-// runtime dir would resolve a bare entry against nub's OWN dependencies. Relative
-// entries already arrive absolute from the Rust side; bare ones do not.
-// The chainer path, present only when the spawn path decided nub's OWN preload
-// should load it (no second NODE_OPTIONS token exists in that case). Absent when
-// the chainer got its own `--import` — loading it in both places would run the
-// user's entries twice.
+// The chainer nub's OWN preload loads arrives on `globalThis`, from the launch file that
+// loaded that preload (`write_launch_file` in cli.rs): NODE_OPTIONS reaches a child whose
+// environment a task runner filtered, where a `__NUB_*` variable does not. Taken off it
+// here, before any user code. Null when no launch file ran, or when the chainer has its
+// own `--import`, and loading it from here too would run the user's entries twice.
+const PRELOAD_CHAIN = (() => {
+  const chain = globalThis.__nubPreloadChain;
+  delete globalThis.__nubPreloadChain;
+  return typeof chain === "string" ? chain : null;
+})();
 function userPreloadChain() {
-  try {
-    const chain = JSONParse(process.env.__NUB_RUNTIME_CONFIG || "{}").preloadChain;
-    return typeof chain === "string" && chain.length > 0 ? chain : null;
-  } catch {
-    return null;
-  }
+  return PRELOAD_CHAIN;
 }
 
 // Fast tier, `.cjs`-only entries: load the chainer SYNCHRONOUSLY, so `--require`'s
-// synchronous-entry semantics (R1) survive. The chainer's own `require()` calls
-// resolve from ITS directory, which is inside the user's project.
+// synchronous-entry semantics (R1) survive.
 function requireUserPreloadChain() {
   const chain = userPreloadChain();
   if (chain) module.require(chain);
@@ -3879,3 +3872,4 @@ module.exports = {
   importUserPreloadChain,
   loadCoreAsCommonJs,
 };
+//# sourceURL=nub-runtime/preload-common.cjs

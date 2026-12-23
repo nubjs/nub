@@ -73,6 +73,27 @@ pub fn pick_version_for_add<'a>(
     range: &str,
     minimum_release_age: Option<&crate::MinimumReleaseAge>,
 ) -> PickResult<'a> {
+    pick_direct_version(
+        packument,
+        registry_name,
+        range,
+        minimum_release_age,
+        None,
+        false,
+    )
+}
+
+/// [`pick_version_for_add`] as a resolve picks for a dependency of the project:
+/// the `locked` version stays when the range admits it, and `lowest` is for the
+/// resolution modes that take the lowest version.
+pub fn pick_direct_version<'a>(
+    packument: &'a Packument,
+    registry_name: &str,
+    range: &str,
+    minimum_release_age: Option<&crate::MinimumReleaseAge>,
+    locked: Option<&str>,
+    lowest: bool,
+) -> PickResult<'a> {
     let cutoff = minimum_release_age.and_then(|m| m.cutoff());
     let range = registry_alias_range(range);
     let strict = minimum_release_age.is_some_and(|m| m.strict);
@@ -89,8 +110,8 @@ pub fn pick_version_for_add<'a>(
     pick_version(
         packument,
         range,
-        None,
-        false,
+        locked,
+        lowest,
         cutoff.as_deref(),
         None,
         strict,
@@ -169,15 +190,8 @@ pub(crate) fn classify_version_age(
                 AgeVerdict::TooNew
             }
         }
-        // npm's FULL `time` map always carries the `created`/`modified`
-        // bookkeeping keys beside the version keys, so a raw `is_empty()` would
-        // misread a mirror serving only those as "populated, with holes" and
-        // gate every version. Key on any non-bookkeeping entry instead.
         None => {
-            let has_version_times = packument
-                .time
-                .keys()
-                .any(|k| k != "created" && k != "modified");
+            let has_version_times = aube_registry::dates_versions(&packument.time);
             let modified_proves_maturity =
                 !has_version_times && packument.modified.as_deref().is_some_and(|m| m <= c);
             if modified_proves_maturity || !strict {
@@ -372,13 +386,17 @@ pub(crate) fn pick_version<'a>(
     // line, or unwithdrawn experimental publish). Skipped when
     // `pick_lowest` is on (TimeBased mode wants the floor of the range,
     // not the publisher's preferred build).
-    if !pick_lowest
-        && let Some(latest_ver) = packument.dist_tags.get("latest")
-        && let Ok(v) = node_semver::Version::parse(latest_ver)
-        && range.satisfies_node(&v)
-        && passes_cutoff(latest_ver, Some(&v))
-        && let Some(meta) = packument.versions.get(latest_ver)
-    {
+    //
+    // A deprecated `latest` is the pick only where the range admits nothing
+    // but deprecated versions, or the project's package manager takes it anyway.
+    let latest = packument.dist_tags.get("latest").filter(|latest| {
+        !pick_lowest
+            && node_semver::Version::parse(latest)
+                .is_ok_and(|v| range.satisfies_node(&v) && passes_cutoff(latest, Some(&v)))
+    });
+    let latest = latest.and_then(|latest| packument.versions.get(latest));
+    let takes_deprecated = aube_util::engine_context().takes_deprecated_latest;
+    if let Some(meta) = latest.filter(|meta| takes_deprecated || meta.deprecated.is_none()) {
         return PickResult::Found(meta);
     }
 
@@ -426,7 +444,8 @@ pub(crate) fn pick_version<'a>(
     }
 
     if let Some((_, meta)) = best {
-        return PickResult::Found(meta);
+        let latest = latest.filter(|_| meta.deprecated.is_some());
+        return PickResult::Found(latest.unwrap_or(meta));
     }
 
     // Strict mode (or no cutoff active): give up. Distinguish age-gate
@@ -766,6 +785,18 @@ pub(crate) fn version_satisfies(version: &str, range_str: &str) -> bool {
             None => false,
         })
     })
+}
+
+/// Whether the registry's `version` is newer than `member`, a workspace
+/// member's. A member whose version is no semver never outranks it, as in pnpm.
+pub fn is_newer(version: &str, member: &str) -> bool {
+    match (
+        node_semver::Version::parse(version),
+        node_semver::Version::parse(member),
+    ) {
+        (Ok(version), Ok(member)) => version > member,
+        _ => true,
+    }
 }
 
 /// Whether `range_str` parses as a semver range at all.

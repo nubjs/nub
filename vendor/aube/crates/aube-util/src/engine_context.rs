@@ -16,7 +16,7 @@
 //! resolve. So it is backed by a `RwLock` and populated incrementally:
 //! [`update_engine_context`] mutates individual fields in place, while
 //! [`set_engine_context`] replaces the whole struct. [`engine_context`] returns
-//! a snapshot clone.
+//! a snapshot: later updates leave it as it was.
 //!
 //! **Default = upstream-neutral for every field.** Standalone aube (and any
 //! test) that never touches the context gets exactly upstream behavior:
@@ -24,10 +24,18 @@
 //! runtime analogue of [`AUBE`](crate::identity::AUBE) being the unset
 //! [`Embedder`] fallback.
 
+use crate::pkg::{MemberPick, PlainRanges};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// See [`EngineContext::pending_node`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNode {
+    /// `None` for a range: it names no one version until it is downloaded.
+    pub version: Option<String>,
+}
 
 /// Command-line platform selection, one entry per axis.
 ///
@@ -51,6 +59,24 @@ impl CliSupportedArchitectures {
     }
 }
 
+/// What `add` writes to `package.json` where package managers differ (measured
+/// on pnpm 10.34, 11.29 and 12.30, npm 11.20 and Bun 1.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AddConvention {
+    /// A dependency the project has, named without a version, keeps what it
+    /// declares. For a range, the version picked is saved behind the range's
+    /// own operator.
+    #[default]
+    Pnpm,
+    /// Such a dependency moves to the newest version its range admits. The
+    /// version picked is saved behind the save prefix, unless that reaches
+    /// further than the range.
+    Npm,
+    /// Such a dependency moves to its latest version. A range is saved as typed.
+    /// Yarn's way too.
+    Bun,
+}
+
 /// Which project `.npmrc` files a command inside a workspace reads. Every
 /// package manager reads the workspace root's `.npmrc`, whichever member a
 /// command targets; they disagree on whether the `.npmrc` of the package the
@@ -65,6 +91,43 @@ pub enum WorkspaceNpmrc {
     /// The root `.npmrc` alone; a member `.npmrc` is never read: pnpm 11, npm,
     /// Bun.
     RootOnly,
+}
+
+/// Whose rules supply a peer that nothing on its package's path provides: which
+/// version a workspace member's missing peer takes, of those the graph holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PeerHoisting {
+    /// pnpm 11 and later. A required peer takes the workspace root's version, else
+    /// the highest in range. An optional one takes the root's if in range, else the
+    /// highest in range, else the root's. One a package names only in
+    /// `peerDependenciesMeta` counts as optional, and a version only the lockfile
+    /// holds comes after the tree's.
+    #[default]
+    Pnpm11,
+    /// pnpm 9 and 10. A required peer takes the root's version, else the highest
+    /// there is. An optional one takes the highest in range, else the root's. Only
+    /// `peerDependencies` counts, and the lockfile's versions rank with the tree's.
+    Pnpm10,
+    /// npm keeps a peer in range: the root's version if it is, else the highest.
+    Npm,
+    /// Bun binds the root's version, in range or not.
+    Bun,
+    /// The peers of an npm, Bun or Yarn lockfile, which sit where it places them.
+    /// The copy recorded for a package decides, and no hoisting rule outranks it.
+    Placed,
+}
+
+impl PeerHoisting {
+    /// Whether the workspace root's version provides a member's missing peer ahead
+    /// of every other version in the graph.
+    pub fn takes_root_first(self, optional: bool, in_range: bool) -> bool {
+        match self {
+            Self::Pnpm11 => in_range || !optional,
+            Self::Pnpm10 => !optional,
+            Self::Npm => in_range,
+            Self::Bun | Self::Placed => true,
+        }
+    }
 }
 
 /// Per-invocation values an embedder computes and hands to aube.
@@ -87,6 +150,11 @@ pub struct EngineContext {
     /// typically from `PackageJson::tagged_overrides`.
     pub embedder_overrides: Option<crate::overrides::OverrideMap>,
 
+    /// Where a command that adds an override writes it. A tool that scopes
+    /// [`embedder_overrides`](Self::embedder_overrides) sets the home its scope
+    /// reads, or the new override would never apply.
+    pub overrides_home: OverridesHome,
+
     /// Whether Bun's top-level `trustedDependencies` array contributes to the
     /// lifecycle build allowlist. `true` (default) preserves upstream behavior
     /// — `trustedDependencies` unions into the allowlist. `false` makes
@@ -94,6 +162,12 @@ pub struct EngineContext {
     /// whose active package manager ignores the field (every PM except Bun, and
     /// Bun itself from the version that dropped it).
     pub trusted_dependencies_honored: bool,
+
+    /// Whether every runtime a project declares is downloaded (`Some(true)`) or
+    /// none (`Some(false)`), as pnpm's `runtimeOnFail` can say. `None` (default)
+    /// leaves it to the `onFail` of each entry. A lockfile records the runtimes
+    /// that are downloaded, so this decides which of its pins are current.
+    pub runtime_downloads: Option<bool>,
 
     /// Whether aube reads the *branded pnpm* config-compat surface. `true`
     /// (default) is upstream behavior: aube consults pnpm's surfaces alongside
@@ -123,6 +197,32 @@ pub struct EngineContext {
     /// two gates are separate because the files are loaded through different
     /// paths; an embedder may still derive both from the active project identity.
     pub read_branded_pnpm_config: bool,
+
+    /// Which file holds pnpm's settings, where
+    /// [`read_branded_pnpm_config`](Self::read_branded_pnpm_config) reads
+    /// pnpm's files at all. What a command records goes there too. Which builds
+    /// `package.json` approves or turns down counts under every pnpm: see
+    /// `PackageJson::build_policy_objects`.
+    pub pnpm_settings: PnpmSettings,
+
+    /// What a dependency on a plain range gets where the project doesn't set
+    /// `linkWorkspacePackages`. npm, Yarn 1, Bun and pnpm 8 link the workspace
+    /// member that meets it; pnpm 9 and later take the registry's package.
+    pub plain_ranges: PlainRanges,
+
+    /// Whether that member is linked where the registry has a newer version in
+    /// the range, unless the project sets `preferWorkspacePackages`.
+    pub member_pick: MemberPick,
+
+    /// Whether an install checks the versions its lockfile holds against a
+    /// `minimumReleaseAge` that the project or the user set, as pnpm 11 and 12
+    /// do. Elsewhere the limit applies as a version is picked, and a lockfile
+    /// is taken as it is.
+    pub checks_locked_versions: bool,
+
+    /// Whether CI freezes the lockfile under `preferFrozenLockfile: true` as well.
+    /// pnpm 11 and 12 do, since that is their default. pnpm 10 only prefers it.
+    pub ci_freezes_preferred_lockfile: bool,
 
     /// Whether aube reads pnpm's GLOBAL / user-scope pnpm-named config files:
     /// `<configDir>/config.yaml` (pnpm v11's global settings file) and
@@ -213,10 +313,25 @@ pub struct EngineContext {
     /// an unset `${VAR}` stays as written.
     pub npmrc_lossy_env: bool,
 
-    /// Whether a fresh resolve supplies an optional peer that a package names
-    /// only in `peerDependenciesMeta` from elsewhere in the graph, as pnpm 11
-    /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
-    pub hoist_meta_only_peers: bool,
+    /// Whose rules a resolve hoists missing peers by. An embedder mirroring another
+    /// package manager names it here.
+    pub peer_hoisting: PeerHoisting,
+
+    /// Whether a range takes a `latest` it admits although that release is
+    /// deprecated and it admits another that isn't, as in pnpm before 11.28.0 and
+    /// Bun before 1.4.4. npm and later releases of both pass such a `latest` over.
+    pub takes_deprecated_latest: bool,
+
+    /// Whether the lockfile takes the SSH address of a hosted Git repository
+    /// that only SSH reached, as pnpm 9 to 11 do. pnpm 12 records the HTTPS one
+    /// for every machine, for a dependency declared by its SSH address too, and
+    /// leaves SSH to Git's `insteadOf`; an embedder mirroring it sets it `false`.
+    pub records_ssh_git_remote: bool,
+
+    /// The pnpm the project declares, a version or a range, which decides what
+    /// its workspace yaml may hold: pnpm 12 added `permissions`, `include` and
+    /// `catalog.entries` release by release. `None` reads all of them.
+    pub declared_pnpm: Option<aube_semver::Range>,
 
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
     /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
@@ -224,11 +339,21 @@ pub struct EngineContext {
     /// embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub ignored_pnpmfile_keeps_checksum: bool,
 
+    /// Whether a `pnpm-lock.yaml` names a patch's file beside its hash, as pnpm 9
+    /// and 10 write and require it. pnpm 11 reads that and writes the hash alone;
+    /// an embedder mirroring it sets it `false`.
+    pub patches_record_path: bool,
+
     /// Whether `pnpmfileChecksum` covers a project pnpmfile that is also the
     /// global one, as pnpm 11 does. pnpm 10 loads such a file once, as the
     /// global, and leaves it out; an embedder mirroring a pnpm 9 or 10
     /// incumbent sets it `false`.
     pub global_pnpmfile_duplicate_hashed: bool,
+
+    /// Whether `list` at the root of a workspace covers every project, as in pnpm 11
+    /// and later. pnpm 10 lists the root alone; an embedder mirroring a pnpm 9 or 10
+    /// incumbent sets it `false`.
+    pub list_covers_workspace: bool,
 
     /// Whether `--frozen-lockfile` installs a `pnpm-lock.yaml` that no longer
     /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
@@ -298,6 +423,9 @@ pub struct EngineContext {
     /// `npm_config_token`. Only these two — the high-impact CI-credentials
     /// pair — are mapped; the wider `BUN_CONFIG_*` install-behavior family
     /// (retry counts, lockfile toggles, …) is not honored.
+    ///
+    /// It also gates a workspace's top-level `catalog` and `catalogs`, which
+    /// only Bun reads.
     pub read_bun_config: bool,
 
     /// Whether manifest-root map settings owned by an embedder whose
@@ -317,14 +445,20 @@ pub struct EngineContext {
     pub pnpmfile_default_enabled: bool,
 
     /// Additional user-scope `.npmrc`-shaped entries supplied by an embedder.
-    /// Empty by default. These are inserted below the real user `.npmrc`, so a
-    /// developer's own npm config keeps normal precedence.
+    /// Empty by default. [`synthetic_npmrc_wins`](Self::synthetic_npmrc_wins)
+    /// ranks them against the real files.
     pub synthetic_user_npmrc_entries: Vec<(String, String)>,
 
     /// Additional project-scope `.npmrc`-shaped entries supplied by an
-    /// embedder. Empty by default. These are inserted below the real project
-    /// `.npmrc`, preserving explicit project npm config precedence.
+    /// embedder. Empty by default. They outrank the synthetic user ones.
     pub synthetic_project_npmrc_entries: Vec<(String, String)>,
+
+    /// Whether the synthetic entries outrank every real `.npmrc`, the project's
+    /// included, as Bun's `bunfig.toml` files do since 1.4. `false` (default)
+    /// puts them all below the user's `.npmrc`, as Bun did before. A minimum
+    /// release age ranks the same either way: the project's synthetic one below
+    /// the project's `.npmrc` and above the user's, the user's below both.
+    pub synthetic_npmrc_wins: bool,
 
     /// Project-scoped settings supplied directly by an embedder. Unlike
     /// [`synthetic_project_npmrc_entries`](Self::synthetic_project_npmrc_entries),
@@ -400,6 +534,12 @@ pub struct EngineContext {
     /// entry. `None` (default) keeps the PATH probe — upstream behavior.
     pub runtime_node_version: Option<String>,
 
+    /// The Node the project pins, while this machine doesn't have it yet.
+    /// `engines` are checked against it rather than against the Node on `PATH`,
+    /// which the project won't run on. `None` (default) when there is no such
+    /// pin.
+    pub pending_node: Option<PendingNode>,
+
     /// Replacement lifecycle `npm_config_user_agent` product token. `None`
     /// (default) falls back to the compile-time [`Embedder::user_agent`] —
     /// standalone aube reports `aube/<version>`. An embedder sets `Some` when
@@ -411,27 +551,9 @@ pub struct EngineContext {
     /// [`Embedder::user_agent`]: crate::identity::Embedder::user_agent
     pub lifecycle_user_agent_product: Option<String>,
 
-    /// Whether a bare *exact* version on `add` (`add pkg@1.2.3`, or a bare
-    /// `add pkg` that resolves to a concrete version) is saved to
-    /// `package.json` with the configured `save-prefix` applied (e.g.
-    /// `"^1.2.3"`) rather than the literal version (`"1.2.3"`). `false`
-    /// (default) preserves upstream aube/pnpm behavior: pnpm and bun write the
-    /// user-typed bare version verbatim, so standalone aube (a pnpm drop-in)
-    /// does too. An embedder mirroring an **npm** incumbent sets this `true`,
-    /// because real `npm install pkg@1.2.3` applies its `save-prefix` default
-    /// (`^`) and writes `"^1.2.3"`.
-    ///
-    /// This gates ONLY the bare-exact-version path. An explicit *range*
-    /// (`add pkg@^1`, `add pkg@~1.2`, `add pkg@>=1`) is always preserved
-    /// verbatim on every PM, and `--save-exact` (or `save-exact=true`) always
-    /// pins the bare version regardless of this posture. The prefix applied is
-    /// the resolved `save-prefix` (honoring `.npmrc` `save-prefix` /
-    /// `save-exact`), so a custom `save-prefix=~` yields `"~1.2.3"`.
-    ///
-    /// Embedder-fixed per invocation: the host derives it from the project's
-    /// incumbent PM, exactly like [`read_branded_pnpm_config`](Self::read_branded_pnpm_config)
-    /// and the other incumbent-keyed read postures. aube assigns no policy.
-    pub npm_save_prefix_on_bare_exact: bool,
+    /// Whose way `add` writes `package.json`. An embedder derives it from the
+    /// package manager of the project.
+    pub add_convention: AddConvention,
 
     /// Whether pnpm's `namedRegistries` alias→URL routing is active — a dep
     /// spec like `"@work/constants": "work:1.x.x"` resolves from the aliased
@@ -484,8 +606,10 @@ pub struct EngineContext {
     /// only affects freshly-resolved packages). Same shape as the replacement
     /// seam (`selector -> body`, npm/yarn camelCase bodies).
     ///
+    /// A function rather than the map, so that only a resolve parses it.
+    ///
     /// [`embedder_package_extensions`]: Self::embedder_package_extensions
-    pub bundled_package_extensions: Option<BTreeMap<String, serde_json::Value>>,
+    pub bundled_package_extensions: Option<fn() -> &'static BTreeMap<String, serde_json::Value>>,
 
     /// Whether the embedder treats `packageExtensions` as a checksummed,
     /// drift-enforced config like pnpm does. `false` (default) preserves
@@ -532,22 +656,61 @@ pub struct ScriptShell {
     pub restore_env_casing: bool,
 }
 
+/// Where a pnpm reads its settings: the `pnpm` object in `package.json`, or
+/// `pnpm-workspace.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PnpmSettings {
+    /// `package.json`: pnpm before 10.5.0.
+    Manifest,
+    /// As [`Self::ManifestFirst`], but overrides from `package.json` alone:
+    /// pnpm 10.5.0.
+    ManifestOverrides,
+    /// Both files: later releases of pnpm 10. A setting in `package.json`
+    /// replaces the workspace file's as a whole.
+    ManifestFirst,
+    /// The workspace file: pnpm 11 and later.
+    Workspace,
+}
+
+/// The field a project's package manager reads overrides from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverridesHome {
+    /// `overrides` in `package.json`: npm, Bun, and the engine's own projects.
+    Overrides,
+    /// `resolutions` in `package.json`: Yarn.
+    Resolutions,
+    /// `overrides` among pnpm's settings, in whichever file holds those.
+    PnpmSettings,
+}
+
 impl Default for EngineContext {
     /// Upstream-neutral defaults — an unset context reproduces standalone aube
     /// behavior for every seam.
     fn default() -> Self {
         Self {
             embedder_overrides: None,
+            overrides_home: OverridesHome::Overrides,
             trusted_dependencies_honored: true,
+            runtime_downloads: None,
             read_branded_pnpm_config: true,
+            pnpm_settings: PnpmSettings::ManifestFirst,
+            plain_ranges: PlainRanges::Members,
+            member_pick: MemberPick::Member,
+            checks_locked_versions: false,
+            ci_freezes_preferred_lockfile: false,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
-            hoist_meta_only_peers: true,
+            peer_hoisting: PeerHoisting::Pnpm11,
+            takes_deprecated_latest: false,
+            records_ssh_git_remote: true,
+            declared_pnpm: None,
             ignored_pnpmfile_keeps_checksum: true,
+            patches_record_path: true,
             global_pnpmfile_duplicate_hashed: true,
+            list_covers_workspace: true,
             frozen_accepts_local_drift: false,
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
@@ -560,6 +723,7 @@ impl Default for EngineContext {
             pnpmfile_default_enabled: true,
             synthetic_user_npmrc_entries: Vec::new(),
             synthetic_project_npmrc_entries: Vec::new(),
+            synthetic_npmrc_wins: false,
             project_config_settings: Vec::new(),
             cli_supported_architectures: CliSupportedArchitectures::default(),
             path_prepends: Vec::new(),
@@ -567,8 +731,9 @@ impl Default for EngineContext {
             runtime_node_dir: None,
             runtime_node_bin: None,
             runtime_node_version: None,
+            pending_node: None,
             lifecycle_user_agent_product: None,
-            npm_save_prefix_on_bare_exact: false,
+            add_convention: AddConvention::default(),
             named_registries_enabled: false,
             embedder_package_extensions: None,
             bundled_package_extensions: None,
@@ -578,25 +743,39 @@ impl Default for EngineContext {
     }
 }
 
-static ACTIVE: OnceLock<RwLock<EngineContext>> = OnceLock::new();
-
-fn active() -> &'static RwLock<EngineContext> {
-    ACTIVE.get_or_init(|| RwLock::new(EngineContext::default()))
+impl EngineContext {
+    /// Whether the project's pnpm can be `release` or a later one, which it can
+    /// be where the project declares none.
+    pub fn pnpm_reaches(&self, (major, minor, patch): (u64, u64, u64)) -> bool {
+        let Some(declared) = &self.declared_pnpm else {
+            return true;
+        };
+        aube_semver::Range::parse(&format!(">={major}.{minor}.{patch}"))
+            .is_some_and(|from| declared.intersects(&from))
+    }
 }
 
-/// A snapshot clone of the active engine context, or
-/// [`EngineContext::default`] when nothing was set. Never panics.
-pub fn engine_context() -> EngineContext {
+static ACTIVE: OnceLock<RwLock<Arc<EngineContext>>> = OnceLock::new();
+
+fn active() -> &'static RwLock<Arc<EngineContext>> {
+    ACTIVE.get_or_init(Default::default)
+}
+
+/// A snapshot of the active engine context, or [`EngineContext::default`] when
+/// nothing was set. Shared rather than copied, because one command reads it
+/// hundreds of times. Never panics.
+pub fn engine_context() -> Arc<EngineContext> {
     match active().read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
+        Ok(guard) => Arc::clone(&guard),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
     }
 }
 
 /// Replace the whole engine context. Use when an embedder computes every field
 /// at once; prefer [`update_engine_context`] when populating fields across the
 /// different phases of a run.
-pub fn set_engine_context(context: EngineContext) {
+pub fn set_engine_context(context: impl Into<Arc<EngineContext>>) {
+    let context = context.into();
     match active().write() {
         Ok(mut guard) => *guard = context,
         Err(poisoned) => *poisoned.into_inner() = context,
@@ -608,14 +787,33 @@ pub fn set_engine_context(context: EngineContext) {
 /// embedder can populate one field per phase without clobbering the others.
 pub fn update_engine_context(f: impl FnOnce(&mut EngineContext)) {
     match active().write() {
-        Ok(mut guard) => f(&mut guard),
-        Err(poisoned) => f(&mut poisoned.into_inner()),
+        Ok(mut guard) => f(Arc::make_mut(&mut guard)),
+        Err(poisoned) => f(Arc::make_mut(&mut poisoned.into_inner())),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_reaches_the_newest_pnpm_it_admits() {
+        for (declared, reaches) in [
+            (None, true),
+            (Some("12.14.0"), false),
+            (Some("12.15.0"), true),
+            (Some("^12.10.0"), true),
+            (Some("~12.14.0"), false),
+            (Some(">=12.12.0 <12.15.0"), false),
+            (Some("11 || 12"), true),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            assert_eq!(context.pnpm_reaches((12, 15, 0)), reaches, "{declared:?}");
+        }
+    }
 
     /// With nothing set, every field is upstream-neutral. This is the
     /// behavior-neutrality contract: an embedder that sets nothing gets aube.
@@ -641,11 +839,12 @@ mod tests {
         assert_eq!(ctx.runtime_node_dir, None);
         assert_eq!(ctx.runtime_node_bin, None);
         assert_eq!(ctx.runtime_node_version, None);
+        assert_eq!(ctx.pending_node, None);
         assert_eq!(ctx.lifecycle_user_agent_product, None);
-        assert!(!ctx.npm_save_prefix_on_bare_exact);
+        assert_eq!(ctx.add_convention, AddConvention::Pnpm);
         assert!(!ctx.named_registries_enabled);
         assert_eq!(ctx.embedder_package_extensions, None);
-        assert_eq!(ctx.bundled_package_extensions, None);
+        assert!(ctx.bundled_package_extensions.is_none());
         assert!(!ctx.enforce_package_extensions_checksum);
     }
 }

@@ -19,3 +19,4 @@ import { createRequire } from "node:module";
 
 const require_ = createRequire(import.meta.url);
 require_("./preload-common.cjs").restoreCompileCacheEnv();
+//# sourceURL=nub-runtime/compile-cache-restore.mjs

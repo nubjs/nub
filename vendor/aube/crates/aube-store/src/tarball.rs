@@ -7,8 +7,14 @@ use std::path::{Path, PathBuf};
 /// `node_modules` directories are skipped, non-files are ignored, and each
 /// relative path, content hash, and executable bit contributes to the result.
 /// The install freshness check uses it without writing the files to the CAS.
-pub fn directory_content_fingerprint(dir: &Path) -> Result<String, Error> {
-    let entries = collect_directory_fingerprints(dir, true)?;
+///
+/// `bundled` lists what is installed from below `node_modules` all the same,
+/// as for [`Store::import_files`].
+pub fn directory_content_fingerprint(
+    dir: &Path,
+    bundled: &[(PathBuf, String)],
+) -> Result<String, Error> {
+    let entries = collect_directory_fingerprints(dir, bundled, true)?;
     Ok(content_fingerprint(&entries))
 }
 
@@ -16,8 +22,11 @@ pub fn directory_content_fingerprint(dir: &Path) -> Result<String, Error> {
 /// [`directory_content_fingerprint`]. This stats every included file but does
 /// not read its contents, letting warm install checks avoid unbounded file I/O
 /// when the source tree is unchanged.
-pub fn directory_metadata_fingerprint(dir: &Path) -> Result<String, Error> {
-    let entries = collect_directory_fingerprints(dir, false)?;
+pub fn directory_metadata_fingerprint(
+    dir: &Path,
+    bundled: &[(PathBuf, String)],
+) -> Result<String, Error> {
+    let entries = collect_directory_fingerprints(dir, bundled, false)?;
     Ok(metadata_fingerprint(&entries))
 }
 
@@ -25,8 +34,11 @@ pub fn directory_metadata_fingerprint(dir: &Path) -> Result<String, Error> {
 ///
 /// State writes need both values. Combining them avoids a second traversal
 /// after reading the source files for the authoritative content fingerprint.
-pub fn directory_fingerprints(dir: &Path) -> Result<(String, String), Error> {
-    let entries = collect_directory_fingerprints(dir, true)?;
+pub fn directory_fingerprints(
+    dir: &Path,
+    bundled: &[(PathBuf, String)],
+) -> Result<(String, String), Error> {
+    let entries = collect_directory_fingerprints(dir, bundled, true)?;
     Ok((
         content_fingerprint(&entries),
         metadata_fingerprint(&entries),
@@ -82,20 +94,22 @@ fn metadata_fingerprint(entries: &[DirectoryFileFingerprint]) -> String {
 
 fn collect_directory_fingerprints(
     source: &Path,
+    bundled: &[(PathBuf, String)],
     hash_content: bool,
 ) -> Result<Vec<DirectoryFileFingerprint>, Error> {
+    let fingerprint = |path: &Path, rel: String| {
+        let metadata = std::fs::metadata(path)
+            .map_err(|e| Error::Tar(format!("metadata {}: {e}", path.display())))?;
+        fingerprint_file(path, rel, &metadata, hash_content)
+    };
     let mut entries = Vec::new();
     if source.is_file() {
-        let metadata = std::fs::metadata(source)
-            .map_err(|e| Error::Tar(format!("metadata {}: {e}", source.display())))?;
-        entries.push(fingerprint_file(
-            source,
-            String::new(),
-            &metadata,
-            hash_content,
-        )?);
+        entries.push(fingerprint(source, String::new())?);
     } else {
         collect_directory_fingerprints_recursive(source, source, hash_content, &mut entries)?;
+    }
+    for (path, rel) in bundled {
+        entries.push(fingerprint(path, rel.clone())?);
     }
     Ok(entries)
 }
@@ -389,42 +403,8 @@ impl Store {
             }
 
             let mut entry = entry.map_err(|e| Error::Tar(e.to_string()))?;
-
-            // Directories don't carry content, skip them. PAX global
-            // and extension headers (type `g` / `x`) carry metadata
-            // only — GitHub-generated tarballs (e.g. `imap@0.8.19`)
-            // start with one that embeds the source git blob SHA.
-            // npm/pnpm/bun tolerate these; we do too. Every other
-            // non-regular entry type (symlink, hardlink, character
-            // device, block device, fifo) is rejected. Real npm
-            // packages ship files and directories only. Symlink and
-            // hardlink entries are the load-bearing primitive of the
-            // node-tar CVE-2021-37701 class and have no legitimate
-            // use here.
-            let entry_type = entry.header().entry_type();
-            // GNU LongName/LongLink and PAX X-headers carry metadata
-            // for the next real entry. The tar crate folds the long
-            // name into Entry::path() automatically. Just skip the
-            // metadata records themselves.
-            if entry_type.is_dir()
-                || matches!(
-                    entry_type,
-                    tar::EntryType::XGlobalHeader
-                        | tar::EntryType::XHeader
-                        | tar::EntryType::GNULongName
-                        | tar::EntryType::GNULongLink
-                )
-            {
+            if !is_package_file(&entry) {
                 continue;
-            }
-            if !matches!(
-                entry_type,
-                tar::EntryType::Regular | tar::EntryType::Continuous
-            ) {
-                core::hint::cold_path();
-                return Err(Error::Tar(format!(
-                    "tarball entry type {entry_type:?} is not allowed"
-                )));
             }
 
             // Reject oversized entries up front on the declared size
@@ -591,6 +571,44 @@ impl Store {
 // tripped. Rayon dispatch is cheap on tiny batches.
 // AUBE_DISABLE_PARALLEL_IMPORT kills the parallel path entirely.
 const PARALLEL_IMPORT_THRESHOLD: usize = 16;
+
+/// Whether an entry of a package archive is one of the package's files. Every
+/// other entry is skipped, never materialized and never refused: a directory is
+/// implied by the paths under it, a metadata header (the PAX global header a
+/// GitHub tarball opens with) carries none, and a symlink, hardlink, device or
+/// fifo is dropped as npm drops it: pacote extracts only `File` entries. A
+/// dropped link creates nothing, so the node-tar CVE-2021-37701 class, a link
+/// that a later entry is written through, has nothing to act on. The registry,
+/// `file:` and remote extractors and the resolver's manifest read all ask this;
+/// a GitHub checkout keeps its links besides (`extract_codeload_tarball`).
+pub fn is_package_file<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> bool {
+    let entry_type = entry.header().entry_type();
+    if matches!(
+        entry_type,
+        tar::EntryType::Regular | tar::EntryType::Continuous
+    ) {
+        return true;
+    }
+    if entry_type.is_symlink() || entry_type.is_hard_link() {
+        debug!(
+            "skipping {entry_type:?} entry {} in a package tarball",
+            String::from_utf8_lossy(&entry.path_bytes())
+        );
+    }
+    false
+}
+
+/// Whether an archive that was imported holds a symlink.
+pub(crate) fn archive_has_links(archive: &[u8]) -> Result<bool, Error> {
+    let tar_error = |e: std::io::Error| Error::Tar(e.to_string());
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in archive.entries().map_err(tar_error)? {
+        if entry.map_err(tar_error)?.header().entry_type().is_symlink() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// Strip the wrapper directory from `raw` and return a safe POSIX-style
 /// index key, or refuse the entry outright.
@@ -882,28 +900,33 @@ mod directory_fingerprint_tests {
         let source = temp.path().join("source");
         std::fs::create_dir_all(source.join("lib")).unwrap();
         std::fs::create_dir_all(source.join("node_modules/ignored")).unwrap();
+        std::fs::create_dir_all(source.join("node_modules/bundled")).unwrap();
         std::fs::write(source.join("package.json"), br#"{"name":"local"}"#).unwrap();
         std::fs::write(source.join("lib/index.js"), b"module.exports = 'v1';\n").unwrap();
         std::fs::write(source.join("node_modules/ignored/index.js"), b"ignored\n").unwrap();
+        let rel = "node_modules/bundled/index.js";
+        std::fs::write(source.join(rel), b"bundled\n").unwrap();
+        let bundled = [(source.join(rel), rel.to_string())];
 
         let store = Store::at(temp.path().join("store"));
-        let index = store.import_directory(&source).unwrap();
-        let (content_hash, metadata_hash) = directory_fingerprints(&source).unwrap();
+        let mut index = store.import_directory(&source).unwrap();
+        index.extend(store.import_files(&bundled).unwrap());
+        let (content_hash, metadata_hash) = directory_fingerprints(&source, &bundled).unwrap();
         assert_eq!(content_hash, crate::index_content_fingerprint(&index));
         assert_eq!(
             metadata_hash,
-            directory_metadata_fingerprint(&source).unwrap()
+            directory_metadata_fingerprint(&source, &bundled).unwrap()
         );
 
         let before_content = content_hash;
         std::fs::write(source.join("lib/index.js"), b"module.exports = 'v2';\n").unwrap();
-        let after_content = directory_content_fingerprint(&source).unwrap();
+        let after_content = directory_content_fingerprint(&source, &bundled).unwrap();
         assert_ne!(before_content, after_content);
 
         std::fs::write(source.join("lib/added.js"), b"added\n").unwrap();
         assert_ne!(
             metadata_hash,
-            directory_metadata_fingerprint(&source).unwrap()
+            directory_metadata_fingerprint(&source, &bundled).unwrap()
         );
     }
 }

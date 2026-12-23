@@ -1,0 +1,20 @@
+{
+  "name": "a",
+  "version": "1.0.0",
+  "private": true,
+  "bin": {
+    "a": "a.js"
+  },
+  "dependencies": {
+    "is-number": "^7.0.0"
+  },
+  "peerDependencies": {
+    "is-odd": "^3.0.0",
+    "react": "*"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  }
+}

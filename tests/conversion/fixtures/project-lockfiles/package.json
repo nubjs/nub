@@ -1,0 +1,12 @@
+{
+  "name": "conversion-project-lockfiles",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A pnpm workspace that keeps one lockfile per project, so the root's lists the root alone. Every other package manager has one for all of them, and each project must load what its own lockfile held.",
+  "workspaces": [
+    "packages/*"
+  ],
+  "dependencies": {
+    "semver": "^7.5.0"
+  }
+}

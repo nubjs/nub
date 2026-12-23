@@ -1,8 +1,11 @@
+pub mod catalogs;
 pub mod dev_engines;
 pub mod workspace;
+mod yaml_value;
 
-pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
+pub use dev_engines::{DevEngineDependency, DevEngines, Engines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
+pub use yaml_value::to_yaml_value;
 
 use aube_util::overrides::OverrideMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -213,12 +216,8 @@ pub struct PackageJson {
     /// `aube install`; a mismatch warns by default and fails under
     /// `engine-strict`. See `engines_tolerant` for the legacy-shape
     /// handling.
-    #[serde(
-        default,
-        deserialize_with = "engines_tolerant",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub engines: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Engines::is_empty")]
+    pub engines: Engines,
     /// `devEngines` field — development-environment requirements per
     /// the OpenJS spec. aube acts on `devEngines.runtime` entries named
     /// `node` (version switching); see [`dev_engines`] for the shape
@@ -271,8 +270,8 @@ struct PackageJsonRaw {
     bundle_dependencies_alias: Option<BundledDependencies>,
     #[serde(default, deserialize_with = "scripts_tolerant")]
     scripts: BTreeMap<String, String>,
-    #[serde(default, deserialize_with = "engines_tolerant")]
-    engines: BTreeMap<String, String>,
+    #[serde(default)]
+    engines: Engines,
     #[serde(default, deserialize_with = "dev_engines_tolerant")]
     dev_engines: Option<DevEngines>,
     #[serde(default)]
@@ -305,11 +304,33 @@ impl From<PackageJsonRaw> for PackageJson {
 /// either an array of dep names or a boolean (`true` meaning "bundle
 /// everything in `dependencies`"). We preserve both so the resolver
 /// can compute the exact name set.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BundledDependencies {
     List(Vec<String>),
     All(bool),
+}
+
+/// Any other shape is read as npm reads it, so that it can't fail the whole
+/// manifest: an object names its keys, and the rest name nothing.
+impl<'de> Deserialize<'de> for BundledDependencies {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde_json::Value;
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Bool(all) => Self::All(all),
+            Value::Array(names) => Self::List(
+                names
+                    .into_iter()
+                    .filter_map(|name| match name {
+                        Value::String(name) => Some(name),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            Value::Object(names) => Self::List(names.into_iter().map(|(name, _)| name).collect()),
+            Value::Null | Value::Number(_) | Value::String(_) => Self::List(Vec::new()),
+        })
+    }
 }
 
 impl BundledDependencies {
@@ -461,6 +482,27 @@ static PACKAGE_JSON_CACHE: aube_util::cache::ProcessCache<PathBuf, PackageJson> 
     aube_util::cache::ProcessCache::new();
 
 impl PackageJson {
+    /// The range pnpm records for the runtime `name`: from `devEngines.runtime`
+    /// as a dev dependency, from `engines.runtime` as an ordinary one.
+    ///
+    /// pnpm records the runtimes it downloads, so the entry has to say
+    /// `onFail: download`, unless
+    /// [`runtime_downloads`](aube_util::EngineContext::runtime_downloads) decides
+    /// for all of them. Only the first entry of a name counts.
+    pub fn recorded_runtime(&self, name: &str, dev: bool) -> Option<&str> {
+        let entries = match &self.dev_engines {
+            _ if !dev => &self.engines.runtime,
+            Some(engines) => &engines.runtime,
+            None => return None,
+        };
+        let entry = entries.iter().find(|r| r.name == name)?;
+        let own = entry.on_fail == Some(OnFail::Download);
+        if !aube_util::engine_context().runtime_downloads.unwrap_or(own) {
+            return None;
+        }
+        entry.version.as_deref().map(str::trim)
+    }
+
     pub fn from_path(path: &Path) -> Result<Self, Error> {
         let _diag = aube_util::diag::Span::new(aube_util::diag::Category::Manifest, "from_path")
             .with_meta_fn(|| {
@@ -568,9 +610,43 @@ impl PackageJson {
         // no object key and is skipped. The compatible (`pnpm`) namespaces are
         // gated on the engine context's `read_branded_pnpm_config` (upstream
         // default true) — an embedder under a non-pnpm incumbent clears it, so
-        // only this tool's own namespace is consulted.
+        // only this tool's own namespace is consulted. pnpm 11 and later read no
+        // setting from theirs.
+        let settings = aube_util::engine_context().pnpm_settings;
+        self.config_objects(settings != aube_util::PnpmSettings::Workspace)
+    }
+
+    /// Whether `package.json` gives pnpm's setting `name`. pnpm counts
+    /// `resolutions` among the overrides, and an empty map of those as none.
+    pub(crate) fn gives_pnpm_setting(&self, name: &str) -> bool {
+        let filled = |map: Option<&serde_json::Value>| {
+            map.and_then(|map| map.as_object())
+                .is_some_and(|map| !map.is_empty())
+        };
+        let setting = self.extra.get("pnpm").and_then(|pnpm| pnpm.get(name));
+        match name {
+            "overrides" => filled(setting) || filled(self.extra.get("resolutions")),
+            _ => setting.is_some(),
+        }
+    }
+
+    /// [`Self::pnpm_aube_objects`] for the lists that say which dependencies may
+    /// run build scripts. Under a pnpm that ignores its `package.json` object
+    /// these still count: a refusal dropped would let a script run, and
+    /// `approve-builds` recorded its answers here until it wrote them where that
+    /// pnpm looks.
+    fn build_policy_objects(
+        &self,
+    ) -> impl Iterator<Item = &serde_json::Map<String, serde_json::Value>> {
+        self.config_objects(true)
+    }
+
+    fn config_objects(
+        &self,
+        settings: bool,
+    ) -> impl Iterator<Item = &serde_json::Map<String, serde_json::Value>> {
         let id = aube_util::embedder();
-        let read_pnpm = aube_util::engine_context().read_branded_pnpm_config;
+        let read_pnpm = settings && aube_util::engine_context().read_branded_pnpm_config;
         let compatible = if read_pnpm { id.compatible_names } else { &[] };
         let self_ns = (!id.manifest_namespace.is_empty()).then_some(id.manifest_namespace);
         compatible
@@ -602,7 +678,7 @@ impl PackageJson {
     /// it's nested under a `pnpm`/`aube` object.
     pub fn pnpm_allow_builds(&self) -> BTreeMap<String, AllowBuildRaw> {
         let mut out = BTreeMap::new();
-        for ns in self.pnpm_aube_objects() {
+        for ns in self.build_policy_objects() {
             if let Some(map) = ns.get("allowBuilds").and_then(|v| v.as_object()) {
                 for (k, v) in map {
                     out.insert(k.clone(), AllowBuildRaw::from_json(v));
@@ -646,7 +722,7 @@ impl PackageJson {
     /// `pnpm.*` and deduped while preserving insertion order.
     pub fn pnpm_only_built_dependencies(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for ns in self.pnpm_aube_objects() {
+        for ns in self.build_policy_objects() {
             if let Some(arr) = ns.get("onlyBuiltDependencies").and_then(|v| v.as_array()) {
                 push_unique_strs(&mut out, arr);
             }
@@ -662,8 +738,23 @@ impl PackageJson {
     /// namespaces with insertion order preserved.
     pub fn pnpm_never_built_dependencies(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for ns in self.pnpm_aube_objects() {
+        for ns in self.build_policy_objects() {
             if let Some(arr) = ns.get("neverBuiltDependencies").and_then(|v| v.as_array()) {
+                push_unique_strs(&mut out, arr);
+            }
+        }
+        out
+    }
+
+    /// `pnpm.ignoredBuiltDependencies`: the builds the user turned down in
+    /// pnpm 10's `approve-builds`.
+    pub fn pnpm_ignored_built_dependencies(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for ns in self.build_policy_objects() {
+            if let Some(arr) = ns
+                .get("ignoredBuiltDependencies")
+                .and_then(|v| v.as_array())
+            {
                 push_unique_strs(&mut out, arr);
             }
         }
@@ -684,15 +775,16 @@ impl PackageJson {
         if !aube_util::engine_context().trusted_dependencies_honored {
             return Vec::new();
         }
+        self.declared_trust().unwrap_or_default()
+    }
+
+    /// `trustedDependencies` as written, whichever package manager is active.
+    /// An empty list trusts nothing, where Bun without a list trusts its own.
+    pub fn declared_trust(&self) -> Option<Vec<String>> {
+        let list = self.extra.get("trustedDependencies")?.as_array()?;
         let mut out = Vec::new();
-        if let Some(arr) = self
-            .extra
-            .get("trustedDependencies")
-            .and_then(|v| v.as_array())
-        {
-            push_unique_strs(&mut out, arr);
-        }
-        out
+        push_unique_strs(&mut out, list);
+        Some(out)
     }
 
     /// pnpm-compatible `npm_package_*` environment pairs for lifecycle
@@ -721,7 +813,7 @@ impl PackageJson {
         if let Some(version) = &self.version {
             out.push(("npm_package_version".to_string(), version.clone()));
         }
-        for (key, value) in &self.engines {
+        for (key, value) in self.engines.iter() {
             out.push((
                 format!("npm_package_engines_{}", envify_env_key(key)),
                 value.clone(),
@@ -738,6 +830,23 @@ impl PackageJson {
             flatten_json_env("npm_package_bin", bin, &mut out);
         }
         out
+    }
+
+    /// The top-level `catalog` and `catalogs`, which bun reads as the ones of
+    /// `workspaces` where that has neither. No other package manager does.
+    pub fn top_level_catalogs(&self) -> Option<Workspaces> {
+        let in_workspaces = match self.workspaces.as_ref()? {
+            Workspaces::Object {
+                catalog, catalogs, ..
+            } => catalog.is_some() || catalogs.is_some(),
+            Workspaces::String(_) | Workspaces::Array(_) => false,
+        };
+        if in_workspaces {
+            return None;
+        }
+        let field = |key: &str| Some((key.to_string(), self.extra.get(key)?.clone()));
+        let fields = ["catalog", "catalogs"].into_iter().filter_map(field);
+        serde_json::from_value(serde_json::Value::Object(fields.collect())).ok()
     }
 
     /// Extract `pnpm.catalog` / `aube.catalog` — a default catalog
@@ -889,6 +998,30 @@ impl PackageJson {
         out
     }
 
+    /// The `dependenciesMeta` field.
+    pub fn dependencies_meta(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        self.extra.get("dependenciesMeta")?.as_object()
+    }
+
+    /// The directory pnpm packs, publishes and links in place of the project's own
+    /// folder: `publishConfig.directory`.
+    pub fn publish_directory(&self) -> Option<&str> {
+        let directory = self
+            .extra
+            .get("publishConfig")?
+            .get("directory")?
+            .as_str()?;
+        Some(directory).filter(|directory| !directory.is_empty())
+    }
+
+    /// [`Self::publish_directory`], unless `publishConfig.linkDirectory` keeps the
+    /// links to this project at its own folder.
+    pub fn linked_directory(&self) -> Option<&str> {
+        let link = self.extra.get("publishConfig")?.get("linkDirectory");
+        let follows = link != Some(&serde_json::Value::Bool(false));
+        self.publish_directory().filter(|_| follows)
+    }
+
     /// Return the set of dependency names marked
     /// `dependenciesMeta.<name>.injected = true`. When present, pnpm
     /// installs a hard copy of the resolved package (typically a
@@ -899,11 +1032,7 @@ impl PackageJson {
     /// top-level symlink to point at a freshly materialized copy
     /// under `.aube/<name>@<version>+inject_<hash>/node_modules/<name>`.
     pub fn dependencies_meta_injected(&self) -> BTreeSet<String> {
-        let Some(meta) = self
-            .extra
-            .get("dependenciesMeta")
-            .and_then(|v| v.as_object())
-        else {
+        let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
         };
         meta.iter()
@@ -925,11 +1054,7 @@ impl PackageJson {
     /// `BuildPolicy` denylist. `dependenciesMeta` is a neutral
     /// package.json field, so this applies for every incumbent.
     pub fn dependencies_meta_built_false(&self) -> BTreeSet<String> {
-        let Some(meta) = self
-            .extra
-            .get("dependenciesMeta")
-            .and_then(|v| v.as_object())
-        else {
+        let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
         };
         meta.iter()
@@ -975,57 +1100,33 @@ impl PackageJson {
     /// round-trip as their raw selector strings: bare name (`foo`),
     /// parent-chain (`parent>foo`), version-suffixed (`foo@<2`,
     /// `parent@1>foo`), and yarn wildcards (`**/foo`, `parent/foo`).
-    /// Structural validation lives in `aube_util::overrides`;
-    /// this layer just filters out malformed keys and non-string
-    /// values. Workspace-level overrides from `pnpm-workspace.yaml`
-    /// are merged on top of this map by the caller.
+    /// Structural validation lives in `aube_util::overrides`.
+    /// Workspace-level overrides from `pnpm-workspace.yaml` are merged
+    /// on top of this map by the caller.
     pub fn overrides_map(&self) -> OverrideMap {
         // Embedder seam: when a tool has computed a scoped override source
         // (e.g. only the active PM's native field), use it verbatim and skip
         // the per-source walk below. Default `None` ⇒ upstream behavior.
-        if let Some(scoped) = aube_util::engine_context().embedder_overrides {
-            return scoped;
+        if let Some(scoped) = &aube_util::engine_context().embedder_overrides {
+            return scoped.clone();
         }
         let mut out = OverrideMap::new();
-        let insert = |out: &mut OverrideMap, obj: &serde_json::Map<String, serde_json::Value>| {
-            for (k, v) in obj {
-                match v {
-                    // Short-hand form: `"selector": "spec"`. The key is a
-                    // raw pnpm/yarn selector that the resolver parses later.
-                    serde_json::Value::String(s) if is_valid_selector_key(k) => {
-                        out.insert(k.clone(), s.clone());
-                    }
-                    // npm's nested-object form: `"parent": { ".": "spec",
-                    // "child": "spec" | { ... } }`. The nesting encodes an
-                    // ancestor chain outermost-first, exactly mirroring
-                    // pnpm's `parent>child` selector ordering, so we flatten
-                    // it into selector keys rather than silently dropping the
-                    // pin. (pnpm itself rejects object values; this branch
-                    // only fires for npm-authored manifests.) See
-                    // `flatten_nested_overrides` for the `.`/nesting rules.
-                    serde_json::Value::Object(nested) => {
-                        flatten_nested_overrides(k, nested, out);
-                    }
-                    _ => {}
-                }
-            }
-        };
 
         // yarn `resolutions` (lowest priority)
         if let Some(obj) = self.extra.get("resolutions").and_then(|v| v.as_object()) {
-            insert(&mut out, obj);
+            out.extend(flatten_overrides(obj));
         }
 
         // `pnpm.overrides` then `aube.overrides` (later wins)
         for ns in self.pnpm_aube_objects() {
             if let Some(obj) = ns.get("overrides").and_then(|v| v.as_object()) {
-                insert(&mut out, obj);
+                out.extend(flatten_overrides(obj));
             }
         }
 
         // Top-level `overrides` (npm / pnpm) — highest priority
         if let Some(obj) = self.extra.get("overrides").and_then(|v| v.as_object()) {
-            insert(&mut out, obj);
+            out.extend(flatten_overrides(obj));
         }
 
         out
@@ -1093,8 +1194,8 @@ impl PackageJson {
         // applies per active PM (e.g. honoring the top-level home only under
         // its own identity) supplies the pre-scoped map; use it verbatim and
         // skip the per-source walk below. Default `None` ⇒ upstream behavior.
-        if let Some(scoped) = aube_util::engine_context().embedder_package_extensions {
-            return scoped;
+        if let Some(scoped) = &aube_util::engine_context().embedder_package_extensions {
+            return scoped.clone();
         }
         let mut out = BTreeMap::new();
         for value in self.package_extension_values() {
@@ -1262,69 +1363,37 @@ impl AllowBuildRaw {
     }
 }
 
-/// Surface-level structural check on an override key. We accept any
-/// non-empty key that isn't obviously a JSON typo — the resolver's
-/// `override_rule` parser does the real work and silently drops keys
-/// it can't interpret. Keeping the manifest filter loose means a pnpm
-/// user with an unfamiliar-but-valid selector (e.g. `a@1>b@<2`)
-/// reaches the resolver unchanged.
-fn is_valid_selector_key(k: &str) -> bool {
-    !k.is_empty()
-}
-
-/// Flatten one entry of npm's nested-object `overrides` form into pnpm
-/// `>`-joined selector keys, inserting each resolved rule into `out`.
+/// The rules of an `overrides` object as selector keys, in declaration order.
 ///
-/// npm lets an override value be an object instead of a string:
-///
-/// ```json
-/// "overrides": { "parent": { ".": "1.0.0", "child": "2.0.0" } }
-/// ```
-///
-/// The nesting is an ancestor chain written outermost-first — the same
-/// direction as pnpm's `parent>child` selector — so the translation is
-/// exact:
-///
-/// - a string child `"child": "spec"` becomes `<chain>>child = spec`;
-/// - the reserved key `"."` (npm's "this package itself") becomes a rule
-///   targeting the current chain's innermost segment, i.e. selector
-///   `<chain> = spec`;
-/// - a nested object recurses with the child appended to the chain.
-///
-/// Outer keys may carry a version req (`"parent@2.0.0": { ... }`); they
-/// pass through verbatim because aube's selector parser already accepts a
-/// `name@req` segment. pnpm's own `overrides` are string-only (pnpm errors
-/// on an object value), so this path is reached only for npm-authored
-/// manifests, where silently dropping the pin would yield a wrong graph.
-fn flatten_nested_overrides(
-    chain: &str,
-    nested: &serde_json::Map<String, serde_json::Value>,
-    out: &mut OverrideMap,
-) {
-    if chain.is_empty() {
-        return;
-    }
-    for (key, val) in nested {
-        match (key.as_str(), val) {
-            (".", serde_json::Value::String(spec)) if is_valid_selector_key(chain) => {
-                // Override the chain's own innermost package.
-                out.insert(chain.to_string(), spec.clone());
-            }
-            (child, serde_json::Value::String(spec)) if child != "." => {
-                let selector = format!("{chain}>{child}");
-                if is_valid_selector_key(&selector) {
+/// npm lets a package hold an object, whose `"."` overrides the package itself
+/// and whose other keys override anything below it, at any depth. So
+/// `{"a": {".": "1", "b": "2"}}` is `a` and `a>**>b`.
+pub fn flatten_overrides(raw: &serde_json::Map<String, serde_json::Value>) -> OverrideMap {
+    fn collect(
+        parents: Option<&str>,
+        raw: &serde_json::Map<String, serde_json::Value>,
+        out: &mut OverrideMap,
+    ) {
+        for (key, value) in raw.iter().filter(|(key, _)| !key.is_empty()) {
+            let selector = match parents {
+                Some(parents) if key == "." => parents.to_string(),
+                Some(parents) => format!("{parents}>**>{key}"),
+                None => key.clone(),
+            };
+            match value {
+                serde_json::Value::String(spec) => {
                     out.insert(selector, spec.clone());
                 }
+                serde_json::Value::Object(below) if key != "." => {
+                    collect(Some(&selector), below, out);
+                }
+                _ => {}
             }
-            (child, serde_json::Value::Object(inner)) if child != "." => {
-                let selector = format!("{chain}>{child}");
-                flatten_nested_overrides(&selector, inner, out);
-            }
-            // `.` with a non-string value, or any other non-string leaf, is
-            // not a valid npm override target — skip it.
-            _ => {}
         }
     }
+    let mut out = OverrideMap::new();
+    collect(None, raw, &mut out);
+    out
 }
 
 /// Append the string entries of `arr` to `dst`, skipping duplicates
@@ -2094,6 +2163,20 @@ mod tests {
     }
 
     #[test]
+    fn a_runtime_is_asked_for_in_either_engines_field() {
+        let p = parse(
+            r#"{"engines":{"node":">=18","runtime":{"name":"node","version":"22.1.0","onFail":"download"}},
+                "devEngines":{"runtime":[{"name":"deno","version":"2.1.0","onFail":"download"},
+                    {"name":"node","version":" ^24 ","onFail":"download"}]}}"#,
+        );
+        assert_eq!(p.recorded_runtime("node", true), Some("^24"));
+        assert_eq!(p.recorded_runtime("node", false), Some("22.1.0"));
+        assert_eq!(p.recorded_runtime("deno", true), Some("2.1.0"));
+        assert_eq!(p.recorded_runtime("deno", false), None);
+        assert_eq!(p.engines["node"], ">=18");
+    }
+
+    #[test]
     fn engines_map_drops_non_string_values() {
         // Stay consistent with how our dep-map parsers treat redacted
         // / non-string entries — drop, not fail.
@@ -2141,21 +2224,6 @@ mod tests {
     }
 
     #[test]
-    fn selector_key_filter_accepts_valid_forms() {
-        assert!(is_valid_selector_key("lodash"));
-        assert!(is_valid_selector_key("@babel/core"));
-        assert!(is_valid_selector_key("foo>bar"));
-        assert!(is_valid_selector_key("**/foo"));
-        assert!(is_valid_selector_key("lodash@<4.17.21"));
-        assert!(is_valid_selector_key("a@1>b@<2"));
-    }
-
-    #[test]
-    fn selector_key_filter_rejects_empty() {
-        assert!(!is_valid_selector_key(""));
-    }
-
-    #[test]
     fn overrides_map_collects_top_level() {
         let p = parse(r#"{"overrides": {"lodash": "4.17.21"}}"#);
         assert_eq!(p.overrides_map().get("lodash").unwrap(), "4.17.21");
@@ -2186,7 +2254,13 @@ mod tests {
         let entries: Vec<_> = m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(
             entries,
-            [("z", "3"), ("a", "1"), ("y", "2"), ("x>b", "3"), ("c", "3")]
+            [
+                ("z", "3"),
+                ("a", "1"),
+                ("y", "2"),
+                ("x>**>b", "3"),
+                ("c", "3")
+            ]
         );
     }
 
@@ -2247,69 +2321,23 @@ mod tests {
     }
 
     #[test]
-    fn overrides_map_flattens_nested_child() {
-        // npm's nested-object form: override `bar` only when it's a child
-        // of `foo`. Flattens to the pnpm parent-chain selector `foo>bar`
-        // instead of being silently dropped.
-        let p = parse(r#"{"overrides": {"foo": {"bar": "1.0.0"}}}"#);
-        let m = p.overrides_map();
-        assert_eq!(m.get("foo>bar").map(String::as_str), Some("1.0.0"));
-        assert_eq!(m.len(), 1);
-    }
-
-    #[test]
-    fn overrides_map_flattens_nested_dot_self_and_child() {
-        // `.` overrides the parent itself; sibling keys override children
-        // scoped under the parent. `foo` itself → 1.0.0; `bar` under foo
-        // → 1.0.0.
-        let p = parse(r#"{"overrides": {"foo": {".": "1.0.0", "bar": "2.0.0"}}}"#);
-        let m = p.overrides_map();
-        assert_eq!(m.get("foo").map(String::as_str), Some("1.0.0"));
-        assert_eq!(m.get("foo>bar").map(String::as_str), Some("2.0.0"));
-        assert_eq!(m.len(), 2);
-    }
-
-    #[test]
-    fn overrides_map_flattens_deeply_nested_chain() {
-        // Arbitrary depth: override foo only when child of bar, only when
-        // bar is a child of baz → selector `baz>bar>foo`.
-        let p = parse(r#"{"overrides": {"baz": {"bar": {"foo": "1.0.0"}}}}"#);
-        let m = p.overrides_map();
-        assert_eq!(m.get("baz>bar>foo").map(String::as_str), Some("1.0.0"));
-        assert_eq!(m.len(), 1);
-    }
-
-    #[test]
-    fn overrides_map_flattens_nested_with_versioned_parent() {
-        // npm permits a version-pinned outer key: override foo only when
-        // it's a child of bar@2.0.0. The `name@req` segment passes through
-        // to the selector verbatim (the resolver parses it).
-        let p = parse(r#"{"overrides": {"bar@2.0.0": {"foo": "1.0.0"}}}"#);
-        let m = p.overrides_map();
-        assert_eq!(m.get("bar@2.0.0>foo").map(String::as_str), Some("1.0.0"));
-        assert_eq!(m.len(), 1);
-    }
-
-    #[test]
-    fn overrides_map_nested_does_not_drop_silently() {
-        // Regression guard for the original bug: a manifest whose only
-        // override is a nested object must NOT produce an empty map.
-        let p = parse(r#"{"overrides": {"foo": {"bar": "1.0.0"}}}"#);
-        assert!(
-            !p.overrides_map().is_empty(),
-            "nested-object overrides must not be silently dropped"
-        );
-    }
-
-    #[test]
-    fn overrides_map_nested_alias_value_round_trips() {
-        // The replacement spec inside a nested form may be any value npm
-        // accepts for a dependency, including an `npm:` alias.
-        let p = parse(r#"{"overrides": {"foo": {"bar": "npm:baz@^2"}}}"#);
-        assert_eq!(
-            p.overrides_map().get("foo>bar").map(String::as_str),
-            Some("npm:baz@^2")
-        );
+    fn overrides_map_reads_npms_nested_objects() {
+        for (overrides, want) in [
+            (r#"{"foo": {"bar": "1"}}"#, &[("foo>**>bar", "1")][..]),
+            (
+                r#"{"foo": {".": "1", "bar": "npm:baz@^2"}, "bar": "3"}"#,
+                &[("foo", "1"), ("foo>**>bar", "npm:baz@^2"), ("bar", "3")],
+            ),
+            (
+                r#"{"baz@2.0.0": {"bar": {"foo": "1"}}}"#,
+                &[("baz@2.0.0>**>bar>**>foo", "1")],
+            ),
+            (r#"{"": "1", "foo": {".": {"bar": "1"}, "baz": 2}}"#, &[]),
+        ] {
+            let map = parse(&format!(r#"{{"overrides": {overrides}}}"#)).overrides_map();
+            let rules: Vec<_> = map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            assert_eq!(rules, want, "{overrides}");
+        }
     }
 
     #[test]
@@ -2861,6 +2889,30 @@ ignoredOptionalDependencies:
         assert_eq!(default.get("vite").unwrap(), "^5.0.0");
         let legacy = cats.get("legacy").expect("legacy catalog preserved");
         assert_eq!(legacy.get("webpack").unwrap(), "^4.0.0");
+    }
+
+    // As bun reads them: beside a `workspaces` that has neither field.
+    #[test]
+    fn top_level_catalogs_stand_in_for_the_ones_workspaces_lacks() {
+        let fields = r#""catalog": {"a": "^1.0.0"}, "catalogs": {"old": {"a": "^0.9.0"}}"#;
+        for (workspaces, read) in [
+            (r#""workspaces": ["packages/*"],"#, true),
+            (r#""workspaces": {"packages": ["packages/*"]},"#, true),
+            (r#""workspaces": {"packages": [], "catalogs": {}},"#, false),
+            ("", false),
+        ] {
+            let catalogs = parse(&format!("{{{workspaces} {fields}}}")).top_level_catalogs();
+            assert_eq!(catalogs.is_some(), read, "{workspaces}");
+            if let Some(catalogs) = catalogs {
+                assert_eq!(catalogs.catalog()["a"], "^1.0.0", "{workspaces}");
+                assert_eq!(catalogs.catalogs()["old"]["a"], "^0.9.0", "{workspaces}");
+            }
+        }
+        assert!(
+            parse(r#"{"workspaces": ["a"]}"#)
+                .top_level_catalogs()
+                .is_none()
+        );
     }
 
     #[test]

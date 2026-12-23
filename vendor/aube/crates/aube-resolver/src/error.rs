@@ -1,4 +1,5 @@
 use crate::ResolveTask;
+use crate::git_workspace::GitWorkspaceDetails;
 use crate::semver_util::highest_stable_version;
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
 use aube_codes::errors::*;
@@ -36,6 +37,11 @@ pub enum Error {
     )]
     BlockedExoticSubdep(Box<ExoticSubdepDetails>),
     #[error(
+        "`{}` asks for the package `{}` by its name in the repository's workspace, which isn't supported. Ask for its directory in the repository instead: `cwd=<directory>` in place of `workspace={}`, or `path:/<directory>` as pnpm spells it",
+        .0.spec, .0.workspace, .0.workspace
+    )]
+    GitWorkspaceName(Box<GitWorkspaceDetails>),
+    #[error(
         "trust downgrade for {}@{} (trustPolicy=no-downgrade): earlier published version {} had {} but this version has {}",
         .0.name, .0.picked_version, .0.prior_version, .0.prior_evidence.label(),
         .0.current_evidence.map_or("no trust evidence", |e| e.label())
@@ -60,6 +66,14 @@ pub enum Error {
         "peer-context fixed-point did not converge after {0} iterations; lockfile would be incomplete"
     )]
     PeerContextDivergence(usize),
+    /// `error` for a package that is also a project of the workspace, which
+    /// [`PlainRanges::Registry`](aube_util::pkg::PlainRanges) left unlinked.
+    #[error("{error}")]
+    UnlinkedSibling {
+        name: String,
+        range: String,
+        error: Box<Error>,
+    },
 }
 
 /// Context attached to a `WorkspacePkgNotFound` error.
@@ -205,11 +219,13 @@ impl miette::Diagnostic for Error {
             Self::UnknownCatalog(_) => ERR_AUBE_UNKNOWN_CATALOG,
             Self::UnknownCatalogEntry(_) => ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
             Self::BlockedExoticSubdep(_) => ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
+            Self::GitWorkspaceName(_) => ERR_AUBE_GIT_WORKSPACE_NAME,
             Self::TrustDowngrade(_) => ERR_AUBE_TRUST_DOWNGRADE,
             Self::TrustCheckMissingTime(_) => ERR_AUBE_TRUST_MISSING_TIME,
             Self::WorkspacePkgNotFound(_) => ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
             Self::WorkspaceVersionMismatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::PeerContextDivergence(_) => ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED,
+            Self::UnlinkedSibling { error, .. } => return error.code(),
         }))
     }
 
@@ -222,6 +238,7 @@ impl miette::Diagnostic for Error {
             Self::UnknownCatalog(d) => Some(Box::new(format_unknown_catalog_help(d))),
             Self::UnknownCatalogEntry(d) => Some(Box::new(format_unknown_catalog_entry_help(d))),
             Self::BlockedExoticSubdep(d) => Some(Box::new(format_exotic_subdep_help(d))),
+            Self::GitWorkspaceName(d) => Some(Box::new(format_git_workspace_name_help(d))),
             Self::TrustDowngrade(d) => Some(Box::new(format_trust_downgrade_help(d))),
             Self::TrustCheckMissingTime(d) => Some(Box::new(format_trust_missing_time_help(d))),
             Self::WorkspacePkgNotFound(d) => Some(Box::new(format_workspace_pkg_not_found_help(d))),
@@ -234,6 +251,18 @@ impl miette::Diagnostic for Error {
                 range = d.range,
             ))),
             Self::PeerContextDivergence(_) => None,
+            Self::UnlinkedSibling { name, range, error } => {
+                let range = if range.is_empty() { "*" } else { range };
+                let mut help = format!(
+                    "`{name}` is a package in this workspace, but pnpm resolves `{range}` from the \
+                     registry. To link it instead, use `workspace:{range}` or set \
+                     `linkWorkspacePackages: true` in `pnpm-workspace.yaml`."
+                );
+                if let Some(more) = error.help() {
+                    help.push_str(&format!("\n{more}"));
+                }
+                Some(Box::new(help))
+            }
         }
     }
 }
@@ -673,6 +702,14 @@ fn format_exotic_subdep_help(d: &ExoticSubdepDetails) -> String {
         "to allow: either pin `{}` in your root package.json (moves the exotic spec out of the transitive graph), or set `blockExoticSubdeps=false` in .npmrc / settings.toml to trust every transitive git/file/tarball dep",
         d.name
     ));
+    s
+}
+
+fn format_git_workspace_name_help(d: &GitWorkspaceDetails) -> String {
+    let mut s = String::new();
+    push_importer(&mut s, &d.importer);
+    push_chain(&mut s, &d.ancestors, &d.workspace);
+    s.push_str("a package with `workspace:` dependencies can't be installed from its directory either; depend on a published version of it");
     s
 }
 

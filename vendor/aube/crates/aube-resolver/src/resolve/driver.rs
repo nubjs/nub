@@ -17,9 +17,10 @@
 //! later refactor.
 
 use super::ImporterMemberLinks;
-use super::fetch::{FetchKey, FetchScheduler, TrustHistory};
+use super::fetch::{FetchKey, FetchScheduler, FetchSource, TrustHistory};
 use super::seed::seed_direct_deps;
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
+use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
     LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source, importer_specifier,
@@ -28,22 +29,29 @@ use crate::local_source::{
     source_matches_declaration,
 };
 use crate::locked_index::LockedIndex;
+use crate::named_registry::{MisplacedPackage, is_misplaced, misplaced_packages};
 use crate::package_ext::apply_package_extensions;
 use crate::semver_util::{
-    AgeGateCause, PickResult, Regime, classify_regime, pick_version, range_resolves_via_dist_tag,
-    sparse_pick_needs_refetch, version_satisfies,
+    AgeGateCause, PickResult, Regime, classify_regime, is_newer, is_semver_range, pick_version,
+    range_resolves_via_dist_tag, sparse_pick_needs_refetch, version_satisfies,
 };
-use crate::workspace_spec::workspace_range_binds;
+use crate::workspace_spec::range_binds_member;
 use crate::{
     Error, ExoticSubdepDetails, FxHashMap, FxHashSet, ResolutionMode, ResolveTask, ResolvedPackage,
     Resolver, WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error,
     is_deprecation_allowed, is_supported, override_rule,
 };
+use aube_lockfile::pnpm::linked_dir;
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
+use aube_registry::NetworkMode;
+use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
-use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, strip_alias_prefix};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use aube_util::overrides::{Above, Blocks};
+use aube_util::pkg::{
+    MemberPick, PlainRanges, WorkspaceSpec, parse_workspace_spec, strip_alias_prefix,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,10 +73,25 @@ const RESERVED_SPECIFIER_SCHEMES: &[&str] = &[
     "exec",
     "git",
     "github",
+    "gitlab",
+    "bitbucket",
+    "gist",
+    "ssh",
     "http",
     "https",
     "node",
+    "runtime",
 ];
+
+/// Whether a specifier that starts with `<name>:` can only mean a registry of
+/// that name.
+pub fn is_registry_alias(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        && !RESERVED_SPECIFIER_SCHEMES.contains(&name)
+}
 
 /// Parse a pnpm named-registry specifier `<alias>:<body>` into
 /// `(registry_url, real_pkg_name, resolved_range_or_tag)`, mirroring pnpm's
@@ -79,7 +102,7 @@ const RESERVED_SPECIFIER_SCHEMES: &[&str] = &[
 /// scoped package name is malformed. Supported bodies: `<range>` (dep alias is
 /// the package name), `@owner/name[@range]`, `<name>[@range]`, and — when
 /// `dep_alias` is scoped — a bare `<tag>`.
-fn parse_named_registry_spec(
+pub fn parse_named_registry_spec(
     range: &str,
     dep_alias: &str,
     known: &BTreeMap<String, String>,
@@ -140,13 +163,71 @@ fn parse_named_registry_spec(
 /// queue; the fields are [`ResolveTask`]'s.
 struct ReusedEdge {
     range: String,
-    override_decided: bool,
+    /// The nested overrides in force below, or `None` for an edge that overrides
+    /// are matched against again.
+    decided: Option<Blocks>,
     range_from_override: bool,
+    /// Set for a peer, which waits for [`ResolveDriver::settle_recorded_peer`].
+    peer: Option<RecordedBinding>,
+}
+
+/// Name the packages of `before` that a named registry was asked for and another
+/// one gave, once `after` holds others: they may have been installed.
+fn warn_replaced_packages(resolver: &Resolver, before: &LockfileGraph, after: &LockfileGraph) {
+    let client = &resolver.client;
+    let pinned = |name: &str, url: Option<&str>| client.is_pinned_elsewhere(name, url);
+    for package in misplaced_packages(before, &resolver.named_registries, pinned) {
+        let MisplacedPackage {
+            dependency,
+            specifier,
+            registry,
+            locked,
+        } = package;
+        let now = after.packages.get(&locked.dep_path);
+        if now.is_some_and(|now| now.integrity == locked.integrity) {
+            continue;
+        }
+        let name = locked.registry_name();
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY,
+            "{dependency} was locked to {name}@{} from {}, but {specifier} asks {} for it: replaced",
+            locked.version,
+            aube_util::url::redact_url(&client.config_registry_for(name)),
+            aube_util::url::redact_url(&registry),
+        );
+    }
+}
+
+/// A package that the project asks one of its `namedRegistries` for.
+struct NamedRegistryRequest {
+    package: String,
+    range: String,
+    /// The registry's URL.
+    registry: String,
+}
+
+/// The workspace around the projects a [`ResolveDriver`] resolves, which can be one of
+/// many.
+#[derive(Clone, Copy)]
+pub(crate) struct Workspace<'a> {
+    pub(crate) manifests: &'a [(String, PackageJson)],
+    /// What every project's lockfile holds.
+    pub(crate) locked: Option<&'a LockfileGraph>,
+    /// Name → version of each project a dependency can link to.
+    pub(crate) packages: &'a HashMap<String, String>,
+}
+
+/// A workspace member that meets a dependency the registry also has a say in.
+struct Sibling {
+    name: String,
+    version: String,
 }
 
 pub(crate) struct ResolveDriver<'a> {
     resolver: &'a mut Resolver,
     existing: Option<&'a LockfileGraph>,
+    /// See [`ResolveDriver::forget_misplaced_packages`].
+    misplaced: FxHashSet<&'a str>,
     workspace_packages: &'a HashMap<String, String>,
     /// Workspace member name → its importer path (`packages/card`).
     /// `workspace_packages` carries versions only, and the `workspace:`
@@ -154,6 +235,13 @@ pub(crate) struct ResolveDriver<'a> {
     /// Derived from the same `manifests` slice the importer seed walks,
     /// so the two can never disagree about the member set.
     workspace_member_importers: BTreeMap<String, String>,
+    /// The importer path of each project of this resolve → where a link to it
+    /// leads; see [`Self::member_dir`].
+    linked_dirs: BTreeMap<String, String>,
+
+    /// The current task's name and range, when a member meets them and
+    /// [`PlainRanges::Registry`] leaves it unlinked.
+    unlinked_sibling: Option<(String, String)>,
 
     /// The importer dependencies that bound to a workspace member, as importer ->
     /// dependency name -> (member directory, member version). `name@version`
@@ -166,6 +254,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// path never burn a tokio spawn. Strictly an optimization — the
     /// wait-for-fetch loop calls `ensure_fetch` unconditionally.
     existing_names: FxHashSet<&'a str>,
+    /// The range each package was first wanted for, which a primer seed is
+    /// judged by when it lands.
+    first_ranges: FxHashMap<String, String>,
     /// By-name index over `existing`'s packages. Collapses the three
     /// per-task `existing.packages.values().find(..)` scans (lockfile
     /// reuse, the `locked_version` hint, local-source integrity) from
@@ -187,13 +278,25 @@ pub(crate) struct ResolveDriver<'a> {
     /// `name → resolved versions seen this run`. Drives sibling dedupe.
     /// Pre-sized for typical monorepo (5000-dep graphs take one grow).
     resolved_versions: FxHashMap<String, Vec<String>>,
+    /// The versions an update settled on although the lockfile may hold them:
+    /// what one of its tasks picked again, and, with `true`, what a project being
+    /// updated pins. See [`Self::shares_unlocked`].
+    kept_by_update: FxHashMap<String, BTreeMap<String, bool>>,
     /// The overrides the existing lockfile recorded, and those this resolve will
     /// record. Where the two agree on a dependency, its lockfile edges stand.
     previous_override_rules: Vec<override_rule::OverrideRule>,
     recorded_override_rules: Vec<override_rule::OverrideRule>,
+    /// Names that hold a nested override of the existing lockfile → what that
+    /// lockfile has below them; see [`Self::held_nested_override`].
+    previously_below: BTreeMap<String, HashSet<String>>,
     /// Importer paths → the name and version of each project whose direct
     /// dependencies an override's `parent>child` reaches when it is `parent`.
     importer_idents: BTreeMap<String, (String, String)>,
+    /// Importer paths → the nested overrides in force there.
+    importer_blocks: BTreeMap<String, Blocks>,
+    /// The nested overrides each package was reached under, by dep_path; see
+    /// [`Self::reach`].
+    reached_under: FxHashMap<String, Blocks>,
     /// Importer paths → direct dep records, populated as root tasks
     /// resolve.
     importers: BTreeMap<String, Vec<DirectDep>>,
@@ -221,6 +324,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// Checked after the fetch-wait loop to decide skip (optional) vs
     /// propagate (required).
     failed_fetches: FxHashMap<FetchKey, Error>,
+    /// Manifests fetched one version at a time, by registry name and version. They stay
+    /// out of the packument cache, where a pick would take them for the whole history.
+    manifests: FxHashMap<(String, String), aube_registry::VersionMetadata>,
     /// Compact trust histories fetched alongside an exact optional pick,
     /// keyed by registry name. Presence also marks the cached packument as
     /// non-authoritative, forcing a full refresh before a range pick.
@@ -230,6 +336,8 @@ pub(crate) struct ResolveDriver<'a> {
     /// printed once per outcome rather than once per parent that depends on
     /// the package.
     trust_repicks: FxHashSet<String>,
+    /// Packages named in the warning that nothing dates their versions.
+    trust_unanswered: FxHashSet<String>,
     /// Catalog picks gathered as the BFS rewrites `catalog:` task
     /// ranges. Outer key: catalog name. Inner: package name → spec.
     catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
@@ -251,6 +359,14 @@ pub(crate) struct ResolveDriver<'a> {
     /// such an edge is that repair, which `database_peer_targets` recomputes, or
     /// an optional dependency the package declares. Decided at the drain site.
     deferred_database_edges: Vec<ResolveTask>,
+    /// Peers a reused package recorded in a pnpm-style lockfile, decided at the
+    /// drain site, once every importer's own versions are known.
+    deferred_peers: Vec<RecordedPeer>,
+    /// The versions importers depend on directly, by name, for [`Self::deferred_peers`].
+    importer_versions: Option<FxHashMap<String, Vec<String>>>,
+    /// The versions [`Self::deferred_peers`] took from the lockfile because nothing
+    /// resolved was in range, by name.
+    lockfile_only_versions: FxHashMap<String, FxHashSet<String>>,
 
     /// ISO-8601 UTC cutoff string used by the version picker. Seeded
     /// from `minimum_release_age` for supply-chain mitigation;
@@ -300,7 +416,7 @@ impl<'a> ResolveDriver<'a> {
         resolver: &'a mut Resolver,
         manifests: &[(String, PackageJson)],
         existing: Option<&'a LockfileGraph>,
-        workspace_packages: &'a HashMap<String, String>,
+        workspace: Workspace<'a>,
     ) -> Self {
         let mut queue: VecDeque<ResolveTask> = VecDeque::with_capacity(512);
         let mut importers: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
@@ -319,7 +435,10 @@ impl<'a> ResolveDriver<'a> {
                         manifest
                             .peer_dependencies
                             .keys()
-                            .filter(|name| !manifest.peer_dependency_is_optional(name))
+                            .filter(|name| {
+                                resolver.optional_importer_peers
+                                    || !manifest.peer_dependency_is_optional(name)
+                            })
                             .cloned(),
                     );
                 }
@@ -338,9 +457,14 @@ impl<'a> ResolveDriver<'a> {
         // is exactly what it was before.
         let mut workspace_member_importers: BTreeMap<String, String> =
             resolver.workspace_member_importers.clone();
-        workspace_member_importers.extend(manifests.iter().filter_map(
+        workspace_member_importers.extend(workspace.manifests.iter().filter_map(
             |(importer_path, manifest)| Some((manifest.name.clone()?, importer_path.clone())),
         ));
+        let linked_dirs = workspace
+            .manifests
+            .iter()
+            .map(|(path, manifest)| (path.clone(), linked_dir(path, manifest)))
+            .collect();
         // ISO-8601 UTC cutoff string. npm's registry `time` map uses
         // `Z`-suffixed UTC timestamps throughout, which sort
         // lexicographically — so a raw `String` doubles as a
@@ -367,6 +491,7 @@ impl<'a> ResolveDriver<'a> {
             resolver.section_precedence,
             &resolver.workspace_members,
             resolver.auto_install_peers,
+            resolver.optional_importer_peers,
             &mut queue,
             &mut importers,
         );
@@ -400,7 +525,7 @@ impl<'a> ResolveDriver<'a> {
         // lets the cheaper abbreviated path stay on the hot path.
         let needs_time = (resolver.resolution_mode == ResolutionMode::TimeBased
             || resolver.minimum_release_age.is_some()
-            || resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade)
+            || resolver.dependency_policy.trust_check.is_some())
             && !resolver.registry_supports_time_field;
 
         let direct_deps_pending = queue.len();
@@ -412,41 +537,72 @@ impl<'a> ResolveDriver<'a> {
             .unwrap_or_default();
         let locked_index = LockedIndex::new(existing);
         let recorded_override_rules = override_rule::compile(&resolver.recorded_overrides());
+        let previous_override_rules = workspace
+            .locked
+            .map(|graph| override_rule::compile(&graph.overrides))
+            .unwrap_or_default();
+        let previously_below = workspace
+            .locked
+            .into_iter()
+            .flat_map(|graph| {
+                let members = &workspace_member_importers;
+                previous_override_rules
+                    .iter()
+                    .filter_map(|rule| Some(&rule.block.last()?.name))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|name| (name.clone(), graph.held_below(name, members)))
+            })
+            .collect();
         let importer_idents = manifests
             .iter()
             .filter_map(|(path, manifest)| {
-                Some((path.clone(), resolver.importer_ident(path, manifest)?))
+                let selection = resolver.override_selection;
+                let ident = aube_lockfile::project_ident(path, manifest, selection)?;
+                Some((path.clone(), ident))
             })
             .collect();
+        let importer_blocks = resolver.project_blocks(workspace.manifests);
 
         Self {
             resolver,
             existing,
-            workspace_packages,
+            workspace_packages: workspace.packages,
             workspace_member_importers,
+            linked_dirs,
+            unlinked_sibling: None,
             importer_member_links: BTreeMap::new(),
+            misplaced: FxHashSet::default(),
             existing_names,
+            first_ranges: FxHashMap::default(),
             locked_index,
             importer_declared_dep_names,
             resolved: BTreeMap::new(),
             resolved_versions: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
-            previous_override_rules: existing
-                .map(|graph| override_rule::compile(&graph.overrides))
-                .unwrap_or_default(),
+            kept_by_update: FxHashMap::default(),
+            previous_override_rules,
             recorded_override_rules,
+            previously_below,
             importer_idents,
+            importer_blocks,
+            reached_under: FxHashMap::default(),
             importers,
             queue,
             visited: FxHashSet::with_capacity_and_hasher(2048, Default::default()),
             resolved_times: BTreeMap::new(),
             skipped_optional_dependencies: BTreeMap::new(),
             failed_fetches: FxHashMap::default(),
+            manifests: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
+            trust_unanswered: FxHashSet::default(),
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
             deferred_auto_peers: Vec::new(),
             deferred_database_edges: Vec::new(),
+            deferred_peers: Vec::new(),
+            importer_versions: None,
+            lockfile_only_versions: FxHashMap::default(),
             published_by,
             time_cutoff: None,
             age_gate_cutoff,
@@ -463,7 +619,12 @@ impl<'a> ResolveDriver<'a> {
 
     pub(crate) async fn run(mut self) -> Result<LockfileGraph, Error> {
         let resolve_start = Instant::now();
-        self.seed_initial_prefetches();
+        // The client has to know which packages come from a named registry
+        // before the first request: it asks the default registry for the rest,
+        // and whoever has the name there would answer for a private package.
+        let named = self.named_registry_requests();
+        self.forget_misplaced_packages(&named);
+        self.seed_initial_prefetches(&named);
         self.bfs_loop().await?;
         self.fetcher.drain().await;
 
@@ -509,13 +670,23 @@ impl<'a> ResolveDriver<'a> {
         if let Some((state, sem)) = self.packument_persist_handle {
             sem.persist(&state, "packument:default");
         }
+        if let Some(existing) = self.existing.filter(|_| !named.is_empty()) {
+            warn_replaced_packages(self.resolver, existing, &contextualized);
+        }
         Ok(contextualized)
     }
 
     /// Fire prefetches for every seeded root dep up front, so their
     /// packuments are already in flight by the time the first task is
     /// popped.
-    fn seed_initial_prefetches(&mut self) {
+    fn seed_initial_prefetches(&mut self, named: &[NamedRegistryRequest]) {
+        for NamedRegistryRequest { package, .. } in named {
+            if !self.resolver.cache.contains_key(package)
+                && !self.existing_names.contains(package.as_str())
+            {
+                self.fetcher.ensure_fetch(package, false);
+            }
+        }
         for task in self.queue.iter() {
             // Time-aware resolution needs publish times and trust evidence
             // from package history. Exact optionals use the compact-history
@@ -547,9 +718,106 @@ impl<'a> ResolveDriver<'a> {
                 continue;
             }
             if !self.resolver.cache.contains_key(task.name.as_str()) {
+                self.first_ranges
+                    .entry(task.name.clone())
+                    .or_insert_with(|| task.range.clone());
                 self.fetcher.ensure_fetch(task.name.as_str(), false);
             }
         }
+    }
+
+    /// What the project asks its named registries for, each package routed to
+    /// its own: by a direct dependency, or by an override, which can apply below
+    /// a package that is yet to be read.
+    fn named_registry_requests(&self) -> Vec<NamedRegistryRequest> {
+        if self.resolver.named_registries.is_empty() {
+            return Vec::new();
+        }
+        let direct = self
+            .queue
+            .iter()
+            .filter_map(|task| Some((&task.name, self.asked_range(task)?)));
+        let overrides = self.resolver.override_rules.iter().filter_map(|rule| {
+            let name = &rule.target.name;
+            Some((
+                name,
+                self.expand_catalog(name, rule.replacement.as_deref()?)?,
+            ))
+        });
+        direct
+            .chain(overrides)
+            .filter_map(|(name, range)| self.route_to_named_registry(name, &range))
+            .collect()
+    }
+
+    /// Take nothing from the lockfile that would answer one of `named` with a
+    /// package of the configured registry, whether an earlier install put it
+    /// there or the project has only now turned to the named one.
+    fn forget_misplaced_packages(&mut self, named: &[NamedRegistryRequest]) {
+        let Some(existing) = self.existing.filter(|_| !named.is_empty()) else {
+            return;
+        };
+        let client = &self.resolver.client;
+        let pinned = |name: &str, url: Option<&str>| client.is_pinned_elsewhere(name, url);
+        let misplaced = existing.packages.values().filter(|locked| {
+            named.iter().any(|request| {
+                request.package == locked.registry_name()
+                    && version_satisfies(&locked.version, &request.range)
+                    && is_misplaced(pinned, locked, &request.registry)
+            })
+        });
+        self.misplaced = misplaced.map(|locked| locked.dep_path.as_str()).collect();
+        if !self.misplaced.is_empty() {
+            self.locked_index
+                .retain(|locked| !self.misplaced.contains(locked.dep_path.as_str()));
+            self.existing_names
+                .retain(|name| self.locked_index.has(name));
+        }
+    }
+
+    /// What `task`, a direct dependency, asks for once its catalog entry and an
+    /// override are in.
+    fn asked_range(&self, task: &ResolveTask) -> Option<String> {
+        let declared = self.expand_catalog(&task.name, &task.range)?;
+        let importer = self.importer_idents.get(&task.importer);
+        let blocks = self.importer_blocks.get(&task.importer);
+        let picked = self.resolver.override_selection.pick(
+            &self.resolver.override_rules,
+            &task.name,
+            &task.range,
+            &declared,
+            Above {
+                parents: importer.map_or(&[][..], std::slice::from_ref),
+                blocks: blocks.unwrap_or(&Blocks::default()),
+            },
+        );
+        match picked {
+            Some(spec) => self.expand_catalog(&task.name, spec),
+            None => Some(declared),
+        }
+    }
+
+    /// `spec`, or the range of the catalog entry it names. `None` for a missing
+    /// entry, which `preprocess_task` reports.
+    fn expand_catalog(&self, name: &str, spec: &str) -> Option<String> {
+        let entry = self.resolver.resolve_catalog_spec(name, spec).ok()?;
+        Some(entry.map_or_else(|| spec.to_string(), |(_, range)| range))
+    }
+
+    /// What a dependency on `name` asks one of the `namedRegistries` for with
+    /// `range`. The client asks that registry for the package from here on.
+    fn route_to_named_registry(&self, name: &str, range: &str) -> Option<NamedRegistryRequest> {
+        let known = &self.resolver.named_registries;
+        let (registry, package, wanted) = parse_named_registry_spec(range, name, known)?;
+        let package = package.unwrap_or_else(|| name.to_string());
+        tracing::trace!("named-registry: {name} {range} -> {package}@{wanted} via {registry}");
+        let client = &self.resolver.client;
+        client.record_named_route(package.clone(), registry.clone());
+        Some(NamedRegistryRequest {
+            package,
+            range: wanted,
+            registry,
+        })
     }
 
     /// Decrement the pending-directs counter when a root task reaches
@@ -567,11 +835,14 @@ impl<'a> ResolveDriver<'a> {
     /// Gated *only* on in-flight + cache — callers that want to skip
     /// prefetching names already covered by the lockfile check
     /// `existing_names` explicitly before invoking this.
-    fn ensure_fetch(&mut self, name: &str) {
+    fn ensure_fetch(&mut self, name: &str, range: &str) {
         let force_refresh = self.trust_histories.contains_key(name);
         let needs_full = !self.resolver.cache.contains_key(name) || force_refresh;
         let key = FetchKey::Full(name.to_string());
         if needs_full && !self.failed_fetches.contains_key(&key) {
+            self.first_ranges
+                .entry(name.to_string())
+                .or_insert_with(|| range.to_string());
             self.fetcher.ensure_fetch(name, force_refresh);
         }
     }
@@ -586,6 +857,24 @@ impl<'a> ResolveDriver<'a> {
         if !ready && !self.failed_fetches.contains_key(&key) {
             self.fetcher.ensure_exact_optional_fetch(name, version);
         }
+    }
+
+    /// Have the manifest of `name@version` on its way, unless it is known, it cannot be
+    /// had, or the disk cache comes first. Returns whether to wait for it.
+    fn ensure_manifest_fetch(&mut self, name: &str, version: &str) -> bool {
+        let id = (name.to_string(), version.to_string());
+        if self.resolver.client.network_mode() != NetworkMode::Online
+            || self.cache_satisfies(name, Some(version))
+            || self.manifests.contains_key(&id)
+        {
+            return false;
+        }
+        let key = FetchKey::Manifest(id.0, id.1);
+        if self.failed_fetches.contains_key(&key) {
+            return false;
+        }
+        self.fetcher.ensure_manifest_fetch(name, version);
+        true
     }
 
     fn cache_satisfies(&self, name: &str, exact_optional_version: Option<&str>) -> bool {
@@ -672,6 +961,15 @@ impl<'a> ResolveDriver<'a> {
                         ),
                     ));
                 }
+                // Before the auto-installed peers, whose pool these versions belong to.
+                // The kept ones go first, for the rest to see what they hold.
+                if !self.deferred_peers.is_empty() {
+                    let kept = |peer: &RecordedPeer| peer.binding.is_kept();
+                    let next = self.deferred_peers.iter().rposition(kept);
+                    let peer = self.deferred_peers.swap_remove(next.unwrap_or(0));
+                    self.settle_recorded_peer(peer).await?;
+                    continue;
+                }
                 // Main tree fully resolved: bind the parked auto-installed
                 // peers against the complete preferred pool, one at a time so a
                 // genuinely-missing peer that must hit the registry contributes
@@ -687,7 +985,13 @@ impl<'a> ResolveDriver<'a> {
                 // overridden version) but NOT to a peer edge, so reusing the
                 // raw range here matches pnpm — verified empirically.
                 if let Some(peer_task) = self.deferred_auto_peers.pop() {
-                    if !self.try_peer_reuse(&peer_task) && !self.try_workspace_link(&peer_task) {
+                    if self.source_provides_peer(&peer_task) || self.try_peer_reuse(&peer_task) {
+                        continue;
+                    }
+                    if self.names_a_member(&peer_task) {
+                        let member = peer_task.name.clone();
+                        self.link_member(peer_task, &member).await?;
+                    } else {
                         self.queue.push_back(peer_task);
                     }
                     continue;
@@ -709,7 +1013,16 @@ impl<'a> ResolveDriver<'a> {
                 return Ok(());
             };
 
-            self.process_task(task).await?;
+            self.unlinked_sibling = None;
+            let done = self.process_task(task).await;
+            done.map_err(|error| match self.unlinked_sibling.take() {
+                Some((name, range)) => Error::UnlinkedSibling {
+                    name,
+                    range,
+                    error: Box::new(error),
+                },
+                None => error,
+            })?;
         }
     }
 }
@@ -718,12 +1031,24 @@ impl<'a> ResolveDriver<'a> {
     /// Wait for one in-flight packument fetch and record what came back.
     async fn record_next_fetch(&mut self, fetch_name: &str) -> Result<(), Error> {
         match self.fetcher.join_next().await {
+            Some(Ok((_, Ok((name, packument, FetchSource::Manifest, _))))) => {
+                for (version, manifest) in packument.versions {
+                    self.manifests.insert((name.clone(), version), manifest);
+                }
+            }
             Some(Ok((key, Ok((name, packument, source, trust_history))))) => {
                 if let FetchKey::Exact(exact_name, _) = &key {
                     self.failed_fetches
                         .remove(&FetchKey::Full(exact_name.clone()));
                 }
-                if let super::fetch::FetchSource::Primer { sparse } = source {
+                if let FetchSource::Primer { sparse } = source {
+                    if self.primer_seed_will_be_refetched(&name, &packument, sparse) {
+                        // Picks are made one at a time, so a request that waits
+                        // for its pick overlaps with no other.
+                        self.fetcher.ensure_fetch(&name, true);
+                        self.packument_fetch_count += 1;
+                        return Ok(());
+                    }
                     self.fetcher
                         .note_primer_seeded(name.clone(), super::fetch::PrimerSeed { sparse });
                 }
@@ -757,42 +1082,39 @@ impl<'a> ResolveDriver<'a> {
         Ok(())
     }
 
-    /// Whether `edge`'s package declares it, going by the published manifest after
-    /// package extensions and `readPackage`, as a fresh resolve sees it. A manifest
-    /// that cannot be read keeps the edge: a stale repair costs one package, a lost
-    /// dependency breaks one.
+    /// Whether `edge`'s package declares it. A manifest that cannot be read keeps the
+    /// edge: a stale repair costs one package, a lost dependency breaks one.
     async fn parent_declares(&mut self, edge: &ResolveTask) -> Result<bool, Error> {
-        let Some(parent) = edge.parent.as_ref().and_then(|p| self.resolved.get(p)) else {
-            return Ok(true);
+        Ok(self.own_dependency(edge).await? != OwnDependency::No)
+    }
+
+    /// `edge` as its package declares it, going by the published manifest after
+    /// package extensions and `readPackage`, as a fresh resolve sees it.
+    async fn own_dependency(&mut self, edge: &ResolveTask) -> Result<OwnDependency, Error> {
+        let Some((name, version)) = self.published_parent(edge) else {
+            return Ok(OwnDependency::Unknown);
         };
-        let name = parent.registry_name().to_string();
-        let version = parent.version.clone();
-        let key = FetchKey::Full(name.clone());
-        while !self.resolver.cache.contains_key(&name) && !self.failed_fetches.contains_key(&key) {
-            self.ensure_fetch(&name);
-            self.record_next_fetch(&name).await?;
-        }
-        let Some(mut manifest) = self
-            .resolver
-            .cache
-            .get(&name)
-            .and_then(|packument| packument.versions.get(&version))
-            .cloned()
-        else {
-            return Ok(true);
+        let Some(mut manifest) = self.manifest_of(&name, &version).await? else {
+            return Ok(OwnDependency::Unknown);
         };
-        apply_package_extensions(
-            &mut manifest,
-            &self.resolver.dependency_policy.package_extensions,
-        );
-        if let Some(hook) = self.resolver.read_package_hook.as_mut() {
-            manifest = hook
-                .read_package(manifest)
-                .await
-                .map_err(|e| Error::Registry(name.clone(), format!("readPackage hook: {e}")))?;
-        }
-        Ok(manifest.dependencies.contains_key(&edge.name)
-            || manifest.optional_dependencies.contains_key(&edge.name))
+        // The registry can list an optional dependency under `dependencies` as well.
+        let optional = manifest.optional_dependencies.remove(&edge.name);
+        let ignored = &self.resolver.ignored_optional_dependencies;
+        Ok(match (optional, manifest.dependencies.remove(&edge.name)) {
+            (Some(_), _) if ignored.contains(&edge.name) => OwnDependency::No,
+            (Some(range), _) => OwnDependency::Range(DepType::Optional, range),
+            (None, Some(range)) => OwnDependency::Range(DepType::Production, range),
+            (None, None) => OwnDependency::No,
+        })
+    }
+
+    /// The registry name and version of `edge`'s package, if it came from a registry.
+    fn published_parent(&self, edge: &ResolveTask) -> Option<(String, String)> {
+        let parent = self.resolved.get(edge.parent.as_ref()?)?;
+        parent
+            .local_source
+            .is_none()
+            .then(|| (parent.registry_name().to_string(), parent.version.clone()))
     }
 
     /// Decide whether a primer-seeded `Found` pick must be refetched
@@ -862,14 +1184,60 @@ impl<'a> ResolveDriver<'a> {
             // version pick, BUT the no-downgrade check needs the older
             // trusted neighbors the truncated seed may have dropped —
             // so refetch when that policy is active. Otherwise accept.
-            Regime::SoftFrozen => {
-                self.resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade
-            }
+            Regime::SoftFrozen => self.resolver.dependency_policy.trust_check.is_some(),
             // Settled history within the same major: a refetch could
             // never surface a newer satisfying version, and the seed's
             // window covers the relevant neighbors. Always accept.
             Regime::HardFrozen => false,
         }
+    }
+
+    /// Whether the pick from a primer seed that just landed will be refetched, going
+    /// by the range the package was first wanted for. When another range is picked
+    /// first, a wrong guess costs time or a request: the pick reads the registry's
+    /// answer, as it does without a primer.
+    fn primer_seed_will_be_refetched(
+        &self,
+        name: &str,
+        packument: &aube_registry::Packument,
+        sparse: bool,
+    ) -> bool {
+        // The other modes' cutoffs and directions, and a locked version, are
+        // known at the pick only.
+        if self.resolver.resolution_mode != ResolutionMode::Highest
+            || self.resolver.client.network_mode() != NetworkMode::Online
+            || self.existing_names.contains(name)
+        {
+            return false;
+        }
+        let Some(range) = self.first_ranges.get(name) else {
+            return false;
+        };
+        let age = self.resolver.minimum_release_age.as_ref();
+        let cutoff = self.published_by.as_deref();
+        let pick = pick_version(
+            packument,
+            range,
+            None,
+            false,
+            cutoff,
+            None,
+            age.is_none_or(|age| age.strict),
+            |version, _| age.is_some_and(|age| age.exclude.excludes(name, version)),
+        );
+        let PickResult::Found(picked) = pick else {
+            return true;
+        };
+        (self.needs_time && !packument.time.contains_key(&picked.version))
+            || self.primer_pick_needs_refetch(
+                packument,
+                &picked.version,
+                range,
+                cutoff,
+                false,
+                None,
+                sparse,
+            )
     }
 
     /// Drive a single task through preprocess → local-source → workspace-link → sibling-dedupe → lockfile-reuse → fetch-and-pick.
@@ -884,48 +1252,65 @@ impl<'a> ResolveDriver<'a> {
             return Ok(());
         }
 
-        // A TRANSITIVE `link:`/`portal:` spec whose name is a workspace
-        // member is a workspace link (pnpm serializes a peer satisfied by
-        // a member this way, e.g. a registry parent recording
-        // `vue@link:packages/vue`). Bind it to the local member BEFORE the
-        // non-registry dispatch — otherwise it reaches
-        // `handle_local_source_task` and the default-on exotic-subdep
-        // guard wrongly refuses a first-party workspace package. Gated to
-        // NON-root tasks: a root-declared `link:` is the user's explicit
-        // local-path intent, so it keeps flowing through the local-source
-        // path even when the name happens to match a member. Links to a
-        // NON-member also fall through to the local-source path below.
+        // Before the non-registry dispatch, whose exotic-subdep guard would
+        // refuse a first-party package. A root-declared `link:` is the user's
+        // explicit local path, so it goes through the dispatch even when it
+        // leads to a member.
         if !task.is_root
-            && (task.range.starts_with("link:") || task.range.starts_with("portal:"))
-            && self.workspace_packages.contains_key(&task.name)
-            && self.try_workspace_link(&task)
+            && let Some(member) = self.linked_member(&task)
         {
-            return Ok(());
+            return self.link_member(task, &member).await;
         }
 
         // `workspace:<member>@<range>` / `workspace:<relative-path>` name
         // a member the dependency key does not, so they have to be bound
         // before the non-registry dispatch and before the key→member
         // lookup below.
-        self.rewrite_workspace_alias(&mut task)?;
+        if let Some(member) = self.bind_workspace_alias(&mut task)? {
+            return self.link_member(task, &member).await;
+        }
 
         if is_non_registry_specifier(&task.range) {
             return self.handle_local_source_task(task).await;
         }
 
-        // A member stands in only for what an importer declares: a package's own
-        // semver dependency on that name comes from the registry, as with pnpm's
-        // default `linkWorkspacePackagesDepth`. A local package is first-party
-        // code, so its dependency still links.
+        // The lockfile records the specifier the task was made from, so narrowing
+        // the range here makes every way to settle it agree on the version.
+        if task.is_root
+            && task.lockfile_override_specifier.is_none()
+            && let Some(picked) = self
+                .resolver
+                .picked_versions
+                .get(&task.importer)
+                .and_then(|picked| picked.get(&task.name))
+            && version_satisfies(picked, &task.range)
+        {
+            task.range = picked.clone();
+        }
+
+        // A member stands in only for what an importer declares, unless
+        // `linkWorkspacePackages` is `deep`: a package's own semver dependency on
+        // that name comes from the registry. A local package is first-party code,
+        // so its dependency still links, and a missing peer is installed as if
+        // the importer declared it.
         let parent_is_local = task
             .parent
             .as_ref()
             .and_then(|parent| self.resolved.get(parent))
             .is_some_and(|parent| parent.local_source.is_some());
-        if (task.is_root || task.range.starts_with("workspace:") || parent_is_local)
-            && self.try_workspace_link(&task)
+        let deep = self.resolver.plain_ranges == PlainRanges::ProjectsDeep;
+        let mut sibling = None;
+        if task.is_root
+            || task.auto_peer
+            || task.range.starts_with("workspace:")
+            || parent_is_local
+            || deep
         {
-            return Ok(());
+            if self.names_a_member(&task) {
+                let member = task.name.clone();
+                return self.link_member(task, &member).await;
+            }
+            sibling = self.sibling_to_weigh(&task);
         }
 
         // `workspace:` never means "go to the registry". Reaching here
@@ -938,8 +1323,47 @@ impl<'a> ResolveDriver<'a> {
             return Err(self.workspace_pkg_not_found(&task, &name));
         }
 
-        if self.try_sibling_dedupe(&task) {
-            return Ok(());
+        if task.is_root
+            && self.resolver.unlocked.contains_key(&task.importer)
+            && node_semver::Version::parse(&task.range).is_ok()
+        {
+            self.keep_by_update(&task.name, &task.range, true);
+        }
+
+        if sibling.is_some()
+            && self.resolver.member_pick != MemberPick::Pnpm11
+            && self.importer_pin(&task).is_some()
+        {
+            sibling = None;
+        }
+        if self.resolver.prefer_members
+            && let Some(preferred) = &sibling
+        {
+            return self.link_member(task, &preferred.name).await;
+        }
+        if let Some(weighed) = &sibling
+            && let Some(locked) = self
+                .importer_pin(&task)
+                .or_else(|| self.locked_for_range(&task))
+        {
+            if !is_newer(&locked.version, &weighed.version) {
+                return self.link_member(task, &weighed.name).await;
+            }
+            sibling = None;
+        }
+
+        // A version settled for another dependency says nothing of what the
+        // registry has for this one, unless it already outranks the sibling.
+        if let Some(settled) = self.settled_version(&task)
+            && sibling
+                .as_ref()
+                .is_none_or(|sibling| is_newer(&settled, &sibling.version))
+        {
+            if !self.newly_reached(&task, &dep_path_for(&task.name, &settled)) {
+                self.link_to_existing_version(&task, &settled);
+                return Ok(());
+            }
+            task.range = settled;
         }
 
         if self.try_lockfile_reuse(&mut task).await? {
@@ -989,7 +1413,7 @@ impl<'a> ResolveDriver<'a> {
             if let Some(version) = exact_optional_version {
                 self.ensure_exact_optional_fetch(&fetch_name, version);
             } else {
-                self.ensure_fetch(&fetch_name);
+                self.ensure_fetch(&fetch_name, &task.range);
             }
             self.record_next_fetch(&fetch_name).await?;
         }
@@ -1000,6 +1424,13 @@ impl<'a> ResolveDriver<'a> {
         // exact optional). In that case the usable cache entry wins.
         if self.cache_satisfies(&fetch_name, exact_optional_version) {
             self.failed_fetches.remove(&fetch_key);
+        }
+
+        // The sibling is all there is to install.
+        if let Some(sibling) = &sibling
+            && self.failed_fetches.contains_key(&fetch_key)
+        {
+            return self.link_member(task, &sibling.name).await;
         }
 
         // Post-loop: if this task's packument fetch failed, decide
@@ -1047,10 +1478,13 @@ impl<'a> ResolveDriver<'a> {
         // dropped, not skipped past), so look up the first in-range
         // candidate and apply `.filter(..)` to it.
         let preferred;
-        let locked_version = match self
-            .locked_index
-            .find_first_in_range(&task.name, &task.range)
-        {
+        let held = if self.is_unlocked(&task.importer, &task.name, &task.ancestors) {
+            None
+        } else {
+            self.locked_index
+                .find_first_in_range(&task.name, &task.range)
+        };
+        let locked_version = match held {
             Some(locked) => Some(locked.version.as_str()),
             None => {
                 preferred = self
@@ -1306,6 +1740,10 @@ impl<'a> ResolveDriver<'a> {
                     self.resolver.cache.insert(registry_name.clone(), live);
                     self.trust_histories.remove(&registry_name);
                 }
+                PickResult::AgeGated(_) | PickResult::NoMatch if sibling.is_some() => {
+                    let member = sibling.expect("checked by the guard").name;
+                    return self.link_member(task, &member).await;
+                }
                 // Only surface `AgeGate` when the cutoff actually
                 // came from `minimumReleaseAge`. When it came from
                 // `--resolution-mode=time-based` alone, the user
@@ -1398,22 +1836,31 @@ impl<'a> ResolveDriver<'a> {
         // the prior releases' trust evidence without their dependency
         // metadata, so the check reads it instead of the version-truncated
         // packument that landed with it.
-        if self.resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade
+        let trust_check = self.resolver.dependency_policy.trust_check.as_ref();
+        if let Some(check) = trust_check
+            && check.is_unanswered(&registry_name, &picked_ref.version, &packument.time)
+            && self.trust_unanswered.insert(registry_name.clone())
+        {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_RELEASE_AGE_MISSING_TIME,
+                "trustPolicy wasn't checked for {registry_name}, because the registry keeps no \
+                 publish times"
+            );
+        }
+        if let Some(check) = trust_check
             && let Err(err) = match self.trust_histories.get(&registry_name) {
                 Some(history) => crate::trust::check_no_downgrade_compact(
                     packument,
                     &picked_ref.version,
                     picked_ref,
                     history,
-                    &self.resolver.dependency_policy.trust_policy_exclude,
-                    self.resolver.dependency_policy.trust_policy_ignore_after,
+                    check,
                 ),
                 None => crate::trust::check_no_downgrade(
                     packument,
                     &picked_ref.version,
                     picked_ref,
-                    &self.resolver.dependency_policy.trust_policy_exclude,
-                    self.resolver.dependency_policy.trust_policy_ignore_after,
+                    check,
                 ),
             }
         {
@@ -1445,8 +1892,7 @@ impl<'a> ResolveDriver<'a> {
                 cutoff_for_pkg,
                 exempt_cutoff,
                 strict,
-                &self.resolver.dependency_policy.trust_policy_exclude,
-                self.resolver.dependency_policy.trust_policy_ignore_after,
+                check,
                 &self.resolver.vulnerable_ranges,
                 is_age_exempt,
             ) {
@@ -1483,6 +1929,12 @@ impl<'a> ResolveDriver<'a> {
                 }
                 None => return Err(Error::TrustDowngrade(Box::new(downgrade))),
             }
+        }
+
+        if let Some(sibling) = &sibling
+            && !is_newer(&picked_ref.version, &sibling.version)
+        {
+            return self.link_member(task, &sibling.name).await;
         }
 
         // Clone the picked metadata into an owned value so we can
@@ -1541,7 +1993,8 @@ impl<'a> ResolveDriver<'a> {
         // later in this iteration — so running the hook here would
         // just burn an IPC round-trip whose result is discarded.
         let prehook_dep_path = dep_path_for(&task.name, &picked_ref.version);
-        let already_visited = self.visited.contains(prehook_dep_path.as_str());
+        let already_visited = self.visited.contains(prehook_dep_path.as_str())
+            && !self.newly_reached(&task, &prehook_dep_path);
 
         if !already_visited {
             apply_package_extensions(
@@ -1550,7 +2003,7 @@ impl<'a> ResolveDriver<'a> {
             );
         }
 
-        // readPackage hook. Runs at most once per version-picked
+        // readPackage hook. Runs once per visit of a version-picked
         // package, before transitive enqueue.
         if !already_visited {
             picked_owned =
@@ -1624,10 +2077,9 @@ impl<'a> ResolveDriver<'a> {
         // still writes a `time:`-free lockfile (pnpm parity).
         //
         // Fall back to the prior lockfile's time when the
-        // packument doesn't carry one — `aube update` filters
-        // direct deps out of `existing.packages` to force a
-        // fresh resolve, so the lockfile-reuse fallback further
-        // up doesn't fire for them. Without this fallback the
+        // packument doesn't carry one: what `aube update` lets
+        // move isn't reused from the lockfile, so the fallback
+        // further up doesn't fire for it. Without this one the
         // resolver-fetched corgi (no time) would silently drop
         // the dep's `time:` entry on every update, even when
         // the version didn't change. Reported in discussion
@@ -1685,7 +2137,12 @@ impl<'a> ResolveDriver<'a> {
             }
         }
 
+        if self.is_unlocked(&task.importer, &task.name, &task.ancestors) {
+            self.keep_by_update(&task.name, &version, false);
+        }
+
         // Skip if already fully processed this exact version
+        self.reach(&mut task, &dep_path);
         if self.visited.contains(dep_path.as_str()) {
             if task.is_root {
                 self.note_root_done();
@@ -1748,7 +2205,10 @@ impl<'a> ResolveDriver<'a> {
         // install.rs uses it to derive the real tarball URL
         // for aliased packages where `name` alone (`h3-v2`)
         // would 404.
-        if let Some(ref tx) = self.resolver.resolved_tx {
+        if let Some(ref tx) = self.resolver.resolved_tx
+            && !self.resolved.contains_key(&dep_path)
+            && first_sent(&mut self.resolver.streamed, &dep_path, integrity.as_deref())
+        {
             let pending = self.queue.len()
                 + self.fetcher.in_flight_count()
                 + self.deferred_transitives.len()
@@ -1760,11 +2220,12 @@ impl<'a> ResolveDriver<'a> {
                     version: version.clone(),
                     integrity: integrity.clone(),
                     tarball_url: tarball_url.clone(),
-                    alias_of: task.real_name.clone(),
+                    alias_of: task.alias_of(),
                     local_source: None,
                     os: version_meta.os.iter().cloned().collect(),
                     cpu: version_meta.cpu.iter().cloned().collect(),
                     libc: version_meta.libc.iter().cloned().collect(),
+                    engines: version_meta.engines.clone(),
                     deprecated: deprecated_msg.clone(),
                     unpacked_size: version_meta.dist.as_ref().and_then(|d| d.unpacked_size),
                     pending,
@@ -1792,7 +2253,7 @@ impl<'a> ResolveDriver<'a> {
                 meta_only_peers.insert(name.clone());
             }
         }
-        let peer_meta: BTreeMap<String, aube_lockfile::PeerDepMeta> = version_meta
+        let mut peer_meta: BTreeMap<String, aube_lockfile::PeerDepMeta> = version_meta
             .peer_dependencies_meta
             .iter()
             .map(|(k, v)| {
@@ -1804,6 +2265,11 @@ impl<'a> ResolveDriver<'a> {
                 )
             })
             .collect();
+        self.drop_own_optional_peers(
+            &mut peer_deps,
+            &mut peer_meta,
+            &version_meta.optional_dependencies,
+        );
         // `bundledDependencies` names are shipped inside the
         // tarball itself and must not be resolved from the
         // registry. If we did enqueue them, we'd fetch a
@@ -1854,8 +2320,9 @@ impl<'a> ResolveDriver<'a> {
                 // `alias_of` whenever they need to hit the
                 // registry, matching how the npm-lockfile
                 // reader populates this field.
-                alias_of: task.real_name.clone(),
+                alias_of: task.alias_of(),
                 yarn_checksum: None,
+                bun_git_tag: None,
                 engines: version_meta.engines.clone(),
                 // Rehydrate a string-form bin (`"bin": "cli.js"`)
                 // into `{<package_name>: "cli.js"}` — registry
@@ -1974,7 +2441,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -1983,6 +2450,7 @@ impl<'a> ResolveDriver<'a> {
                 dep_path.clone(),
                 task.importer.clone(),
                 child_ancestors.clone(),
+                task.blocks.clone(),
             ));
         }
 
@@ -2017,7 +2485,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -2026,6 +2494,7 @@ impl<'a> ResolveDriver<'a> {
                 dep_path.clone(),
                 task.importer.clone(),
                 child_ancestors.clone(),
+                task.blocks.clone(),
             ));
         }
 
@@ -2073,7 +2542,7 @@ impl<'a> ResolveDriver<'a> {
     /// package into `resolved`, streams to the early-fetch consumer,
     /// and enqueues the local package's transitives (except for
     /// `link:`, whose transitives are the target's responsibility).
-    async fn handle_local_source_task(&mut self, task: ResolveTask) -> Result<(), Error> {
+    async fn handle_local_source_task(&mut self, mut task: ResolveTask) -> Result<(), Error> {
         // Root-declared `pnpm.overrides` opts the user into the
         // rewritten `link:`/`file:` target by name, so they bypass
         // the exotic-subdep block — otherwise an override aimed at a
@@ -2096,6 +2565,10 @@ impl<'a> ResolveDriver<'a> {
                 ancestors: task.ancestors.to_vec(),
                 importer: task.importer.clone(),
             })));
+        }
+        if let Some(details) = GitWorkspaceDetails::of(&task.range, &task.importer, &task.ancestors)
+        {
+            return Err(Error::GitWorkspaceName(Box::new(details)));
         }
         // Pull the parent's on-disk package root, when the parent
         // is a directory-backed source. `exec:` stores the
@@ -2166,10 +2639,13 @@ impl<'a> ResolveDriver<'a> {
         // still holds, resolves without the network, as a locked registry
         // package does.
         let cached_remote = match (&raw_local, &self.resolver.store) {
-            (LocalSource::RemoteTarball(t), Some(store)) => self
-                .locked_index
-                .remote_tarball(&task.name, &t.url)
-                .and_then(|(locked, tarball)| cached_remote_tarball(store, locked, tarball)),
+            (LocalSource::RemoteTarball(t), Some(store))
+                if !self.is_unlocked(&task.importer, &task.name, &task.ancestors) =>
+            {
+                self.locked_index
+                    .remote_tarball(&task.name, &t.url)
+                    .and_then(|(locked, tarball)| cached_remote_tarball(store, locked, tarball))
+            }
             _ => None,
         };
         // For a host-only lockfile, an optional URL tarball whose manifest
@@ -2230,7 +2706,10 @@ impl<'a> ResolveDriver<'a> {
             .map_err(|e| {
                 Error::Registry(
                     task.name.clone(),
-                    format!("git resolve {}: {e}", task.range),
+                    format!(
+                        "git resolve {}: {e}",
+                        aube_util::url::redact_url(&task.range)
+                    ),
                 )
             })?;
             let integrity = integrity.or_else(|| {
@@ -2328,15 +2807,18 @@ impl<'a> ResolveDriver<'a> {
             (local, manifest, integrity)
         };
         let LocalManifest {
+            name,
             version: real_version,
             dependencies: mut target_deps,
             optional_dependencies: mut target_optional_deps,
             peer_dependencies,
-            peer_dependencies_meta,
+            mut peer_dependencies_meta,
             bundled_dependencies,
             os,
             cpu,
             libc,
+            engines,
+            bin,
         } = manifest;
         // Same platform rule as a registry package: an optional that
         // cannot run here is dropped (a portable lockfile's accept-all
@@ -2370,6 +2852,11 @@ impl<'a> ResolveDriver<'a> {
             );
         }
         attach_integrity_to_git_source(&mut local, integrity.as_deref());
+        // `"db": "file:./packages/database"` installs `@acme/database` as `db`.
+        // The package keeps its name, as one behind an `npm:` alias does. A
+        // `link:` target is no package of this lockfile.
+        let alias_of =
+            name.filter(|name| *name != task.name && !matches!(local, LocalSource::Link(_)));
         // Apply `packageExtensions` to non-registry packages too. The
         // registry path applies them to the picked VersionMetadata; git /
         // remote-tarball / directory packages resolve through this path
@@ -2378,7 +2865,7 @@ impl<'a> ResolveDriver<'a> {
         // runtime) is dropped and never linked as a sibling under the
         // global virtual store.
         apply_local_manifest_rules(
-            &task.name,
+            alias_of.as_deref().unwrap_or(&task.name),
             &real_version,
             &mut target_deps,
             &mut target_optional_deps,
@@ -2403,7 +2890,13 @@ impl<'a> ResolveDriver<'a> {
                 meta_only_peers.insert(name.clone());
             }
         }
+        self.drop_own_optional_peers(
+            &mut peer_deps,
+            &mut peer_dependencies_meta,
+            &target_optional_deps,
+        );
         let dep_path = local.dep_path(&task.name);
+        self.reach(&mut task, &dep_path);
         let linked_name = task.name.clone();
 
         if task.is_root
@@ -2456,10 +2949,11 @@ impl<'a> ResolveDriver<'a> {
             let os: aube_lockfile::PlatformList = os.into_iter().collect();
             let cpu: aube_lockfile::PlatformList = cpu.into_iter().collect();
             let libc: aube_lockfile::PlatformList = libc.into_iter().collect();
-            self.resolved.insert(
+            let revisited = self.resolved.insert(
                 dep_path.clone(),
                 LockedPackage {
                     name: linked_name.clone(),
+                    alias_of: alias_of.clone(),
                     version: real_version.clone(),
                     integrity: integrity.clone(),
                     dep_path: dep_path.clone(),
@@ -2470,13 +2964,18 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
+                    engines: engines.clone(),
+                    bin,
                     bundled_dependencies,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
                     ..Default::default()
                 },
             );
-            if let Some(ref tx) = self.resolver.resolved_tx {
+            if let Some(ref tx) = self.resolver.resolved_tx
+                && revisited.is_none()
+                && first_sent(&mut self.resolver.streamed, &dep_path, integrity.as_deref())
+            {
                 let pending = self.queue.len()
                     + self.fetcher.in_flight_count()
                     + self.deferred_transitives.len()
@@ -2488,15 +2987,12 @@ impl<'a> ResolveDriver<'a> {
                         version: real_version.clone(),
                         integrity: integrity.clone(),
                         tarball_url: None,
-                        // local_source deps aren't aliased —
-                        // `file:`/`link:` specifiers go through the
-                        // local-source branch, not the `npm:`
-                        // rewrite.
-                        alias_of: None,
+                        alias_of: alias_of.clone(),
                         local_source: Some(local.clone()),
                         os,
                         cpu,
                         libc,
+                        engines,
                         deprecated: None,
                         unpacked_size: None,
                         pending,
@@ -2532,6 +3028,7 @@ impl<'a> ResolveDriver<'a> {
                         dep_path.clone(),
                         task.importer.clone(),
                         child_ancestors.clone(),
+                        task.blocks.clone(),
                     ));
                 }
                 for (child_name, child_range) in target_optional_deps {
@@ -2551,6 +3048,7 @@ impl<'a> ResolveDriver<'a> {
                         dep_path.clone(),
                         task.importer.clone(),
                         child_ancestors.clone(),
+                        task.blocks.clone(),
                     ));
                 }
                 self.park_auto_install_peers(
@@ -2567,6 +3065,28 @@ impl<'a> ResolveDriver<'a> {
             self.note_root_done();
         }
         Ok(())
+    }
+
+    /// Under pnpm's rules a package's own optional dependency is never its peer too:
+    /// nothing on the path replaces it, and the lockfile lists no peer of that name.
+    /// npm's and Bun's lockfiles list what the manifest does.
+    fn drop_own_optional_peers(
+        &self,
+        peers: &mut BTreeMap<String, String>,
+        meta: &mut BTreeMap<String, aube_lockfile::PeerDepMeta>,
+        optional: &BTreeMap<String, String>,
+    ) {
+        if !matches!(
+            self.resolver.peer_hoisting,
+            PeerHoisting::Pnpm11 | PeerHoisting::Pnpm10
+        ) {
+            return;
+        }
+        let ignored = &self.resolver.ignored_optional_dependencies;
+        for name in optional.keys().filter(|name| !ignored.contains(*name)) {
+            peers.remove(name);
+            meta.remove(name);
+        }
     }
 
     /// Park the required peers of a just-resolved package that nothing
@@ -2639,20 +3159,24 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             // Park, don't enqueue: bound only after the main tree drains
             // (see `deferred_auto_peers` / the drain in `bfs_loop`), so the
             // peer reuses an already-resolved version instead of racing the
             // hard deps and pulling in a registry-highest major.
-            self.deferred_auto_peers.push(ResolveTask::transitive(
-                dep_name.clone(),
-                dep_range.clone(),
-                DepType::Production,
-                dep_path.to_string(),
-                task.importer.clone(),
-                child_ancestors.clone(),
-            ));
+            self.deferred_auto_peers.push(ResolveTask {
+                auto_peer: true,
+                ..ResolveTask::transitive(
+                    dep_name.clone(),
+                    dep_range.clone(),
+                    DepType::Production,
+                    dep_path.to_string(),
+                    task.importer.clone(),
+                    child_ancestors.clone(),
+                    task.blocks.clone(),
+                )
+            });
         }
     }
 
@@ -2677,13 +3201,28 @@ impl<'a> ResolveDriver<'a> {
         } else {
             let range = catalog.as_ref().map_or(&task.range, |(_, range)| range);
             let ancestors = if task.is_root {
+                let blocks = self.importer_blocks.get(&task.importer);
+                task.blocks = blocks.cloned().unwrap_or_default();
                 let importer = self.importer_idents.get(&task.importer);
                 importer.map_or(&[][..], std::slice::from_ref)
             } else {
                 &task.ancestors[..]
             };
-            self.pick_override(&task.name, &task.range, range, ancestors)
-                .map(str::to_string)
+            let parent = task.parent.as_ref().and_then(|p| self.resolved.get(p));
+            let real_name = parent.and_then(|parent| parent.alias_of.as_deref());
+            let selection = self.resolver.override_selection;
+            let (picked, below) = selection.enter(
+                &self.resolver.override_rules,
+                &task.name,
+                &task.range,
+                range,
+                Above {
+                    parents: &selection.named_parents(ancestors, real_name),
+                    blocks: &task.blocks,
+                },
+            );
+            task.blocks = below;
+            picked.map(str::to_string)
         };
         match picked {
             // pnpm's removal marker: the dep edge is dropped, before `-` can
@@ -2702,17 +3241,31 @@ impl<'a> ResolveDriver<'a> {
                     Some((_, range)) => range,
                     None => spec,
                 };
+                let spec = if self.resolver.override_selection.names_the_member(&spec)
+                    && self.workspace_packages.contains_key(&task.name)
+                {
+                    "workspace:*".to_string()
+                } else {
+                    spec
+                };
                 tracing::trace!("override: {}@{} -> {}", task.name, task.range, spec);
                 // pnpm records the override-applied specifier for direct
                 // importer dependencies, catalog expansion included.
+                let from_root = self.resolver.override_selection.starts_at_root(&spec);
                 if task.is_root {
-                    task.lockfile_override_specifier =
-                        Some(importer_specifier(&spec, &task.importer));
+                    task.lockfile_override_specifier = Some(if from_root {
+                        importer_specifier(&spec, &task.importer)
+                    } else {
+                        spec.clone()
+                    });
                 }
+                let spec = self.resolver.with_path_protocol(spec);
                 // Overrides are declared at the project root, so a substituted
-                // `link:`/`file:` path is project-root-relative — mark the task so
-                // the local-source branch anchors it correctly.
-                task.range_from_override = is_non_registry_specifier(&spec);
+                // `link:`, `file:` or `workspace:` path is project-root-relative —
+                // mark the task so the local-source branch anchors it correctly.
+                task.range_from_override = from_root
+                    && (is_non_registry_specifier(&spec)
+                        || matches!(parse_workspace_spec(&spec), Some(WorkspaceSpec::Path(_))));
                 task.range = spec;
             }
             None => {
@@ -2723,6 +3276,10 @@ impl<'a> ResolveDriver<'a> {
                         .or_default()
                         .insert(task.name.clone(), range.clone());
                     task.range = range;
+                }
+                if aube_util::pkg::is_path_spec(&task.range) {
+                    let path = std::mem::take(&mut task.range);
+                    task.range = self.resolver.with_path_protocol(path);
                 }
             }
         }
@@ -2791,33 +3348,17 @@ impl<'a> ResolveDriver<'a> {
         }
 
         // Named-registry protocol (pnpm `namedRegistries`), run LAST so a
-        // built-in scheme always wins a collision. Empty map (any non-pnpm
-        // posture) skips this entirely, keeping the default path byte-identical.
-        // A matched `<alias>:<spec>` is rewritten to its real range/tag (+ real
-        // package name when the body names a different package) and the client
-        // is told to route this package's fetch to the aliased registry. The
-        // route is recorded BEFORE the task's fetch (preprocess precedes the
-        // async fetch), and `original_specifier` — captured at task
-        // construction — keeps the importer lockfile entry verbatim.
-        if !self.resolver.named_registries.is_empty()
-            && let Some((registry_url, real_pkg, resolved_range)) =
-                parse_named_registry_spec(&task.range, &task.name, &self.resolver.named_registries)
+        // built-in scheme always wins a collision. The route is recorded before
+        // the task's fetch, and `original_specifier`, captured at task
+        // construction, keeps the importer's lockfile entry verbatim.
+        if let Some(NamedRegistryRequest { package, range, .. }) =
+            self.route_to_named_registry(task.registry_name(), &task.range)
         {
-            tracing::trace!(
-                "named-registry: {} {} -> {}@{} via {}",
-                task.name,
-                task.range,
-                real_pkg.as_deref().unwrap_or(&task.name),
-                resolved_range,
-                registry_url,
-            );
-            task.range = resolved_range;
-            if let Some(pkg) = real_pkg {
-                task.real_name = Some(pkg);
+            task.range = range;
+            task.named_registry = true;
+            if package != task.name {
+                task.real_name = Some(package);
             }
-            self.resolver
-                .client
-                .record_named_route(task.registry_name().to_string(), registry_url);
         }
 
         Ok(true)
@@ -2874,36 +3415,34 @@ impl<'a> ResolveDriver<'a> {
     /// construction, so the importer's `specifier:` still reads back the
     /// `workspace:` text the user wrote.
     ///
-    /// Runs BEFORE the key→member lookup in `try_workspace_link`, because
+    /// Runs BEFORE the key→member lookup in `names_a_member`, because
     /// the alias target outranks a key that also happens to name a member
     /// — real pnpm resolves `"pkg3": "workspace:pkg2@*"` to pkg2 even
     /// when a member named pkg3 exists.
     ///
-    /// Importer-declared deps only (`is_root`, which covers every member's
-    /// own manifest, not just the root's). A `workspace:` spec inside a
-    /// fetched package is a publish bug — pnpm rewrites the protocol away
-    /// on publish — and the path it would produce has no importer to
-    /// anchor against, so those keep failing the way they already did.
-    fn rewrite_workspace_alias(&self, task: &mut ResolveTask) -> Result<(), Error> {
-        if !task.is_root {
-            return Ok(());
-        }
+    /// An installed package has no importer to anchor a path at, so for one
+    /// this returns the member to link instead. A `readPackage` hook puts the
+    /// alias there, to swap a dependency for a member. The path of an override
+    /// starts at the project root.
+    fn bind_workspace_alias(&self, task: &mut ResolveTask) -> Result<Option<String>, Error> {
         let (target, range) = match parse_workspace_spec(&task.range) {
             // A path addresses a directory, not a name. Hand it straight
             // to the local-source resolver, which anchors a root-declared
             // `link:` at the importer — the same anchor pnpm uses.
             Some(WorkspaceSpec::Path(path)) => {
-                task.range = format!("link:{path}");
-                return Ok(());
+                if task.is_root || task.range_from_override {
+                    task.range = format!("link:{path}");
+                }
+                return Ok(None);
             }
             Some(WorkspaceSpec::Alias { name, range }) => (name, range),
-            // The plain form. `try_workspace_link` owns it.
-            Some(WorkspaceSpec::Range(_)) | None => return Ok(()),
+            // The plain form. `names_a_member` owns it.
+            Some(WorkspaceSpec::Range(_)) | None => return Ok(None),
         };
         let Some(ws_version) = self.workspace_packages.get(target) else {
             return Err(self.workspace_pkg_not_found(task, target));
         };
-        if !workspace_range_binds(ws_version, range) {
+        if !range_binds_member(ws_version, range, true) {
             return Err(Error::WorkspaceVersionMismatch(Box::new(
                 WorkspaceVersionMismatchDetails {
                     dep_name: task.name.clone(),
@@ -2918,14 +3457,17 @@ impl<'a> ResolveDriver<'a> {
                 },
             )));
         }
-        // A member is an importer, so its directory IS its importer path.
         // Missing would mean `workspace_packages` and `manifests`
         // disagreed about the member set, which the caller builds from
         // one source.
         let Some(member_importer) = self.workspace_member_importers.get(target) else {
             return Err(self.workspace_pkg_not_found(task, target));
         };
-        let rel = aube_lockfile::link_from_importer(&task.importer, member_importer);
+        if !task.is_root && !task.range_from_override {
+            return Ok(Some(target.to_string()));
+        }
+        let dir = self.member_dir(member_importer);
+        let rel = aube_lockfile::link_from_importer(&task.importer, &dir);
         tracing::trace!(
             "workspace alias: {} {} -> link:{}",
             task.name,
@@ -2933,7 +3475,20 @@ impl<'a> ResolveDriver<'a> {
             rel
         );
         task.range = format!("link:{rel}");
-        Ok(())
+        Ok(None)
+    }
+
+    /// Where a link to the member at `importer` leads. A caller that resolves part of
+    /// the workspace passes only the paths of the other members.
+    fn member_dir(&self, importer: &str) -> String {
+        if let Some(dir) = self.linked_dirs.get(importer) {
+            return dir.clone();
+        }
+        let path = self.resolver.project_root.join(importer);
+        match PackageJson::from_path(&path.join("package.json")) {
+            Ok(manifest) => linked_dir(importer, &manifest),
+            Err(_) => importer.to_string(),
+        }
     }
 
     /// Build the "names a package this workspace does not have" error,
@@ -2953,85 +3508,129 @@ impl<'a> ResolveDriver<'a> {
         }))
     }
 
-    /// Try to resolve `task` against the workspace.
-    ///
-    /// Three cases link rather than going to the registry: an explicit
-    /// `workspace:` protocol (range accepted unconditionally for
-    /// `*`/`^`/`~`/`""`, range-checked otherwise); a `link:`/`portal:`
-    /// spec whose name is a workspace member (pnpm's serialization of a
-    /// workspace peer — e.g. `@vitejs/plugin-vue`'s `vue` peer recorded
-    /// as `vue@link:packages/vue` when the importer declares `vue` as a
-    /// workspace dep); and a bare semver range whose name matches a
-    /// workspace package whose version satisfies the range (yarn-v1 /
-    /// npm / bun default). Returns true when the task was wired to the
-    /// local workspace copy.
-    fn try_workspace_link(&mut self, task: &ResolveTask) -> bool {
+    /// The member that an installed package's `link:` or `portal:` leads to:
+    /// the one in that directory, or else the one the dependency is named
+    /// after. A lockfile holds the path from the project root, and records a
+    /// package's edge to a member this way, be it a peer
+    /// (`vue@link:packages/vue`) or a dependency that a hook swapped for the
+    /// member.
+    fn linked_member(&self, task: &ResolveTask) -> Option<String> {
+        let path = ["link:", "portal:"]
+            .iter()
+            .find_map(|protocol| task.range.strip_prefix(protocol))?;
+        // One that a local package declares starts at that package.
+        let from_project_root = task
+            .parent
+            .as_ref()
+            .and_then(|parent| self.resolved.get(parent))
+            .is_none_or(|parent| parent.local_source.is_none());
+        self.workspace_member_importers
+            .iter()
+            .find(|(_, dir)| from_project_root && (*dir == path || self.member_dir(dir) == path))
+            .map(|(member, _)| member)
+            .or_else(|| Some(self.workspace_packages.get_key_value(&task.name)?.0))
+            .cloned()
+    }
+
+    /// Whether `task` links the member its key names: an explicit `workspace:`
+    /// protocol (range accepted unconditionally for `*`/`^`/`~`/`""`,
+    /// range-checked otherwise), or a bare semver range that the member meets,
+    /// where [`PlainRanges`] links those and the registry has no say.
+    fn names_a_member(&mut self, task: &ResolveTask) -> bool {
+        // `"ui": "npm:other@1"` asks for `other`, whichever member its key names.
+        if task
+            .real_name
+            .as_ref()
+            .is_some_and(|real| *real != task.name)
+        {
+            return false;
+        }
         let Some(ws_version) = self.workspace_packages.get(&task.name) else {
             return false;
         };
-        let matches = match task.range.strip_prefix("workspace:") {
-            // The range part carries pnpm's sigils, an ordinary semver
-            // range, or a bun/yarn member DIRECTORY. `workspace_range_binds`
-            // owns all three so the plain form here and the alias form in
-            // `rewrite_workspace_alias` cannot drift.
-            //
-            // An aliased tail (`workspace:pkg2@*`) never reaches this arm:
-            // `rewrite_workspace_alias` runs first and has already turned
-            // it into a `link:`, which is what lets the alias target
-            // outrank a dependency key that happens to name a member too.
-            Some(rest) => workspace_range_binds(ws_version, rest),
-            // `link:`/`portal:` whose name is a workspace member is a
-            // workspace link, not an untrusted exotic dep. pnpm records
-            // a peer satisfied by a workspace member this way (e.g.
-            // `vue@link:packages/vue`); the workspace IS the trust
-            // boundary, so bind to the local member by name regardless
-            // of the path tail. The `is_member` guard above (name must
-            // be in `workspace_packages`) keeps a `link:` to a
-            // NON-member out of this branch — those still flow to
-            // `handle_local_source_task` and the exotic-subdep guard.
-            None if task.range.starts_with("link:") || task.range.starts_with("portal:") => true,
-            // Bare semver paths. Special-case `*`/`""` so a workspace
-            // with a placeholder version like `0.0.0-0` (common in
-            // changesets-managed repos) still links instead of falling
-            // through to the registry.
-            None if task.range.is_empty() || task.range == "*" => true,
-            None => version_satisfies(ws_version, &task.range),
-        };
-        if !matches {
+        // An aliased tail (`workspace:pkg2@*`) never gets here:
+        // `bind_workspace_alias` runs first, which is what lets the alias
+        // target outrank a dependency key that happens to name a member too.
+        if let Some(rest) = task.range.strip_prefix("workspace:") {
+            return range_binds_member(ws_version, rest, true);
+        }
+        let meets = range_binds_member(ws_version, &task.range, false);
+        if meets && self.resolver.plain_ranges == PlainRanges::Registry {
+            self.unlinked_sibling = Some((task.name.clone(), task.range.clone()));
             return false;
         }
-        let ws_version = ws_version.clone();
-        match self.workspace_member_importers.get(&task.name).cloned() {
-            // A member is an importer and has no package entry, so a package's
-            // edge to it lands on the `link:` package pnpm records there.
-            Some(dir) if !task.is_root => {
-                let local = LocalSource::Link(dir.into());
-                let key = local.dep_path(&task.name);
-                let tail = key
-                    .strip_prefix(&format!("{}@", task.name))
-                    .unwrap_or(&key)
-                    .to_string();
-                self.resolved
-                    .entry(key.clone())
-                    .or_insert_with(|| LockedPackage {
-                        name: task.name.clone(),
-                        version: ws_version,
-                        dep_path: key,
-                        local_source: Some(local),
-                        ..Default::default()
-                    });
-                self.link_to_existing_version(task, &tail);
-            }
-            Some(dir) => {
-                self.importer_member_links
-                    .entry(task.importer.clone())
-                    .or_default()
-                    .insert(task.name.clone(), (dir, ws_version.clone()));
-                self.link_to_existing_version(task, &ws_version);
-            }
-            None => self.link_to_existing_version(task, &ws_version),
+        meets
+            && self.resolver.member_pick == MemberPick::Member
+            && self.resolver.links_plain_range(&task.name)
+    }
+
+    /// The member to weigh against the registry's package, by one of pnpm's
+    /// [`MemberPick`]s: it links unless the registry has a newer version for the
+    /// task. pnpm goes by the package an alias names, and weighs any version of
+    /// the member against a tag.
+    fn sibling_to_weigh(&self, task: &ResolveTask) -> Option<Sibling> {
+        if self.resolver.member_pick == MemberPick::Member
+            || task.named_registry
+            || !self.resolver.links_plain_range(task.registry_name())
+        {
+            return None;
         }
-        true
+        let (name, version) = self
+            .workspace_packages
+            .get_key_value(task.registry_name())?;
+        let meets =
+            !is_semver_range(&task.range) || range_binds_member(version, &task.range, false);
+        meets.then(|| Sibling {
+            name: name.clone(),
+            version: version.clone(),
+        })
+    }
+
+    /// Wire `task` to `member`'s local copy.
+    async fn link_member(&mut self, mut task: ResolveTask, member: &str) -> Result<(), Error> {
+        let version = self
+            .workspace_packages
+            .get(member)
+            .cloned()
+            .unwrap_or_default();
+        let Some(importer) = self.workspace_member_importers.get(member).cloned() else {
+            self.link_to_existing_version(&task, &version);
+            return Ok(());
+        };
+        let dir = self.member_dir(&importer);
+        if task.is_root && member != task.name {
+            let rel = aube_lockfile::link_from_importer(&task.importer, &dir);
+            task.range = format!("link:{rel}");
+            return self.handle_local_source_task(task).await;
+        }
+        if task.is_root && dir == importer {
+            self.importer_member_links
+                .entry(task.importer.clone())
+                .or_default()
+                .insert(task.name.clone(), (dir, version.clone()));
+            self.link_to_existing_version(&task, &version);
+            return Ok(());
+        }
+        // A member is an importer and has no package entry, so a package's edge to
+        // it lands on the `link:` package pnpm records there. So does a project's
+        // that leads elsewhere than to the member's own folder.
+        let local = LocalSource::Link(dir.into());
+        let key = local.dep_path(&task.name);
+        let tail = key
+            .strip_prefix(&format!("{}@", task.name))
+            .unwrap_or(&key)
+            .to_string();
+        self.resolved
+            .entry(key.clone())
+            .or_insert_with(|| LockedPackage {
+                name: task.name.clone(),
+                version,
+                dep_path: key,
+                local_source: Some(local),
+                ..Default::default()
+            });
+        self.link_to_existing_version(&task, &tail);
+        Ok(())
     }
 
     /// Try to resolve `task` against an entry in the existing
@@ -3091,16 +3690,35 @@ impl<'a> ResolveDriver<'a> {
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
+        if self.resolver.missing_integrity_read
+            && locked_pkg.integrity.is_none()
+            && locked_pkg.yarn_checksum.is_none()
+            && locked_pkg.local_source.is_none()
+            && !locked_pkg.in_bundle
+        {
+            task.look_up_locked(locked_pkg);
+            return Ok(false);
+        }
+        let dep_path = dep_path_for(&task.name, &version);
+        self.reach(task, &dep_path);
         let mut child_ancestors = task.ancestors.to_vec();
         child_ancestors.push((task.name.clone(), version.clone()));
         let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
-        let Some(edges) = self.reused_edges(locked_pkg, &child_ancestors) else {
+        let unlocked = self
+            .unlocked_edges(task, locked_pkg, &child_ancestors)
+            .await?;
+        let selection = self.resolver.override_selection;
+        let parents = selection.named_parents(&child_ancestors, locked_pkg.alias_of.as_deref());
+        let above = Above {
+            parents: &parents,
+            blocks: &task.blocks,
+        };
+        let Some(edges) = self.reused_edges(locked_pkg, above, &unlocked) else {
             // Only the packument has the ranges behind these edges. Go back to
             // it, keeping this version.
-            task.range = version;
+            task.look_up_locked(locked_pkg);
             return Ok(false);
         };
-        let dep_path = dep_path_for(&task.name, &version);
 
         if task.is_root
             && let Some(deps) = self.importers.get_mut(&task.importer)
@@ -3143,7 +3761,14 @@ impl<'a> ResolveDriver<'a> {
                 self.resolved_times.insert(dep_path.clone(), t.clone());
             }
 
-            if let Some(ref tx) = self.resolver.resolved_tx {
+            if let Some(ref tx) = self.resolver.resolved_tx
+                && !self.resolved.contains_key(&dep_path)
+                && first_sent(
+                    &mut self.resolver.streamed,
+                    &dep_path,
+                    locked_pkg.integrity.as_deref(),
+                )
+            {
                 let pending = self.queue.len()
                     + self.fetcher.in_flight_count()
                     + self.deferred_transitives.len()
@@ -3165,6 +3790,7 @@ impl<'a> ResolveDriver<'a> {
                         os: locked_pkg.os.clone(),
                         cpu: locked_pkg.cpu.clone(),
                         libc: locked_pkg.libc.clone(),
+                        engines: locked_pkg.engines.clone(),
                         // Lockfile reuse skips the packument fetch, so
                         // we have no deprecation message to forward
                         // here. `aube deprecations` re-queries
@@ -3186,23 +3812,58 @@ impl<'a> ResolveDriver<'a> {
             // such a peer as an optional `*` peer, the same as a declared one, so a
             // package holding one reads its packument for that alone. Everything else
             // still comes from the lockfile: its alias and its locked children.
-            let meta_only_peers = if !self.resolver.hoist_meta_only_peers
-                && locked_pkg.local_source.is_none()
-                && locked_pkg.peer_dependencies.iter().any(|(peer, range)| {
-                    range == "*"
-                        && locked_pkg
-                            .peer_dependencies_meta
-                            .get(peer)
-                            .is_some_and(|meta| meta.optional)
-                }) {
+            //
+            // The manifest also settles an optional peer an older Nub recorded from a
+            // compatibility database, before `database_peers` took those out of the
+            // peer set. One the package does not declare goes, as it does in pnpm.
+            let mut peer_dependencies = locked_pkg.peer_dependencies.clone();
+            let mut peer_dependencies_meta = locked_pkg.peer_dependencies_meta.clone();
+            let mut meta_only_peers = locked_pkg.meta_only_peers.clone();
+            let mut undeclared: Vec<String> = Vec::new();
+            let in_doubt = |(peer, range): (&String, &String)| {
+                (range == "*" && self.resolver.peer_hoisting == PeerHoisting::Pnpm10)
+                    || crate::package_ext::is_database_peer(
+                        &self.resolver.dependency_policy.package_extensions,
+                        locked_pkg.registry_name(),
+                        &version,
+                        peer,
+                    )
+            };
+            if locked_pkg.local_source.is_none()
+                && peer_dependencies
+                    .iter()
+                    .filter(|(peer, _)| peer_is_optional(locked_pkg, peer))
+                    .any(in_doubt)
+            {
                 let registry_name = locked_pkg
                     .alias_of
                     .clone()
                     .unwrap_or_else(|| task.registry_name().to_string());
-                self.meta_only_peers_of(&registry_name, &version).await?
-            } else {
-                locked_pkg.meta_only_peers.clone()
-            };
+                if let Some(manifest) = self.manifest_of(&registry_name, &version).await? {
+                    let declares = |peer: &String| {
+                        manifest.peer_dependencies.contains_key(peer)
+                            || manifest.peer_dependencies_meta.contains_key(peer)
+                    };
+                    undeclared = peer_dependencies
+                        .keys()
+                        .filter(|peer| peer_is_optional(locked_pkg, peer) && !declares(peer))
+                        .cloned()
+                        .collect();
+                    for peer in &undeclared {
+                        peer_dependencies.remove(peer);
+                        peer_dependencies_meta.remove(peer);
+                    }
+                    undeclared.retain(|peer| {
+                        !manifest.dependencies.contains_key(peer)
+                            && !manifest.optional_dependencies.contains_key(peer)
+                    });
+                    meta_only_peers = manifest
+                        .peer_dependencies_meta
+                        .into_keys()
+                        .filter(|peer| !manifest.peer_dependencies.contains_key(peer))
+                        .collect();
+                }
+            }
             // Carry declared peer deps forward from the existing
             // lockfile so subsequent peer-context computation sees
             // them without a re-fetch.
@@ -3214,9 +3875,9 @@ impl<'a> ResolveDriver<'a> {
                     integrity: locked_pkg.integrity.clone(),
                     dependencies: BTreeMap::new(),
                     optional_dependencies: BTreeMap::new(),
-                    peer_dependencies: locked_pkg.peer_dependencies.clone(),
-                    peer_dependencies_meta: locked_pkg.peer_dependencies_meta.clone(),
-                    meta_only_peers,
+                    peer_dependencies: peer_dependencies.clone(),
+                    peer_dependencies_meta,
+                    meta_only_peers: meta_only_peers.clone(),
                     dep_path: dep_path.clone(),
                     local_source: locked_pkg.local_source.clone(),
                     os: locked_pkg.os.clone(),
@@ -3230,6 +3891,7 @@ impl<'a> ResolveDriver<'a> {
                     force_tarball_url: locked_pkg.force_tarball_url,
                     alias_of: locked_pkg.alias_of.clone(),
                     yarn_checksum: locked_pkg.yarn_checksum.clone(),
+                    bun_git_tag: locked_pkg.bun_git_tag.clone(),
                     engines: locked_pkg.engines.clone(),
                     bin: locked_pkg.bin.clone(),
                     declared_dependencies: locked_pkg.declared_dependencies.clone(),
@@ -3245,11 +3907,15 @@ impl<'a> ResolveDriver<'a> {
             );
 
             for (dep_name, reused) in edges {
+                if undeclared.contains(dep_name) {
+                    continue;
+                }
                 let dep_type = if locked_pkg.optional_dependencies.contains_key(dep_name) {
                     DepType::Optional
                 } else {
                     DepType::Production
                 };
+                let override_decided = reused.decided.is_some();
                 let mut edge = ResolveTask::transitive(
                     dep_name.clone(),
                     reused.range,
@@ -3257,9 +3923,26 @@ impl<'a> ResolveDriver<'a> {
                     dep_path.clone(),
                     task.importer.clone(),
                     child_ancestors.clone(),
+                    reused.decided.unwrap_or_else(|| task.blocks.clone()),
                 );
-                edge.override_decided = reused.override_decided;
+                edge.override_decided = override_decided;
                 edge.range_from_override = reused.range_from_override;
+                if let Some(binding) = reused.peer
+                    && let Some(range) = peer_dependencies.get(dep_name)
+                {
+                    let path_only = self.resolver.peer_hoisting == PeerHoisting::Pnpm10
+                        && meta_only_peers.contains(dep_name);
+                    self.defer_peer(RecordedPeer {
+                        edge,
+                        range: range.clone(),
+                        binding: if path_only {
+                            RecordedBinding::PathOnly
+                        } else {
+                            binding
+                        },
+                    });
+                    continue;
+                }
                 if locked_pkg.optional_dependencies.contains_key(dep_name)
                     && crate::package_ext::is_database_peer(
                         &self.resolver.dependency_policy.package_extensions,
@@ -3273,6 +3956,25 @@ impl<'a> ResolveDriver<'a> {
                     self.queue.push_back(edge);
                 }
             }
+            let unlocked_peers: BTreeMap<String, String> = locked_pkg
+                .peer_dependencies
+                .iter()
+                .filter(|(peer, _)| unlocked.get(*peer).is_some_and(Option::is_none))
+                .map(|(peer, range)| (peer.clone(), range.clone()))
+                .collect();
+            self.park_auto_install_peers(
+                task,
+                &unlocked_peers,
+                |name| {
+                    locked_pkg
+                        .peer_dependencies_meta
+                        .get(name)
+                        .is_some_and(|meta| meta.optional)
+                },
+                |_| false,
+                &dep_path,
+                &child_ancestors,
+            );
         }
         self.lockfile_reuse_count += 1;
         if task.is_root {
@@ -3281,28 +3983,151 @@ impl<'a> ResolveDriver<'a> {
         Ok(true)
     }
 
+    /// Whether `task` brings nested overrides to the package at `dep_path` that
+    /// were not in force when it was visited.
+    fn newly_reached(&self, task: &ResolveTask, dep_path: &str) -> bool {
+        let known = self.reached_under.get(dep_path);
+        self.visited.contains(dep_path)
+            && known.map_or(task.blocks != Blocks::default(), |known| {
+                known.join(&task.blocks) != *known
+            })
+    }
+
+    /// Put `task`, about to visit the package at `dep_path`, under the nested
+    /// overrides of every path that has led to the package.
+    ///
+    /// A package resolves its dependencies once, whatever paths lead to it. An
+    /// override meant for one of those paths applies whichever came first, as in
+    /// npm, so a path that brings one opens the package again.
+    fn reach(&mut self, task: &mut ResolveTask, dep_path: &str) {
+        if self.newly_reached(task, dep_path) {
+            self.visited.remove(dep_path);
+            let elsewhere = |edge: &ResolveTask| edge.parent.as_deref() != Some(dep_path);
+            self.queue.retain(elsewhere);
+            self.deferred_transitives.retain(elsewhere);
+            self.deferred_auto_peers.retain(elsewhere);
+            self.deferred_database_edges.retain(elsewhere);
+            self.deferred_peers.retain(|peer| elsewhere(&peer.edge));
+        }
+        if let Some(known) = self.reached_under.get(dep_path) {
+            task.blocks = task.blocks.join(known);
+        }
+        if task.blocks != Blocks::default() {
+            self.reached_under
+                .insert(dep_path.to_string(), task.blocks.clone());
+        }
+    }
+
+    /// Whether an update lets `name`, below `ancestors` in `importer`'s tree,
+    /// leave its locked version. See [`Resolver::with_unlocked`](crate::Resolver::with_unlocked).
+    fn is_unlocked(&self, importer: &str, name: &str, ancestors: &[(String, String)]) -> bool {
+        self.resolver
+            .unlocked
+            .get(importer)
+            .is_some_and(|unlocked| unlocked(name, ancestors))
+    }
+
+    fn keep_by_update(&mut self, name: &str, version: &str, pinned: bool) {
+        let kept = self.kept_by_update.entry(name.to_string()).or_default();
+        *kept.entry(version.to_string()).or_default() |= pinned;
+    }
+
+    /// Whether an unlocked `task` takes `version` because another task settled on
+    /// it. It shares what it would without the lockfile, which is not a version
+    /// only a locked part of the tree settled on, and an old version some package
+    /// asks for doesn't bring it below the one it had. What the project itself
+    /// pins holds for its whole tree.
+    fn shares_unlocked(&self, task: &ResolveTask, version: &str) -> bool {
+        let kept = self.kept_by_update.get(&task.name);
+        let kept = kept.and_then(|kept| kept.get(version));
+        if kept == Some(&true) {
+            return true;
+        }
+        let locked = self.locked_index.find_highest_satisfying(
+            &task.name,
+            &task.range,
+            task.registry_name(),
+            task.is_root || task.real_name.is_some(),
+            &self.resolver.vulnerable_ranges,
+        );
+        let parse = |version: &str| node_semver::Version::parse(version).ok();
+        let below = locked.is_some_and(|locked| parse(version) < parse(&locked.version));
+        !below && (kept.is_some() || !self.locked_index.holds(&task.name, version))
+    }
+
+    /// The dependencies an update lets move below a package that itself stays:
+    /// the range the package declares for each, or `None` for a peer, which is
+    /// supplied again as a fresh package's is. A pnpm-style lockfile keeps no
+    /// declared ranges, so they come from the packument.
+    async fn unlocked_edges(
+        &mut self,
+        task: &ResolveTask,
+        locked_pkg: &LockedPackage,
+        ancestors: &[(String, String)],
+    ) -> Result<BTreeMap<String, Option<String>>, Error> {
+        let names: Vec<&String> = locked_pkg
+            .dependencies
+            .keys()
+            .filter(|name| self.is_unlocked(&task.importer, name, ancestors))
+            .collect();
+        // The registry has no manifest for a git or tarball package.
+        if names.is_empty() || locked_pkg.local_source.is_some() {
+            return Ok(BTreeMap::new());
+        }
+        let declared = if locked_pkg.declared_dependencies_known {
+            locked_pkg.declared_dependencies.clone()
+        } else {
+            let registry_name = locked_pkg
+                .alias_of
+                .clone()
+                .unwrap_or_else(|| task.registry_name().to_string());
+            let manifest = self
+                .manifest_of(&registry_name, &locked_pkg.version)
+                .await?;
+            let Some(mut manifest) = manifest else {
+                return Ok(BTreeMap::new());
+            };
+            manifest
+                .dependencies
+                .append(&mut manifest.optional_dependencies);
+            manifest.dependencies
+        };
+        Ok(names
+            .into_iter()
+            .filter_map(|name| {
+                let range = declared.get(name).cloned();
+                (range.is_some() || locked_pkg.peer_dependencies.contains_key(name))
+                    .then(|| (name.clone(), range))
+            })
+            .collect())
+    }
+
     /// The dependencies of a package reused from the lockfile, or `None` when
-    /// only its packument has the range one of them declares.
+    /// only its packument has the range one of them declares. What an update
+    /// lets move takes its range from `unlocked`; see [`Self::unlocked_edges`].
     ///
     /// An edge holds what the dependency resolved to, after any override, and
     /// stands in for the declared range while the overrides that name the
     /// dependency are the ones the lockfile recorded. It is not matched again:
     /// `foo@1: 2` beside `foo@2: 3` would then move it on every install. Where
-    /// those overrides changed, only what the package declares can meet the new
-    /// ones. npm, bun and yarn lockfiles keep that beside the edge.
+    /// those overrides changed, or a nested one holds here or did, only what the
+    /// package declares can meet them. npm, bun and yarn lockfiles keep that
+    /// beside the edge.
     fn reused_edges(
         &self,
         locked_pkg: &'a LockedPackage,
-        ancestors: &[(String, String)],
+        above: Above<'_>,
+        unlocked: &BTreeMap<String, Option<String>>,
     ) -> Option<Vec<(&'a String, ReusedEdge)>> {
-        let frames = override_rule::ancestor_frames(ancestors);
+        let frames = override_rule::ancestor_frames(above.parents);
         let changed = |name: &str| {
-            let claiming = |rule: &&override_rule::OverrideRule| rule.claims(name, &frames);
-            !self
-                .recorded_override_rules
-                .iter()
-                .filter(claiming)
-                .eq(self.previous_override_rules.iter().filter(claiming))
+            let (now, before) = (&self.recorded_override_rules, &self.previous_override_rules);
+            let claiming =
+                |rule: &&override_rule::OverrideRule| rule.claims(name, &frames, above.blocks);
+            let mut here = now.iter().filter(claiming);
+            !here.clone().eq(before.iter().filter(claiming))
+                || here.any(|rule| !rule.block.is_empty())
+                || self.held_nested_override(locked_pkg, name)
         };
         let declared = locked_pkg
             .declared_dependencies_known
@@ -3310,12 +4135,12 @@ impl<'a> ResolveDriver<'a> {
         // A removal leaves no edge to find once its override is gone.
         let restores_a_dependency = self.previous_override_rules.iter().any(|rule| {
             let name = &rule.target.name;
-            rule.replacement == "-"
+            rule.replacement.as_deref() == Some("-")
                 && !locked_pkg.dependencies.contains_key(name)
                 && declared.is_none_or(|declared| declared.contains_key(name))
                 && changed(name)
         });
-        if restores_a_dependency {
+        if restores_a_dependency || self.leads_to_misplaced(locked_pkg) {
             return None;
         }
         locked_pkg
@@ -3325,7 +4150,17 @@ impl<'a> ResolveDriver<'a> {
             // included, and npm's lockfile still lists it. Walking the edge would
             // fetch the closure separately, and fail offline.
             .filter(|(name, _)| !locked_pkg.bundled_dependencies.contains(*name))
+            .filter(|(name, _)| unlocked.get(*name).is_none_or(Option::is_some))
             .map(|(name, edge)| {
+                if let Some(Some(range)) = unlocked.get(name) {
+                    let edge = ReusedEdge {
+                        range: range.clone(),
+                        decided: None,
+                        range_from_override: false,
+                        peer: None,
+                    };
+                    return Some((name, edge));
+                }
                 // Bun and yarn readers keep `name@version`, pnpm's a version with
                 // its peer suffix.
                 let edge = edge
@@ -3333,42 +4168,279 @@ impl<'a> ResolveDriver<'a> {
                     .and_then(|rest| rest.strip_prefix('@'))
                     .unwrap_or(edge);
                 let edge = edge.split('(').next().unwrap_or(edge);
+                let peer = self.recorded_binding(locked_pkg, name, edge);
                 let edge = match declared {
-                    Some(declared) => {
-                        self.reused_declared_edge(name, edge, declared.get(name), ancestors)
-                    }
+                    Some(_) => self.reused_declared_edge(locked_pkg, name, edge, above),
                     None if changed(name) => None,
-                    None => self.reused_undeclared_edge(locked_pkg, name, edge, &frames),
+                    // Bound to another locked version, or to whatever the path has.
+                    None if peer.as_ref().is_some_and(|peer| !peer.is_kept()) => {
+                        let bound = match &peer {
+                            Some(RecordedBinding::Replace(version)) => version,
+                            _ => edge,
+                        };
+                        let rules = &self.resolver.override_rules;
+                        let selection = self.resolver.override_selection;
+                        let below = selection.enter_installed(rules, name, bound, above);
+                        below.map(|below| self.reused_edge(name, edge, Some(below)))
+                    }
+                    None => self.reused_undeclared_edge(locked_pkg, name, edge, above),
                 };
-                Some((name, edge?))
+                Some((name, ReusedEdge { peer, ..edge? }))
             })
             .collect()
     }
 
-    /// One of [`Self::reused_edges`] whose package's declarations the lockfile
-    /// keeps. `declared` is `None` for a dependency the package does not declare,
-    /// such as a peer.
-    fn reused_declared_edge(
+    /// Whether `locked_pkg` is bound to a package that this resolve takes from
+    /// another registry, which need not have that version.
+    fn leads_to_misplaced(&self, locked_pkg: &LockedPackage) -> bool {
+        let Some(existing) = self.existing.filter(|_| !self.misplaced.is_empty()) else {
+            return false;
+        };
+        let mut edges = locked_pkg.dependencies.iter();
+        edges.any(|(name, edge)| {
+            let target = existing.edge_target(name, edge);
+            target.is_some_and(|target| self.misplaced.contains(target.as_str()))
+        })
+    }
+
+    /// How a reused package's edge is a peer for this resolve to bind again, or
+    /// `None` for an edge that stays as it is.
+    ///
+    /// A pnpm-style lockfile writes a resolved peer among the dependencies, and each
+    /// variant of a package holds what it found around itself. Reuse takes one
+    /// variant for every importer, so `vite` beside `esbuild` 0.25 in one member
+    /// would bind 0.25 in the others, outside the range it declares. pnpm drops all
+    /// these edges (`getInfoFromLockfile`). One in range that every variant shares
+    /// stays here, since binding from nothing does not always give what pnpm wrote,
+    /// and so does a required one with nothing locked in range, which would
+    /// otherwise be fetched, on an unrelated edit. npm, bun and yarn lockfiles hold
+    /// one copy's edges, which place the peer.
+    fn recorded_binding(
         &self,
+        locked_pkg: &LockedPackage,
         name: &str,
         edge: &str,
-        declared: Option<&String>,
-        ancestors: &[(String, String)],
+    ) -> Option<RecordedBinding> {
+        if locked_pkg.declared_dependencies_known {
+            return None;
+        }
+        let range = locked_pkg.peer_dependencies.get(name)?;
+        let version = locked_version(edge);
+        let shared = self.locked_index.variants(locked_pkg).all(|variant| {
+            variant.dependencies.get(name).map(|e| locked_version(e)) == Some(version)
+        });
+        if shared && version_satisfies(version, range) {
+            return Some(RecordedBinding::InRange);
+        }
+        // A workspace link or local path has no version to judge.
+        if shared && node_semver::Version::parse(version).is_err() {
+            return None;
+        }
+        match self.locked_peer(name, range) {
+            Some(provider) => Some(RecordedBinding::Replace(provider.version.clone())),
+            None if shared || !peer_is_optional(locked_pkg, name) => None,
+            None => Some(RecordedBinding::PathOnly),
+        }
+    }
+
+    /// Park a recorded peer until the main tree is resolved. One to bind again may turn
+    /// on what its package declares, so the manifest is on its way before then.
+    fn defer_peer(&mut self, peer: RecordedPeer) {
+        if !peer.binding.is_kept()
+            && self.may_be_own_dependency(&peer.edge)
+            && let Some((name, version)) = self.published_parent(&peer.edge)
+        {
+            self.ensure_manifest_fetch(&name, &version);
+        }
+        self.deferred_peers.push(peer);
+    }
+
+    /// Whether a recorded peer could be a dependency its package declares under the same
+    /// name, which outranks the peer. A lockfile records an optional peer as an optional
+    /// dependency, so only the manifest tells it from one of the package's own, which
+    /// pnpm never replaces. pnpm 11 records any other dependency under its own section
+    /// for as long as no optional peer took its place.
+    fn may_be_own_dependency(&self, edge: &ResolveTask) -> bool {
+        edge.dep_type == DepType::Optional
+            || (self.resolver.peer_hoisting != PeerHoisting::Pnpm10
+                && self.parent_names_optional_peer(edge))
+    }
+
+    /// Queue what is left of a recorded peer for the peer pass to bind.
+    async fn settle_recorded_peer(&mut self, peer: RecordedPeer) -> Result<(), Error> {
+        let RecordedPeer {
+            edge,
+            range,
+            binding,
+        } = peer;
+        match binding {
+            // An edge in range outranks an importer's own version out of range, which
+            // pnpm binds, so it goes when an importer has one.
+            RecordedBinding::InRange => {
+                let outranked = self
+                    .importer_versions()
+                    .get(&edge.name)
+                    .is_some_and(|held| held.iter().any(|v| !version_satisfies(v, &range)));
+                if outranked {
+                    let binding = RecordedBinding::Replace(edge.range.clone());
+                    self.defer_peer(RecordedPeer {
+                        edge,
+                        range,
+                        binding,
+                    });
+                } else {
+                    self.queue.push_back(edge);
+                }
+            }
+            // pnpm hoists a missing peer from the versions its lockfile holds, and
+            // from 11 on only when none it resolved is in range. With no parent, one
+            // that nothing hoists is unreachable and goes with the peer pass.
+            RecordedBinding::Replace(version) => {
+                if self.may_be_own_dependency(&edge) {
+                    let recorded_as_own = edge.dep_type != DepType::Optional;
+                    match self.own_dependency(&edge).await? {
+                        OwnDependency::Range(dep_type, range)
+                            if recorded_as_own || dep_type == DepType::Optional =>
+                        {
+                            self.queue_own_dependency(edge, dep_type, range);
+                            return Ok(());
+                        }
+                        // The section is all there is to go by.
+                        OwnDependency::Unknown if recorded_as_own => {
+                            self.queue.push_back(edge);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                if self.resolver.peer_hoisting == PeerHoisting::Pnpm10 {
+                    self.queue_detached(edge, version);
+                    return Ok(());
+                }
+                // Versions queued here don't count, or the order members settle in
+                // would pick the version (`lockfileOnlyVersions` in pnpm).
+                let resolved = self.resolved_versions.get(&edge.name);
+                let from_lockfile = self.lockfile_only_versions.get(&edge.name);
+                let held = resolved.into_iter().flatten().any(|v| {
+                    version_satisfies(v, &range)
+                        && !from_lockfile.is_some_and(|versions| versions.contains(v))
+                });
+                if !held {
+                    self.lockfile_only_versions
+                        .entry(edge.name.clone())
+                        .or_default()
+                        .insert(version.clone());
+                    self.queue_detached(edge, version);
+                }
+            }
+            // Nothing in range can stand in for a dependency the package declares
+            // under the same name.
+            RecordedBinding::PathOnly => match self.own_dependency(&edge).await? {
+                OwnDependency::Range(dep_type, range) => {
+                    self.queue_own_dependency(edge, dep_type, range);
+                }
+                OwnDependency::Unknown => self.queue.push_back(edge),
+                OwnDependency::No => {}
+            },
+        }
+        Ok(())
+    }
+
+    /// Queue `edge` as the dependency its package declares, at the recorded version when
+    /// that is in range. The variant it was read from can hold another package's copy.
+    fn queue_own_dependency(&mut self, mut edge: ResolveTask, dep_type: DepType, range: String) {
+        if dep_type == DepType::Optional
+            && let Some(parent) = edge.parent.as_ref().and_then(|p| self.resolved.get_mut(p))
+        {
+            parent.peer_dependencies.remove(&edge.name);
+            parent.peer_dependencies_meta.remove(&edge.name);
+        }
+        edge.dep_type = dep_type;
+        if !version_satisfies(&edge.range, &range) {
+            edge.range = range;
+            edge.override_decided = false;
+        }
+        self.queue.push_back(edge);
+    }
+
+    fn queue_detached(&mut self, mut edge: ResolveTask, version: String) {
+        edge.parent = None;
+        edge.range = version;
+        self.queue.push_back(edge);
+    }
+
+    fn parent_names_optional_peer(&self, edge: &ResolveTask) -> bool {
+        edge.parent
+            .as_ref()
+            .and_then(|parent| self.resolved.get(parent))
+            .is_some_and(|parent| peer_is_optional(parent, &edge.name))
+    }
+
+    fn importer_versions(&mut self) -> &FxHashMap<String, Vec<String>> {
+        self.importer_versions.get_or_insert_with(|| {
+            let mut versions: FxHashMap<String, Vec<String>> = FxHashMap::default();
+            for dep in self.importers.values().flatten() {
+                if let Some(pkg) = self.resolved.get(&dep.dep_path) {
+                    let held = versions.entry(dep.name.clone()).or_default();
+                    if !held.contains(&pkg.version) {
+                        held.push(pkg.version.clone());
+                    }
+                }
+            }
+            versions
+        })
+    }
+
+    /// The highest locked version of a peer in the range its package declares.
+    fn locked_peer(&self, name: &str, range: &str) -> Option<&'a LockedPackage> {
+        self.locked_index.find_highest_satisfying(
+            name,
+            range,
+            name,
+            false,
+            &self.resolver.vulnerable_ranges,
+        )
+    }
+
+    /// Whether the lockfile may hold the dependency `name` of `locked_pkg` as a
+    /// nested override gave it. Where the package was reached from then can have
+    /// changed with every override as it was.
+    fn held_nested_override(&self, locked_pkg: &LockedPackage, name: &str) -> bool {
+        let held = aube_lockfile::without_peers(&locked_pkg.dep_path);
+        self.previous_override_rules
+            .iter()
+            .filter(|rule| rule.target.name == name)
+            .filter_map(|rule| self.previously_below.get(&rule.block.last()?.name))
+            .any(|below| below.contains(held))
+    }
+
+    /// One of [`Self::reused_edges`] whose package's declarations the lockfile
+    /// keeps. A peer is not one of them.
+    fn reused_declared_edge(
+        &self,
+        locked_pkg: &LockedPackage,
+        name: &str,
+        edge: &str,
+        above: Above<'_>,
     ) -> Option<ReusedEdge> {
         let foreign_source =
             edge_names_a_source(edge) && !self.workspace_packages.contains_key(name);
-        let Some(declared) = declared else {
-            return (!foreign_source || self.pick_override(name, edge, edge, ancestors).is_some())
-                .then(|| self.reused_edge(name, edge, false));
+        let Some(declared) = locked_pkg.declared_dependencies.get(name) else {
+            return (!foreign_source || self.enter_override(name, edge, above).0.is_some())
+                .then(|| self.reused_edge(name, edge, None));
         };
-        if self
-            .pick_override(name, declared, declared, ancestors)
-            .is_some()
+        let (picked, below) = self.enter_override(name, declared, above);
+        // Off a vulnerable version, the declared range is what leads to a patched one.
+        // One with a package's workspace name is refused, whatever it is locked to.
+        if picked.is_some()
+            || is_vulnerable(name, edge, &self.resolver.vulnerable_ranges)
+            || aube_lockfile::git_workspace_name(declared).is_some()
         {
             return Some(ReusedEdge {
                 range: declared.clone(),
-                override_decided: false,
+                decided: None,
                 range_from_override: false,
+                peer: None,
             });
         }
         let was_overridden = self
@@ -3379,9 +4451,10 @@ impl<'a> ResolveDriver<'a> {
                 name,
                 declared,
                 declared,
-                ancestors,
+                above,
             )
-            .is_some();
+            .is_some()
+            || self.held_nested_override(locked_pkg, name);
         // An npm or yarn lockfile records no overrides, so a source the package
         // does not declare is what tells that one put it there.
         let declares_the_source = || {
@@ -3392,7 +4465,7 @@ impl<'a> ResolveDriver<'a> {
                 .is_some_and(|held| source_matches_declaration(&held, declared))
         };
         (!was_overridden && (!foreign_source || declares_the_source()))
-            .then(|| self.reused_edge(name, edge, true))
+            .then(|| self.reused_edge(name, edge, Some(below)))
     }
 
     /// One of [`Self::reused_edges`] from a pnpm-style lockfile, which keeps no
@@ -3402,114 +4475,116 @@ impl<'a> ResolveDriver<'a> {
         locked_pkg: &LockedPackage,
         name: &str,
         edge: &str,
-        frames: &[override_rule::AncestorFrame<'_>],
+        above: Above<'_>,
     ) -> Option<ReusedEdge> {
+        let below = self.resolver.override_selection.enter_installed(
+            &self.resolver.override_rules,
+            name,
+            edge,
+            above,
+        )?;
+        let frames = override_rule::ancestor_frames(above.parents);
         let mut claiming = self
             .recorded_override_rules
             .iter()
-            .filter(|rule| rule.claims(name, frames))
+            .filter(|rule| rule.claims(name, &frames, above.blocks))
+            .filter_map(|rule| rule.replacement.as_deref())
             .peekable();
         if edge_names_a_source(edge) {
             if self.workspace_packages.contains_key(name) {
-                return Some(self.reused_edge(name, edge, true));
+                return Some(self.reused_edge(name, edge, Some(below)));
             }
-            let from_override = claiming.any(|rule| is_non_registry_specifier(&rule.replacement));
+            let from_override = claiming.any(is_non_registry_specifier);
             // A peer's source is the one some other declaration bound it to.
             return (from_override || !locked_pkg.peer_dependencies.contains_key(name)).then(
                 || ReusedEdge {
                     range_from_override: from_override,
-                    ..self.reused_edge(name, edge, true)
+                    ..self.reused_edge(name, edge, Some(below))
                 },
             );
         }
-        // An update drops from the lockfile what it moves, and an audit passes
-        // over a vulnerable version. An override that gives a range decides where
-        // such a dependency may go, from what the package declares.
+        // An update of an indirect dependency to a version it names drops that
+        // package from the lockfile, and an audit passes over a vulnerable version.
+        // An override that gives a range decides where such a dependency may go,
+        // from what the package declares.
         let unlocked = claiming.peek().is_some()
             && self
                 .locked_index
                 .find_satisfying(name, edge, name, false, &self.resolver.vulnerable_ranges)
                 .is_none();
-        if unlocked
-            && claiming.any(|rule| version_satisfies(edge, strip_alias_prefix(&rule.replacement)))
-        {
+        if unlocked && claiming.any(|value| version_satisfies(edge, strip_alias_prefix(value))) {
             return None;
         }
-        Some(self.reused_edge(name, edge, !unlocked))
+        Some(self.reused_edge(name, edge, (!unlocked).then_some(below)))
     }
 
     /// An edge as the lockfile holds it.
-    fn reused_edge(&self, name: &str, edge: &str, override_decided: bool) -> ReusedEdge {
+    fn reused_edge(&self, name: &str, edge: &str, decided: Option<Blocks>) -> ReusedEdge {
         ReusedEdge {
             range: self
                 .locked_index
                 .local_specifier(name, edge)
                 .unwrap_or_else(|| edge.to_string()),
-            override_decided,
+            decided,
             range_from_override: false,
+            peer: None,
         }
     }
 
-    /// The value the override that applies to `name` gives it; see
-    /// [`override_rule::OverrideSelection::pick`].
-    fn pick_override(
-        &self,
-        name: &str,
-        spec: &str,
-        range: &str,
-        ancestors: &[(String, String)],
-    ) -> Option<&str> {
-        self.resolver.override_selection.pick(
-            &self.resolver.override_rules,
-            name,
-            spec,
-            range,
-            ancestors,
-        )
+    /// The value the override that applies to `name` gives it, and the nested
+    /// ones in force below; see [`override_rule::OverrideSelection::enter`].
+    fn enter_override(&self, name: &str, range: &str, above: Above<'_>) -> (Option<&str>, Blocks) {
+        let rules = &self.resolver.override_rules;
+        let selection = self.resolver.override_selection;
+        selection.enter(rules, name, range, range, above)
     }
 
-    /// The peers `name@version` names only in `peerDependenciesMeta`, read from
-    /// its packument after the package extensions and `readPackage` hook a fresh
-    /// resolve applies. Empty when the version cannot be had, which leaves each
-    /// such peer counted as declared.
-    async fn meta_only_peers_of(
+    /// The manifest `name@version` published, after the package extensions and
+    /// `readPackage` hook a fresh resolve applies. `None` when the version cannot
+    /// be had, which leaves what the lockfile records of it standing.
+    async fn manifest_of(
         &mut self,
         name: &str,
         version: &str,
-    ) -> Result<BTreeSet<String>, Error> {
-        // The full fetch reads the disk cache first, as `--prefer-offline`
-        // expects; the exact one is for a copy that lacks this version.
-        let full = FetchKey::Full(name.to_string());
-        while !self.resolver.cache.contains_key(name) && !self.failed_fetches.contains_key(&full) {
-            self.ensure_fetch(name);
+    ) -> Result<Option<aube_registry::VersionMetadata>, Error> {
+        let id = (name.to_string(), version.to_string());
+        while self.ensure_manifest_fetch(name, version) {
             self.record_next_fetch(name).await?;
         }
-        let key = FetchKey::Exact(name.to_string(), version.to_string());
-        while !self.cache_satisfies(name, Some(version)) && !self.failed_fetches.contains_key(&key)
-        {
-            self.ensure_exact_optional_fetch(name, version);
-            self.record_next_fetch(name).await?;
+        // The full fetch reads the disk cache first, as `--prefer-offline` expects; the
+        // exact one is for a copy that lacks this version.
+        if self.resolver.client.network_mode() != NetworkMode::Online {
+            let full = FetchKey::Full(name.to_string());
+            while !self.resolver.cache.contains_key(name)
+                && !self.failed_fetches.contains_key(&full)
+            {
+                self.ensure_fetch(name, version);
+                self.record_next_fetch(name).await?;
+            }
+            let key = FetchKey::Exact(name.to_string(), version.to_string());
+            while !self.cache_satisfies(name, Some(version))
+                && !self.failed_fetches.contains_key(&key)
+            {
+                self.ensure_exact_optional_fetch(name, version);
+                self.record_next_fetch(name).await?;
+            }
         }
         let Some(mut meta) = self
             .resolver
             .cache
             .get(name)
             .and_then(|packument| packument.versions.get(version))
+            .or_else(|| self.manifests.get(&id))
             .cloned()
         else {
-            return Ok(BTreeSet::new());
+            return Ok(None);
         };
         apply_package_extensions(
             &mut meta,
             &self.resolver.dependency_policy.package_extensions,
         );
         let meta = read_package(self.resolver.read_package_hook.as_mut(), meta).await?;
-        Ok(meta
-            .peer_dependencies_meta
-            .keys()
-            .filter(|peer| !meta.peer_dependencies.contains_key(*peer))
-            .cloned()
-            .collect())
+        Ok(Some(meta))
     }
 
     /// The package the existing lockfile binds this importer's direct
@@ -3519,7 +4594,7 @@ impl<'a> ResolveDriver<'a> {
     /// its name a lookup by range finds, which can be a copy another importer
     /// pinned.
     fn importer_pin(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
-        if !task.is_root {
+        if !task.is_root || self.is_unlocked(&task.importer, &task.name, &task.ancestors) {
             return None;
         }
         let graph = self.existing?;
@@ -3533,6 +4608,7 @@ impl<'a> ResolveDriver<'a> {
         // (`x` from `npm:old@1` to `npm:new@1`) can keep a satisfying version.
         (!pkg.in_bundle
             && pkg.local_source.is_none()
+            && !self.misplaced.contains(pkg.dep_path.as_str())
             && pkg.registry_name() == task.registry_name()
             && version_satisfies(&pkg.version, &task.range)
             && !is_vulnerable(
@@ -3543,27 +4619,26 @@ impl<'a> ResolveDriver<'a> {
         .then_some(pkg)
     }
 
-    /// Try to resolve `task` against a version another task already
-    /// settled on this run.
+    /// The version another task already settled on this run that `task` can
+    /// share.
     ///
     /// In the wave-based code this was a post-fetch check; in the
     /// pipelined loop it runs up-front so dedupable tasks never block
-    /// on a fetch or a lockfile scan. Returns true when a satisfying,
-    /// non-vulnerable sibling version was found and wired in.
-    fn try_sibling_dedupe(&mut self, task: &ResolveTask) -> bool {
+    /// on a fetch or a lockfile scan.
+    fn settled_version(&self, task: &ResolveTask) -> Option<String> {
         let pin = self.importer_pin(task);
-        let Some(matched_ver) = self.resolved_versions.get(&task.name).and_then(|versions| {
-            versions
-                .iter()
-                .find(|v| {
-                    pin.is_none_or(|p| p.version == **v)
-                        && version_satisfies(v, &task.range)
-                        && !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges)
-                })
-                .cloned()
-        }) else {
-            return false;
-        };
+        let unlocked = self.is_unlocked(&task.importer, &task.name, &task.ancestors);
+        let settled = self
+            .resolved_versions
+            .get(&task.name)?
+            .iter()
+            .find(|v| {
+                pin.is_none_or(|p| p.version == **v)
+                    && (!unlocked || self.shares_unlocked(task, v))
+                    && version_satisfies(v, &task.range)
+                    && !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges)
+            })
+            .cloned()?;
         // The highest version the lockfile holds for the range outranks
         // whichever one this resolve settled first, so the lockfile reuse that
         // follows binds the task to it. Under a Yarn dedupe the highest version
@@ -3572,9 +4647,9 @@ impl<'a> ResolveDriver<'a> {
             if self.resolver.highest_locked_version
                 && self
                     .locked_for_range(task)
-                    .is_some_and(|locked| locked.version != matched_ver)
+                    .is_some_and(|locked| locked.version != settled)
             {
-                return false;
+                return None;
             }
             let registry_name = task.registry_name();
             if self.resolver.highest_preferred_version
@@ -3582,7 +4657,7 @@ impl<'a> ResolveDriver<'a> {
                     .resolver
                     .preferred_version(registry_name, &task.range)
                     .is_some_and(|preferred| {
-                        preferred != matched_ver
+                        preferred != settled
                             && !is_vulnerable(
                                 registry_name,
                                 &preferred,
@@ -3590,17 +4665,19 @@ impl<'a> ResolveDriver<'a> {
                             )
                     })
             {
-                return false;
+                return None;
             }
         }
-        self.link_to_existing_version(task, &matched_ver);
-        true
+        Some(settled)
     }
 
     /// The locked package a task without an importer pin reuses: the first
     /// satisfying one in dep-path order, or the highest under
     /// [`Resolver::with_highest_locked_version`](crate::Resolver::with_highest_locked_version).
     fn locked_for_range(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
+        if self.is_unlocked(&task.importer, &task.name, &task.ancestors) {
+            return None;
+        }
         let exact_identity = task.is_root || task.real_name.is_some();
         let (name, range, vulnerable) = (&task.name, &task.range, &self.resolver.vulnerable_ranges);
         if self.resolver.highest_locked_version {
@@ -3622,9 +4699,57 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Whether the package with the parked peer is only ever installed below one
+    /// that takes that name from git, a tarball or a directory. As in pnpm the peer
+    /// is then no missing one, and `apply_peer_contexts` binds it.
+    /// `resolved_versions` holds registry versions only, so nothing else here sees
+    /// such a provider.
+    fn source_provides_peer(&self, task: &ResolveTask) -> bool {
+        let from_a_source = |pkg: &LockedPackage| {
+            let edge = pkg.dependencies.get(&task.name);
+            edge.and_then(|tail| self.resolved.get(&format!("{}@{tail}", task.name)))
+                .is_some_and(|provider| provider.local_source.is_some())
+        };
+        let prefix = format!("{}@", task.name);
+        let copies = self.resolved.range(prefix.clone()..);
+        if !copies
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .any(|(_, pkg)| pkg.local_source.is_some())
+        {
+            return false;
+        }
+        let mut dependents: FxHashMap<String, Vec<&str>> = FxHashMap::default();
+        for (key, pkg) in &self.resolved {
+            for (name, tail) in &pkg.dependencies {
+                let target = dependents.entry(format!("{name}@{tail}")).or_default();
+                target.push(key);
+            }
+        }
+        let is_missing_for_a_project = |key: &str| {
+            self.importers.iter().any(|(importer, deps)| {
+                let declared = self.importer_declared_dep_names.get(importer);
+                deps.iter().any(|dep| dep.dep_path == key)
+                    && !declared.is_some_and(|names| names.contains(&task.name))
+            })
+        };
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut climb: Vec<&str> = task.parent.as_deref().into_iter().collect();
+        while let Some(key) = climb.pop() {
+            if is_missing_for_a_project(key) {
+                return false;
+            }
+            for dependent in dependents.get(key).into_iter().flatten().copied() {
+                if !from_a_source(&self.resolved[dependent]) && seen.insert(dependent) {
+                    climb.push(dependent);
+                }
+            }
+        }
+        true
+    }
+
     /// Bind a parked auto-installed peer to the HIGHEST already-resolved
     /// version satisfying its range — pnpm's `maxSatisfying(preferredVersions,
-    /// range)` for a hoisted missing peer. Distinct from `try_sibling_dedupe`
+    /// range)` for a hoisted missing peer. Distinct from `settled_version`
     /// (first-satisfying): a `*` peer must pick the tallest resolved major the
     /// graph actually settled on, matching what pnpm hoists, rather than
     /// whichever happened to resolve first. Runs only in the drain phase, when
@@ -3655,6 +4780,61 @@ impl<'a> ResolveDriver<'a> {
         self.link_to_existing_version(task, &best);
         true
     }
+}
+
+/// A peer edge of a reused package, held until the main tree is resolved.
+struct RecordedPeer {
+    edge: ResolveTask,
+    /// What the package declares for it.
+    range: String,
+    binding: RecordedBinding,
+}
+
+/// See [`ResolveDriver::own_dependency`].
+#[derive(PartialEq)]
+enum OwnDependency {
+    Range(DepType, String),
+    No,
+    /// The package's manifest cannot be read.
+    Unknown,
+}
+
+/// See [`ResolveDriver::recorded_binding`].
+enum RecordedBinding {
+    /// Every variant recorded this version, and it is in range.
+    InRange,
+    /// The variants differ or the version is out of range, and the lockfile holds
+    /// this one in range.
+    Replace(String),
+    /// Only the path can provide the peer: the variants differ and the lockfile
+    /// holds nothing in range, or pnpm 9 and 10 never hoist it.
+    PathOnly,
+}
+
+impl RecordedBinding {
+    fn is_kept(&self) -> bool {
+        matches!(self, Self::InRange)
+    }
+}
+
+/// Whether the package is the first of its key and integrity to go down the stream.
+fn first_sent(
+    sent: &mut FxHashSet<(String, Option<String>)>,
+    dep_path: &str,
+    integrity: Option<&str>,
+) -> bool {
+    sent.insert((dep_path.to_string(), integrity.map(str::to_string)))
+}
+
+/// The version a pnpm-style lockfile edge names, without its peer suffix.
+fn locked_version(edge: &str) -> &str {
+    edge.split('(').next().unwrap_or(edge)
+}
+
+fn peer_is_optional(pkg: &LockedPackage, peer: &str) -> bool {
+    pkg.peer_dependencies_meta
+        .get(peer)
+        .is_some_and(|meta| meta.optional)
 }
 
 fn merge_fetch_result(

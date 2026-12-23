@@ -8,7 +8,7 @@
 //! in `package.json` (plus its `pnpm.` / `aube.` nested variants) mutes
 //! matching ranges.
 
-use super::{make_client, packument_cache_dir};
+use super::{make_client_for, packument_cache_dir};
 use crate::deprecations::{DeprecationRecord, classify};
 use aube_lockfile::{LockfileGraph, dep_type_label};
 use aube_registry::Packument;
@@ -47,9 +47,10 @@ struct JsonEntry {
 
 pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
     args.network.install_overrides();
-    let cwd = crate::dirs::project_root()?;
+    // The whole lockfile is checked, whichever of its projects this runs in.
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_or_workspace_root()?);
 
-    let manifest = super::load_manifest(&cwd.join("package.json"))?;
+    let manifest = super::load_manifest_or_default(&cwd)?;
 
     let graph = match aube_lockfile::parse_lockfile(&cwd, &manifest) {
         Ok(g) => g,
@@ -93,7 +94,9 @@ pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
         return emit_empty(args.json, args.exit_code, args.transitive);
     }
 
-    let client = Arc::new(make_client(&cwd));
+    let declared = graph.importers.values().flatten();
+    let declared = declared.filter_map(|dep| Some((dep.name.as_str(), dep.specifier.as_deref()?)));
+    let client = Arc::new(make_client_for(&cwd, declared));
     let cache_dir = packument_cache_dir();
 
     // Parallel packument fetch. Failures are per-name — one unreachable

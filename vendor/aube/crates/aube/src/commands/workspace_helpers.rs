@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use miette::{Context, IntoDiagnostic, miette};
@@ -31,23 +32,42 @@ pub(crate) fn load_graph(
     }
 }
 
+/// The folder whose lockfile covers the project at `project_dir`, as an install picks
+/// it: the root of its workspace, unless each project has its own. A lockfile the
+/// project was left with loses to the one it shares.
+pub(crate) fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
+    let has_lockfile = |dir: &Path| aube_lockfile::lockfile_to_read(dir).is_some();
+    let shares = |root: &PathBuf| {
+        super::install::unshared_lockfile_workspace_root(project_dir).is_none()
+            && (!has_lockfile(project_dir)
+                || has_lockfile(root)
+                    && aube_workspace::find_workspace_packages(root)
+                        .is_ok_and(|projects| projects.iter().any(|dir| dir == project_dir)))
+    };
+    crate::dirs::find_workspace_root(project_dir)
+        .filter(shares)
+        .unwrap_or_else(|| project_dir.to_path_buf())
+}
+
 /// Collect the transitive dep-path closure reachable from the filtered
-/// root deps, keyed by dep_path for stable iteration. Used by audit,
-/// sbom, and anything else that needs "which packages would apply if
-/// the user ran install in this mode".
+/// dependencies of every project in the lockfile, keyed by dep_path for
+/// stable iteration. Used by audit, sbom, and anything else that needs
+/// "which packages would apply if the user ran install in this mode".
 pub(crate) fn collect_dep_closure(
     graph: &aube_lockfile::LockfileGraph,
     filter: DepFilter,
     no_optional: bool,
 ) -> std::collections::BTreeMap<String, &aube_lockfile::LockedPackage> {
-    let roots = graph
-        .root_deps()
-        .iter()
-        .filter(|d| filter.keeps(d.dep_type))
-        .filter(|d| !(no_optional && matches!(d.dep_type, aube_lockfile::DepType::Optional)))
-        .map(|d| d.dep_path.clone())
-        .collect();
-    dep_closure_from(graph, roots, no_optional)
+    let wanted = move |section| {
+        filter.wants(section) && !(no_optional && section == aube_lockfile::DepType::Optional)
+    };
+    let roots = graph.importers.iter().flat_map(|(importer, deps)| {
+        let kept = deps
+            .iter()
+            .filter(move |dep| graph.is_in_sections(importer, dep, wanted));
+        kept.map(|dep| dep.dep_path.clone())
+    });
+    dep_closure_from(graph, roots.collect(), no_optional)
 }
 
 /// The transitive dep-path closure reachable from the dep paths in `stack`.
@@ -72,26 +92,48 @@ pub(crate) fn dep_closure_from(
             if no_optional && pkg.optional_dependencies.contains_key(name) {
                 continue;
             }
-            if let Some(child) = aube_lockfile::resolve_dep_edge(name, version, |key| {
-                graph.packages.contains_key(key)
-            }) {
-                stack.push(child);
-            }
+            stack.extend(graph.edge_target(name, version));
         }
         if !no_optional {
             // Yarn Berry records optional children only in this map, while
             // pnpm's duplicate edges are harmless because `out` deduplicates
             // the traversal by dep_path.
             for (name, version) in &pkg.optional_dependencies {
-                if let Some(child) = aube_lockfile::resolve_dep_edge(name, version, |key| {
-                    graph.packages.contains_key(key)
-                }) {
-                    stack.push(child);
-                }
+                stack.extend(graph.edge_target(name, version));
             }
         }
     }
     out
+}
+
+pub(crate) type MemberManifests = (
+    Vec<(String, aube_manifest::PackageJson)>,
+    HashMap<String, String>,
+);
+
+/// Each workspace member's manifest under its importer key, the `/`-separated
+/// form the lockfile records on every platform, and each member's version.
+pub(crate) fn member_manifests(
+    cwd: &Path,
+    workspace_packages: &[PathBuf],
+) -> miette::Result<MemberManifests> {
+    let mut manifests = Vec::new();
+    let mut versions = HashMap::new();
+    for pkg_dir in workspace_packages {
+        let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
+            .map_err(miette::Report::new)
+            .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
+        if let Some(name) = &pkg_manifest.name {
+            let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
+            versions.insert(name.clone(), version.to_string());
+        }
+        // `packages: ["."]` names the root, which the caller has already.
+        let importer = workspace_importer_path(cwd, pkg_dir)?;
+        if importer != "." {
+            manifests.push((importer, pkg_manifest));
+        }
+    }
+    Ok((manifests, versions))
 }
 
 /// Restore `cwd` after a filtered-workspace loop and fold any restore
@@ -136,14 +178,25 @@ pub(crate) fn prepare_resolved_graph_for_lockfile_write(graph: &mut aube_lockfil
 /// `resolution-mode=time-based`. Best-effort: a config-read failure
 /// degrades to the default (`Highest`).
 pub(crate) fn resolution_mode_for_cwd(cwd: &Path) -> aube_resolver::ResolutionMode {
-    let files = crate::commands::FileSources::load(cwd);
-    let yaml_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let raw_workspace = aube_manifest::workspace::load_both(&yaml_root)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
-    let env = aube_settings::values::process_env();
-    let ctx = files.ctx(&raw_workspace, env, &[]);
-    crate::commands::install::settings::resolve_resolution_mode(&ctx)
+    crate::commands::with_settings_ctx(cwd, |ctx| {
+        crate::commands::install::settings::resolve_resolution_mode(ctx)
+    })
+}
+
+/// Give every registry package its tarball URL, for the lockfile to record under
+/// `lockfileIncludeTarballUrl`. The client applies the `.npmrc` registry of a
+/// package's scope. A URL that is there already stays: npm's reader keeps an
+/// aliased package's `resolved:`, which the alias would not lead back to.
+pub(crate) fn record_tarball_urls(
+    client: &aube_registry::client::RegistryClient,
+    graph: &mut aube_lockfile::LockfileGraph,
+) {
+    graph.settings.lockfile_include_tarball_url = true;
+    for pkg in graph.packages.values_mut() {
+        if pkg.local_source.is_none() && pkg.tarball_url.is_none() {
+            pkg.tarball_url = Some(client.tarball_url(pkg.registry_name(), &pkg.version));
+        }
+    }
 }
 
 /// Write a lockfile preserving an existing format, or using the configured
@@ -153,8 +206,8 @@ pub(crate) fn write_and_log_lockfile(
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<PathBuf> {
-    // Same patch-config recording as install's write path: these
-    // commands (update / remove / dedupe / audit --fix) rewrite the
+    // Same patch-config and tarball-URL recording as install's write path:
+    // these commands (update / remove / dedupe / audit --fix) rewrite the
     // lockfile from a fresh graph, and dropping the patch block here
     // would desync the lockfile from the manifest's
     // `patchedDependencies` until the next `install`.
@@ -167,12 +220,18 @@ pub(crate) fn write_and_log_lockfile(
     // block (incl. a stray one carried in from the prior lockfile),
     // matching pnpm and the install write path.
     let persist_times = resolution_mode_for_cwd(cwd) == aube_resolver::ResolutionMode::TimeBased;
+    let include_tarball_url =
+        super::with_settings_ctx(cwd, aube_settings::resolved::lockfile_include_tarball_url);
     let graph = &{
         let mut g = graph.clone();
         crate::patches::record_patches_on_graph(cwd, &mut g)?;
+        if include_tarball_url {
+            record_tarball_urls(&super::make_client(cwd), &mut g);
+        }
         if !persist_times {
             g.times.clear();
         }
+        super::install::link_workspace_projects(cwd, &mut g)?;
         g
     };
     // Preserve the project's resolved lockfile format — the existing
@@ -180,8 +239,7 @@ pub(crate) fn write_and_log_lockfile(
     // a fresh project; fall back to the configured
     // `defaultLockfileFormat` (aube-lock.yaml unless overridden) only
     // when neither pins one.
-    let kind = super::resolve_lockfile_kind_for_write(cwd)?
-        .unwrap_or_else(|| super::default_lockfile_kind_for_cwd(cwd));
+    let kind = super::lockfile_kind_for_write(cwd)?;
     let written_path = aube_lockfile::write_lockfile_as(cwd, graph, manifest, kind)
         .into_diagnostic()
         .wrap_err("failed to write lockfile")?;
@@ -314,6 +372,38 @@ pub(crate) fn no_projects_matched(
     Ok(())
 }
 
+/// `shamefully-hoist` and `public-hoist-pattern`: what the isolated linker
+/// also links into the root's `node_modules`.
+pub(crate) fn root_hoist_rules(workspace_root: &Path) -> (bool, aube_linker::NamePatterns) {
+    super::with_settings_ctx(workspace_root, |ctx| {
+        (
+            aube_settings::resolved::shamefully_hoist(ctx),
+            aube_linker::NamePatterns::new(&aube_settings::resolved::public_hoist_pattern(ctx)),
+        )
+    })
+}
+
+/// The workspace projects those rules link into the root's `node_modules`.
+pub(crate) fn hoisted_workspace_members(workspace_root: &Path) -> Vec<String> {
+    if !super::with_settings_ctx(
+        workspace_root,
+        aube_settings::resolved::hoist_workspace_packages,
+    ) {
+        return Vec::new();
+    }
+    let (shamefully_hoist, public_hoist) = root_hoist_rules(workspace_root);
+    aube_workspace::find_workspace_packages(workspace_root)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|dir| {
+            aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+                .ok()?
+                .name
+        })
+        .filter(|name| aube_linker::hoists_workspace_member(name, shamefully_hoist, &public_hoist))
+        .collect()
+}
+
 /// The workspace projects `filter` selects for `command`, the way pnpm
 /// selects them: directory selectors resolve against the project the
 /// command was invoked in (the nearest `package.json` at or above the
@@ -327,6 +417,56 @@ pub(crate) fn select_projects(
     filter: &aube_workspace::selector::EffectiveFilter,
     command: &str,
 ) -> miette::Result<Vec<aube_workspace::selector::SelectedPackage>> {
+    select_workspace(workspace_root, workspace_pkgs, filter, command).map(|s| s.into_projects())
+}
+
+/// How an install at `workspace_root` links its projects to each other. `base` is
+/// the root as the graph's own project directories write it.
+pub(crate) fn workspace_linking(
+    workspace_root: &Path,
+    base: &Path,
+) -> miette::Result<aube_workspace::graph::Linking> {
+    let manifest = aube_manifest::PackageJson::from_path(&workspace_root.join("package.json"))
+        .unwrap_or_default();
+    let (mut overrides, plain_ranges) = super::with_settings_ctx(workspace_root, |ctx| {
+        let overrides = super::install::declared_overrides(ctx, &manifest);
+        (overrides, plain_ranges(ctx))
+    });
+    manifest.resolve_override_refs(&mut overrides);
+    Ok(aube_workspace::graph::Linking {
+        // The shared reader: two ranges for a package, which
+        // `super::discover_catalogs` refuses, change no order.
+        catalogs: aube_manifest::catalogs::discover_catalogs(workspace_root)
+            .into_diagnostic()
+            .wrap_err("failed to load workspace config")?,
+        plain_ranges,
+        overrides: aube_workspace::graph::Overrides {
+            rules: aube_util::overrides::compile(&overrides),
+            selection: aube_util::engine_context().override_selections[0],
+            root: base.to_path_buf(),
+        },
+    })
+}
+
+/// `linkWorkspacePackages` as an install follows it.
+pub(crate) fn plain_ranges(ctx: &aube_settings::ResolveCtx<'_>) -> aube_util::pkg::PlainRanges {
+    use aube_settings::resolved::LinkWorkspacePackages as Setting;
+    use aube_util::pkg::PlainRanges;
+    match aube_settings::resolved::link_workspace_packages_explicit(ctx) {
+        Some(Setting::False) => PlainRanges::Registry,
+        Some(Setting::True) => PlainRanges::Projects,
+        Some(Setting::Deep) => PlainRanges::ProjectsDeep,
+        None => aube_util::engine_context().plain_ranges,
+    }
+}
+
+/// [`select_projects`] with the graph that orders what it selected.
+pub fn select_workspace(
+    workspace_root: &Path,
+    workspace_pkgs: &[PathBuf],
+    filter: &aube_workspace::selector::EffectiveFilter,
+    command: &str,
+) -> miette::Result<aube_workspace::selector::Selection> {
     let cwd = crate::dirs::cwd()?;
     let prefix = crate::dirs::find_project_root(&cwd)
         .filter(|project| project.starts_with(workspace_root))
@@ -343,6 +483,7 @@ pub(crate) fn select_projects(
         aube_workspace::SelectOptions {
             prefix: &prefix,
             root,
+            linking: &workspace_linking(workspace_root, workspace_root)?,
         },
     )
     .map_err(|e| miette!("invalid --filter selector: {e}"))

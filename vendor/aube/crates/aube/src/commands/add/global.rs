@@ -1,6 +1,7 @@
 use super::{AddArgs, run};
 use miette::{Context, IntoDiagnostic};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 pub(super) struct GlobalAddOptions {
     pub(super) allow_build: Vec<String>,
@@ -78,18 +79,10 @@ pub(super) async fn run_global(
     }
 
     // Everything from here until the final `Ok(())` must run under a
-    // cleanup guard so a mid-flight failure doesn't leave an orphan dir
-    // or a dangling hash pointer under the global pkg dir. We snapshot
-    // the pkg dir's existing hash pointers before running, then on
-    // error remove any new pointers that appeared plus the install dir.
-    let before: std::collections::HashSet<std::path::PathBuf> = std::fs::read_dir(&layout.pkg_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_symlink()).unwrap_or(false))
-        .map(|e| e.path())
-        .collect();
+    // cleanup guard so a mid-flight failure doesn't leave an orphan dir,
+    // a dangling hash pointer, or a command that points into either.
+    let before = hash_pointers(&layout.pkg_dir);
+    let mut replaced_bins = Vec::new();
     let result = run_global_inner(
         packages,
         options,
@@ -98,36 +91,57 @@ pub(super) async fn run_global(
         lockfile,
         network,
         virtual_store,
+        &mut replaced_bins,
     )
     .await;
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(&install_dir);
-        if let Ok(entries) = std::fs::read_dir(&layout.pkg_dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else { continue };
-                if !ft.is_symlink() {
-                    continue;
-                }
-                let path = entry.path();
-                if before.contains(&path) {
-                    continue;
-                }
-                // Only unlink pointers that resolved to our install dir —
-                // don't touch pointers for other live global installs.
-                // Use `dirs::canonicalize` so the equality check against
-                // `install_dir` (also stripped of any Windows `\\?\`
-                // verbatim prefix) actually matches.
-                if let Ok(target) = crate::dirs::canonicalize(&path)
-                    && target == install_dir
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
+        roll_back(&layout.pkg_dir, &install_dir, &before, &replaced_bins);
     }
     result
 }
 
+/// Every hash pointer in `pkg_dir` with the install dir it resolves to, through
+/// `dirs::canonicalize` like `install_dir` itself so the two compare equal.
+fn hash_pointers(pkg_dir: &Path) -> HashMap<PathBuf, PathBuf> {
+    std::fs::read_dir(pkg_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .filter_map(|entry| {
+            let target = crate::dirs::canonicalize(&entry.path()).ok()?;
+            Some((entry.path(), target))
+        })
+        .collect()
+}
+
+/// Undo a global install that failed part way. A command or a pointer it took
+/// over goes back to the install it named before, which is still on disk, and a
+/// new one goes. One that another install has taken since stays.
+fn roll_back(
+    pkg_dir: &Path,
+    install_dir: &Path,
+    before: &HashMap<PathBuf, PathBuf>,
+    replaced_bins: &[aube_linker::SavedBinShim],
+) {
+    // Latest first: two packages of one install can provide the same command.
+    for bin in replaced_bins.iter().rev() {
+        bin.restore();
+    }
+    for (pointer, target) in hash_pointers(pkg_dir) {
+        if target != install_dir {
+            continue;
+        }
+        let _ = match before.get(&pointer) {
+            Some(previous) => crate::commands::symlink_dir(previous, &pointer),
+            None => crate::commands::remove_existing(&pointer),
+        };
+    }
+    // Last: a pointer whose target is gone no longer resolves to it.
+    let _ = std::fs::remove_dir_all(install_dir);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_global_inner(
     packages: &[String],
     options: GlobalAddOptions,
@@ -136,6 +150,7 @@ async fn run_global_inner(
     lockfile: crate::cli_args::LockfileArgs,
     network: crate::cli_args::NetworkArgs,
     virtual_store: crate::cli_args::VirtualStoreArgs,
+    replaced_bins: &mut Vec<aube_linker::SavedBinShim>,
 ) -> miette::Result<()> {
     use crate::commands::global;
     let GlobalAddOptions {
@@ -187,10 +202,9 @@ async fn run_global_inner(
         registries.insert(scope.clone(), url.clone());
     }
 
-    // Re-enter the local add path inside the throwaway project. Global
-    // installs pin the exact resolved version — matches pnpm's
-    // `pnpm add -g` behavior (no `^` in the synthetic manifest) and
-    // keeps the cache key stable across re-adds.
+    // Re-enter the local add path inside the throwaway project. As with
+    // `pnpm add -g`, the resolved version is saved without the save prefix,
+    // so the synthetic manifest has a `^` only if the command had one.
     let inner = AddArgs {
         packages: packages.to_vec(),
         save_dev: false,
@@ -198,6 +212,7 @@ async fn run_global_inner(
         no_save_exact: false,
         global: false,
         save_optional: false,
+        save_prod: false,
         ignore_scripts,
         no_save: false,
         save_peer: false,
@@ -319,11 +334,16 @@ async fn run_global_inner(
         }
     }
 
+    let prior_bins: Vec<global::OwnedBin> = priors
+        .iter()
+        .flat_map(|prior| global::owned_bins(&prior.install_dir, &prior.aliases))
+        .collect();
+
     // Commit the new install *before* tearing down the priors. If the
     // hash pointer or bin-link step fails, the outer cleanup guard
     // wipes the new install dir but the priors survive — users never
     // end up with no working copy.
-    global::symlink_force(install_dir, &hash_ptr)?;
+    crate::commands::symlink_dir(install_dir, &hash_ptr)?;
     // Honor extendNodePath / preferSymlinkedExecutables for global bins too —
     // settings resolved from the user's `.npmrc` via the normal cwd-walking
     // chain starting at the throwaway install dir, which lives under
@@ -346,6 +366,8 @@ async fn run_global_inner(
         &layout.pkg_dir,
         &aliases,
         shim_opts,
+        &prior_bins,
+        replaced_bins,
     )?;
 
     // Now safe to drop priors. Errors here are non-fatal — the new
@@ -405,4 +427,132 @@ async fn run_global_inner(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::symlink_dir;
+
+    #[test]
+    fn a_failed_global_install_gives_back_the_pointers_it_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = crate::dirs::canonicalize(dir.path()).unwrap();
+        let install = |name: &str| {
+            let install_dir = pkg_dir.join(name);
+            std::fs::create_dir(&install_dir).unwrap();
+            install_dir
+        };
+        let (previous, other, failed) = (install("1-1"), install("2-2"), install("3-3"));
+        let pointer = |name: &str| pkg_dir.join(name);
+        symlink_dir(&previous, &pointer("reinstalled")).unwrap();
+        symlink_dir(&other, &pointer("unrelated")).unwrap();
+        let before = hash_pointers(&pkg_dir);
+        symlink_dir(&failed, &pointer("reinstalled")).unwrap();
+        symlink_dir(&failed, &pointer("new")).unwrap();
+
+        roll_back(&pkg_dir, &failed, &before, &[]);
+
+        assert_eq!(
+            hash_pointers(&pkg_dir),
+            HashMap::from([
+                (pointer("reinstalled"), previous),
+                (pointer("unrelated"), other),
+            ])
+        );
+        assert!(pointer("new").symlink_metadata().is_err());
+        assert!(!failed.exists());
+    }
+
+    #[test]
+    fn a_failed_global_install_gives_back_the_commands_it_took() {
+        let shapes: &[Option<bool>] = if cfg!(windows) {
+            &[None]
+        } else {
+            &[None, Some(false)]
+        };
+        for &prefer_symlinked_executables in shapes {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::dirs::canonicalize(dir.path()).unwrap();
+            let (pkg_dir, bin_dir) = (root.join("global"), root.join("bin"));
+            let install = |name: &str, bin: serde_json::Value| {
+                let install_dir = pkg_dir.join(name);
+                let package = install_dir.join("node_modules/tool");
+                std::fs::create_dir_all(&package).unwrap();
+                std::fs::write(package.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+                let manifest = serde_json::json!({ "name": "tool", "bin": bin });
+                std::fs::write(package.join("package.json"), manifest.to_string()).unwrap();
+                install_dir
+            };
+            let link = |install_dir: &Path, replaced: &mut Vec<_>| {
+                let opts = aube_linker::BinShimOptions {
+                    prefer_symlinked_executables,
+                    ..Default::default()
+                };
+                let aliases = ["tool".to_string()];
+                crate::commands::global::link_bins(
+                    install_dir,
+                    &bin_dir,
+                    &pkg_dir,
+                    &aliases,
+                    opts,
+                    &[],
+                    replaced,
+                )
+            };
+            // Each entry as its link target, or its contents.
+            let commands = || -> BTreeMap<PathBuf, Vec<u8>> {
+                std::fs::read_dir(&bin_dir)
+                    .unwrap()
+                    .map(|entry| {
+                        let path = entry.unwrap().path();
+                        let runs = match std::fs::read_link(&path) {
+                            Ok(target) => target.into_os_string().into_encoded_bytes(),
+                            Err(_) => std::fs::read(&path).unwrap(),
+                        };
+                        (path, runs)
+                    })
+                    .collect()
+            };
+
+            let previous = install("1-1", serde_json::json!({ "tool": "cli.js" }));
+            link(&previous, &mut Vec::new()).unwrap();
+            // A file where the last command needs a directory.
+            std::fs::write(bin_dir.join("@blocked"), "").unwrap();
+            let before = commands();
+
+            let failed = install(
+                "2-2",
+                serde_json::json!({ "tool": "cli.js", "new": "cli.js", "@blocked/tool": "cli.js" }),
+            );
+            let mut replaced = Vec::new();
+            link(&failed, &mut replaced).unwrap_err();
+            let taken = commands();
+            assert_ne!(
+                taken.get(&bin_dir.join("tool")),
+                before.get(&bin_dir.join("tool"))
+            );
+            assert!(taken.contains_key(&bin_dir.join("new")));
+
+            roll_back(&pkg_dir, &failed, &HashMap::new(), &replaced);
+
+            assert_eq!(commands(), before);
+
+            let mut replaced = Vec::new();
+            let failed = install(
+                "3-3",
+                serde_json::json!({ "tool": "cli.js", "new": "cli.js", "@blocked/tool": "cli.js" }),
+            );
+            link(&failed, &mut replaced).unwrap_err();
+            let other = install("4-4", serde_json::json!({ "tool": "cli.js" }));
+            link(&other, &mut Vec::new()).unwrap();
+            let mut expected = commands();
+            expected.retain(|path, _| path.file_stem() != Some("new".as_ref()));
+            assert_ne!(expected, before);
+
+            roll_back(&pkg_dir, &failed, &HashMap::new(), &replaced);
+
+            assert_eq!(commands(), expected, "another install took `tool` since");
+        }
+    }
 }

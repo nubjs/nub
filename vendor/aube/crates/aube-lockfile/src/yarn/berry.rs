@@ -452,6 +452,9 @@ pub(super) fn parse_berry_str(
             .collect(),
         _ => Vec::new(),
     };
+    // Yarn keys a package by the range its `catalog:` reference names and records
+    // the reference only in the project's own block.
+    let catalogs = aube_manifest::workspace::YarnCatalogs::load(project_dir);
     // The ranges to look an edge up under, likeliest first. Every edge, a
     // manifest's or a package's, goes through this.
     let ranges = |from: Option<(&str, &str)>, name: &str, range: &str| -> Vec<String> {
@@ -462,6 +465,8 @@ pub(super) fn parse_berry_str(
             .into_iter()
             .chain([range.to_string()])
             .chain(other_override.map(str::to_string))
+            .flat_map(|range| [catalogs.range(&range, name).cloned(), Some(range)])
+            .flatten()
             .collect()
     };
     for (spec, dep_path) in unqualified_local {
@@ -763,9 +768,47 @@ pub(super) fn parse_berry_str(
         }
     }
 
+    // Other formats record the entries the projects use. Yarn's doesn't, so a
+    // conversion takes them from here.
+    let mut used_catalogs: BTreeMap<String, BTreeMap<String, crate::CatalogEntry>> =
+        BTreeMap::new();
+    let manifests = std::iter::once((".", manifest))
+        .chain(member_manifests.iter().map(|(dir, pj)| (dir.as_str(), pj)));
+    for (dir, pj) in manifests {
+        let declared = crate::declared_dependencies(
+            pj,
+            &no_ignored,
+            crate::SectionPrecedence::YarnBerry,
+            |_| false,
+        );
+        for (name, range, _) in declared {
+            let Some(catalog) = aube_util::pkg::catalog_name(range) else {
+                continue;
+            };
+            let Some(specifier) = catalogs.range(range, name) else {
+                continue;
+            };
+            // The graph has one default catalog, which can't hold both ranges.
+            if catalogs.split_defaults().any(|(split, ..)| split == name) {
+                continue;
+            }
+            let mut direct = importers[dir].iter().filter(|dep| dep.name == *name);
+            let Some(locked) = direct.next().and_then(|dep| packages.get(&dep.dep_path)) else {
+                continue;
+            };
+            let entry = crate::CatalogEntry {
+                specifier: specifier.clone(),
+                version: locked.version.clone(),
+            };
+            let entries = used_catalogs.entry(catalog.to_string()).or_default();
+            entries.entry(name.clone()).or_insert(entry);
+        }
+    }
+
     Ok(LockfileGraph {
         importers,
         packages,
+        catalogs: used_catalogs,
         patched_dependencies,
         skipped_optional_dependencies: skipped_optional,
         ..Default::default()
@@ -1216,7 +1259,8 @@ pub(super) fn strip_hash_fragment(s: &str) -> &str {
 /// carries the subpath its specifier records.
 fn git_source_from_url(url: &str) -> LocalSource {
     let (resolved, subpath) = url.split_once('#').map_or((None, None), |(_, fragment)| {
-        crate::source::parse_git_fragment(fragment)
+        let fragment = crate::source::parse_git_fragment(fragment);
+        (fragment.committish, fragment.subpath)
     });
     LocalSource::Git(GitSource {
         url: strip_commit_hash(url),
@@ -1281,6 +1325,15 @@ pub fn write_berry(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let text = render_berry(graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::YarnBerry)
+}
+
+/// The text [`write_berry`] puts in the file.
+pub(crate) fn render_berry(
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
     // Collapse peer-context variants to one entry per canonical
     // `(name, version)` — same as the classic writer. The canonical
     // key is `name@version`; we need it to look up a package's extra
@@ -1316,14 +1369,6 @@ pub fn write_berry(
     // range find a matching header.
     let mut extra_specs: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
     let mut patch_specs: BTreeMap<String, String> = BTreeMap::new();
-    let manifest_ranges: Vec<(String, String)> = manifest
-        .dependencies
-        .iter()
-        .chain(manifest.dev_dependencies.iter())
-        .chain(manifest.optional_dependencies.iter())
-        .chain(manifest.peer_dependencies.iter())
-        .map(|(n, r)| (n.clone(), r.clone()))
-        .collect();
     let format_berry_spec = |dep_name: &str, range: &str| {
         if range_has_protocol(range) {
             format!("{dep_name}@{range}")
@@ -1342,14 +1387,14 @@ pub fn write_berry(
             None => key,
         }
     };
-    for dep in graph.importers.get(".").into_iter().flatten() {
+    for (dep, range) in super::declared_by_importers(graph, manifest) {
         let canonical_key = block_key(crate::npm::canonical_key_from_dep_path(&dep.dep_path));
         if !canonical.contains_key(&canonical_key) {
             continue;
         }
-        let Some((_, range)) = manifest_ranges.iter().find(|(n, _)| n == &dep.name) else {
-            continue;
-        };
+        let entry = aube_util::pkg::catalog_name(range)
+            .and_then(|catalog| graph.catalogs.get(catalog)?.get(&dep.name));
+        let range = entry.map_or(range, |entry| entry.specifier.as_str());
         let manifest_spec = format_berry_spec(&dep.name, range);
         let pkg = canonical.get(&canonical_key).copied().unwrap();
         if patch_spec_matches(&manifest_spec, pkg, &resolved_patched) {
@@ -1526,8 +1571,7 @@ pub fn write_berry(
         out.push_str(block);
     }
 
-    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::YarnBerry)?;
-    Ok(())
+    Ok(out)
 }
 
 /// The canonical header-spec used for a berry block's first

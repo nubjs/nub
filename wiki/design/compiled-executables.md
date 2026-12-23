@@ -24,6 +24,14 @@ Two shapes:
 - **embed** (default) — carries a compressed Node binary, so the artifact is self-contained.
 - **`--smol`** — carries no Node, and discovers or provisions one at run time.
 
+### Which cache directory is trusted
+
+Code is loaded from the cache, so nobody but the user and root may be able to replace an entry on the path to it. [[crates/nub-core/src/private_path.rs]] holds that rule for the launcher and for Nub's own runtime cache.
+
+It checks every directory from the root down, because whoever can write a parent can swap the directory below it. A directory that fails is passed over, and the next candidate is the per-user directory under the system's temporary one.
+
+A mode of 775 passes only if the group is the user's own and holds nobody else. Debian and Ubuntu create such a group for every account and set a umask of 002, so there `~/.cache` has that mode whenever an ordinary tool makes it first. The group is looked up in `/etc/passwd` and `/etc/group`: it has to be the user's primary group, carry the user's name, list no other member, and be nobody else's primary group. A file that can't be read, an account missing from it, a NIS line, or an access list on the directory all mean no. macOS puts every account in one group, so the case doesn't arise there.
+
 ## The payload goes in a section, not on the end
 
 Every executable format already has somewhere to put arbitrary bytes: a Mach-O section, an ELF section, a Windows resource. The payload goes there, and the launcher reads it back the way the loader would.
@@ -228,7 +236,10 @@ The binary carries its own Node, but Node and native addons link a few system li
 | target | typically needed |
 | --- | --- |
 | Debian, Ubuntu | `libatomic1` |
+| Fedora, RHEL, Amazon Linux | `libatomic` |
 | Alpine | `libgcc`, `libstdc++` |
+
+Nub's own files ask for less than Node does. On both architectures they link only glibc's own libraries and `libgcc_s`, and start on glibc 2.18, where Node's builds need 2.28. The release builds them in a container with an old glibc, because a build on a newer system asks for that system's symbol versions. `scripts/elf-needs.mts` reads both facts out of every glibc file: in the release before anything is published, and for x64 in `compile-native.yml` on a pull request.
 
 When Node itself cannot start for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
 

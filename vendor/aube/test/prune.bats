@@ -150,15 +150,19 @@ EOF
 	assert_success
 
 	mkdir -p node_modules/.bin
-	# Symlink pointing at a nonexistent file
-	ln -s /nonexistent/bogus-bin node_modules/.bin/bogus
+	# The command of a package that is no longer in node_modules
+	ln -s ../bogus/cli.js node_modules/.bin/bogus
+	# Outside node_modules, like a workspace member's command before its build
+	ln -s ../../packages/member/dist/cli.js node_modules/.bin/member
 
 	run aube prune
 	assert_success
 	assert_output --partial "1 dangling .bin"
 
-	run test -e node_modules/.bin/bogus
+	run test -L node_modules/.bin/bogus
 	assert_failure
+	run test -L node_modules/.bin/member
+	assert_success
 }
 
 @test "aube prune is idempotent" {

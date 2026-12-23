@@ -56,11 +56,11 @@
 //!   apply. `minimumReleaseAge = 0` disables the floor entirely — it
 //!   consults the cooling defense, it never substitutes for it.
 //!
-//! `aube rebuild` does not consult the floor: no advisory gate runs
-//! there.
+//! `aube rebuild` runs no gate of its own. It trusts what the project's
+//! last install did ([`DefaultTrustFloor::rebuilding`]).
 
 use aube_scripts::AllowDecision;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Which of this install's resolved picks were already in the prior
 /// lockfile at the same version.
@@ -171,8 +171,7 @@ impl Provenance {
 /// Resolved floor state for one install. Construct via
 /// [`DefaultTrustFloor::from_settings`] after the post-resolve OSV
 /// routing has run (its return value is the `osv_gate_active` input),
-/// or [`DefaultTrustFloor::disabled`] on paths that must never floor
-/// (rebuild).
+/// or [`DefaultTrustFloor::rebuilding`] for `rebuild`.
 #[derive(Debug, Clone)]
 pub(crate) struct DefaultTrustFloor {
     enabled: bool,
@@ -199,9 +198,21 @@ pub(crate) struct DefaultTrustFloor {
     /// times lexicographically `<=` this string satisfy the window.
     /// `None` when the window is disabled — which disables the floor.
     age_cutoff: Option<String>,
+    /// Dep paths trusted whatever the gates above say: see
+    /// [`DefaultTrustFloor::rebuilding`].
+    last_install: BTreeSet<String>,
 }
 
 impl DefaultTrustFloor {
+    /// For `rebuild`: trusts the dep paths that the project's last install did,
+    /// under the gates it ran ([`super::BuildKeys::trusted`]).
+    pub(crate) fn rebuilding(last_install: BTreeSet<String>) -> Self {
+        Self {
+            last_install,
+            ..Self::disabled()
+        }
+    }
+
     pub(crate) fn disabled() -> Self {
         Self {
             enabled: false,
@@ -209,6 +220,7 @@ impl DefaultTrustFloor {
             lockfile_vetted: false,
             inherited: InheritedPicks::FromPriorLockfile(HashSet::new()),
             age_cutoff: None,
+            last_install: BTreeSet::new(),
         }
     }
 
@@ -220,6 +232,7 @@ impl DefaultTrustFloor {
             lockfile_vetted: false,
             inherited: InheritedPicks::FromPriorLockfile(HashSet::new()),
             age_cutoff: Some(age_cutoff.to_string()),
+            last_install: BTreeSet::new(),
         }
     }
 
@@ -250,6 +263,7 @@ impl DefaultTrustFloor {
             lockfile_vetted,
             inherited,
             age_cutoff,
+            last_install: BTreeSet::new(),
         }
     }
 
@@ -257,7 +271,8 @@ impl DefaultTrustFloor {
     /// dep-script phase keep its "no allow rules → skip entirely"
     /// fast path when the floor can't fire anyway.
     pub(crate) fn may_allow_any(&self) -> bool {
-        self.enabled && self.has_advisory_vetting() && self.age_cutoff.is_some()
+        !self.last_install.is_empty()
+            || self.enabled && self.has_advisory_vetting() && self.age_cutoff.is_some()
     }
 
     /// Stable fragment for install-state lifecycle scheduling. If
@@ -316,7 +331,8 @@ impl DefaultTrustFloor {
         pkg: &aube_lockfile::LockedPackage,
         times: &BTreeMap<String, String>,
     ) -> bool {
-        self.has_advisory_vetting() && self.trusts_ignoring_vetting(pkg, times)
+        self.last_install.contains(&pkg.dep_path)
+            || self.has_advisory_vetting() && self.trusts_ignoring_vetting(pkg, times)
     }
 
     /// This install lacked advisory vetting, and that alone is why the
@@ -425,35 +441,34 @@ pub(crate) fn decide_with_floor(
     }
 }
 
-/// The policy's decision on `pkg`'s dependency build, under every spelling
-/// of its exact source key (Nub's lockfile key, and pnpm's
-/// `name@git+…#sha` for a Git clone): a denial under any spelling wins,
-/// then an approval under any.
+/// The policy's decision on `pkg`'s dependency build, under every name and
+/// every spelling of its exact source key (Nub's lockfile key, and pnpm's
+/// `name@git+…#sha` for a Git clone): a denial under any wins, then an
+/// approval under any.
 pub(crate) fn decide_package_build(
     policy: &aube_scripts::BuildPolicy,
     pkg: &aube_lockfile::LockedPackage,
 ) -> AllowDecision {
-    let git_repository_key = pkg.git_repository_approval_key();
-    let decide = |source_key: Option<&str>| {
-        policy.decide_package_with_git_repository(
-            pkg.registry_name(),
-            &pkg.version,
-            source_key,
-            git_repository_key.as_deref(),
-        )
+    let Some(source) = &pkg.local_source else {
+        return policy.decide(pkg.registry_name(), &pkg.version);
     };
-    let source_keys = pkg.source_approval_keys();
-    if source_keys.is_empty() {
-        return decide(None);
+    let mut decided = AllowDecision::Unspecified;
+    for name in pkg.build_rule_names() {
+        let git_repository_key = source.git_repository_approval_key(name);
+        for source_key in source.source_approval_keys(name) {
+            match policy.decide_package_with_git_repository(
+                name,
+                &pkg.version,
+                Some(&source_key),
+                git_repository_key.as_deref(),
+            ) {
+                AllowDecision::Deny => return AllowDecision::Deny,
+                AllowDecision::Allow => decided = AllowDecision::Allow,
+                AllowDecision::Unspecified => {}
+            }
+        }
     }
-    let decisions: Vec<AllowDecision> = source_keys.iter().map(|key| decide(Some(key))).collect();
-    if decisions.contains(&AllowDecision::Deny) {
-        AllowDecision::Deny
-    } else if decisions.contains(&AllowDecision::Allow) {
-        AllowDecision::Allow
-    } else {
-        AllowDecision::Unspecified
-    }
+    decided
 }
 
 /// Whether dependency build scripts may run on this install — and thus
@@ -536,6 +551,7 @@ mod tests {
                 ..Default::default()
             }
             .cutoff(),
+            last_install: BTreeSet::new(),
         }
     }
 
@@ -643,6 +659,31 @@ mod tests {
         );
     }
 
+    /// `"db": "file:./packages/database"`, whose own name is `@acme/database`.
+    /// Rules may use either name; approval takes the exact source, as for every
+    /// package from outside the registry.
+    #[test]
+    fn a_renamed_source_is_decided_under_either_name() {
+        let mut pkg = listed_pkg();
+        pkg.name = "db".to_string();
+        pkg.alias_of = Some("@acme/database".to_string());
+        pkg.local_source = Some(aube_lockfile::LocalSource::Directory(
+            "packages/database".into(),
+        ));
+        for name in ["db", "@acme/database"] {
+            let source = format!("{name}@file:packages/database");
+            for (rule, allow_all, expected) in [
+                ((name, false), true, AllowDecision::Deny),
+                ((source.as_str(), false), true, AllowDecision::Deny),
+                ((source.as_str(), true), false, AllowDecision::Allow),
+                ((name, true), false, AllowDecision::Unspecified),
+            ] {
+                let policy = policy_from(&[rule], allow_all);
+                assert_eq!(decide_package_build(&policy, &pkg), expected, "{rule:?}");
+            }
+        }
+    }
+
     #[test]
     fn explicit_false_carves_a_package_out_of_the_floor() {
         let pkg = listed_pkg();
@@ -695,6 +736,19 @@ mod tests {
             !floor.trusts(&hosted, &times),
             "registry-keyed hosted git must never floor"
         );
+    }
+
+    #[test]
+    fn a_rebuild_trusts_only_what_the_last_install_did() {
+        let pkg = |name: &str| aube_lockfile::LockedPackage {
+            name: name.into(),
+            version: "1.0.0".into(),
+            dep_path: format!("{name}@1.0.0"),
+            ..Default::default()
+        };
+        let floor = DefaultTrustFloor::rebuilding(["esbuild@1.0.0".to_string()].into());
+        assert!(floor.trusts(&pkg("esbuild"), &BTreeMap::new()));
+        assert!(!floor.trusts(&pkg("sharp"), &BTreeMap::new()));
     }
 
     #[test]

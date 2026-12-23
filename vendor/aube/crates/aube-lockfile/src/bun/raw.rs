@@ -7,20 +7,17 @@ use std::collections::BTreeMap;
 pub(super) struct RawBunLockfile {
     #[serde(rename = "lockfileVersion")]
     pub(super) lockfile_version: u32,
-    /// bun 1.2+ emits a `configVersion:` field alongside
-    /// `lockfileVersion:`. Default to `1` for older lockfiles that
-    /// predate it so a v1.1 file round-trips without the field
-    /// suddenly appearing.
-    #[serde(default = "default_config_version", rename = "configVersion")]
+    /// Bun takes a lockfile without one for 0 and records that. Reading it as 1
+    /// would switch a workspace to Bun's isolated linker.
+    #[serde(default, rename = "configVersion")]
     pub(super) config_version: u32,
     #[serde(default)]
     pub(super) workspaces: BTreeMap<String, RawBunWorkspace>,
     #[serde(default)]
     pub(super) packages: BTreeMap<String, Vec<serde_json::Value>>,
-    /// bun 1.1+ top-level `overrides:` block (mirrors the key under
-    /// the same name in package.json). Map of selector → version.
+    /// bun 1.1+ top-level `overrides:` block.
     #[serde(default)]
-    pub(super) overrides: OverrideMap,
+    pub(super) overrides: BTreeMap<String, RawBunOverride>,
     /// bun 1.1+ top-level `patchedDependencies:` block. Map of
     /// `pkg@version` selector → relative patch file path.
     #[serde(default, rename = "patchedDependencies")]
@@ -28,7 +25,7 @@ pub(super) struct RawBunLockfile {
     /// bun 1.1+ top-level `trustedDependencies:` — a package-name
     /// allowlist for lifecycle script execution.
     #[serde(default, rename = "trustedDependencies")]
-    pub(super) trusted_dependencies: Vec<String>,
+    pub(super) trusted_dependencies: Option<Vec<String>>,
     /// bun 1.2+ unnamed catalog (`catalog: { foo: "^1.0.0" }`).
     /// Pairs with pnpm's `catalog:` in `pnpm-workspace.yaml`.
     #[serde(default)]
@@ -43,8 +40,36 @@ pub(super) struct RawBunLockfile {
     pub(super) extra: BTreeMap<String, serde_json::Value>,
 }
 
-fn default_config_version() -> u32 {
-    1
+/// A row of `overrides`: the version of the package its key names or, from Bun 1.4
+/// on, a group of rules. In a group `"."` is for the key itself and another name
+/// for that dependency of it, as in npm's nested `overrides`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RawBunOverride {
+    Version(String),
+    Group(BTreeMap<String, String>),
+}
+
+impl RawBunOverride {
+    /// The rules of `rows`, a grouped one under the key `parent>name`.
+    pub(super) fn rules(rows: BTreeMap<String, Self>) -> OverrideMap {
+        let mut rules = OverrideMap::new();
+        for (key, row) in rows {
+            match row {
+                Self::Version(version) => {
+                    rules.insert(key, version);
+                }
+                Self::Group(group) => rules.extend(group.into_iter().map(|(name, version)| {
+                    let key = match name.as_str() {
+                        "." => key.clone(),
+                        _ => format!("{key}>{name}"),
+                    };
+                    (key, version)
+                })),
+            }
+        }
+        rules
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -70,7 +95,9 @@ impl RawBunWorkspace {
     /// The dependencies bun links into the workspace's `node_modules`. A
     /// required peer is one of them, so leaving it out would break the imports
     /// of it. A peer in `optionalPeers` is not: bun links it only when some
-    /// other dependency brings it, and then that one's specifier counts.
+    /// other dependency brings it, and then that one's specifier counts. A peer
+    /// that another section declares as well keeps that section's one row, and
+    /// `LockfileGraph::required_peers` says that a production install has it too.
     pub(super) fn linked_dependencies(&self) -> Vec<(&str, &str, DepType)> {
         let mut linked = Vec::new();
         for (dependencies, dep_type) in [
@@ -108,6 +135,17 @@ impl RawBunWorkspace {
         }
         linked
     }
+
+    /// Whether bun installs `name` under the range `section` has for it, when
+    /// others have one too: see [`crate::SectionPrecedence::Bun`].
+    pub(super) fn installs_under(&self, name: &str, section: DepType) -> bool {
+        let in_dev = self.dev_dependencies.contains_key(name);
+        match section {
+            DepType::Dev => true,
+            DepType::Optional => !in_dev,
+            DepType::Production => !in_dev && !self.optional_dependencies.contains_key(name),
+        }
+    }
 }
 
 /// Decoded view of one bun.lock package entry.
@@ -138,6 +176,8 @@ pub(super) struct BunEntry {
     /// silently re-routing to the default npm registry on the next
     /// resolve.
     pub(super) registry_url: Option<String>,
+    /// See [`crate::LockedPackage::bun_git_tag`].
+    pub(super) git_tag: Option<String>,
 }
 
 impl BunEntry {
@@ -151,6 +191,7 @@ impl BunEntry {
         let mut meta = RawBunMeta::default();
         let mut integrity: Option<String> = None;
         let mut registry_url: Option<String> = None;
+        let mut git_tag: Option<String> = None;
         let mut seen_meta = false;
         for el in arr.iter().skip(1) {
             match el {
@@ -170,6 +211,7 @@ impl BunEntry {
                 serde_json::Value::String(s) if !seen_meta && !s.is_empty() => {
                     registry_url = Some(s.clone());
                 }
+                serde_json::Value::String(s) if seen_meta => git_tag = Some(s.clone()),
                 _ => {}
             }
         }
@@ -179,6 +221,7 @@ impl BunEntry {
             meta,
             integrity,
             registry_url,
+            git_tag,
         })
     }
 }

@@ -208,14 +208,8 @@ fn install_family_grammar_accepts_documented_forms() {
                 &["install", "express", "--no-save-types"],
                 "pnpm --no-save-types",
             ),
-            (
-                &["install", "express", "-p"],
-                "pnpm -p / --save-prod (add default)",
-            ),
-            (
-                &["install", "express", "--save-prod"],
-                "pnpm --save-prod (add default)",
-            ),
+            (&["install", "express", "-p"], "pnpm -p / --save-prod"),
+            (&["install", "express", "--save-prod"], "pnpm --save-prod"),
             (
                 &["install", "express", "-P"],
                 "pnpm -P on an add (save to deps, default)",
@@ -316,10 +310,20 @@ fn leading_global_flags_before_info_verb_reach_engine() {
         (&["-r", "ls"], "pnpm -r ls (alias)"),
         (&["--filter", "a", "list"], "pnpm --filter <x> list"),
         (&["-F", "a", "why", "a"], "pnpm -F <x> why <pkg>"),
+        (
+            &["--silent", "--filter", "a", "--color=never", "list"],
+            "pnpm --silent --filter <x> --color=never list",
+        ),
         (&["-r", "why", "a"], "pnpm -r why <pkg>"),
         (&["-r", "outdated"], "pnpm -r outdated"),
         (&["-r", "licenses"], "pnpm -r licenses"),
         (&["-r", "audit"], "pnpm -r audit"),
+        (&["--json", "list"], "pnpm --json list"),
+        (&["--depth", "1", "list"], "pnpm --depth 1 list"),
+        (
+            &["--frozen-lockfile", "install"],
+            "pnpm --frozen-lockfile install",
+        ),
     ];
 
     let mut failures = Vec::new();
@@ -340,6 +344,40 @@ fn leading_global_flags_before_info_verb_reach_engine() {
         rows.len(),
         failures.join("\n")
     );
+}
+
+/// An option the command doesn't have is refused by Nub, by name, wherever it is
+/// written. Node, which reads the options ahead of a file, never sees it.
+#[test]
+fn an_option_the_command_lacks_is_refused_by_name() {
+    for command in [
+        &["install"][..],
+        &["run", "hi"],
+        &["dlx", "tool"],
+        &["create", "app"],
+        &["config", "get", "registry"],
+        &["watch", "app.ts"],
+        &["help", "install"],
+        &["node", "ls"],
+        &["pm", "which"],
+        &["agent", "docs"],
+        &["global", "config", "list"],
+    ] {
+        let out = Command::new(nub_binary())
+            .arg("--bogus")
+            .args(command)
+            .current_dir(std::env::temp_dir())
+            .env("HOME", std::env::temp_dir())
+            .output()
+            .expect("spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unexpected argument '--bogus' found"),
+            "nub --bogus {}: {stderr}",
+            command.join(" ")
+        );
+        assert_eq!(out.status.code(), Some(2), "nub --bogus {command:?}");
+    }
 }
 
 // `nub ci` — pnpm `ci` (clean-install). pnpm 11 implements `ci` as `clean` +
@@ -392,6 +430,8 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "-O"], "pnpm -O / --save-optional"),
             (&["add", "foo", "--save-optional"], "pnpm --save-optional"),
             (&["add", "foo", "--save-peer"], "pnpm --save-peer"),
+            (&["add", "foo", "-P"], "pnpm -P / --save-prod"),
+            (&["add", "foo", "--save-prod"], "pnpm --save-prod"),
             (&["add", "foo", "--save-types"], "pnpm --save-types"),
             (&["add", "foo", "--no-save-types"], "pnpm --no-save-types"),
             (&["add", "foo", "--no-save"], "pnpm --no-save"),
@@ -517,19 +557,14 @@ fn exec_dlx_grammar_accepts_documented_forms() {
 // table.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// E (fork-side, `nubjs/aube`): aube's `AddArgs` lacks `-p`/`--save-prod`,
-/// `--offline`, `--prefer-offline` — all DOCUMENTED by `pnpm add --help`. The
-/// fix adds the flags to aube's `AddArgs` (default-preserving) via the nub-fork
-/// workflow, then this test un-ignores. The install→add routing already DROPS a
-/// translated `-p`/`-P`/`--save-prod` (save-to-deps is the add default), so the
-/// gap is only on the bare engine `add` verb, not on `install <pkg> --save-prod`.
+/// The engine's `AddArgs` lacks `--offline` and `--prefer-offline`, both
+/// documented by `pnpm add --help`.
 #[test]
-#[ignore = "E: aube AddArgs missing --save-prod/--offline/--prefer-offline (fork-side, nubjs/aube)"]
+#[ignore = "the engine's AddArgs misses --offline/--prefer-offline"]
 fn engine_add_pnpm_only_flags_blocked_on_fork() {
     assert_all_accepted(
         "add (fork-blocked)",
         &[
-            (&["add", "foo", "--save-prod"], "pnpm add -p / --save-prod"),
             (&["add", "foo", "--offline"], "pnpm add --offline"),
             (
                 &["add", "foo", "--prefer-offline"],

@@ -1,8 +1,10 @@
 mod checksum;
 mod dep_path;
 mod env;
+mod excluded_links;
 mod format;
 pub mod hook_view;
+mod project_fields;
 mod raw;
 mod read;
 mod subset;
@@ -13,10 +15,14 @@ mod tests;
 
 pub use checksum::{package_extensions_checksum, pnpmfile_checksum};
 pub use env::{
-    EnvDependency, EnvLockfile, compose_with_env_document, read_env_document,
-    render_package_manager_env, split_env_document,
+    EnvDependency, EnvLockfile, compose_with_env_document, has_main_document,
+    preserved_env_document, read_env_document, render_package_manager_env, split_env_document,
 };
+pub(crate) use project_fields::PROJECT_FIELDS;
+pub use project_fields::linked_dir;
+pub(crate) use read::parse_str;
 pub use read::{parse, parse_with_options};
+pub(crate) use write::render;
 pub use write::write;
 
 /// Benchmark-only shims comparing the byte-cursor subset parser against
@@ -60,7 +66,9 @@ pub(super) fn tarball_url_is_hosted_git(url: &str) -> bool {
     };
     match host.as_str() {
         "codeload.github.com" | "npm.pkg.github.com" => true,
-        "gitlab.com" => path.contains("/-/archive/"),
+        "gitlab.com" => {
+            path.contains("/-/archive/") || crate::parse_hosted_git_tarball(url).is_some()
+        }
         "bitbucket.org" => path.contains("/get/"),
         _ => false,
     }

@@ -1,39 +1,69 @@
 use super::jsonc::strip_jsonc;
-use super::raw::{BunEntry, RawBunLockfile};
+use super::projects;
+use super::raw::{BunEntry, RawBunLockfile, RawBunOverride, RawBunWorkspace};
 use super::source::{
     bin_value_to_map, bun_key_to_alias_name, classify_bun_ident, rebase_member_tarball,
-    resolve_nested_bun, resolve_workspace_dep, split_ident,
+    resolve_nested_bun, resolve_project_dep, split_ident,
 };
 use crate::source::with_declared_subpath;
 use crate::{
     DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, PeerDepMeta,
     parse_git_spec, version_protocol,
 };
-use aube_util::overrides::OverrideSelection;
+use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideSelection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+/// Whether the lockfile at `path` holds what only Bun 1.4 and later write: a version
+/// above 1, or a group in `overrides`. An older Bun stops with an error on either.
+pub fn written_since_1_4(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        lockfile_version: u32,
+        #[serde(default)]
+        overrides: BTreeMap<String, RawBunOverride>,
+    }
+    let header = crate::read_lockfile(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<Header>(&strip_jsonc(&content)).ok());
+    header.is_some_and(|header| {
+        let grouped = |row: &RawBunOverride| matches!(row, RawBunOverride::Group(_));
+        header.lockfile_version > 1 || header.overrides.values().any(grouped)
+    })
+}
+
+/// What the entries of the project at `path` are listed under.
+fn scope_of<'a>(workspace_scopes: &'a BTreeMap<String, &str>, path: &str) -> Option<&'a str> {
+    workspace_scopes
+        .iter()
+        .find_map(|(scope, scope_path)| (*scope_path == path).then_some(scope.as_str()))
+}
 
 /// The specifiers that name a directory inside a git repository, by the key of
 /// the entry each resolves to. An override of a dependency stands in for its
 /// specifier, and a `catalog:` specifier is followed to what it stands for.
 fn git_directory_specs(
-    raw: &RawBunLockfile,
+    workspaces: &BTreeMap<String, RawBunWorkspace>,
     entries: &BTreeMap<String, BunEntry>,
+    workspace_scopes: &BTreeMap<String, &str>,
+    overrides: &OverrideMap,
+    catalogs: &BTreeMap<String, BTreeMap<String, crate::CatalogEntry>>,
 ) -> BTreeMap<String, String> {
-    let overrides = aube_util::overrides::compile(&raw.overrides);
+    let overrides = aube_util::overrides::compile(overrides);
     let effective = |name: &str, spec: &str, parent: (&str, &str)| {
-        let parent = [(parent.0.to_string(), parent.1.to_string())];
+        let above = Above {
+            parents: &[(parent.0.to_string(), parent.1.to_string())],
+            blocks: &Blocks::default(),
+        };
         let spec = OverrideSelection::BUN
-            .pick(&overrides, name, spec, spec, &parent)
+            .pick(&overrides, name, spec, spec, above)
             // `$name` is the root's own specifier for it.
             .filter(|replacement| !replacement.starts_with('$'))
             .unwrap_or(spec);
-        let cataloged = match spec.strip_prefix("catalog:") {
-            Some("" | "default") => raw.catalog.get(name),
-            Some(catalog) => raw.catalogs.get(catalog).and_then(|c| c.get(name)),
-            None => None,
-        };
-        let spec = cataloged.map_or(spec, String::as_str);
+        let cataloged =
+            aube_util::pkg::catalog_name(spec).and_then(|catalog| catalogs.get(catalog)?.get(name));
+        let spec = cataloged.map_or(spec, |entry| entry.specifier.as_str());
         let names_directory =
             spec.contains('#') && matches!(parse_git_spec(spec), Some((_, _, Some(_))));
         names_directory.then(|| spec.to_string())
@@ -41,15 +71,17 @@ fn git_directory_specs(
 
     let is_entry = |key: &str| entries.contains_key(key);
     let mut specs = BTreeMap::new();
-    for (ws_path, ws) in &raw.workspaces {
+    for (ws_path, ws) in workspaces {
         let ws_name = (!ws_path.is_empty())
             .then(|| ws.extra.get("name").and_then(serde_json::Value::as_str))
             .flatten();
         let ws_version = ws.extra.get("version").and_then(serde_json::Value::as_str);
         let parent = (ws_name.unwrap_or_default(), ws_version.unwrap_or_default());
-        for (name, spec, _) in ws.linked_dependencies() {
-            if let Some(spec) = effective(name, spec, parent)
-                && let Some(key) = resolve_workspace_dep(ws_path, ws_name, name, is_entry)
+        let scope = scope_of(workspace_scopes, ws_path);
+        for (name, spec, section) in ws.linked_dependencies() {
+            if ws.installs_under(name, section)
+                && let Some(spec) = effective(name, spec, parent)
+                && let Some(key) = resolve_project_dep(scope, name, is_entry)
             {
                 specs.entry(key).or_insert(spec);
             }
@@ -75,7 +107,11 @@ fn git_directory_specs(
 
 /// Parse a bun.lock file into a LockfileGraph.
 pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
-    let raw_content = crate::read_lockfile(path)?;
+    parse_str(path, crate::read_lockfile(path)?)
+}
+
+/// Parse `raw_content`, which `path` names in errors.
+pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGraph, Error> {
     let cleaned = strip_jsonc(&raw_content);
     // `strip_jsonc` preserves byte offsets, so a serde_json error on
     // `cleaned` points at the same byte in `raw_content`. Feed the
@@ -93,13 +129,15 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
     // same content (it rejects an off-registry npm tuple with missing
     // integrity and an unsafe git `.bun-tag` that v1 tolerated), not a
     // format change. v2 became the default for fresh installs in bun 1.4.
-    // So accept both versions through the identical parse path; we don't
-    // replicate bun's v2 strictness (this is a lenient reader).
-    if !matches!(raw.lockfile_version, 1 | 2) {
+    // bun writes v3 while `overrides` has a rule with a range or a parent, and
+    // reads such a rule at every version. So accept all three through the
+    // identical parse path; we don't replicate bun's v2 strictness (this is a
+    // lenient reader).
+    if !matches!(raw.lockfile_version, 1..=3) {
         return Err(Error::parse(
             path,
             format!(
-                "bun.lock lockfileVersion {} is not supported (expected 1 or 2)",
+                "bun.lock lockfileVersion {} is not supported (expected 1, 2 or 3)",
                 raw.lockfile_version
             ),
         ));
@@ -112,18 +150,24 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         let entry = BunEntry::from_array(key, value).map_err(|e| Error::parse(path, e))?;
         entries.insert(key.clone(), entry);
     }
-    let mut workspace_scopes: Vec<(&str, &str)> = raw
+    // The path of each project but the root, by what its entries are listed under.
+    let workspace_scopes: BTreeMap<String, &str> = raw
         .workspaces
         .iter()
         .filter(|(ws_path, _)| !ws_path.is_empty())
-        .filter_map(|(ws_path, ws)| {
-            ws.extra
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(|name| (name, ws_path.as_str()))
+        .map(|(ws_path, ws)| {
+            let name = ws.extra.get("name").and_then(serde_json::Value::as_str);
+            // A lockfile an older Nub wrote may have no entry for the project.
+            let holds_its_name = name.and_then(|name| entries.get(name)).is_none_or(|entry| {
+                split_ident(&entry.ident)
+                    .is_some_and(|(_, tail)| tail.strip_prefix("workspace:") == Some(ws_path))
+            });
+            (
+                projects::scope(name, ws_path, holds_its_name),
+                ws_path.as_str(),
+            )
         })
         .collect();
-    workspace_scopes.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     // Member directories, verbatim. `classify_bun_ident` needs this to
     // tell `workspace:<dir>` from `workspace:<selector>` — the tail of
     // a top-level member carries no separator, so its shape alone is
@@ -135,9 +179,38 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         .map(String::as_str)
         .collect();
 
-    let directory_specs = git_directory_specs(&raw, &entries);
+    let overrides = RawBunOverride::rules(raw.overrides);
+    // Translate bun's unnamed `catalog:` / named `catalogs:` blocks
+    // into the shared `LockfileGraph.catalogs` shape — outer key is
+    // the catalog name (`default` for the unnamed one), inner key is
+    // the package name. bun.lock holds no version, so an entry's is its
+    // range until the projects are read, which are locked to one.
+    let ranges = |entries: BTreeMap<String, String>| {
+        entries.into_iter().map(|(package, range)| {
+            let entry = crate::CatalogEntry {
+                specifier: range.clone(),
+                version: range,
+            };
+            (package, entry)
+        })
+    };
+    let mut catalogs: BTreeMap<String, BTreeMap<String, crate::CatalogEntry>> = BTreeMap::new();
+    if !raw.catalog.is_empty() {
+        catalogs.insert("default".to_string(), ranges(raw.catalog).collect());
+    }
+    // `catalogs.default` is the default catalog too, and a project can use both.
+    for (name, entries) in raw.catalogs {
+        catalogs.entry(name).or_default().extend(ranges(entries));
+    }
+    let directory_specs = git_directory_specs(
+        &raw.workspaces,
+        &entries,
+        &workspace_scopes,
+        &overrides,
+        &catalogs,
+    );
 
-    // First pass: parse (name, version) for each entry. bun.lock keys look
+    // First pass: parse (name, graph key) for each entry. bun.lock keys look
     // like the package name ("foo") for the hoisted version, or a nested
     // path ("parent/foo") when multiple versions exist.
     let mut key_info: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -202,23 +275,34 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             );
             continue;
         }
-        let local_source = local_source
-            .map(|local| rebase_member_tarball(key, local, &raw.workspaces, &workspace_scopes))
-            .map(|local| match directory_specs.get(key) {
-                Some(spec) => with_declared_subpath(local, spec),
-                None => local,
-            });
-        // The ident names only the repository, so a package taken from a
-        // directory inside it is keyed by its source instead. Two directories
-        // of one repository are then two packages, and neither is the root.
-        let pin = match &local_source {
-            Some(local @ LocalSource::Git(git)) if git.subpath.is_some() => {
-                crate::npm::dep_path_tail(&name, &local.dep_path(&name)).to_string()
+        let (version, local_source) = match local_source {
+            Some(local) => {
+                let rebased =
+                    rebase_member_tarball(key, local.clone(), &raw.workspaces, &workspace_scopes);
+                // Two projects can spell two archives alike.
+                let version = if rebased == local {
+                    version
+                } else {
+                    rebased.path_posix()
+                };
+                (version, Some(rebased))
             }
-            _ => version.clone(),
+            None => (version, None),
         };
-        let dep_path = format!("{name}@{pin}");
-        key_info.insert(key.clone(), (name.clone(), pin));
+        // An older Nub wrote only the repository for a package in one of its
+        // directories, and the specifier has the rest.
+        let local_source = match directory_specs.get(key) {
+            Some(spec) => local_source.map(|local| with_declared_subpath(local, spec)),
+            None => local_source,
+        };
+        // A package with files of its own is keyed by its source, as the
+        // resolver keys it. A workspace member keeps bun's spelling: it is
+        // linked where it is, under no key.
+        let dep_path = match &local_source {
+            None | Some(LocalSource::Link(_)) => format!("{name}@{version}"),
+            Some(local) => local.dep_path(&name),
+        };
+        key_info.insert(key.clone(), (name.clone(), dep_path.clone()));
 
         // Skip duplicate entries pointing at the same resolved package.
         if packages.contains_key(&dep_path) {
@@ -308,6 +392,7 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
                 // re-route a scoped/private dep to the default npm
                 // registry on the next resolve. Empty/default → None.
                 tarball_url: entry.registry_url.clone(),
+                bun_git_tag: entry.git_tag.clone(),
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
                 bin: bin_map,
@@ -322,11 +407,10 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
     // "parent/foo/bar" → "parent/bar" → "bar".
     let mut resolved_by_dep_path: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (key, entry) in &entries {
-        let Some((name, version)) = key_info.get(key) else {
+        let Some((_, dep_path)) = key_info.get(key) else {
             continue;
         };
-        let dep_path = format!("{name}@{version}");
-        if resolved_by_dep_path.contains_key(&dep_path) {
+        if resolved_by_dep_path.contains_key(dep_path) {
             continue;
         }
 
@@ -347,11 +431,10 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             if let Some(target_key) = resolve_nested_bun(key, dep_name, |k| {
                 key_info.contains_key(k) || unsupported.contains_key(k)
             }) {
-                if let Some((dname, dver)) = key_info.get(&target_key) {
-                    let target_dep_path = format!("{dname}@{dver}");
+                if let Some((dname, target_dep_path)) = key_info.get(&target_key) {
                     resolved.insert(
                         dep_name.clone(),
-                        crate::npm::dep_path_tail(dname, &target_dep_path).to_string(),
+                        crate::npm::dep_path_tail(dname, target_dep_path).to_string(),
                     );
                 } else if let Some(u) = unsupported.get(&target_key) {
                     // Fatal for a required edge, warn+skip for an optional
@@ -379,16 +462,15 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             }
             if let Some(target_key) = resolve_nested_bun(key, peer, |k| key_info.contains_key(k))
                 && target_key != *key
-                && let Some((pname, pver)) = key_info.get(&target_key)
+                && let Some((pname, target_dep_path)) = key_info.get(&target_key)
             {
-                let target_dep_path = format!("{pname}@{pver}");
                 resolved.insert(
                     peer.clone(),
-                    crate::npm::dep_path_tail(pname, &target_dep_path).to_string(),
+                    crate::npm::dep_path_tail(pname, target_dep_path).to_string(),
                 );
             }
         }
-        resolved_by_dep_path.insert(dep_path, resolved);
+        resolved_by_dep_path.insert(dep_path.clone(), resolved);
     }
     for (dep_path, deps) in resolved_by_dep_path {
         if let Some(pkg) = packages.get_mut(&dep_path) {
@@ -416,15 +498,10 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
 
     // Workspace importers. bun.lock keys workspace paths as `""` for
     // the root and relative paths (`packages/app`, etc.) for each
-    // workspace package. Each importer's direct deps resolve first
-    // to a name-scoped override (`app/foo`) or path-scoped override
-    // (`packages/app/foo`) when one exists, falling back to the
-    // hoisted entry (`foo`). We don't walk intermediate ancestors
-    // like `packages/foo` the way `resolve_nested_bun` does for
-    // package-nesting — workspace path segments are directories, not
-    // package-nesting scopes, so a partial walk could wrongly match a
-    // literal npm package named `packages` that has its own nested
-    // `foo` entry.
+    // workspace package. Each importer's direct deps resolve to the
+    // entry under its own scope (`app/foo`) when one exists, falling
+    // back to the hoisted entry (`foo`). Its path is no scope: an entry
+    // `packages/foo` is nested in the npm package named `packages`.
     let mut importers: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
     let mut workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>> =
         BTreeMap::new();
@@ -434,9 +511,7 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         } else {
             ws_path.clone()
         };
-        let ws_name = (!ws_path.is_empty())
-            .then(|| ws_raw.extra.get("name").and_then(serde_json::Value::as_str))
-            .flatten();
+        let scope = scope_of(&workspace_scopes, ws_path);
         let mut direct: Vec<DirectDep> = Vec::new();
         let push_dep = |name: &str,
                         specifier: &str,
@@ -452,13 +527,14 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             // install's drift check tolerates the absent dep (same as a
             // platform-filtered optional). Inert unless strict — the
             // unsupported map is empty otherwise.
-            if let Some(target_key) = resolve_workspace_dep(ws_path, ws_name, name, |k| {
-                key_info.contains_key(k) || unsupported.contains_key(k)
-            }) {
-                if let Some((dname, dver)) = key_info.get(&target_key) {
+            let target_key = resolve_project_dep(scope, name, |key| {
+                key_info.contains_key(key) || unsupported.contains_key(key)
+            });
+            if let Some(target_key) = target_key {
+                if let Some((dname, dep_path)) = key_info.get(&target_key) {
                     direct.push(DirectDep {
                         name: dname.clone(),
-                        dep_path: format!("{dname}@{dver}"),
+                        dep_path: dep_path.clone(),
                         dep_type,
                         specifier: Some(specifier.to_string()),
                     });
@@ -488,66 +564,33 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
     // fixtures sometimes do).
     importers.entry(".".to_string()).or_default();
 
-    // Translate bun's unnamed `catalog:` / named `catalogs:` blocks
-    // into the shared `LockfileGraph.catalogs` shape — outer key is
-    // the catalog name (`default` for the unnamed one), inner key is
-    // the package name. We don't have a separate resolved version on
-    // bun's side, so the `specifier` and `version` track the same
-    // value (the declared range); refreshing the catalog at resolve
-    // time rewrites `version` to the picked pin.
-    let mut catalogs_map: BTreeMap<String, BTreeMap<String, crate::CatalogEntry>> = BTreeMap::new();
-    if !raw.catalog.is_empty() {
-        let inner = raw
-            .catalog
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    crate::CatalogEntry {
-                        specifier: v.clone(),
-                        version: v.clone(),
-                    },
-                )
-            })
-            .collect();
-        catalogs_map.insert("default".to_string(), inner);
-    }
-    for (catalog_name, entries) in &raw.catalogs {
-        let inner = entries
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    crate::CatalogEntry {
-                        specifier: v.clone(),
-                        version: v.clone(),
-                    },
-                )
-            })
-            .collect();
-        catalogs_map.insert(catalog_name.clone(), inner);
+    for dep in importers.values().flatten() {
+        let catalog = dep.specifier.as_deref();
+        let catalog = catalog.and_then(aube_util::pkg::catalog_name);
+        let entry = catalog.and_then(|name| catalogs.get_mut(name)?.get_mut(&dep.name));
+        if let (Some(entry), Some(package)) = (entry, packages.get(&dep.dep_path))
+            && entry.version == entry.specifier
+        {
+            entry.version = package.version.clone();
+        }
     }
 
     Ok(LockfileGraph {
         importers,
         packages,
         bun_config_version: Some(raw.config_version),
-        overrides: raw.overrides,
+        bun_lockfile_version: Some(raw.lockfile_version),
+        overrides,
         patched_dependencies: raw.patched_dependencies,
         // Preserve bun's insertion order verbatim — dedupe to guard
         // against a hand-authored lockfile with repeats but never
         // reorder, so a re-emit is byte-identical to bun's own output.
-        trusted_dependencies: {
+        trusted_dependencies: raw.trusted_dependencies.map(|mut names| {
             let mut seen = BTreeSet::new();
-            let mut out: Vec<String> = Vec::with_capacity(raw.trusted_dependencies.len());
-            for name in raw.trusted_dependencies {
-                if seen.insert(name.clone()) {
-                    out.push(name);
-                }
-            }
-            out
-        },
-        catalogs: catalogs_map,
+            names.retain(|name| seen.insert(name.clone()));
+            names
+        }),
+        catalogs,
         extra_fields: raw.extra,
         workspace_extra_fields,
         skipped_optional_dependencies: skipped_optional,

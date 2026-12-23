@@ -81,6 +81,7 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         global_pnpmfile: None,
         // `ci` is an install in its own right, not a stage chained after
         // one — it runs the hook itself.
+        picked_versions: Default::default(),
         pre_resolution_hook_already_ran: false,
         root_preinstall_already_ran: false,
         dry_run: false,
@@ -90,12 +91,14 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         network_mode: aube_registry::NetworkMode::Online,
         minimum_release_age_override: None,
         revalidate_release_policy: false,
+        locked_versions_checked: false,
         strict_no_lockfile: true,
         force: false,
         cli_flags,
         env_snapshot: aube_settings::values::capture_env(),
         git_prepare_depth: 0,
         inherited_build_policy: None,
+        source_scripts: None,
         build_policy_override: None,
         workspace_filter: aube_workspace::selector::EffectiveFilter::default(),
         skip_root_lifecycle: false,

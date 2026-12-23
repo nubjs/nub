@@ -9,7 +9,30 @@ use super::url::{
     is_public_npmjs_url, lookup_by_uri_prefix, normalize_registry_url, npmrc_uri_key_parts,
     package_scope, registry_uri_key,
 };
-use super::util::{non_empty, pem_value, proxy_url};
+use super::util::{non_empty, pem_value, proxy_url, read_pem};
+
+/// Whether an `.npmrc` key names a registry or how to authenticate to one:
+/// the keys [`NpmConfig::apply_tagged`] reads that are not engine settings.
+pub fn is_registry_npmrc_key(key: &str) -> bool {
+    key.starts_with('@')
+        || key.starts_with("//")
+        || matches!(
+            key,
+            "registry"
+                | "_auth"
+                | "_authToken"
+                | "_password"
+                | "username"
+                | "email"
+                | "always-auth"
+                | "always_auth"
+                | "ca"
+                | "cafile"
+                | "caFile"
+                | "cert"
+                | "key"
+        )
+}
 
 impl NpmConfig {
     /// Register default scope→registry mappings that aube ships with
@@ -375,7 +398,7 @@ impl NpmConfig {
                 if !source.is_trusted_for_subprocess_settings() {
                     tracing::warn!(
                         code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_PROXY,
-                        "ignoring {key} from untrusted source {source:?}: committed `.npmrc` cannot set registry proxies"
+                        "ignoring {key} from untrusted source {source:?}: a committed file cannot set registry proxies"
                     );
                 } else {
                     match key.as_str() {
@@ -408,7 +431,7 @@ impl NpmConfig {
                     if !b && !source.is_trusted_for_subprocess_settings() {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_STRICT_SSL_DISABLE,
-                            "ignoring strict-ssl=false: {source:?} source is not trusted (committed `.npmrc` cannot disable TLS validation)"
+                            "ignoring strict-ssl=false: {source:?} source is not trusted (a committed file cannot disable TLS validation)"
                         );
                     } else {
                         self.strict_ssl = b;
@@ -555,28 +578,37 @@ impl NpmConfig {
                             );
                             entry.tls.cafile = Some(PathBuf::from(value));
                         }
-                        "cert" => {
-                            let entry = auth_entry_for_uri(
-                                &mut self.auth_by_uri,
-                                &mut self.scoped_auth_by_uri,
-                                &uri_key,
-                                scope,
-                            );
-                            entry.tls.cert = Some(pem_value(value));
-                            if scope.is_none() {
-                                explicit_uri_fields.insert((uri_key, "cert"));
+                        // npm reads only the file spelling, pnpm reads both.
+                        "cert" | "certfile" | "key" | "keyfile" => {
+                            let pem = if suffix.ends_with("file") {
+                                read_pem(&value)
+                            } else {
+                                Some(pem_value(value))
+                            };
+                            // A file that can't be read still overrides: falling
+                            // back would send an identity the config replaced. It
+                            // only clears, since a new empty entry would hide a
+                            // token set on a shorter prefix of this URL.
+                            let entry = match (&pem, scope) {
+                                (Some(_), _) => Some(auth_entry_for_uri(
+                                    &mut self.auth_by_uri,
+                                    &mut self.scoped_auth_by_uri,
+                                    &uri_key,
+                                    scope,
+                                )),
+                                (None, None) => self.auth_by_uri.get_mut(&uri_key),
+                                (None, Some(scope)) => self
+                                    .scoped_auth_by_uri
+                                    .get_mut(&uri_key)
+                                    .and_then(|scopes| scopes.get_mut(&scope.to_lowercase())),
+                            };
+                            let is_cert = suffix.starts_with("cert");
+                            if let Some(AuthConfig { tls, .. }) = entry {
+                                *(if is_cert { &mut tls.cert } else { &mut tls.key }) = pem;
                             }
-                        }
-                        "key" => {
-                            let entry = auth_entry_for_uri(
-                                &mut self.auth_by_uri,
-                                &mut self.scoped_auth_by_uri,
-                                &uri_key,
-                                scope,
-                            );
-                            entry.tls.key = Some(pem_value(value));
                             if scope.is_none() {
-                                explicit_uri_fields.insert((uri_key, "key"));
+                                let field = if is_cert { "cert" } else { "key" };
+                                explicit_uri_fields.insert((uri_key, field));
                             }
                         }
                         "always-auth" | "always_auth" => {
@@ -708,8 +740,11 @@ struct SourceRegistries {
     builtin: String,
     global: String,
     user: String,
+    user_synthetic: String,
     pnpm_auth: String,
     project: String,
+    project_synthetic: String,
+    workspace_yaml: String,
     npmrc_auth_file: String,
     env: String,
 }
@@ -721,8 +756,11 @@ impl Default for SourceRegistries {
             builtin: default(),
             global: default(),
             user: default(),
+            user_synthetic: default(),
             pnpm_auth: default(),
             project: default(),
+            project_synthetic: default(),
+            workspace_yaml: default(),
             npmrc_auth_file: default(),
             env: default(),
         }
@@ -735,8 +773,11 @@ impl SourceRegistries {
             NpmrcSource::Builtin => &self.builtin,
             NpmrcSource::Global => &self.global,
             NpmrcSource::User => &self.user,
+            NpmrcSource::UserSynthetic => &self.user_synthetic,
             NpmrcSource::PnpmAuth => &self.pnpm_auth,
             NpmrcSource::Project => &self.project,
+            NpmrcSource::ProjectSynthetic => &self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &self.npmrc_auth_file
             }
@@ -749,8 +790,11 @@ impl SourceRegistries {
             NpmrcSource::Builtin => &mut self.builtin,
             NpmrcSource::Global => &mut self.global,
             NpmrcSource::User => &mut self.user,
+            NpmrcSource::UserSynthetic => &mut self.user_synthetic,
             NpmrcSource::PnpmAuth => &mut self.pnpm_auth,
             NpmrcSource::Project => &mut self.project,
+            NpmrcSource::ProjectSynthetic => &mut self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &mut self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &mut self.npmrc_auth_file
             }
@@ -763,7 +807,14 @@ fn auth_entry_contains_env_ref(key: &str, value: &str) -> bool {
     auth_suffix(key).is_some_and(|suffix| {
         matches!(
             suffix,
-            "_authToken" | "_auth" | "username" | "_password" | "cert" | "key"
+            "_authToken"
+                | "_auth"
+                | "username"
+                | "_password"
+                | "cert"
+                | "key"
+                | "certfile"
+                | "keyfile"
         ) && (contains_env_ref(key) || contains_env_ref(value))
     })
 }

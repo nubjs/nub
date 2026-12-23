@@ -1,4 +1,5 @@
 use super::bin_linking::{LinkAllBinsInput, ManagedBinLinks, link_all_bins};
+use super::bin_sweep::PriorCommands;
 use super::sweep::invalidate_changed_aube_entries;
 use super::{InstallPhaseTimings, lifecycle::resolve_link_strategy};
 use super::{delta, gvs};
@@ -149,6 +150,52 @@ fn reusable_hoisted_placements(
     aube_linker::ReusableHoisted::new(unchanged, &placements)
 }
 
+/// What an install does with entries of `node_modules` it doesn't place. pnpm
+/// takes out what its last install put there and leaves the rest, such as a
+/// fixture the project has committed. npm and Yarn clear everything, and so does
+/// Bun at times.
+fn unlisted_entries(cwd: &std::path::Path, modules_dir_name: &str) -> aube_linker::Unlisted {
+    let ctx = aube_util::engine_context();
+    if !ctx.read_branded_pnpm_config && !ctx.read_manifest_root_config {
+        return aube_linker::Unlisted::Sweep;
+    }
+    /// What pnpm records about the tree it made.
+    #[derive(Default, serde::Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct ModulesRecord {
+        node_linker: Option<String>,
+        hoisted_locations: Option<std::collections::BTreeMap<String, Vec<std::path::PathBuf>>>,
+    }
+    let modules = cwd.join(modules_dir_name);
+    let pnpm: ModulesRecord = std::fs::read_to_string(modules.join(".modules.yaml"))
+        .ok()
+        .and_then(|text| yaml_serde::from_str(&text).ok())
+        .unwrap_or_default();
+    let placements = crate::state::read_hoisted_placements(cwd, modules_dir_name);
+    // Where a package that another tool hoisted, or Nub before it recorded
+    // where, looks like a directory of the project's own.
+    let hoisted_by_another = [".package-lock.json", ".yarn-integrity", ".yarn-state.yml"]
+        .iter()
+        .any(|record| modules.join(record).exists());
+    let hoisted = pnpm.node_linker.as_deref() == Some("hoisted")
+        || matches!(
+            crate::state::read_state_layout_linker(cwd),
+            Some(crate::state::InstallLayoutMode::Hoisted)
+        );
+    let unrecorded = hoisted && placements.is_none() && pnpm.hoisted_locations.is_none();
+    if hoisted_by_another || unrecorded {
+        return aube_linker::Unlisted::Sweep;
+    }
+    let by_nub = placements.iter().flat_map(|placements| placements.iter());
+    let by_pnpm = pnpm.hoisted_locations.iter().flatten();
+    let placed = by_nub
+        .map(|(_, dir)| dir.to_path_buf())
+        .chain(by_pnpm.flat_map(|(_, dirs)| dirs.iter().map(|dir| cwd.join(dir))))
+        .map(|dir| aube_util::path::normalize_lexical(&dir))
+        .collect();
+    aube_linker::Unlisted::KeepOwn { placed }
+}
+
 pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
     let LinkPhaseInput {
         cwd,
@@ -207,6 +254,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     let virtual_store_only = aube_settings::resolved::virtual_store_only(settings_ctx);
     let node_linker = resolve_node_linker(settings_ctx)?;
     tracing::debug!("node-linker: {:?}", node_linker);
+    let prior_commands = (!virtual_store_only)
+        .then(|| PriorCommands::read(cwd, modules_dir_name, aube_dir, graph_for_link));
     // Per-package disk-materialize: subpath adapters that must be real
     // project-local dirs even under GVS so their realpath stays inside the
     // project (see `Linker::with_disk_materialize`). Empty on standalone aube
@@ -248,7 +297,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             cwd,
             graph_for_link.packages.values(),
         ))
-        .with_disk_materialize(&dm_plan.names);
+        .with_disk_materialize(&dm_plan.names)
+        .with_unlisted(unlisted_entries(cwd, modules_dir_name));
     if shared_store {
         linker = linker
             .with_project_local_dep_paths(gvs::legacy_vite_project_local_closure(graph_for_link));
@@ -370,9 +420,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
                 aube_store::index_content_fingerprint(index),
             );
         }
-        let content_hash_fn =
-            |dep_path: &str| -> Option<String> { content_hashes.get(dep_path).cloned() };
-
         // Reuse the prewarm task's `compute_graph_hashes` output when
         // the link-phase graph matches what the prewarm hashed. The
         // prewarm host-filters its graph clone with the SAME
@@ -401,14 +448,19 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         let graph_hashes = if let Some(arc) = cached_hashes {
             arc.as_ref().clone()
         } else {
-            let engine = node_version.map(aube_lockfile::graph_hash::engine_name_default);
+            let engine = aube_lockfile::graph_hash::engine_name(node_version);
             let allow = |pkg: &aube_lockfile::LockedPackage| {
                 super::build_may_key_engine(build_policy, pkg, default_trust_enabled)
+            };
+            let sources = crate::state::no_integrity_sources(cwd, graph_for_link);
+            let content_hash_fn = |dep_path: &str| -> Option<String> {
+                let known = content_hashes.get(dep_path);
+                known.or_else(|| sources.get(dep_path)).cloned()
             };
             aube_lockfile::graph_hash::compute_graph_hashes_full(
                 graph_for_link,
                 &allow,
-                engine.as_ref(),
+                Some(&engine),
                 &patch_hash_fn,
                 &content_hash_fn,
             )
@@ -587,6 +639,10 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         floor_may_allow_any,
         preserved: None,
     })?;
+    // Before any script runs: one can link a command of its own.
+    if let Some(prior_commands) = prior_commands {
+        prior_commands.remove_unclaimed(&managed_bin_links);
+    }
     tracing::debug!("phase:link_bins {:.1?}", phase_start.elapsed());
     phase_timings.record("link_bins", phase_start.elapsed());
     Ok(LinkPhaseOutput {

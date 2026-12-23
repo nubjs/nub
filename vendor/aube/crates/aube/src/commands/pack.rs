@@ -5,32 +5,41 @@
 //! identical inputs produce byte-identical archives, and the default
 //! output path is `<sanitized-name>-<version>.tgz` in the current directory.
 //!
-//! File selection follows npm's rules in priority order:
-//!   1. `files` field in package.json — each entry is a glob relative to
-//!      the project dir. Everything reachable is included.
-//!   2. Otherwise: walk the project, skip the npm standard-ignore list
-//!      (`.git/`, `node_modules/`, `*.tgz`, CI dotfiles, etc.), and
-//!      respect a root-level `.npmignore` (or `.gitignore` if no
-//!      `.npmignore` exists) with full gitignore semantics — negation
-//!      (`!pattern`), anchoring (`/pattern`), and globs (`*`, `**`,
-//!      `?`, `[abc]`) — via the `ignore` crate.
+//! File selection follows npm's rules. One walk reads the package and one of
+//! two things decides which of its files are packed:
+//!   1. the `files` field in package.json, whose entries are globs from the
+//!      project dir and `!` exclusions ([`FilesEntry`]);
+//!   2. without it, everything but the npm standard-ignore list (`.git/`,
+//!      `node_modules/`, CI dotfiles, etc.).
 //!
-//! In both cases `package.json`, `README*`, `LICENSE*`/`LICENCE*`, and the
-//! `main` entry are always included — matching npm's "always-on" list.
+//! A directory's `.npmignore`, or its `.gitignore` when it has none, applies
+//! to what is under it ([`ignore_rules`]). The project dir's own is not read
+//! when there is a `files` field.
+//!
+//! In both cases `package.json`, `README*`, `LICENSE*`/`LICENCE*`, `COPYING*`
+//! and the `main` entry are always included — matching npm's "always-on" list.
 //! `CHANGELOG*` is intentionally excluded (npm dropped it in
 //! npm/npm-packlist#61): changelogs grow forever and few consumers read
 //! them out of `node_modules`. Users who want it shipped can list it in
 //! the `files` field.
+//!
+//! The packages that `bundleDependencies` names are packed too, under the
+//! tarball's `node_modules` ([`bundle`]).
 
+mod bundle;
+mod glob;
+mod ignore_rules;
+
+use self::bundle::BundledPackage;
+use self::glob::Glob;
+use self::ignore_rules::IgnoreRules;
 use super::LifecycleScripts;
 use aube_manifest::PackageJson;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use ignore::WalkBuilder;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use miette::{Context, IntoDiagnostic, miette};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -72,20 +81,20 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
 
     let scripts = LifecycleScripts::for_cwd(&project_root, args.ignore_scripts);
     run_pack_lifecycle_pre(scripts, &project_root).await?;
-    let archive = build_pack_archive(&project_root)?;
+    let packed_dir = packed_dir(&project_root)?;
+    let archive = build_pack_archive(&packed_dir)?;
     run_pack_lifecycle_post(scripts, &project_root).await?;
 
-    let dest_dir = args
-        .pack_destination
-        .as_deref()
-        .map(|p| {
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                invocation_cwd.join(p)
-            }
-        })
-        .unwrap_or_else(|| invocation_cwd.clone());
+    // pnpm puts the tarball of a published directory into that directory.
+    let base = if packed_dir == project_root {
+        &invocation_cwd
+    } else {
+        &packed_dir
+    };
+    let dest_dir = match &args.pack_destination {
+        Some(destination) => base.join(destination),
+        None => base.clone(),
+    };
     let dest_path = dest_dir.join(&archive.filename);
 
     if !args.dry_run {
@@ -165,6 +174,19 @@ pub(crate) async fn run_pack_lifecycle_post(
     Ok(())
 }
 
+/// The directory that the project at `project_dir` is packed from, which has the
+/// `package.json` that is published. In a pnpm project it can be another than the
+/// project's own, whose scripts build it.
+pub(crate) fn packed_dir(project_dir: &Path) -> miette::Result<PathBuf> {
+    let manifest = read_root_manifest(project_dir)?;
+    Ok(match manifest.publish_directory() {
+        Some(directory) if aube_util::engine_context().read_branded_pnpm_config => {
+            aube_util::path::normalize_lexical(&project_dir.join(directory))
+        }
+        _ => project_dir.to_path_buf(),
+    })
+}
+
 /// Read and parse the root `package.json`. Shared helper so the
 /// lifecycle paths (pack/publish/version) all surface the same error
 /// context when the manifest is missing or malformed.
@@ -205,6 +227,18 @@ pub(crate) fn tarball_filename(name: &str, version: &str) -> String {
     format!("{sanitized}-{version}.tgz")
 }
 
+/// What a package's files are chosen for.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Purpose {
+    /// A tarball for others. Nub leaves some files out that npm would pack:
+    /// [`is_left_out`] and [`IgnoreRules::leaves_out_directory_of`].
+    Publish,
+    /// A dependency from a directory or a git repository, or an installed one
+    /// that is bundled. What it needs can have any name, so npm's rules alone
+    /// decide.
+    Install,
+}
+
 #[derive(Debug)]
 struct PackedFile {
     /// Absolute path on disk.
@@ -214,7 +248,7 @@ struct PackedFile {
     rel: String,
     /// File size captured while collecting the packlist.
     size: u64,
-    /// Optional in-memory content used when publish normalizes package.json.
+    /// Optional in-memory content of a package.json that is exported.
     data_override: Option<Vec<u8>>,
 }
 
@@ -241,7 +275,8 @@ pub(crate) struct BuiltArchive {
 /// outside its workspace; `aube pack` uses [`build_pack_archive`].
 pub(crate) fn build_archive(project_dir: &Path) -> miette::Result<BuiltArchive> {
     let package_json = rewritten_package_json(project_dir, rewrite_catalog_dependencies)?;
-    build_archive_with_package_json(project_dir, package_json.map(|(bytes, _)| bytes))
+    let package_json = package_json.map(|(bytes, _)| bytes);
+    build_archive_with_package_json(project_dir, package_json, Purpose::Install)
 }
 
 /// Build the `aube pack` tarball: the packed `package.json` is the same
@@ -252,9 +287,9 @@ pub(crate) fn build_pack_archive(project_dir: &Path) -> miette::Result<BuiltArch
     let package_json =
         rewritten_package_json(project_dir, super::exportable_manifest::export_manifest)?;
     let Some((bytes, manifest_json)) = package_json else {
-        return build_archive_with_package_json(project_dir, None);
+        return build_archive_with_package_json(project_dir, None, Purpose::Publish);
     };
-    let mut archive = build_archive_with_package_json(project_dir, Some(bytes))?;
+    let mut archive = build_archive_with_package_json(project_dir, Some(bytes), Purpose::Publish)?;
     if let Some(name) = manifest_json.get("name").and_then(|v| v.as_str())
         && name != archive.name
     {
@@ -391,6 +426,7 @@ pub(crate) fn rewrite_catalog_dependencies(
 pub(crate) fn build_archive_with_package_json(
     project_dir: &Path,
     package_json: Option<Vec<u8>>,
+    purpose: Purpose,
 ) -> miette::Result<BuiltArchive> {
     let manifest = match &package_json {
         Some(bytes) => PackageJson::from_slice(bytes)
@@ -411,12 +447,28 @@ pub(crate) fn build_archive_with_package_json(
         .ok_or_else(|| miette!("pack: package.json has no `version` field"))?
         .to_string();
 
-    let mut files = collect_files(project_dir, &manifest)?;
-    if let Some(package_json) = package_json
-        && let Some(file) = files.iter_mut().find(|f| f.rel == "package.json")
-    {
-        file.size = package_json.len() as u64;
-        file.data_override = Some(package_json);
+    let mut bundled = bundle::bundled_packages(project_dir, &manifest, purpose)?;
+    let mut exported: BTreeMap<String, Vec<u8>> = bundled
+        .iter_mut()
+        .filter_map(|p| Some((format!("{}/package.json", p.rel), p.package_json.take()?)))
+        .chain(package_json.map(|bytes| ("package.json".to_string(), bytes)))
+        .collect();
+    let mut files = Vec::new();
+    for (rel, abs) in collect_files(project_dir, &manifest, purpose, &bundled)? {
+        let data_override = exported.remove(&rel);
+        let size = match &data_override {
+            Some(data) => data.len() as u64,
+            None => std::fs::metadata(&abs)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("pack: stat {}", abs.display()))?
+                .len(),
+        };
+        files.push(PackedFile {
+            abs,
+            rel,
+            size,
+            data_override,
+        });
     }
     let filename = tarball_filename(&name, &version);
     let unpacked_size = files.iter().map(|f| f.size).sum();
@@ -435,7 +487,7 @@ pub(crate) fn build_archive_with_package_json(
 }
 
 /// Public-to-crate wrapper around `collect_files` that returns the
-/// selected `(abs, forward-slash rel)` entries. Used by the injected
+/// `(abs, forward-slash rel)` entries to install. Used by the injected
 /// workspace dep materializer (`commands::inject`) so a packed snapshot
 /// of a workspace package can be copied into `.aube/` without
 /// round-tripping through an actual tarball.
@@ -443,77 +495,95 @@ pub(crate) fn collect_package_files(
     project_dir: &Path,
     manifest: &PackageJson,
 ) -> miette::Result<Vec<(PathBuf, String)>> {
-    let files = collect_files(project_dir, manifest)?;
-    Ok(files.into_iter().map(|f| (f.abs, f.rel)).collect())
+    let bundled = bundle::bundled_packages(project_dir, manifest, Purpose::Install)?;
+    let files = collect_files(project_dir, manifest, Purpose::Install, &bundled)?;
+    Ok(files.into_iter().map(|(rel, abs)| (abs, rel)).collect())
 }
 
-fn collect_files(project_dir: &Path, manifest: &PackageJson) -> miette::Result<Vec<PackedFile>> {
-    let mut keep: BTreeSet<String> = BTreeSet::new();
+/// The files to pack, by their path in the package with forward slashes.
+fn collect_files(
+    project_dir: &Path,
+    manifest: &PackageJson,
+    purpose: Purpose,
+    bundled: &[BundledPackage],
+) -> miette::Result<BTreeMap<String, PathBuf>> {
+    let own = own_files(project_dir, manifest, purpose)?.into_iter();
+    let mut files: BTreeMap<_, _> = own
+        .map(|rel| (rel.clone(), project_dir.join(rel)))
+        .collect();
+    let bundled = files_of(bundled)?.into_iter();
+    files.extend(bundled.map(|(abs, rel)| (rel, abs)));
+    Ok(files)
+}
 
-    if let Some(files_field) = manifest.extra.get("files")
-        && let Some(arr) = files_field.as_array()
-    {
-        for entry in arr {
-            let Some(pattern) = entry.as_str() else {
-                continue;
-            };
-            expand_files_glob(project_dir, pattern, &mut keep)?;
-        }
-    } else {
-        walk_with_ignores(project_dir, &mut keep)?;
+/// The files to install of the packages that a package bundles, by their path
+/// in it. Whatever reads a package directory without choosing its files skips
+/// `node_modules`, and has to add these.
+pub(crate) fn bundled_files(
+    project_dir: &Path,
+    manifest: &PackageJson,
+) -> miette::Result<Vec<(PathBuf, String)>> {
+    files_of(&bundle::bundled_packages(
+        project_dir,
+        manifest,
+        Purpose::Install,
+    )?)
+}
+
+fn files_of(bundled: &[BundledPackage]) -> miette::Result<Vec<(PathBuf, String)>> {
+    let mut files = Vec::new();
+    for package in bundled {
+        let own = own_files(&package.dir, &package.manifest, package.purpose)?.into_iter();
+        files.extend(own.map(|rel| (package.dir.join(&rel), format!("{}/{rel}", package.rel))));
     }
+    Ok(files)
+}
+
+/// The manifest of a package directory, which a `file:` dependency may lack.
+pub(crate) fn manifest_or_default(dir: &Path) -> miette::Result<PackageJson> {
+    let path = dir.join("package.json");
+    if !path.is_file() {
+        return Ok(PackageJson::default());
+    }
+    PackageJson::from_path(&path).map_err(miette::Report::new)
+}
+
+/// The files of one package, without those of the packages it bundles.
+fn own_files(
+    project_dir: &Path,
+    manifest: &PackageJson,
+    purpose: Purpose,
+) -> miette::Result<BTreeSet<String>> {
+    let mut keep = match manifest.extra.get("files").and_then(|f| f.as_array()) {
+        Some(entries) => files_field_selection(project_dir, entries, purpose)?,
+        None => Walk::run(project_dir, None, purpose)?,
+    };
 
     // Always-on entries: npm/pnpm include these regardless of `files`
     // or ignore rules. Skip silently when missing.
     for always in always_included_files(project_dir, manifest) {
         if project_dir.join(&always).is_file() {
-            keep.insert(always);
+            keep.extend(contained_rel(project_dir, Path::new(&always)));
         }
     }
-
-    // `package.json` is mandatory.
-    if !keep.contains("package.json") && project_dir.join("package.json").is_file() {
-        keep.insert("package.json".to_string());
-    }
-
-    // One containment gate for every source above: `files` globs, the
-    // walker, and the forced entries (README/LICENSE, `main`, `browser`,
-    // `bin`), whose paths come straight from the manifest.
-    let root = project_dir
-        .canonicalize()
-        .into_diagnostic()
-        .wrap_err_with(|| format!("pack: resolve {}", project_dir.display()))?;
-    let keep: BTreeSet<String> = keep
-        .iter()
-        .filter_map(|rel| contained_rel(project_dir, &root, Path::new(rel)))
-        .collect();
-
-    let mut out: Vec<PackedFile> = Vec::with_capacity(keep.len());
-    for rel in keep {
-        let abs = project_dir.join(&rel);
-        let size = std::fs::metadata(&abs)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("pack: stat {}", abs.display()))?
-            .len();
-        out.push(PackedFile {
-            abs,
-            rel,
-            size,
-            data_override: None,
-        });
-    }
-    out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(out)
+    Ok(keep)
 }
 
-/// The forward-slash, package-relative form of `rel` when it may be packed:
-/// still inside the package after `.` / `..` are resolved lexically, and
-/// still inside it once symlinks are followed (`root` is the canonical
-/// package directory). `None` for an absolute path, a `..` escape, or a
-/// symlink out of the package — the paths npm-packlist, and so pnpm, skips
-/// without a warning. Packing one would put a file from outside the package
-/// into the published tarball.
-fn contained_rel(project_dir: &Path, root: &Path, rel: &Path) -> Option<String> {
+fn canonical_root(project_dir: &Path) -> miette::Result<PathBuf> {
+    project_dir
+        .canonicalize()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("pack: resolve {}", project_dir.display()))
+}
+
+/// The forward-slash, package-relative form of `rel`, a path from the
+/// manifest, when it may be packed: still inside the package after `.` / `..`
+/// are resolved lexically, and still inside it once symlinks are followed.
+/// `None` for an absolute path, a `..` escape, or a symlink out of the
+/// package, the paths npm-packlist, and so pnpm, skips without a warning.
+/// Packing one would put a file from outside the package into the published
+/// tarball. [`Walk`] keeps to the package by itself.
+fn contained_rel(project_dir: &Path, rel: &Path) -> Option<String> {
     use std::path::Component;
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -531,193 +601,277 @@ fn contained_rel(project_dir: &Path, root: &Path, rel: &Path) -> Option<String> 
         return None;
     }
     let resolved = project_dir.join(&rel).canonicalize().ok()?;
+    let root = project_dir.canonicalize().ok()?;
     resolved.starts_with(root).then(|| normalize_rel(&rel))
 }
 
-/// Expand a glob from the `files` field, rooted at `project_dir`. If the
-/// pattern matches a directory, every non-ignored file underneath is added.
-fn expand_files_glob(
+/// The files the `files` field selects, by the rules npm and pnpm share.
+fn files_field_selection(
     project_dir: &Path,
-    pattern: &str,
-    keep: &mut BTreeSet<String>,
-) -> miette::Result<()> {
-    let full_pattern = project_dir.join(pattern);
-    let matches = glob::glob(&full_pattern.to_string_lossy())
-        .map_err(|e| miette!("pack: invalid files glob {pattern:?}: {e}"))?;
-    for entry in matches {
-        let path = entry.map_err(|e| miette!("pack: glob walk failed: {e}"))?;
-        let Ok(rel) = path.strip_prefix(project_dir) else {
-            continue;
-        };
-        if path.is_dir() {
-            // Don't walk a directory symlinked out of the package; its
-            // files would all fail the containment gate anyway.
-            if !path
-                .canonicalize()
-                .ok()
-                .zip(project_dir.canonicalize().ok())
-                .is_some_and(|(dir, root)| dir.starts_with(root))
-            {
-                continue;
-            }
-            let mut sub: BTreeSet<String> = BTreeSet::new();
-            walk_subdir(project_dir, &path, &mut sub)?;
-            keep.extend(sub);
-        } else if path.is_file() {
-            keep.insert(normalize_rel(rel));
+    entries: &[serde_json::Value],
+    purpose: Purpose,
+) -> miette::Result<BTreeSet<String>> {
+    let mut patterns = Vec::new();
+    let mut named_files = Vec::new();
+    let entries = entries.iter().filter_map(|entry| entry.as_str());
+    for entry in entries.filter_map(FilesEntry::parse) {
+        if !entry.only_contents && project_dir.join(&entry.path).is_file() {
+            named_files.push(entry);
+        } else {
+            patterns.push(entry);
         }
     }
-    Ok(())
+
+    let candidates = Walk::run(project_dir, Some(&patterns), purpose)?;
+    let mut keep: BTreeSet<String> = BTreeSet::new();
+    // The last entry that matches a file decides, except that npm gives an
+    // entry naming one file priority over directories and globs.
+    for entry in patterns {
+        if entry.exclude {
+            keep.retain(|rel| entry.names_below(rel).is_none());
+            continue;
+        }
+        for rel in &candidates {
+            let Some(below) = entry.names_below(rel) else {
+                continue;
+            };
+            // An entry for the project dir itself stands for the names a
+            // package without a `files` field would publish from it.
+            let left_out = purpose == Purpose::Publish
+                && (below.split('/').any(is_env_or_key)
+                    || entry.path.is_empty()
+                        && rel.split('/').next().is_some_and(|name| {
+                            is_left_out(name, purpose) || ignore_rules::is_left_out_by_default(name)
+                        }));
+            if !left_out {
+                keep.insert(rel.clone());
+            }
+        }
+    }
+    for entry in named_files {
+        if entry.exclude {
+            keep.retain(|rel| entry.names_below(rel).is_none());
+        } else if !is_never_packed(&entry.path) {
+            keep.extend(contained_rel(project_dir, Path::new(&entry.path)));
+        }
+    }
+    Ok(keep)
 }
 
-/// Recursive walk of `dir` collecting relative paths, respecting the
-/// standard npm ignore list. Used both for the no-`files` default and
-/// when a `files` entry points to a directory.
-fn walk_subdir(project_dir: &Path, dir: &Path, out: &mut BTreeSet<String>) -> miette::Result<()> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let entries = match std::fs::read_dir(&current) {
-            Ok(it) => it,
-            Err(e) => {
-                return Err(miette!("pack: read_dir({}) failed: {e}", current.display()));
+/// One entry of the `files` field.
+struct FilesEntry {
+    /// `!entry` leaves out what it matches. Two of them cancel each other out.
+    exclude: bool,
+    /// The entry relative to the project dir, without `.`, `..` or a leading,
+    /// trailing or doubled slash. Empty for the project dir itself.
+    path: String,
+    glob: Glob,
+    /// `dir/**` stands for everything in `dir`, not for a file with that name.
+    only_contents: bool,
+}
+
+impl FilesEntry {
+    /// `None` for an entry that leads out of the package.
+    fn parse(entry: &str) -> Option<Self> {
+        let pattern = entry.trim_start_matches('!');
+        let exclude = (entry.len() - pattern.len()) % 2 == 1;
+        let mut parts = Vec::new();
+        for part in pattern.split(std::path::is_separator) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                _ => parts.push(part),
             }
+        }
+        let only_contents = parts.last() == Some(&"**");
+        while parts.last() == Some(&"**") {
+            parts.pop();
+        }
+        let path = parts.join("/");
+        // As in an ignore file, an exclusion without a slash applies at any
+        // depth. A selection never does: `*.js` is the project dir's own.
+        let anchored = pattern
+            .trim_end_matches(std::path::is_separator)
+            .contains(std::path::is_separator);
+        let glob = if exclude && !anchored && !path.is_empty() {
+            format!("**/{path}")
+        } else {
+            path.clone()
         };
+        Some(Self {
+            exclude,
+            path,
+            glob: Glob::new(&glob),
+            only_contents,
+        })
+    }
+
+    /// When this entry matches the file `rel` or a directory it is in, the
+    /// rest of its path below that. Empty when it matches the file itself.
+    fn names_below<'a>(&self, rel: &'a str) -> Option<&'a str> {
+        let mut matched = rel;
+        while !self.glob.is_match(matched) || self.only_contents && matched == rel {
+            if matched.is_empty() {
+                return None;
+            }
+            matched = matched.rsplit_once('/').map_or("", |(dir, _)| dir);
+        }
+        Some(rel[matched.len()..].trim_start_matches('/'))
+    }
+}
+
+/// Reads the package's files, minus what its ignore files leave out.
+struct Walk<'a> {
+    /// The project dir with symlinks resolved.
+    root: PathBuf,
+    /// The entries of the `files` field, which say where to look and replace
+    /// both the rules for the project dir itself and [`is_left_out`].
+    entries: Option<&'a [FilesEntry]>,
+    purpose: Purpose,
+    ignores: IgnoreRules,
+    out: BTreeSet<String>,
+}
+
+impl<'a> Walk<'a> {
+    fn run(
+        project_dir: &Path,
+        entries: Option<&'a [FilesEntry]>,
+        purpose: Purpose,
+    ) -> miette::Result<BTreeSet<String>> {
+        let mut walk = Self {
+            root: canonical_root(project_dir)?,
+            entries,
+            purpose,
+            ignores: IgnoreRules::default(),
+            out: BTreeSet::new(),
+        };
+        if entries.is_none() {
+            walk.ignores.enter(project_dir, "");
+        }
+        walk.read(project_dir, "")?;
+        Ok(walk.out)
+    }
+
+    fn read(&mut self, dir: &Path, rel_dir: &str) -> miette::Result<()> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| miette!("pack: read_dir({}) failed: {e}", dir.display()))?;
         for entry in entries {
             let entry = entry
                 .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read {}", current.display()))?;
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if is_npm_ignored(&name) {
+                .wrap_err_with(|| format!("failed to read {}", dir.display()))?;
+            // The rest goes by paths as strings, which this name can't be in.
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if is_never_packed(&rel) || (self.entries.is_none() && is_left_out(&name, self.purpose))
+            {
                 continue;
             }
-            // `file_type()` doesn't follow symlinks, so symlinked
-            // directories are treated as leaves — avoids infinite loops
-            // on circular links like `src/self -> src/`.
-            let ft = entry
+            let path = entry.path();
+            let file_type = entry
                 .file_type()
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
-            if ft.is_dir() {
-                stack.push(path);
-            } else if ft.is_file()
-                && let Ok(rel) = path.strip_prefix(project_dir)
+            // A symlink that leads out of the package is skipped, whether to a
+            // file or to a directory, which can be the whole disk. Any other
+            // symlinked file stands for the one it points to. As in pnpm, an
+            // install gets all of them. A published package only gets those
+            // that an entry matches itself.
+            let is_symlink = file_type.is_symlink();
+            if file_type.is_dir() || is_symlink && path.is_dir() {
+                if !self.reaches(&rel, is_symlink)
+                    || !self.ignores.leads_into(&rel)
+                    || is_symlink && !self.is_inside(&path)
+                {
+                    continue;
+                }
+                self.ignores.enter(&path, &rel);
+                self.read(&path, &rel)?;
+                self.ignores.leave();
+            } else if (file_type.is_file()
+                || is_symlink
+                    && (self.purpose == Purpose::Install || self.matches(&rel))
+                    && self.is_inside(&path)
+                    && path.is_file())
+                && self.ignores.keeps_file(&rel)
+                && (self.purpose == Purpose::Install || !self.ignores.leaves_out_directory_of(&rel))
             {
-                out.insert(normalize_rel(rel));
+                self.out.insert(rel);
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    fn reaches(&self, rel: &str, is_symlink: bool) -> bool {
+        match self.entries {
+            None => !is_symlink,
+            Some(entries) => entries
+                .iter()
+                .any(|entry| !entry.exclude && entry.glob.reaches(rel, is_symlink)),
+        }
+    }
+
+    fn matches(&self, rel: &str) -> bool {
+        self.entries
+            .into_iter()
+            .flatten()
+            .any(|entry| !entry.exclude && entry.names_below(rel) == Some(""))
+    }
+
+    fn is_inside(&self, path: &Path) -> bool {
+        path.canonicalize()
+            .is_ok_and(|resolved| resolved.starts_with(&self.root))
+    }
 }
 
-/// Top-level walker used when `files` is absent. Combines the secret/junk
-/// blocklist (`is_npm_ignored`) and the root-level `.npmignore` /
-/// `.gitignore` matcher into one `filter_entry` so `WalkBuilder` prunes
-/// fully-ignored subtrees during traversal — a checked-in `dist/` with
-/// thousands of files is skipped without stat'ing them.
-///
-/// `WalkBuilder::add_ignore` is intentionally NOT used: it builds an
-/// internal matcher with an empty root, which mishandles anchored
-/// (`/dist/`) and prefix-pathed (`build/*.js`) patterns. Driving our own
-/// `Gitignore` rooted at `project_dir` keeps full gitignore semantics.
-fn walk_with_ignores(project_dir: &Path, out: &mut BTreeSet<String>) -> miette::Result<()> {
-    let matcher = build_root_ignore(project_dir);
-    let mut builder = WalkBuilder::new(project_dir);
-    // Disable every ambient source (parent .gitignore, global excludes,
-    // hidden-file skipping). npm includes dotfiles by default; the
-    // secret/junk blocklist below is the actual gatekeeper for those.
-    builder
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .ignore(false)
-        .parents(false)
-        .require_git(false)
-        .follow_links(false);
-
-    builder.filter_entry(move |entry| {
-        // Don't filter the project root itself — its file_name is the
-        // user's CWD basename and could spuriously match the blocklist
-        // (e.g. a project literally named `node_modules`).
-        if entry.depth() == 0 {
-            return true;
-        }
-        if is_npm_ignored(&entry.file_name().to_string_lossy()) {
-            return false;
-        }
-        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-        !matcher.matched(entry.path(), is_dir).is_ignore()
-    });
-
-    for result in builder.build() {
-        let entry = result.map_err(|e| miette!("pack: walk failed: {e}"))?;
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(project_dir) else {
-            continue;
-        };
-        out.insert(normalize_rel(rel));
-    }
-    Ok(())
+/// What npm leaves out even when `files` names it.
+fn is_never_packed(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or(rel);
+    first == "node_modules"
+        || is_lockfile(first)
+        || rel.split('/').any(|name| matches!(name, ".git" | ".npmrc"))
 }
 
-/// Build a gitignore matcher rooted at `project_dir` from `.npmignore`
-/// (preferred) or `.gitignore`. Returns an empty matcher when neither
-/// file exists or the chosen file fails to parse.
-fn build_root_ignore(project_dir: &Path) -> Gitignore {
-    let npmignore = project_dir.join(".npmignore");
-    let chosen = if npmignore.is_file() {
-        Some(npmignore)
-    } else {
-        let gitignore = project_dir.join(".gitignore");
-        gitignore.is_file().then_some(gitignore)
-    };
-    let mut builder = GitignoreBuilder::new(project_dir);
-    if let Some(path) = chosen
-        && let Some(err) = builder.add(&path)
-    {
-        // npm/pnpm tolerate malformed lines silently; do the same.
-        tracing::debug!("pack: {} parse error: {err}", path.display());
-    }
-    builder.build().unwrap_or_else(|err| {
-        tracing::debug!("pack: ignore matcher build failed: {err}");
-        Gitignore::empty()
-    })
+fn is_lockfile(name: &str) -> bool {
+    let embedder = aube_util::embedder();
+    name == embedder.lockfile_basename
+        || embedder.lockfile_legacy_basenames.contains(&name)
+        || matches!(
+            name,
+            "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "bun.lock" | "bun.lockb"
+        )
 }
 
-fn is_npm_ignored(name: &str) -> bool {
-    // Secret-file blocklist. User runs `aube publish` in a dir with
-    // `.env`, SSH keys, AWS creds. No `files` allowlist, no
-    // `.npmignore`. Without this list, those files ship to the
-    // registry. Real footgun, real incidents, npm/pnpm both ship a
-    // similar list. Users can still override via `files` field if
-    // they really want to publish one of these (nobody should).
-    if name == aube_util::embedder().lockfile_basename
-        || aube_util::embedder()
-            .lockfile_legacy_basenames
-            .contains(&name)
-    {
-        return true;
-    }
-    if matches!(
+/// What a package without a `files` field leaves out at any depth, besides
+/// npm's own list.
+fn is_left_out(name: &str, purpose: Purpose) -> bool {
+    name == "node_modules"
+        || purpose == Purpose::Publish
+            && (is_lockfile(name) || name.ends_with(".tgz") || is_env_or_key(name))
+}
+
+/// What an `.env` file is called that shows which variables to set, last in its
+/// name: `.env.example`, `.env.local.example`.
+const ENV_EXAMPLES: [&str; 9] = [
+    "default", "defaults", "dist", "example", "sample", "schema", "template", "tmpl", "tpl",
+];
+
+/// `.env` files and keys, which npm and pnpm pack. Nub leaves them out of a
+/// directory it is told to publish, and packs one that an entry matches itself.
+/// [`ENV_EXAMPLES`] are packed: they are written to be shared, and a template
+/// package that lost its own would be broken without a message.
+fn is_env_or_key(name: &str) -> bool {
+    let last_part = name.rsplit('.').next().unwrap_or(name);
+    matches!(
         name,
-        ".git"
-            | ".svn"
-            | ".hg"
-            | "CVS"
-            | ".DS_Store"
-            | "node_modules"
-            | "npm-debug.log"
-            | ".npmrc"
-            | ".npmignore"
-            | ".gitignore"
-            | "package-lock.json"
-            | "yarn.lock"
-            | "pnpm-lock.yaml"
-            | "bun.lock"
-            | ".env"
+        ".env"
             | ".envrc"
             | ".ssh"
             | ".aws"
@@ -726,42 +880,26 @@ fn is_npm_ignored(name: &str) -> bool {
             | "id_dsa"
             | "id_ecdsa"
             | "id_ed25519"
-    ) {
-        return true;
-    }
-    if name.ends_with(".tgz") || name.ends_with(".swp") {
-        return true;
-    }
-    // `.env.local`, `.env.production`, etc.
-    if name.starts_with(".env.") {
-        return true;
-    }
-    // Private keys / certs users routinely keep alongside source.
-    if name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".p12") {
-        return true;
-    }
-    false
+    ) || name.starts_with(".env.") && !ENV_EXAMPLES.contains(&last_part)
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
 }
 
 fn always_included_files(project_dir: &Path, manifest: &PackageJson) -> Vec<String> {
     let mut out = vec!["package.json".to_string()];
 
-    // README, LICENSE, LICENCE — any extension. CHANGELOG is intentionally
-    // omitted to match npm's behavior (npm/npm-packlist#61).
+    // CHANGELOG is intentionally omitted to match npm's behavior
+    // (npm/npm-packlist#61).
     let Ok(entries) = std::fs::read_dir(project_dir) else {
         return out;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let upper = name.to_uppercase();
-        let stem = upper
-            .rsplit_once('.')
-            .map(|(s, _)| s.to_string())
-            .unwrap_or(upper);
-        if matches!(stem.as_str(), "README" | "LICENSE" | "LICENCE") {
-            out.push(name);
-        }
-    }
+    let names = entries.flatten().map(|entry| entry.file_name());
+    out.extend(
+        names
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| ignore_rules::is_always_packed(name)),
+    );
 
     // npm-packlist's required entries: `main`, a string `browser`, and every
     // `bin` target. Strip any leading `./` so the path matches the walker's
@@ -862,17 +1000,21 @@ mod tests {
     use super::*;
 
     fn archived_package_json_bytes(archive: &BuiltArchive) -> Vec<u8> {
+        archived_bytes(archive, "package.json")
+    }
+
+    fn archived_bytes(archive: &BuiltArchive, rel: &str) -> Vec<u8> {
         let gz = flate2::read::GzDecoder::new(archive.tarball.as_slice());
         let mut tar = tar::Archive::new(gz);
         for entry in tar.entries().unwrap() {
             let mut entry = entry.unwrap();
-            if entry.path().unwrap() == Path::new("package/package.json") {
+            if entry.path().unwrap() == Path::new("package").join(rel) {
                 let mut contents = Vec::new();
                 std::io::Read::read_to_end(&mut entry, &mut contents).unwrap();
                 return contents;
             }
         }
-        panic!("package.json missing from archive");
+        panic!("{rel} missing from archive");
     }
 
     fn archived_package_json(archive: &BuiltArchive) -> serde_json::Value {
@@ -893,13 +1035,39 @@ mod tests {
     }
 
     #[test]
-    fn ignores_standard_dotfiles_and_lockfiles() {
-        assert!(is_npm_ignored("node_modules"));
-        assert!(is_npm_ignored(".git"));
-        assert!(is_npm_ignored("pnpm-lock.yaml"));
-        assert!(is_npm_ignored("aube-lock.yaml"));
-        assert!(is_npm_ignored("some-package-1.0.0.tgz"));
-        assert!(!is_npm_ignored("src"));
+    fn only_a_published_package_loses_nested_lockfiles_archives_and_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = [
+            ".env.example",
+            ".env.local.sample",
+            "COPYING",
+            "README.md",
+            "README.pt-BR.md",
+            "certs/ca.pem",
+            "template/.env",
+            "template/.env.example.local",
+            "template/.env.production",
+            "template/aube-lock.yaml",
+            "template/files.tgz",
+        ];
+        write_tree(dir.path(), &kept);
+        write_tree(
+            dir.path(),
+            &[
+                ".DS_Store",
+                "aube-lock.yaml",
+                "lib/.git/config",
+                "lib/a.js.orig",
+                "lib/node_modules/dep/index.js",
+            ],
+        );
+        let files = |purpose| {
+            let files = collect_files(dir.path(), &PackageJson::default(), purpose, &[]).unwrap();
+            Vec::from_iter(files.into_keys())
+        };
+
+        assert_eq!(files(Purpose::Publish), kept[..5]);
+        assert_eq!(files(Purpose::Install), kept);
     }
 
     #[test]
@@ -967,6 +1135,67 @@ mod tests {
         assert_eq!(archive.filename, "acme-app-1.0.0.tgz");
     }
 
+    /// `config` has no version, so `ui` itself could not be published with its
+    /// `devDependencies`.
+    #[test]
+    fn a_bundled_workspace_member_has_the_manifest_it_would_be_published_with() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, contents) in [
+            (
+                "pnpm-workspace.yaml",
+                "packages:\n  - packages/*\ncatalog:\n  is-number: ^7.0.0\n",
+            ),
+            (
+                "packages/app/package.json",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"ui":"workspace:*"},"bundleDependencies":["ui"]}"#,
+            ),
+            (
+                "packages/ui/package.json",
+                r#"{"name":"ui","version":"1.2.0","main":"src/index.ts","files":["*.md"],"dependencies":{"leaf":"workspace:^","is-number":"catalog:"},"devDependencies":{"config":"workspace:*"},"publishConfig":{"main":"dist/index.js"}}"#,
+            ),
+            ("packages/ui/src/index.ts", ""),
+            ("packages/ui/dist/index.js", ""),
+            (
+                "packages/leaf/package.json",
+                r#"{"name":"leaf","version":"3.1.0"}"#,
+            ),
+            ("packages/config/package.json", r#"{"name":"config"}"#),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let app = dir.path().join("packages/app");
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        aube_linker::create_dir_link(
+            &dir.path().join("packages/ui"),
+            &app.join("node_modules/ui"),
+        )
+        .unwrap();
+
+        let archive = build_pack_archive(&app).unwrap();
+        let ui = archived_bytes(&archive, "node_modules/ui/package.json");
+
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ui).unwrap(),
+            serde_json::json!({
+                "name": "ui",
+                "version": "1.2.0",
+                "main": "dist/index.js",
+                "files": ["*.md"],
+                "dependencies": { "leaf": "^3.1.0", "is-number": "^7.0.0" },
+            })
+        );
+        assert_eq!(
+            archive.files,
+            [
+                "node_modules/ui/dist/index.js",
+                "node_modules/ui/package.json",
+                "package.json"
+            ]
+        );
+    }
+
     #[test]
     fn pack_selects_files_by_the_published_manifest() {
         let dir = tempfile::tempdir().unwrap();
@@ -992,6 +1221,242 @@ mod tests {
             archive.files,
             ["README.md", "bin/pub.js", "dist/index.js", "package.json"]
         );
+    }
+
+    /// Every row is what npm 11 and pnpm 11 pack for the same tree, apart from
+    /// `lib/.env` and `template/.env.local`, which Nub leaves out of a directory
+    /// it is told to pack.
+    #[test]
+    fn files_field_selects_what_npm_and_pnpm_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                "archived-packages/old.js",
+                "index.js",
+                "lib/.env",
+                "lib/a.js",
+                "lib/a.test.js",
+                "lib/node_modules/dep/index.js",
+                "lib/sub/c.js",
+                "lib/sub/c.js.orig",
+                "lib/sub/c.test.js",
+                "src/lib/deep.js",
+                "template/.env.local",
+                "template/.env.local.example",
+            ],
+        );
+        let (archived, deep) = ("archived-packages/old.js", "src/lib/deep.js");
+        let example = "template/.env.local.example";
+        let dep = "lib/node_modules/dep/index.js";
+        let (a, a_test) = ("lib/a.js", "lib/a.test.js");
+        let (c, c_test) = ("lib/sub/c.js", "lib/sub/c.test.js");
+        let lib = [a, a_test, dep, c, c_test];
+        let cases: &[(&[&str], &[&str])] = &[
+            // One directory, however it is spelled.
+            (&["lib"], &lib),
+            (&["/lib"], &lib),
+            (&["./lib/"], &lib),
+            (&["//lib"], &lib),
+            (&["lib/**"], &lib),
+            (&["template"], &[example]),
+            // Globs start at the package root.
+            (&["*.js"], &["index.js"]),
+            (&["/lib/*.js"], &[a, a_test]),
+            (&["lib/a{,.test}.js"], &[a, a_test]),
+            (&["lib/**/!(*.test).js"], &[a, dep, c]),
+            (&["lib/.*"], &["lib/.env"]),
+            (
+                &["**"],
+                &[
+                    archived, "index.js", a, a_test, dep, c, c_test, deep, example,
+                ],
+            ),
+            (&["**/{c,deep}.js"], &[c, deep]),
+            // A leftover is packed only by its name.
+            (&["lib/sub/c.*"], &[c, c_test]),
+            (&["lib/sub/c.js.orig"], &["lib/sub/c.js.orig"]),
+            // The last match decides, except that a file named by itself wins.
+            (&["lib", "!lib/sub/"], &[a, a_test, dep]),
+            (&["/lib", "!/lib/sub"], &[a, a_test, dep]),
+            (&["lib", "!**/*.test.js"], &[a, dep, c]),
+            (&["lib", "!*.test.js"], &[a, dep, c]),
+            (&["!lib/sub", "lib"], &lib),
+            (&["!lib/a.test.js", "lib"], &[a, dep, c, c_test]),
+            (&["lib", "!lib/sub", "lib/sub/c.js"], &[a, a_test, dep, c]),
+            (&["src", "!lib"], &[]),
+            (&["lib", "!lib/**"], &[]),
+            (&["lib", "!**"], &[]),
+            (&["*/**", "!*/*/**"], &[archived, a, a_test, example]),
+            (&["*.js", "lib/sub", "!*/**"], &["index.js"]),
+            (&["lib", "!!(lib)"], &lib),
+            (&["lib", "!!lib/sub"], &lib),
+            (&["!lib"], &[]),
+        ];
+        for (files, expected) in cases {
+            assert_eq!(packed(dir.path(), files), *expected, "files: {files:?}");
+        }
+    }
+
+    #[test]
+    fn a_files_entry_that_is_no_valid_glob_is_read_literally() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &["[a/1.js", "lib/[a/2.js", "lib/{a/3.js", "lib/a}/4.js"],
+        );
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["[a"], &["[a/1.js"]),
+            (&["lib/{a"], &["lib/{a/3.js"]),
+            (&["lib/a}"], &["lib/a}/4.js"]),
+            (&["*/{a"], &["lib/{a/3.js"]),
+            (&["lib", "![a", "!lib/{a"], &["lib/a}/4.js"]),
+        ];
+        for (files, expected) in cases {
+            assert_eq!(packed(dir.path(), files), *expected, "files: {files:?}");
+        }
+    }
+
+    #[test]
+    fn files_field_cannot_add_what_npm_always_leaves_out() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ".git/config",
+                ".npmrc",
+                "index.js",
+                "node_modules/dep/index.js",
+                "template/.git/config",
+                "template/.npmrc",
+                "template/yarn.lock",
+                "yarn.lock",
+            ],
+        );
+        for files in [
+            &["*"][..],
+            &["**/*"],
+            &["**"],
+            &["/"],
+            &[
+                "index.js",
+                ".git",
+                ".npmrc",
+                "node_modules",
+                "node_modules/dep/index.js",
+                "yarn.lock",
+                "template",
+                "template/.npmrc",
+            ],
+        ] {
+            assert_eq!(
+                packed(dir.path(), files),
+                ["index.js", "template/yarn.lock"],
+                "files: {files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directorys_own_ignore_file_applies_with_and_without_a_files_field() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &["lib/a.js", "lib/b.js", "lib/sub/b.js", "lib/sub/c.js"],
+        );
+        // The root's own is only read without a `files` field.
+        std::fs::write(dir.path().join(".npmignore"), "lib/a.js\n").unwrap();
+        std::fs::write(dir.path().join("lib/.gitignore"), "b.js\n").unwrap();
+        std::fs::write(dir.path().join("lib/sub/.npmignore"), "!b.js\nc.js\n").unwrap();
+
+        assert!(collected(dir.path()).iter().eq(["lib/sub/b.js"]));
+        assert_eq!(packed(dir.path(), &["lib"]), ["lib/a.js", "lib/sub/b.js"]);
+        assert_eq!(
+            packed(dir.path(), &["lib/**/*.js", "lib/b.js"]),
+            ["lib/a.js", "lib/b.js", "lib/sub/b.js"]
+        );
+    }
+
+    #[test]
+    fn a_file_in_an_ignored_directory_is_published_only_by_a_rule_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = ["lib/a.js", "lib/sub/b.js", "lib/sub/deep/c.js"];
+        write_tree(dir.path(), &all);
+        // The ignore file, what is published and what is installed.
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("lib\n!lib/a.js", &all[..1], &all),
+            ("lib/\n!/lib/sub/b.js", &all[1..2], &all),
+            ("lib/*\n!lib/a.js", &all[..1], &all[..1]),
+            ("lib\n!lib/sub", &all[1..], &all),
+            ("*\n!lib/**", &all, &all),
+            ("*\n!lib/**/*.js", &all, &all),
+            ("/*\n!/lib", &all, &all),
+            ("*\n!*/\n!*.js\nsub", &all[..1], &all[..1]),
+            ("*\n!lib/**\nlib/sub\n!lib/sub/b.js", &all[..2], &all),
+            ("sub\n!sub/deep/", &all[..1], &all[..1]),
+        ];
+        for (rules, published, installed) in cases {
+            std::fs::write(dir.path().join(".npmignore"), rules).unwrap();
+            for (purpose, expected) in
+                [(Purpose::Publish, published), (Purpose::Install, installed)]
+            {
+                let files = Walk::run(dir.path(), None, purpose).unwrap();
+                assert!(files.iter().eq(*expected), "{rules:?} packs {files:?}");
+            }
+        }
+
+        // As `lib` itself stays out, its own ignore file can't bring back more.
+        std::fs::write(dir.path().join(".npmignore"), "lib\n!lib/a.js").unwrap();
+        std::fs::write(dir.path().join("lib/.npmignore"), "!b.js").unwrap();
+        assert!(collected(dir.path()).iter().eq(&all[..1]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_back_up_the_tree_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(dir.path(), &["lib/a.js"]);
+        std::os::unix::fs::symlink("..", dir.path().join("lib/up")).unwrap();
+        std::os::unix::fs::symlink("lib", dir.path().join("linked")).unwrap();
+
+        assert_eq!(packed(dir.path(), &["lib", "**/*.js"]), ["lib/a.js"]);
+        assert_eq!(packed(dir.path(), &["linked"]), ["linked/a.js"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_is_published_only_by_an_entry_that_matches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(dir.path(), &[".env", ".npmrc", "lib/a.js", "lib/b.js"]);
+        for (link, target) in [("env", "../.env"), ("npmrc", "../.npmrc"), ("c.js", "b.js")] {
+            std::os::unix::fs::symlink(target, dir.path().join("lib").join(link)).unwrap();
+        }
+        let own = ["lib/a.js", "lib/b.js"];
+        let with_link = ["lib/a.js", "lib/b.js", "lib/c.js"];
+
+        assert!(collected(dir.path()).iter().eq(&own));
+        let installed = Walk::run(dir.path(), None, Purpose::Install).unwrap();
+        assert!(installed.iter().any(|file| file == "lib/c.js"));
+        assert_eq!(packed(dir.path(), &["lib"]), own);
+        assert_eq!(packed(dir.path(), &["lib/**"]), own);
+        assert_eq!(packed(dir.path(), &["lib/*.js"]), with_link);
+        assert_eq!(packed(dir.path(), &["lib", "lib/c.js"]), with_link);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_outside_the_package_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        write_tree(tmp.path(), &["outside/a.js", "pkg/lib/a.js"]);
+        for (link, target) in [("out", "../outside"), ("up", ".."), ("in", "lib")] {
+            std::os::unix::fs::symlink(target, pkg.join(link)).unwrap();
+        }
+        let entries = ["out", "up", "in"].map(|entry| FilesEntry::parse(entry).unwrap());
+
+        let read = Walk::run(&pkg, Some(&entries), Purpose::Publish).unwrap();
+
+        assert_eq!(read, BTreeSet::from(["in/a.js".to_string()]));
     }
 
     #[cfg(unix)]
@@ -1050,10 +1515,17 @@ mod tests {
         }
     }
 
+    /// What a package with this `files` field packs besides package.json.
+    fn packed(root: &Path, files: &[&str]) -> Vec<String> {
+        let manifest = serde_json::json!({"name": "x", "version": "1.0.0", "files": files});
+        std::fs::write(root.join("package.json"), manifest.to_string()).unwrap();
+        let mut packed = build_pack_archive(root).unwrap().files;
+        packed.retain(|rel| rel != "package.json");
+        packed
+    }
+
     fn collected(root: &Path) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        walk_with_ignores(root, &mut out).unwrap();
-        out
+        Walk::run(root, None, Purpose::Publish).unwrap()
     }
 
     #[test]

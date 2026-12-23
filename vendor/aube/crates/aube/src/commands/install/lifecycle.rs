@@ -288,7 +288,7 @@ pub(super) fn trash_failed_optional_links(
                 for dep in deps.iter().filter(|dep| &dep.dep_path == dep_path) {
                     let placement = importer_dir.join(modules_dir_name).join(&dep.name);
                     if let Ok(metadata) = std::fs::symlink_metadata(&placement)
-                        && crate::commands::fs_helpers::is_link_or_junction_metadata(&metadata)
+                        && metadata.file_type().is_symlink()
                     {
                         crate::commands::fs_helpers::remove_existing(&placement)?;
                     }
@@ -341,6 +341,8 @@ pub(super) async fn run_root_lifecycle_script(
 /// - `package.json` `dependenciesMeta.<pkg>.built: false` (yarn/pnpm's
 ///   per-package "do not build this dependency" directive — folded into
 ///   the same denylist; `true`/absent is the default, only `false` denies)
+/// - `package.json` / `pnpm-workspace.yaml` `pnpm.ignoredBuiltDependencies`
+///   flat list (pnpm 10's record of refused builds, which any approval outranks)
 /// - the `--dangerously-allow-all-builds` escape hatch
 ///
 /// Workspace and manifest entries in the `allowBuilds` map merge for the same
@@ -364,7 +366,9 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
     // floor, skipping those gates and the disclosure.
     let mut only_built = Vec::new();
     let mut never_built = Vec::new();
+    let mut refused = workspace.ignored_built_dependencies.clone();
     for manifest in manifests {
+        refused.extend(manifest.pnpm_ignored_built_dependencies());
         for (pattern, allow) in manifest.pnpm_allow_builds() {
             merged
                 .entry(pattern)
@@ -388,12 +392,13 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
     }
     only_built.extend(workspace.only_built_dependencies.iter().cloned());
     never_built.extend(workspace.never_built_dependencies.iter().cloned());
-    aube_scripts::BuildPolicy::from_config(
+    let (policy, warnings) = aube_scripts::BuildPolicy::from_config(
         &merged,
         &only_built,
         &never_built,
         dangerously_allow_all_builds,
-    )
+    );
+    (policy.refusing(refused), warnings)
 }
 
 fn merge_allow_build(
@@ -451,35 +456,16 @@ impl JailBuildPolicy {
         )
     }
 
-    fn should_jail(
-        &self,
-        name: &str,
-        version: &str,
-        source_key: Option<&str>,
-        git_repository_key: Option<&str>,
-    ) -> bool {
-        self.enabled
-            && !matches!(
-                self.denylist.decide_package_with_git_repository(
-                    name,
-                    version,
-                    source_key,
-                    git_repository_key,
-                ),
-                aube_scripts::AllowDecision::Deny
-            )
-    }
-
     fn jail_for(
         &self,
-        name: &str,
-        version: &str,
-        source_key: Option<&str>,
-        git_repository_key: Option<&str>,
+        pkg: &aube_lockfile::LockedPackage,
         package_dir: &std::path::Path,
         project_dir: &std::path::Path,
     ) -> Option<aube_scripts::ScriptJail> {
-        if !self.should_jail(name, version, source_key, git_repository_key) {
+        use super::default_trust::decide_package_build;
+        if !self.enabled
+            || decide_package_build(&self.denylist, pkg) == aube_scripts::AllowDecision::Deny
+        {
             return None;
         }
         let mut env = Vec::new();
@@ -487,25 +473,27 @@ impl JailBuildPolicy {
         let mut write_paths = Vec::new();
         let mut network = false;
         for (pattern, grant) in &self.grants {
-            match aube_scripts::pattern_matches(pattern, name, version) {
-                Ok(true) => {
-                    env.extend(grant.env.iter().cloned());
-                    read_paths.extend(
-                        grant
-                            .read
-                            .iter()
-                            .map(|path| resolve_jail_grant_path(project_dir, path)),
-                    );
-                    write_paths.extend(
-                        grant
-                            .write
-                            .iter()
-                            .map(|path| resolve_jail_grant_path(project_dir, path)),
-                    );
-                    network |= grant.network;
-                }
-                Ok(false) => {}
-                Err(_) => {}
+            let covers = |name| {
+                matches!(
+                    aube_scripts::pattern_matches(pattern, name, &pkg.version),
+                    Ok(true)
+                )
+            };
+            if pkg.build_rule_names().any(covers) {
+                env.extend(grant.env.iter().cloned());
+                read_paths.extend(
+                    grant
+                        .read
+                        .iter()
+                        .map(|path| resolve_jail_grant_path(project_dir, path)),
+                );
+                write_paths.extend(
+                    grant
+                        .write
+                        .iter()
+                        .map(|path| resolve_jail_grant_path(project_dir, path)),
+                );
+                network |= grant.network;
             }
         }
         Some(
@@ -709,8 +697,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     graph: &aube_lockfile::LockfileGraph,
     policy: &aube_scripts::BuildPolicy,
     // The `defaultTrust` floor, consulted only when `policy` leaves a
-    // package `Unspecified`. Pass `DefaultTrustFloor::disabled()` on
-    // paths that must never floor (rebuild).
+    // package `Unspecified`.
     floor: &super::default_trust::DefaultTrustFloor,
     virtual_store_dir_max_length: usize,
     canonicalize_package_dir: bool,
@@ -722,11 +709,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     candidates: BuildCandidates<'_>,
     // When this install began to link, if it did.
     linked_at: Option<std::time::SystemTime>,
-    // `Some` enables selective mode (`rebuild <name>`): only deps whose
-    // in-tree `name` (the alias when one is configured) is in the set are
-    // eligible. The policy still gates them, as in pnpm 12. `None` is the
-    // default install path: every dep is eligible.
-    selected_names: Option<&std::collections::HashSet<String>>,
 ) -> miette::Result<DepLifecycleOutcome> {
     if scripts.ignored() {
         return Ok(DepLifecycleOutcome::default());
@@ -739,10 +721,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     #[derive(Clone)]
     struct BuildJob {
         name: String,
-        registry_name: String,
         version: String,
         source_key: Option<String>,
-        git_repository_key: Option<String>,
+        jail: Option<aube_scripts::ScriptJail>,
         package_dir: std::path::PathBuf,
         manifest: aube_manifest::PackageJson,
         record: BuildRecord,
@@ -778,16 +759,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         // alongside the job so the floor is never silent about what
         // it let through.
         let mut via_floor = false;
-        // Selective mode (`rebuild <name>`) narrows the candidates by
-        // `pkg.name` (the in-tree alias when one is configured), matching
-        // pnpm's `pnpm rebuild <name>`. Naming a package is not an
-        // approval: pnpm 12's rebuild "never builds a disallowed package",
-        // so the policy below still gates it.
-        if let Some(selected) = selected_names
-            && !selected.contains(&pkg.name)
-        {
-            continue;
-        }
         // Use registry_name(), not pkg.name. pkg.name is the in-tree
         // alias (`h3-safe`). Real package is `h3`. Allowlist entry for
         // `h3` would miss if we checked against the alias. Attacker
@@ -913,10 +884,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         }
         jobs.push(BuildJob {
             name: pkg.name.clone(),
-            registry_name: pkg.registry_name().to_string(),
             version: pkg.version.clone(),
             source_key: pkg.source_approval_key(),
-            git_repository_key: pkg.git_repository_approval_key(),
+            jail: jail_policy.jail_for(pkg, &package_dir, project_dir),
             package_dir,
             manifest: dep_manifest,
             record,
@@ -997,14 +967,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     // builds never touch node-gyp. One that does still fails, with node-gyp's
     // own error rather than this one.
     let project_bin_dir = project_dir.join(modules_dir_name).join(".bin");
-    let any_jailed = jobs.iter().any(|job| {
-        jail_policy.should_jail(
-            &job.registry_name,
-            &job.version,
-            job.source_key.as_deref(),
-            job.git_repository_key.as_deref(),
-        )
-    });
+    let any_jailed = jobs.iter().any(|job| job.jail.is_some());
     let node_gyp_bin_dir = std::sync::Arc::new(if any_jailed {
         match node_gyp_bootstrap::ensure_bin_dir_for_jail(&project_bin_dir, project_dir).await {
             Ok(dir) => dir,
@@ -1072,7 +1035,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let modules_dir_name = modules_dir_name.to_string();
     let should_save_side_effects_cache = side_effects_cache.should_save();
     let runs_again = side_effects_cache.runs_again();
-    let jail_policy = std::sync::Arc::new((*jail_policy).clone());
     // A required build's failure stops every LATER phase from starting, and
     // nothing else: the jobs already past the gate in the failing job's own
     // phase run to completion, so every failure among them is collected and
@@ -1097,7 +1059,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         let project_dir = project_dir.clone();
         let modules_dir_name = modules_dir_name.clone();
         let node_gyp_bin_dir = node_gyp_bin_dir.clone();
-        let jail_policy = jail_policy.clone();
         let job_optional = optional_only.contains(&job.dep_path);
         let job_spec = format!("{}@{}", job.name, job.version);
         let spec = job_spec.clone();
@@ -1217,16 +1178,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                     .as_deref()
                     .map(|p| vec![p])
                     .unwrap_or_default();
-                let jail = jail_policy.jail_for(
-                    &job.registry_name,
-                    &job.version,
-                    job.source_key.as_deref(),
-                    job.git_repository_key.as_deref(),
-                    &job.package_dir,
-                    &project_dir,
-                );
-                let _jail_home_cleanup =
-                    jail.as_ref().map(aube_scripts::ScriptJailHomeCleanup::new);
+                let jail = job.jail.as_ref();
+                let _jail_home_cleanup = jail.map(aube_scripts::ScriptJailHomeCleanup::new);
                 let mut ran_here = 0usize;
                 for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {
                     let did_run = aube_scripts::run_dep_hook(
@@ -1236,7 +1189,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                         &job.manifest,
                         hook,
                         &tool_dirs,
-                        jail.as_ref(),
+                        jail,
                     )
                     .await
                     // `wrap_err`, never `miette!("{e}")`: the typed
@@ -1897,63 +1850,6 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     Ok((index, total, computed_integrity))
 }
 
-pub(super) fn validate_required_scripts(
-    project_dir: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-    required: &[String],
-) -> miette::Result<()> {
-    if required.is_empty() {
-        return Ok(());
-    }
-    let mut missing = Vec::new();
-    collect_missing_required_scripts(".", manifest, required, &mut missing);
-    for pkg_dir in aube_workspace::find_workspace_packages(project_dir)
-        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?
-    {
-        let manifest_path = pkg_dir.join("package.json");
-        let pkg_manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-            .map_err(miette::Report::new)
-            .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
-        let label = pkg_manifest
-            .name
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                pkg_dir
-                    .strip_prefix(project_dir)
-                    .unwrap_or(&pkg_dir)
-                    .display()
-                    .to_string()
-            });
-        collect_missing_required_scripts(&label, &pkg_manifest, required, &mut missing);
-    }
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(miette!(
-            "requiredScripts check failed:\n{}",
-            missing
-                .into_iter()
-                .map(|(pkg, script)| format!("  - {pkg} is missing `{script}`"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ))
-    }
-}
-
-fn collect_missing_required_scripts(
-    label: &str,
-    manifest: &aube_manifest::PackageJson,
-    required: &[String],
-    missing: &mut Vec<(String, String)>,
-) {
-    for script in required {
-        if !manifest.scripts.contains_key(script) {
-            missing.push((label.to_string(), script.clone()));
-        }
-    }
-}
-
 /// One dependency whose build scripts were skipped because it's not
 /// on the `allowBuilds` allowlist. `suspicions` is the result of
 /// running the content sniff against the dep's lifecycle script
@@ -1990,17 +1886,13 @@ pub(super) fn unreviewed_dep_builds(
     floor: &super::default_trust::DefaultTrustFloor,
     virtual_store_dir_max_length: usize,
     placements: Option<&aube_linker::HoistedPlacements>,
-    // A filtered rebuild's selected projects' dependencies, by dep path.
-    selected_dep_paths: Option<&std::collections::BTreeSet<String>>,
-    // `rebuild <name>`'s selection, by in-tree name; `None` scans every package.
-    selected_names: Option<&std::collections::HashSet<String>>,
+    // What a rebuild covers, by dep path; `None` scans every package.
+    selected: Option<&std::collections::BTreeSet<String>>,
 ) -> miette::Result<UnreviewedScan> {
     let mut unreviewed = Vec::new();
     let mut deferred = Vec::new();
     for (dep_path, pkg) in &graph.packages {
-        if selected_dep_paths.is_some_and(|paths| !paths.contains(dep_path))
-            || selected_names.is_some_and(|names| !names.contains(&pkg.name))
-        {
+        if selected.is_some_and(|paths| !paths.contains(dep_path)) {
             continue;
         }
         // A package the `defaultTrust` floor vouches for is not
@@ -2289,6 +2181,23 @@ mod tests {
             policy.decide("native-dep", "1.0.0"),
             aube_scripts::AllowDecision::Deny
         );
+    }
+
+    #[test]
+    fn refused_builds_are_read_from_both_files() {
+        let manifest: aube_manifest::PackageJson =
+            serde_json::from_str(r#"{"pnpm":{"ignoredBuiltDependencies":["esbuild"]}}"#).unwrap();
+        let workspace: aube_manifest::WorkspaceConfig =
+            yaml_serde::from_str("ignoredBuiltDependencies: [sharp]").unwrap();
+        let (policy, warnings) = build_policy_from_manifest_sources([&manifest], &workspace, false);
+        assert!(warnings.is_empty());
+        for name in ["esbuild", "sharp"] {
+            assert_eq!(
+                policy.decide(name, "1.0.0"),
+                aube_scripts::AllowDecision::Deny,
+                "{name}"
+            );
+        }
     }
 
     #[test]

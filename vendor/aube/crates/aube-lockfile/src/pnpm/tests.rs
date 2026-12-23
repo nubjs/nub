@@ -3,8 +3,8 @@ use super::{
     parse, parse_with_options, write,
 };
 use crate::{
-    CatalogEntry, DepType, DirectDep, GitSource, GitSubpath, LocalSource, LockedPackage,
-    LockfileGraph, ParseOptions,
+    CatalogEntry, DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph,
+    ParseOptions,
 };
 use aube_manifest::PackageJson;
 use aube_util::overrides::OverrideMap;
@@ -1483,8 +1483,7 @@ snapshots:
 /// pnpm records a directory of a hosted repository as the repository's archive
 /// plus a path, which some versions leave out of the resolution but never out of
 /// the key. A package declared under another name is recorded under its own
-/// (`version: ui@<archive>`). A package Yarn's `workspace=` names is Nub's to
-/// record, by that name.
+/// (`version: ui@<archive>`).
 #[test]
 fn a_git_directory_is_read_from_the_key_that_names_it() {
     const SHA: &str = "78e559baa908942097330f7967dfbf623ebc2529";
@@ -1507,20 +1506,20 @@ importers:
       host:
         specifier: ^1.0.0
         version: 1.0.0
+      renamed:
+        specifier: https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA
+        version: '@org/svgs@https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA'
       root:
         specifier: github:org/mono
         version: https://codeload.github.com/org/mono/tar.gz/SHA
       ui:
         specifier: github:org/mono#path:/packages/ui
         version: https://codeload.github.com/org/mono/tar.gz/SHA#path:/packages/ui(react@18.2.0)
-      workspace:
-        specifier: github:org/mono#workspace=@org/ui
-        version: '@org/ui@https://github.com/org/mono.git#SHA&workspace=@org/ui'
 
 packages:
 
-  '@org/ui@https://github.com/org/mono.git#SHA&workspace=@org/ui':
-    resolution: {commit: SHA, gitHosted: true, repo: https://github.com/org/mono.git, type: git}
+  '@org/svgs@https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA':
+    resolution: {tarball: https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA}
     version: 6.0.0
 
   cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli:
@@ -1553,7 +1552,7 @@ packages:
 
 snapshots:
 
-  '@org/ui@https://github.com/org/mono.git#SHA&workspace=@org/ui': {}
+  '@org/svgs@https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA': {}
 
   cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli: {}
 
@@ -1602,58 +1601,51 @@ snapshots:
             &graph.packages[&crate::resolve_dep_edge(name, &host.dependencies[name], is_key)
                 .unwrap_or_else(|| panic!("host's {name} edge must land on a package: {path:?}"))]
         };
-        let in_directory = |path: &str| GitSubpath::Directory(path.to_string());
         for (pkg, repo, subpath) in [
             (
                 direct("aliased"),
                 "https://github.com/org/mono.git",
-                in_directory("nested"),
+                "nested",
             ),
             (
                 direct("cloned"),
                 "ssh://git@git.example.com/org/tools.git",
-                in_directory("cli"),
+                "cli",
             ),
-            (
-                ui,
-                "https://github.com/org/mono.git",
-                in_directory("packages/ui"),
-            ),
+            (ui, "https://github.com/org/mono.git", "packages/ui"),
             (
                 transitive("nested"),
                 "https://github.com/org/mono.git",
-                in_directory("nested"),
+                "nested",
             ),
             (
                 transitive("lab"),
                 "https://gitlab.com/org/mono.git",
-                in_directory("packages/lab"),
-            ),
-            (
-                direct("workspace"),
-                "https://github.com/org/mono.git",
-                GitSubpath::Workspace {
-                    name: "@org/ui".to_string(),
-                    directory: None,
-                },
+                "packages/lab",
             ),
         ] {
             let Some(LocalSource::Git(git)) = &pkg.local_source else {
                 panic!("{} must be a git source: {:?}", pkg.name, pkg.local_source);
             };
             assert_eq!(
-                (git.url.as_str(), git.resolved.as_str(), git.subpath.clone()),
+                (
+                    git.url.as_str(),
+                    git.resolved.as_str(),
+                    git.subpath.as_deref()
+                ),
                 (repo, SHA, Some(subpath)),
                 "{path:?}"
             );
         }
-        assert!(
-            matches!(
-                direct("root").local_source,
-                Some(LocalSource::RemoteTarball(_))
-            ),
-            "an archive with no path stays an archive: {path:?}"
-        );
+        for name in ["renamed", "root"] {
+            assert!(
+                matches!(
+                    direct(name).local_source,
+                    Some(LocalSource::RemoteTarball(_))
+                ),
+                "an archive with no path stays an archive: {name} in {path:?}"
+            );
+        }
     }
 }
 
@@ -1754,15 +1746,12 @@ snapshots:
             git("cli"),
             (
                 "78e559baa908942097330f7967dfbf623ebc2529".to_string(),
-                GitSubpath::Directory("(dev)/cli".to_string())
+                "(dev)/cli".to_string()
             )
         );
         assert_eq!(
             git("kit"),
-            (
-                "78e559b".to_string(),
-                GitSubpath::Directory("apps/(web)/kit".to_string())
-            )
+            ("78e559b".to_string(), "apps/(web)/kit".to_string())
         );
         assert_eq!(direct("kit").dependencies["react"], "18.2.0", "{path:?}");
         let is_key = |key: &str| graph.packages.contains_key(key);
@@ -1787,7 +1776,6 @@ proptest::proptest! {
         proptest::prop_assume!(segments.iter().all(|s| s != "." && s != ".."));
         let subpath = segments.join("/");
         proptest::prop_assume!(!subpath.ends_with(')'));
-        let want = Some(GitSubpath::Directory(subpath.clone()));
         let archive = "https://codeload.github.com/org/mono/tar.gz/78e559baa908942097330f7967dfbf623ebc2529";
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
@@ -1819,7 +1807,7 @@ snapshots:
         let graph = parse(file.path()).unwrap();
         let ui = &graph.packages[&graph.importers["."][0].dep_path];
         proptest::prop_assert!(
-            matches!(&ui.local_source, Some(LocalSource::Git(git)) if git.subpath == want),
+            matches!(&ui.local_source, Some(LocalSource::Git(git)) if git.subpath.as_ref() == Some(&subpath)),
             "{subpath:?} read as {:?}",
             ui.local_source
         );
@@ -2330,7 +2318,7 @@ fn test_write_and_reparse_roundtrip() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2748,7 +2736,7 @@ fn writer_preserves_workspace_importer_specifiers() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2790,7 +2778,7 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3202,7 +3190,7 @@ fn empty_overrides_block_omitted_from_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3390,7 +3378,7 @@ fn test_write_dev_and_optional_deps() {
         optional_dependencies: opt_deps,
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3452,6 +3440,97 @@ fn test_catalogs_roundtrip() {
         .expect("react catalog entry");
     assert_eq!(entry.specifier, "^18.0.0");
     assert_eq!(entry.version, "18.2.0");
+}
+
+/// pnpm 12 refuses a catalog version that isn't the one its project has.
+#[test]
+fn a_catalog_entry_has_the_version_of_the_project_that_uses_it() {
+    let url =
+        "https://codeload.github.com/acme/tool/tar.gz/2425af99d1cff2331ccf3aacfa892c314e99e18d";
+    let text = |lib: &str, tool: &str| {
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+catalogs:
+  default:
+    lib:
+      specifier: ^1.0.0
+      version: {lib}
+  tools:
+    renamed:
+      specifier: npm:lib@^1.0.0
+      version: 1.1.0
+    tool:
+      specifier: github:acme/tool#2425af99d1cff2331ccf3aacfa892c314e99e18d
+      version: {tool}
+    ui:
+      specifier: workspace:*
+      version: workspace:*
+
+importers:
+
+  .:
+    dependencies:
+      lib:
+        specifier: 1.1.0
+        version: 1.1.0
+
+  app:
+    dependencies:
+      lib:
+        specifier: 'catalog:'
+        version: 1.0.0
+      renamed:
+        specifier: catalog:tools
+        version: lib@1.1.0
+      tool:
+        specifier: catalog:tools
+        version: {url}
+      ui:
+        specifier: catalog:tools
+        version: link:../ui
+
+  ui: {{}}
+
+packages:
+
+  lib@1.0.0:
+    resolution: {{integrity: sha512-a}}
+
+  lib@1.1.0:
+    resolution: {{integrity: sha512-b}}
+
+  tool@{url}:
+    resolution: {{gitHosted: true, integrity: sha512-c, tarball: {url}}}
+    version: 1.0.0
+
+snapshots:
+
+  lib@1.0.0: {{}}
+
+  lib@1.1.0: {{}}
+
+  tool@{url}: {{}}
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &path,
+        text(
+            "1.1.0",
+            "github:acme/tool#2425af99d1cff2331ccf3aacfa892c314e99e18d",
+        ),
+    )
+    .unwrap();
+    let graph = parse(&path).unwrap();
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text("1.0.0", url));
 }
 
 #[test]
@@ -3576,9 +3655,8 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         importers,
         packages,
         settings: LockfileSettings {
-            auto_install_peers: true,
             exclude_links_from_lockfile: true,
-            lockfile_include_tarball_url: false,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -3595,7 +3673,7 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3629,6 +3707,98 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         yaml_off.contains("sibling:"),
         "with flag off, sibling must reappear: {yaml_off}"
     );
+}
+
+// The importers as pnpm 10, 11 and 12 write them. `linked` is `^1.0.0` in the
+// manifest and `link:../linked` in `overrides`, as `pnpm link` leaves it.
+#[test]
+fn excluded_links_come_from_the_manifests() {
+    let lockfile = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: true
+
+overrides:
+  linked: link:../linked
+
+importers:
+
+  .:
+    dependencies:
+      foo:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+  packages/a:
+    dependencies:
+      b:
+        specifier: workspace:*
+        version: link:../b
+
+  packages/b: {}
+
+  packages/c: {}
+
+packages:
+
+  foo@1.0.0:
+    resolution: {integrity: sha512-abc==}
+
+snapshots:
+
+  foo@1.0.0: {}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let write_file = |file: &str, text: &str| {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write_file("pnpm-lock.yaml", lockfile);
+    write_file(
+        "package.json",
+        r#"{ "name": "root", "dependencies": { "foo": "^1.0.0", "linked": "^1.0.0" },
+            "optionalDependencies": { "own": "link:./own" } }"#,
+    );
+    write_file(
+        "packages/a/package.json",
+        r#"{ "name": "a", "dependencies": { "b": "workspace:*", "linked": "^1.0.0" },
+            "devDependencies": { "c": "^2.0.0", "own": "link:../../own", "new": "^1.0.0" } }"#,
+    );
+    write_file(
+        "packages/b/package.json",
+        r#"{ "name": "b", "version": "1.0.0" }"#,
+    );
+    write_file(
+        "packages/c/package.json",
+        r#"{ "name": "c", "version": "2.1.0" }"#,
+    );
+    let path = dir.path().join("pnpm-lock.yaml");
+    let graph = parse(&path).unwrap();
+    let mut links = Vec::new();
+    for (importer, deps) in &graph.importers {
+        for dep in deps {
+            if let Some(target) = &graph.packages[&dep.dep_path].local_source {
+                let (specifier, target) = (dep.specifier.as_deref().unwrap(), target.path_posix());
+                links.push(format!("{importer} {} {specifier} -> {target}", dep.name));
+            }
+        }
+    }
+    links.sort();
+    // `c` is a project whose version `^2.0.0` admits. `new` is none.
+    let expected = [
+        ". linked link:../linked -> ../linked",
+        ". own link:./own -> own",
+        "packages/a b workspace:* -> packages/b",
+        "packages/a c ^2.0.0 -> packages/c",
+        "packages/a linked link:../../../linked -> ../linked",
+        "packages/a own link:../../own -> own",
+    ];
+    assert_eq!(links, expected);
+    let manifest = PackageJson::from_path(&dir.path().join("package.json")).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
 }
 
 #[test]
@@ -3930,11 +4100,9 @@ fn parse_accepts_v9_lockfile_with_no_packages() {
     assert!(parse(&path).is_ok());
 }
 
-/// Versions at or above the v9 baseline stay readable, including a
-/// hypothetical future major so a newer pnpm isn't locked out.
 #[test]
-fn parse_accepts_v9_and_newer_lockfile_versions() {
-    for version in ["'9.0'", "9", "'10.0'"] {
+fn parse_accepts_v9_as_text_and_as_a_number() {
+    for version in ["'9.0'", "9"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pnpm-lock.yaml");
         std::fs::write(
@@ -4350,6 +4518,67 @@ snapshots:
 
   pnpm@12.16.0: {}
 ";
+
+#[test]
+fn a_file_without_a_project_document_is_no_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let read = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        parse(&path)
+    };
+    let env_alone = super::compose_with_env_document(PNPM12_ENV_DOC, "");
+    let project = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        \
+                   specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    \
+                   resolution: {integrity: sha512-aaa}\n\nsnapshots:\n\n  a@1.0.0: {}\n";
+    for text in [
+        String::new(),
+        env_alone.clone(),
+        format!("{env_alone}---\n"),
+        format!("{env_alone}# nothing locked\n"),
+        env_alone.replace('\n', "\r\n"),
+        // pnpm trims the empty document off, with the line above it or without.
+        env_alone.trim_end().to_string(),
+        format!("---\n{PNPM12_ENV_DOC}"),
+    ] {
+        let parsed = read(&text);
+        assert!(
+            matches!(parsed, Err(crate::Error::NotFound(_))),
+            "{text}\nis read as {parsed:?}"
+        );
+        // What is written next keeps the document about pnpm.
+        write(&path, &LockfileGraph::default(), &PackageJson::default()).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let env = (!text.is_empty()).then_some(PNPM12_ENV_DOC.trim_end());
+        assert_eq!(
+            super::split_env_document(&written).0.map(str::trim_end),
+            env
+        );
+        assert!(super::has_main_document(&written), "{written}");
+    }
+
+    // An empty document hides neither the project nor what is wrong with it.
+    for text in [
+        format!("{env_alone}{project}---\n"),
+        format!("{env_alone}---\n{project}"),
+        format!("---\n{project}"),
+        format!("---\n{project}---\n"),
+        format!("{project}---\n"),
+    ] {
+        let graph = read(&text).unwrap_or_else(|e| panic!("{e}:\n{text}"));
+        assert!(graph.packages.contains_key("a@1.0.0"), "{text}");
+    }
+    for text in [
+        format!("{env_alone}<<<<<<< HEAD\n{project}=======\n>>>>>>> theirs\n"),
+        format!("{env_alone}---\n{project}broken: [\n"),
+    ] {
+        let parsed = read(&text);
+        assert!(
+            matches!(&parsed, Err(e) if !matches!(e, crate::Error::NotFound(_))),
+            "{text}\nis read as {parsed:?}"
+        );
+    }
+}
 
 #[test]
 fn rewriting_the_project_document_keeps_the_env_document_bytes() {
@@ -4979,6 +5208,156 @@ snapshots:
     );
 }
 
+/// pnpm repeats a peer's whole dep path in the suffix of what it was resolved
+/// with, the patch hash included, and refuses a frozen install without it. A
+/// peer that a cycle cut down to `name@version` carries none.
+#[test]
+fn pnpm_patch_hash_decorates_every_peer_reference() {
+    let hash = "2751a3a2f303ad21752038085e2b8c5f98ecff61a2e4ebbd43506a941725be80";
+    let dom = format!("dom@1.0.0(patch_hash={hash})(react@19.0.0)");
+    let git = "git-dom@https://codeload.github.com/acme/git-dom/tar.gz/4a6d2f1b7c3e8d905162738495a6b7c8d9e0f1a2";
+    let kit = format!("@acme/kit@file:packages/kit({dom})");
+    let yaml = format!(
+        r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+patchedDependencies:
+  dom@1.0.0:
+    hash: {hash}
+  loop-a@1.0.0:
+    hash: {hash}
+
+importers:
+
+  .:
+    dependencies:
+      '@acme/kit':
+        specifier: file:packages/kit
+        version: file:packages/kit({dom})
+      dom:
+        specifier: 1.0.0
+        version: 1.0.0(patch_hash={hash})(react@19.0.0)
+      form:
+        specifier: 1.0.0
+        version: 1.0.0({dom})({git})
+      loop-a:
+        specifier: 1.0.0
+        version: 1.0.0(patch_hash={hash})(loop-b@1.0.0)
+      page:
+        specifier: 1.0.0
+        version: 1.0.0(form@1.0.0({dom})({git}))
+      panel:
+        specifier: 1.0.0
+        version: 1.0.0({kit})
+
+packages:
+
+  '@acme/kit@file:packages/kit':
+    resolution: {{directory: packages/kit, type: directory}}
+    peerDependencies:
+      dom: '*'
+
+  dom@1.0.0:
+    resolution: {{integrity: sha512-dom}}
+    peerDependencies:
+      react: '*'
+
+  form@1.0.0:
+    resolution: {{integrity: sha512-form}}
+    peerDependencies:
+      dom: '*'
+      git-dom: '*'
+
+  {git}:
+    resolution: {{gitHosted: true, integrity: sha512-git, tarball: {tarball}}}
+    version: 1.0.0
+
+  loop-a@1.0.0:
+    resolution: {{integrity: sha512-a}}
+    peerDependencies:
+      loop-b: '*'
+
+  loop-b@1.0.0:
+    resolution: {{integrity: sha512-b}}
+    peerDependencies:
+      loop-a: '*'
+
+  page@1.0.0:
+    resolution: {{integrity: sha512-page}}
+    peerDependencies:
+      form: '*'
+
+  panel@1.0.0:
+    resolution: {{integrity: sha512-panel}}
+    peerDependencies:
+      '@acme/kit': '*'
+
+  react@19.0.0:
+    resolution: {{integrity: sha512-react}}
+
+snapshots:
+
+  '{kit}':
+    dependencies:
+      dom: 1.0.0(patch_hash={hash})(react@19.0.0)
+
+  dom@1.0.0(patch_hash={hash})(react@19.0.0):
+    dependencies:
+      react: 19.0.0
+
+  form@1.0.0({dom})({git}):
+    dependencies:
+      dom: 1.0.0(patch_hash={hash})(react@19.0.0)
+      git-dom: {tarball}
+
+  {git}: {{}}
+
+  loop-a@1.0.0(patch_hash={hash})(loop-b@1.0.0):
+    dependencies:
+      loop-b: 1.0.0(loop-a@1.0.0)
+
+  loop-b@1.0.0(loop-a@1.0.0):
+    dependencies:
+      loop-a: 1.0.0(patch_hash={hash})(loop-b@1.0.0)
+
+  page@1.0.0(form@1.0.0({dom})({git})):
+    dependencies:
+      form: 1.0.0({dom})({git})
+
+  panel@1.0.0({kit}):
+    dependencies:
+      '@acme/kit': file:packages/kit({dom})
+
+  react@19.0.0: {{}}
+"#,
+        tarball = &git["git-dom@".len()..],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(&path, &yaml).unwrap();
+    let graph = parse(&path).unwrap();
+    assert!(graph.packages.keys().all(|key| !key.contains("patch_hash")));
+    let manifest = PackageJson {
+        dependencies: [
+            ("@acme/kit", "file:packages/kit"),
+            ("dom", "1.0.0"),
+            ("form", "1.0.0"),
+            ("loop-a", "1.0.0"),
+            ("page", "1.0.0"),
+            ("panel", "1.0.0"),
+        ]
+        .map(|(name, spec)| (name.to_string(), spec.to_string()))
+        .into(),
+        ..Default::default()
+    };
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, yaml, "{written}");
+}
+
 #[test]
 fn write_pnpm_lockfile_uses_native_alias_shape() {
     let dir = tempfile::tempdir().unwrap();
@@ -5285,57 +5664,193 @@ snapshots:
     assert!(!graph.packages.contains_key("@types/node@20.11.0"));
 }
 
+/// pnpm keys a local package by the name in its own `package.json` and spells
+/// that name on an edge that has another. The graph holds it under the edge's
+/// name alone, as a fresh resolve builds it, and is written back as it was.
 #[test]
-fn parse_keeps_a_file_alias_target_the_writer_cannot_regenerate() {
-    // pnpm writes `version: <real>@file:<path>` when a local dep is
-    // consumed under another in-tree name. That reaches the SAME generic
-    // clone branch as a registry alias whenever the package is not also a
-    // local direct dep, so the orphan sweep would see an unreferenced
-    // canonical and drop it — but the writer keys locals by `pkg.name`,
-    // not `alias_of`, so the entry could never be regenerated from the
-    // clone. The `local_source` gate on the sweep is what keeps it.
+fn a_local_package_under_another_name_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pnpm-lock.yaml");
-    std::fs::write(
-        &path,
-        r#"
-lockfileVersion: '9.0'
+    let lockfile = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
 
 importers:
 
   .:
     dependencies:
-      aliased-dep:
-        specifier: file:./vendor/real-dep
-        version: real-dep@file:vendor/real-dep
+      consumer:
+        specifier: 1.0.0
+        version: 1.0.0(@acme/database@file:packages/database)
+      db:
+        specifier: file:./packages/database
+        version: '@acme/database@file:packages/database'
+      holder:
+        specifier: file:./holder
+        version: file:holder
+      packed:
+        specifier: file:./real.tgz
+        version: real@file:real.tgz
 
 packages:
 
-  real-dep@file:vendor/real-dep:
-    resolution: {directory: vendor/real-dep, type: directory}
-"#,
-    )
-    .unwrap();
+  '@acme/database@file:packages/database':
+    resolution: {directory: packages/database, type: directory}
+
+  consumer@1.0.0:
+    resolution: {integrity: sha512-consumer}
+    peerDependencies:
+      db: '*'
+
+  holder@file:holder:
+    resolution: {directory: holder, type: directory}
+
+  real@file:real.tgz:
+    resolution: {integrity: sha512-fake, tarball: file:real.tgz}
+    version: 1.0.0
+
+snapshots:
+
+  '@acme/database@file:packages/database': {}
+
+  consumer@1.0.0(@acme/database@file:packages/database):
+    dependencies:
+      db: '@acme/database@file:packages/database'
+
+  holder@file:holder:
+    dependencies:
+      inner: '@acme/database@file:packages/database'
+
+  real@file:real.tgz: {}
+"#;
+    std::fs::write(&path, lockfile).unwrap();
 
     let graph = parse(&path).unwrap();
+    let database = LocalSource::Directory("packages/database".into());
+    let packed = LocalSource::Tarball("real.tgz".into());
+    let keys: Vec<&String> = graph.packages.keys().collect();
+    let mut expected = [
+        database.dep_path("db"),
+        LocalSource::Directory("holder".into()).dep_path("holder"),
+        database.dep_path("inner"),
+        packed.dep_path("packed"),
+        format!("consumer@1.0.0({})", database.dep_path("@acme/database")),
+    ];
+    expected.sort();
+    assert_eq!(keys, expected.iter().collect::<Vec<_>>());
+    let direct = |name: &str| {
+        let dep = graph.importers["."].iter().find(|dep| dep.name == name);
+        &graph.packages[&dep.unwrap().dep_path]
+    };
+    assert_eq!(direct("db").alias_of.as_deref(), Some("@acme/database"));
+    assert_eq!(direct("packed").alias_of.as_deref(), Some("real"));
 
-    assert!(
-        graph
-            .packages
-            .contains_key(&LocalSource::Directory("vendor/real-dep".into()).dep_path("real-dep")),
-        "a file: alias target must survive the sweep: {:?}",
-        graph.packages.keys().collect::<Vec<_>>()
-    );
-    let direct = graph.importers["."]
-        .iter()
-        .find(|dep| dep.name == "aliased-dep")
-        .expect("the alias stays a direct dependency");
-    assert!(
-        graph.packages.contains_key(&direct.dep_path),
-        "the importer must reach its alias at {}: {:?}",
-        direct.dep_path,
-        graph.packages.keys().collect::<Vec<_>>()
-    );
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
+
+    // A lockfile that isn't pnpm's keys it by the edge's name and has the own one
+    // in a field, which a build rule may be written for.
+    let path = dir.path().join("nub.lock");
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    let reread = parse(&path).unwrap();
+    for (key, pkg) in &graph.packages {
+        assert_eq!(reread.packages[key].alias_of, pkg.alias_of, "{key}");
+    }
+}
+
+/// The edge to a renamed tarball or git package was left at the URL while the
+/// package moved to its hashed key, so an install skipped the dependency and
+/// still succeeded.
+#[test]
+fn a_renamed_tarball_or_git_dependency_reaches_its_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let lockfile = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      cloned:
+        specifier: git+ssh://git@example.com/acme/tool.git
+        version: '@acme/tool@git+ssh://git@example.com/acme/tool.git#0123456789abcdef0123456789abcdef01234567(core@1.0.0)'
+      consumer:
+        specifier: 1.0.0
+        version: 1.0.0(real@https://example.com/real.tgz(core@1.0.0))
+      core:
+        specifier: 1.0.0
+        version: 1.0.0
+      packed:
+        specifier: https://example.com/real.tgz
+        version: real@https://example.com/real.tgz(core@1.0.0)
+      renamed:
+        specifier: npm:consumer@1.0.0
+        version: consumer@1.0.0(real@https://example.com/real.tgz(core@1.0.0))
+
+packages:
+
+  '@acme/tool@git+ssh://git@example.com/acme/tool.git#0123456789abcdef0123456789abcdef01234567':
+    resolution: {commit: 0123456789abcdef0123456789abcdef01234567, repo: git+ssh://git@example.com/acme/tool.git, type: git}
+    version: 1.2.3
+    peerDependencies:
+      core: '*'
+
+  consumer@1.0.0:
+    resolution: {integrity: sha512-consumer}
+    peerDependencies:
+      packed: '*'
+
+  core@1.0.0:
+    resolution: {integrity: sha512-core}
+
+  plain@https://example.com/plain.tgz:
+    resolution: {integrity: sha512-plain, tarball: https://example.com/plain.tgz}
+    version: 1.2.3
+
+  real@https://example.com/real.tgz:
+    resolution: {integrity: sha512-real, tarball: https://example.com/real.tgz}
+    version: 1.2.3
+    peerDependencies:
+      core: '*'
+
+snapshots:
+
+  '@acme/tool@git+ssh://git@example.com/acme/tool.git#0123456789abcdef0123456789abcdef01234567(core@1.0.0)':
+    dependencies:
+      core: 1.0.0
+
+  consumer@1.0.0(real@https://example.com/real.tgz(core@1.0.0)):
+    dependencies:
+      inner: plain@https://example.com/plain.tgz
+      packed: real@https://example.com/real.tgz(core@1.0.0)
+
+  core@1.0.0: {}
+
+  plain@https://example.com/plain.tgz: {}
+
+  real@https://example.com/real.tgz(core@1.0.0):
+    dependencies:
+      core: 1.0.0
+"#;
+    std::fs::write(&path, lockfile).unwrap();
+
+    let graph = parse(&path).unwrap();
+    for (name, real) in [("cloned", "@acme/tool"), ("packed", "real")] {
+        let dep = graph.importers["."].iter().find(|dep| dep.name == name);
+        let dep_path = &dep.unwrap().dep_path;
+        let pkg = graph.packages.get(dep_path);
+        let pkg = pkg.unwrap_or_else(|| panic!("{dep_path} in {:?}", graph.packages.keys()));
+        assert_eq!(pkg.alias_of.as_deref(), Some(real));
+    }
+
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
 }
 
 #[test]
@@ -5518,6 +6033,56 @@ snapshots:
         graph.packages.contains_key("string-width@5.1.2"),
         "the non-aliased sibling version is untouched by the sweep"
     );
+}
+
+// What Nub 0.11.5 wrote for `"foo": "npm:foo@^1"`. Read as an alias, it named a
+// `foo@foo@1.0.0` no package had, and an install left `foo` out in silence.
+#[test]
+fn parse_reads_a_dependency_aliased_to_its_own_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &path,
+        r#"
+lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      '@acme/ui':
+        specifier: npm:@acme/ui@^1.0.0
+        version: '@acme/ui@1.0.0(react@18.2.0)'
+      react:
+        specifier: 18.2.0
+        version: 18.2.0
+
+packages:
+  '@acme/ui@1.0.0':
+    resolution: {integrity: sha512-fake}
+  react@18.2.0:
+    resolution: {integrity: sha512-fake}
+  tiny@2.0.0:
+    resolution: {integrity: sha512-fake}
+
+snapshots:
+  '@acme/ui@1.0.0(react@18.2.0)':
+    dependencies:
+      react: 18.2.0
+      tiny: tiny@2.0.0
+  react@18.2.0: {}
+  tiny@2.0.0: {}
+"#,
+    )
+    .unwrap();
+
+    let graph = parse(&path).unwrap();
+
+    let direct = &graph.importers["."][0];
+    assert_eq!(direct.dep_path, "@acme/ui@1.0.0(react@18.2.0)");
+    let ui = &graph.packages[&direct.dep_path];
+    assert_eq!(ui.alias_of, None);
+    assert_eq!(ui.dependencies["tiny"], "2.0.0");
+    assert!(graph.packages.contains_key("tiny@2.0.0"));
 }
 
 #[test]
@@ -5816,7 +6381,7 @@ fn git_resolution_integrity_roundtrips() {
 }
 
 #[test]
-fn writer_emits_git_hosted_for_hosted_git_resolution() {
+fn a_cloned_repository_is_not_marked_as_an_archive() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
     let dep_path =
@@ -5857,7 +6422,7 @@ fn writer_emits_git_hosted_for_hosted_git_resolution() {
 
     write(&lockfile_path, &graph, &manifest).unwrap();
     let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
-    assert!(yaml.contains("gitHosted: true"), "{yaml}");
+    assert!(!yaml.contains("gitHosted"), "{yaml}");
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
 }
 
@@ -5982,6 +6547,7 @@ snapshots:
         &path,
         ParseOptions {
             strict_store_integrity: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -6147,6 +6713,66 @@ snapshots:
         panic!("expected git local source, got {:?}", pkg.local_source);
     };
     assert_eq!(git.resolved, full_commit);
+}
+
+/// pnpm stores a private hosted repo it reached over SSH in SCP form
+/// (`repo: git@github.com:…`) but names it `git+ssh://…` in the package key
+/// and in its parent's edge. The edge must reach the package, or a frozen
+/// install reports the edge as missing from the lockfile.
+#[test]
+fn transitive_git_edge_reaches_package_stored_in_scp_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let commit = "fb8aada17987425b093aaf03d39d6412f9f0fab4";
+    let id = format!("git+ssh://git@github.com/acme/private.git#{commit}");
+    std::fs::write(
+        &path,
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+  .:
+    dependencies:
+      parent:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+  parent@1.0.0:
+    resolution: {{integrity: sha512-parent}}
+  private@{id}:
+    resolution: {{commit: {commit}, repo: git@github.com:acme/private.git, type: git}}
+    version: 1.2.3
+
+snapshots:
+  parent@1.0.0:
+    dependencies:
+      private: {id}
+  private@{id}: {{}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let graph = parse(&path).unwrap();
+    let edge = &graph.packages["parent@1.0.0"].dependencies["private"];
+    let key = crate::resolve_dep_edge("private", edge, |k| graph.packages.contains_key(k))
+        .unwrap_or_else(|| {
+            panic!(
+                "edge {edge} reaches no package in {:?}",
+                graph.packages.keys()
+            )
+        });
+    let pkg = &graph.packages[&key];
+    assert_eq!(pkg.name, "private");
+    let Some(LocalSource::Git(git)) = &pkg.local_source else {
+        panic!("expected git local source, got {:?}", pkg.local_source);
+    };
+    assert_eq!(git.resolved, commit);
 }
 
 #[test]
@@ -6444,7 +7070,7 @@ snapshots:
     assert!(graph.importers.get(".").unwrap().is_empty());
     assert!(graph.packages.is_empty());
 
-    let pin = graph.runtimes.get("node").expect("node pin parsed");
+    let pin = graph.runtimes["."].get("node").expect("node pin parsed");
     assert_eq!(pin.specifier, "^24.4.0");
     assert_eq!(pin.version, "24.4.1");
     assert!(pin.dev);
@@ -6481,7 +7107,7 @@ fn runtime_pin_round_trips_through_write() {
     let dir = tempfile::tempdir().unwrap();
     let mut graph = LockfileGraph::default();
     graph.importers.insert(".".to_string(), Vec::new());
-    graph.runtimes.insert(
+    graph.runtimes.entry(".".to_string()).or_default().insert(
         "node".to_string(),
         RuntimePin {
             specifier: "^24.4.0".to_string(),
@@ -6587,7 +7213,7 @@ fn runtime_pin_merge_unions_variants() {
     fn graph_with_pin(os: &str) -> LockfileGraph {
         let mut g = LockfileGraph::default();
         g.importers.insert(".".to_string(), Vec::new());
-        g.runtimes.insert(
+        g.runtimes.entry(".".to_string()).or_default().insert(
             "node".to_string(),
             RuntimePin {
                 specifier: "^1.0.0".to_string(),
@@ -6619,7 +7245,7 @@ fn runtime_pin_merge_unions_variants() {
     assert_eq!(report.merged_files.len(), 1);
 
     let merged = parse(&dir.path().join("aube-lock.yaml")).unwrap();
-    let pin = merged.runtimes.get("node").unwrap();
+    let pin = &merged.runtimes["."]["node"];
     let mut oses: Vec<&str> = pin
         .variants
         .iter()
@@ -6643,7 +7269,7 @@ fn runtime_pin_drift_detection() {
 
     let mut graph = LockfileGraph::default();
     graph.importers.insert(".".to_string(), Vec::new());
-    graph.runtimes.insert(
+    graph.runtimes.entry(".".to_string()).or_default().insert(
         "node".to_string(),
         RuntimePin {
             specifier: "^24.4.0".to_string(),
@@ -6678,17 +7304,19 @@ fn runtime_pin_drift_detection() {
         "removed devEngines must be stale"
     );
 
-    // Entry still names node but drops the version: no concrete
-    // range to contradict the pin — must stay fresh (a hard frozen
-    // failure here would fire on a field that changes nothing).
-    let versionless: PackageJson =
-        serde_json::from_str(r#"{"name": "t", "devEngines": {"runtime": {"name": "node"}}}"#)
-            .unwrap();
-    assert_eq!(
-        graph.check_drift(&versionless, &empty, &[], &empty_catalogs),
-        DriftStatus::Fresh,
-        "version-less devEngines entry must not read as a removed pin"
-    );
+    // pnpm records what it downloads, so an entry that names node and has
+    // nothing downloaded doesn't hold the pin.
+    for entry in [
+        r#"{"name": "node", "version": "^24.4.0", "onFail": "warn"}"#,
+        r#"{"name": "node", "version": "^24.4.0"}"#,
+        r#"{"name": "node", "onFail": "download"}"#,
+        r#"[{"name": "node", "version": "22"}, {"name": "node", "version": "^24.4.0", "onFail": "download"}]"#,
+    ] {
+        let json = format!(r#"{{"name": "t", "devEngines": {{"runtime": {entry}}}}}"#);
+        let manifest: PackageJson = serde_json::from_str(&json).unwrap();
+        let status = graph.check_drift(&manifest, &empty, &[], &empty_catalogs);
+        assert!(matches!(status, DriftStatus::Stale { .. }), "{entry}");
+    }
 
     // No pin recorded + devEngines present → not drift (the install
     // driver records the pin on formats that support it).
@@ -7020,16 +7648,16 @@ mod lockfile_version_properties {
         }
 
         /// Whatever the encoding, a version resolves iff the reader
-        /// would accept it, and the accept threshold is exactly 9.
+        /// would accept it, and 9 is the only one it accepts.
         #[test]
         fn acceptance_tracks_the_v9_baseline(major in 0u64..64) {
             let quoted = yaml_serde::Value::String(format!("{major}.0"));
             let bare = yaml_serde::Value::Number(major.into());
             let accepted = |v: &yaml_serde::Value| {
-                lockfile_version_major(v).is_some_and(|m| m >= super::super::read::MIN_LOCKFILE_VERSION)
+                lockfile_version_major(v) == Some(super::super::read::LOCKFILE_MAJOR)
             };
-            prop_assert_eq!(accepted(&quoted), major >= 9);
-            prop_assert_eq!(accepted(&bare), major >= 9);
+            prop_assert_eq!(accepted(&quoted), major == 9);
+            prop_assert_eq!(accepted(&bare), major == 9);
         }
     }
 }

@@ -81,7 +81,15 @@ impl RegistryClient {
             network_mode: NetworkMode::Online,
             fetch_policy,
             named_routes: std::sync::RwLock::new(BTreeMap::new()),
+            named_registries: Vec::new(),
         }
+    }
+
+    /// The URLs of the project's `namedRegistries`, which can share a host with
+    /// the configured registry.
+    pub fn with_named_registries(mut self, urls: impl IntoIterator<Item = String>) -> Self {
+        self.named_registries = urls.into_iter().collect();
+        self
     }
 
     /// Return (and lazily insert) the per-name mutex from
@@ -134,8 +142,9 @@ impl RegistryClient {
         // TLS+TCP+ALPN cost on the cold path.
         //
         // `aube_util::http::prewarm` honors `AUBE_DISABLE_SPECULATIVE_TLS=1`.
+        let registry = &self.config.registry;
         let mut targets: Vec<(reqwest::Client, String)> =
-            vec![(self.http.clone(), self.config.registry.clone())];
+            vec![(self.http_for(registry).clone(), registry.clone())];
         // Lowercase + trim trailing `/` so `Registry.NPMjs.org` and
         // `https://registry.npmjs.org/` collapse to the same prewarm
         // target. URL hosts are case-insensitive per RFC 3986 §3.2.2.

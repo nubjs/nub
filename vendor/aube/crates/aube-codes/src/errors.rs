@@ -28,6 +28,7 @@ pub const ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY: &str = "ERR_AUBE_UNSUPPORTED_NAME
 pub const ERR_AUBE_NO_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATCHING_VERSION";
 pub const ERR_AUBE_NO_MATURE_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATURE_MATCHING_VERSION";
 pub const ERR_AUBE_RELEASE_AGE_MISSING_TIME: &str = "ERR_AUBE_RELEASE_AGE_MISSING_TIME";
+pub const ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION: &str = "ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION";
 pub const ERR_AUBE_REGISTRY_ERROR: &str = "ERR_AUBE_REGISTRY_ERROR";
 pub const ERR_AUBE_UNKNOWN_CATALOG: &str = "ERR_AUBE_UNKNOWN_CATALOG";
 pub const ERR_AUBE_UNKNOWN_CATALOG_ENTRY: &str = "ERR_AUBE_UNKNOWN_CATALOG_ENTRY";
@@ -39,6 +40,7 @@ pub const ERR_AUBE_TRUST_MISSING_TIME: &str = "ERR_AUBE_TRUST_MISSING_TIME";
 // to a `name: &str =\n    "name";` two-liner for any const past col 100.
 #[rustfmt::skip] pub const ERR_AUBE_TRUST_EXCLUDE_INVALID_VERSION_UNION: &str = "ERR_AUBE_TRUST_EXCLUDE_INVALID_VERSION_UNION";
 #[rustfmt::skip] pub const ERR_AUBE_TRUST_EXCLUDE_NAME_GLOB_WITH_VERSIONS: &str = "ERR_AUBE_TRUST_EXCLUDE_NAME_GLOB_WITH_VERSIONS";
+pub const ERR_AUBE_GIT_WORKSPACE_NAME: &str = "ERR_AUBE_GIT_WORKSPACE_NAME";
 pub const ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED: &str = "ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED";
 
 // ── registry / network ──────────────────────────────────────────────
@@ -93,6 +95,7 @@ pub const ERR_AUBE_SCRIPT_NON_ZERO_EXIT: &str = "ERR_AUBE_SCRIPT_NON_ZERO_EXIT";
 #[rustfmt::skip] pub const ERR_AUBE_BUILD_POLICY_WILDCARD_WITH_VERSION: &str = "ERR_AUBE_BUILD_POLICY_WILDCARD_WITH_VERSION";
 pub const ERR_AUBE_IGNORED_BUILDS: &str = "ERR_AUBE_IGNORED_BUILDS";
 #[rustfmt::skip] pub const ERR_AUBE_GIT_DEP_PREPARE_NOT_ALLOWED: &str = "ERR_AUBE_GIT_DEP_PREPARE_NOT_ALLOWED";
+pub const ERR_AUBE_REBUILD_NEEDS_INSTALL: &str = "ERR_AUBE_REBUILD_NEEDS_INSTALL";
 
 // ── workspace / filter ──────────────────────────────────────────────
 pub const ERR_AUBE_WORKSPACE_PARSE: &str = "ERR_AUBE_WORKSPACE_PARSE";
@@ -262,6 +265,12 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: Some(28),
     },
     CodeMeta {
+        name: ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION,
+        category: category::RESOLVER,
+        description: "The lockfile holds a version that is younger than `minimumReleaseAge`, or whose publish time can't be found. `minimumReleaseAgeExclude` lets a package in, and `trustLockfile` skips the check.",
+        exit_code: Some(29),
+    },
+    CodeMeta {
         name: ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
         category: category::RESOLVER,
         description: "Transitive dep used a `git:` / `file:` / `tarball` specifier and `blockExoticSubdeps=true`.",
@@ -290,6 +299,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::RESOLVER,
         description: "The catalog exists but has no entry for the requested package.",
         exit_code: Some(26),
+    },
+    CodeMeta {
+        name: ERR_AUBE_GIT_WORKSPACE_NAME,
+        category: category::RESOLVER,
+        description: "A git dependency asks for a package by its name in the repository's workspace (Yarn's `workspace=<name>`), and only a directory can be installed from a repository.",
+        exit_code: None,
     },
     CodeMeta {
         name: ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED,
@@ -530,6 +545,12 @@ pub const ALL: &[CodeMeta] = &[
         name: ERR_AUBE_GIT_DEP_PREPARE_NOT_ALLOWED,
         category: category::SCRIPTS,
         description: "A git dependency has to be built before it is installed (a `prepare` script, or a `prepack`-style script with its `main` missing), and the build allowlist neither allows nor denies it. Allow it by its exact source key or its repository key; a bare package name does not approve a git checkout.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_REBUILD_NEEDS_INSTALL,
+        category: category::SCRIPTS,
+        description: "`aube rebuild` was asked to build a package that still shares its directory in the global virtual store with projects that don't build it, and the last install left out the workspace project it is installed for. Nothing was built. Run `aube install`, which gives the package a directory of its own and runs the approved scripts.",
         exit_code: None,
     },
     // Linker

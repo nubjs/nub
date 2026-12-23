@@ -356,6 +356,7 @@ pub async fn run(
             global_pnpmfile: None,
             // A fresh install into the deploy target, not a stage
             // chained after one — it runs the hook itself.
+            picked_versions: Default::default(),
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,
@@ -365,6 +366,7 @@ pub async fn run(
             network_mode,
             minimum_release_age_override: None,
             revalidate_release_policy: false,
+            locked_versions_checked: false,
             strict_no_lockfile: false,
             force: false,
             cli_flags: vec![(
@@ -374,6 +376,7 @@ pub async fn run(
             env_snapshot: aube_settings::values::capture_env(),
             git_prepare_depth: 0,
             inherited_build_policy: None,
+            source_scripts: None,
             build_policy_override: None,
             workspace_filter: aube_workspace::selector::EffectiveFilter::default(),
             skip_root_lifecycle: false,

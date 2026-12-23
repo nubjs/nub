@@ -18,8 +18,8 @@
 //
 // THE TRANSPORT IS GIT, NOT RSYNC, AND THAT IS THE REAL TRADE-OFF. GitHub Actions builds a
 // REF, so your work must be pushed before it can be built. Uncommitted edits are invisible to
-// it. That makes this a "build what I just pushed" tool, not an inner-loop tool — the ~5s warm
-// local incremental remains the fastest way to iterate and should stay local.
+// it. That makes this a "build what I just pushed" tool, not an inner-loop tool: check an edit
+// with remote-build.ts, and come here when you need the macOS artifact.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, copyFileSync, readdirSync, renameSync, rmSync } from "node:fs";

@@ -173,18 +173,25 @@ impl FileSources {
             managed_aube_config: config::load_managed_aube_config_entries(),
             user_npmrc: npmrc.user,
             project_npmrc: npmrc.project,
-            project_config_settings: aube_util::engine_context().project_config_settings,
+            project_config_settings: aube_util::engine_context().project_config_settings.clone(),
             user_aube_config: config::load_user_aube_config_entries(),
             project_aube_config: config::load_project_aube_config_entries(cwd),
             global_config_yaml: load_global_config_yaml(),
         }
     }
 
-    pub(crate) fn extend_project_sources(&mut self, cwd: &Path) {
-        let npmrc = aube_registry::config::load_npmrc_entries_split(cwd);
-        self.project_npmrc.extend(npmrc.project);
-        self.project_aube_config
-            .extend(config::load_project_aube_config_entries(cwd));
+    /// [`FileSources::load`] without the project's own files: the user,
+    /// managed and global tiers alone, read without opening a project file.
+    pub(crate) fn load_user(cwd: &Path) -> Self {
+        Self {
+            managed_aube_config: config::load_managed_aube_config_entries(),
+            user_npmrc: aube_registry::config::load_user_npmrc_settings(cwd),
+            project_npmrc: Vec::new(),
+            project_config_settings: Vec::new(),
+            user_aube_config: config::load_user_aube_config_entries(),
+            project_aube_config: Vec::new(),
+            global_config_yaml: load_global_config_yaml(),
+        }
     }
 
     pub(crate) fn ctx<'a>(
@@ -249,7 +256,7 @@ pub fn load_global_config_yaml() -> std::collections::BTreeMap<String, yaml_serd
 /// to the given default when none was set on the command line.
 pub(crate) fn chained_frozen_mode(default: install::FrozenMode) -> install::FrozenMode {
     match global_frozen_override() {
-        Some(ovr) => install::FrozenMode::from_override(Some(ovr), None, false),
+        Some(ovr) => install::FrozenMode::from_override(Some(ovr), false),
         None => default,
     }
 }
@@ -528,11 +535,10 @@ pub(crate) fn resolved_store_dir_with_ctx(
 /// The store root for the PROJECT, anchored exactly where the install
 /// pipeline anchors it — [`crate::dirs::workspace_or_project_root`],
 /// which walks UP to the workspace root — not the process cwd. An
-/// embedder resolving a store-adjacent tier must use this: a command run
-/// from inside a workspace member sees neither the root `.npmrc` nor the
-/// root `pnpm-workspace.yaml`, so a cwd-anchored resolution silently
-/// returns the default while the engine's own store handle honors the
-/// override (#643).
+/// embedder resolving a store-adjacent tier must use this: a `store-dir` in the
+/// root `.npmrc` counts relative to the root, so a cwd-anchored resolution
+/// from inside a member names another directory than the engine's own store
+/// handle (#643).
 pub fn resolved_project_store_dir() -> Option<std::path::PathBuf> {
     let anchor = crate::dirs::workspace_or_project_root()
         .or_else(|_| crate::dirs::cwd())
@@ -568,6 +574,37 @@ fn home_dir_os() -> Option<std::ffi::OsString> {
     aube_util::env::home_dir().map(|p| p.into_os_string())
 }
 
+/// The workspace yaml's settings for a command in `cwd`. `.npmrc` is layered
+/// from the workspace root down to `cwd`; the yaml sits at the root alone, and
+/// its relative paths count from there.
+pub(crate) fn workspace_yaml_settings(
+    cwd: &std::path::Path,
+) -> std::collections::BTreeMap<String, yaml_serde::Value> {
+    let root = crate::dirs::find_workspace_yaml_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let mut raw = aube_manifest::workspace::load_raw(&root).unwrap_or_default();
+    if root != cwd {
+        for key in [
+            "cacheDir",
+            "globalVirtualStoreDir",
+            "lockfileDir",
+            "storeDir",
+        ] {
+            if let Some(yaml_serde::Value::String(path)) = raw.get_mut(key)
+                && let Some(from_root) = expand_setting_path(path, &root)
+            {
+                *path = from_root.to_string_lossy().into_owned();
+            }
+        }
+    }
+    raw
+}
+
+/// The scripts a recursive run may start only when every selected project of
+/// the workspace at `root` has them.
+pub fn required_scripts(root: &std::path::Path) -> Vec<String> {
+    with_settings_ctx(root, aube_settings::resolved::required_scripts).unwrap_or_default()
+}
+
 /// Build a file-only `ResolveCtx` for `cwd` and call `f` with it.
 /// Handles the temporary ownership of npmrc/workspace/env data so
 /// callers don't need to import `yaml_serde`.
@@ -578,13 +615,28 @@ pub(crate) fn with_settings_ctx<T>(
     with_settings_ctx_and_cli(cwd, &[], f)
 }
 
+/// [`with_settings_ctx`] with no project source: no project `.npmrc`,
+/// project config or workspace YAML. For the settings that place the global
+/// install and bin directories, which no project may move, so a global
+/// command finds them where every other one does, from any directory (npm
+/// reads no project config in global mode).
+pub(crate) fn with_user_settings_ctx<T>(
+    cwd: &std::path::Path,
+    f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
+) -> T {
+    let files = FileSources::load_user(cwd);
+    let no_workspace = std::collections::BTreeMap::new();
+    let ctx = files.ctx(&no_workspace, aube_settings::values::process_env(), &[]);
+    f(&ctx)
+}
+
 pub(crate) fn with_settings_ctx_and_cli<T>(
     cwd: &std::path::Path,
     cli: &[(String, String)],
     f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
 ) -> T {
     let files = FileSources::load(cwd);
-    let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+    let raw_workspace = workspace_yaml_settings(cwd);
     // `process_env()` returns a `&'static` borrow of the once-captured
     // env. Avoids cloning ~200-500 String pairs every time a command
     // builds a ResolveCtx (the typical path hits this 5+ times per
@@ -627,6 +679,96 @@ pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::Regis
     }
     let policy = resolve_fetch_policy(cwd);
     aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
+        .with_named_registries(super::discover_named_registries(cwd).into_values())
+}
+
+/// The packages in `graph` that `cwd`'s dependencies ask a named registry for and
+/// that an install would take from the configured one.
+pub(crate) fn misplaced_packages<'a>(
+    cwd: &std::path::Path,
+    graph: &'a aube_lockfile::LockfileGraph,
+) -> Vec<aube_resolver::MisplacedPackage<'a>> {
+    let registries = super::discover_named_registries(cwd);
+    if registries.is_empty() {
+        return Vec::new();
+    }
+    let client = std::cell::LazyCell::new(|| make_client(cwd));
+    aube_resolver::misplaced_packages(graph, &registries, |name, url| {
+        client.is_pinned_elsewhere(name, url)
+    })
+}
+
+/// Refuse a lockfile that an install must take as it is while it holds
+/// [`misplaced_packages`]. The named registry is asked for each, since one that
+/// hands out addresses of the configured registry leaves the same traces.
+pub(crate) async fn refuse_misplaced_packages(
+    cwd: &std::path::Path,
+    graph: &aube_lockfile::LockfileGraph,
+    network_mode: aube_registry::NetworkMode,
+) -> miette::Result<()> {
+    let misplaced = misplaced_packages(cwd, graph);
+    if misplaced.is_empty() {
+        return Ok(());
+    }
+    let client = make_client(cwd).with_network_mode(network_mode);
+    let cache_dir = super::packument_cache_dir_for_cwd(cwd);
+    for package in misplaced {
+        let aube_resolver::MisplacedPackage {
+            dependency,
+            specifier,
+            registry,
+            locked,
+        } = package;
+        let (name, version) = (locked.registry_name(), &locked.version);
+        client.record_named_route(name.to_string(), registry.clone());
+        let registry = aube_util::url::redact_url(&registry);
+        let problem = match client.fetch_packument_cached(name, &cache_dir).await {
+            Ok(packument) => {
+                let version = packument.versions.get(version);
+                match version.and_then(|it| it.dist.as_ref()?.integrity.as_ref()) {
+                    Some(integrity) if Some(integrity) == locked.integrity.as_ref() => continue,
+                    Some(_) => "has another package under that version".to_string(),
+                    None => "has no such version".to_string(),
+                }
+            }
+            Err(aube_registry::Error::NotFound(_)) => "has no such package".to_string(),
+            Err(error) => format!("could not be asked: {error}"),
+        };
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+            "lockfile is out of date with package.json: {dependency} is locked to {name}@{version}, but {specifier} asks {registry} for it, which {problem}\n\
+             help: run without --frozen-lockfile to update the lockfile"
+        ));
+    }
+    Ok(())
+}
+
+/// [`make_client`] for a command that reads the packages of `specs`, the
+/// project's dependencies by key and spec. One that a spec asks one of the
+/// project's `namedRegistries` for is only asked of that registry.
+pub(crate) fn make_client_for<'a>(
+    cwd: &std::path::Path,
+    specs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> aube_registry::client::RegistryClient {
+    let client = make_client(cwd);
+    let registries = super::discover_named_registries(cwd);
+    if registries.is_empty() {
+        return client;
+    }
+    let catalogs = super::discover_catalogs(cwd).unwrap_or_default();
+    for (key, spec) in specs {
+        let entry = spec.strip_prefix("catalog:").and_then(|name| {
+            let name = if name.is_empty() { "default" } else { name };
+            catalogs.get(name)?.get(key)
+        });
+        let spec = entry.map_or(spec, String::as_str);
+        if let Some((registry, package, _)) =
+            aube_resolver::parse_named_registry_spec(spec, key, &registries)
+        {
+            client.record_named_route(package.unwrap_or_else(|| key.to_string()), registry);
+        }
+    }
+    client
 }
 
 /// Run the pnpmfile `preResolution` hook before the resolver walks
@@ -668,22 +810,12 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
     // hook sees then are the ones pnpm stamps into its synthesized
     // empty lockfile. When a lockfile exists its own `settings:` header
     // is authoritative and this is never consulted.
-    let (settings, peers_suffix_max_length) = if existing.is_some() {
+    let settings = if existing.is_some() {
         // Unread on this arm: with a lockfile to project, the synthesized
-        // object these two feed is never built.
-        (aube_lockfile::LockfileSettings::default(), 0)
+        // object it feeds is never built.
+        aube_lockfile::LockfileSettings::default()
     } else {
-        with_settings_ctx(cwd, |ctx| {
-            (
-                aube_lockfile::LockfileSettings {
-                    auto_install_peers: aube_settings::resolved::auto_install_peers(ctx),
-                    exclude_links_from_lockfile:
-                        aube_settings::resolved::exclude_links_from_lockfile(ctx),
-                    ..Default::default()
-                },
-                aube_settings::resolved::peers_suffix_max_length(ctx),
-            )
-        })
+        with_settings_ctx(cwd, super::install::settings::recorded_settings)
     };
     let ctx = crate::pnpmfile::PreResolutionContext::from_existing(
         crate::pnpmfile::PreResolutionInputs {
@@ -693,7 +825,6 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
             manifest,
             importer_ids,
             settings,
-            peers_suffix_max_length,
             registries,
         },
     );
@@ -718,34 +849,29 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
 /// through here).
 ///
 /// Reads `.npmrc` + workspace yaml once via `with_settings_ctx`,
-/// detects the existing lockfile kind so the platform-widening
-/// behaves identically to the install that wrote that lockfile, and
-/// passes `minimum_release_age_override = None` since these commands
+/// and passes `minimum_release_age_override = None` since these commands
 /// don't expose `--minimum-release-age` today. `ignore_scripts` is the
 /// command's `--ignore-scripts`: resolving an `exec:` dependency runs it.
+/// `target_lockfile_kind` is the format of the lockfile the command writes, by
+/// which it resolves as the install that wrote that lockfile did. A workspace
+/// member's can be in the workspace root, so `cwd` does not say.
 pub(crate) fn build_resolver(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     catalogs: CatalogMap,
     ignore_scripts: Option<bool>,
+    target_lockfile_kind: aube_lockfile::LockfileKind,
 ) -> miette::Result<aube_resolver::Resolver> {
-    let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
+    let yaml_root = crate::dirs::find_workspace_yaml_root(cwd);
+    let (ws_config, raw_workspace) =
+        aube_manifest::workspace::load_both(yaml_root.as_deref().unwrap_or(cwd))
+            .unwrap_or_default();
     let files = FileSources::load(cwd);
     let env = aube_settings::values::process_env();
     let cli: Vec<_> = super::ignore_scripts_flag(ignore_scripts)
         .into_iter()
         .collect();
     let ctx = files.ctx(&raw_workspace, env, &cli);
-    // `aube update` and friends always rewrite a lockfile, so pick a
-    // target kind. Resolve the project's format (existing lockfile,
-    // or the `package.json`-declared package manager's format on a
-    // fresh project) to match install's cross-platform widening rules
-    // — a project on `pnpm-lock.yaml` keeps pnpm's host-only optional
-    // set, `aube-lock.yaml` gets the wide aube default. Errors when
-    // the declaration contradicts the on-disk lockfiles or several
-    // tools' lockfiles coexist undeclared.
-    let target_lockfile_kind =
-        Some(resolve_lockfile_kind_for_write(cwd)?.unwrap_or_else(|| default_lockfile_kind(&ctx)));
     // `add`/`update`/`dedupe`/`audit` route `<alias>:<spec>` deps the same as
     // install; empty under any non-pnpm posture.
     let named_registries = super::discover_named_registries(cwd);
@@ -760,7 +886,7 @@ pub(crate) fn build_resolver(
             workspace_catalogs: &catalogs,
             named_registries: &named_registries,
             minimum_release_age_override: None,
-            target_lockfile_kind,
+            target_lockfile_kind: Some(target_lockfile_kind),
             dependency_policy,
             // Update / add / dedupe / audit deliberately skip the
             // full-packument disk cache install populates: the cache's
@@ -791,6 +917,14 @@ pub(crate) fn resolve_lockfile_kind_for_write(
         .map_err(miette::Report::new)
 }
 
+/// The format `cwd`'s lockfile is in, or a first one is written in.
+pub(crate) fn lockfile_kind_for_write(
+    cwd: &std::path::Path,
+) -> miette::Result<aube_lockfile::LockfileKind> {
+    Ok(resolve_lockfile_kind_for_write(cwd)?
+        .unwrap_or_else(|| with_settings_ctx(cwd, default_lockfile_kind)))
+}
+
 /// Resolve [`aube_registry::config::FetchPolicy`] from the same
 /// sources the rest of the CLI consumes settings from. Kept separate
 /// from [`make_client`] so tests and ad-hoc callers (publish,
@@ -798,9 +932,7 @@ pub(crate) fn resolve_lockfile_kind_for_write(
 /// boilerplate.
 pub(crate) fn resolve_fetch_policy(cwd: &std::path::Path) -> aube_registry::config::FetchPolicy {
     let files = FileSources::load(cwd);
-    let workspace_yaml = aube_manifest::workspace::load_both(cwd)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
+    let workspace_yaml = workspace_yaml_settings(cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&workspace_yaml, env, fetch_cli_overrides());
     aube_registry::config::FetchPolicy::from_ctx(&ctx)
@@ -950,13 +1082,6 @@ pub(crate) fn default_lockfile_kind(
         Format::Yarn => aube_lockfile::LockfileKind::Yarn,
         Format::Bun => aube_lockfile::LockfileKind::Bun,
     }
-}
-
-/// Load `.npmrc` + `pnpm-workspace.yaml` for `cwd` and resolve the
-/// effective fresh-project lockfile format in one call. Convenience
-/// for call sites that don't already hold a `ResolveCtx`.
-pub(crate) fn default_lockfile_kind_for_cwd(cwd: &std::path::Path) -> aube_lockfile::LockfileKind {
-    with_settings_ctx(cwd, default_lockfile_kind)
 }
 
 /// Project-level `node_modules` directory name (pnpm's `modulesDir`

@@ -213,6 +213,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     let shape = if opts.smol { Shape::Smol } else { Shape::Embed };
     let cache_root = discovery::cache_dir()
         .context("no writable cache dir for compile-time Node provisioning")?;
+    // Every rebuild unpacks under a new key when it runs, and a single-executable
+    // program cleans up nothing itself.
+    nub_core::unpacked::clean_compiled(&cache_root, &[]);
     let (pin, raw, source) = determine_target(opts.target.as_deref(), entry_dir)?;
     let (os, arch, musl) = dist_platform(&target);
     // Smol gates on the FLOOR, the oldest runtime it will accept, so a polyfill is
@@ -2229,12 +2232,8 @@ fn smol_requires_exact_target(pin: &VersionPin) -> bool {
 /// not carry the target's artifact, where the resolved gate lands above it.
 fn smol_version_range(pin: &VersionPin, gate: &NodeVersion) -> String {
     match pin {
-        VersionPin::Range(alternatives) if version_management::range_minimum_is(pin, gate) => {
-            alternatives
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" || ")
+        VersionPin::Range(range) if version_management::range_minimum_is(pin, gate) => {
+            range.to_string()
         }
         _ => String::new(),
     }
@@ -5077,7 +5076,7 @@ mod tests {
     /// is stripped against the gate — so a stored range must never accept a Node
     /// below the gate. The wildcard half of the fix (that `24.x` RESOLVES its gate
     /// to `24.0.0` rather than to the newest 24) is pinned in nub-core's
-    /// `range_floor` tests; resolving a real gate here would need the release index.
+    /// `ToolRange::floor` tests; resolving a real gate here would need the release index.
     #[test]
     fn smol_stores_a_range_only_when_the_gate_is_the_range_minimum() {
         // spec, the gate a complete index resolves to, a version below it, and a

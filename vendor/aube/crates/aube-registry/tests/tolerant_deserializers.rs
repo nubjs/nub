@@ -99,13 +99,22 @@ fn ref_bin_map(v: &Value) -> BTreeMap<String, String> {
     }
 }
 
-/// Production `npm_user_tolerant` produces `Some(NpmUser { trusted_publisher })`
-/// when the input is a JSON object, `None` otherwise. We can't compare
-/// `NpmUser` directly (no `PartialEq`), so we pluck out the only field
-/// the trust-policy check actually reads.
-fn ref_npm_user_trusted_publisher(v: &Value) -> Option<Option<Value>> {
+/// The names a version bundles when it also depends on `dep`.
+fn ref_bundled_names(v: &Value) -> Vec<&str> {
     match v {
-        Value::Object(m) => Some(match m.get("trustedPublisher") {
+        Value::Bool(true) => vec!["dep"],
+        Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+        Value::Object(names) => names.keys().map(String::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Production `npm_user_tolerant` produces `Some(NpmUser { .. })` when the input is a JSON object, `None` otherwise. We can't compare
+/// `NpmUser` directly (no `PartialEq`), so we pluck out the two fields
+/// the trust-policy check actually reads.
+fn ref_npm_user_field(v: &Value, field: &str) -> Option<Option<Value>> {
+    match v {
+        Value::Object(m) => Some(match m.get(field) {
             None | Some(Value::Null) => None,
             Some(other) => Some(other.clone()),
         }),
@@ -272,6 +281,16 @@ proptest! {
     }
 
     #[test]
+    fn bundled_dependencies_match_reference(v in arb_json()) {
+        let dependencies = BTreeMap::from([("dep".to_string(), "1".to_string())]);
+        for field in ["bundledDependencies", "bundleDependencies"] {
+            let parsed = parse_version_with(field, &v).bundled_dependencies;
+            let names = parsed.as_ref().map(|b| b.names(&dependencies)).unwrap_or_default();
+            prop_assert_eq!(names, ref_bundled_names(&v));
+        }
+    }
+
+    #[test]
     fn unpacked_size_matches_reference(v in arb_json()) {
         let parsed = parse_dist_with("unpackedSize", &v);
         let actual = parsed.dist.as_ref().and_then(|d| d.unpacked_size);
@@ -309,10 +328,11 @@ proptest! {
     }
 
     #[test]
-    fn npm_user_trusted_publisher_matches_reference(v in arb_json()) {
-        let parsed = parse_version_with("_npmUser", &v);
-        let expected = ref_npm_user_trusted_publisher(&v);
-        let actual = parsed.npm_user.as_ref().map(|u| u.trusted_publisher.clone());
-        prop_assert_eq!(actual, expected);
+    fn npm_user_matches_reference(v in arb_json()) {
+        let user = parse_version_with("_npmUser", &v).npm_user;
+        let publisher = user.as_ref().map(|u| u.trusted_publisher.clone());
+        prop_assert_eq!(publisher, ref_npm_user_field(&v, "trustedPublisher"));
+        let approver = user.map(|u| u.approver);
+        prop_assert_eq!(approver, ref_npm_user_field(&v, "approver"));
     }
 }
