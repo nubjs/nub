@@ -398,9 +398,7 @@ fn test_parse_github_dep() {
 
     // The vfs package parsed with its github: version and picked up
     // the transitive dep declared in the metadata slot.
-    let vfs_key = "vfs@github:collinstevens/vfs#0b6ea53abcdef";
-    assert!(graph.packages.contains_key(vfs_key));
-    let vfs = &graph.packages[vfs_key];
+    let vfs = graph.packages.values().find(|p| p.name == "vfs").unwrap();
     assert_eq!(
         vfs.dependencies.get("dep").map(String::as_str),
         Some("1.0.0")
@@ -437,7 +435,7 @@ fn test_parse_prefixless_local_tarball() {
     std::fs::write(tmp.path(), &content).unwrap();
 
     let graph = parse(tmp.path()).unwrap();
-    let pkg = &graph.packages["local-helper@tarballs/local-helper-1.0.0.tgz"];
+    let pkg = graph.packages.values().next().unwrap();
     assert!(
         matches!(pkg.local_source, Some(LocalSource::Tarball(_))),
         "prefixless bun tarball ident must be LocalSource::Tarball, got {:?}",
@@ -564,12 +562,7 @@ fn test_write_byte_identical_to_native_bun() {
 /// one depends on.
 #[test]
 fn test_write_byte_identical_for_a_workspace() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let original = std::fs::read_to_string(fixture.join("bun-native-workspace.lock"))
-        .unwrap()
-        .replace("\r\n", "\n")
-        // Nub writes the first version that has the format.
-        .replace("\"lockfileVersion\": 2", "\"lockfileVersion\": 1");
+    let original = written_by_bun("bun-native-workspace.lock");
 
     // The lockfile records what each `package.json` declares.
     let project = tempfile::tempdir().unwrap();
@@ -597,15 +590,84 @@ fn test_write_byte_identical_for_a_workspace() {
     ] {
         assert_eq!(version(project, "semver"), semver, "{project}");
     }
+    assert_writes_back(project.path(), &graph, &original);
+}
 
-    let manifest =
-        aube_manifest::PackageJson::from_path(&project.path().join("package.json")).unwrap();
-    write(&lock_path, &graph, &manifest).unwrap();
+fn written_by_bun(fixture: &str) -> String {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::read_to_string(fixtures.join(fixture))
+        .unwrap()
+        .replace("\r\n", "\n")
+}
+
+fn assert_writes_back(project: &Path, graph: &LockfileGraph, original: &str) {
+    let lock_path = project.join("bun.lock");
+    let manifest = aube_manifest::PackageJson::from_path(&project.join("package.json")).unwrap();
+    write(&lock_path, graph, &manifest).unwrap();
     let written = std::fs::read_to_string(&lock_path).unwrap();
     assert!(
         written == original,
         "--- expected ---\n{original}\n--- got ---\n{written}"
     );
+}
+
+/// Bun 1.5.0's lockfile for a root and a member with the same declarations, at
+/// another version in each section. An optional declaration replaces one of the
+/// others in the root alone. The member shares the version of the range that
+/// counts with the root, and has an entry of its own for the version of another of
+/// its sections. That one is what Bun's frozen install gives it.
+#[test]
+fn a_name_in_several_sections_is_read_and_written_as_bun_does() {
+    let original = written_by_bun("bun-native-repeated-names.lock");
+    let project = tempfile::tempdir().unwrap();
+    let mut manifests = Vec::new();
+    for (importer, head) in [
+        (".", r#""name":"x","workspaces":["packages/*"]"#),
+        ("packages/a", r#""name":"a","version":"1.0.0""#),
+    ] {
+        let manifest = format!(
+            r#"{{{head},
+            "dependencies": {{"is-number": "5.0.0", "ms": "2.0.0", "picocolors": "1.0.0"}},
+            "devDependencies": {{"is-number": "6.0.0", "isarray": "1.0.0", "ms": "2.1.2"}},
+            "optionalDependencies": {{"is-number": "7.0.0", "isarray": "2.0.5", "picocolors": "1.1.1"}}}}"#
+        );
+        let dir = project.path().join(importer);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), &manifest).unwrap();
+        manifests.push((
+            importer.to_string(),
+            serde_json::from_str::<aube_manifest::PackageJson>(&manifest).unwrap(),
+        ));
+    }
+    let lock_path = project.path().join("bun.lock");
+    std::fs::write(&lock_path, &original).unwrap();
+
+    let graph = parse(&lock_path).unwrap();
+    for (importer, expected) in [
+        (".", ["6.0.0", "2.0.5", "2.1.2", "1.1.1"]),
+        ("packages/a", ["7.0.0", "1.0.0", "2.0.0", "1.0.0"]),
+    ] {
+        let installed: BTreeMap<&str, &str> = graph.importers[importer]
+            .iter()
+            .map(|dep| {
+                let version = graph.packages[&dep.dep_path].version.as_str();
+                (dep.name.as_str(), version)
+            })
+            .collect();
+        let names = ["is-number", "isarray", "ms", "picocolors"];
+        let expected = BTreeMap::from_iter(names.into_iter().zip(expected));
+        assert_eq!(installed, expected, "{importer}");
+    }
+    let drift = graph.check_drift_workspace_for_kind(
+        crate::Projects::unlinked(&manifests),
+        &Default::default(),
+        &[],
+        &BTreeMap::new(),
+        true,
+        crate::LockfileKind::Bun,
+    );
+    assert_eq!(drift, crate::DriftStatus::Fresh);
+    assert_writes_back(project.path(), &graph, &original);
 }
 
 /// RT-1: the top-level metadata blocks must round-trip
@@ -639,7 +701,10 @@ fn test_write_byte_identical_top_level_block_order() {
       }},
     }},
   }},
-  "trustedDependencies": ["esbuild", "sharp"],
+  "trustedDependencies": [
+    "esbuild",
+    "sharp",
+  ],
   "patchedDependencies": {{
     "lodash@4.17.21": "patches/lodash@4.17.21.patch",
   }},
@@ -931,6 +996,14 @@ fn test_write_roundtrips_config_version() {
         written.contains("\"configVersion\": 42,"),
         "configVersion must round-trip verbatim, got:\n{written}"
     );
+
+    // Bun reads and writes a lockfile from before the field as 0.
+    let older = written.replace("  \"configVersion\": 42,\n", "");
+    std::fs::write(&lock_path, older).unwrap();
+    let graph = parse(&lock_path).unwrap();
+    write(&lock_path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(written.contains("\"configVersion\": 0,"), "{written}");
 }
 
 /// Hand-authored bun.lock with two workspace entries (root and
@@ -1921,6 +1994,61 @@ fn test_write_renders_a_fresh_local_package_in_buns_form() {
     );
 }
 
+/// A tarball URL is written as bun writes it, after a read of bun's own entry
+/// and after a fresh resolve, which has the real version and not the name the
+/// package gives itself.
+#[test]
+fn test_write_renders_a_tarball_url_in_buns_form() {
+    let sri = fake_sri('u');
+    let entry =
+        |name: &str| format!(r#""packed": ["{name}@https://example.com/real.tgz", {{}}, "{sri}"]"#);
+    let content = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{ "packed": "https://example.com/real.tgz" }},
+    }},
+  }},
+  "packages": {{
+    {},
+  }}
+}}"#,
+        entry("real")
+    );
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = aube_manifest::PackageJson {
+        name: Some("root".to_string()),
+        dependencies: BTreeMap::from([(
+            "packed".to_string(),
+            "https://example.com/real.tgz".to_string(),
+        )]),
+        ..Default::default()
+    };
+    let mut graph = parse(tmp.path()).unwrap();
+    let source = graph.packages.values().next().unwrap().local_source.clone();
+    let rewrite = |graph: &LockfileGraph| {
+        write(tmp.path(), graph, &manifest).unwrap();
+        std::fs::read_to_string(tmp.path()).unwrap()
+    };
+
+    let written = rewrite(&graph);
+    assert!(written.contains(&entry("real")), "{written}");
+
+    let pkg = graph.packages.values_mut().next().unwrap();
+    pkg.version = "1.2.3".to_string();
+    pkg.alias_of = None;
+    let written = rewrite(&graph);
+    assert!(written.contains(&entry("packed")), "{written}");
+    let reread = parse(tmp.path()).unwrap();
+    assert_eq!(
+        reread.packages.values().next().unwrap().local_source,
+        source
+    );
+}
+
 /// Top-level `overrides` / `patchedDependencies` / `trustedDependencies`
 /// and the unnamed `catalog` / named `catalogs` blocks must round-trip
 /// verbatim — bun preserves all five on re-emit, so aube dropping any
@@ -1971,7 +2099,7 @@ fn test_roundtrip_top_level_metadata() {
     );
     assert_eq!(
         graph.trusted_dependencies,
-        vec!["sharp".to_string(), "esbuild".to_string()],
+        Some(vec!["sharp".to_string(), "esbuild".to_string()]),
         "trustedDependencies must preserve bun's original order on parse"
     );
     assert_eq!(graph.catalogs["default"]["react"].specifier, "^18.2.0");
@@ -2137,6 +2265,13 @@ fn test_parse_routes_non_registry_specs_to_localsource() {
         "https://*.tgz must be LocalSource::RemoteTarball, got {:?}",
         remote.local_source
     );
+
+    // Each has the key a fresh resolve gives it, so the two graphs of one
+    // project name one store entry.
+    for pkg in [vfs, localdir, localtgz, remote] {
+        let source = pkg.local_source.as_ref().unwrap();
+        assert_eq!(pkg.dep_path, source.dep_path(&pkg.name));
+    }
 }
 
 #[test]
@@ -2459,49 +2594,235 @@ fn git_sourced_packages_are_emitted_with_bun_git_tuple_shape() {
     assert_eq!(git.resolved, short);
 }
 
-// A bun-authored git entry (short-sha ident, bun's own pack integrity)
-// must round-trip verbatim — bun verifies that integrity against the
-// artifact it fetches, so re-keying the ident or dropping the hash
-// would break the next frozen install.
+/// The `github:` form has no room for a login, so bun clones the address itself,
+/// at the whole commit.
 #[test]
-fn bun_authored_git_entries_round_trip_with_their_integrity() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let sri = fake_sri('b');
+fn a_git_address_bun_clones_is_written_as_bun_writes_it() {
+    let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+    for url in [
+        "https://me:token@github.com/vercel/ms.git",
+        "ssh://git@github.com/vercel/ms.git",
+    ] {
+        let entry = format!(r#""ms": ["ms@git+{url}#{sha}", {{}}, "{sha}"]"#);
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            format!(
+                r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "dependencies": {{ "ms": "git+{url}#2.1.3" }} }} }}, "packages": {{ {entry} }} }}"#
+            ),
+        )
+        .unwrap();
+        let mut graph = parse(tmp.path()).unwrap();
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert("ms".to_string(), format!("git+{url}#2.1.3"));
+        let written = |graph: &LockfileGraph| {
+            write(tmp.path(), graph, &manifest).unwrap();
+            std::fs::read_to_string(tmp.path()).unwrap()
+        };
+        let body = written(&graph);
+        assert!(body.contains(&entry), "read back: {body}");
+        // A resolve knows the package's own version instead of bun's ident.
+        for pkg in graph.packages.values_mut() {
+            pkg.version = "2.1.3".to_string();
+        }
+        let body = written(&graph);
+        assert!(body.contains(&entry), "resolved: {body}");
+    }
+}
+
+// bun clones every repository but a GitHub shorthand, and its install runs
+// `git ls-tree <tag>` in that clone, so the tag is the commit itself.
+#[test]
+fn a_cloned_git_repository_is_tagged_with_its_commit() {
+    let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+    let rewrite = |graph: &LockfileGraph, declared: &str| {
+        let manifest = aube_manifest::PackageJson {
+            name: Some("test".to_string()),
+            dependencies: BTreeMap::from([("dep".to_string(), declared.to_string())]),
+            ..Default::default()
+        };
+        let out = tempfile::NamedTempFile::new().unwrap();
+        write(out.path(), graph, &manifest).unwrap();
+        let body = std::fs::read_to_string(out.path()).unwrap();
+        (body, parse(out.path()).unwrap())
+    };
+
+    let gitlab = "https://gitlab.com/org/dep.git";
+    let gitlab_ssh = "ssh://git@gitlab.com/org/dep.git";
+    let subgroup = "https://gitlab.com/org/sub/dep.git";
+    let subgroup_ssh = "ssh://git@gitlab.com/org/sub/dep.git";
+    let other = "https://git.example.com/org/dep.git";
+    for (declared, url, recorded) in [
+        ("git+https://git.example.com/org/dep.git#v1", other, other),
+        ("https://gitlab.com/org/dep.git#v1", gitlab, gitlab),
+        ("gitlab:org/dep#v1", gitlab, gitlab_ssh),
+        ("gitlab:org/sub/dep#v1", subgroup, subgroup_ssh),
+    ] {
+        let source = LocalSource::Git(crate::GitSource {
+            url: url.to_string(),
+            committish: Some("v1".to_string()),
+            resolved: sha.to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let dep_path = source.dep_path("dep");
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([(
+                dep_path.clone(),
+                LockedPackage {
+                    name: "dep".to_string(),
+                    version: "1.0.0".to_string(),
+                    dep_path: dep_path.clone(),
+                    local_source: Some(source),
+                    ..Default::default()
+                },
+            )]),
+            importers: BTreeMap::from([(
+                ".".to_string(),
+                vec![DirectDep {
+                    name: "dep".to_string(),
+                    dep_path,
+                    dep_type: DepType::Production,
+                    specifier: Some(declared.to_string()),
+                }],
+            )]),
+            ..Default::default()
+        };
+        let (fresh, reread) = rewrite(&graph, declared);
+        let entry = format!("\"dep\": [\"dep@git+{recorded}#{sha}\", {{}}, \"{sha}\"]");
+        assert!(fresh.contains(&entry), "expected {entry} in:\n{fresh}");
+        assert_eq!(rewrite(&reread, declared).0, fresh);
+    }
+
+    // bun up to 1.3 records GitLab's shorthand like this.
+    let declared = "gitlab:org/dep#v1";
+    let entry = format!(r#""dep": ["dep@git+ssh://gitlab:org/dep#{sha}", {{}}, "{sha}"]"#);
+    let bun = tempfile::NamedTempFile::new().unwrap();
+    let project = format!(r#"{{ "name": "test", "dependencies": {{ "dep": "{declared}" }} }}"#);
     let content = format!(
+        r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {project} }}, "packages": {{ {entry} }} }}"#
+    );
+    std::fs::write(bun.path(), content).unwrap();
+    let graph = parse(bun.path()).unwrap();
+    let sources: Vec<_> = graph
+        .packages
+        .values()
+        .map(|pkg| &pkg.local_source)
+        .collect();
+    let [Some(LocalSource::Git(git))] = sources[..] else {
+        panic!("expected one git source, got {sources:?}");
+    };
+    assert_eq!(git.url, gitlab);
+    assert!(rewrite(&graph, declared).0.contains(&entry));
+
+    // Nub used to write a shorthand and a tag bun can't use.
+    let old = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        old.path(),
+        r#"{
+  "lockfileVersion": 1,
+  "workspaces": { "": { "name": "test", "dependencies": { "dep": "gitlab:org/dep#v1" } } },
+  "packages": { "dep": ["dep@gitlab:org/dep#1c6264b", {}, "org-dep-1c6264b"] }
+}"#,
+    )
+    .unwrap();
+    let (healed, _) = rewrite(&parse(old.path()).unwrap(), "gitlab:org/dep#v1");
+    assert!(
+        healed.contains(
+            r#""dep": ["dep@git+ssh://git@gitlab.com/org/dep.git#1c6264b", {}, "1c6264b"]"#
+        ),
+        "{healed}"
+    );
+}
+
+// bun records two things no resolve can tell: its own hash of GitHub's archive, and
+// the archive's root folder, here with the owner in other capitals than the specifier.
+// Its frozen install goes by both, so an entry stays while its repository and commit do.
+#[test]
+fn a_github_entry_is_kept_while_its_commit_is_the_same() {
+    let entry = format!(
+        r#""signal": ["libsignal@github:whiskeysockets/libsignal-node#1c6264b", {{}}, "WhiskeySockets-libsignal-node-1c6264b", "{}"]"#,
+        fake_sri('b')
+    );
+    let shorthand = "github:whiskeysockets/libsignal-node";
+    let old = format!(
         r#"{{
   "lockfileVersion": 1,
-  "configVersion": 1,
-  "workspaces": {{
-    "": {{
-      "name": "git-rt",
-      "dependencies": {{ "ms": "github:vercel/ms#2.1.3" }},
-    }},
-  }},
-  "packages": {{
-    "ms": ["ms@github:vercel/ms#1c6264b", {{}}, "vercel-ms-1c6264b", "{sri}"],
-  }}
+  "workspaces": {{ "": {{ "name": "test", "dependencies": {{ "signal": "{shorthand}" }} }} }},
+  "packages": {{ {entry} }}
 }}"#
     );
-    std::fs::write(tmp.path(), &content).unwrap();
-    let graph = parse(tmp.path()).unwrap();
-
-    let manifest = aube_manifest::PackageJson {
-        name: Some("git-rt".to_string()),
-        version: Some("1.0.0".to_string()),
-        dependencies: [("ms".to_string(), "github:vercel/ms#2.1.3".to_string())]
-            .into_iter()
-            .collect(),
-        ..Default::default()
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bun.lock");
+    let write_over_old = |graph: &LockfileGraph, declared: &str| {
+        std::fs::write(&path, &old).unwrap();
+        let manifest = aube_manifest::PackageJson {
+            name: Some("test".to_string()),
+            dependencies: BTreeMap::from([("signal".to_string(), declared.to_string())]),
+            ..Default::default()
+        };
+        crate::write_lockfile_as(dir.path(), graph, &manifest, crate::LockfileKind::Bun).unwrap();
+        std::fs::read_to_string(&path).unwrap()
     };
-    let out = tempfile::NamedTempFile::new().unwrap();
-    write(out.path(), &graph, &manifest).unwrap();
-    let body = std::fs::read_to_string(out.path()).unwrap();
-    assert!(
-        body.contains(&format!(
-            "\"ms\": [\"ms@github:vercel/ms#1c6264b\", {{}}, \"vercel-ms-1c6264b\", \"{sri}\"]"
-        )),
-        "bun-authored git entry must round-trip verbatim; got:\n{body}"
-    );
+    let resolved = |commit: &str, declared: &str| {
+        let repository = declared
+            .strip_prefix("github:")
+            .unwrap_or("whiskeysockets/libsignal-node");
+        let source = LocalSource::RemoteTarball(crate::RemoteTarballSource {
+            url: format!("https://codeload.github.com/{repository}/tar.gz/{commit}"),
+            integrity: fake_sri('r'),
+            git_hosted: true,
+        });
+        let dep_path = source.dep_path("signal");
+        let package = LockedPackage {
+            name: "signal".to_string(),
+            version: "2.0.1".to_string(),
+            integrity: Some(fake_sri('r')),
+            dep_path: dep_path.clone(),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        let direct = DirectDep {
+            name: "signal".to_string(),
+            dep_path: dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some(declared.to_string()),
+        };
+        LockfileGraph {
+            packages: BTreeMap::from([(dep_path, package)]),
+            importers: BTreeMap::from([(".".to_string(), vec![direct])]),
+            ..Default::default()
+        }
+    };
+
+    std::fs::write(&path, &old).unwrap();
+    let read = parse(&path).unwrap();
+    let same = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+    let respelled = "github:WhiskeySockets/libsignal-node";
+    for (graph, declared) in [
+        (read, shorthand),
+        (resolved(same, shorthand), shorthand),
+        (resolved(same, respelled), respelled),
+    ] {
+        let written = write_over_old(&graph, declared);
+        assert!(written.contains(&entry), "expected {entry} in:\n{written}");
+    }
+
+    let other = "5".repeat(40);
+    let ssh = "git+ssh://git@github.com/whiskeysockets/libsignal-node.git";
+    for (commit, declared, tail) in [
+        (
+            &other[..],
+            shorthand,
+            r#"@github:whiskeysockets/libsignal-node#5555555", {}, "whiskeysockets-libsignal-node-5555555"]"#.to_string(),
+        ),
+        (same, ssh, format!(r#"@{ssh}#{same}", {{}}, "{same}"]"#)),
+    ] {
+        let written = write_over_old(&resolved(commit, declared), declared);
+        assert!(written.contains(&tail), "expected {tail} in:\n{written}");
+    }
 }
 
 // A hosted-git dependency the resolver fetched through a codeload archive

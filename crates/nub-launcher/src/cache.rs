@@ -278,11 +278,11 @@ const PROBE_FORMAT: &str = "binary-v2";
 ///
 /// The probe directory is made by `create`, never `create_dir_all`, and the two
 /// are not interchangeable here: `create_dir_all` takes the directory's mode from
-/// the ambient umask, and [`ProbeStore::resolve`] runs the same leaf gate that
-/// rejects any group- or other-writable directory. Under a umask of 002 that
-/// `create_dir_all` yields 0o775, so every write lands in a directory every read
-/// then refuses — the cache writes and never hits, silently, exactly the failure
-/// the parent-vs-leaf note on the read path already records once.
+/// the ambient umask, and [`ProbeStore::resolve`] refuses a directory whose group
+/// can write it and holds other users. Under a umask of 002 that `create_dir_all`
+/// yields 0o775, so every write lands in a directory every read then refuses — the
+/// cache writes and never hits, silently, exactly the failure the parent-vs-leaf
+/// note on the read path already records once.
 pub fn write_node_version(node_bin: &Path, stamp: &str, version: &str) {
     for candidate in candidates() {
         let Some(base) = candidate.path else { continue };
@@ -368,7 +368,7 @@ impl ProbeStore {
             };
             // symlink_metadata, so a symlink planted at this name is rejected
             // rather than followed to whatever it points at.
-            if !metadata.is_file() || !owner_only(&metadata) {
+            if !metadata.is_file() || !owner_only(&path, &metadata) {
                 continue;
             }
             let Ok(body) = fs::read_to_string(&path) else {
@@ -393,14 +393,12 @@ impl ProbeStore {
 }
 
 #[cfg(unix)]
-fn owner_only(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::fs::PermissionsExt;
-    metadata.uid() == unsafe { libc::geteuid() } && metadata.permissions().mode() & 0o022 == 0
+fn owner_only(path: &Path, metadata: &fs::Metadata) -> bool {
+    nub_core::private_path::private_entry(path, metadata)
 }
 
 #[cfg(not(unix))]
-fn owner_only(_metadata: &fs::Metadata) -> bool {
+fn owner_only(_path: &Path, _metadata: &fs::Metadata) -> bool {
     true
 }
 
@@ -476,41 +474,7 @@ fn non_empty_var(name: &str) -> Option<String> {
 /// Missing suffix components are appended after canonicalization and are later
 /// created one at a time behind the platform namespace gate.
 fn canonical_cache_path(path: &Path) -> Result<PathBuf, Reject> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().map_err(classify)?.join(path)
-    };
-    let leaf = absolute
-        .file_name()
-        .ok_or_else(|| Reject::Unusable(io::Error::other("cache path has no directory leaf")))?;
-    let mut existing = absolute
-        .parent()
-        .ok_or_else(|| Reject::Unusable(io::Error::other("cache path has no parent")))?
-        .to_path_buf();
-    let mut missing = Vec::new();
-
-    loop {
-        match fs::symlink_metadata(&existing) {
-            Ok(_) => break,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let name = existing.file_name().ok_or_else(|| classify(error))?;
-                missing.push(name.to_os_string());
-                existing = existing
-                    .parent()
-                    .ok_or_else(|| classify(io::Error::from(io::ErrorKind::NotFound)))?
-                    .to_path_buf();
-            }
-            Err(error) => return Err(classify(error)),
-        }
-    }
-
-    let mut resolved = fs::canonicalize(existing).map_err(classify)?;
-    for component in missing.iter().rev() {
-        resolved.push(component);
-    }
-    resolved.push(leaf);
-    Ok(resolved)
+    nub_core::private_path::canonical(path).map_err(classify)
 }
 
 /// Atomically create the directory if needed, verify it without following a
@@ -546,14 +510,8 @@ fn exec_gate(path: &Path) -> Result<(), Reject> {
 
 /// No-follow ownership + namespace gate on a directory that already exists.
 ///
-/// Foreign ownership disqualifies every candidate: the launcher exec's a binary
-/// out of this tree, so a directory another uid controls is a code-execution
-/// handoff. Group- and other-write disqualify every candidate: mode bits do not
-/// prove that a writable group contains only the current user. The same rule is
-/// enforced at every ancestor that controls a pathname component. A sticky
-/// shared parent is safe only for an existing child owned by this uid (or for an
-/// atomic child mkdir that is immediately checked that way), which is the Unix
-/// `/tmp/nub-<uid>` contract.
+/// The launcher exec's a binary out of this tree, so a directory another user can
+/// write is a code-execution handoff. [`nub_core::private_path`] holds the rule.
 #[cfg(unix)]
 fn inspect_existing(path: &Path) -> Result<(), Reject> {
     walk_unix_namespace(path, false)
@@ -593,103 +551,14 @@ fn has_windows_reparse_point(file_attributes: u32) -> bool {
 
 #[cfg(unix)]
 fn walk_unix_namespace(path: &Path, create_missing: bool) -> Result<(), Reject> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-
-    let euid = unsafe { libc::geteuid() };
-    let mut chain: Vec<_> = path.ancestors().map(Path::to_path_buf).collect();
-    chain.reverse();
-    let mut parent: Option<fs::Metadata> = None;
-
-    for (index, component) in chain.iter().enumerate() {
-        let is_leaf = index + 1 == chain.len();
-        let mut metadata = match fs::symlink_metadata(component) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(classify(error)),
-        };
-
-        if let Some(parent) = &parent {
-            unix_parent_protects_child(parent, metadata.as_ref(), euid)?;
-        }
-
-        if metadata.is_none() {
-            if !create_missing {
-                return Ok(());
-            }
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            if let Err(error) = builder.create(component)
-                && error.kind() != io::ErrorKind::AlreadyExists
-            {
-                return Err(classify(error));
-            }
-            metadata = Some(fs::symlink_metadata(component).map_err(classify)?);
-            if let Some(parent) = &parent {
-                unix_parent_protects_child(parent, metadata.as_ref(), euid)?;
-            }
-        }
-
-        let metadata = metadata.expect("created or existing namespace component");
-        if metadata.file_type().is_symlink() {
-            return Err(Reject::Symlinked);
-        }
-        if !metadata.file_type().is_dir() {
-            return Err(Reject::Unusable(io::Error::from(
-                io::ErrorKind::NotADirectory,
-            )));
-        }
-        if is_leaf {
-            if metadata.uid() != euid {
-                return Err(Reject::ForeignOwner);
-            }
-            if metadata.permissions().mode() & 0o022 != 0 {
-                return Err(Reject::Shared);
-            }
-        }
-        parent = Some(metadata);
+    use nub_core::private_path::{Refusal, walk};
+    match walk(path, create_missing) {
+        Ok(_) => Ok(()),
+        Err(Refusal::Symlinked) => Err(Reject::Symlinked),
+        Err(Refusal::ForeignOwner) => Err(Reject::ForeignOwner),
+        Err(Refusal::Shared) => Err(Reject::Shared),
+        Err(Refusal::Io(error)) => Err(classify(error)),
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn unix_parent_protects_child(
-    parent: &fs::Metadata,
-    child: Option<&fs::Metadata>,
-    euid: u32,
-) -> Result<(), Reject> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    if parent.file_type().is_symlink() {
-        return Err(Reject::Symlinked);
-    }
-    if !parent.file_type().is_dir() {
-        return Err(Reject::Unusable(io::Error::from(
-            io::ErrorKind::NotADirectory,
-        )));
-    }
-
-    let mode = parent.permissions().mode();
-    // A foreign, non-root owner can chmod its directory and then rename children
-    // regardless of its present mode. uid 0 is the Unix administrator boundary,
-    // not a peer principal the cache can defend against.
-    if parent.uid() != euid && parent.uid() != 0 {
-        return Err(Reject::ForeignOwner);
-    }
-    if mode & 0o022 == 0 {
-        return Ok(());
-    }
-    if mode & 0o1000 == 0 {
-        return Err(Reject::Shared);
-    }
-
-    // Sticky directories protect an existing name only for its owner. A missing
-    // child is safe to create atomically; the post-mkdir call checks who won.
-    if let Some(child) = child
-        && child.uid() != euid
-    {
-        return Err(Reject::ForeignOwner);
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -903,11 +772,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn probe_refuses_a_group_or_world_writable_directory() {
+    fn probe_refuses_a_world_writable_directory() {
         use std::os::unix::fs::PermissionsExt;
         let root = scratch("shared-perms");
 
-        for mode in [0o777, 0o775, 0o770, 0o757, 0o707] {
+        for mode in [0o777, 0o757, 0o707] {
             let target = root.join(format!("d{mode:o}"));
             fs::create_dir_all(&target).unwrap();
             fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
@@ -935,7 +804,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = scratch("shared-ancestor");
-        for mode in [0o777, 0o770] {
+        for mode in [0o777, 0o757] {
             let parent = root.join(format!("parent-{mode:o}"));
             let leaf = parent.join("victim-cache");
             fs::create_dir(&parent).unwrap();

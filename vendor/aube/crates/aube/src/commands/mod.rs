@@ -46,6 +46,7 @@ pub mod npmrc;
 pub mod outdated;
 pub mod owner;
 pub mod pack;
+mod package_query;
 pub mod patch;
 pub mod patch_commit;
 pub mod patch_remove;
@@ -135,7 +136,10 @@ pub(crate) use catalog_discovery::{
     load_workspace_catalogs,
 };
 pub(crate) use dep_filter::DepFilter;
-pub(crate) use fs_helpers::{format_virtual_store_display_prefix, remove_existing, symlink_dir};
+pub(crate) use fs_helpers::{
+    format_virtual_store_display_prefix, remove_dir_link, remove_existing, symlink_dir,
+    validate_link_name,
+};
 pub(crate) use manifest_io::{
     load_manifest, load_manifest_or_default, read_manifest, update_manifest_json_object,
     write_manifest_dep_sections, write_manifest_json,
@@ -168,7 +172,7 @@ pub(crate) use settings_context::{
     set_global_virtual_store_flags, set_registry_override,
     set_skip_auto_install_on_package_manager_mismatch,
     skip_auto_install_on_package_manager_mismatch, store_v1_dir, store_v1_dirs, with_settings_ctx,
-    with_settings_ctx_and_cli,
+    with_settings_ctx_and_cli, with_user_settings_ctx,
 };
 pub use settings_context::{
     StoreV1Dirs, load_global_config_yaml, resolved_project_store_dir,
@@ -177,7 +181,8 @@ pub use settings_context::{
 pub use workspace_helpers::empty_selection_noop;
 pub(crate) use workspace_helpers::{
     NoMatchReport, collect_dep_closure, dep_closure_from, find_workspace_root,
-    finish_filtered_workspace, load_graph, no_projects_matched,
-    prepare_resolved_graph_for_lockfile_write, retarget_cwd, select_projects,
+    finish_filtered_workspace, hoisted_workspace_members, load_graph, lockfile_project_dir,
+    member_manifests, no_projects_matched, prepare_resolved_graph_for_lockfile_write,
+    record_tarball_urls, retarget_cwd, root_hoist_rules, select_projects,
     select_workspace_packages, workspace_importer_path, write_and_log_lockfile,
 };

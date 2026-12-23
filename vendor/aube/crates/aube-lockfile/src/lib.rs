@@ -6,6 +6,7 @@ pub mod graph_hash;
 mod io;
 pub mod merge;
 pub mod npm;
+mod override_blocks;
 mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
@@ -18,14 +19,16 @@ pub use detect::{
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, active_lockfile_has_conflict_markers, aube_lock_filename,
-    build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read, parse_for_import,
-    parse_json, parse_lockfile, parse_lockfile_with_kind, parse_lockfile_with_kind_and_options,
-    pnpm_lock_filename, read_lockfile, rewrite_lockfile_as, write_lockfile, write_lockfile_as,
-    write_lockfile_preserving_existing,
+    Error, LockfileKind, ParseOptions, PlainRangeLinks, active_lockfile_has_conflict_markers,
+    aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
+    parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
+    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
+    records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies, write_lockfile,
+    write_lockfile_as, write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
+pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
@@ -124,6 +127,10 @@ pub struct LockfileGraph {
     /// (e.g. from `2` back to `1`) when bun bumps it in a future
     /// release.
     pub bun_config_version: Option<u32>,
+    /// The `lockfileVersion` of the `bun.lock` this was read from. Bun keeps it, 1 or
+    /// 2. Version 2 has the same content and stricter checks: Bun then refuses a
+    /// package that comes from outside the registry without an integrity.
+    pub bun_lockfile_version: Option<u32>,
     /// Top-level `patchedDependencies:` block mirrored by bun 1.1+ and
     /// pnpm 9+. Key: selector (`lodash@4.17.21`); value is the relative
     /// patch path for bun/fresh resolution or pnpm's patch-content hash
@@ -141,27 +148,28 @@ pub struct LockfileGraph {
     /// form for those instead of inventing a hash.
     pub patched_dependency_hashes: BTreeMap<String, String>,
     /// Top-level `trustedDependencies:` block (bun) — a package-name
-    /// allowlist for lifecycle script execution. Preserved so
-    /// re-emitting a bun.lock doesn't strip the allowlist and cause
-    /// subsequent installs to skip scripts the user explicitly
-    /// approved.
+    /// allowlist for lifecycle script execution. A record of what the
+    /// projects' `package.json` say, which is where Bun looks when it
+    /// decides about a script.
     ///
-    /// Kept as a `Vec` (not a set) so bun's original order round-trips
-    /// byte-identically; bun emits the list in insertion order. The
+    /// Kept as a `Vec` (not a set) so bun's original order, which is its
+    /// hash table's, round-trips byte-identically. The
     /// parser is responsible for deduping if the source lockfile
-    /// carried a duplicate.
-    pub trusted_dependencies: Vec<String>,
-    /// Pinned runtimes (pnpm 10.14+ `devEngines.runtime` recording),
-    /// keyed by runtime name (`node`). pnpm models a pinned runtime as
-    /// a synthetic importer dep whose specifier/version carry a
-    /// `runtime:` prefix plus a `packages:` entry keyed
+    /// carried a duplicate. `None` and an empty list differ: only without a
+    /// list does Bun trust its own default names.
+    pub trusted_dependencies: Option<Vec<String>>,
+    /// Pinned runtimes (pnpm 10.14+ `devEngines.runtime` recording): the
+    /// importer that declares them, then the runtime's name (`node`), as
+    /// each project of a workspace may pin its own. pnpm models a pinned
+    /// runtime as a synthetic importer dep whose specifier/version carry
+    /// a `runtime:` prefix plus a `packages:` entry keyed
     /// `<name>@runtime:<version>` holding a `variations` resolution
     /// with one downloadable artifact per platform. aube lifts that
     /// encoding into this typed map on parse and re-emits the pnpm
     /// shape on write (aube-lock.yaml and pnpm-lock.yaml share the
     /// writer). Foreign formats (npm/yarn/bun) have no runtime shape:
     /// their parsers leave this empty and their writers skip it.
-    pub runtimes: BTreeMap<String, RuntimePin>,
+    pub runtimes: BTreeMap<String, BTreeMap<String, RuntimePin>>,
     /// Top-level lockfile fields that aren't explicitly modeled on
     /// `LockfileGraph`. Populated by per-format parsers on best-effort
     /// basis so the writer can re-emit blocks a future lockfile
@@ -170,8 +178,8 @@ pub struct LockfileGraph {
     /// parser/writer is responsible for emitting values in its
     /// format's native serialization.
     pub extra_fields: BTreeMap<String, serde_json::Value>,
-    /// Per-workspace-importer extras keyed by importer path (`""` for
-    /// root in bun, `"."` for others). Stores anything in the
+    /// Per-workspace-importer extras keyed by importer path (`"."` for
+    /// the root). Stores anything in the
     /// workspace entry the typed model doesn't capture so a parse/
     /// write cycle doesn't drop fields the user (or bun) wrote there.
     pub workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
@@ -343,6 +351,10 @@ pub enum SectionPrecedence {
     /// `dependencies`, `*` included (measured, 4.9.1). A production install
     /// re-resolves the `dependencies` range, which a lockfile cannot record.
     YarnBerry,
+    /// Bun's for the root: that of Yarn 2 and later, without the declaration that
+    /// [`replaced_by_optional`] names (measured, 1.5.0). A workspace project keeps
+    /// all of its declarations: see [`SectionPrecedence::for_importer`].
+    Bun,
 }
 
 impl SectionPrecedence {
@@ -352,13 +364,74 @@ impl SectionPrecedence {
             LockfileKind::Npm | LockfileKind::NpmShrinkwrap => Self::Npm,
             LockfileKind::Yarn => Self::Yarn1,
             LockfileKind::YarnBerry => Self::YarnBerry,
-            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => Self::Pnpm,
+            LockfileKind::Bun => Self::Bun,
+            LockfileKind::Aube | LockfileKind::Pnpm => Self::Pnpm,
+        }
+    }
+
+    /// The precedence for the project at `importer_path`.
+    pub fn for_importer(self, importer_path: &str) -> Self {
+        match self {
+            Self::Bun if importer_path != "." => Self::YarnBerry,
+            _ => self,
         }
     }
 }
 
+/// Whether Bun drops the root's declaration of `name` in `section`: one in
+/// `optionalDependencies` replaces the first of `dependencies` and
+/// `devDependencies` that has the name, and bun.lock has no row for it.
+pub(crate) fn replaced_by_optional(
+    manifest: &aube_manifest::PackageJson,
+    name: &str,
+    section: DepType,
+) -> bool {
+    manifest.optional_dependencies.contains_key(name)
+        && match section {
+            DepType::Production => true,
+            DepType::Dev => !manifest.dependencies.contains_key(name),
+            DepType::Optional => false,
+        }
+}
+
+/// The section whose range `name` gets when `precedence` installs it from
+/// `section`.
+pub fn range_section(
+    manifest: &aube_manifest::PackageJson,
+    precedence: SectionPrecedence,
+    name: &str,
+    section: DepType,
+) -> DepType {
+    use DepType::{Dev, Optional, Production};
+    let (order, skip_unversioned) = match precedence {
+        SectionPrecedence::Pnpm | SectionPrecedence::Npm => return section,
+        SectionPrecedence::Yarn1 => ([Optional, Production, Dev], true),
+        SectionPrecedence::YarnBerry | SectionPrecedence::Bun => {
+            ([Dev, Optional, Production], false)
+        }
+    };
+    let counts = |candidate: &DepType| {
+        let range = declarations_in(manifest, *candidate).get(name);
+        range.is_some_and(|range| !skip_unversioned || (!range.is_empty() && range != "*"))
+            && !(precedence == SectionPrecedence::Bun
+                && replaced_by_optional(manifest, name, *candidate))
+    };
+    order.into_iter().find(counts).unwrap_or(section)
+}
+
+fn declarations_in(
+    manifest: &aube_manifest::PackageJson,
+    section: DepType,
+) -> &BTreeMap<String, String> {
+    match section {
+        DepType::Production => &manifest.dependencies,
+        DepType::Dev => &manifest.dev_dependencies,
+        DepType::Optional => &manifest.optional_dependencies,
+    }
+}
+
 /// The dependencies `manifest` declares, each name once, from the section
-/// `precedence` installs it from.
+/// `precedence` installs it from and under the range of its [`range_section`].
 ///
 /// Under npm's precedence a name `is_workspace_member` accepts is the root's
 /// link to that member: Arborist gives the root a `workspace` edge for every
@@ -373,32 +446,9 @@ pub fn declared_dependencies<'m>(
     is_workspace_member: impl Fn(&str) -> bool + Copy + 'm,
 ) -> impl Iterator<Item = (&'m String, &'m String, DepType)> + 'm {
     let npm = precedence == SectionPrecedence::Npm;
-    // The range a name installs under: its own section's, except under Yarn.
-    let range = move |name: &str, own: &'m String| -> &'m String {
-        let (order, skip_unversioned) = match precedence {
-            SectionPrecedence::Pnpm | SectionPrecedence::Npm => return own,
-            SectionPrecedence::Yarn1 => (
-                [
-                    &manifest.optional_dependencies,
-                    &manifest.dependencies,
-                    &manifest.dev_dependencies,
-                ],
-                true,
-            ),
-            SectionPrecedence::YarnBerry => (
-                [
-                    &manifest.dev_dependencies,
-                    &manifest.optional_dependencies,
-                    &manifest.dependencies,
-                ],
-                false,
-            ),
-        };
-        order
-            .into_iter()
-            .filter_map(|section| section.get(name))
-            .find(|r| !skip_unversioned || (!r.is_empty() && r.as_str() != "*"))
-            .unwrap_or(own)
+    let range = move |name: &str, own: &'m String, section: DepType| -> &'m String {
+        let section = range_section(manifest, precedence, name, section);
+        declarations_in(manifest, section).get(name).unwrap_or(own)
     };
     let member = move |name: &str| npm && is_workspace_member(name);
     let in_production = move |name: &str| manifest.dependencies.contains_key(name);
@@ -410,7 +460,13 @@ pub fn declared_dependencies<'m>(
         .filter(move |(name, _)| {
             member(name.as_str()) || (!in_optional(name.as_str()) && !in_dev(name.as_str()))
         })
-        .map(move |(name, own)| (name, range(name, own), DepType::Production));
+        .map(move |(name, own)| {
+            (
+                name,
+                range(name, own, DepType::Production),
+                DepType::Production,
+            )
+        });
     let dev = manifest
         .dev_dependencies
         .iter()
@@ -431,7 +487,7 @@ pub fn declared_dependencies<'m>(
             } else {
                 DepType::Dev
             };
-            (name, range(name, own), section)
+            (name, range(name, own, DepType::Dev), section)
         });
     let optional = manifest
         .optional_dependencies
@@ -449,7 +505,7 @@ pub fn declared_dependencies<'m>(
             } else {
                 DepType::Optional
             };
-            (name, range(name, own), section)
+            (name, range(name, own, DepType::Optional), section)
         });
     production.chain(dev).chain(optional)
 }
@@ -713,6 +769,10 @@ pub struct LockedPackage {
     /// `checksum:` field, which berry tolerates at the default
     /// `checksumBehavior: throw` when the cache is fresh.
     pub yarn_checksum: Option<String>,
+    /// The third element of a git entry in `bun.lock`, bun's name for its copy of
+    /// the repository. For a GitHub archive it is the root folder, which has the
+    /// owner's and the repository's present names, however the specifier spells them.
+    pub bun_git_tag: Option<String>,
     /// `engines:` from the package's manifest, round-tripped through
     /// the lockfile so pnpm-style writers can emit the same flow-form
     /// `engines: {node: '>=8'}` line pnpm writes. Empty map means
@@ -814,6 +874,30 @@ impl LockedPackage {
         self.alias_of.as_deref().unwrap_or(&self.name)
     }
 
+    /// Whether this package has its edge to `name` only for the peer it declares. npm,
+    /// Bun and Yarn 1 list no such edge among its dependencies. A name can be both
+    /// (vitest's `vite`), which only the declared ranges tell, so without them the
+    /// edge counts as a dependency's.
+    pub fn is_peer_edge(&self, name: &str) -> bool {
+        self.declared_dependencies_known
+            && self.peer_dependencies.contains_key(name)
+            && !self.declared_dependencies.contains_key(name)
+    }
+
+    /// The range that asks for this very package under [`Self::name`]. An alias names its
+    /// package, since a tool would look the version up under the alias. A repository says
+    /// it is one, since yarn v1 takes an address without `.git` for an archive.
+    pub fn exact_range(&self) -> String {
+        match (&self.local_source, &self.alias_of) {
+            (Some(source @ LocalSource::Git(git)), _) if git.url.starts_with("http") => {
+                format!("git+{}", source.specifier())
+            }
+            (Some(source), _) => source.specifier(),
+            (None, Some(real)) => format!("npm:{real}@{}", self.version),
+            (None, None) => self.version.clone(),
+        }
+    }
+
     /// Canonical `"name@version"` key used as a handle in patches,
     /// approve-builds prompts, lockfile canonical maps, and display
     /// paths. Not the dep-path — that includes peer-context suffixes.
@@ -853,9 +937,7 @@ impl LockedPackage {
     /// approved by their source identity as pnpm records it in
     /// lockfile keys / `allowBuilds` placeholders.
     pub fn source_approval_key(&self) -> Option<String> {
-        self.local_source
-            .as_ref()
-            .map(|source| format!("{}@{}", self.registry_name(), source.pnpm_specifier()))
+        self.source_approval_keys().into_iter().next()
     }
 
     /// Every exact-source approval key: [`Self::source_approval_key`] first,
@@ -924,6 +1006,7 @@ mod locked_package_tests {
             force_tarball_url: false,
             alias_of: None,
             yarn_checksum: None,
+            bun_git_tag: None,
             engines: BTreeMap::new(),
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
@@ -1100,6 +1183,29 @@ mod locked_package_tests {
     }
 
     #[test]
+    fn approval_keys_hold_no_login() {
+        let git = |login: &str| {
+            LocalSource::Git(GitSource {
+                url: format!("https://{login}github.com/acme/pkg.git"),
+                committish: None,
+                resolved: "0123456789012345678901234567890123456789".to_string(),
+                integrity: None,
+                subpath: None,
+            })
+        };
+        let keys = |source: LocalSource| {
+            let mut pkg = pkg();
+            pkg.local_source = Some(source);
+            (
+                pkg.source_approval_key(),
+                pkg.source_approval_keys(),
+                pkg.git_repository_approval_key(),
+            )
+        };
+        assert_eq!(keys(git("me:token@")), keys(git("")));
+    }
+
+    #[test]
     fn git_repository_approval_key_normalizes_an_existing_git_prefix() {
         let mut pkg = pkg();
         pkg.local_source = Some(LocalSource::Git(GitSource {
@@ -1134,6 +1240,14 @@ impl LockfileGraph {
     /// Get a package by its dep_path key.
     pub fn get_package(&self, dep_path: &str) -> Option<&LockedPackage> {
         self.packages.get(dep_path)
+    }
+
+    /// The key of the package that `parent.dependencies[name] == value` leads
+    /// to, or `None` when it leads out of the graph. A key joined by hand misses
+    /// every git and tarball package, whose edges hold a URL: see
+    /// [`resolve_dep_edge`].
+    pub fn edge_target(&self, name: &str, value: &str) -> Option<String> {
+        resolve_dep_edge(name, value, |key| self.packages.contains_key(key))
     }
 
     /// BFS the transitive closure of `roots` through `self.packages`,
@@ -1531,11 +1645,12 @@ impl LockfileGraph {
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
+            bun_lockfile_version: self.bun_lockfile_version,
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
-            // Runtime pins are graph-wide resolution intent, same as
-            // overrides/catalogs — structural filters carry them.
+            // A runtime pin is its project's intent, same as overrides and
+            // catalogs are the workspace's: structural filters carry them.
             runtimes: self.runtimes.clone(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
@@ -1582,6 +1697,9 @@ impl LockfileGraph {
             skipped_optional_dependencies.insert(".".to_string(), skipped.clone());
         }
 
+        let own_runtimes = self.runtimes.get(importer_path).cloned();
+        let runtimes = own_runtimes.map(|pins| (".".to_string(), pins));
+
         let mut importers = BTreeMap::new();
         importers.insert(".".to_string(), kept);
 
@@ -1600,13 +1718,27 @@ impl LockfileGraph {
             skipped_optional_dependencies,
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
+            bun_lockfile_version: self.bun_lockfile_version,
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
-            runtimes: self.runtimes.clone(),
+            runtimes: runtimes.into_iter().collect(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
         })
+    }
+
+    /// Move everything recorded for the importer `from` to the key `to`.
+    /// False, and nothing moved, when there is no such importer.
+    pub fn rename_importer(&mut self, from: &str, to: &str) -> bool {
+        fn rename<T>(map: &mut BTreeMap<String, T>, from: &str, to: &str) -> bool {
+            let found = map.remove(from);
+            found.map(|v| map.insert(to.to_string(), v)).is_some()
+        }
+        rename(&mut self.runtimes, from, to);
+        rename(&mut self.skipped_optional_dependencies, from, to);
+        rename(&mut self.workspace_extra_fields, from, to);
+        rename(&mut self.importers, from, to)
     }
 
     /// Pass the path of every path-based local package (`file:`, `link:`,
@@ -1734,16 +1866,15 @@ impl LockfileGraph {
                 pkg.bundled_dependencies = prior_pkg.bundled_dependencies.clone();
             }
         }
-        if self.bun_config_version.is_none() {
-            self.bun_config_version = prior.bun_config_version;
-        }
+        self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
+        self.bun_lockfile_version = self.bun_lockfile_version.or(prior.bun_lockfile_version);
         // `patched_dependencies` (+ its hash sidecar) is deliberately
         // NOT carried forward: the patch config in the manifest /
         // workspace yaml is authoritative, and the CLI's
         // record-patches pass re-stamps it on every write path. A
         // carry-forward would resurrect entries the user just
         // `patch-remove`d.
-        if self.trusted_dependencies.is_empty() {
+        if self.trusted_dependencies.is_none() {
             self.trusted_dependencies = prior.trusted_dependencies.clone();
         }
         // Runtime pins can't be recovered from a fresh package resolve
@@ -1751,14 +1882,19 @@ impl LockfileGraph {
         // re-resolved graph that hasn't re-pinned yet inherits the
         // prior pin. The install driver overwrites it when the
         // devEngines range drifted.
-        if self.runtimes.is_empty() {
-            self.runtimes = prior.runtimes.clone();
+        for (importer, pins) in &prior.runtimes {
+            if self.importers.contains_key(importer) && !self.runtimes.contains_key(importer) {
+                self.runtimes.insert(importer.clone(), pins.clone());
+            }
         }
         if self.extra_fields.is_empty() {
             self.extra_fields = prior.extra_fields.clone();
         }
-        if self.workspace_extra_fields.is_empty() {
-            self.workspace_extra_fields = prior.workspace_extra_fields.clone();
+        for (importer, extra) in &prior.workspace_extra_fields {
+            let own = &mut self.workspace_extra_fields;
+            if self.importers.contains_key(importer) && !own.contains_key(importer) {
+                own.insert(importer.clone(), extra.clone());
+            }
         }
     }
 }
@@ -2055,16 +2191,16 @@ mod section_precedence_tests {
         picked
     }
 
-    /// Both Yarn majors keep pnpm's sections and take the range from another:
-    /// Yarn 1 the first that names a version in pnpm's order, Yarn 2 and later
-    /// the first in npm's.
+    /// Yarn and Bun keep pnpm's sections and take the range from another: Yarn 1
+    /// the first that names a version in pnpm's order, Yarn 2 and later the first
+    /// in npm's. Bun's root first loses a declaration to `optionalDependencies`.
     #[test]
-    fn yarn_takes_a_name_s_range_from_its_own_order_of_sections() {
+    fn yarn_and_bun_take_a_name_s_range_from_their_own_order_of_sections() {
         let manifest: aube_manifest::PackageJson = serde_json::from_str(
             r#"{
-                "dependencies": {"star": "*", "empty": "", "own": "1.0.0", "both": "^6.0.0", "devstar": "^6.0.0"},
-                "devDependencies": {"star": "^2.0.0", "empty": "^3.0.0", "own": "^4.0.0", "opt": "^5.0.0", "devstar": "*"},
-                "optionalDependencies": {"opt": "*", "both": "7.0.0"}
+                "dependencies": {"star": "*", "empty": "", "own": "1.0.0", "both": "^6.0.0", "devstar": "^6.0.0", "all": "1.0.0"},
+                "devDependencies": {"star": "^2.0.0", "empty": "^3.0.0", "own": "^4.0.0", "opt": "^5.0.0", "devstar": "*", "all": "2.0.0"},
+                "optionalDependencies": {"opt": "*", "both": "7.0.0", "all": "3.0.0"}
             }"#,
         )
         .unwrap();
@@ -2079,6 +2215,7 @@ mod section_precedence_tests {
         assert_eq!(
             rows(SectionPrecedence::Pnpm),
             [
+                "all 3.0.0 Optional",
                 "both 7.0.0 Optional",
                 "devstar ^6.0.0 Production",
                 "empty  Production",
@@ -2090,6 +2227,7 @@ mod section_precedence_tests {
         assert_eq!(
             rows(SectionPrecedence::Yarn1),
             [
+                "all 3.0.0 Optional",
                 "both 7.0.0 Optional",
                 "devstar ^6.0.0 Production",
                 "empty ^3.0.0 Production",
@@ -2101,6 +2239,7 @@ mod section_precedence_tests {
         assert_eq!(
             rows(SectionPrecedence::YarnBerry),
             [
+                "all 2.0.0 Optional",
                 "both 7.0.0 Optional",
                 "devstar * Production",
                 "empty ^3.0.0 Production",
@@ -2108,6 +2247,22 @@ mod section_precedence_tests {
                 "own ^4.0.0 Production",
                 "star ^2.0.0 Production",
             ]
+        );
+        assert_eq!(
+            rows(SectionPrecedence::Bun.for_importer(".")),
+            [
+                "all 2.0.0 Optional",
+                "both 7.0.0 Optional",
+                "devstar * Production",
+                "empty ^3.0.0 Production",
+                "opt * Optional",
+                "own ^4.0.0 Production",
+                "star ^2.0.0 Production",
+            ]
+        );
+        assert_eq!(
+            rows(SectionPrecedence::Bun.for_importer("packages/a")),
+            rows(SectionPrecedence::YarnBerry)
         );
     }
 

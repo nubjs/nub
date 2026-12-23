@@ -45,7 +45,7 @@ pub async fn run(args: IgnoredBuildsArgs) -> miette::Result<()> {
         return run_global();
     }
 
-    let cwd = crate::dirs::project_root()?;
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_or_workspace_root()?);
     let ignored = collect_ignored(&cwd)?;
 
     if ignored.is_empty() {
@@ -163,6 +163,12 @@ impl IgnoredEntry {
     }
 }
 
+/// The folder whose settings approve the builds of the project at `project_dir`.
+pub(super) fn approvals_dir(project_dir: &std::path::Path) -> std::path::PathBuf {
+    super::install::unshared_lockfile_workspace_root(project_dir)
+        .unwrap_or_else(|| project_dir.to_path_buf())
+}
+
 /// Load the lockfile and build policy for `project_dir`, then return the
 /// sorted, deduplicated list of `(name, version)` pairs that declare a
 /// dep-lifecycle hook and are not allowed by the policy.
@@ -170,14 +176,19 @@ impl IgnoredEntry {
 /// Returns an empty list (not an error) if there is no lockfile yet —
 /// callers print their own "nothing to do" message.
 pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<Vec<IgnoredEntry>> {
-    let manifest = super::load_manifest(&project_dir.join("package.json"))?;
+    let manifest = super::load_manifest_or_default(project_dir)?;
 
-    let graph = match aube_lockfile::parse_lockfile(project_dir, &manifest) {
+    let graph = match super::install::parse_project_lockfile(project_dir, &manifest) {
         Ok(g) => g,
         Err(aube_lockfile::Error::NotFound(_)) => return Ok(Vec::new()),
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
     };
 
+    // A project with its own lockfile in a workspace was installed from the root,
+    // which has the settings, the approvals and the install state.
+    let root = approvals_dir(project_dir);
+    let project_dir = root.as_path();
+    let manifest = super::load_manifest_or_default(project_dir)?;
     let workspace = aube_manifest::WorkspaceConfig::load(project_dir)
         .into_diagnostic()
         .wrap_err("failed to load workspace config")?;

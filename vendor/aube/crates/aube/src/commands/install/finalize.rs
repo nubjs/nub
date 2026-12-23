@@ -71,6 +71,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) side_effects_cache_readonly_setting: bool,
     pub(super) strict_dep_builds_setting: bool,
     pub(super) scripts: crate::commands::LifecycleScripts,
+    pub(super) source_scripts: bool,
+    pub(super) links_to_build: bool,
     pub(super) skip_root_lifecycle: bool,
     /// The lockfile read was npm's, so a `file:` directory link carries
     /// npm's link build pass ([`run_link_lifecycle_scripts`]).
@@ -285,6 +287,8 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
         scripts,
+        source_scripts,
+        links_to_build,
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
@@ -412,6 +416,28 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_linked_importers(cwd, &graph_for_link.importers.keys().cloned().collect())
             .into_diagnostic()
             .wrap_err("failed to record the linked importers")?;
+        let default_trust = aube_settings::resolved::default_trust(settings_ctx);
+        let mut build_keys = super::BuildKeys::new(
+            graph_for_link,
+            build_policy,
+            default_trust,
+            default_trust_floor,
+            node_version,
+            source_scripts,
+        );
+        let earlier = state::read_build_keys(cwd);
+        // `rebuild` goes by the install before it, not by this relink. One by an
+        // older version recorded no trust, so none is assumed.
+        if links_to_build {
+            let trusted = earlier.as_ref().map(|keys| keys.trusted.clone());
+            build_keys.trusted = trusted.unwrap_or_default();
+        }
+        if let Some(earlier) = earlier {
+            build_keys = build_keys.keeping(earlier, graph_for_link);
+        }
+        state::write_build_keys(cwd, &build_keys)
+            .into_diagnostic()
+            .wrap_err("failed to record the packages linked to be built")?;
     }
 
     // 7a. Dependency lifecycle scripts (allowBuilds).
@@ -468,7 +494,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 .as_ref()
                 .map_or(BuildCandidates::All, BuildCandidates::Changed),
             Some(tree_change.began()),
-            None,
         )
         .await?;
         // An allowed build the phase could not attempt leaves the tree
@@ -605,7 +630,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             default_trust_floor,
             virtual_store_dir_max_length,
             placements_ref,
-            None,
             None,
         )?
     } else {

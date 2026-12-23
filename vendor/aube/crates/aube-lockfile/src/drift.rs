@@ -1,8 +1,17 @@
 use crate::{
-    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence, dep_type_label,
+    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, Projects, SectionPrecedence,
+    dep_type_label,
 };
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{Above, Blocks, OverrideMap};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// What the check of one project takes from the workspace around it.
+#[derive(Default)]
+struct Workspace<'a> {
+    link_names: std::collections::HashSet<&'a str>,
+    /// See [`crate::project_blocks`].
+    blocks: BTreeMap<String, Blocks>,
+}
 
 /// Record that `name` is declared in `dep_type`'s section.
 ///
@@ -81,15 +90,13 @@ impl LockfileGraph {
     /// `package.json` in its directory, the way a workspace member is
     /// compared against its own. No workspace lists these, so
     /// [`check_drift_workspace`](Self::check_drift_workspace) never reaches
-    /// them. Overrides are the root's, as for a member. Each manifest is read
-    /// with `read`, which lets an install record what it compared.
+    /// them. Overrides are the root's, as for a member.
     pub fn check_file_link_drift(
         &self,
-        project_root: &std::path::Path,
+        projects: Projects<'_>,
         root_manifest: &aube_manifest::PackageJson,
         workspace_overrides: &OverrideMap,
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-        read: &(dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Sync),
     ) -> DriftStatus {
         let file_links = self.file_link_importers();
         if file_links.is_empty() {
@@ -100,19 +107,32 @@ impl LockfileGraph {
             workspace_catalogs,
         );
         root_manifest.resolve_override_refs(&mut effective);
-        let no_members = std::collections::HashSet::new();
+        let mut linked = Vec::with_capacity(file_links.len());
         for importer in file_links {
-            let Some(manifest) = read(&project_root.join(importer).join("package.json")) else {
+            let path = projects.root.join(importer).join("package.json");
+            let Some(manifest) = (projects.read)(&path) else {
                 return DriftStatus::Stale {
                     reason: format!("{importer}/package.json can no longer be read"),
                 };
             };
+            linked.push((importer.to_string(), manifest));
+        }
+        let workspace = Workspace {
+            blocks: crate::project_blocks(
+                &aube_util::overrides::compile(&effective),
+                aube_util::engine_context().override_selections[0],
+                projects,
+                SectionPrecedence::Npm,
+            ),
+            ..Default::default()
+        };
+        for (importer, manifest) in &linked {
             match self.check_drift_for_importer_with_workspace_links(
                 importer,
-                &manifest,
+                manifest,
                 &effective,
                 workspace_catalogs,
-                &no_members,
+                &workspace,
                 Some(LockfileKind::Npm),
             ) {
                 DriftStatus::Fresh => continue,
@@ -211,7 +231,7 @@ impl LockfileGraph {
         is_workspace_install: bool,
     ) -> DriftStatus {
         self.check_drift_workspace_with_options(
-            manifests,
+            Projects::unlinked(manifests),
             workspace_overrides,
             workspace_ignored_optional,
             workspace_catalogs,
@@ -222,7 +242,7 @@ impl LockfileGraph {
 
     pub fn check_drift_workspace_for_kind(
         &self,
-        manifests: &[(String, aube_manifest::PackageJson)],
+        projects: Projects<'_>,
         workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
@@ -230,7 +250,7 @@ impl LockfileGraph {
         kind: LockfileKind,
     ) -> DriftStatus {
         self.check_drift_workspace_with_options(
-            manifests,
+            projects,
             workspace_overrides,
             workspace_ignored_optional,
             workspace_catalogs,
@@ -267,13 +287,14 @@ impl LockfileGraph {
 
     fn check_drift_workspace_with_options(
         &self,
-        manifests: &[(String, aube_manifest::PackageJson)],
+        projects: Projects<'_>,
         workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         is_workspace_install: bool,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
+        let manifests = projects.manifests;
         // Override drift is checked once at the workspace level, against
         // the root manifest. Workspace-package manifests may declare
         // their own `overrides` blocks but pnpm only honors the root's,
@@ -299,18 +320,26 @@ impl LockfileGraph {
             }
             None => OverrideMap::new(),
         };
-        let workspace_link_names: std::collections::HashSet<&str> = manifests
-            .iter()
-            .filter(|(path, _)| path != ".")
-            .filter_map(|(_, manifest)| manifest.name.as_deref())
-            .collect();
+        let workspace = Workspace {
+            link_names: manifests
+                .iter()
+                .filter(|(path, _)| path != ".")
+                .filter_map(|(_, manifest)| manifest.name.as_deref())
+                .collect(),
+            blocks: crate::project_blocks(
+                &aube_util::overrides::compile(&effective_overrides),
+                aube_util::engine_context().override_selections[0],
+                projects,
+                kind.map(SectionPrecedence::of).unwrap_or_default(),
+            ),
+        };
         for (importer_path, manifest) in manifests {
             match self.check_drift_for_importer_with_workspace_links(
                 importer_path,
                 manifest,
                 &effective_overrides,
                 workspace_catalogs,
-                &workspace_link_names,
+                &workspace,
                 kind,
             ) {
                 DriftStatus::Fresh => continue,
@@ -318,8 +347,13 @@ impl LockfileGraph {
             }
         }
         if kind == Some(LockfileKind::Bun)
-            && let Some(reason) =
-                self.unasked_version(manifests, &effective_overrides, workspace_catalogs)
+            && let Some(reason) = self
+                .unasked_version(manifests, &effective_overrides, workspace_catalogs)
+                .or_else(|| {
+                    let selection = aube_util::engine_context().override_selections[0];
+                    let overrides = &effective_overrides;
+                    self.registry_copy_of_a_url(manifests, overrides, workspace_catalogs, selection)
+                })
         {
             return DriftStatus::Stale { reason };
         }
@@ -378,16 +412,11 @@ impl LockfileGraph {
         // lockfile's resolved range and reports false drift.
         manifest.resolve_override_refs(&mut effective);
         let locked = resolve_catalog_refs_in_overrides(&self.overrides, workspace_catalogs);
-        overrides_drift_reason(&locked, &effective)
-            .or_else(|| {
-                let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
-                effective_ignored.extend(workspace_ignored_optional.iter().cloned());
-                ignored_optional_drift_reason(
-                    &self.ignored_optional_dependencies,
-                    &effective_ignored,
-                )
-            })
-            .or_else(|| runtime_drift_reason(&self.runtimes, manifest))
+        overrides_drift_reason(&locked, &effective).or_else(|| {
+            let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
+            effective_ignored.extend(workspace_ignored_optional.iter().cloned());
+            ignored_optional_drift_reason(&self.ignored_optional_dependencies, &effective_ignored)
+        })
     }
 
     /// Compare this lockfile's recorded patch config against the
@@ -701,11 +730,11 @@ impl LockfileGraph {
         DriftStatus::Fresh
     }
 
-    /// Compare the runtime pins this lockfile records against `manifest`'s
-    /// `devEngines.runtime`. A pin belongs to one project, so a per-project
-    /// lockfile answers to its own manifest rather than the root's.
+    /// Compare the runtime pins a per-project lockfile records against that
+    /// project's own `manifest`.
     pub fn check_runtimes_drift(&self, manifest: &aube_manifest::PackageJson) -> DriftStatus {
-        match runtime_drift_reason(&self.runtimes, manifest) {
+        let own = self.runtimes.get(".");
+        match own.and_then(|pins| runtime_drift_reason(pins, manifest)) {
             Some(reason) => DriftStatus::Stale { reason },
             None => DriftStatus::Fresh,
         }
@@ -771,7 +800,7 @@ impl LockfileGraph {
             manifest,
             effective_overrides,
             workspace_catalogs,
-            &std::collections::HashSet::new(),
+            &Workspace::default(),
             kind,
         )
     }
@@ -782,7 +811,7 @@ impl LockfileGraph {
         manifest: &aube_manifest::PackageJson,
         effective_overrides: &OverrideMap,
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-        workspace_link_names: &std::collections::HashSet<&str>,
+        workspace: &Workspace<'_>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
         let specifies_every_declaration = kind_specifies_every_declaration(kind);
@@ -791,6 +820,14 @@ impl LockfileGraph {
         } else {
             format!("{importer_path}: ")
         };
+
+        if let Some(pins) = self.runtimes.get(importer_path)
+            && let Some(reason) = runtime_drift_reason(pins, manifest)
+        {
+            return DriftStatus::Stale {
+                reason: format!("{label}{reason}"),
+            };
+        }
 
         let importer_deps: &[DirectDep] = self
             .importers
@@ -845,12 +882,13 @@ impl LockfileGraph {
             .collect();
 
         let override_rules = aube_util::overrides::compile(effective_overrides);
-        // pnpm applies `parent>child` to a project named `parent` as well.
-        let importer = manifest
-            .name
-            .clone()
-            .map(|name| (name, manifest.version.clone().unwrap_or_default()));
         let selections = aube_util::engine_context().override_selections;
+        let importer = crate::project_ident(importer_path, manifest, selections[0]);
+        let outside = Blocks::default();
+        let above = Above {
+            parents: importer.as_slice(),
+            blocks: workspace.blocks.get(importer_path).unwrap_or(&outside),
+        };
 
         // Optionals the previous resolve recorded as intentionally
         // skipped on this importer's platform — keyed by name, value
@@ -914,27 +952,29 @@ impl LockfileGraph {
         // A declaration another section replaces resolves nothing, and the
         // formats that leave it out record no row for it.
         let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
+        let precedence = precedence.for_importer(importer_path);
         let root = importer_path == ".";
         let resolved: BTreeMap<&str, (DepType, &str)> =
             crate::declared_dependencies(manifest, ignored, precedence, |name| {
-                root && workspace_link_names.contains(name)
+                root && workspace.link_names.contains(name)
             })
             .map(|(name, range, section)| (name.as_str(), (section, range.as_str())))
             .collect();
         let omits_replaced = kind_omits_replaced_declarations(kind);
+        let bun = kind == Some(LockfileKind::Bun);
         for (name, spec, is_optional, section) in manifest_deps {
             // The range the name installs under, which Yarn 1 may take from
-            // another section.
+            // another section. Bun does too, but has a row for each.
             let spec = match resolved.get(name.as_str()) {
-                Some((installed, range)) if *installed == section => *range,
+                Some((installed, range)) if *installed == section && !bun => *range,
                 _ => spec.as_str(),
             };
             // What the project's pnpm records for this dependency when an
             // override replaces it, for each way it may have selected one.
             let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
-            let overridden = selections.iter().map(|selection| {
-                selection.pick(&override_rules, name, spec, range, importer.as_slice())
-            });
+            let overridden = selections
+                .iter()
+                .map(|selection| selection.pick(&override_rules, name, spec, range, above));
             // A lockfile written under another selection may keep a declaration
             // that every way this project selects one replaces or removes.
             if matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
@@ -956,6 +996,9 @@ impl LockfileGraph {
             // this declaration against ITS row before falling back.
             match lockfile_specs_by_section.get(&(name.as_str(), section)) {
                 Some(locked) if *locked == spec => continue,
+                None if bun && root && crate::replaced_by_optional(manifest, name, section) => {
+                    continue;
+                }
                 None if omits_replaced
                     && (manifest.dependencies.contains_key(name)
                         || manifest.dev_dependencies.contains_key(name)
@@ -1181,7 +1224,7 @@ impl LockfileGraph {
                 continue;
             }
             let workspace_link = importer_path == "."
-                && workspace_link_names.contains(locked_name)
+                && workspace.link_names.contains(locked_name)
                 && importer_deps
                     .iter()
                     .find(|dep| dep.name == *locked_name)
@@ -1215,6 +1258,80 @@ fn retained_peer_spec_is_compatible(peer_range: &str, locked_spec: &str) -> bool
 }
 
 impl LockfileGraph {
+    /// Whether `package` is one of the workspace's own projects.
+    pub(crate) fn is_project(&self, package: &crate::LockedPackage) -> bool {
+        matches!(&package.local_source, Some(link @ crate::LocalSource::Link(_))
+            if self.importers.contains_key(&aube_util::path::normalize_dep_path(&link.path_posix())))
+    }
+
+    /// Name the package each dependency leads to by its key here. pnpm's lockfile
+    /// names a repository or an archive by its URL, which yarn's writer doesn't
+    /// find. The range such a dependency declares is that package's own, until the
+    /// manifest says another.
+    pub fn name_edges_by_key(&mut self) {
+        let packages = self.packages.iter();
+        let ranges: BTreeMap<String, String> = packages
+            .map(|(key, package)| (key.clone(), package.exact_range()))
+            .collect();
+        for package in self.packages.values_mut() {
+            let declared = &mut package.declared_dependencies;
+            let edges = [
+                &mut package.dependencies,
+                &mut package.optional_dependencies,
+            ];
+            for (name, tail) in edges.into_iter().flatten() {
+                let key = crate::resolve_dep_edge(name, tail, |key| ranges.contains_key(key));
+                let Some(key) = key.filter(|key| key != tail) else {
+                    continue;
+                };
+                let own = key.strip_prefix(name).and_then(|it| it.strip_prefix('@'));
+                if let Some(own) = own.filter(|own| own != tail) {
+                    let range = ranges[&key].clone();
+                    declared.entry(name.clone()).or_insert(range);
+                    *tail = own.to_string();
+                }
+            }
+        }
+    }
+
+    /// Give each dependency of a package that is locked outside the range it is declared
+    /// with that very version for its range. An override put it there, and a tool
+    /// without that override takes nothing the range excludes.
+    pub fn pin_excluded_versions(&mut self) {
+        let answers = |package: &crate::LockedPackage, range: &str| {
+            let (real, range) = match range.strip_prefix("npm:") {
+                Some(alias) => aube_util::pkg::split_name_spec(alias),
+                None => (package.name.as_str(), Some(range)),
+            };
+            if package.local_source.is_some() && !self.is_project(package) {
+                return range.is_some_and(|range| aube_semver::parse_range(range).is_err());
+            }
+            real == package.registry_name()
+                && range.is_none_or(|range| may_admit(range, &package.version))
+        };
+        let mut pins = Vec::new();
+        for (key, package) in &self.packages {
+            for (name, range) in &package.declared_dependencies {
+                let edges = [&package.dependencies, &package.optional_dependencies];
+                let locked = edges
+                    .iter()
+                    .find_map(|edges| edges.get(name))
+                    .and_then(|tail| {
+                        crate::resolve_dep_edge(name, tail, |key| self.packages.contains_key(key))
+                    })
+                    .and_then(|key| self.packages.get(&key));
+                if let Some(locked) = locked.filter(|locked| !answers(locked, range)) {
+                    pins.push((key.clone(), name.clone(), locked.exact_range()));
+                }
+            }
+        }
+        for (key, name, range) in pins {
+            if let Some(package) = self.packages.get_mut(&key) {
+                package.declared_dependencies.insert(name, range);
+            }
+        }
+    }
+
     /// The first dependency locked to a version that no declaration of its project
     /// asks for.
     ///
@@ -1228,12 +1345,14 @@ impl LockfileGraph {
         catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
         let rules = aube_util::overrides::compile(overrides);
-        // An override below a parent reaches the dependencies of that one project.
+        // An override of a parent's own dependencies reaches that one project; one at
+        // any depth reaches those it links too.
         let overridden = |project: &aube_manifest::PackageJson, name: &str| {
             rules.iter().any(|rule| {
-                let parent = rule.parents.iter().rfind(|parent| !parent.is_wildcard());
-                rule.target.name == name
-                    && parent.is_none_or(|parent| project.name.as_ref() == Some(&parent.name))
+                let reaches = |parent: &aube_util::overrides::Segment| {
+                    parent.is_wildcard() || project.name.as_ref() == Some(&parent.name)
+                };
+                rule.target.name == name && rule.parents.last().is_none_or(reaches)
             })
         };
         let mut rows = manifests.iter().flat_map(|(path, manifest)| {
@@ -1283,6 +1402,107 @@ impl LockfileGraph {
             ))
         })
     }
+}
+
+impl LockfileGraph {
+    /// The first dependency on a tarball URL that is locked to the registry's package
+    /// of its name, as Nub used to write it to `bun.lock`. The registry has another
+    /// package there, or none.
+    fn registry_copy_of_a_url(
+        &self,
+        manifests: &[(String, aube_manifest::PackageJson)],
+        overrides: &OverrideMap,
+        catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+        selection: aube_util::overrides::OverrideSelection,
+    ) -> Option<String> {
+        let rules = aube_util::overrides::compile(overrides);
+        let url_of = |owner: (&str, &str), name: &str, spec: &str| {
+            let range = catalog_range(spec, name, catalogs).unwrap_or(spec);
+            url_of_dependency(&rules, selection, owner, name, spec, range).map(str::to_string)
+        };
+        let locked_version = |dep_path: &str| {
+            let locked = self.packages.get(dep_path)?;
+            // A plain override leaves an alias alone, and none reaches a package that
+            // ships inside its parent.
+            let from_registry = locked.local_source.is_none()
+                && locked.alias_of.is_none()
+                && !locked.extra_meta.contains_key("bundled");
+            from_registry.then_some(&locked.version)
+        };
+        let projects = manifests.iter().find_map(|(path, manifest)| {
+            let version = manifest.version.as_deref().unwrap_or_default();
+            let owner = (manifest.name.as_deref().unwrap_or_default(), version);
+            self.importers.get(path)?.iter().find_map(|dep| {
+                let name = &dep.name;
+                let sections = [
+                    &manifest.dependencies,
+                    &manifest.dev_dependencies,
+                    &manifest.optional_dependencies,
+                ];
+                // The lockfile can have the package of any section with the name.
+                let urls: Option<Vec<String>> = sections
+                    .iter()
+                    .filter_map(|section| section.get(name))
+                    .map(|spec| url_of(owner, name, spec))
+                    .collect();
+                let urls = urls?;
+                let (url, version) = (urls.first()?, locked_version(&dep.dep_path)?);
+                let project = match path.as_str() {
+                    "." => String::new(),
+                    path => format!("{path}: "),
+                };
+                Some(format!(
+                    "{project}{name} comes from {url}, lockfile has {name}@{version}"
+                ))
+            })
+        });
+        projects.or_else(|| {
+            self.packages.values().find_map(|pkg| {
+                pkg.dependencies.iter().find_map(|(name, tail)| {
+                    let spec = pkg.declared_dependencies.get(name);
+                    let spec = spec.or_else(|| pkg.peer_dependencies.get(name))?;
+                    let url = url_of((&pkg.name, &pkg.version), name, spec)?;
+                    let version = locked_version(&format!("{name}@{tail}"))?;
+                    let parent = &pkg.name;
+                    Some(format!(
+                        "{parent}: {name} comes from {url}, lockfile has {name}@{version}"
+                    ))
+                })
+            })
+        })
+    }
+}
+
+/// The `http(s)` URL that `owner`'s dependency on `name` comes from: by the override
+/// that applies, or else by its own `range`: `spec`, or for a `catalog:` reference the
+/// catalog's range. `None` as well where a rule names more parents than the one known
+/// here.
+fn url_of_dependency<'a>(
+    rules: &'a [aube_util::overrides::OverrideRule],
+    selection: aube_util::overrides::OverrideSelection,
+    owner: (&str, &str),
+    name: &str,
+    spec: &str,
+    range: &'a str,
+) -> Option<&'a str> {
+    let mut about_name = rules
+        .iter()
+        .filter(|rule| rule.target.name == name)
+        .peekable();
+    let source = if about_name.peek().is_none() {
+        range
+    } else if about_name.any(|rule| rule.parents.len() > 1 || !rule.block.is_empty()) {
+        return None;
+    } else {
+        let above = Above {
+            parents: &[(owner.0.to_string(), owner.1.to_string())],
+            blocks: &Blocks::default(),
+        };
+        selection
+            .pick(rules, name, spec, range, above)
+            .unwrap_or(range)
+    };
+    LocalSource::looks_like_remote_tarball_url(source).then_some(source)
 }
 
 /// Whether `range` could have picked `version`. A range no release is in takes a
@@ -1398,11 +1618,11 @@ fn ignored_optional_drift_reason(
 }
 
 /// Compare recorded runtime pins against the manifest's
-/// `devEngines.runtime` declarations.
+/// `devEngines.runtime` and `engines.runtime` declarations.
 ///
 /// Only an *existing* pin can drift here: the requested range changed,
-/// or the manifest dropped the devEngines entry the pin came from. The
-/// inverse case — devEngines present but no pin recorded yet — is
+/// or the manifest has no entry left that pnpm would record. The
+/// inverse case — an entry present but no pin recorded yet — is
 /// deliberately not drift, because formats that can't record runtime
 /// pins (npm/yarn/bun) would read as permanently stale. The install
 /// driver adds the missing pin on formats that support it.
@@ -1411,32 +1631,21 @@ fn runtime_drift_reason(
     manifest: &aube_manifest::PackageJson,
 ) -> Option<String> {
     for (name, pin) in runtimes {
-        let entry = manifest
-            .dev_engines
-            .as_ref()
-            .and_then(|d| d.runtime.iter().find(|r| r.name == *name));
-        match entry {
+        let field = if pin.dev { "devEngines" } else { "engines" };
+        match manifest.recorded_runtime(name, pin.dev) {
             None => {
                 return Some(format!(
-                    "devEngines.runtime: manifest no longer pins {name} (lockfile records {})",
+                    "{field}.runtime: manifest no longer has {name} downloaded (lockfile records {})",
                     pin.version
                 ));
             }
-            // An entry that names the runtime but declares no
-            // `version` carries no concrete range — resolution treats
-            // it as "no requirement", so it can't contradict the pin.
-            // Flagging it would hard-fail frozen installs over a
-            // field that changes nothing.
-            Some(entry) => match entry.version.as_deref() {
-                None => {}
-                Some(range) if range != pin.specifier => {
-                    return Some(format!(
-                        "devEngines.runtime: {name} changed ({} → {range})",
-                        pin.specifier
-                    ));
-                }
-                Some(_) => {}
-            },
+            Some(range) if range != pin.specifier => {
+                return Some(format!(
+                    "{field}.runtime: {name} changed ({} → {range})",
+                    pin.specifier
+                ));
+            }
+            Some(_) => {}
         }
     }
     None
@@ -1460,7 +1669,8 @@ fn kind_records_resolution_metadata(kind: LockfileKind) -> bool {
 
 /// pnpm and aube record a name declared in several sections only under the one
 /// it is installed from, and so do the npm and Yarn 1 readers, one row per name;
-/// bun records every declaration.
+/// bun records every declaration, except one of the root's that
+/// `replaced_by_optional` names.
 fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
     matches!(
         kind,
@@ -1527,7 +1737,7 @@ mod drift_tests {
             optional_dependencies: BTreeMap::new(),
             update_config: None,
             scripts: BTreeMap::new(),
-            engines: BTreeMap::new(),
+            engines: Default::default(),
             dev_engines: None,
             workspaces: None,
             bundled_dependencies: None,
@@ -2637,6 +2847,44 @@ mod drift_tests {
     }
 
     #[test]
+    fn a_nested_override_decides_the_dependencies_of_a_linked_project() {
+        let project = |name: &str, dependencies: &[(&str, &str)]| PackageJson {
+            name: Some(name.to_string()),
+            ..make_manifest(dependencies)
+        };
+        let manifests = [
+            (".".to_string(), project("app", &[])),
+            ("outer".to_string(), project("outer", &[("inner", "*")])),
+            (
+                "inner".to_string(),
+                project("inner", &[("semver", "^7.0.0")]),
+            ),
+        ];
+        for (locked, fresh) in [("7.6.0", true), ("^7.0.0", false), ("7.7.0", false)] {
+            let mut graph = make_graph(&[]);
+            let link = make_graph(&[("inner", "*", "inner@link:inner")]);
+            let held = make_graph(&[("semver", locked, "semver@7.6.0")]);
+            for (path, one) in [("outer", link), ("inner", held)] {
+                graph
+                    .importers
+                    .extend(one.importers.into_values().map(|deps| (path.into(), deps)));
+            }
+            graph
+                .overrides
+                .insert("outer>**>semver".into(), "7.6.0".into());
+            let status = graph.check_drift_workspace_for_kind(
+                Projects::unlinked(&manifests),
+                &graph.overrides.clone(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                LockfileKind::Aube,
+            );
+            assert_eq!(status == DriftStatus::Fresh, fresh, "{locked}: {status:?}");
+        }
+    }
+
+    #[test]
     fn fresh_when_workspace_yaml_ignored_optional_matches_lockfile() {
         // Same drift-shaped bug as overrides: the resolver unions
         // `ignoredOptionalDependencies` from package.json and
@@ -3321,7 +3569,7 @@ mod drift_tests {
             };
             into.insert("foo".into(), spec.into());
             graph.check_drift_workspace_for_kind(
-                &[(".".to_string(), manifest)],
+                Projects::unlinked(&[(".".to_string(), manifest)]),
                 &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
@@ -3350,12 +3598,17 @@ mod drift_tests {
             check(&npm, ("dev", "^3"), LockfileKind::Npm),
             DriftStatus::Stale { .. }
         ));
-        // bun records every declaration, so one it lacks was added since.
+        // bun records every declaration, so one it lacks was added since, unless
+        // the root's optional one replaces it.
         let bun = graph(DepType::Production, "^1");
         assert!(matches!(
             check(&bun, ("dev", "^2"), LockfileKind::Bun),
             DriftStatus::Stale { .. }
         ));
+        assert_eq!(
+            check(&pnpm, ("optional", "^2"), LockfileKind::Bun),
+            DriftStatus::Fresh
+        );
     }
 
     #[test]
@@ -3380,7 +3633,7 @@ mod drift_tests {
         manifest.dev_dependencies.insert("foo".into(), "^1".into());
         let check = |manifests: &[(String, PackageJson)]| {
             graph.check_drift_workspace_for_kind(
-                manifests,
+                Projects::unlinked(manifests),
                 &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
@@ -3400,10 +3653,10 @@ mod drift_tests {
         graph.importers.insert("packages/foo".into(), Vec::new());
         assert_eq!(
             graph.check_drift_workspace_for_kind(
-                &[
+                Projects::unlinked(&[
                     (".".to_string(), manifest),
                     ("packages/foo".to_string(), member)
-                ],
+                ]),
                 &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
@@ -4054,6 +4307,120 @@ mod required_entries_tests {
 mod unasked_version_tests {
     use super::*;
     use crate::LockedPackage;
+    use aube_util::overrides::OverrideSelection;
+
+    /// Only an override locks a version outside its declared range, so that version is
+    /// what the converted lockfile asks for. Anything the range could have picked stays.
+    #[test]
+    fn a_version_its_range_excludes_becomes_the_range() {
+        let git = LocalSource::Git(crate::GitSource {
+            url: "https://github.com/acme/leaf.git".to_string(),
+            committish: None,
+            resolved: "a".repeat(40),
+            integrity: None,
+            subpath: None,
+        });
+        let leaf = |real_name: &str, version: &str, source: Option<&LocalSource>| LockedPackage {
+            name: "leaf".to_string(),
+            version: version.to_string(),
+            alias_of: (real_name != "leaf").then(|| real_name.to_string()),
+            local_source: source.cloned(),
+            ..Default::default()
+        };
+        let url = format!("git+https://github.com/acme/leaf.git#{}", "a".repeat(40));
+        let project = LocalSource::Link("packages/leaf".into());
+        let folder = LocalSource::Link("vendor/leaf".into());
+        for (range, locked, expected) in [
+            ("^1.0.0", leaf("leaf", "1.2.0", None), "^1.0.0"),
+            ("^1.0.0", leaf("leaf", "2.0.0", None), "2.0.0"),
+            ("latest", leaf("leaf", "2.0.0", None), "latest"),
+            ("^1.0.0", leaf("fork", "1.2.0", None), "npm:fork@1.2.0"),
+            (
+                "npm:fork@^1.0.0",
+                leaf("fork", "1.2.0", None),
+                "npm:fork@^1.0.0",
+            ),
+            ("npm:fork@^1.0.0", leaf("leaf", "1.2.0", None), "1.2.0"),
+            ("^1.0.0", leaf("leaf", "1.2.0", Some(&git)), url.as_str()),
+            ("acme/leaf", leaf("leaf", "1.2.0", Some(&git)), "acme/leaf"),
+            ("^1.0.0", leaf("leaf", "1.2.0", Some(&project)), "^1.0.0"),
+            (
+                "^1.0.0",
+                leaf("leaf", "2.0.0", Some(&project)),
+                "link:packages/leaf",
+            ),
+            (
+                "^1.0.0",
+                leaf("leaf", "1.2.0", Some(&folder)),
+                "link:vendor/leaf",
+            ),
+        ] {
+            let parent = LockedPackage {
+                dependencies: BTreeMap::from([("leaf".to_string(), "locked".to_string())]),
+                declared_dependencies: BTreeMap::from([("leaf".to_string(), range.to_string())]),
+                ..Default::default()
+            };
+            let mut graph = LockfileGraph {
+                packages: BTreeMap::from([
+                    ("parent@1.0.0".to_string(), parent),
+                    ("leaf@locked".to_string(), locked),
+                ]),
+                importers: BTreeMap::from([("packages/leaf".to_string(), Vec::new())]),
+                ..Default::default()
+            };
+            graph.pin_excluded_versions();
+            let pinned = &graph.packages["parent@1.0.0"].declared_dependencies["leaf"];
+            assert_eq!(pinned, expected, "{range}");
+        }
+    }
+
+    #[test]
+    fn an_edge_pnpm_spells_as_a_url_is_named_by_its_key() {
+        let commit = "a".repeat(40);
+        let git = LocalSource::Git(crate::GitSource {
+            url: "https://git.example.com/repo".to_string(),
+            committish: None,
+            resolved: commit.clone(),
+            integrity: None,
+            subpath: None,
+        });
+        let key = git.dep_path("repo");
+        let edges = BTreeMap::from([
+            ("gone".to_string(), "1.0.0".to_string()),
+            ("leaf".to_string(), "1.0.0".to_string()),
+            ("other".to_string(), "other@1.0.0".to_string()),
+            (
+                "repo".to_string(),
+                format!("git+https://git.example.com/repo#{commit}"),
+            ),
+        ]);
+        let parent = LockedPackage {
+            dependencies: edges.clone(),
+            optional_dependencies: edges.clone(),
+            ..Default::default()
+        };
+        let mut graph = LockfileGraph {
+            packages: ["leaf@1.0.0", "other@1.0.0"]
+                .map(|key| (key.to_string(), LockedPackage::default()))
+                .into(),
+            ..Default::default()
+        };
+        let repo = LockedPackage {
+            local_source: Some(git),
+            ..Default::default()
+        };
+        graph.packages.insert(key.clone(), repo);
+        graph.packages.insert("parent@1.0.0".to_string(), parent);
+        graph.name_edges_by_key();
+        let parent = &graph.packages["parent@1.0.0"];
+        let mut expected = edges;
+        expected.insert("repo".to_string(), key["repo@".len()..].to_string());
+        assert_eq!(parent.dependencies, expected);
+        assert_eq!(parent.optional_dependencies, expected);
+        let range = graph.packages[&key].exact_range();
+        let declared = BTreeMap::from([("repo".to_string(), range)]);
+        assert_eq!(parent.declared_dependencies, declared);
+    }
 
     /// Nub used to give every project of a `bun.lock` the root's version. A version is
     /// refused where the project's own range rules it out, and stands where something
@@ -4098,7 +4465,17 @@ mod unasked_version_tests {
                 (".".to_string(), aube_manifest::PackageJson::default()),
                 ("a".to_string(), manifest),
             ];
-            graph.check_drift_workspace_for_kind(&manifests, &overrides, &[], &catalogs, true, kind)
+            {
+                let projects = Projects::unlinked(&manifests);
+                graph.check_drift_workspace_for_kind(
+                    projects,
+                    &overrides,
+                    &[],
+                    &catalogs,
+                    true,
+                    kind,
+                )
+            }
         };
 
         for (spec, locked, refused) in [
@@ -4123,7 +4500,7 @@ mod unasked_version_tests {
                 },
             };
             assert_eq!(status, expected, "{spec} with {locked}");
-            for key in ["leaf", "a>leaf"] {
+            for key in ["leaf", "**/leaf", "a>leaf", "other>**>leaf"] {
                 assert_eq!(
                     check(spec, locked, key, LockfileKind::Bun),
                     DriftStatus::Fresh,
@@ -4136,5 +4513,133 @@ mod unasked_version_tests {
             check("^6.0.0", "leaf@7.8.6", "other>leaf", LockfileKind::Npm),
             DriftStatus::Fresh
         );
+    }
+
+    /// Nub used to lock a package from a tarball URL as the registry's of that name.
+    /// Reported only where the URL is what the dependency comes from.
+    #[test]
+    fn a_bun_lockfile_has_no_registry_copy_of_a_package_from_a_url() {
+        const URL: &str = "https://acme.test/leaf.tgz";
+        let map = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let entries = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            entries.collect()
+        };
+        let leaf = LockedPackage {
+            name: "leaf".to_string(),
+            version: "7.8.6".to_string(),
+            dep_path: "leaf@7.8.6".to_string(),
+            ..Default::default()
+        };
+        // `below` puts the dependency in a package, and not in the project itself.
+        let project = |below: bool, spec: &str, rules: &[(&str, &str)], leaf: &LockedPackage| {
+            let (name, owner_deps) = match below {
+                true => ("host", map(&[("host", "^1.0.0")])),
+                false => ("leaf", map(&[("leaf", spec)])),
+            };
+            let host = LockedPackage {
+                name: "host".to_string(),
+                version: "1.2.0".to_string(),
+                dep_path: "host@1.2.0".to_string(),
+                dependencies: map(&[("leaf", "7.8.6")]),
+                declared_dependencies: map(&[("leaf", spec)]),
+                ..Default::default()
+            };
+            let packages = [below.then_some(host), Some(leaf.clone())];
+            let packages: BTreeMap<_, _> = packages
+                .into_iter()
+                .flatten()
+                .map(|pkg| (format!("{}@{}", pkg.name, pkg.version), pkg))
+                .collect();
+            let overrides: OverrideMap = map(rules).into_iter().collect();
+            let graph = LockfileGraph {
+                importers: BTreeMap::from([(
+                    ".".to_string(),
+                    vec![DirectDep {
+                        name: name.to_string(),
+                        dep_path: packages.keys().next().unwrap().clone(),
+                        dep_type: DepType::Production,
+                        specifier: owner_deps.get(name).cloned(),
+                    }],
+                )]),
+                packages,
+                overrides: overrides.clone(),
+                ..Default::default()
+            };
+            let manifest = aube_manifest::PackageJson {
+                name: Some("root".to_string()),
+                dependencies: owner_deps,
+                ..Default::default()
+            };
+            (graph, [(".".to_string(), manifest)], overrides)
+        };
+        let check = |below: bool, spec: &str, rules: &[(&str, &str)], leaf: &LockedPackage| {
+            let (graph, manifests, overrides) = project(below, spec, rules, leaf);
+            let (catalogs, kind) = (BTreeMap::new(), LockfileKind::Bun);
+            let projects = Projects::unlinked(&manifests);
+            graph.check_drift_workspace_for_kind(projects, &overrides, &[], &catalogs, true, kind)
+        };
+
+        let refused = |parent: &str| DriftStatus::Stale {
+            reason: format!("{parent}leaf comes from {URL}, lockfile has leaf@7.8.6"),
+        };
+        assert_eq!(check(false, URL, &[], &leaf), refused(""));
+        assert_eq!(check(true, URL, &[], &leaf), refused("host: "));
+        for (below, spec, rules, expected) in [
+            (false, "^7.0.0", &[("leaf", URL)][..], refused("")),
+            (true, "^7.0.0", &[("leaf", URL)], refused("host: ")),
+            (true, "^7.0.0", &[("leaf@7", URL)], refused("host: ")),
+            (true, "^7.0.0", &[("host>leaf", URL)], refused("host: ")),
+            (true, "^7.0.0", &[("leaf@6", URL)], DriftStatus::Fresh),
+            (true, "^7.0.0", &[("other>leaf", URL)], DriftStatus::Fresh),
+            (true, URL, &[("leaf", "7.8.6")], DriftStatus::Fresh),
+            // The lockfile does not say what else is above `host`.
+            (
+                true,
+                URL,
+                &[("other>host>leaf", "7.8.6")],
+                DriftStatus::Fresh,
+            ),
+        ] {
+            assert_eq!(
+                check(below, spec, rules, &leaf),
+                expected,
+                "{spec} {rules:?}"
+            );
+        }
+
+        // Bun compares a ranged override with the reference, pnpm with the catalog's range.
+        let catalogs = BTreeMap::from([
+            ("default".to_string(), map(&[("leaf", "^7.0.0")])),
+            ("tarballs".to_string(), map(&[("leaf", URL)])),
+        ]);
+        let stale = format!("leaf comes from {URL}, lockfile has leaf@7.8.6");
+        let (bun, pnpm) = (OverrideSelection::BUN, OverrideSelection::CURRENT);
+        for (spec, rules, selection, expected) in [
+            ("catalog:", &[("leaf@^7.0.0", URL)][..], bun, None),
+            ("catalog:", &[("leaf@^7.0.0", URL)], pnpm, Some(&stale)),
+            ("catalog:", &[("leaf", URL)], bun, Some(&stale)),
+            ("catalog:tarballs", &[], bun, Some(&stale)),
+        ] {
+            let (graph, manifests, overrides) = project(false, spec, rules, &leaf);
+            let found = graph.registry_copy_of_a_url(&manifests, &overrides, &catalogs, selection);
+            assert_eq!(found.as_ref(), expected, "{spec} {rules:?} {selection:?}");
+        }
+
+        let from_url = LockedPackage {
+            local_source: LocalSource::parse(URL, std::path::Path::new(".")),
+            ..leaf.clone()
+        };
+        let alias = LockedPackage {
+            alias_of: Some("other".to_string()),
+            ..leaf.clone()
+        };
+        let bundled = LockedPackage {
+            extra_meta: BTreeMap::from([("bundled".to_string(), true.into())]),
+            ..leaf.clone()
+        };
+        for other in [from_url, alias, bundled] {
+            let status = check(true, "^7.0.0", &[("leaf", URL)], &other);
+            assert_eq!(status, DriftStatus::Fresh, "{other:?}");
+        }
     }
 }

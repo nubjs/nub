@@ -17,11 +17,11 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Monitor",
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/gh-comment-guard.mjs\""
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && node scripts/host-guard-hook.mjs"
           }
         ]
       }

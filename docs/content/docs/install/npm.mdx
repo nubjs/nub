@@ -83,16 +83,21 @@ project   .npmrc at the workspace root, else ./.npmrc
 
 Everything at those scopes applies: registries, scoped registries, auth tokens, TLS, proxies, and install keys like `engine-strict` and `save-exact`. Precedence matches npm, highest first: CLI flags, `npm_config_*`, then project, user, global, and builtin `.npmrc`.
 
-Corporate or self-signed certificate authorities use npm's TLS keys, for all registries or one:
+Corporate CAs, self-signed certificates, and registry client certificates use npm's TLS keys:
 
 ```ini title=".npmrc"
 cafile=./corp-ca.pem                          # PEM bundle, all registries
 //registry.example.com/:cafile=./corp-ca.pem  # one registry
+# client certificate (one registry)
+//registry.example.com/:certfile=./client.pem
+//registry.example.com/:keyfile=./client.key
 # inline PEM (repeat ca[]= to stack)
 ca="-----BEGIN CERTIFICATE-----..."
 # disable verification (user/global scope only)
 strict-ssl=false
 ```
+
+Relative paths resolve against the `.npmrc` that names them.
 
 <Callout>
 Read the [full docs](https://docs.npmjs.com/cli/v11/configuring-npm/npmrc) on docs.npmjs.com.

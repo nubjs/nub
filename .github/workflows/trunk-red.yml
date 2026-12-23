@@ -49,31 +49,47 @@ on:  # zizmor: ignore[dangerous-triggers] trunk-only notifier; reads CI conclusi
 
 permissions:
   contents: read
-  issues: write
-  actions: read  # each reported workflow's latest main verdict, before closing the issue
-  checks: read  # a cancelled run's job annotations, which tell a timeout from a superseded run
-
-# Serialize so two failing workflows finishing together can't both create the
-# tracking issue (the find-or-create below is read-then-write, not atomic). `queue: max`
-# because a newer pending run otherwise replaces the older one. That queue holds 100 runs and
-# GitHub fails any past it, so an event with nothing to report gets a group of its own:
-# twenty merges in a row cancel about 300 runs, which filled the queue on 2026-12-22.
-concurrency:
-  group: ${{ github.event.workflow_run.event != 'pull_request' && (contains(fromJSON('["failure", "success"]'), github.event.workflow_run.conclusion) || (github.event.workflow_run.conclusion == 'cancelled' && (github.event.workflow_run.event != 'push' || github.event.workflow_run.head_sha == github.sha))) && 'trunk-red' || format('trunk-red-ignored-{0}', github.run_id) }}
-  cancel-in-progress: false
-  queue: max
 
 jobs:
+  # A green matters only while the tracking issue is open, and most of the time none is.
+  # Asked here, those greens stay out of the queue that failures wait in.
+  tracked:
+    if: ${{ github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: read
+    outputs:
+      issue: ${{ steps.open.outputs.issue }}
+    steps:
+      - id: open
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label trunk-red --json number --jq '.[0].number // empty')" >> "$GITHUB_OUTPUT"
+
   report:
+    needs: tracked
     # `skipped` is not signal, and neither is a superseded `cancelled`: main's CI
     # concurrency group is cancel-in-progress, so a merge cancels the push runs of the
     # commit before it. `github.sha` is main's newest commit in this event, so a push run
     # cancelled on an older one was superseded. A job that ran past its `timeout-minutes`
     # also ends `cancelled`; the step tells that from the rest. A pull-request run is not
     # trunk either, but `branches: [main]` matches a fork PR opened from the fork's own
-    # main branch, so it is excluded by event. The concurrency group repeats this condition.
-    if: ${{ github.event.workflow_run.event != 'pull_request' && (contains(fromJSON('["failure", "success"]'), github.event.workflow_run.conclusion) || (github.event.workflow_run.conclusion == 'cancelled' && (github.event.workflow_run.event != 'push' || github.event.workflow_run.head_sha == github.sha))) }}
+    # main branch, so it is excluded by event.
+    if: ${{ !cancelled() && github.event.workflow_run.event != 'pull_request' && (github.event.workflow_run.conclusion == 'failure' || needs.tracked.outputs.issue != '' || (github.event.workflow_run.conclusion == 'cancelled' && (github.event.workflow_run.event != 'push' || github.event.workflow_run.head_sha == github.sha))) }}
+    # Serialize so two failing workflows finishing together can't both create the tracking
+    # issue (the find-or-create below is read-then-write, not atomic). `queue: max` because a
+    # newer pending job otherwise replaces the older one. That queue holds 100 and GitHub
+    # fails any past it. It belongs to this job and not to the workflow, where a skipped run
+    # takes a place too: twenty merges in a row cancelled about 300 runs, which filled it.
+    concurrency:
+      group: trunk-red
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      actions: read  # each reported workflow's latest main verdict, before closing the issue
+      checks: read  # a cancelled run's job annotations, which tell a timeout from a superseded run
     steps:
       - name: File / update / resolve the trunk-red tracking issue
         env:

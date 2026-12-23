@@ -266,6 +266,8 @@ pub const INSTALL_SHAPE_FIELDS: &[&str] = &[
     // resolved graph — it must invalidate the install, else the fast path
     // silently skips the re-resolve the new extension demands.
     "packageExtensions",
+    // Bun's patches, and those of a project of our own.
+    "patchedDependencies",
     "peerDependencies",
     "peerDependenciesMeta",
     "pnpm",
@@ -301,6 +303,13 @@ pub fn manifest_install_shape_digest(manifest: &serde_json::Value) -> [u8; 32] {
             canonical_json(v, &mut hasher);
             hasher.update(b"\n");
         }
+    }
+    // The one part of `devEngines` a lockfile records, pnpm's. The
+    // `packageManager` beside it changes with nothing to install.
+    if let Some(runtime) = obj.get("devEngines").and_then(|d| d.get("runtime")) {
+        hasher.update(b"devEngines.runtime=");
+        canonical_json(runtime, &mut hasher);
+        hasher.update(b"\n");
     }
     *hasher.finalize().as_bytes()
 }
@@ -440,82 +449,29 @@ mod tests {
     }
 
     #[test]
-    fn manifest_digest_reacts_to_dep_change() {
-        let a: serde_json::Value =
-            serde_json::from_str(r#"{"dependencies":{"react":"19.0.0"}}"#).unwrap();
-        let b: serde_json::Value =
-            serde_json::from_str(r#"{"dependencies":{"react":"19.1.0"}}"#).unwrap();
-        assert_ne!(
-            manifest_install_shape_digest(&a),
-            manifest_install_shape_digest(&b)
-        );
-    }
-
-    #[test]
-    fn manifest_digest_reacts_to_allow_scripts_change() {
-        // The neutral `allowScripts` review map gates which dep build scripts
-        // run, so an approval must invalidate the install (a stale digest let
-        // the warm fast path skip newly-approved scripts).
-        let a: serde_json::Value =
-            serde_json::from_str(r#"{"dependencies":{"esbuild":"0.20.2"}}"#).unwrap();
-        let b: serde_json::Value = serde_json::from_str(
-            r#"{"dependencies":{"esbuild":"0.20.2"},"allowScripts":{"esbuild":true}}"#,
-        )
-        .unwrap();
-        assert_ne!(
-            manifest_install_shape_digest(&a),
-            manifest_install_shape_digest(&b)
-        );
-    }
-
-    #[test]
-    fn manifest_digest_reacts_to_dependencies_meta_change() {
-        // Toggling `dependenciesMeta.<dep>.injected` reshapes the on-disk tree,
-        // so it must change the shape digest (was silently ignored).
-        let a: serde_json::Value =
-            serde_json::from_str(r#"{"dependencies":{"@x/lib":"workspace:*"}}"#).unwrap();
-        let b: serde_json::Value = serde_json::from_str(
-            r#"{"dependencies":{"@x/lib":"workspace:*"},"dependenciesMeta":{"@x/lib":{"injected":true}}}"#,
-        )
-        .unwrap();
-        assert_ne!(
-            manifest_install_shape_digest(&a),
-            manifest_install_shape_digest(&b)
-        );
-    }
-
-    #[test]
-    fn manifest_digest_reacts_to_trusted_dependencies_change() {
-        // Adding a dep to `trustedDependencies` allow-lists its build script,
-        // which must re-run — so the shape digest must change.
-        let a: serde_json::Value =
-            serde_json::from_str(r#"{"dependencies":{"esbuild":"0.24.0"}}"#).unwrap();
-        let b: serde_json::Value = serde_json::from_str(
-            r#"{"dependencies":{"esbuild":"0.24.0"},"trustedDependencies":["esbuild"]}"#,
-        )
-        .unwrap();
-        assert_ne!(
-            manifest_install_shape_digest(&a),
-            manifest_install_shape_digest(&b)
-        );
-    }
-
-    #[test]
-    fn manifest_digest_reacts_to_package_extensions_change() {
-        // A top-level `packageExtensions` edit reshapes the resolved graph
-        // (here marking a peer optional), so the shape digest must change —
-        // otherwise the install fast path treats the edit as cosmetic and
-        // skips the re-resolve.
-        let a: serde_json::Value =
-            serde_json::from_str(r#"{"dependencies":{"is-positive":"3.1.0"}}"#).unwrap();
-        let b: serde_json::Value = serde_json::from_str(
-            r#"{"dependencies":{"is-positive":"3.1.0"},"packageExtensions":{"is-positive@3.1.0":{"peerDependenciesMeta":{"react":{"optional":true}}}}}"#,
-        )
-        .unwrap();
-        assert_ne!(
-            manifest_install_shape_digest(&a),
-            manifest_install_shape_digest(&b)
-        );
+    fn manifest_digest_reacts_to_what_shapes_the_install() {
+        let digest = |fields: &str| {
+            let manifest = format!(r#"{{"dependencies":{{"a":"1.0.0"}}{fields}}}"#);
+            manifest_install_shape_digest(&serde_json::from_str(&manifest).unwrap())
+        };
+        for field in [
+            r#""devDependencies":{"b":"1.0.0"}"#,
+            r#""allowScripts":{"a":true}"#,
+            r#""dependenciesMeta":{"a":{"injected":true}}"#,
+            r#""trustedDependencies":["a"]"#,
+            r#""packageExtensions":{"a":{"peerDependencies":{"b":"*"}}}"#,
+            r#""patchedDependencies":{"a@1.0.0":"patches/a.patch"}"#,
+            r#""devEngines":{"runtime":{"name":"node","version":"^24"}}"#,
+        ] {
+            assert_ne!(digest(""), digest(&format!(",{field}")), "{field}");
+        }
+        let runtime = |range: &str| {
+            let entry = format!(r#"{{"name":"node","version":"{range}"}}"#);
+            digest(&format!(r#","devEngines":{{"runtime":{entry}}}"#))
+        };
+        assert_ne!(runtime("^24"), runtime("^26"));
+        let pinned = r#","devEngines":{"packageManager":{"name":"pnpm"}}"#;
+        assert_eq!(digest(""), digest(pinned));
     }
 
     #[test]

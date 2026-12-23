@@ -113,6 +113,8 @@ pub const WARN_AUBE_LOCKFILE_MERGE_CONFLICT: &str = "WARN_AUBE_LOCKFILE_MERGE_CO
 pub const WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED: &str = "WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED";
 pub const WARN_AUBE_LOCKFILE_CONFLICT_MARKERS: &str = "WARN_AUBE_LOCKFILE_CONFLICT_MARKERS";
 pub const WARN_AUBE_YARN_BERRY_UNSUPPORTED: &str = "WARN_AUBE_YARN_BERRY_UNSUPPORTED";
+#[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE: &str = "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE";
+#[rustfmt::skip] pub const WARN_AUBE_YARN_ONE_VERSION_PER_RANGE: &str = "WARN_AUBE_YARN_ONE_VERSION_PER_RANGE";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE: &str = "WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE";
 pub const WARN_AUBE_LOCKFILE_MALFORMED_PEER_SUFFIX: &str =
     "WARN_AUBE_LOCKFILE_MALFORMED_PEER_SUFFIX";
@@ -594,7 +596,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_INVALID_CLIENT_CERT,
         category: category::REGISTRY_TLS,
-        description: "Per-registry client `cert`/`key` PEM pair didn't parse.",
+        description: "Per-registry client `cert`/`key` PEM pair didn't parse, or its file couldn't be read.",
         exit_code: None,
     },
     // Resolver
@@ -657,6 +659,18 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_YARN_BERRY_UNSUPPORTED,
         category: category::LOCKFILE,
         description: "A Yarn Berry `patch:` / `portal:` / `exec:` protocol — or any unrecognized protocol — was found in `yarn.lock`. Entry was skipped.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+        category: category::LOCKFILE,
+        description: "Converting a lockfile needed what the source one doesn't record (declared ranges, integrity), and neither the store nor the registry had it for some packages.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_YARN_ONE_VERSION_PER_RANGE,
+        category: category::LOCKFILE,
+        description: "Converting to a Yarn v1 `yarn.lock` met one range locked to two versions. Yarn v1 locks a range once, so every dependent gets the first.",
         exit_code: None,
     },
     CodeMeta {
@@ -782,7 +796,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_RUNTIME_PIN_NOT_RECORDED,
         category: category::NODE_RUNTIME,
-        description: "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range.",
+        description: "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range. Also printed when a runtime recorded in the lockfile is dropped, because the project now asks for a range that excludes it.",
         exit_code: None,
     },
     // Pack / publish

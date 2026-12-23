@@ -1,8 +1,10 @@
 ---
 name: windows-vm-test
 description: >-
-  Run ad-hoc Nub tests and debugging probes in the maintainer's existing local
-  Windows 11 ARM64 QEMU/HVF VM when its external disk and runbook are present.
+  For a PERSON at the terminal: run ad-hoc Nub tests and debugging probes in the
+  maintainer's existing local Windows 11 ARM64 QEMU/HVF VM when its external disk
+  and runbook are present. An agent uses `ci-adhoc-test` or `gcloud-vm` instead,
+  because this VM runs on the dev Mac, where nothing is built or tested.
   Use for interactive win32-arm64 or Windows-on-ARM x64-emulation checks of
   first-party code with synthetic, offline fixtures; use ci-adhoc-test or a
   disposable Google Cloud Windows VM for anything that fetches or runs
@@ -16,7 +18,9 @@ metadata:
 
 Operate the existing VM; do not provision one. The known-good guest was Windows 11 ARM64 under QEMU/HVF at `/Volumes/Plex/nub-winvm`, with host port 2222 forwarded to guest SSH. The VM tests win32-arm64 natively and win32-x64 under emulation. True win32-x64-native behavior requires `windows-latest` through `ci-adhoc-test`.
 
-**This guest runs on the developer Mac, so it is not disposable infrastructure for third-party code.** Probe only first-party behavior with hand-written fixtures here: `.cmd` resolution, path handling, ACLs, spawn and shell selection. Anything that installs registry packages, runs lifecycle or native postinstall scripts, uses `nubx`/dlx, installs globally (`npm install -g` included) or downloads Node runs on a `windows-latest` / `windows-11-arm` runner via `ci-adhoc-test`, or on a throwaway Google Cloud Windows VM (`gcloud-vm`) — never here (AGENTS.md § Third-party code and persistent writes never run on a developer machine). Inside the guest, a probe that could touch PATH (including the HKCU `Path`), a profile or a global dir still points `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` and HOME at a scratch dir (`tests/lib/host-guard.mjs` does this for Node harnesses).
+**An agent does not use this guest.** It runs on the dev Mac, and nothing is built or tested there (AGENTS.md § Builds and tests never run on the dev Mac): use `ci-adhoc-test` or `gcloud-vm`. What follows is for a person at the terminal.
+
+**Nor is it disposable infrastructure for third-party code.** Probe only first-party behavior with hand-written fixtures here: `.cmd` resolution, path handling, ACLs, spawn and shell selection. Anything that installs registry packages, runs lifecycle or native postinstall scripts, uses `nubx`/dlx, installs globally (`npm install -g` included) or downloads Node runs on a `windows-latest` / `windows-11-arm` runner via `ci-adhoc-test`, or on a throwaway Google Cloud Windows VM (`gcloud-vm`) — never here (AGENTS.md § Third-party code and persistent writes never run on a developer machine). Inside the guest, a probe that could touch PATH (including the HKCU `Path`), a profile or a global dir still points `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` and HOME at a scratch dir (`tests/lib/host-guard.mjs` does this for Node harnesses).
 
 ## Fail-closed preflight
 

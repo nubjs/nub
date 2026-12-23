@@ -621,7 +621,7 @@ pub enum SelectError {
 /// char). We deliberately avoid pulling in the `glob` crate's `Pattern`
 /// here because it's tuned for paths, not package names, and chokes on
 /// `/` inside scoped names like `@babel/*`.
-fn glob_match(pattern: &str, s: &str) -> bool {
+pub fn glob_match(pattern: &str, s: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = s.chars().collect();
     fn inner(pat: &[char], text: &[char]) -> bool {

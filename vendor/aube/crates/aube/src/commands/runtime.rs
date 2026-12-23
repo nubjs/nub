@@ -137,6 +137,7 @@ async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
     let parse_options = super::with_settings_ctx(&project_dir, |ctx| aube_lockfile::ParseOptions {
         strict_store_integrity: aube_settings::resolved::strict_store_integrity(ctx)
             || aube_settings::resolved::paranoid(ctx),
+        ..Default::default()
     });
     let pin = crate::runtime::lockfile_node_pin(&project_dir, &manifest, parse_options);
     let ctx = crate::runtime::ensure(&project_dir, Some(&manifest), settings, pin.as_ref()).await?;

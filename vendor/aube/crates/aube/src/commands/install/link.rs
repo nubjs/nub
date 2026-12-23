@@ -1,4 +1,5 @@
 use super::bin_linking::{LinkAllBinsInput, ManagedBinLinks, link_all_bins};
+use super::bin_sweep::PriorCommands;
 use super::sweep::invalidate_changed_aube_entries;
 use super::{InstallPhaseTimings, lifecycle::resolve_link_strategy};
 use super::{delta, gvs};
@@ -207,6 +208,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     let virtual_store_only = aube_settings::resolved::virtual_store_only(settings_ctx);
     let node_linker = resolve_node_linker(settings_ctx)?;
     tracing::debug!("node-linker: {:?}", node_linker);
+    let prior_commands = (!virtual_store_only)
+        .then(|| PriorCommands::read(cwd, modules_dir_name, aube_dir, graph_for_link));
     // Per-package disk-materialize: subpath adapters that must be real
     // project-local dirs even under GVS so their realpath stays inside the
     // project (see `Linker::with_disk_materialize`). Empty on standalone aube
@@ -370,9 +373,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
                 aube_store::index_content_fingerprint(index),
             );
         }
-        let content_hash_fn =
-            |dep_path: &str| -> Option<String> { content_hashes.get(dep_path).cloned() };
-
         // Reuse the prewarm task's `compute_graph_hashes` output when
         // the link-phase graph matches what the prewarm hashed. The
         // prewarm host-filters its graph clone with the SAME
@@ -401,14 +401,19 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         let graph_hashes = if let Some(arc) = cached_hashes {
             arc.as_ref().clone()
         } else {
-            let engine = node_version.map(aube_lockfile::graph_hash::engine_name_default);
+            let engine = aube_lockfile::graph_hash::engine_name(node_version);
             let allow = |pkg: &aube_lockfile::LockedPackage| {
                 super::build_may_key_engine(build_policy, pkg, default_trust_enabled)
+            };
+            let sources = crate::state::no_integrity_sources(cwd, graph_for_link);
+            let content_hash_fn = |dep_path: &str| -> Option<String> {
+                let known = content_hashes.get(dep_path);
+                known.or_else(|| sources.get(dep_path)).cloned()
             };
             aube_lockfile::graph_hash::compute_graph_hashes_full(
                 graph_for_link,
                 &allow,
-                engine.as_ref(),
+                Some(&engine),
                 &patch_hash_fn,
                 &content_hash_fn,
             )
@@ -587,6 +592,10 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         floor_may_allow_any,
         preserved: None,
     })?;
+    // Before any script runs: one can link a command of its own.
+    if let Some(prior_commands) = prior_commands {
+        prior_commands.remove_unclaimed(&managed_bin_links);
+    }
     tracing::debug!("phase:link_bins {:.1?}", phase_start.elapsed());
     phase_timings.record("link_bins", phase_start.elapsed());
     Ok(LinkPhaseOutput {

@@ -6,11 +6,9 @@ use std::collections::BTreeMap;
 pub(super) struct RawBunLockfile {
     #[serde(rename = "lockfileVersion")]
     pub(super) lockfile_version: u32,
-    /// bun 1.2+ emits a `configVersion:` field alongside
-    /// `lockfileVersion:`. Default to `1` for older lockfiles that
-    /// predate it so a v1.1 file round-trips without the field
-    /// suddenly appearing.
-    #[serde(default = "default_config_version", rename = "configVersion")]
+    /// Bun takes a lockfile without one for 0 and records that. Reading it as 1
+    /// would switch a workspace to Bun's isolated linker.
+    #[serde(default, rename = "configVersion")]
     pub(super) config_version: u32,
     #[serde(default)]
     pub(super) workspaces: BTreeMap<String, RawBunWorkspace>,
@@ -27,7 +25,7 @@ pub(super) struct RawBunLockfile {
     /// bun 1.1+ top-level `trustedDependencies:` — a package-name
     /// allowlist for lifecycle script execution.
     #[serde(default, rename = "trustedDependencies")]
-    pub(super) trusted_dependencies: Vec<String>,
+    pub(super) trusted_dependencies: Option<Vec<String>>,
     /// bun 1.2+ unnamed catalog (`catalog: { foo: "^1.0.0" }`).
     /// Pairs with pnpm's `catalog:` in `pnpm-workspace.yaml`.
     #[serde(default)]
@@ -40,10 +38,6 @@ pub(super) struct RawBunLockfile {
     /// without getting silently stripped.
     #[serde(flatten)]
     pub(super) extra: BTreeMap<String, serde_json::Value>,
-}
-
-fn default_config_version() -> u32 {
-    1
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -93,6 +87,8 @@ pub(super) struct BunEntry {
     /// silently re-routing to the default npm registry on the next
     /// resolve.
     pub(super) registry_url: Option<String>,
+    /// See [`crate::LockedPackage::bun_git_tag`].
+    pub(super) git_tag: Option<String>,
 }
 
 impl BunEntry {
@@ -106,6 +102,7 @@ impl BunEntry {
         let mut meta = RawBunMeta::default();
         let mut integrity: Option<String> = None;
         let mut registry_url: Option<String> = None;
+        let mut git_tag: Option<String> = None;
         let mut seen_meta = false;
         for el in arr.iter().skip(1) {
             match el {
@@ -125,6 +122,7 @@ impl BunEntry {
                 serde_json::Value::String(s) if !seen_meta && !s.is_empty() => {
                     registry_url = Some(s.clone());
                 }
+                serde_json::Value::String(s) if seen_meta => git_tag = Some(s.clone()),
                 _ => {}
             }
         }
@@ -134,6 +132,7 @@ impl BunEntry {
             meta,
             integrity,
             registry_url,
+            git_tag,
         })
     }
 }

@@ -1984,7 +1984,7 @@ fn test_write_and_reparse_roundtrip() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2402,7 +2402,7 @@ fn writer_preserves_workspace_importer_specifiers() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2444,7 +2444,7 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2856,7 +2856,7 @@ fn empty_overrides_block_omitted_from_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3044,7 +3044,7 @@ fn test_write_dev_and_optional_deps() {
         optional_dependencies: opt_deps,
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3249,7 +3249,7 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3283,6 +3283,98 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         yaml_off.contains("sibling:"),
         "with flag off, sibling must reappear: {yaml_off}"
     );
+}
+
+// The importers as pnpm 10, 11 and 12 write them. `linked` is `^1.0.0` in the
+// manifest and `link:../linked` in `overrides`, as `pnpm link` leaves it.
+#[test]
+fn excluded_links_come_from_the_manifests() {
+    let lockfile = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: true
+
+overrides:
+  linked: link:../linked
+
+importers:
+
+  .:
+    dependencies:
+      foo:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+  packages/a:
+    dependencies:
+      b:
+        specifier: workspace:*
+        version: link:../b
+
+  packages/b: {}
+
+  packages/c: {}
+
+packages:
+
+  foo@1.0.0:
+    resolution: {integrity: sha512-abc==}
+
+snapshots:
+
+  foo@1.0.0: {}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let write_file = |file: &str, text: &str| {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write_file("pnpm-lock.yaml", lockfile);
+    write_file(
+        "package.json",
+        r#"{ "name": "root", "dependencies": { "foo": "^1.0.0", "linked": "^1.0.0" },
+            "optionalDependencies": { "own": "link:./own" } }"#,
+    );
+    write_file(
+        "packages/a/package.json",
+        r#"{ "name": "a", "dependencies": { "b": "workspace:*", "linked": "^1.0.0" },
+            "devDependencies": { "c": "^2.0.0", "own": "link:../../own", "new": "^1.0.0" } }"#,
+    );
+    write_file(
+        "packages/b/package.json",
+        r#"{ "name": "b", "version": "1.0.0" }"#,
+    );
+    write_file(
+        "packages/c/package.json",
+        r#"{ "name": "c", "version": "2.1.0" }"#,
+    );
+    let path = dir.path().join("pnpm-lock.yaml");
+    let graph = parse(&path).unwrap();
+    let mut links = Vec::new();
+    for (importer, deps) in &graph.importers {
+        for dep in deps {
+            if let Some(target) = &graph.packages[&dep.dep_path].local_source {
+                let (specifier, target) = (dep.specifier.as_deref().unwrap(), target.path_posix());
+                links.push(format!("{importer} {} {specifier} -> {target}", dep.name));
+            }
+        }
+    }
+    links.sort();
+    // `c` is a project whose version `^2.0.0` admits. `new` is none.
+    let expected = [
+        ". linked link:../linked -> ../linked",
+        ". own link:./own -> own",
+        "packages/a b workspace:* -> packages/b",
+        "packages/a c ^2.0.0 -> packages/c",
+        "packages/a linked link:../../../linked -> ../linked",
+        "packages/a own link:../../own -> own",
+    ];
+    assert_eq!(links, expected);
+    let manifest = PackageJson::from_path(&dir.path().join("package.json")).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
 }
 
 #[test]
@@ -5520,7 +5612,7 @@ fn git_resolution_integrity_roundtrips() {
 }
 
 #[test]
-fn writer_emits_git_hosted_for_hosted_git_resolution() {
+fn a_cloned_repository_is_not_marked_as_an_archive() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
     let dep_path =
@@ -5561,7 +5653,7 @@ fn writer_emits_git_hosted_for_hosted_git_resolution() {
 
     write(&lockfile_path, &graph, &manifest).unwrap();
     let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
-    assert!(yaml.contains("gitHosted: true"), "{yaml}");
+    assert!(!yaml.contains("gitHosted"), "{yaml}");
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
 }
 
@@ -5686,6 +5778,7 @@ snapshots:
         &path,
         ParseOptions {
             strict_store_integrity: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -5851,6 +5944,66 @@ snapshots:
         panic!("expected git local source, got {:?}", pkg.local_source);
     };
     assert_eq!(git.resolved, full_commit);
+}
+
+/// pnpm stores a private hosted repo it reached over SSH in SCP form
+/// (`repo: git@github.com:…`) but names it `git+ssh://…` in the package key
+/// and in its parent's edge. The edge must reach the package, or a frozen
+/// install reports the edge as missing from the lockfile.
+#[test]
+fn transitive_git_edge_reaches_package_stored_in_scp_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let commit = "fb8aada17987425b093aaf03d39d6412f9f0fab4";
+    let id = format!("git+ssh://git@github.com/acme/private.git#{commit}");
+    std::fs::write(
+        &path,
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+  .:
+    dependencies:
+      parent:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+  parent@1.0.0:
+    resolution: {{integrity: sha512-parent}}
+  private@{id}:
+    resolution: {{commit: {commit}, repo: git@github.com:acme/private.git, type: git}}
+    version: 1.2.3
+
+snapshots:
+  parent@1.0.0:
+    dependencies:
+      private: {id}
+  private@{id}: {{}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let graph = parse(&path).unwrap();
+    let edge = &graph.packages["parent@1.0.0"].dependencies["private"];
+    let key = crate::resolve_dep_edge("private", edge, |k| graph.packages.contains_key(k))
+        .unwrap_or_else(|| {
+            panic!(
+                "edge {edge} reaches no package in {:?}",
+                graph.packages.keys()
+            )
+        });
+    let pkg = &graph.packages[&key];
+    assert_eq!(pkg.name, "private");
+    let Some(LocalSource::Git(git)) = &pkg.local_source else {
+        panic!("expected git local source, got {:?}", pkg.local_source);
+    };
+    assert_eq!(git.resolved, commit);
 }
 
 #[test]
@@ -6148,7 +6301,7 @@ snapshots:
     assert!(graph.importers.get(".").unwrap().is_empty());
     assert!(graph.packages.is_empty());
 
-    let pin = graph.runtimes.get("node").expect("node pin parsed");
+    let pin = graph.runtimes["."].get("node").expect("node pin parsed");
     assert_eq!(pin.specifier, "^24.4.0");
     assert_eq!(pin.version, "24.4.1");
     assert!(pin.dev);
@@ -6185,7 +6338,7 @@ fn runtime_pin_round_trips_through_write() {
     let dir = tempfile::tempdir().unwrap();
     let mut graph = LockfileGraph::default();
     graph.importers.insert(".".to_string(), Vec::new());
-    graph.runtimes.insert(
+    graph.runtimes.entry(".".to_string()).or_default().insert(
         "node".to_string(),
         RuntimePin {
             specifier: "^24.4.0".to_string(),
@@ -6291,7 +6444,7 @@ fn runtime_pin_merge_unions_variants() {
     fn graph_with_pin(os: &str) -> LockfileGraph {
         let mut g = LockfileGraph::default();
         g.importers.insert(".".to_string(), Vec::new());
-        g.runtimes.insert(
+        g.runtimes.entry(".".to_string()).or_default().insert(
             "node".to_string(),
             RuntimePin {
                 specifier: "^1.0.0".to_string(),
@@ -6323,7 +6476,7 @@ fn runtime_pin_merge_unions_variants() {
     assert_eq!(report.merged_files.len(), 1);
 
     let merged = parse(&dir.path().join("aube-lock.yaml")).unwrap();
-    let pin = merged.runtimes.get("node").unwrap();
+    let pin = &merged.runtimes["."]["node"];
     let mut oses: Vec<&str> = pin
         .variants
         .iter()
@@ -6347,7 +6500,7 @@ fn runtime_pin_drift_detection() {
 
     let mut graph = LockfileGraph::default();
     graph.importers.insert(".".to_string(), Vec::new());
-    graph.runtimes.insert(
+    graph.runtimes.entry(".".to_string()).or_default().insert(
         "node".to_string(),
         RuntimePin {
             specifier: "^24.4.0".to_string(),
@@ -6382,17 +6535,19 @@ fn runtime_pin_drift_detection() {
         "removed devEngines must be stale"
     );
 
-    // Entry still names node but drops the version: no concrete
-    // range to contradict the pin — must stay fresh (a hard frozen
-    // failure here would fire on a field that changes nothing).
-    let versionless: PackageJson =
-        serde_json::from_str(r#"{"name": "t", "devEngines": {"runtime": {"name": "node"}}}"#)
-            .unwrap();
-    assert_eq!(
-        graph.check_drift(&versionless, &empty, &[], &empty_catalogs),
-        DriftStatus::Fresh,
-        "version-less devEngines entry must not read as a removed pin"
-    );
+    // pnpm records what it downloads, so an entry that names node and has
+    // nothing downloaded doesn't hold the pin.
+    for entry in [
+        r#"{"name": "node", "version": "^24.4.0", "onFail": "warn"}"#,
+        r#"{"name": "node", "version": "^24.4.0"}"#,
+        r#"{"name": "node", "onFail": "download"}"#,
+        r#"[{"name": "node", "version": "22"}, {"name": "node", "version": "^24.4.0", "onFail": "download"}]"#,
+    ] {
+        let json = format!(r#"{{"name": "t", "devEngines": {{"runtime": {entry}}}}}"#);
+        let manifest: PackageJson = serde_json::from_str(&json).unwrap();
+        let status = graph.check_drift(&manifest, &empty, &[], &empty_catalogs);
+        assert!(matches!(status, DriftStatus::Stale { .. }), "{entry}");
+    }
 
     // No pin recorded + devEngines present → not drift (the install
     // driver records the pin on formats that support it).

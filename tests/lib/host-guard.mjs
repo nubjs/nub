@@ -35,9 +35,11 @@ const UNSET = new Set([
   "npm_config_userconfig",
 ]);
 
+// `native`, because only that expands a Windows short name, and TEMP on GitHub's
+// runners is one (`RUNNER~1`).
 function physical(dir) {
   try {
-    return fs.realpathSync(dir);
+    return fs.realpathSync.native(dir);
   } catch {
     return "";
   }

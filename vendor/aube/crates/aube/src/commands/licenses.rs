@@ -85,9 +85,10 @@ pub async fn run(args: LicensesArgs) -> miette::Result<()> {
     // `licenses ls` is pnpm-compat; it behaves identically to bare `licenses`.
     let _ = args.subcommand;
 
-    let cwd = crate::dirs::project_root()?;
+    let project = crate::dirs::project_or_workspace_root()?;
+    let cwd = super::lockfile_project_dir(&project);
 
-    let manifest = super::load_manifest(&cwd.join("package.json"))?;
+    let manifest = super::load_manifest_or_default(&cwd)?;
 
     let graph = match super::install::parse_installed_graph(&cwd, &manifest, false) {
         Ok(g) => g,
@@ -102,7 +103,16 @@ pub async fn run(args: LicensesArgs) -> miette::Result<()> {
     };
 
     let filter = DepFilter::from_flags(args.prod, args.dev);
-    let filtered = graph.filter_deps(|d| filter.keeps(d.dep_type));
+    let keep = |d: &aube_lockfile::DirectDep| filter.keeps(d.dep_type);
+    // A project of a workspace lists its own packages, from the shared lockfile.
+    let filtered = if cwd == project {
+        graph.filter_deps(keep)
+    } else {
+        let importer = super::workspace_importer_path(&cwd, &project)?;
+        graph
+            .subset_to_importer(&importer, keep)
+            .unwrap_or_default()
+    };
     // A member of a workspace with per-project lockfiles was installed from
     // the root: its store, install state and the graph's local paths are the
     // root's.

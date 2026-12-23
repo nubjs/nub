@@ -403,42 +403,8 @@ impl Store {
             }
 
             let mut entry = entry.map_err(|e| Error::Tar(e.to_string()))?;
-
-            // Directories don't carry content, skip them. PAX global
-            // and extension headers (type `g` / `x`) carry metadata
-            // only — GitHub-generated tarballs (e.g. `imap@0.8.19`)
-            // start with one that embeds the source git blob SHA.
-            // npm/pnpm/bun tolerate these; we do too. Every other
-            // non-regular entry type (symlink, hardlink, character
-            // device, block device, fifo) is rejected. Real npm
-            // packages ship files and directories only. Symlink and
-            // hardlink entries are the load-bearing primitive of the
-            // node-tar CVE-2021-37701 class and have no legitimate
-            // use here.
-            let entry_type = entry.header().entry_type();
-            // GNU LongName/LongLink and PAX X-headers carry metadata
-            // for the next real entry. The tar crate folds the long
-            // name into Entry::path() automatically. Just skip the
-            // metadata records themselves.
-            if entry_type.is_dir()
-                || matches!(
-                    entry_type,
-                    tar::EntryType::XGlobalHeader
-                        | tar::EntryType::XHeader
-                        | tar::EntryType::GNULongName
-                        | tar::EntryType::GNULongLink
-                )
-            {
+            if !is_package_file(&entry) {
                 continue;
-            }
-            if !matches!(
-                entry_type,
-                tar::EntryType::Regular | tar::EntryType::Continuous
-            ) {
-                core::hint::cold_path();
-                return Err(Error::Tar(format!(
-                    "tarball entry type {entry_type:?} is not allowed"
-                )));
             }
 
             // Reject oversized entries up front on the declared size
@@ -605,6 +571,44 @@ impl Store {
 // tripped. Rayon dispatch is cheap on tiny batches.
 // AUBE_DISABLE_PARALLEL_IMPORT kills the parallel path entirely.
 const PARALLEL_IMPORT_THRESHOLD: usize = 16;
+
+/// Whether an entry of a package archive is one of the package's files. Every
+/// other entry is skipped, never materialized and never refused: a directory is
+/// implied by the paths under it, a metadata header (the PAX global header a
+/// GitHub tarball opens with) carries none, and a symlink, hardlink, device or
+/// fifo is dropped as npm drops it: pacote extracts only `File` entries. A
+/// dropped link creates nothing, so the node-tar CVE-2021-37701 class, a link
+/// that a later entry is written through, has nothing to act on. The registry,
+/// `file:` and remote extractors and the resolver's manifest read all ask this;
+/// a GitHub checkout keeps its links besides (`extract_codeload_tarball`).
+pub fn is_package_file<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> bool {
+    let entry_type = entry.header().entry_type();
+    if matches!(
+        entry_type,
+        tar::EntryType::Regular | tar::EntryType::Continuous
+    ) {
+        return true;
+    }
+    if entry_type.is_symlink() || entry_type.is_hard_link() {
+        debug!(
+            "skipping {entry_type:?} entry {} in a package tarball",
+            String::from_utf8_lossy(&entry.path_bytes())
+        );
+    }
+    false
+}
+
+/// Whether an archive that was imported holds a symlink.
+pub(crate) fn archive_has_links(archive: &[u8]) -> Result<bool, Error> {
+    let tar_error = |e: std::io::Error| Error::Tar(e.to_string());
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in archive.entries().map_err(tar_error)? {
+        if entry.map_err(tar_error)?.header().entry_type().is_symlink() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// Strip the wrapper directory from `raw` and return a safe POSIX-style
 /// index key, or refuse the entry outright.

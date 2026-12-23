@@ -179,11 +179,6 @@ jobs:
       # A regression check has to run the artifact under review.
       - name: Reinstall re-links existing PM shims
         shell: pwsh
-        env:
-          # install.ps1 authenticates its releases/latest call with this, as the
-          # install step above does. Without it the call is anonymous and shares
-          # the runner IP's rate limit.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           $shims = "$env:USERPROFILE\.nub\shims"
@@ -324,10 +319,6 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Install via install.sh
         shell: bash
-        # No GITHUB_TOKEN auth here: the Alpine container runs as a non-Actions user
-        # and the token is not injected by default. The musl leg exercises the exact
-        # same curl path as a real user (unauthenticated) — rate-limit risk is low
-        # because the container IP isn't shared with macOS runners that exhaust the limit.
         env:
           INSTALL_SOURCE: ${{ github.event.inputs.source || 'https://raw.githubusercontent.com/nubjs/nub/main' }}
           INSTALL_VERSION: ${{ github.event.inputs.version || 'latest' }}
@@ -378,8 +369,5 @@ jobs:
       - name: Run tests/installer/run.sh
         shell: bash
         env:
-          # The harness's install.sh authenticates the releases/latest API call to
-          # dodge the unauthenticated rate-limit (403) on shared CI IPs.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORCE_COLOR: "0"
         run: bash tests/installer/run.sh

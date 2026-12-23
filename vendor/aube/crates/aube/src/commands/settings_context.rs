@@ -180,6 +180,20 @@ impl FileSources {
         }
     }
 
+    /// [`FileSources::load`] without the project's own files: the user,
+    /// managed and global tiers alone, read without opening a project file.
+    pub(crate) fn load_user(cwd: &Path) -> Self {
+        Self {
+            managed_aube_config: config::load_managed_aube_config_entries(),
+            user_npmrc: aube_registry::config::load_user_npmrc_settings(cwd),
+            project_npmrc: Vec::new(),
+            project_config_settings: Vec::new(),
+            user_aube_config: config::load_user_aube_config_entries(),
+            project_aube_config: Vec::new(),
+            global_config_yaml: load_global_config_yaml(),
+        }
+    }
+
     pub(crate) fn extend_project_sources(&mut self, cwd: &Path) {
         let npmrc = aube_registry::config::load_npmrc_entries_split(cwd);
         self.project_npmrc.extend(npmrc.project);
@@ -578,6 +592,21 @@ pub(crate) fn with_settings_ctx<T>(
     with_settings_ctx_and_cli(cwd, &[], f)
 }
 
+/// [`with_settings_ctx`] with no project source: no project `.npmrc`,
+/// project config or workspace YAML. For the settings that place the global
+/// install and bin directories, which no project may move, so a global
+/// command finds them where every other one does, from any directory (npm
+/// reads no project config in global mode).
+pub(crate) fn with_user_settings_ctx<T>(
+    cwd: &std::path::Path,
+    f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
+) -> T {
+    let files = FileSources::load_user(cwd);
+    let no_workspace = std::collections::BTreeMap::new();
+    let ctx = files.ctx(&no_workspace, aube_settings::values::process_env(), &[]);
+    f(&ctx)
+}
+
 pub(crate) fn with_settings_ctx_and_cli<T>(
     cwd: &std::path::Path,
     cli: &[(String, String)],
@@ -718,16 +747,18 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
 /// through here).
 ///
 /// Reads `.npmrc` + workspace yaml once via `with_settings_ctx`,
-/// detects the existing lockfile kind so the platform-widening
-/// behaves identically to the install that wrote that lockfile, and
-/// passes `minimum_release_age_override = None` since these commands
+/// and passes `minimum_release_age_override = None` since these commands
 /// don't expose `--minimum-release-age` today. `ignore_scripts` is the
 /// command's `--ignore-scripts`: resolving an `exec:` dependency runs it.
+/// `target_lockfile_kind` is the format of the lockfile the command writes, by
+/// which it resolves as the install that wrote that lockfile did. A workspace
+/// member's can be in the workspace root, so `cwd` does not say.
 pub(crate) fn build_resolver(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     catalogs: CatalogMap,
     ignore_scripts: Option<bool>,
+    target_lockfile_kind: aube_lockfile::LockfileKind,
 ) -> miette::Result<aube_resolver::Resolver> {
     let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
     let files = FileSources::load(cwd);
@@ -736,16 +767,6 @@ pub(crate) fn build_resolver(
         .into_iter()
         .collect();
     let ctx = files.ctx(&raw_workspace, env, &cli);
-    // `aube update` and friends always rewrite a lockfile, so pick a
-    // target kind. Resolve the project's format (existing lockfile,
-    // or the `package.json`-declared package manager's format on a
-    // fresh project) to match install's cross-platform widening rules
-    // — a project on `pnpm-lock.yaml` keeps pnpm's host-only optional
-    // set, `aube-lock.yaml` gets the wide aube default. Errors when
-    // the declaration contradicts the on-disk lockfiles or several
-    // tools' lockfiles coexist undeclared.
-    let target_lockfile_kind =
-        Some(resolve_lockfile_kind_for_write(cwd)?.unwrap_or_else(|| default_lockfile_kind(&ctx)));
     // `add`/`update`/`dedupe`/`audit` route `<alias>:<spec>` deps the same as
     // install; empty under any non-pnpm posture.
     let named_registries = super::discover_named_registries(cwd);
@@ -760,7 +781,7 @@ pub(crate) fn build_resolver(
             workspace_catalogs: &catalogs,
             named_registries: &named_registries,
             minimum_release_age_override: None,
-            target_lockfile_kind,
+            target_lockfile_kind: Some(target_lockfile_kind),
             dependency_policy,
             // Update / add / dedupe / audit deliberately skip the
             // full-packument disk cache install populates: the cache's

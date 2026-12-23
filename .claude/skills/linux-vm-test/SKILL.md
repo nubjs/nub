@@ -1,7 +1,9 @@
 ---
 name: linux-vm-test
 description: >-
-  Run ad-hoc Nub tests and debugging probes on real local Linux guests. Use for
+  For a PERSON at the terminal: run ad-hoc Nub tests and debugging probes on real
+  local Linux guests. An agent uses `gcloud-vm`, `remote-build` or CI instead,
+  because local guests run on the dev Mac, where nothing is built or tested. For
   Linux-specific sandbox, kernel, distro, architecture, package, or runtime
   behavior that Docker cannot reproduce faithfully. Selects persistent Lima
   for source-mounted iteration or ephemeral Tart for clean-image reproduction.
@@ -20,6 +22,8 @@ Two local backends serve different purposes:
 
 - Lima `landlock-vm`: persistent Ubuntu arm64 debugger with the host home mounted read-only.
 - Tart: disposable Ubuntu arm64 guest for clean-machine or alternate-image reproduction.
+
+**An agent does not use a local guest.** It runs on the dev Mac, and nothing is built or tested there (AGENTS.md § Builds and tests never run on the dev Mac): use `gcloud-vm` for kernel-level work, `remote-build` or CI for the rest. What follows is for a person at the terminal.
 
 ## What a local guest may run
 
@@ -90,7 +94,7 @@ limactl stop landlock-vm
 
 ## Clean Tart reproduction
 
-Let the checked-in helper own lifecycle:
+The command hook refuses scripts under `tests/` to agents on the Mac, this helper included, so an agent uses `gcloud-vm` for a clean guest. For a person at the terminal, the checked-in helper owns lifecycle:
 
 ```sh
 tests/vm/tart-vm.sh up <name> <image>

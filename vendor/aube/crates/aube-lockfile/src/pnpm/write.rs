@@ -128,6 +128,11 @@ pub(super) fn build(
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut workspace_member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: BTreeMap<&str, PackageJson> = BTreeMap::new();
+    // `workspace:` reaches the root too.
+    if let Some(name) = &manifest.name {
+        let version = manifest.version.as_deref().unwrap_or("0.0.0");
+        workspace_member_dirs.insert(format!("{name}@{version}"), ".".to_string());
+    }
     for importer_path in graph.importers.keys() {
         if importer_path == "." {
             continue;
@@ -252,20 +257,15 @@ pub(super) fn build(
     let exclude_links = graph.settings.exclude_links_from_lockfile;
     for (importer_path, deps) in &graph.importers {
         let mut importer = WritableImporter::default();
+        // pnpm records a project's link to itself as a bare `link:`.
+        let link_to = |dir: &str| match link_from_importer(importer_path, dir).as_str() {
+            "." => "link:".to_string(),
+            path => format!("link:{path}"),
+        };
 
         for dep in deps {
-            // `excludeLinksFromLockfile: true` drops `link:` entries
-            // from importer dep maps so a sibling-workspace symlink
-            // change doesn't churn the lockfile. We check the package
-            // table rather than `dep.specifier` because the importer's
-            // DirectDep only carries the manifest-written range, not
-            // the resolved source kind — the LocalSource lives on the
-            // LockedPackage the dep_path points to.
             // Workspace-linked deps carry no package entry — match
             // them by `name@version` against the sibling importers.
-            // Their importer line is `link:`-shaped like any other
-            // link, so `excludeLinksFromLockfile: true` drops them
-            // too (pnpm parity).
             let workspace_link_dir = (!graph.packages.contains_key(&dep.dep_path))
                 .then(|| workspace_member_dirs.get(&dep.dep_path))
                 .flatten();
@@ -300,18 +300,6 @@ pub(super) fn build(
             {
                 continue;
             }
-            if exclude_links
-                && (workspace_link_dir.is_some()
-                    || matches!(
-                        graph
-                            .packages
-                            .get(&dep.dep_path)
-                            .and_then(|p| p.local_source.as_ref()),
-                        Some(LocalSource::Link(_))
-                    ))
-            {
-                continue;
-            }
             // Specifier sources, in priority order:
             //   1. The specifier recorded on the DirectDep. Hoisted
             //      auto-installed peers also use this path.
@@ -334,6 +322,19 @@ pub(super) fn build(
                 .as_deref()
                 .or(manifest_specifier)
                 .unwrap_or("*");
+            if exclude_links
+                && !super::excluded_links::is_recorded(specifier)
+                && (workspace_link_dir.is_some()
+                    || matches!(
+                        graph
+                            .packages
+                            .get(&dep.dep_path)
+                            .and_then(|p| p.local_source.as_ref()),
+                        Some(LocalSource::Link(_))
+                    ))
+            {
+                continue;
+            }
 
             // Local deps render with the canonical `file:<path>` /
             // `link:<path>` specifier, not the FS-safe encoded form
@@ -349,16 +350,11 @@ pub(super) fn build(
                 // (`link:../core` from `packages/app`). `file:` paths
                 // stay root-relative — that's pnpm's own shape.
                 match local {
-                    LocalSource::Link(_) if importer_path != "." => {
-                        format!(
-                            "link:{}",
-                            link_from_importer(importer_path, &local.path_posix())
-                        )
-                    }
+                    LocalSource::Link(_) => link_to(&local.pnpm_path()),
                     _ => local_spelling(local, &dep.dep_path),
                 }
             } else if let Some(member_dir) = workspace_link_dir {
-                format!("link:{}", link_from_importer(importer_path, member_dir))
+                link_to(member_dir)
             } else if native_pnpm_aliases
                 && let Some(pkg) = graph.packages.get(&dep.dep_path)
                 && let Some(real_name) = pkg.alias_of.as_deref()
@@ -407,23 +403,20 @@ pub(super) fn build(
             }
         }
 
-        // Runtime pins render as synthetic deps on the root importer
-        // (pnpm 10.14+ shape): `node: {specifier: runtime:^24.4.0,
-        // version: runtime:24.4.1}`. Only the root carries them — the
-        // pin comes from the root manifest's devEngines.
-        if importer_path == "." {
-            for (name, pin) in &graph.runtimes {
-                let spec = WritableDepSpec {
-                    specifier: format!("runtime:{}", pin.specifier),
-                    version: format!("runtime:{}", pin.version),
-                };
-                let slot = if pin.dev {
-                    importer.dev_dependencies.get_or_insert_with(BTreeMap::new)
-                } else {
-                    importer.dependencies.get_or_insert_with(BTreeMap::new)
-                };
-                slot.insert(name.clone(), spec);
-            }
+        // Runtime pins render as synthetic deps of the importer whose
+        // manifest declares them (pnpm 10.14+ shape):
+        // `node: {specifier: runtime:^24.4.0, version: runtime:24.4.1}`.
+        for (name, pin) in graph.runtimes.get(importer_path).into_iter().flatten() {
+            let spec = WritableDepSpec {
+                specifier: format!("runtime:{}", pin.specifier),
+                version: format!("runtime:{}", pin.version),
+            };
+            let slot = if pin.dev {
+                importer.dev_dependencies.get_or_insert_with(BTreeMap::new)
+            } else {
+                importer.dependencies.get_or_insert_with(BTreeMap::new)
+            };
+            slot.insert(name.clone(), spec);
         }
 
         if let Some(skipped) = graph.skipped_optional_dependencies.get(importer_path)
@@ -595,7 +588,9 @@ pub(super) fn build(
             }),
             Some(LocalSource::Git(g)) => Some(WritableResolution {
                 integrity: g.integrity.clone().or_else(|| pkg.integrity.clone()),
-                git_hosted: crate::parse_hosted_git(&g.url).is_some(),
+                // Only an archive's marker: pnpm 12 can't read a lockfile that
+                // has it on a clone.
+                git_hosted: false,
                 directory: None,
                 tarball: None,
                 commit: Some(g.resolved.clone()),
@@ -737,7 +732,7 @@ pub(super) fn build(
     // `variations` resolution carrying one binary artifact per
     // platform (pnpm 10.14+ shape). The matching snapshot entry is
     // empty — runtimes have no dependencies.
-    for (name, pin) in &graph.runtimes {
+    for (name, pin) in graph.runtimes.values().flatten() {
         let variants: Vec<WritableRuntimeVariant> = pin
             .variants
             .iter()
@@ -893,7 +888,7 @@ pub(super) fn build(
 
     // Empty snapshot entries for runtime pins (`node@runtime:24.4.1: {}`),
     // matching pnpm's writer.
-    for (name, pin) in &graph.runtimes {
+    for (name, pin) in graph.runtimes.values().flatten() {
         snapshots.insert(
             format!("{name}@runtime:{}", pin.version),
             WritableSnapshot {

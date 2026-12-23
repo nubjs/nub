@@ -40,14 +40,42 @@ pub(crate) fn remove_existing(path: &std::path::Path) -> miette::Result<()> {
     .wrap_err_with(|| format!("failed to remove {}", path.display()))
 }
 
-/// Create a directory link (symlink on Unix, NTFS junction on
-/// Windows). Thin re-export of [`aube_linker::create_dir_link`] —
-/// the linker owns the platform-specific implementation so every
-/// directory-link call site in the workspace behaves identically,
-/// including Windows' "junctions not symlinks" choice that keeps
-/// installs working without Developer Mode.
-pub(crate) fn symlink_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+/// Remove the directory link at `path` without touching its target, and refuse
+/// anything that is not a link.
+pub(crate) fn remove_dir_link(path: &std::path::Path) -> miette::Result<()> {
+    let metadata = path
+        .symlink_metadata()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    if !metadata.file_type().is_symlink() {
+        return Err(miette::miette!(
+            "{} is not a link; refusing to remove it",
+            path.display()
+        ));
+    }
+    aube_util::fs::remove_link(path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to remove {}", path.display()))
+}
+
+/// Refuse a package name that is not `name` or `@scope/name` before it is
+/// joined onto a links or `node_modules` directory: a name from a manifest or
+/// the command line must not reach a path outside it.
+pub(crate) fn validate_link_name(name: &str) -> miette::Result<()> {
+    aube_linker::validate_package_link_name(name).map_err(miette::Report::new)
+}
+
+/// Make `dst` a directory link (symlink on Unix, NTFS junction on Windows) to
+/// `src`, over whatever is there. An old link goes only once the new one can
+/// take its place: a global install without its pointer, or a package without
+/// its registration, is lost to every later command.
+pub(crate) fn symlink_dir(src: &std::path::Path, dst: &std::path::Path) -> miette::Result<()> {
+    if aube_util::fs::is_real_dir(dst) {
+        remove_existing(dst)?;
+    }
     aube_linker::create_dir_link(src, dst)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to link {}", dst.display()))
 }
 
 #[cfg(test)]
@@ -73,6 +101,22 @@ mod tests {
             canary.exists(),
             "remove_existing must not recurse into the symlink's target"
         );
+    }
+
+    #[test]
+    fn remove_dir_link_removes_only_the_link_and_refuses_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep me").unwrap();
+        let link = dir.path().join("link");
+        symlink_dir(&target, &link).unwrap();
+
+        assert!(remove_dir_link(&target).is_err());
+        assert!(target.join("keep.txt").exists());
+        remove_dir_link(&link).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        assert!(target.join("keep.txt").exists());
     }
 
     #[test]

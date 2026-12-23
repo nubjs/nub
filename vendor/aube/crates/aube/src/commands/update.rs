@@ -329,18 +329,36 @@ async fn run_inner(
         vec![cwd_importer.as_str(), "."]
     };
 
-    // A name in several sections counts once, as the declaration the resolver
-    // installs it from: that one is read and rewritten.
-    let precedence = aube_lockfile::SectionPrecedence::of(super::lockfile_kind_for_write(&cwd)?);
+    // The directory of the lockfile this update writes, and the project's key in it.
+    let (resolve_root, resolve_importer) = match crate::dirs::find_workspace_root(&cwd) {
+        Some(ws) if ws.as_path() != cwd.as_path() && resolve_shared_workspace_lockfile(&ws)? => {
+            // `?`, not `.ok()`: the write side runs this same computation
+            // with `?` after `package.json` has already been rewritten, so
+            // swallowing a failure here only defers the abort to a point
+            // where the manifest is updated and no lockfile was written.
+            let importer = super::workspace_importer_path(&ws, &cwd)?;
+            (ws, importer)
+        }
+        _ => (cwd.clone(), ".".to_string()),
+    };
+    let lockfile_kind = super::lockfile_kind_for_write(&resolve_root)?;
+
+    // A name in several sections counts once, as the declaration whose range the
+    // resolver goes by: that one is read and rewritten.
+    let precedence = aube_lockfile::SectionPrecedence::of(lockfile_kind);
     let (ws_config, _) = aube_manifest::workspace::load_both(&cwd).unwrap_or_default();
     let ignored_optional =
         aube_manifest::effective_ignored_optional_dependencies(&manifest, &ws_config);
-    let declared = |manifest: &aube_manifest::PackageJson| {
+    let declared = |importer: &str, manifest: &aube_manifest::PackageJson| {
+        let precedence = precedence.for_importer(importer);
         aube_lockfile::declared_dependencies(manifest, &ignored_optional, precedence, |_| false)
-            .map(|(name, range, section)| (name.clone(), (range.clone(), section)))
+            .map(|(name, range, section)| {
+                let section = aube_lockfile::range_section(manifest, precedence, name, section);
+                (name.clone(), (range.clone(), section))
+            })
             .collect::<BTreeMap<_, _>>()
     };
-    let declarations = declared(&manifest);
+    let declarations = declared(&resolve_importer, &manifest);
     // `--prod`, `--dev` and `--no-optional` say which names to update, by any
     // section that lists them, as in pnpm.
     let included = |name: &String| {
@@ -949,8 +967,13 @@ async fn run_inner(
             None => (None, Vec::new()),
         };
     let (workspace_package_versions, workspace_member_dirs) = workspace_members(&cwd)?;
-    let mut resolver =
-        super::build_resolver(&cwd, &manifest, workspace_catalogs, args.ignore_scripts)?;
+    let mut resolver = super::build_resolver(
+        &cwd,
+        &manifest,
+        workspace_catalogs,
+        args.ignore_scripts,
+        lockfile_kind,
+    )?;
     if let Some(host) = read_package_host {
         resolver = resolver
             .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
@@ -982,25 +1005,10 @@ async fn run_inner(
     //     stay at `.`: a member under `shared-workspace-lockfile=false`,
     //     and an alias declared in the workspace ROOT's own manifest.
     //
-    // So: derive the frame, then express the member map in it. The paths
+    // So: express the member map in the frame derived above. The paths
     // must share the frame's base or the alias would link to the wrong
     // directory — from a non-shared member the target is `../pkg2`, from
     // the workspace root it is `packages/pkg2`.
-    let shared_workspace_frame = match crate::dirs::find_workspace_root(&cwd) {
-        Some(ws) if ws.as_path() != cwd.as_path() && resolve_shared_workspace_lockfile(&ws)? => {
-            // `?`, not `.ok()`: the write side runs this same computation
-            // with `?` after `package.json` has already been rewritten, so
-            // swallowing a failure here only defers the abort to a point
-            // where the manifest is updated and no lockfile was written.
-            let importer = super::workspace_importer_path(&ws, &cwd)?;
-            Some((ws, importer))
-        }
-        _ => None,
-    };
-    let (resolve_root, resolve_importer) = match shared_workspace_frame {
-        Some((workspace_root, importer)) => (workspace_root, importer),
-        None => (cwd.clone(), ".".to_string()),
-    };
     let mut workspace_member_importers = BTreeMap::new();
     for (name, dir) in &workspace_member_dirs {
         workspace_member_importers.insert(
@@ -1033,13 +1041,14 @@ async fn run_inner(
                 aube_manifest::PackageJson::from_path(&cwd.join(&importer).join("package.json"))
                     .map_err(miette::Report::new)
                     .wrap_err_with(|| format!("failed to read {importer}/package.json"))?;
-            let declared = member_manifest.clone();
+            let unpinned = member_manifest.clone();
             let pins = pin_unlocked_direct_deps(
                 existing,
                 filtered,
                 &importer,
                 &mut member_manifest,
-                |name, spec| resolver.override_decides(&importer, &declared, name, spec),
+                &declared(&importer, &unpinned),
+                |name, spec| resolver.override_decides(&importer, &unpinned, name, spec),
             );
             member_pins.push((importer.clone(), pins));
             resolver_manifests.push((importer, member_manifest));
@@ -1047,7 +1056,7 @@ async fn run_inner(
     }
     // The ranges the resolver goes by. An importer records one unless an
     // override replaces it.
-    let handed = declared(&resolver_manifests[0].1);
+    let handed = declared(&resolve_importer, &resolver_manifests[0].1);
     // What an override gives a dependency says nothing about the range its
     // project declares: written there, it could meet another override on the
     // next install. So the range stays, or becomes the one the command names,
@@ -1355,12 +1364,16 @@ async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
                     hidden_modules_dir: None,
                 }
             });
+            // Nothing to put back on failure: the install dir stays, so a
+            // command already linked into it still runs.
             let linked = super::global::link_bins(
                 &info.install_dir,
                 &layout.bin_dir,
                 &layout.pkg_dir,
                 &info.aliases,
                 shim_opts,
+                &old_bins,
+                &mut Vec::new(),
             )?;
             let linked_set: std::collections::BTreeSet<&str> =
                 linked.iter().map(String::as_str).collect();
@@ -1438,7 +1451,7 @@ fn select_global_updates(
 /// Directories rather than importer paths because the caller has to
 /// express them relative to whichever project root its resolve runs
 /// in, which this function cannot know.
-fn workspace_members(
+pub(super) fn workspace_members(
     cwd: &std::path::Path,
 ) -> miette::Result<(
     HashMap<String, String>,
@@ -2006,15 +2019,6 @@ fn resolve_update_settings(
     })
 }
 
-pub(super) fn ignored_update_dependencies(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-) -> miette::Result<BTreeSet<String>> {
-    with_update_settings_ctx(cwd, |ctx| {
-        ignored_update_dependencies_from_ctx(ctx, manifest)
-    })
-}
-
 pub(super) fn ignored_update_dependencies_from_ctx(
     ctx: &aube_settings::ResolveCtx<'_>,
     manifest: &aube_manifest::PackageJson,
@@ -2035,7 +2039,7 @@ pub(super) fn ignored_update_dependencies_from_ctx(
     ignored
 }
 
-fn with_update_settings_ctx<T>(
+pub(super) fn with_update_settings_ctx<T>(
     cwd: &std::path::Path,
     f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
 ) -> miette::Result<T> {
@@ -2412,19 +2416,23 @@ async fn write_update_lockfile(
         // install then re-resolved them from scratch, bumping packages nobody
         // named (nubjs/nub#1001). Carry the other importers over as locked.
         let previous = read_workspace_lockfile(&workspace_root, manifest)?;
-        let merged = carry_over_other_importers(graph.clone(), previous, source_importer);
+        let mut graph = graph.clone();
+        install::link_projects_of_update(cwd, &mut graph)?;
+        let merged = carry_over_other_importers(graph, previous, source_importer);
         super::write_and_log_lockfile(cwd, &merged, manifest)?;
         return Ok(());
     }
 
     let root_manifest = super::load_manifest_or_default(&workspace_root)?;
     let root_graph = read_workspace_lockfile(&workspace_root, &root_manifest)?;
+    let mut graph = graph.clone();
+    install::link_projects_of_update(&workspace_root, &mut graph)?;
     merge_update_graph_into_workspace_lockfile(
         &workspace_root,
         cwd,
         &root_manifest,
         root_graph,
-        graph.clone(),
+        graph,
         source_importer,
         pnpmfile_flags,
     )
@@ -2486,11 +2494,6 @@ async fn merge_update_graph_into_workspace_lockfile(
     root_graph
         .patched_dependencies
         .extend(pkg_graph.patched_dependencies);
-    for trusted in pkg_graph.trusted_dependencies {
-        if !root_graph.trusted_dependencies.contains(&trusted) {
-            root_graph.trusted_dependencies.push(trusted);
-        }
-    }
     root_graph.extra_fields.extend(pkg_graph.extra_fields);
 
     let mut root_graph = root_graph.filter_deps(|_| true);
@@ -2670,6 +2673,7 @@ fn pin_unlocked_direct_deps(
     filtered: &aube_lockfile::LockfileGraph,
     importer: &str,
     manifest: &mut aube_manifest::PackageJson,
+    declarations: &BTreeMap<String, (String, aube_lockfile::DepType)>,
     overridden: impl Fn(&str, &str) -> bool,
 ) -> Vec<(String, String)> {
     let mut pins = Vec::new();
@@ -2680,28 +2684,24 @@ fn pin_unlocked_direct_deps(
         let Some(locked) = existing.packages.get(&dep.dep_path) else {
             continue;
         };
-        for section in [
-            &mut manifest.dependencies,
-            &mut manifest.dev_dependencies,
-            &mut manifest.optional_dependencies,
-        ] {
-            let Some(spec) = section.get_mut(&dep.name) else {
-                continue;
-            };
-            // A range edited since the last install to exclude the locked
-            // version resolves normally; pinning it would record the new
-            // range beside the old version.
-            let still_in_range = aube_semver::parse_range(spec.as_str())
-                .ok()
-                .zip(node_semver::Version::parse(&locked.version).ok())
-                .is_some_and(|(range, version)| range.satisfies_node(&version));
-            if still_in_range && locked.alias_of.is_none() && !overridden(&dep.name, spec) {
-                pins.push((
-                    dep.name.clone(),
-                    std::mem::replace(spec, locked.version.clone()),
-                ));
-            }
-            break;
+        let Some((_, section)) = declarations.get(&dep.name) else {
+            continue;
+        };
+        let Some(spec) = section_mut(manifest, *section).get_mut(&dep.name) else {
+            continue;
+        };
+        // A range edited since the last install to exclude the locked
+        // version resolves normally; pinning it would record the new
+        // range beside the old version.
+        let still_in_range = aube_semver::parse_range(spec.as_str())
+            .ok()
+            .zip(node_semver::Version::parse(&locked.version).ok())
+            .is_some_and(|(range, version)| range.satisfies_node(&version));
+        if still_in_range && locked.alias_of.is_none() && !overridden(&dep.name, spec) {
+            pins.push((
+                dep.name.clone(),
+                std::mem::replace(spec, locked.version.clone()),
+            ));
         }
     }
     pins
@@ -2896,6 +2896,15 @@ fn picker_range_basis(spec: &str, widen: bool) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ignored_update_dependencies(
+        cwd: &std::path::Path,
+        manifest: &aube_manifest::PackageJson,
+    ) -> miette::Result<BTreeSet<String>> {
+        with_update_settings_ctx(cwd, |ctx| {
+            ignored_update_dependencies_from_ctx(ctx, manifest)
+        })
+    }
 
     #[test]
     fn picker_range_basis_widens_pins_and_strips_aliases() {
