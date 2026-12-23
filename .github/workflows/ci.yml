@@ -1703,9 +1703,8 @@ jobs:
     # type error in src/app/api/search/route.ts rode that gap into ~34
     # consecutive broken preview deployments over three days (2026-07-28..31).
     #
-    # This is the backstop, not the primary defence: it only fires for PRs into
-    # main, and the branches that broke are pushed directly and never PR'd.
-    # The .githooks/pre-push hook is what covers those.
+    # It fires for pushes to main and for PRs into main. A branch pushed without a PR
+    # is built by its Vercel preview alone; .githooks/pre-push builds nothing.
     if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_site == 'true')
     runs-on: ubuntu-latest
     permissions:

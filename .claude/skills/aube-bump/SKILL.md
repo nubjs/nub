@@ -98,14 +98,7 @@ Every dispatch prompt must carry the **doctrine below verbatim** (agents inherit
 
 ### 4. Resolve list 2 (the compiler), iterating to clean
 
-```sh
-cd /tmp/aube-venue && git add -A
-export CARGO_TARGET_DIR=~/.cache/nub/aube-venue-target
-cargo check --workspace --all-targets --message-format short   # iterate until exit 0
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-```
-
-**Run the test suite on the builder, not here.** It executes freshly merged, not-yet-reviewed upstream code, and its registry tests install packages, so it goes in a `remote-build` adhoc script once step 5 has synced the venue into your worktree's `vendor/aube` (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`). The script keeps a sandboxed HOME, because registry/config tests read `~/.npmrc`:
+**The compiler and the test suite both run on the builder**, never on the dev Mac: this is freshly merged, not-yet-reviewed upstream code, and its registry tests install packages. Copy the venue into your worktree's `vendor/aube` with step 5's `rsync`, then send the worktree with `nub scripts/remote-build.ts --job adhoc --no-build --script <file> --detach`. `--no-build` matters: nub itself usually stops compiling until step 6, and a job that builds it first would never reach the script. Fix in the venue, copy again, and repeat until it exits 0. The script keeps a sandboxed HOME, because registry/config tests read `~/.npmrc`:
 
 ```sh
 # body of the adhoc script (runs at the synced repo root)
@@ -113,7 +106,10 @@ set -euo pipefail
 . tests/lib/host-guard.sh; require_disposable_host "aube bump test suite"
 export CARGO_TARGET_DIR="$HOME/aubet"     # keep the warm target outside the sandbox
 sandbox_user_env "$(mktemp -d)"           # HOME, ZDOTDIR, every XDG dir; pins RUSTUP_HOME/CARGO_HOME first
-cd vendor/aube && cargo test --workspace
+cd vendor/aube
+cargo check --workspace --all-targets --message-format short   # iterate until this is clean
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
 ```
 
 - **`--workspace` with NO `--lib` — that is what CI runs** (`aube-parity.yml`, `working-directory: vendor/aube`). `--lib` skips `crates/*/tests/**` entirely, including the fork-discipline integration tests that pin default-preservation — exactly what a bump is most likely to break.
@@ -124,7 +120,7 @@ cd vendor/aube && cargo test --workspace
 ### 5. Bring the result into `vendor/aube`
 
 ```sh
-cd /tmp/aube-venue && git commit                       # keep the merge commit for reference
+cd /tmp/aube-venue && git add -A && git commit         # keep the merge commit for reference
 rsync -a --delete --exclude '.git/' /tmp/aube-venue/ <worktree>/vendor/aube/
 diff -rq /tmp/aube-venue <worktree>/vendor/aube --exclude .git    # MUST be identical
 ```
@@ -137,16 +133,12 @@ Check open PRs touching `vendor/aube/**` first (`gh pr list --json number,title,
 
 ```sh
 cd <worktree>
-scripts/rust-build.sh check -p nub-cli --all-targets
-mkdir -p runtime/addons && printf 'placeholder-addon' > runtime/addons/nub-native.node  # clippy ONLY
-# `--all-features` also requires the vendored runtime node_modules. A lint ships nothing, so
-# grant the opt-out (as CI's clippy job does) instead of vendoring them — see `rust-build`.
-NUB_ALLOW_INCOMPLETE_RUNTIME=1 scripts/rust-build.sh clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
-rm -f runtime/addons/nub-native.node && make addon-fast    # REQUIRED before any local run
+nub scripts/remote-build.ts --job clippy --detach    # type-checks nub-cli and every other target
+nub scripts/remote-build.ts --job test --detach
 ```
 
-The nub test suite runs on the builder (`nub scripts/remote-build.ts --job test --detach`): its install suites fetch packages through Verdaccio and never run on the dev Mac.
+Collect each with `nub scripts/remote-build.ts --attach <vm-name>`. Nothing is built or tested on the dev Mac.
 
 Then open an ordinary nub PR with the `vendor/aube/**` diff: summarize behavior-affecting upstream changes, and flag anything touching a default or security posture for maintainer sign-off.
 

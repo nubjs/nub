@@ -10,7 +10,7 @@ description: >-
   files now, no submodule init), the shared CARGO_TARGET_DIR
   (`~/.cache/nub/shared-target`) that all worktrees reuse, and applying
   `.worktreeinclude` — plus the eagerly-pull-the-shared-tree discipline and the
-  safe cleanup path. Pairs with the `dev-loop` build skill.
+  safe cleanup path. Pairs with the `dev-loop` skill.
 metadata:
   internal: true
 ---
@@ -37,14 +37,7 @@ It performs the proven recipe, in order:
 
 Options: `--base <ref>` (default `origin/main`), `--path <dir>` (default `~/.cache/nub/worktrees/<slug>`), `--no-fetch`, `--help`.
 
-Then build **through the wrapper** — do not export `CARGO_TARGET_DIR` yourself; `scripts/rust-build.sh` picks the right dir and CoW-seeds an isolated one when this worktree diverges a depended-on crate (see the `rust-build` skill):
-
-```bash
-cd ~/.cache/nub/worktrees/<slug>
-scripts/rust-build.sh build -p nub-cli --profile fast
-```
-
-All worktrees share ONE target dir (`~/.cache/nub/shared-target`), so a second worktree reuses the crates.io dependency artifacts another already compiled and recompiles only the ~10 workspace crates — one target dir instead of ~30 multi-GB private ones. Tradeoff: cargo locks the target dir during a build, so two sharing worktrees serialize. Don't clean the shared dir between iterations. Build loop, profiles, and crate map: the `dev-loop` skill.
+Edit there. Nothing is built or tested on the dev Mac: `nub scripts/remote-build.ts`, run from the worktree, sends that tree to a VM (the `dev-loop` skill says which job answers which question). On a machine where Nub may be built, go through `scripts/rust-build.sh` rather than exporting `CARGO_TARGET_DIR` (the `rust-build` skill).
 
 ## `.worktreeinclude` — bringing gitignored things in
 

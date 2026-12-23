@@ -17,15 +17,6 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/gh-comment-guard.mjs\""
-          }
-        ]
-      },
-      {
         "matcher": "Bash|Monitor",
         "hooks": [
           {
