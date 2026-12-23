@@ -43,7 +43,7 @@ mod macos {
         GIVEN.get_or_init(|| {
             let mut given = Vec::new();
             each_open_file(|file| {
-                // SAFETY: reads the flags of a file number, which may be closed by now.
+                // SAFETY: reads the flags of a file number, which may not be open.
                 if unsafe { libc::fcntl(file, libc::F_GETFD) } & libc::FD_CLOEXEC == 0 {
                     given.push(file);
                 }
@@ -67,8 +67,9 @@ mod macos {
         }
     }
 
-    /// Async-signal-safe. Returns whether there may be more files than it had room for.
-    pub fn each_open_file(mut run: impl FnMut(c_int)) -> bool {
+    /// Async-signal-safe. `run` gets every number a file can have, open or not, when there
+    /// are more files than the list has room for.
+    pub fn each_open_file(mut run: impl FnMut(c_int)) {
         // SAFETY: the buffer is plain data, and as large as the call is told.
         unsafe {
             let mut files: [libc::proc_fdinfo; 4096] = std::mem::zeroed();
@@ -76,8 +77,11 @@ mod macos {
             let into = files.as_mut_ptr().cast();
             let filled = libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, into, size);
             let count = filled.max(0) as usize / std::mem::size_of::<libc::proc_fdinfo>();
-            files.iter().take(count).for_each(|file| run(file.proc_fd));
-            count == files.len()
+            if count < files.len() {
+                files.iter().take(count).for_each(|file| run(file.proc_fd));
+            } else {
+                (0..libc::getdtablesize()).for_each(run);
+            }
         }
     }
 }
