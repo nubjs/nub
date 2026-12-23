@@ -1,5 +1,5 @@
 use super::AddArgs;
-use super::spec::{ParsedPkgSpec, parse_pkg_spec};
+use super::spec::{NamedSpec, ParsedPkgSpec, ProjectEntries, parse_pkg_spec};
 use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
 };
@@ -308,10 +308,19 @@ pub(super) async fn update_manifest_for_add(
     // Parse all specs and fetch packuments concurrently.
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode));
+    let named_registries = crate::commands::discover_named_registries(cwd);
+    let entries = ProjectEntries {
+        named_registries: &named_registries,
+        manifest: &manifest,
+        catalogs: &workspace_catalogs,
+    };
     let mut parsed: Vec<_> = packages
         .iter()
         .map(|s| {
-            let mut spec = parse_pkg_spec(s)?;
+            let mut spec = entries.parse(s)?;
+            if let Some(named) = &spec.named {
+                client.record_named_route(spec.name.clone(), named.registry.clone());
+            }
             // Replace the implicit default tag with the configured one
             // so that `aube add lodash` respects `tag=next` in .npmrc.
             // Only applies when the user didn't write an explicit version
@@ -362,6 +371,7 @@ pub(super) async fn update_manifest_for_add(
                 || spec.git_spec.is_some()
                 || spec.local_spec.is_some()
                 || spec.jsr_name.is_some()
+                || spec.named.is_some()
                 || spec.alias.is_some()
             {
                 continue;
@@ -676,7 +686,8 @@ pub(super) async fn update_manifest_for_add(
         // `jsr:` is handled separately below, because the manifest form omits
         // the name when the alias equals the JSR name (matching pnpm).
         let is_jsr = spec.jsr_name.is_some();
-        let needs_npm_prefix = !is_jsr && (spec.alias.is_some() || orig.starts_with("npm:"));
+        let needs_npm_prefix =
+            !is_jsr && spec.named.is_none() && (spec.alias.is_some() || orig.starts_with("npm:"));
         // A prerelease saves exact, as in pnpm: `^7.1.0-beta` also admits
         // `7.1.0-dev.20261105.1`, because `dev` sorts after `beta`, and the
         // install that follows re-resolves this range, so the caret would
@@ -725,6 +736,13 @@ pub(super) async fn update_manifest_for_add(
             } else {
                 format!("jsr:{jsr_name}@{effective_range}")
             }
+        } else if let Some(NamedSpec { declared, .. }) = &spec.named {
+            if pin_to_resolved && !aube_util::pkg::is_catalog_spec(declared) {
+                let range = format!("{prefix}{resolved_version}");
+                crate::commands::specifier::with_range(declared, &spec.name, &range)
+            } else {
+                declared.clone()
+            }
         } else if pin_to_resolved {
             if needs_npm_prefix {
                 format!("npm:{}@{prefix}{resolved_version}", spec.name)
@@ -746,6 +764,7 @@ pub(super) async fn update_manifest_for_add(
         // behavior on workspace deps).
         let exclude_from_catalog = needs_npm_prefix
             || is_jsr
+            || spec.named.is_some()
             || aube_util::pkg::is_workspace_spec(&spec.range)
             || aube_util::pkg::is_catalog_spec(&spec.range);
         let (specifier, display_version) = if let Some(target) = opts.save_catalog.as_deref() {
@@ -771,7 +790,7 @@ pub(super) async fn update_manifest_for_add(
                 &spec.range,
                 spec.has_explicit_range,
                 &resolved_version,
-                needs_npm_prefix || is_jsr,
+                needs_npm_prefix || is_jsr || spec.named.is_some(),
             ) {
                 CatalogRewrite::Manual => (manual_specifier, resolved_version.clone()),
                 CatalogRewrite::UseDefaultCatalog => {
@@ -892,7 +911,9 @@ pub(super) async fn update_manifest_for_add(
         // `@types`. A package from the default registry is looked up wherever
         // the `@types` scope points.
         let registry = client.config_registry_for(&name);
-        if registry != default_registry && registry != client.config_registry_for(&types_name) {
+        if client.has_named_route(&name)
+            || registry != default_registry && registry != client.config_registry_for(&types_name)
+        {
             skipped(
                 &types_name,
                 format!("{name} and @types use different registries"),
