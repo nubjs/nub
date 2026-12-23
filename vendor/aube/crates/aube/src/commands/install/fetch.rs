@@ -1395,18 +1395,18 @@ where
     }
 
     // Bind every no-integrity package we imported this run to the sha512
-    // we computed, keyed in the GLOBAL store by the tarball URL it came from
-    // on this project's `.npmrc` registry, so the next frozen warm install —
-    // including one whose `node_modules` was wiped, and any other project on
-    // the same registry — content-addresses the store lookup instead of
-    // re-fetching, without ever relying on a content-free shared-store
-    // selector. Keying by a URL on the configured registry's host is the
-    // #212/#220 closure: a different registry yields a different key. Only
-    // no-integrity entries need it; `computed_integrities` already holds
-    // exactly those (populated only when the lockfile carried no SRI). The
-    // client closure may already be consumed by the fetches above, so derive
-    // URLs from a fresh sync client; this only runs when there are
-    // no-integrity packages to bind.
+    // we computed, keyed in the GLOBAL store by the registry tarball URL it
+    // resolves to (derived from this project's `.npmrc` registry config),
+    // so the next frozen warm install — including one whose `node_modules`
+    // was wiped, and any other project on the same registry — content-
+    // addresses the store lookup instead of re-fetching, without ever
+    // relying on a content-free shared-store selector. Keying by the
+    // configured-registry URL is the #212/#220 closure: a different
+    // registry yields a different key. Only no-integrity entries need it;
+    // `computed_integrities` already holds exactly those (populated only
+    // when the lockfile carried no SRI). The client closure may already be
+    // consumed by the fetches above, so derive URLs from a fresh sync
+    // client; this only runs when there are no-integrity packages to bind.
     if !computed_integrities.is_empty() {
         let url_client = crate::commands::make_client(project_root);
         let bindings: BTreeMap<String, String> = packages
@@ -1414,7 +1414,7 @@ where
             .filter(|(_, pkg)| pkg.integrity.is_none() && pkg.local_source.is_none())
             .filter_map(|(dep_path, pkg)| {
                 let sri = computed_integrities.get(strip_peer_context_suffix(dep_path))?;
-                let url = crate::state::no_integrity_url(
+                let url = crate::state::no_integrity_binding_key(
                     &url_client,
                     pkg.registry_name(),
                     &pkg.version,
