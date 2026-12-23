@@ -641,8 +641,11 @@ pub struct ScriptShell {
 /// `pnpm-workspace.yaml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PnpmSettings {
-    /// `package.json`: pnpm before 10.5.1.
+    /// `package.json`: pnpm before 10.5.0.
     Manifest,
+    /// As [`Self::ManifestFirst`], but overrides from `package.json` alone:
+    /// pnpm 10.5.0.
+    ManifestOverrides,
     /// Both files: later releases of pnpm 10. A setting in `package.json`
     /// replaces the workspace file's as a whole.
     ManifestFirst,
