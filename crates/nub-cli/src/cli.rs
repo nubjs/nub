@@ -5675,8 +5675,7 @@ fn run_workspace_target(
     // (per run.md "Defaults"): when stdout isn't a TTY (or $CI is set) and the
     // user didn't ask to stream, buffer each package's output so logs don't
     // interleave. An explicit `--stream` opts back into live interleaving.
-    let non_tty =
-        !std::io::IsTerminal::is_terminal(&std::io::stdout()) || std::env::var_os("CI").is_some();
+    let non_tty = !std::io::IsTerminal::is_terminal(&std::io::stdout()) || aube_util::env::is_ci();
     // ndjson emits one self-describing JSON object per line live, so buffering
     // (aggregate) is both unnecessary and would withhold the events.
     let aggregate = !reporter_is_ndjson() && (ws.aggregate_output || (non_tty && !ws.stream));

@@ -218,8 +218,10 @@ pub fn parse_primer_ttl(value: Option<&str>) -> Option<Option<std::time::Duratio
     Some(Some(Duration::from_secs(secs)))
 }
 
+/// Whether this runs in CI: `CI` is set, and to neither nothing nor `false`. The
+/// `ci-info` package has that rule, which npm, pnpm, and Yarn 4 ask.
 pub fn is_ci() -> bool {
-    std::env::var_os("CI").is_some()
+    std::env::var_os("CI").is_some_and(|value| !value.is_empty() && value != "false")
 }
 
 /// The process environment as text pairs, leaving out any name or value that

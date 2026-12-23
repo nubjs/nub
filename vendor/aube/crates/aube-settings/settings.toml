@@ -3530,8 +3530,8 @@ type = "bool"
 default = "auto-detected"
 docs = """
 aube treats the environment as CI when the `CI` environment variable
-is set. CI mode disables the global virtual store and flips the default
-install mode to `--frozen-lockfile`.
+is set, unless it is empty or `false`. CI mode disables the global virtual
+store and flips the default install mode to `--frozen-lockfile`.
 """
 sources.cli = []
 sources.env = ["npm_config_ci", "NPM_CONFIG_CI", "AUBE_CI", "CI"]

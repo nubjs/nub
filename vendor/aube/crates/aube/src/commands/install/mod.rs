@@ -1174,7 +1174,7 @@ async fn run_inner(
     let prog_ref = prog.as_ref();
 
     let use_global_virtual_store_override =
-        gvs::resolve_global_virtual_store_override(&settings_ctx, &manifests, &opts.env_snapshot);
+        gvs::resolve_global_virtual_store_override(&settings_ctx, &manifests);
 
     // Remember which lockfile format the project currently uses so
     // every downstream write site (the `--lockfile-only` short-circuit
@@ -1473,7 +1473,7 @@ async fn run_inner(
     }
 
     let requested_gvs =
-        gvs::planned_global_virtual_store(use_global_virtual_store_override, &opts.env_snapshot);
+        gvs::planned_global_virtual_store(use_global_virtual_store_override);
     // The mode-change check must compare the existing `.aube/` tree against
     // what the linker will *actually* write, not the raw requested mode:
     // the linker forces per-project materialization when the hidden hoist
