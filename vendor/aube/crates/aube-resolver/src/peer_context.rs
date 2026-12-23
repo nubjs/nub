@@ -1266,6 +1266,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
     let LockfileGraph {
         importers,
         packages,
+        unlinked_members,
         settings,
         overrides,
         package_extensions_checksum,
@@ -1317,6 +1318,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
     LockfileGraph {
         importers: new_importers,
         packages: new_packages,
+        unlinked_members,
         settings,
         overrides,
         package_extensions_checksum,
@@ -1512,6 +1514,7 @@ fn apply_peer_contexts_once(
     LockfileGraph {
         importers: new_importers,
         packages: out_packages,
+        unlinked_members: canonical.unlinked_members,
         // The post-pass is pure — settings + overrides carry through
         // from the input graph untouched.
         settings: canonical.settings,
@@ -2411,6 +2414,7 @@ fn propagate_peer_suffixes_to_ancestors(
     let LockfileGraph {
         importers,
         packages,
+        unlinked_members,
         settings,
         overrides,
         package_extensions_checksum,
@@ -2485,6 +2489,7 @@ fn propagate_peer_suffixes_to_ancestors(
     let mut graph = LockfileGraph {
         importers: new_importers,
         packages: new_packages,
+        unlinked_members,
         settings,
         overrides,
         package_extensions_checksum,

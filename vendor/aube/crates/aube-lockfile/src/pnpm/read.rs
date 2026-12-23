@@ -1468,6 +1468,7 @@ pub(crate) fn parse_str(
     let mut graph = LockfileGraph {
         importers,
         packages,
+        unlinked_members: BTreeSet::new(),
         settings,
         overrides: raw.overrides.unwrap_or_default(),
         package_extensions_checksum: raw.package_extensions_checksum,

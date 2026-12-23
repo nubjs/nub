@@ -5850,6 +5850,78 @@ fn test_bin_entries_are_written_as_npm_normalizes_them() {
     );
 }
 
+/// npm leaves out `resolved` and `integrity` of a registry package too, when it
+/// writes the lockfile from an existing `node_modules`. A member's name at a
+/// place where npm links the member says that an entry stands for the link.
+#[test]
+fn test_an_entry_at_a_member_s_name_without_an_address_is_its_link() {
+    let version = |version: &str| serde_json::json!({ "version": version });
+    let with = |field: &str, value: serde_json::Value| {
+        let mut entry = version("1.0.5");
+        entry[field] = value;
+        entry
+    };
+    let (root, app, needs2) = (
+        "node_modules/@acme/lib",
+        "packages/app/node_modules/@acme/lib",
+        "node_modules/needs2/node_modules/@acme/lib",
+    );
+    let url = "https://registry.npmjs.org/@acme/lib/-/lib-1.0.5.tgz";
+    for (install_path, entry, member_dir, linked) in [
+        (root, version("1.0.5"), "packages/lib", true),
+        (app, version("1.0.5"), "packages/lib", true),
+        // The version the member had before.
+        (root, version("1.0.4"), "packages/lib", true),
+        (app, version("1.0.4"), "packages/lib", true),
+        // A registry package that npm found in `node_modules`: the range excludes
+        // the member.
+        (needs2, version("2.0.0"), "packages/lib", false),
+        (root, with("resolved", url.into()), "packages/lib", false),
+        (
+            root,
+            with("integrity", "sha512-AA==".into()),
+            "packages/lib",
+            false,
+        ),
+        (root, with("inBundle", true.into()), "packages/lib", false),
+        (root, with("name", "other".into()), "packages/lib", false),
+        (
+            "node_modules/other",
+            version("1.0.5"),
+            "packages/lib",
+            false,
+        ),
+        (root, version("1.0.5"), "vendor/lib", false),
+    ] {
+        let case = format!("{install_path} {entry} {member_dir}");
+        let mut packages = serde_json::json!({
+            "": { "name": "root", "workspaces": ["packages/*"] },
+            "node_modules/app": { "resolved": "packages/app", "link": true },
+            "packages/app": { "version": "1.0.0", "peerDependencies": { "@acme/lib": "^1.0.0" } },
+            "node_modules/needs2": { "version": "1.0.0", "dependencies": { "@acme/lib": "^2.0.0" } },
+        });
+        packages[install_path] = entry;
+        packages[member_dir] = serde_json::json!({ "name": "@acme/lib", "version": "1.0.5" });
+        let lockfile = serde_json::json!({ "lockfileVersion": 3, "packages": packages });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package-lock.json");
+        std::fs::write(&path, lockfile.to_string()).unwrap();
+
+        let graph = parse(&path).unwrap();
+        let members: Vec<_> = graph.unlinked_members.iter().collect();
+        assert_eq!(members.len(), usize::from(linked), "{case}: {members:?}");
+        assert_eq!(graph.importers.contains_key(member_dir), linked, "{case}");
+        assert_eq!(
+            super::unlinked_members(&path).unwrap(),
+            graph.unlinked_members
+        );
+        if linked {
+            let dep = &graph.importers["packages/app"][0];
+            assert_eq!(graph.link_importer(dep), Some(member_dir), "{case}");
+        }
+    }
+}
+
 /// Rewriting the npm lockfile at `path`, and writing it from nothing out of the
 /// graph a resolve builds, both reproduce it.
 fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {
