@@ -1,6 +1,6 @@
 # Third-party notices
 
-Nub is MIT-licensed. The material below is in its binary under its own license.
+Nub is MIT-licensed. The material below is in its binary under its own license. The Rust crates in it have a list of their own, `share/licenses/nub/RUST_CRATES.txt`, in the npm package for each platform and in the release archives.
 
 ## Popular package names
 
