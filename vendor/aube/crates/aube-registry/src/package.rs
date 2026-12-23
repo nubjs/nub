@@ -1,3 +1,4 @@
+use aube_util::NamedRegistry;
 use std::sync::Arc;
 
 /// A package as a registry is asked for it: its name, and the one of the project's
@@ -7,13 +8,6 @@ use std::sync::Arc;
 pub struct RegistryPackage {
     name: String,
     registry: Option<Arc<NamedRegistry>>,
-}
-
-/// An entry of `namedRegistries`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NamedRegistry {
-    pub alias: String,
-    pub url: String,
 }
 
 impl RegistryPackage {

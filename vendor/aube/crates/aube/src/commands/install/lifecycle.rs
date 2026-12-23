@@ -810,7 +810,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 pkg.name,
                 package_dir.display()
             );
-            unbuilt.push(pkg.source_approval_key().unwrap_or_else(|| pkg.spec_key()));
+            unbuilt.push(pkg.build_key());
             continue;
         };
         if unchanged && build_ended(&package_dir, &pkg.name)? {
@@ -1947,7 +1947,7 @@ pub(super) fn unreviewed_dep_builds(
                 )
             })?;
         if aube_scripts::has_dep_lifecycle_work(&package_dir, &dep_manifest) {
-            let spec_key = pkg.source_approval_key().unwrap_or_else(|| pkg.spec_key());
+            let spec_key = pkg.build_key();
             if floor.deferred_by_missing_vetting(pkg, &graph.times) {
                 deferred.push(spec_key.clone());
             }

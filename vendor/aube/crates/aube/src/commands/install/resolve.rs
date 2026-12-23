@@ -91,7 +91,6 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub per_project_write_selection: Option<&'a std::collections::BTreeSet<String>>,
     pub ws_config: &'a aube_manifest::workspace::WorkspaceConfig,
     pub workspace_catalogs: &'a crate::commands::CatalogMap,
-    pub named_registries: &'a std::collections::BTreeMap<String, String>,
     pub settings_ctx: &'a aube_settings::ResolveCtx<'a>,
     pub dependency_policy: &'a aube_resolver::DependencyPolicy,
     pub lockfile_pre_parse: Option<&'a (LockfileGraph, LockfileKind)>,
@@ -134,7 +133,6 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         per_project_write_selection,
         ws_config,
         workspace_catalogs,
-        named_registries,
         settings_ctx,
         dependency_policy,
         lockfile_pre_parse,
@@ -311,7 +309,6 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             settings_ctx,
             workspace_config: ws_config,
             workspace_catalogs,
-            named_registries,
             minimum_release_age_override,
             // `lockfile=false` collapses to `None` so the resolver
             // doesn't waste a fetch widening a lockfile that will
@@ -692,8 +689,8 @@ fn pnpmfile_drift(
 }
 
 /// Drift between the registry a dependency names and the one its locked package
-/// is taken from: see [`aube_resolver::MisplacedPackage`]. The lockfile's specifier reads the
-/// same for both. So it does for an [`UnlinkedMember`].
+/// is taken from: see [`aube_resolver::misplaced_packages`]. The lockfile's specifier
+/// reads the same for both. So it does for an [`UnlinkedMember`].
 fn misplaced_package_drift(cwd: &Path, graph: &LockfileGraph) -> DriftStatus {
     if let Some(member) = graph.unlinked_members.first() {
         return DriftStatus::Stale {
@@ -705,7 +702,7 @@ fn misplaced_package_drift(cwd: &Path, graph: &LockfileGraph) -> DriftStatus {
             reason: format!(
                 "{} is not from {}, which {} asks for it",
                 aube_lockfile::locked_key(&it.locked.dep_path),
-                aube_util::url::redact_url(&it.registry),
+                aube_util::url::redact_url(&it.registry.url),
                 it.specifier
             ),
         },
@@ -1456,27 +1453,28 @@ async fn for_each_locked_version(
 ) {
     use futures_util::StreamExt;
 
-    let mut by_name: std::collections::BTreeMap<String, Vec<String>> =
+    let mut by_package: std::collections::BTreeMap<RegistryPackage, Vec<String>> =
         std::collections::BTreeMap::new();
     for key in keys {
-        if let Some(pkg) = graph.packages.get(&key) {
-            let name = pkg.registry_name().to_string();
-            by_name.entry(name).or_default().push(key);
+        if let Some(pkg) = graph.packages.get(&key)
+            && let Ok(package) = crate::commands::locked_package(client, pkg)
+        {
+            by_package.entry(package).or_default().push(key);
         }
     }
-    let mut fetched = futures_util::stream::iter(by_name)
-        .map(|(name, keys)| async move {
+    let mut fetched = futures_util::stream::iter(by_package)
+        .map(|(package, keys)| async move {
             let result = client
-                .fetch_packument_cached(&RegistryPackage::configured(&name), packument_cache_dir)
+                .fetch_packument_cached(&package, packument_cache_dir)
                 .await;
-            (name, keys, result)
+            (package, keys, result)
         })
         .buffer_unordered(64);
-    while let Some((name, keys, result)) = fetched.next().await {
+    while let Some((package, keys, result)) = fetched.next().await {
         let packument = match result {
             Ok(packument) => packument,
             Err(e) => {
-                tracing::debug!("no registry metadata for {name}: {e}");
+                tracing::debug!("no registry metadata for {}: {e}", package.name());
                 continue;
             }
         };
@@ -1760,8 +1758,10 @@ async fn fill_declared_ranges(
     policy.retry_max_timeout_ms = policy.retry_max_timeout_ms.min(1000);
     let config = crate::commands::load_npm_config(project_dir);
     let probe = aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
+        .with_named_registries(client.named_registries().clone());
+    let probe = probe
         .fetch_packument_cached(
-            &RegistryPackage::configured(first.registry_name()),
+            &crate::commands::locked_package(client, first)?,
             packument_cache_dir,
         )
         .await;
@@ -1975,11 +1975,9 @@ impl StoreReadKeys {
     }
 
     fn get(&self, pkg: &aube_lockfile::LockedPackage) -> Option<String> {
-        pkg.integrity.clone().or_else(|| {
-            self.0
-                .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
-                .cloned()
-        })
+        pkg.integrity
+            .clone()
+            .or_else(|| self.0.get(&pkg.registry_key()).cloned())
     }
 }
 

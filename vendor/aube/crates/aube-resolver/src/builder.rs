@@ -52,7 +52,6 @@ impl Resolver {
             ignore_scripts: false,
             minimum_release_age: None,
             catalogs: BTreeMap::new(),
-            named_registries: BTreeMap::new(),
             read_package_hook: None,
             dependency_policy: DependencyPolicy::default(),
             highest_locked_version: false,
@@ -127,7 +126,6 @@ impl Resolver {
                 ignore_scripts: false,
                 minimum_release_age: None,
                 catalogs: BTreeMap::new(),
-                named_registries: BTreeMap::new(),
                 read_package_hook: None,
                 dependency_policy: DependencyPolicy::default(),
                 highest_locked_version: false,
@@ -388,15 +386,6 @@ impl Resolver {
         self
     }
 
-    /// Provide the `namedRegistries` alias→URL map (pnpm-compat). Empty (the
-    /// default) leaves the named-registry branch inert — a `<alias>:<spec>`
-    /// task is rewritten and its registry route recorded only when its prefix
-    /// is a key here.
-    pub fn with_named_registries(mut self, named_registries: BTreeMap<String, String>) -> Self {
-        self.named_registries = named_registries;
-        self
-    }
-
     /// Set the project root used to resolve `file:` / `link:` paths.
     /// `file:./vendor/foo` resolves against this directory, and a
     /// matching directory / tarball is read to drive resolution of the
@@ -543,49 +532,50 @@ impl Resolver {
         self
     }
 
-    /// The preferred version of `registry_name` within `range`, weighed as pnpm's
-    /// resolver does: each manifest specifier other than `range` itself adds a million
-    /// to every version it admits, a version the lockfile holds adds one, and the
-    /// heaviest wins, the higher on a tie. Without manifest preferences that is the
-    /// highest version the lockfile holds.
-    pub(crate) fn preferred_version(&self, registry_name: &str, range: &str) -> Option<String> {
+    /// The preferred version for `task`, weighed as pnpm's resolver does: each
+    /// manifest specifier other than its range itself adds a million to every version
+    /// it admits, a version the lockfile holds adds one, and the heaviest wins, the
+    /// higher on a tie. Without manifest preferences that is the highest version the
+    /// lockfile holds. A plain specifier says nothing of a named registry's versions.
+    pub(crate) fn preferred_version(&self, task: &crate::ResolveTask) -> Option<String> {
         use crate::semver_util::version_satisfies;
-        let locked = self
-            .preferred_versions
-            .get(registry_name)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let (name, range) = (task.registry_name(), task.range.as_str());
+        let locked = self.preferred_versions.get(name).into_iter().flatten();
+        let locked: Vec<&str> = locked.filter_map(|it| task.version_of(it)).collect();
         let specifiers = self
             .manifest_specifiers
-            .get(registry_name)
+            .get(name)
+            .filter(|_| task.registry.is_none())
             .map(Vec::as_slice)
             .unwrap_or_default();
         let named = specifiers
             .iter()
-            .filter(|spec| node_semver::Version::parse(spec.as_str()).is_ok());
-        let weight = |version: &String| {
+            .map(String::as_str)
+            .filter(|spec| node_semver::Version::parse(spec).is_ok());
+        let weight = |version: &str| {
             let admitting = specifiers
                 .iter()
                 .filter(|spec| spec.as_str() != range && version_satisfies(version, spec))
                 .count() as u64;
-            admitting * 1_000_000 + u64::from(locked.contains(version))
+            admitting * 1_000_000 + u64::from(locked.contains(&version))
         };
         locked
             .iter()
+            .copied()
             .chain(named)
             .filter(|version| version_satisfies(version, range))
             .max_by(|a, b| {
                 weight(a).cmp(&weight(b)).then_with(|| {
                     match (
-                        node_semver::Version::parse(a.as_str()),
-                        node_semver::Version::parse(b.as_str()),
+                        node_semver::Version::parse(a),
+                        node_semver::Version::parse(b),
                     ) {
                         (Ok(a), Ok(b)) => a.cmp(&b),
                         _ => a.cmp(b),
                     }
                 })
             })
-            .cloned()
+            .map(str::to_string)
     }
 
     /// Keep the git dependencies of `graph` at their commits, in a resolve without an
@@ -676,8 +666,9 @@ fn add_registry_versions(
     for pkg in graph.packages.values() {
         if pkg.local_source.is_none() && !pkg.in_bundle {
             let versions = versions.entry(pkg.registry_name().to_string()).or_default();
-            if !versions.contains(&pkg.version) {
-                versions.push(pkg.version.clone());
+            let version = pkg.version_in_key();
+            if !versions.iter().any(|it| *it == version) {
+                versions.push(version.into_owned());
             }
         }
     }

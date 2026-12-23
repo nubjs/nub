@@ -557,8 +557,11 @@ fn seed_target_lockfile(
     // timestamps for any package resolved with a peer context.
     // Build the canonical key set from `LockedPackage.name` /
     // `.version` and filter against that.
-    let canonical_keys: std::collections::HashSet<String> =
-        subset.packages.values().map(|pkg| pkg.spec_key()).collect();
+    let canonical_keys: std::collections::HashSet<String> = subset
+        .packages
+        .values()
+        .map(|pkg| pkg.source_key())
+        .collect();
     subset.times.retain(|key, _| canonical_keys.contains(key));
 
     // Re-read the rewritten target manifest. The writer uses `name`

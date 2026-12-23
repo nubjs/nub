@@ -133,7 +133,7 @@ pub(super) fn rewrite_peer_suffix(s: &str, translate: &impl Fn(&str) -> Option<S
     out.push_str(&s[..head_end]);
     for seg in segments {
         out.push('(');
-        out.push_str(&rewrite_peer_reference(&seg[1..seg.len() - 1], translate));
+        out.push_str(&respell_reference(&seg[1..seg.len() - 1], translate));
         out.push(')');
     }
     out
@@ -152,10 +152,13 @@ fn warn_unbalanced_peer_suffix(s: &str) {
     );
 }
 
-/// Rewrite a single peer reference (the contents between one pair of
+/// Rewrite a key, or a single peer reference (the contents between one pair of
 /// suffix parens): its head (`request@url+<hash>`), and the peers that head
 /// carries itself (`request@url+<hash>(core@1.0.0)`).
-fn rewrite_peer_reference(inner: &str, translate: &impl Fn(&str) -> Option<String>) -> String {
+pub(crate) fn respell_reference(
+    inner: &str,
+    translate: &impl Fn(&str) -> Option<String>,
+) -> String {
     let Some(nested_start) = inner.find('(') else {
         return translate(inner).unwrap_or_else(|| inner.to_string());
     };
@@ -169,7 +172,7 @@ fn rewrite_peer_reference(inner: &str, translate: &impl Fn(&str) -> Option<Strin
     out.push_str(&translate(head).unwrap_or_else(|| head.to_string()));
     for seg in segments {
         out.push('(');
-        out.push_str(&rewrite_peer_reference(&seg[1..seg.len() - 1], translate));
+        out.push_str(&respell_reference(&seg[1..seg.len() - 1], translate));
         out.push(')');
     }
     out
@@ -274,40 +277,6 @@ pub(super) fn parse_dep_path(dep_path: &str) -> Option<(String, String)> {
         .to_string();
 
     Some((name, version))
-}
-
-/// Return the registry alias from pnpm 11.20's registry-qualified
-/// `<alias>:<semver>` version slot. Reserved protocol prefixes retain
-/// their existing meaning and are not treated as registry aliases.
-pub(super) fn registry_name_from_qualified_version(version: &str) -> Option<&str> {
-    const RESERVED: &[&str] = &[
-        "bitbucket",
-        "catalog",
-        "custom",
-        "file",
-        "git",
-        "github",
-        "gitlab",
-        "http",
-        "https",
-        "jsr",
-        "link",
-        "npm",
-        "runtime",
-        "ssh",
-        "workspace",
-    ];
-
-    let (registry_name, qualified_version) = version.split_once(':')?;
-    let mut chars = registry_name.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        || RESERVED.contains(&registry_name)
-        || node_semver::Version::parse(qualified_version).is_err()
-    {
-        return None;
-    }
-    Some(registry_name)
 }
 
 /// Detect npm-aliased entries inside a snapshot's `dependencies` /

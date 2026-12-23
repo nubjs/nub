@@ -14,6 +14,7 @@ mod write;
 mod tests;
 
 pub use checksum::{package_extensions_checksum, pnpmfile_checksum};
+pub(crate) use dep_path::respell_reference;
 pub use env::{
     EnvDependency, EnvLockfile, compose_with_env_document, has_main_document,
     preserved_env_document, read_env_document, render_package_manager_env, split_env_document,

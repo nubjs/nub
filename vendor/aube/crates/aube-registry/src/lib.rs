@@ -167,7 +167,9 @@ pub mod supply_chain;
 // rather than defining its own copy. Re-exported for resolver callers
 // that already import this crate.
 pub use aube_manifest::BundledDependencies;
-pub use package::{NamedRegistry, RegistryPackage};
+pub use aube_util::NamedRegistry;
+pub use aube_util::url::{registry_host_key, registry_share};
+pub use package::RegistryPackage;
 
 /// Drop from `dependencies` every name `optional_dependencies` also declares.
 ///
@@ -186,43 +188,6 @@ pub fn drop_optional_overlap(
     if !optional_dependencies.is_empty() {
         dependencies.retain(|name, _| !optional_dependencies.contains_key(name));
     }
-}
-
-/// The lowercased `host[:port]` key of a registry or tarball URL, or `None`
-/// when the string can't be parsed as a URL with a host. Userinfo
-/// (`user:pass@`) is dropped.
-///
-/// This is the ONE host-comparison key the resolver's tarball-URL persistence
-/// gate and the frozen-install verify-skip gate must share, through
-/// [`client::RegistryClient::is_pinned_elsewhere`]. They decide the
-/// same question at different phases — "does this package's tarball host match
-/// its config-derived registry host?" — and if they extracted the host
-/// differently (case, userinfo, port) a mixed-case named-registry host
-/// (`NPM.Work.net` vs `npm.work.net`) would make the writer persist the URL
-/// while the frozen side re-verified against the default registry and 404'd.
-pub fn registry_host_key(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    Some(match parsed.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
-    })
-}
-
-/// How much of `url` is the address of `registry`, or `None` outside it. Where
-/// registries share a host, each under its own path, `url` belongs to the one
-/// that has the most of it.
-pub fn registry_share(url: &str, registry: &str) -> Option<usize> {
-    if registry_host_key(url)? != registry_host_key(registry)? {
-        return None;
-    }
-    let (url, registry) = (
-        reqwest::Url::parse(url).ok()?,
-        reqwest::Url::parse(registry).ok()?,
-    );
-    let root = registry.path().trim_end_matches('/');
-    let rest = url.path().strip_prefix(root)?;
-    (rest.is_empty() || rest.starts_with('/')).then_some(root.len())
 }
 
 /// A packument (package document) from the npm registry.
@@ -1174,6 +1139,15 @@ impl<'de> Deserialize<'de> for FundingArrayEntry {
     }
 }
 
+/// How a project gives a registry the name `alias`. Only pnpm projects can.
+fn name_registry(alias: &str) -> String {
+    match aube_util::engine_context().read_branded_pnpm_config {
+        true => format!("add `{alias}` to `namedRegistries` in `pnpm-workspace.yaml`"),
+        false => "only a pnpm project can name a registry, so depend on the URL of its archive"
+            .to_string(),
+    }
+}
+
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum Error {
     // reqwest's own Display appends ` for url (<url>)` rendered via
@@ -1201,6 +1175,13 @@ pub enum Error {
     #[error("registry identity endpoint is unavailable")]
     #[diagnostic(code(ERR_AUBE_REGISTRY_ERROR))]
     AccessIdentityUnavailable,
+    /// See [`RegistryClient::package`].
+    #[error(
+        "`{package}` is from the registry `{alias}`, and the project gives no address for it: {}",
+        name_registry(.alias)
+    )]
+    #[diagnostic(code(ERR_AUBE_MISSING_NAMED_REGISTRY))]
+    MissingNamedRegistry { package: String, alias: String },
     #[error("version not found: {0}@{1}")]
     #[diagnostic(code(ERR_AUBE_VERSION_NOT_FOUND))]
     VersionNotFound(String, String),

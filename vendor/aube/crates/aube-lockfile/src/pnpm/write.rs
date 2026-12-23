@@ -37,10 +37,14 @@ enum WritablePatchedDependency {
 }
 
 /// The version of a catalog entry is the one the project that uses it has, and
-/// pnpm refuses a lockfile where the two differ. A path has none: it starts at the
-/// project, so the entry repeats its own specifier.
+/// pnpm refuses a lockfile where the two differ. With a registry in the key, pnpm 11
+/// leaves it out here and takes either spelling, and pnpm 12 wants it. A path has no
+/// version: it starts at the project, so the entry repeats its own specifier.
 fn version_in_catalog(pkg: &LockedPackage) -> Option<String> {
     match &pkg.local_source {
+        None if aube_util::engine_context().pnpm_reaches((12, 0, 0)) => {
+            Some(pkg.version_in_key().into_owned())
+        }
         None => Some(pkg.version.clone()),
         Some(remote @ (LocalSource::Git(_) | LocalSource::RemoteTarball(_))) => {
             Some(remote.pnpm_specifier())
@@ -119,6 +123,14 @@ pub(super) fn build(
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("pnpm-lock.") && name.ends_with(".yaml"));
+    let plain = match graph.names_registries() {
+        true => None,
+        false => graph.without_registries(),
+    };
+    let (graph, plain_keys) = match &plain {
+        Some((plain, keys)) => (plain, Some(keys)),
+        None => (graph, None),
+    };
     // pnpm never records workspace members in `packages:`/`snapshots:`;
     // the consuming importer carries `version: link:<dir relative to
     // that importer>` with the manifest's `workspace:` specifier
@@ -484,6 +496,7 @@ pub(super) fn build(
     // keys (one per peer context) collapse cleanly, and we take the last
     // writer's integrity/peer decls — they should all agree because they
     // come from the same canonical package.
+    let context = aube_util::engine_context();
     let mut packages = BTreeMap::new();
     for pkg in graph.packages.values() {
         // Local deps use the canonical specifier in their key (e.g.
@@ -512,7 +525,7 @@ pub(super) fn build(
             }
             None => {
                 if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
-                    version_to_dep_path(real_name, &pkg.version)
+                    version_to_dep_path(real_name, &pkg.version_in_key())
                 } else if url_keyed {
                     // Strip any peer suffix; the packages section keys the
                     // canonical form (no peer contexts), the snapshots
@@ -521,7 +534,7 @@ pub(super) fn build(
                         .unwrap_or_else(|| (pkg.name.clone(), pkg.version.clone()));
                     format!("{name}@{version}")
                 } else {
-                    version_to_dep_path(&pkg.name, &pkg.version)
+                    version_to_dep_path(&pkg.name, &pkg.version_in_key())
                 }
             }
         };
@@ -563,21 +576,38 @@ pub(super) fn build(
         // Unix and vice versa. `Path::display()` honors the host
         // separator, so it would leak `\` into the YAML.
         let is_jsr_registry_pkg = pkg.registry_name().starts_with("@jsr/");
+        // The key of a package from a named registry says where to look, so any other
+        // address is recorded, whatever it looks like.
+        let is_told_by_its_key = pkg.named_registry().map(|alias| {
+            let Some(address) = &pkg.tarball_url else {
+                return true;
+            };
+            let bare = |url: &str| url.split_once("://").map(|it| it.1.replace("%2f", "/"));
+            context.named_registries.get(alias).is_some_and(|registry| {
+                let told = registry.address_of(pkg.registry_name(), &pkg.version);
+                bare(address) == bare(&told)
+            })
+        });
         let preserve_tarball_url = graph.settings.lockfile_include_tarball_url
             || is_jsr_registry_pkg
-            // A pnpm `namedRegistries` package resolved to a non-default host:
-            // the derivable `/-/…tgz` shape would reconstruct against the wrong
-            // (default) registry, so the URL must be persisted verbatim.
-            || pkg.force_tarball_url
-            || pkg
-                .extra_meta
-                .get(crate::EXTRA_PRESERVE_TARBALL_URL)
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            || registry_tarball_url_is_not_derivable(
-                pkg.registry_name(),
-                &pkg.version,
-                pkg.tarball_url.as_deref(),
+            || is_told_by_its_key.map_or_else(
+                || {
+                    // A pnpm `namedRegistries` package resolved to a non-default host:
+                    // the derivable `/-/…tgz` shape would reconstruct against the wrong
+                    // (default) registry, so the URL must be persisted verbatim.
+                    pkg.force_tarball_url
+                        || pkg
+                            .extra_meta
+                            .get(crate::EXTRA_PRESERVE_TARBALL_URL)
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        || registry_tarball_url_is_not_derivable(
+                            pkg.registry_name(),
+                            &pkg.version,
+                            pkg.tarball_url.as_deref(),
+                        )
+                },
+                |is_told| !is_told,
             );
         debug_assert!(
             !is_jsr_registry_pkg || pkg.tarball_url.is_some(),
@@ -891,7 +921,17 @@ pub(super) fn build(
             }
         };
         key = decorate_patch_hash(&key, Some(pkg));
-        snapshot_keys.insert(key.clone(), dep_path.clone());
+        // pnpm writes the version of every package whose key has a colon, also where only
+        // a peer brings it.
+        if pkg.local_source.is_none()
+            && pkg.named_registry().is_none()
+            && key.contains(':')
+            && let Some(package) = packages.get_mut(remove_suffix(&key))
+        {
+            package.version = Some(pkg.version.clone());
+        }
+        let graph_key = plain_keys.and_then(|keys| keys.get(dep_path));
+        snapshot_keys.insert(key.clone(), graph_key.unwrap_or(dep_path).clone());
         let pkg_deps = rewrite_local_deps(pkg.dependencies.clone());
         let pkg_opt_deps = rewrite_local_deps(pkg.optional_dependencies.clone());
         snapshots.insert(

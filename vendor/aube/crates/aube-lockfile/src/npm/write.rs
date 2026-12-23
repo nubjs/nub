@@ -385,7 +385,7 @@ pub(crate) fn render(
     let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
     let packages = graph.packages.values();
     for pkg in packages.filter(|pkg| !super::is_folder(&pkg.local_source)) {
-        canonical.entry(pkg.spec_key()).or_insert(pkg);
+        canonical.entry(pkg.source_key()).or_insert(pkg);
     }
     // Edges to these lead to their dep path. npm writes most as ordinary package
     // entries with a `resolved:` of their own, a `file:` tarball included, and a

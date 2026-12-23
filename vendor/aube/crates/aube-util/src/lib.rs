@@ -46,6 +46,8 @@ pub use engine_context::{
     PeerHoisting, PendingNode, PnpmSettings, ScriptShell, TagStandIn, WorkspaceMembership,
     WorkspaceNpmrc, engine_context, set_engine_context, update_engine_context,
 };
+pub use named_registry::{NamedRegistries, NamedRegistry};
+pub mod named_registry;
 mod network;
 pub mod overrides;
 pub mod path;

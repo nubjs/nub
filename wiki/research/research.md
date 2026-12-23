@@ -79,6 +79,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[pnpm-filter-grammar]] — the pnpm filter grammar and its resolution algorithm
 - [[frozen-lockfile-checks]] — what each package manager's frozen install refuses, and how Nub follows it
 - [[pnpm-peer-copies]] — what keeps pnpm's count of a package's copies low, and how the compatibility database stays out of it
+- [[pnpm-named-registries]] — where pnpm keeps the registry a package comes from, and what tells two packages of one name apart
 - [[publishing]] — the registry, dist-tag and `package.json` that npm and pnpm publish with, and which of them Nub follows
 - [[npm-config-user-agent]] — what the user-agent string carries, and the scaffolder gap it opens
 - [[nub-field-write-vs-detection]] — whether a version range in the manifest survives five package-manager detectors

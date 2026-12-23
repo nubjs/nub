@@ -235,7 +235,7 @@ fn select_previously_unreviewed_now_allowed(
         return;
     }
     for (dep_path, pkg) in &graph_for_link.packages {
-        if !prior_unreviewed.contains(&pkg.spec_key()) {
+        if !prior_unreviewed.contains(&pkg.build_key()) {
             continue;
         }
         if matches!(

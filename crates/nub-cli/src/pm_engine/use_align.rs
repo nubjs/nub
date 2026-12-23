@@ -15,11 +15,14 @@
 //! repository, which none of them can install, and one to npm or yarn v1 of
 //! [a project they can't read](refuse_unreadable_project).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use aube_lockfile::{LockfileGraph, LockfileKind};
+use aube_util::NamedRegistries;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
+use aube_util::url::is_same_registry;
 
 /// Nub's own lockfile name under nub identity (the two-mode model): the
 /// engine's canonical-lockfile slot under nub's own basename — `nub.lock`,
@@ -326,6 +329,8 @@ pub(crate) struct Alignment {
     projects: Vec<(PathBuf, AlignPlan)>,
     /// What a conversion writes: the source lockfile, with those projects' in it.
     source: Option<LockfileGraph>,
+    /// Where the packages come from that a pnpm lockfile has under a registry's name.
+    registries: NamedRegistries,
 }
 
 impl Alignment {
@@ -343,6 +348,7 @@ impl Alignment {
             plan,
             projects: Vec::new(),
             source: None,
+            registries: aube_util::engine_context().named_registries.clone(),
         };
         let (from, converts) = match &alignment.plan {
             AlignPlan::Fresh { .. } => return Ok(alignment),
@@ -429,14 +435,15 @@ impl Alignment {
     /// Carry it out, and print what happens to each file.
     pub(crate) fn apply(self, root: &Path, target: &str) -> Result<()> {
         let converts = self.converts_from().is_some();
-        align(root, root, target, self.plan, self.source)?;
+        let registries = &self.registries;
+        align(root, root, target, self.plan, self.source, registries)?;
         for (dir, plan) in self.projects {
             match plan {
                 // Its lockfile is part of the root's now.
                 AlignPlan::Convert { remove, .. } | AlignPlan::Keep { remove, .. } if converts => {
                     remove_files(root, &remove, "migrated")?;
                 }
-                AlignPlan::Rename { .. } => align(root, &dir, target, plan, None)?,
+                AlignPlan::Rename { .. } => align(root, &dir, target, plan, None, registries)?,
                 // Nub reads and writes each project's in the format it has.
                 _ => {}
             }
@@ -452,6 +459,7 @@ fn align(
     target: &str,
     plan: AlignPlan,
     source: Option<LockfileGraph>,
+    registries: &NamedRegistries,
 ) -> Result<()> {
     let name = lockfile_name(target);
     let rename = |from: &Path, to_another_manager: bool| -> Result<()> {
@@ -459,7 +467,7 @@ fn align(
         std::fs::rename(from, &to)
             .with_context(|| format!("renaming {} to {name}", from.display()))?;
         let changed = if to_another_manager {
-            adapt_renamed(root, dir, target)?
+            adapt_renamed(root, dir, target, registries)?
         } else {
             Vec::new()
         };
@@ -516,8 +524,14 @@ fn align(
 /// Write the lockfile renamed for `target` in `dir`, a project of `root`, anew where
 /// `target` would refuse its bytes, and return what is different. pnpm 11+ doesn't read
 /// `resolutions`, and has no nested overrides. And a `nub.lock` keys an alias by the
-/// name it is installed under, which pnpm would look up in the registry.
-fn adapt_renamed(root: &Path, dir: &Path, target: &str) -> Result<Vec<&'static str>> {
+/// name it is installed under, which pnpm would look up in the registry. A project of
+/// Nub's own can't name one of the `registries`, so its lockfile needs the addresses.
+fn adapt_renamed(
+    root: &Path,
+    dir: &Path,
+    target: &str,
+    registries: &NamedRegistries,
+) -> Result<Vec<&'static str>> {
     let (path, kind) = (dir.join(lockfile_name(target)), target_kind(target));
     let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -526,6 +540,11 @@ fn adapt_renamed(root: &Path, dir: &Path, target: &str) -> Result<Vec<&'static s
         return Ok(Vec::new());
     };
     let mut changed = Vec::new();
+    let is_named = |it: &aube_lockfile::LockedPackage| it.named_registry().is_some();
+    if target == "nub" && graph.packages.values().any(is_named) {
+        graph.read_registries(registries);
+        changed.push("addresses");
+    }
     let recorded = graph.overrides.clone();
     aube::commands::install::record_overrides(&mut graph, kind, root, dir)
         .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&format!("{e:#}"))))?;
@@ -577,14 +596,45 @@ fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
 }
 
 /// Reject a conversion for a package manager that can't install `graph`, before the
-/// manifest is touched. npm, yarn and bun can't install a [`git_directory_package`].
-/// No target gets a repository's root for a dependency that asks for a package in it by
-/// its workspace name.
+/// manifest is touched. None can install a package whose registry has no address. npm,
+/// yarn and bun can't install a [`git_directory_package`], and can't read a range that
+/// names a registry. No target gets a repository's root for a dependency that asks for a
+/// package in it by its workspace name.
 fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Result<()> {
     aube_resolver::refuse_locked_git_workspace_names(graph, root)?;
-    if !matches!(target, "pnpm" | "nub")
-        && let Some(pkg) = git_directory_package(graph)
-    {
+    let registries = &aube_util::engine_context().named_registries;
+    if let Some(pkg) = graph.undeclared_packages(registries).next() {
+        let error = aube_registry::Error::MissingNamedRegistry {
+            package: pkg.registry_name().to_string(),
+            alias: pkg.named_registry().unwrap_or_default().to_string(),
+        };
+        bail!("{error}");
+    }
+    if matches!(target, "pnpm" | "nub") {
+        return Ok(());
+    }
+    // A scope can lead to a named registry too, and the others read that.
+    let config = aube_registry::config::NpmConfig::load(root);
+    let needs_name = graph.packages.values().filter_map(|pkg| {
+        let registry = registries.get(pkg.named_registry()?)?;
+        let configured = config.registry_for(pkg.registry_name());
+        (!is_same_registry(&registry.url, configured)).then_some((&*pkg.name, registry.clone()))
+    });
+    let asked = graph.asked_packages(registries);
+    let asked = asked.iter().map(|it| (it.dependency, it.registry.clone()));
+    let named: BTreeMap<&str, _> = needs_name.chain(asked).collect();
+    if !named.is_empty() {
+        let named: Vec<String> = (named.iter())
+            .map(|(name, registry)| format!("`{name}` from `{}`", registry.alias))
+            .collect();
+        bail!(
+            "only pnpm knows a registry by a name, and this project gets {} that way. \
+             Depend on the address of the archive, or on a scope that `.npmrc` sends to \
+             that registry, before `nub pm use {target}`, or stay with pnpm.",
+            named.join(", ")
+        );
+    }
+    if let Some(pkg) = git_directory_package(graph) {
         bail!(
             "{target} can't install a directory inside a git repository from its \
              lockfile, and this project depends on one (`{pkg}`). Depend on a \

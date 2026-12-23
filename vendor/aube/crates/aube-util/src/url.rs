@@ -30,6 +30,68 @@ pub fn without_login(url: &str) -> Cow<'_, str> {
     }
 }
 
+/// The lowercased `host[:port]` key of a registry or tarball URL, or `None`
+/// when the string can't be parsed as a URL with a host. Userinfo
+/// (`user:pass@`) is dropped.
+///
+/// This is the ONE host-comparison key the resolver's tarball-URL persistence
+/// gate and the frozen-install verify-skip gate must share, through
+/// `RegistryClient::is_pinned_elsewhere`. They decide the
+/// same question at different phases — "does this package's tarball host match
+/// its config-derived registry host?" — and if they extracted the host
+/// differently (case, userinfo, port) a mixed-case named-registry host
+/// (`NPM.Work.net` vs `npm.work.net`) would make the writer persist the URL
+/// while the frozen side re-verified against the default registry and 404'd.
+pub fn registry_host_key(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+/// How much of `url` is the address of `registry`, or `None` outside it. Where
+/// registries share a host, each under its own path, `url` belongs to the one
+/// that has the most of it.
+pub fn registry_share(url: &str, registry: &str) -> Option<usize> {
+    if registry_host_key(url)? != registry_host_key(registry)? {
+        return None;
+    }
+    let (url, registry) = (
+        reqwest::Url::parse(url).ok()?,
+        reqwest::Url::parse(registry).ok()?,
+    );
+    let root = registry.path().trim_end_matches('/');
+    let rest = url.path().strip_prefix(root)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(root.len())
+}
+
+/// Whether two registries that a configuration spells are one: the scheme and the host in
+/// either case, with or without the last slash.
+pub fn is_same_registry(left: &str, right: &str) -> bool {
+    let key = |url: &str| {
+        let mut url = reqwest::Url::parse(url).ok()?;
+        let path = format!("{}/", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        Some(url)
+    };
+    left == right || key(left).is_some_and(|left| Some(left) == key(right))
+}
+
+/// The address that npm derives for the archive of a package:
+/// `{registry}/{name}/-/{name without its scope}-{version}.tgz`.
+pub fn registry_tarball(registry: &str, name: &str, version: &str) -> String {
+    let registry = registry.trim_end_matches('/');
+    let (scope, unscoped) = name.split_once('/').unwrap_or_default();
+    let unscoped = if scope.starts_with('@') {
+        unscoped
+    } else {
+        name
+    };
+    format!("{registry}/{name}/-/{unscoped}-{version}.tgz")
+}
+
 /**
  * Redact only the `user:password@` portion of `url`, if any.
  */

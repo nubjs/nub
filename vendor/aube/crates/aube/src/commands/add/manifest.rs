@@ -1,5 +1,5 @@
 use super::AddArgs;
-use super::request::{NamedRegistry, Project, Request, place};
+use super::request::{Named, Project, Request, place};
 use super::spec::{ParsedPkgSpec, local_path};
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
 use crate::commands::specifier::{self, Asked};
@@ -97,22 +97,23 @@ impl AddManifestOptions {
 
 fn package_not_found_error_for_registry(
     client: &aube_registry::client::RegistryClient,
-    name: String,
+    package: &RegistryPackage,
 ) -> miette::Report {
     let corpus = aube_resolver::popular_package_names_are_ranked()
         .then(aube_resolver::popular_package_names);
-    package_not_found_error_for_registry_with_corpus(client, name, corpus)
+    package_not_found_error_for_registry_with_corpus(client, package, corpus)
 }
 
 fn package_not_found_error_for_registry_with_corpus(
     client: &aube_registry::client::RegistryClient,
-    name: String,
+    package: &RegistryPackage,
     public_npm_corpus: Option<&str>,
 ) -> miette::Report {
     let corpus = client
-        .uses_default_npm_registry_for(&RegistryPackage::configured(&name))
+        .uses_default_npm_registry_for(package)
         .then_some(public_npm_corpus)
         .flatten();
+    let name = package.name().to_string();
     crate::commands::add_supply_chain::package_not_found_error_with_corpus(name, corpus)
 }
 
@@ -315,11 +316,10 @@ pub(super) async fn update_manifest_for_add(
     // Parse all specs and fetch packuments concurrently.
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode));
-    let named_registries = crate::commands::discover_named_registries(cwd);
     let lockfile_kind =
         crate::commands::lockfile_kind_for_write(&crate::commands::lockfile_project_dir(cwd))?;
     let project = Project {
-        named_registries: &named_registries,
+        named_registries: client.named_registries(),
         manifest: &manifest,
         catalogs: &catalogs,
         links_directories: crate::commands::install::links_bare_directories(Some(lockfile_kind)),
@@ -329,9 +329,6 @@ pub(super) async fn update_manifest_for_add(
         .map(|s| {
             let mut request = Request::new(&project, s, &opts)?;
             let spec = &mut request.spec;
-            if let Some(named) = &request.named {
-                client.record_named_route(spec.name.clone(), named.url.clone());
-            }
             // Replace the implicit default tag with the configured one
             // so that `aube add lodash` respects `tag=next` in .npmrc.
             // Only applies when the user didn't write an explicit version
@@ -478,7 +475,7 @@ pub(super) async fn update_manifest_for_add(
             .iter()
             .any(|r| needs_version(r) && (r.agreed || r.spec.has_explicit_range))
     {
-        locked_versions(cwd, &opts.setting_overrides)
+        locked_versions(cwd, &client, &opts.setting_overrides)
     } else {
         BTreeMap::new()
     };
@@ -518,24 +515,23 @@ pub(super) async fn update_manifest_for_add(
         let client = client.clone();
         let corgi_dir = corgi_cache_dir.clone();
         let full_dir = full_cache_dir.clone();
-        let name = spec.name.clone();
+        let package = request.package();
         handles.spawn(async move {
-            let package = RegistryPackage::configured(&name);
             let packument =
                 fetch_to_pick(&client, &package, needs_time, &corgi_dir, &full_dir).await;
             if sibling && packument.is_err() {
                 return Ok(None);
             }
             let packument = packument.map_err(|e| match e {
-                aube_registry::Error::NotFound(missing) => {
-                    package_not_found_error_for_registry(&client, missing)
+                aube_registry::Error::NotFound(_) => {
+                    package_not_found_error_for_registry(&client, &package)
                 }
                 error => {
-                    let message = format!("failed to fetch {name}: {error}");
+                    let message = format!("failed to fetch {}: {error}", package.name());
                     crate::commands::install::coded(&error, message).into()
                 }
             })?;
-            Ok::<_, miette::Report>(Some((name, packument)))
+            Ok::<_, miette::Report>(Some((package, packument)))
         });
     }
 
@@ -546,7 +542,7 @@ pub(super) async fn update_manifest_for_add(
     // What the cache holds can be older than the version asked for.
     for request in &parsed {
         let spec = &request.spec;
-        let package = RegistryPackage::configured(&spec.name);
+        let package = request.package();
         let misses = |packument: &aube_registry::Packument| {
             let (name, range) = (&spec.name, &spec.range);
             let age = minimum_release_age.as_ref();
@@ -555,7 +551,7 @@ pub(super) async fn update_manifest_for_add(
                 aube_resolver::PickResult::NoMatch
             )
         };
-        if !packuments.get(&spec.name).is_some_and(misses) || !client.distrust_cached(&package) {
+        if !packuments.get(&package).is_some_and(misses) || !client.distrust_cached(&package) {
             continue;
         }
         match fetch_to_pick(
@@ -568,20 +564,21 @@ pub(super) async fn update_manifest_for_add(
         .await
         {
             Ok(packument) => {
-                packuments.insert(spec.name.clone(), packument);
+                packuments.insert(package, packument);
             }
             Err(_) if spec.linked_workspace_version.is_some() => {}
             Err(e) => return Err(miette!("failed to fetch {}: {e}", spec.name)),
         }
     }
-    // `--save-types` candidates: (manifest key, registry name, installed version).
-    let mut types_candidates: Vec<(String, String, String)> = Vec::new();
+    // `--save-types` candidates: (manifest key, package, installed version).
+    let mut types_candidates: Vec<(String, RegistryPackage, String)> = Vec::new();
 
     let mut picks = ProjectPicks::default();
 
     // Resolve each package and update manifest.
     for (request, orig) in parsed.iter().zip(packages.iter()) {
         let spec = &request.spec;
+        let package = request.package();
         let pkg_name_for_manifest = request.key();
         // A later spec for the same name replaces the dependency, so it also
         // replaces (or drops) that name's `@types` candidate.
@@ -639,7 +636,7 @@ pub(super) async fn update_manifest_for_add(
             let (locked, lowest) = if is_tag(packument) {
                 (None, false)
             } else {
-                let locked = locked_versions.get(&spec.name);
+                let locked = locked_versions.get(&package);
                 (highest_admitted(locked, &spec.range), lowest_direct)
             };
             let limit = minimum_release_age.as_ref();
@@ -669,7 +666,7 @@ pub(super) async fn update_manifest_for_add(
         };
         let outranked = |version: &str| {
             weigh_siblings
-                && packuments.get(&spec.name).is_some_and(|packument| {
+                && packuments.get(&package).is_some_and(|packument| {
                     matches!(
                         registry_pick(packument),
                         PickResult::Found(meta)
@@ -722,7 +719,7 @@ pub(super) async fn update_manifest_for_add(
         // short-circuits the function. A panic here means a future
         // edit added an early-continue without a matching skip.
         let packument = packuments
-            .get(&spec.name)
+            .get(&package)
             .expect("packument missing for non-skipped registry spec");
 
         crate::commands::install::control::output(
@@ -785,7 +782,7 @@ pub(super) async fn update_manifest_for_add(
                 &resolved_version,
                 &default_prefix,
             );
-            if let Some(NamedRegistry { like, .. }) = &request.named {
+            if let Some(Named { like, .. }) = &request.named {
                 specifier::with_range(like, &spec.name, &saved)
             } else {
                 match spec.jsr_name.as_deref() {
@@ -827,11 +824,7 @@ pub(super) async fn update_manifest_for_add(
         }
         place(&mut manifest, pkg_name_for_manifest, specifier, &opts);
         if save_types && !is_jsr && !spec.name.starts_with("@types/") {
-            types_candidates.push((
-                pkg_name_for_manifest.to_string(),
-                spec.name.clone(),
-                resolved_version,
-            ));
+            types_candidates.push((pkg_name_for_manifest.to_string(), package, resolved_version));
         }
     }
 
@@ -846,11 +839,12 @@ pub(super) async fn update_manifest_for_add(
     };
     // A name without a scope resolves to the default registry.
     let default_registry = client.config_registry_for("");
-    for (key, name, version) in types_candidates {
+    for (key, package, version) in types_candidates {
+        let name = package.name();
         // TypeScript finds an alias's types under the alias, so `renamed`
         // for `npm:real` gets `@types/renamed` pointing at `npm:@types/real`.
         let types_key = types_package_name(&key);
-        let types_name = types_package_name(&name);
+        let types_name = types_package_name(name);
         if manifest.direct_dependency_range(&types_key).is_some()
             || manifest.peer_dependencies.contains_key(&types_key)
         {
@@ -859,7 +853,7 @@ pub(super) async fn update_manifest_for_add(
         // Abbreviated packuments drop `types`/`typings`/`exports`, so read
         // the installed version from the full document.
         let full = client
-            .fetch_packument_full_cached(&RegistryPackage::configured(&name), &full_cache_dir)
+            .fetch_packument_full_cached(&package, &full_cache_dir)
             .await
             .map_err(|e| miette!("failed to fetch {name}: {e}"))?;
         if full["versions"].get(&version).is_none_or(has_bundled_types) {
@@ -886,8 +880,8 @@ pub(super) async fn update_manifest_for_add(
         // private, so its name is never sent to a different registry for
         // `@types`. A package from the default registry is looked up wherever
         // the `@types` scope points.
-        let registry = client.config_registry_for(&name);
-        if client.has_named_route(&name)
+        let registry = client.config_registry_for(name);
+        if package.registry().is_some()
             || registry != default_registry && registry != client.config_registry_for(&types_name)
         {
             skipped(
@@ -1095,8 +1089,9 @@ fn agreed_range(projects: &[aube_manifest::PackageJson], name: &str) -> Option<S
 /// that can't be read is the install's to report.
 fn locked_versions(
     cwd: &Path,
+    client: &aube_registry::client::RegistryClient,
     setting_overrides: &[(String, String)],
-) -> BTreeMap<String, Vec<String>> {
+) -> BTreeMap<RegistryPackage, Vec<String>> {
     let dir = crate::commands::lockfile_project_dir(cwd);
     let graph = crate::commands::load_manifest_or_default(&dir).and_then(|manifest| {
         let lockfile_dir =
@@ -1105,13 +1100,13 @@ fn locked_versions(
             })?;
         aube_lockfile::parse_lockfile(&lockfile_dir, &manifest).into_diagnostic()
     });
-    let mut versions = BTreeMap::<String, Vec<String>>::new();
-    for package in graph.iter().flat_map(|graph| graph.packages.values()) {
-        if package.local_source.is_none() {
-            versions
-                .entry(package.registry_name().to_string())
-                .or_default()
-                .push(package.version.clone());
+    let mut versions = BTreeMap::<RegistryPackage, Vec<String>>::new();
+    for locked in graph.iter().flat_map(|graph| graph.packages.values()) {
+        if locked.local_source.is_none()
+            && let Ok(package) = crate::commands::locked_package(client, locked)
+        {
+            let versions = versions.entry(package).or_default();
+            versions.push(locked.version.clone());
         }
     }
     versions
@@ -1282,7 +1277,7 @@ mod tests {
 
         let public_error = package_not_found_error_for_registry_with_corpus(
             &public,
-            "lodaszh".to_string(),
+            &RegistryPackage::configured("lodaszh"),
             corpus,
         );
         assert_eq!(
@@ -1292,7 +1287,7 @@ mod tests {
 
         let private_error = package_not_found_error_for_registry_with_corpus(
             &private,
-            "lodaszh".to_string(),
+            &RegistryPackage::configured("lodaszh"),
             corpus,
         );
         assert_eq!(private_error.to_string(), "package not found: lodaszh");

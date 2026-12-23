@@ -1,7 +1,7 @@
 use super::dep_path::{
     PATCH_HASH_MARKER, dep_path_tail, outer_paren_segments, parse_dep_path, peerless_alias_target,
-    registry_name_from_qualified_version, rewrite_peer_suffix, rewrite_snapshot_alias_deps,
-    split_peer_suffix, strip_patch_hash_suffix, version_to_dep_path,
+    rewrite_peer_suffix, rewrite_snapshot_alias_deps, split_peer_suffix, strip_patch_hash_suffix,
+    version_to_dep_path,
 };
 use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
 use super::raw::{
@@ -13,6 +13,7 @@ use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
     ParseOptions, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match, parse_git_spec,
 };
+use aube_util::named_registry::split_registry_version;
 use aube_util::path::normalize_lexical;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -798,19 +799,13 @@ pub(crate) fn parse_str(
         raw.snapshots.keys().cloned().collect()
     };
 
+    let mut registries_in_keys = false;
     for dep_path in snapshot_keys {
         if local_canonical_keys.contains(&dep_path) {
             continue;
         }
         let (name, version) = parse_dep_path(&dep_path)
             .ok_or_else(|| Error::parse(path, format!("invalid dep path: {dep_path}")))?;
-        if let Some(registry_name) = registry_name_from_qualified_version(&version) {
-            return Err(Error::UnsupportedNamedRegistry {
-                path: path.to_path_buf(),
-                dep_path,
-                registry_name: registry_name.to_string(),
-            });
-        }
         // Runtime pin entries (`node@runtime:24.4.1`) are not packages
         // — they're absorbed into `graph.runtimes` below. Skipping them
         // here keeps them out of the package table so the fetch/link
@@ -882,10 +877,14 @@ pub(crate) fn parse_str(
             .filter(|_| local_source.is_some())
             .and_then(|p| p.version.clone());
         let version_unrecorded = local_source.is_some() && recorded_version.is_none();
-        let version = recorded_version.unwrap_or_else(|| match &local_source {
-            None | Some(LocalSource::RemoteTarball(_)) => version,
-            Some(_) => "0.0.0".to_string(),
-        });
+        let named = split_registry_version(&version).map(|(_, plain)| plain.to_string());
+        registries_in_keys |= named.is_some();
+        let version = recorded_version
+            .or(named)
+            .unwrap_or_else(|| match &local_source {
+                None | Some(LocalSource::RemoteTarball(_)) => version,
+                Some(_) => "0.0.0".to_string(),
+            });
 
         let snapshot = raw.snapshots.get(&dep_path);
         let mut optional_dependencies = snapshot
@@ -1375,11 +1374,14 @@ pub(crate) fn parse_str(
             let inner = entries
                 .into_iter()
                 .map(|(pkg, e)| {
+                    // pnpm 12 says here too which registry the version is from.
+                    let named = split_registry_version(&e.version);
+                    let version = named.map(|(_, plain)| plain.to_string());
                     (
                         pkg,
                         CatalogEntry {
                             specifier: e.specifier,
-                            version: e.version,
+                            version: version.unwrap_or(e.version),
                         },
                     )
                 })
@@ -1438,6 +1440,7 @@ pub(crate) fn parse_str(
     let mut graph = LockfileGraph {
         importers,
         packages,
+        registries_in_keys,
         unlinked_members: BTreeSet::new(),
         settings,
         overrides: raw.overrides.unwrap_or_default(),
@@ -1463,6 +1466,7 @@ pub(crate) fn parse_str(
     };
     let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));
     super::excluded_links::restore(&mut graph, lockfile_dir, options.plain_ranges);
+    graph.read_registries(&aube_util::engine_context().named_registries);
     Ok(graph)
 }
 

@@ -160,7 +160,7 @@ fn canonical_packages<'g>(
     for (dep_path, pkg) in &graph.packages {
         let key = match pkg.local_source {
             Some(_) => crate::npm::canonical_key_from_dep_path(dep_path),
-            None => pkg.spec_key(),
+            None => pkg.source_key(),
         };
         canonical.entry(key).or_insert(pkg);
     }

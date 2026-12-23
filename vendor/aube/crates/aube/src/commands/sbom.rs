@@ -138,7 +138,7 @@ fn render_cyclonedx(
         c.insert("bom-ref".into(), dep_path.clone().into());
         c.insert("name".into(), pkg.name.clone().into());
         c.insert("version".into(), pkg.version.clone().into());
-        c.insert("purl".into(), purl(&pkg.name, &pkg.version).into());
+        c.insert("purl".into(), purl(pkg).into());
         if let Some(license) = installed_metadata
             .get(dep_path)
             .and_then(|metadata| metadata.license.as_deref())
@@ -402,7 +402,7 @@ fn render_spdx(
             serde_json::json!([{
                 "referenceCategory": "PACKAGE-MANAGER",
                 "referenceType": "purl",
-                "referenceLocator": purl(&pkg.name, &pkg.version),
+                "referenceLocator": purl(pkg),
             }]),
         );
         packages.push(serde_json::Value::Object(p));
@@ -484,12 +484,27 @@ fn spdx_declared_license(license: Option<&str>) -> &str {
 }
 
 /// Build a purl for an npm package. Scoped names encode the leading `@` as
-/// `%40` per the purl spec.
-fn purl(name: &str, version: &str) -> String {
-    if let Some(rest) = name.strip_prefix('@') {
-        format!("pkg:npm/%40{rest}@{version}")
-    } else {
-        format!("pkg:npm/{name}@{version}")
+/// `%40` per the purl spec, and `repository_url` tells a package from one of
+/// the project's `namedRegistries` from the public one of that name.
+fn purl(pkg: &LockedPackage) -> String {
+    let (name, version) = (pkg.registry_name(), &pkg.version);
+    let purl = match name.strip_prefix('@') {
+        Some(rest) => format!("pkg:npm/%40{rest}@{version}"),
+        None => format!("pkg:npm/{name}@{version}"),
+    };
+    let context = aube_util::engine_context();
+    let registry = pkg.named_registry();
+    match registry.and_then(|alias| context.named_registries.get(alias)) {
+        Some(registry) => {
+            let url = aube_util::url::without_login(&registry.url);
+            let url = url.split(['?', '#']).next().unwrap_or(&url);
+            let url = url
+                .replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('/', "%2F");
+            format!("{purl}?repository_url={url}")
+        }
+        None => purl,
     }
 }
 
@@ -555,13 +570,20 @@ mod tests {
     use aube_lockfile::{DepType, DirectDep};
 
     #[test]
-    fn purl_plain() {
-        assert_eq!(purl("lodash", "4.17.21"), "pkg:npm/lodash@4.17.21");
-    }
-
-    #[test]
-    fn purl_scoped() {
-        assert_eq!(purl("@babel/core", "7.0.0"), "pkg:npm/%40babel/core@7.0.0");
+    fn a_purl_has_the_name_in_the_registry() {
+        for (name, alias_of, expected) in [
+            ("lodash", None, "pkg:npm/lodash@4.17.21"),
+            ("@babel/core", None, "pkg:npm/%40babel/core@4.17.21"),
+            ("renamed", Some("lodash"), "pkg:npm/lodash@4.17.21"),
+        ] {
+            let pkg = LockedPackage {
+                name: name.to_string(),
+                version: "4.17.21".to_string(),
+                alias_of: alias_of.map(str::to_string),
+                ..Default::default()
+            };
+            assert_eq!(purl(&pkg), expected);
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //!   packument's `maintainers` array and PUT it back (the same authed
 //!   full-document write `deprecate` uses). Requires auth.
 
+use aube_registry::RegistryPackage;
 use miette::miette;
 
 use crate::commands::make_client;
@@ -77,7 +78,7 @@ pub async fn run(args: OwnerArgs) -> miette::Result<()> {
             // `view` in the TTL window doesn't serve the pre-change document
             // (matches the sibling `deprecate` write path).
             client.invalidate_full_packument_cache(
-                &package,
+                &RegistryPackage::configured(&package),
                 &crate::commands::packument_full_cache_dir(),
             );
             println!("+{user}: {package}");
@@ -88,7 +89,7 @@ pub async fn run(args: OwnerArgs) -> miette::Result<()> {
                 .await
                 .map_err(map_err)?;
             client.invalidate_full_packument_cache(
-                &package,
+                &RegistryPackage::configured(&package),
                 &crate::commands::packument_full_cache_dir(),
             );
             println!("-{user}: {package}");

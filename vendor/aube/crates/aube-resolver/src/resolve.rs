@@ -3,8 +3,6 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
-pub use driver::{is_registry_alias, parse_named_registry_spec};
-
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::semver_util::version_satisfies;
 use crate::{
@@ -160,12 +158,13 @@ impl Resolver {
     /// Is `(name, range)` safe to speculatively prefetch against the
     /// registry?
     ///
-    /// Returns false for any spec that won't go through the registry
-    /// resolver at all — workspace/catalog/npm-alias/jsr ranges, local
-    /// (`file:`/`link:`/`git:`) specifiers, and bare ranges that match
-    /// a workspace package. Also false for any name listed in
-    /// `pnpm.overrides`, since the override may rewrite the spec into
-    /// one of the above and we can't cheaply tell ahead of time.
+    /// Returns false for any spec that won't go through the configured
+    /// registry at all — workspace/catalog/npm-alias/jsr ranges, one that
+    /// names another registry, local (`file:`/`link:`/`git:`) specifiers,
+    /// and bare ranges that match a workspace package. Also false for any
+    /// name that `pnpm.overrides` targets, wherever, since the override may
+    /// rewrite the spec into one of the above and we can't cheaply tell
+    /// ahead of time.
     fn is_prefetchable(
         &self,
         name: &str,
@@ -177,13 +176,9 @@ impl Resolver {
             && workspace_packages
                 .get(name)
                 .is_some_and(|ws_v| version_satisfies(ws_v, range));
-        !aube_util::pkg::is_workspace_spec(range)
-            && !aube_util::pkg::is_catalog_spec(range)
-            && !aube_util::pkg::is_npm_spec(range)
-            && !aube_util::pkg::is_jsr_spec(range)
+        !range.contains(':')
             && !is_non_registry_specifier(range)
-            && parse_named_registry_spec(range, name, &self.named_registries).is_none()
-            && !self.overrides.contains_key(name)
+            && !self.override_rules.iter().any(|it| it.target.name == name)
             && !workspace_hit
     }
 
@@ -327,10 +322,12 @@ impl Resolver {
         skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
         catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
         importer_member_links: &ImporterMemberLinks,
+        registries_in_keys: bool,
     ) -> Result<LockfileGraph, Error> {
+        let registries = self.client.named_registries();
         let resolved_catalogs =
-            catalog::materialize_catalog_picks(catalog_picks, resolved_versions);
-        let canonical = LockfileGraph {
+            catalog::materialize_catalog_picks(catalog_picks, resolved_versions, registries);
+        let mut canonical = LockfileGraph {
             importers,
             packages: resolved,
             unlinked_members: Default::default(),
@@ -373,7 +370,12 @@ impl Resolver {
             // A fresh resolve leaves them unset.
             package_extensions_checksum: None,
             pnpmfile_checksum: None,
+            registries_in_keys,
         };
+        // Before the peers bind, so that the tree is what the lockfile can say.
+        if !canonical.names_registries() {
+            canonical.merge_registries();
+        }
 
         let peer_options = PeerContextOptions {
             dedupe_peer_dependents: self.dedupe_peer_dependents,
@@ -458,31 +460,25 @@ impl Resolver {
             contextualized.packages.len()
         );
 
-        // Named-registry tarball persistence (pnpm-compat). Frozen installs
-        // skip preprocess, so they'd reconstruct a tarball URL from the DEFAULT
-        // registry — which 404s for a package a `namedRegistries` alias routed
-        // elsewhere. Mark every registry package whose resolved tarball host
-        // differs from its config-derived registry host so the writer always
-        // emits `resolution.tarball`. Comparing against the config-derived host
-        // (not the named route) makes this robust across lockfile REUSE (the
-        // reused pkg's tarball_url round-trips through parse) and correctly
-        // leaves scoped/default-registry packages — whose tarball host already
-        // matches config — untouched. Gated on a populated alias map so
-        // standalone aube (empty map) is byte-identical.
-        if !self.named_registries.is_empty() {
+        // A package keeps the address of its archive where the lockfile can't tell
+        // by its key which registry has it: from a named registry in the lockfile of
+        // an older pnpm, and from outside the configured registry in any.
+        if !registries.is_empty() {
             for pkg in contextualized.packages.values_mut() {
-                let name = pkg.registry_name();
-                // A named registry can hand out the configured one's addresses, so
-                // its own packages always keep theirs: one without is taken for
-                // the configured registry's (`misplaced_packages`).
-                if pkg.local_source.is_none()
-                    && (self.client.has_named_route(name)
-                        || self
-                            .client
-                            .is_pinned_elsewhere(name, pkg.tarball_url.as_deref()))
-                {
-                    pkg.force_tarball_url = true;
+                if pkg.local_source.is_some() {
+                    continue;
                 }
+                let named = pkg.named_registry().and_then(|it| registries.get(it));
+                if let Some(registry) = named
+                    && pkg.tarball_url.is_none()
+                {
+                    let address = registry.address_of(pkg.registry_name(), &pkg.version);
+                    pkg.tarball_url = Some(address);
+                }
+                pkg.force_tarball_url |= named.is_some()
+                    || self
+                        .client
+                        .is_pinned_elsewhere(pkg.registry_name(), pkg.tarball_url.as_deref());
             }
         }
 

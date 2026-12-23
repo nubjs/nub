@@ -1,5 +1,5 @@
 use super::*;
-use aube_registry::{Dist, Packument, RegistryPackage, VersionMetadata};
+use aube_registry::{Dist, Packument, VersionMetadata};
 use aube_util::overrides::Above;
 use miette::Diagnostic;
 
@@ -80,7 +80,7 @@ fn build_age_gate_resolves_dist_tag_range() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
-        named_registry: false,
+        registry: None,
         override_decided: false,
     };
     let d = build_age_gate(&task, &packument, AgeLimit::Minutes(60));
@@ -114,7 +114,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
-        named_registry: false,
+        registry: None,
         override_decided: false,
     };
 
@@ -160,7 +160,7 @@ fn build_no_match_falls_back_to_prereleases() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
-        named_registry: false,
+        registry: None,
         override_decided: false,
     };
     let d = build_no_match(&task, &packument);
@@ -458,7 +458,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
-        named_registry: false,
+        registry: None,
         override_decided: false,
     };
     assert_eq!(
@@ -607,7 +607,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
-        named_registry: false,
+        registry: None,
         override_decided: false,
     };
     let mut resolved = BTreeMap::new();
@@ -641,7 +641,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
-        named_registry: false,
+        registry: None,
         override_decided: false,
     };
 
@@ -664,7 +664,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
-        named_registry: false,
+        registry: None,
         override_decided: false,
     };
     let mut resolved = BTreeMap::new();
@@ -2828,7 +2828,9 @@ async fn minimum_release_age_compacts_exact_optional_platform_history() {
     );
     assert_eq!(full_requests.load(Ordering::Relaxed), 1);
     assert_eq!(
-        resolver.cache["darwin-only"].versions.len(),
+        resolver.cache[&RegistryPackage::configured("darwin-only")]
+            .versions
+            .len(),
         1,
         "the full history must not be retained in the resolver cache"
     );
@@ -2889,7 +2891,9 @@ async fn compact_fetch_augments_stale_full_cache_with_exact_optional_version() {
         limit: AgeLimit::Minutes(60),
         ..Default::default()
     }));
-    resolver.cache.insert("fresh-optional".to_string(), stale);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("fresh-optional"), stale);
     let mut manifest = PackageJson::default();
     manifest
         .optional_dependencies
@@ -4576,6 +4580,31 @@ fn hoist_auto_installed_peers_hoists_unmet_peers_to_importer() {
 }
 
 #[test]
+fn a_hoisted_peer_is_found_by_the_key_that_names_its_registry() {
+    let consumer = mk_locked("consumer", "1.0.0", &[], &[("react", "^18")]);
+    let mut react = mk_locked("react", "18.2.0", &[], &[]);
+    react.dep_path = "react@work:18.2.0".to_string();
+    let root = DirectDep {
+        name: "consumer".to_string(),
+        dep_path: "consumer@1.0.0".to_string(),
+        dep_type: DepType::Production,
+        specifier: Some("^1".to_string()),
+    };
+    let packages = [consumer, react].map(|pkg| (pkg.dep_path.clone(), pkg));
+    let graph = LockfileGraph {
+        importers: [(".".to_string(), vec![root])].into(),
+        packages: packages.into(),
+        ..Default::default()
+    };
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
+    let keys = hoisted.importers["."]
+        .iter()
+        .map(|dep| dep.dep_path.as_str());
+    let keys: Vec<_> = keys.collect();
+    assert_eq!(keys, ["consumer@1.0.0", "react@work:18.2.0"]);
+}
+
+#[test]
 fn hoist_auto_installed_peers_preserves_requirer_dep_type() {
     for dep_type in [DepType::Production, DepType::Dev, DepType::Optional] {
         let mut consumer = mk_locked(
@@ -5076,8 +5105,12 @@ async fn resolve_terminates_on_dependency_cycle() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("cycle-a".to_string(), a);
-    resolver.cache.insert("cycle-b".to_string(), b);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("cycle-a"), a);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("cycle-b"), b);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -5134,8 +5167,10 @@ async fn resolve_terminates_on_npm_alias_peer_cycle() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("real-a".to_string(), real_a);
-    resolver.cache.insert("b".to_string(), b);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("real-a"), real_a);
+    resolver.cache.insert(RegistryPackage::configured("b"), b);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -5195,8 +5230,12 @@ async fn auto_install_peers_installs_missing_required_peer() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("consumer".to_string(), consumer);
-    resolver.cache.insert("react".to_string(), react);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("consumer"), consumer);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("react"), react);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -5232,7 +5271,9 @@ async fn auto_install_peers_installs_importers_own_required_peer() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("react".to_string(), react);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("react"), react);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -5260,7 +5301,9 @@ async fn auto_install_peers_skips_importers_own_optional_peer() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("react".to_string(), react);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("react"), react);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -5293,7 +5336,9 @@ async fn a_peer_a_workspace_member_satisfies_links_to_the_member() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("store".to_string(), store);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("store"), store);
 
     let react = PackageJson {
         name: Some("react".to_string()),
@@ -5356,7 +5401,7 @@ async fn an_alias_keyed_like_a_member_is_the_package_it_names() {
     ));
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
-        "other".to_string(),
+        RegistryPackage::configured("other"),
         make_packument("other", &["1.4.0"], "1.4.0"),
     );
     let member = |name: &str| PackageJson {
@@ -5415,10 +5460,14 @@ async fn resolve_member_beside_registry_copy(react_spec: &str) -> LockfileGraph 
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("store".to_string(), store);
-    resolver.cache.insert("uses-react".to_string(), uses_react);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("store"), store);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("uses-react"), uses_react);
     resolver.cache.insert(
-        "react".to_string(),
+        RegistryPackage::configured("react"),
         make_packument("react", &["18.2.0"], "18.2.0"),
     );
 
@@ -5484,12 +5533,14 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
             ..Default::default()
         });
         resolver.cache.insert(
-            "repaired".to_string(),
+            RegistryPackage::configured("repaired"),
             make_packument("repaired", &["1.0.0"], "1.0.0"),
         );
-        resolver.cache.insert("uses-react".to_string(), uses_react);
+        resolver
+            .cache
+            .insert(RegistryPackage::configured("uses-react"), uses_react);
         resolver.cache.insert(
-            "react".to_string(),
+            RegistryPackage::configured("react"),
             make_packument("react", &["18.2.0"], "18.2.0"),
         );
 
@@ -5603,7 +5654,9 @@ async fn importer_peer_dependencies_are_seeded_as_direct_deps() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("zod".to_string(), zod);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("zod"), zod);
 
     let root = PackageJson::default();
     let mut ui = PackageJson::default();
@@ -5640,7 +5693,9 @@ async fn auto_install_peers_false_skips_importer_peer_dependencies() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client).with_auto_install_peers(false);
-    resolver.cache.insert("zod".to_string(), zod);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("zod"), zod);
 
     let mut ui = PackageJson::default();
     ui.peer_dependencies
@@ -5670,7 +5725,9 @@ async fn importer_optional_peer_dependencies_are_not_seeded() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("zod".to_string(), zod);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("zod"), zod);
 
     let mut ui = PackageJson::default();
     ui.peer_dependencies
@@ -5704,7 +5761,9 @@ async fn importer_peer_dependencies_do_not_duplicate_declared_deps() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("zod".to_string(), zod);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("zod"), zod);
 
     let mut ui = PackageJson::default();
     ui.dependencies
@@ -5736,7 +5795,9 @@ async fn importer_peer_dependencies_resolve_per_importer_range() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("host".to_string(), host);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("host"), host);
 
     let mut one = PackageJson::default();
     one.peer_dependencies
@@ -5776,8 +5837,12 @@ async fn auto_install_peers_uses_importer_declared_peer_name_without_extra_versi
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("plugin".to_string(), plugin);
-    resolver.cache.insert("eslint".to_string(), eslint);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("plugin"), plugin);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("eslint"), eslint);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -5842,11 +5907,21 @@ async fn auto_install_peers_skips_unrequested_optional_peer_alternatives() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("loader".to_string(), loader);
-    resolver.cache.insert("sass".to_string(), sass);
-    resolver.cache.insert("webpack".to_string(), webpack);
-    resolver.cache.insert("@rspack/core".to_string(), rspack);
-    resolver.cache.insert("node-sass".to_string(), node_sass);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("loader"), loader);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("sass"), sass);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("webpack"), webpack);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("@rspack/core"), rspack);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("node-sass"), node_sass);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -5933,8 +6008,12 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
     let mut resolver = Resolver::new(client);
     // Pre-seed the in-memory packument cache so the resolver
     // never needs to touch the fake registry URL.
-    resolver.cache.insert("dep-a".to_string(), dep_a);
-    resolver.cache.insert("other-a".to_string(), other_a);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("dep-a"), dep_a);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("other-a"), other_a);
 
     // Existing lockfile: has `dep-a@1.0.0` (the lockfile-reuse
     // hit) but nothing else. `other-a@^2` is a fresh dep that
@@ -5951,6 +6030,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
     );
     let existing = LockfileGraph {
         packages: existing_pkgs,
+        registries_in_keys: false,
         unlinked_members: BTreeSet::new(),
         importers: BTreeMap::new(),
         settings: Default::default(),
@@ -6031,6 +6111,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
     );
     let existing = LockfileGraph {
         packages: existing_pkgs,
+        registries_in_keys: false,
         unlinked_members: BTreeSet::new(),
         importers: BTreeMap::new(),
         settings: Default::default(),
@@ -6170,9 +6251,11 @@ async fn a_removed_override_sends_a_reused_parent_back_to_its_declared_range() {
             .unwrap()
             .dependencies
             .insert("child".to_string(), "^1.0.0".to_string());
-        resolver.cache.insert("parent".to_string(), parent);
+        resolver
+            .cache
+            .insert(RegistryPackage::configured("parent"), parent);
         resolver.cache.insert(
-            "child".to_string(),
+            RegistryPackage::configured("child"),
             make_packument("child", &["1.0.0"], "1.0.0"),
         );
 
@@ -6308,7 +6391,10 @@ async fn overrides_meet_the_range_a_reused_package_declares() {
                     .keys()
                     .map(|v| (v.clone(), "2020-01-01T00:00:00.000Z".to_string()))
                     .collect();
-                resolver.cache.insert(packument.name.clone(), packument);
+                resolver.cache.insert(
+                    RegistryPackage::configured(packument.name.clone()),
+                    packument,
+                );
             }
             let package = |name: &str, version: &str| LockedPackage {
                 name: name.to_string(),
@@ -6377,9 +6463,11 @@ async fn an_update_moves_an_overridden_package_within_its_override() {
         .unwrap()
         .dependencies
         .insert("child".to_string(), "^3.0.0".to_string());
-    resolver.cache.insert("parent".to_string(), parent);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("parent"), parent);
     resolver.cache.insert(
-        "child".to_string(),
+        RegistryPackage::configured("child"),
         make_packument("child", &["1.0.0", "1.1.0", "2.0.0", "3.0.0"], "3.0.0"),
     );
     let without_child = LockfileGraph {
@@ -6536,7 +6624,7 @@ async fn a_range_binds_to_the_registry_and_not_a_locked_url_package() {
     ));
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
-        "child".to_string(),
+        RegistryPackage::configured("child"),
         make_packument("child", &["1.0.0"], "1.0.0"),
     );
 
@@ -6598,8 +6686,12 @@ async fn lockfile_reuse_handles_name_at_version_dep_form() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("is-number".to_string(), is_number);
-    resolver.cache.insert("is-odd".to_string(), is_odd);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("is-number"), is_number);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("is-odd"), is_odd);
 
     // Mimic the bun/yarn parser: `dependencies` value is the full
     // dep_path, not a bare version.
@@ -6665,9 +6757,10 @@ async fn workspace_link_transitive_from_registry_parent_is_not_blocked_as_exotic
     let mut resolver = Resolver::new(client);
     // Default policy: block_exotic_subdeps = true (the trip wire).
     assert!(resolver.dependency_policy.block_exotic_subdeps);
-    resolver
-        .cache
-        .insert("@vitejs/plugin-vue".to_string(), plugin_vue);
+    resolver.cache.insert(
+        RegistryPackage::configured("@vitejs/plugin-vue"),
+        plugin_vue,
+    );
 
     // Existing lockfile: the registry plugin-vue resolved its `vue` peer
     // to the workspace member, serialized as `link:packages/vue`.
@@ -6748,9 +6841,11 @@ async fn a_registry_packages_dependency_named_like_a_member_comes_from_the_regis
         .unwrap()
         .dependencies
         .insert("child".to_string(), "^1.0.0".to_string());
-    resolver.cache.insert("parent".to_string(), parent);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("parent"), parent);
     resolver.cache.insert(
-        "child".to_string(),
+        RegistryPackage::configured("child"),
         make_packument("child", &["1.0.0"], "1.0.0"),
     );
 
@@ -6803,7 +6898,9 @@ async fn a_plain_range_links_the_projects_its_setting_names() {
             .with_workspace_root_name(Some("top".to_string()));
         for name in ["top", "member"] {
             let packument = make_packument(name, &["2.0.0", "2.1.0"], "2.1.0");
-            resolver.cache.insert(name.to_string(), packument);
+            resolver
+                .cache
+                .insert(RegistryPackage::configured(name), packument);
         }
         let manifest = |name: &str, dep: &str, range: &str| PackageJson {
             name: Some(name.to_string()),
@@ -6998,7 +7095,9 @@ async fn fresh_resolve_records_deprecated_reason_on_extra_meta() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("foo".to_string(), foo);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("foo"), foo);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -7037,7 +7136,9 @@ async fn deprecated_reason_recorded_even_when_warning_suppressed() {
         allowed_deprecated_versions: [("foo".to_string(), "*".to_string())].into_iter().collect(),
         ..Default::default()
     });
-    resolver.cache.insert("foo".to_string(), foo);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("foo"), foo);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -7364,7 +7465,9 @@ async fn fresh_resolve_preserves_npm_alias_as_folder_name() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("is-odd".to_string(), is_odd);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("is-odd"), is_odd);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -7406,7 +7509,9 @@ async fn an_alias_to_its_own_name_is_a_plain_dependency() {
     ));
     let mut resolver = Resolver::new(client);
     let is_odd = make_packument("is-odd", &["3.0.1"], "3.0.1");
-    resolver.cache.insert("is-odd".to_string(), is_odd);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("is-odd"), is_odd);
     let mut manifest = PackageJson::default();
     let spec = "npm:is-odd@^3.0.0";
     manifest
@@ -7438,7 +7543,9 @@ async fn fresh_resolve_handles_versionless_scoped_npm_alias_from_catalog() {
         .or_default()
         .insert("popper2".to_string(), "npm:@popperjs/core".to_string());
     let mut resolver = Resolver::new(client).with_catalogs(catalogs);
-    resolver.cache.insert("@popperjs/core".to_string(), popper);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("@popperjs/core"), popper);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -7495,7 +7602,9 @@ async fn catalog_override_records_pnpm_resolved_lockfile_shape() {
     let mut resolver = Resolver::new(client)
         .with_catalogs(catalogs)
         .with_overrides(overrides);
-    resolver.cache.insert("is-number".to_string(), is_number);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("is-number"), is_number);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -7530,7 +7639,9 @@ async fn skipped_optional_override_keeps_raw_manifest_specifier() {
     ));
     let overrides = OverrideMap::from([("platform-only".to_string(), "7.0.0".to_string())]);
     let mut resolver = Resolver::new(client).with_overrides(overrides);
-    resolver.cache.insert("platform-only".to_string(), optional);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("platform-only"), optional);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -7565,10 +7676,12 @@ async fn override_with_bare_range_undoes_prior_alias() {
     overrides.insert("js-yaml".to_string(), "^3.14.2".to_string());
 
     let mut resolver = Resolver::new(client).with_overrides(overrides);
-    resolver.cache.insert("js-yaml".to_string(), real_js_yaml);
     resolver
         .cache
-        .insert("@zkochan/js-yaml".to_string(), aliased);
+        .insert(RegistryPackage::configured("js-yaml"), real_js_yaml);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("@zkochan/js-yaml"), aliased);
 
     let mut manifest = PackageJson::default();
     manifest.dependencies.insert(
@@ -7631,11 +7744,11 @@ async fn a_range_override_leaves_an_aliased_catalog_dependency_alone() {
             .with_overrides(overrides)
             .with_override_selection(selection);
         resolver.cache.insert(
-            "js-yaml".to_string(),
+            RegistryPackage::configured("js-yaml"),
             make_packument("js-yaml", &["3.14.2"], "3.14.2"),
         );
         resolver.cache.insert(
-            "@zkochan/js-yaml".to_string(),
+            RegistryPackage::configured("@zkochan/js-yaml"),
             make_packument("@zkochan/js-yaml", &["0.0.11"], "0.0.11"),
         );
         let mut manifest = PackageJson::default();
@@ -7693,7 +7806,7 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_catalog_dependency() {
             .with_overrides(overrides.clone())
             .with_override_selection(override_rule::OverrideSelection::of_pnpm(release)[0]);
         resolver.cache.insert(
-            "is-odd".to_string(),
+            RegistryPackage::configured("is-odd"),
             make_packument("is-odd", &["2.0.0", "3.0.1"], "3.0.1"),
         );
         let mut manifest = PackageJson::default();
@@ -7743,7 +7856,7 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
         ));
         let mut resolver = Resolver::new(client).with_overrides(overrides.clone());
         resolver.cache.insert(
-            "semver".to_string(),
+            RegistryPackage::configured("semver"),
             make_packument(
                 "semver",
                 &["6.3.1", "6.3.2", "7.5.0", "7.6.0", "7.7.0"],
@@ -7787,7 +7900,7 @@ async fn npm_scopes_no_override_to_the_root_project() {
             .with_overrides(overrides.into())
             .with_override_selection(selection);
         resolver.cache.insert(
-            "semver".to_string(),
+            RegistryPackage::configured("semver"),
             make_packument("semver", &["7.5.0", "7.6.0", "7.7.0"], "7.7.0"),
         );
         let project = |name: &str| PackageJson {
@@ -7836,7 +7949,9 @@ fn resolver_towards_leaf(overrides: &[(&str, &str)]) -> Resolver {
         for version in packument.versions.values_mut() {
             version.dependencies.extend(dependency.map(wanted));
         }
-        resolver.cache.insert(name.to_string(), packument);
+        resolver
+            .cache
+            .insert(RegistryPackage::configured(name), packument);
     }
     resolver
 }
@@ -8136,9 +8251,10 @@ async fn fresh_resolve_preserves_jsr_name_as_folder_name() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver
-        .cache
-        .insert("@jsr/std__collections".to_string(), jsr_collections);
+    resolver.cache.insert(
+        RegistryPackage::configured("@jsr/std__collections"),
+        jsr_collections,
+    );
 
     let mut manifest = PackageJson::default();
     manifest
@@ -8186,7 +8302,9 @@ async fn same_dep_in_dependencies_and_dev_dependencies_dedupes() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("p-map".to_string(), pmap);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("p-map"), pmap);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -8222,7 +8340,9 @@ async fn same_dep_in_dependencies_and_optional_dependencies_dedupes() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("p-map".to_string(), pmap);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("p-map"), pmap);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -8257,7 +8377,9 @@ async fn same_dep_in_dev_and_optional_dependencies_dedupes() {
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("p-map".to_string(), pmap);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("p-map"), pmap);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -9841,9 +9963,10 @@ async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10
         ));
         let mut resolver = Resolver::new(client).with_peer_hoisting(PeerHoisting::Pnpm10);
         for packument in &packuments {
-            resolver
-                .cache
-                .insert(packument.name.clone(), packument.clone());
+            resolver.cache.insert(
+                RegistryPackage::configured(packument.name.clone()),
+                packument.clone(),
+            );
         }
         let mut manifest = PackageJson::default();
         for (dep, range) in deps {
@@ -9970,7 +10093,10 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
                 .with_peer_hoisting(PeerHoisting::Pnpm10)
                 .with_read_package_hook(Box::new(DropDebugPeer));
             for packument in others.iter().cloned().chain([debug]) {
-                resolver.cache.insert(packument.name.clone(), packument);
+                resolver.cache.insert(
+                    RegistryPackage::configured(packument.name.clone()),
+                    packument,
+                );
             }
             let mut manifest = PackageJson::default();
             for dep in deps {
@@ -10186,7 +10312,9 @@ fn direct_dep_info_flags_deprecated_resolved_version() {
     packument.versions.get_mut("1.0.0").unwrap().deprecated = Some("use 1.0.1 instead".to_string());
 
     let mut resolver = direct_dep_info_resolver();
-    resolver.cache.insert("foo".to_string(), packument);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("foo"), packument);
 
     let pkg = mk_locked("foo", "1.0.0", &[], &[]);
     let graph = direct_dep_info_graph(&[("foo", "foo@1.0.0", "^1")], &[pkg]);
@@ -10201,7 +10329,9 @@ fn direct_dep_info_flags_deprecated_resolved_version() {
 fn direct_dep_info_omits_latest_when_already_on_latest() {
     let packument = make_packument("bar", &["2.0.0"], "2.0.0");
     let mut resolver = direct_dep_info_resolver();
-    resolver.cache.insert("bar".to_string(), packument);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("bar"), packument);
 
     let pkg = mk_locked("bar", "2.0.0", &[], &[]);
     let graph = direct_dep_info_graph(&[("bar", "bar@2.0.0", "^2")], &[pkg]);
@@ -10222,7 +10352,9 @@ fn direct_dep_info_skips_local_source_deps() {
     // get no badge.
     let packument = make_packument("baz", &["9.9.9"], "9.9.9");
     let mut resolver = direct_dep_info_resolver();
-    resolver.cache.insert("baz".to_string(), packument);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("baz"), packument);
 
     let mut pkg = mk_locked("baz", "0.0.0", &[], &[]);
     pkg.local_source = Some(LocalSource::Directory(std::path::PathBuf::from(
@@ -10247,7 +10379,9 @@ fn direct_dep_info_uses_registry_name_for_aliased_dep() {
     let mut packument = make_packument("h3", &["2.0.0", "2.0.1"], "2.0.1");
     packument.versions.get_mut("2.0.0").unwrap().deprecated = Some("rc only".to_string());
     let mut resolver = direct_dep_info_resolver();
-    resolver.cache.insert("h3".to_string(), packument);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("h3"), packument);
 
     let mut pkg = mk_locked("h3-v2", "2.0.0", &[], &[]);
     pkg.alias_of = Some("h3".to_string());
@@ -10289,7 +10423,9 @@ fn age_gated_updates_reports_hidden_aliased_direct_release() {
             limit: AgeLimit::Minutes(1440),
             ..Default::default()
         }));
-    resolver.cache.insert("foo".to_string(), packument);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("foo"), packument);
 
     let mut pkg = mk_locked("foo-alias", "1.0.0", &[], &[]);
     pkg.alias_of = Some("foo".to_string());
@@ -10332,7 +10468,9 @@ async fn optional_dep_is_skipped_while_required_dep_resolves() {
     let pmap = make_packument("p-map", &["7.0.4"], "7.0.4");
     let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
     let mut resolver = Resolver::new(client);
-    resolver.cache.insert("p-map".to_string(), pmap);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("p-map"), pmap);
 
     let mut manifest = PackageJson::default();
     manifest
@@ -10488,11 +10626,11 @@ async fn optional_dep_with_no_matching_version_is_skipped() {
     let client = no_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
-        "p-map".to_string(),
+        RegistryPackage::configured("p-map"),
         make_packument("p-map", &["7.0.4"], "7.0.4"),
     );
     resolver.cache.insert(
-        "native-binding".to_string(),
+        RegistryPackage::configured("native-binding"),
         make_packument("native-binding", &["1.1.0", "1.2.0"], "1.2.0"),
     );
 
@@ -10530,13 +10668,15 @@ async fn transitive_dep_listed_in_both_maps_is_optional() {
         meta.optional_dependencies
             .insert(binding.to_string(), "1.0.0".to_string());
     }
-    resolver.cache.insert("tsc-like".to_string(), parent);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("tsc-like"), parent);
     resolver.cache.insert(
-        "bind-here".to_string(),
+        RegistryPackage::configured("bind-here"),
         make_packument("bind-here", &["1.0.0"], "1.0.0"),
     );
     resolver.cache.insert(
-        "bind-missing".to_string(),
+        RegistryPackage::configured("bind-missing"),
         make_packument("bind-missing", &["0.9.0", "1.1.0-beta"], "0.9.0"),
     );
 
@@ -10569,7 +10709,7 @@ async fn root_dep_listed_in_both_maps_is_optional() {
     let client = no_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
-        "native-binding".to_string(),
+        RegistryPackage::configured("native-binding"),
         make_packument("native-binding", &["1.1.0"], "1.1.0"),
     );
     let mut manifest = PackageJson::default();
@@ -10622,7 +10762,7 @@ async fn required_dep_with_no_matching_version_still_fails() {
     let client = no_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
-        "native-binding".to_string(),
+        RegistryPackage::configured("native-binding"),
         make_packument("native-binding", &["1.1.0", "1.2.0"], "1.2.0"),
     );
 

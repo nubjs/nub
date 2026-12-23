@@ -10,16 +10,16 @@ pub(super) fn remap_indices_to_contextualized(
 ) -> BTreeMap<String, aube_store::PackageIndex> {
     let mut placements: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (dep_path, pkg) in &graph.packages {
-        let canonical_key = pkg.spec_key();
+        let canonical_key = pkg.source_key();
         // The peer-context pass appends a `(peer@ver)` suffix (or a
         // parenthesized `(<short-hash>)` when it exceeds the cap) onto a
         // package's canonical dep_path. Source-backed deps (git /
         // remote tarball / file) are streamed from the resolver — and
         // therefore keyed in `canonical_indices` — under their
         // *source-coordinate* dep_path (`name@git+<short>`), not their
-        // semver `spec_key()`. So once such a dep picks up a peer
+        // `source_key()`. So once such a dep picks up a peer
         // suffix, neither the contextualized `dep_path` (carries the
-        // suffix) nor `spec_key()` (semver, not the git coordinate)
+        // suffix) nor `source_key()` (semver, not the git coordinate)
         // matches the streamed key, and the index would be silently
         // dropped — later tripping `ERR_AUBE_MISSING_PACKAGE_INDEX` in
         // the linker's global-virtual-store pass. Stripping the suffix

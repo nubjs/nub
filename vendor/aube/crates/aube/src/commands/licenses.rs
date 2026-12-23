@@ -71,6 +71,9 @@ struct Row {
     name: String,
     version: String,
     license: String,
+    /// The one of the project's `namedRegistries` it is from, under pnpm's name for it.
+    #[serde(rename = "registryName", skip_serializing_if = "Option::is_none")]
+    registry: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
 }
@@ -355,19 +358,20 @@ fn collect_rows(
     installed_metadata: &BTreeMap<String, InstalledPackageMetadata>,
     long: bool,
 ) -> Vec<Row> {
-    // Deduplicate by (name, version) so peer-context duplicates
-    // (`react@18.2.0` vs `react@18.2.0(prop-types@15.8.1)`) only show once.
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    // So that peer-context duplicates (`react@18.2.0` vs
+    // `react@18.2.0(prop-types@15.8.1)`) only show once.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut rows: Vec<Row> = Vec::new();
 
     for pkg in graph.packages.values() {
-        if !seen.insert((pkg.name.clone(), pkg.version.clone())) {
+        if !seen.insert(pkg.source_key()) {
             continue;
         }
         let metadata = installed_metadata.get(&pkg.dep_path);
         rows.push(Row {
             name: pkg.name.clone(),
             version: pkg.version.clone(),
+            registry: pkg.named_registry().map(str::to_string),
             license: metadata
                 .and_then(|metadata| metadata.license.clone())
                 .unwrap_or_else(|| "UNKNOWN".to_string()),
@@ -486,8 +490,10 @@ fn render_grouped(rows: &[Row], long: bool) {
         let last_entry = entries.len().saturating_sub(1);
         for (j, row) in entries.iter().enumerate() {
             let entry_connector = if j == last_entry { "└─" } else { "├─" };
+            let registry = row.registry.as_ref();
+            let registry = registry.map_or(String::new(), |alias| format!("{alias}:"));
             println!(
-                "{inner_prefix}{entry_connector} {}@{}",
+                "{inner_prefix}{entry_connector} {}@{registry}{}",
                 row.name, row.version
             );
             if long && let Some(path) = &row.path {

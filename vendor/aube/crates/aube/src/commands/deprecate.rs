@@ -151,7 +151,10 @@ pub async fn apply(
 
     // Drop the full-packument cache entry so a subsequent `aube view` in
     // the 5-minute TTL window doesn't serve the pre-deprecation document.
-    client.invalidate_full_packument_cache(name, &crate::commands::packument_full_cache_dir());
+    client.invalidate_full_packument_cache(
+        &RegistryPackage::configured(name),
+        &crate::commands::packument_full_cache_dir(),
+    );
 
     let verb = if message.is_empty() {
         "Undeprecated"

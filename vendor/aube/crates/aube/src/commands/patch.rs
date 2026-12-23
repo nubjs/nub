@@ -375,7 +375,7 @@ fn original_files_index(
     Ok(candidates.into_iter().find_map(|pkg| {
         let key = pkg.integrity.as_deref().or_else(|| {
             no_integrity_index
-                .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
+                .get(&pkg.registry_key())
                 .map(String::as_str)
         })?;
         store.load_index_verified(pkg.registry_name(), &pkg.version, Some(key))

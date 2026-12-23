@@ -135,9 +135,10 @@ pub(crate) fn settings_hoisting_limits_to_linker(
     }
 }
 pub use aube_registry::config::load_global_config_yaml;
+pub use catalog_discovery::discover_named_registries;
 pub(crate) use catalog_discovery::{
     CatalogMap, CatalogSource, catalog_entry_source, discover_catalogs,
-    discover_catalogs_for_install, discover_named_registries, load_workspace_catalogs,
+    discover_catalogs_for_install, load_workspace_catalogs,
 };
 pub(crate) use dep_filter::DepFilter;
 pub(crate) use fs_helpers::{
@@ -160,17 +161,17 @@ pub(crate) use script_settings::{
     ready_project_scripts,
 };
 pub(crate) use settings_context::{
-    FileSources, GlobalOutputFlags, ResolveHooks, build_resolver, chained_frozen_mode,
-    default_lockfile_kind, ensure_registry_auth_for_package, expand_setting_path,
-    global_frozen_override, global_network_mode, global_output_flags, global_virtual_store_dir,
-    global_virtual_store_dir_with_ctx, global_virtual_store_flags, has_embedder_store_override,
-    load_npm_config, lockfile_kind_for_write, lockfile_kind_for_write_with_ctx, make_client,
-    make_client_for, metadata_cache_anchor, misplaced_packages, open_store,
-    open_store_for_maintenance, open_store_for_maintenance_with_ctx, open_store_with_ctx,
-    packument_cache_dir, packument_cache_dir_for_cwd, packument_full_cache_dir,
-    packument_full_cache_dir_for_cwd, project_modules_dir, refuse_misplaced_packages,
-    resolve_fetch_policy, resolve_lockfile_kind_for_write, resolve_modules_dir_name_for_cwd,
-    resolve_virtual_store_dir, resolve_virtual_store_dir_for_cwd,
+    FileSources, GlobalOutputFlags, NamedRequests, ResolveHooks, build_resolver,
+    chained_frozen_mode, default_lockfile_kind, ensure_registry_auth_for_package,
+    expand_setting_path, global_frozen_override, global_network_mode, global_output_flags,
+    global_virtual_store_dir, global_virtual_store_dir_with_ctx, global_virtual_store_flags,
+    has_embedder_store_override, load_npm_config, locked_package, lockfile_kind_for_write,
+    lockfile_kind_for_write_with_ctx, make_client, metadata_cache_anchor, misplaced_packages,
+    open_store, open_store_for_maintenance, open_store_for_maintenance_with_ctx,
+    open_store_with_ctx, packument_cache_dir, packument_cache_dir_for_cwd,
+    packument_full_cache_dir, packument_full_cache_dir_for_cwd, project_modules_dir,
+    refuse_misplaced_packages, resolve_fetch_policy, resolve_lockfile_kind_for_write,
+    resolve_modules_dir_name_for_cwd, resolve_virtual_store_dir, resolve_virtual_store_dir_for_cwd,
     resolve_virtual_store_dir_max_length, resolve_virtual_store_dir_max_length_for_cwd,
     resolved_cache_dir, resolved_cache_dir_with_ctx, resolved_store_dir,
     resolved_store_dir_with_ctx, run_pnpmfile_pre_resolution, scope_embedder_install_overrides,

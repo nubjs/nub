@@ -15,7 +15,10 @@
 //! Pure read: no state changes, no `node_modules/` writes, no project lock.
 
 use super::package_query::NamePatterns;
-use super::{DepFilter, make_client_for, packument_cache_dir, packument_full_cache_dir};
+use super::{
+    DepFilter, NamedRequests, locked_package, make_client, packument_cache_dir,
+    packument_full_cache_dir,
+};
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, DirectDep, LockfileKind, dep_type_label};
 use aube_registry::{Packument, RegistryPackage};
@@ -667,10 +670,7 @@ async fn collect_rows(
         return Ok((Vec::new(), false));
     }
 
-    let declared = roots
-        .iter()
-        .filter_map(|dep| Some((dep.name.as_str(), dep.specifier.as_deref()?)));
-    let client = std::sync::Arc::new(make_client_for(cwd, declared));
+    let client = std::sync::Arc::new(make_client(cwd));
     let cache_dir = packument_cache_dir();
     // The age gate needs per-version publish times, and npmjs's abbreviated
     // (corgi) packument carries none — its document-level `modified` only
@@ -700,49 +700,59 @@ async fn collect_rows(
     // "failed to fetch packument for <alias>" warning and then reported
     // the dep as up to date forever. The real name lives on the resolved
     // package, so key every fetch on `registry_name()` while rows keep
-    // displaying the alias the user actually wrote in package.json.
-    let registry_name_for = |dep: &DirectDep| -> String {
-        graph
-            .get_package(&dep.dep_path)
-            .map(|p| p.registry_name().to_string())
-            .unwrap_or_else(|| dep.name.clone())
-    };
+    // displaying the alias the user actually wrote in package.json. A spec that
+    // names a registry has the last word, as in the update this is about.
+    let named = NamedRequests::new(cwd, &client);
+    let mut asked = Vec::with_capacity(roots.len());
+    for dep in roots {
+        let spec = dep.specifier.as_deref();
+        let package = match (
+            spec.and_then(|spec| named.get(&dep.name, spec)),
+            graph.get_package(&dep.dep_path),
+        ) {
+            (Some(package), _) => package,
+            (None, Some(locked)) => match locked_package(&client, locked) {
+                Ok(package) => package,
+                Err(error) => {
+                    eprintln!("warn: {error}");
+                    continue;
+                }
+            },
+            (None, None) => RegistryPackage::configured(&dep.name),
+        };
+        asked.push((dep, package));
+    }
 
     // Fetch every packument in parallel via a JoinSet. Failures are surfaced
     // per-row so a single missing package doesn't sink the whole report.
     // Deduplicated by registry name so two aliases of one package (or an
     // alias alongside the real dep) don't fetch it twice.
     let mut set = tokio::task::JoinSet::new();
-    let mut fetching: HashSet<String> = HashSet::new();
-    for dep in &roots {
-        let name = registry_name_for(dep);
-        if !fetching.insert(name.clone()) {
+    let mut fetching: HashSet<RegistryPackage> = HashSet::new();
+    for (_, package) in &asked {
+        if !fetching.insert(package.clone()) {
             continue;
         }
+        let package = package.clone();
         let client = client.clone();
         let cache_dir = cache_dir.clone();
         let full_cache_dir = full_cache_dir.clone();
         set.spawn(async move {
             let result = if needs_time {
                 client
-                    .fetch_packument_with_time_cached(
-                        &RegistryPackage::configured(&name),
-                        &full_cache_dir,
-                    )
+                    .fetch_packument_with_time_cached(&package, &full_cache_dir)
                     .await
             } else {
-                client
-                    .fetch_packument_cached(&RegistryPackage::configured(&name), &cache_dir)
-                    .await
+                client.fetch_packument_cached(&package, &cache_dir).await
             };
-            (name, result)
+            (package, result)
         });
     }
-    let mut packuments: HashMap<String, Result<Packument, aube_registry::Error>> =
-        HashMap::with_capacity(roots.len());
+    let mut packuments: HashMap<RegistryPackage, Result<Packument, aube_registry::Error>> =
+        HashMap::with_capacity(asked.len());
     while let Some(res) = set.join_next().await {
-        let (name, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
-        packuments.insert(name, result);
+        let (package, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
+        packuments.insert(package, result);
     }
 
     let mut rows: Vec<Row> = Vec::new();
@@ -750,11 +760,11 @@ async fn collect_rows(
     // Several deps can share one registry name, and the lookup below reads
     // the shared entry rather than consuming it, so a failed fetch would
     // otherwise warn once per dep.
-    let mut warned: HashSet<String> = HashSet::new();
-    for dep in &roots {
-        let registry_name = registry_name_for(dep);
+    let mut warned: HashSet<&RegistryPackage> = HashSet::new();
+    for (dep, package) in &asked {
+        let registry_name = package.name();
         // `get`, not `remove`: several deps can share one registry name.
-        let packument = packuments.get(&registry_name);
+        let packument = packuments.get(package);
         // `None` (dep absent from the graph) rather than the `(missing)`
         // sentinel: the sentinel is unparseable as semver, and the
         // never-downgrade clamp below would then pin the column to it.
@@ -762,7 +772,7 @@ async fn collect_rows(
         let packument = match packument {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
-                if warned.insert(registry_name.clone()) {
+                if warned.insert(package) {
                     eprintln!("warn: failed to fetch packument for {registry_name}: {e}");
                 }
                 continue;
@@ -780,7 +790,7 @@ async fn collect_rows(
         // unknown latest the same as "matches current".
         let latest_info = super::policy_version_info(
             packument,
-            &registry_name,
+            registry_name,
             "latest",
             gate,
             current.as_deref(),
@@ -796,7 +806,7 @@ async fn collect_rows(
         // URLs) so we don't lie.
         let spec = dep.specifier.as_deref();
         let wanted_info = spec.map(|spec| {
-            super::policy_version_info(packument, &registry_name, spec, gate, current.as_deref())
+            super::policy_version_info(packument, registry_name, spec, gate, current.as_deref())
         });
         if let Some(blocked) = wanted_info.as_ref().and_then(|info| info.blocked.as_ref()) {
             super::record_age_gated_update(&mut blocked_updates, dep.name.clone(), blocked.clone());
@@ -818,9 +828,9 @@ async fn collect_rows(
         // that state routinely, and folding it in here told the user an update
         // would fail on a package where it succeeds.
         if let Some(spec) = spec {
-            let (_, wanted_undated) = gated_pick(packument, &registry_name, spec, gate, None);
-            if wanted_undated && warned.insert(registry_name.clone()) {
-                warn_undatable(&registry_name);
+            let (_, wanted_undated) = gated_pick(packument, registry_name, spec, gate, None);
+            if wanted_undated && warned.insert(package) {
+                warn_undatable(registry_name);
             }
         }
 

@@ -3108,12 +3108,6 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         let is_npm = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
         c.replaces_registry_host = is_npm;
         c.npm_release_age = is_npm;
-        // pnpm's `namedRegistries` alias routing is a pnpm-compat surface, so it
-        // engages under the same posture as the pnpm-branded config reads
-        // (pnpm incumbent or fresh nub-as-pnpm-drop-in). Distinct EngineContext
-        // bool because that posture defaults `true` in standalone aube, which
-        // would activate the feature there and break default-preservation.
-        c.named_registries_enabled = read_branded_pnpm_config;
         // nub treats packageExtensions as a checksummed, drift-enforced config
         // like pnpm: it stamps `packageExtensionsChecksum` on its own generic
         // lockfile (nub.lock) and re-resolves / frozen-fails on a mismatch.
@@ -3132,6 +3126,12 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         // the vendored catalogs by the one `ignoreCompatibilityDb` escape hatch.
         c.bundled_package_extensions = Some(compat_db::bundled_package_extensions);
     });
+    // pnpm's global config can name registries too, so this reads by the policy above.
+    let named_registries = match &cwd {
+        Some(cwd) if read_branded_pnpm_config => aube::commands::discover_named_registries(cwd),
+        _ => Default::default(),
+    };
+    aube_util::update_engine_context(|c| c.named_registries = named_registries);
     CONFIG_POLICY_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     surface
 }

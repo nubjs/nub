@@ -6,7 +6,7 @@ use super::*;
 use crate::tests::make_packument;
 use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
-use aube_registry::Packument;
+use aube_registry::{Packument, RegistryPackage};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
@@ -49,8 +49,14 @@ fn resolver(packuments: impl IntoIterator<Item = (String, Packument)>) -> Resolv
         "http://127.0.0.1:0",
     ));
     let mut resolver = Resolver::new(client);
-    resolver.cache.extend(packuments);
+    cache(&mut resolver, packuments);
     resolver
+}
+
+fn cache(resolver: &mut Resolver, packuments: impl IntoIterator<Item = (String, Packument)>) {
+    let packuments = packuments.into_iter();
+    let packuments = packuments.map(|(name, it)| (RegistryPackage::configured(name), it));
+    resolver.cache.extend(packuments);
 }
 
 async fn members(resolver: &mut Resolver, members: &[(&str, &[(&str, &str)])]) -> LockfileGraph {
@@ -964,7 +970,8 @@ async fn a_relock_leaves_a_peer_one_member_bound_to_that_member() {
     for required in [false, true] {
         let mut resolver = vite_and_esbuild();
         if required {
-            let vite = resolver.cache.get_mut("vite").unwrap();
+            let vite = RegistryPackage::configured("vite");
+            let vite = resolver.cache.get_mut(&vite).unwrap();
             let vite = vite.versions.get_mut("8.0.0").unwrap();
             vite.peer_dependencies_meta.clear();
         }
@@ -1056,7 +1063,9 @@ async fn the_roots_version_comes_first_for_a_members_required_peer() {
     ] {
         let mut resolver = vite_and_esbuild().with_peer_hoisting(rules);
         let vite = required_peer("vite", "esbuild", "^0.27.0 || ^0.28.0");
-        resolver.cache.insert("vite".to_string(), vite);
+        resolver
+            .cache
+            .insert(RegistryPackage::configured("vite"), vite);
 
         let locked = members(&mut resolver, deps).await;
         let graph = relock(&mut resolver, deps, Some(locked.clone())).await;
@@ -1187,7 +1196,9 @@ async fn a_relock_can_bind_a_version_only_the_lockfile_holds() {
         (pnpm_10, alone, "vite@8.0.0(esbuild@0.28.0)"),
     ] {
         let mut resolver = vite_and_esbuild().with_peer_hoisting(rules);
-        resolver.cache.insert(name.clone(), jiti.clone());
+        resolver
+            .cache
+            .insert(RegistryPackage::configured(name.clone()), jiti.clone());
         let members_before = [("packages/a", a), ("packages/b", before)];
         let locked = members(&mut resolver, &members_before).await;
 
@@ -1423,7 +1434,7 @@ async fn a_relock_keeps_a_dependency_an_optional_peer_of_the_same_name_would_rep
         let graph = relock(&mut resolver, deps, Some(locked.clone())).await;
         assert_eq!(copies(&graph, "host"), [expected], "{rules:?}");
 
-        resolver.cache.remove("host");
+        resolver.cache.remove(&RegistryPackage::configured("host"));
         let graph = relock(&mut resolver, deps, Some(locked)).await;
         assert_eq!(copies(&graph, "host"), [expected], "{rules:?}, no manifest");
     }
@@ -2010,7 +2021,7 @@ async fn a_relock_reads_one_manifest_to_tell_a_peer_from_a_dependency() {
     ] {
         let client = Arc::new(aube_registry::client::RegistryClient::new(url));
         let mut resolver = Resolver::new(client);
-        resolver.cache.extend([backend.clone()]);
+        cache(&mut resolver, [backend.clone()]);
         let relocked = relock(&mut resolver, deps, Some(old.clone()));
         let graph = tokio::time::timeout(std::time::Duration::from_secs(5), relocked)
             .await

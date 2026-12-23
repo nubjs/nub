@@ -1,6 +1,8 @@
 use crate::semver_util::version_satisfies;
 use crate::{CatalogDetails, Error, Resolver};
 use aube_manifest::catalogs::catalog_range;
+use aube_util::NamedRegistries;
+use aube_util::named_registry::{plain_version, split_registry_version};
 use std::collections::BTreeMap;
 
 impl Resolver {
@@ -84,6 +86,7 @@ impl Resolver {
 pub(crate) fn materialize_catalog_picks(
     catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
     resolved_versions: &crate::FxHashMap<String, Vec<String>>,
+    registries: &NamedRegistries,
 ) -> BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> {
     let mut resolved_catalogs: BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> =
         BTreeMap::new();
@@ -91,10 +94,21 @@ pub(crate) fn materialize_catalog_picks(
         let mut out: BTreeMap<String, aube_lockfile::CatalogEntry> = BTreeMap::new();
         for (pkg, spec) in entries {
             let resolved_for_pkg = resolved_versions.get(&pkg);
+            let request = registries.request(&spec, &pkg);
+            let (alias, range) = match &request {
+                Some(request) => (Some(request.registry.alias.as_str()), &request.range),
+                None => (None, &spec),
+            };
+            let meets = |version: &&String| {
+                let (from, version) = match split_registry_version(version) {
+                    Some((from, version)) => (Some(from), version),
+                    None => (None, version.as_str()),
+                };
+                from == alias && version_satisfies(version, range)
+            };
             let version = resolved_for_pkg
-                .and_then(|vs| vs.iter().find(|v| version_satisfies(v, &spec)).cloned())
-                .or_else(|| resolved_for_pkg.and_then(|vs| vs.first().cloned()))
-                .unwrap_or_else(|| spec.clone());
+                .and_then(|vs| vs.iter().find(meets).or_else(|| vs.first()))
+                .map_or_else(|| spec.clone(), |it| plain_version(it).to_string());
             out.insert(
                 pkg,
                 aube_lockfile::CatalogEntry {

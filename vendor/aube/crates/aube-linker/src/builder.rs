@@ -132,7 +132,7 @@ impl Linker {
     ) -> Option<&'a str> {
         pkg.integrity.as_deref().or_else(|| {
             self.no_integrity_read_keys
-                .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
+                .get(&pkg.registry_key())
                 .map(String::as_str)
         })
     }

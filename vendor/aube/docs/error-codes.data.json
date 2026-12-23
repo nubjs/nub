@@ -55,9 +55,9 @@
       "exit_code": 19
     },
     {
-      "name": "ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY",
+      "name": "ERR_AUBE_MISSING_NAMED_REGISTRY",
       "category": "Lockfile",
-      "description": "A pnpm lockfile contains registry-qualified package identities that aube cannot safely resolve yet.",
+      "description": "A dependency or a locked package is from a registry that the project gives no address for (`namedRegistries`).",
       "exit_code": 15
     },
     {
@@ -1320,6 +1320,12 @@
       "name": "WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY",
       "category": "Supply chain (add-time)",
       "description": "The lockfile held a package from the configured registry for a dependency that asks one of the `namedRegistries` for it. It was resolved again from the registry that the dependency names. Or an npm workspace had a registry's package, in the lockfile or in `node_modules`, for one of its members, which was linked instead. An install that ran before may have put the wrong package into `node_modules`.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_NAMED_REGISTRIES_MERGED",
+      "category": "Supply chain (add-time)",
+      "description": "Two packages of one name and version were wanted, one from an entry of `namedRegistries` and one from another registry. The lockfile of pnpm before 11.20 can't tell them apart, so every dependent gets the one from the named registry. pnpm 11.20 and later keep both.",
       "exit_code": null
     },
     {

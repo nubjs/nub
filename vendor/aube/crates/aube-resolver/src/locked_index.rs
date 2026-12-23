@@ -65,18 +65,6 @@ impl<'a> LockedIndex<'a> {
         Self { by_name }
     }
 
-    /// Leave out the packages that `keep` turns down.
-    pub fn retain(&mut self, keep: impl Fn(&LockedPackage) -> bool) {
-        for bucket in self.by_name.values_mut() {
-            bucket.retain(|pkg| keep(pkg));
-        }
-    }
-
-    /// Whether the lockfile holds a package under `name`.
-    pub fn has(&self, name: &str) -> bool {
-        !self.bucket(name).is_empty()
-    }
-
     fn bucket(&self, name: &str) -> &[&'a LockedPackage] {
         self.by_name
             .get(name)
@@ -87,10 +75,10 @@ impl<'a> LockedIndex<'a> {
     /// Every variant of `pkg` the lockfile holds, itself included: the same
     /// version bound to different peers.
     pub fn variants(&self, pkg: &LockedPackage) -> impl Iterator<Item = &'a LockedPackage> {
-        self.bucket(&pkg.name)
-            .iter()
-            .copied()
-            .filter(move |p| p.version == pkg.version && p.registry_name() == pkg.registry_name())
+        let version = pkg.version_in_key();
+        self.bucket(&pkg.name).iter().copied().filter(move |p| {
+            p.version_in_key() == version && p.registry_name() == pkg.registry_name()
+        })
     }
 
     /// First locked package whose name matches and whose version both
@@ -117,13 +105,14 @@ impl<'a> LockedIndex<'a> {
     /// keeps its name and can keep a satisfying version. The caller sets it when
     /// the task states its package. An edge from a reused parent does not: it
     /// names an aliased child by its locked version alone, and that child is the
-    /// entry to reuse.
+    /// entry to reuse. `is_wanted` tells the same name apart by its registry.
     pub fn find_satisfying(
         &self,
         name: &str,
         range: &str,
         registry_name: &str,
         exact_identity: bool,
+        is_wanted: impl Fn(&LockedPackage) -> bool,
         vulnerable_ranges: &BTreeMap<String, Vec<String>>,
     ) -> Option<&'a LockedPackage> {
         self.satisfying(
@@ -131,6 +120,7 @@ impl<'a> LockedIndex<'a> {
             range,
             registry_name,
             exact_identity,
+            is_wanted,
             vulnerable_ranges,
         )
         .next()
@@ -144,6 +134,7 @@ impl<'a> LockedIndex<'a> {
         range: &str,
         registry_name: &str,
         exact_identity: bool,
+        is_wanted: impl Fn(&LockedPackage) -> bool,
         vulnerable_ranges: &BTreeMap<String, Vec<String>>,
     ) -> Option<&'a LockedPackage> {
         self.satisfying(
@@ -151,6 +142,7 @@ impl<'a> LockedIndex<'a> {
             range,
             registry_name,
             exact_identity,
+            is_wanted,
             vulnerable_ranges,
         )
         .reduce(|best, p| {
@@ -171,6 +163,7 @@ impl<'a> LockedIndex<'a> {
         range: &'s str,
         registry_name: &'s str,
         exact_identity: bool,
+        is_wanted: impl Fn(&LockedPackage) -> bool + 's,
         vulnerable_ranges: &'s BTreeMap<String, Vec<String>>,
     ) -> impl Iterator<Item = &'a LockedPackage> + 's {
         self.bucket(name).iter().copied().filter(move |p| {
@@ -178,6 +171,7 @@ impl<'a> LockedIndex<'a> {
                 && p.local_source.is_none()
                 && (!exact_identity || p.registry_name() == registry_name)
                 && version_satisfies(&p.version, range)
+                && is_wanted(p)
                 && !is_vulnerable(registry_name, &p.version, vulnerable_ranges)
         })
     }
@@ -190,16 +184,23 @@ impl<'a> LockedIndex<'a> {
     /// so a vulnerable first match is *not* replaced by a later
     /// non-vulnerable one. Returning the candidate (rather than folding
     /// the filter in here) preserves that exact difference.
-    pub fn find_first_in_range(&self, name: &str, range: &str) -> Option<&'a LockedPackage> {
+    pub fn find_first_in_range(
+        &self,
+        name: &str,
+        range: &str,
+        is_wanted: impl Fn(&LockedPackage) -> bool,
+    ) -> Option<&'a LockedPackage> {
         self.bucket(name)
             .iter()
             .copied()
-            .find(|p| version_satisfies(&p.version, range))
+            .find(|p| version_satisfies(&p.version, range) && is_wanted(p))
     }
 
-    /// Whether the lockfile has `name` at `version`.
+    /// Whether the lockfile has `name` at `version`, as a key has it.
     pub fn holds(&self, name: &str, version: &str) -> bool {
-        self.bucket(name).iter().any(|p| p.version == version)
+        self.bucket(name)
+            .iter()
+            .any(|p| p.version_in_key() == version)
     }
 
     /// The specifier behind a hashed local edge (`file+<hash>`, `link+<hash>`),
@@ -323,14 +324,16 @@ mod tests {
         for (name, range) in [("react", ">=16"), ("react", "^18"), ("lodash", "^4")] {
             let want = linear(name, range);
             assert_eq!(
-                index.find_first_in_range(name, range).map(|p| &p.version),
+                index
+                    .find_first_in_range(name, range, |_| true)
+                    .map(|p| &p.version),
                 want.map(|p| &p.version),
                 "find_first_in_range diverged from linear scan for {name}@{range}",
             );
             // With no vulnerable ranges, find_satisfying matches too.
             assert_eq!(
                 index
-                    .find_satisfying(name, range, name, false, &vuln)
+                    .find_satisfying(name, range, name, false, |_| true, &vuln)
                     .map(|p| &p.version),
                 want.map(|p| &p.version),
                 "find_satisfying diverged from linear scan for {name}@{range}",
@@ -356,7 +359,7 @@ mod tests {
         let index = LockedIndex::new(Some(&graph));
         let found = |registry_name: &str, exact: bool| {
             index
-                .find_satisfying("h3-v2", ">=2", registry_name, exact, &vuln)
+                .find_satisfying("h3-v2", ">=2", registry_name, exact, |_| true, &vuln)
                 .is_some()
         };
 
@@ -390,14 +393,14 @@ mod tests {
         // find_satisfying skips 1.0.0, returns 1.5.0.
         assert_eq!(
             index
-                .find_satisfying("pkg", "^1", "pkg", false, &vuln)
+                .find_satisfying("pkg", "^1", "pkg", false, |_| true, &vuln)
                 .map(|p| p.version.as_str()),
             Some("1.5.0"),
         );
         // find_first_in_range still returns 1.0.0 (caller then drops it).
         assert_eq!(
             index
-                .find_first_in_range("pkg", "^1")
+                .find_first_in_range("pkg", "^1", |_| true)
                 .map(|p| p.version.as_str()),
             Some("1.0.0"),
         );
@@ -420,7 +423,7 @@ mod tests {
         let index = LockedIndex::new(Some(&graph));
         let highest = |vuln: &BTreeMap<String, Vec<String>>| {
             index
-                .find_highest_satisfying("sv", "^7.0.0", "sv", false, vuln)
+                .find_highest_satisfying("sv", "^7.0.0", "sv", false, |_| true, vuln)
                 .map(|p| p.version.as_str())
         };
         assert_eq!(highest(&BTreeMap::new()), Some("7.10.0"));
@@ -431,11 +434,15 @@ mod tests {
     #[test]
     fn empty_index_when_no_existing_graph() {
         let index = LockedIndex::new(None);
-        assert!(index.find_first_in_range("anything", "*").is_none());
+        assert!(
+            index
+                .find_first_in_range("anything", "*", |_| true)
+                .is_none()
+        );
         let vuln = BTreeMap::new();
         assert!(
             index
-                .find_satisfying("anything", "*", "anything", false, &vuln)
+                .find_satisfying("anything", "*", "anything", false, |_| true, &vuln)
                 .is_none()
         );
     }

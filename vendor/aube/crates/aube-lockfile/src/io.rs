@@ -284,7 +284,7 @@ pub fn write_lockfile(
 pub fn build_canonical_map(graph: &LockfileGraph) -> BTreeMap<String, &LockedPackage> {
     let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
     for pkg in graph.packages.values() {
-        canonical.entry(pkg.spec_key()).or_insert(pkg);
+        canonical.entry(pkg.source_key()).or_insert(pkg);
     }
     canonical
 }
@@ -366,6 +366,11 @@ fn write_lockfile_with(
         other => other.filename().to_string(),
     };
     let path = project_dir.join(&filename);
+    let plain = match kind {
+        // Its writer goes by the pnpm that the project has.
+        LockfileKind::Aube | LockfileKind::Pnpm => None,
+        _ => graph.without_registries(),
+    };
 
     // Pre-rename LEGACY files for nub's OWN canonical lockfile (a filename
     // transition, e.g. `lock.yaml` → `nub.lock`). Only the canonical (Aube)
@@ -399,7 +404,10 @@ fn write_lockfile_with(
     // the graph from a fresh resolve, which knows nothing of what only the file
     // records. Without this a runtime pin that nobody touched looks removed, and
     // any real change drops it.
-    let mut graph = std::borrow::Cow::Borrowed(graph);
+    let mut graph = match plain {
+        Some((plain, _)) => std::borrow::Cow::Owned(plain),
+        None => std::borrow::Cow::Borrowed(graph),
+    };
     if let Some(existing) = &existing {
         let graph = graph.to_mut();
         graph.overlay_metadata_from(existing);
@@ -728,6 +736,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         workspace_extra_fields,
         // Read as if it had been right, `b` has to be written.
         unlinked_members: _,
+        // The file keeps its form until something else changes in it.
+        registries_in_keys: _,
         // The identity hash covers these.
         importers: _,
         packages: _,
@@ -2258,20 +2268,6 @@ pub enum Error {
     AmbiguousLockfiles {
         /// Comma-joined filenames of the conflicting lockfiles.
         found: String,
-    },
-    #[error(
-        "lockfile {path} contains named-registry package `{dep_path}` from `{registry_name}:`, which aube does not support yet"
-    )]
-    #[diagnostic(
-        code(ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY),
-        help(
-            "aube cannot install this lockfile yet; use pnpm 11.20 or newer instead for this project"
-        )
-    )]
-    UnsupportedNamedRegistry {
-        path: std::path::PathBuf,
-        dep_path: String,
-        registry_name: String,
     },
     /// pnpm lockfile formats older than v9 (`lockfileVersion` 5.x /
     /// 6.0, written by pnpm 8.x and earlier) put direct deps in a

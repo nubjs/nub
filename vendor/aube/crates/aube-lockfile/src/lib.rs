@@ -12,6 +12,7 @@ mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
 mod projects;
+mod registries;
 mod source;
 pub mod yarn;
 
@@ -35,6 +36,7 @@ pub use override_blocks::{
     Projects, linked_directories, project_blocks, project_ident, without_peers,
 };
 pub use projects::{ProjectFold, locked_key};
+pub use registries::{AskedPackage, MergedRegistries, registry_in_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,
@@ -64,6 +66,9 @@ pub struct LockfileGraph {
     pub importers: BTreeMap<String, Vec<DirectDep>>,
     /// All resolved packages.
     pub packages: BTreeMap<String, LockedPackage>,
+    /// The lockfile this was read from says in a key which named registry a package is
+    /// from. See [`Self::names_registries`].
+    pub registries_in_keys: bool,
     /// The workspace members that the npm lockfile this was read from has as
     /// registry packages. The graph links them.
     pub unlinked_members: BTreeSet<UnlinkedMember>,
@@ -1084,15 +1089,26 @@ impl LockedPackage {
         None
     }
 
-    /// Exact approval key for non-registry package sources.
+    /// Exact approval key for non-registry package sources, and in a pnpm 12
+    /// project for a package from one of its `namedRegistries`.
     ///
     /// Name-wide build approvals are only trustworthy for packages
-    /// fetched from a registry. Source-backed entries need to be
+    /// fetched from the configured registry. The others need to be
     /// approved by their source identity as pnpm records it in
     /// lockfile keys / `allowBuilds` placeholders.
     pub fn source_approval_key(&self) -> Option<String> {
-        let source = self.local_source.as_ref()?;
-        Some(source.source_approval_key(self.registry_name()))
+        match &self.local_source {
+            Some(source) => Some(source.source_approval_key(self.registry_name())),
+            None => (self.named_registry().is_some()
+                && aube_util::engine_context().approves_builds_by_registry())
+            .then(|| self.registry_key()),
+        }
+    }
+
+    /// What an install calls this package's build where it reports or records one.
+    pub fn build_key(&self) -> String {
+        self.source_approval_key()
+            .unwrap_or_else(|| self.spec_key())
     }
 
     /// The names a build rule can give this package. One from outside the
@@ -2052,6 +2068,7 @@ impl LockfileGraph {
         LockfileGraph {
             importers,
             packages,
+            registries_in_keys: self.registries_in_keys,
             unlinked_members: self.unlinked_members.clone(),
             // Preserve the source graph's settings — filter is a
             // structural operation, not a resolution-mode reset.
@@ -2155,6 +2172,7 @@ impl LockfileGraph {
         Some(LockfileGraph {
             importers,
             packages,
+            registries_in_keys: self.registries_in_keys,
             unlinked_members: self.unlinked_members.clone(),
             settings: self.settings.clone(),
             overrides: self.overrides.clone(),
@@ -2194,6 +2212,7 @@ impl LockfileGraph {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
+            registries_in_keys: self.registries_in_keys,
             ..Default::default()
         }
     }
@@ -2216,6 +2235,7 @@ impl LockfileGraph {
         keep(&mut self.patched_dependencies, &other.patched_dependencies);
         let hashes = &mut self.patched_dependency_hashes;
         keep(hashes, &other.patched_dependency_hashes);
+        self.registries_in_keys |= other.registries_in_keys;
     }
 
     /// Move everything recorded for the importer `from` to the key `to`.
@@ -2332,7 +2352,7 @@ impl LockfileGraph {
         // the same prior entry.
         let prior_index = build_canonical_map(prior);
         for pkg in self.packages.values_mut() {
-            let key = pkg.spec_key();
+            let key = pkg.source_key();
             let Some(prior_pkg) = prior_index.get(&key) else {
                 continue;
             };
@@ -2373,6 +2393,7 @@ impl LockfileGraph {
         }
         self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
         self.bun_lockfile_version = self.bun_lockfile_version.or(prior.bun_lockfile_version);
+        self.registries_in_keys |= prior.registries_in_keys;
         // `patched_dependencies` (+ its hash sidecar) is deliberately
         // NOT carried forward: the patch config in the manifest /
         // workspace yaml is authoritative, and the CLI's

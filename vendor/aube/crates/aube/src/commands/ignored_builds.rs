@@ -110,8 +110,8 @@ fn run_global() -> miette::Result<()> {
 /// `version` is the resolved version from the lockfile. `approval_key` is
 /// the `allowBuilds` entry that authorizes the build: the bare package
 /// name for registry packages, but the source key (`name@file:…`,
-/// `name@<git-url>#<sha>`, …) for source-backed packages, which a bare
-/// name must never approve. `suspicions` is the result of running the
+/// `name@<git-url>#<sha>`, …) for the ones a bare name must never approve
+/// ([`aube_lockfile::LockedPackage::source_approval_key`]). `suspicions` is the result of running the
 /// content-sniff against the stored manifest's lifecycle script bodies —
 /// empty when the scripts look clean, populated when one or more
 /// dangerous-shape heuristics fired. Used by the `approve-builds` picker
@@ -120,11 +120,7 @@ fn run_global() -> miette::Result<()> {
 ///
 /// Field order matters: derived `Ord` compares by declaration
 /// order, so `(name, version)` orders identically to the prior
-/// manual impl. `collect_ignored` already deduplicates on
-/// `(name, version)`, so the tiebreak fields are unreachable
-/// in practice — keeping the derived shape avoids the
-/// `Eq`/`Ord` inconsistency that an explicit Ord-on-prefix impl
-/// would introduce.
+/// manual impl.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct IgnoredEntry {
     pub name: String,
@@ -143,8 +139,8 @@ pub(super) struct IgnoredEntry {
 
 impl IgnoredEntry {
     /// Whether this entry must be approved by its source key rather than
-    /// its bare name — true for `file:`/tarball/git/… packages, where
-    /// `approval_key` carries the source identity instead of the name.
+    /// its bare name, so that `approval_key` carries the source identity
+    /// instead of the name.
     pub(super) fn is_source_backed(&self) -> bool {
         self.approval_key != self.name
     }
@@ -256,11 +252,10 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         super::install::complete_commits(named, &mut graph);
     }
 
-    // `registry_name@version`, or a source-backed package's approval key →
-    // the `out` index that reported it, or `None` when it was examined and
-    // deliberately skipped. Both states must be remembered: a later package
-    // sharing the key has already been decided for, and a collapsed one still
-    // contributes its own graph node to `graph_names`.
+    // A build → the `out` index that reported it, or `None` when it was
+    // examined and deliberately skipped. Both states must be remembered: a
+    // later package sharing the build has already been decided for, and a
+    // collapsed one still contributes its own graph node to `graph_names`.
     let mut seen: BTreeMap<String, Option<usize>> = BTreeMap::new();
     let mut out: Vec<IgnoredEntry> = Vec::new();
 
@@ -281,9 +276,7 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // collapses an alias and the real package into the one build they are.
         let report_name = pkg.registry_name();
         let source_key = pkg.source_approval_key();
-        let key = source_key
-            .clone()
-            .unwrap_or_else(|| format!("{report_name}@{}", pkg.version));
+        let key = source_key.clone().unwrap_or_else(|| pkg.registry_key());
         if let Some(slot) = seen.get(&key) {
             // Already decided. If it produced an entry, this package is a
             // second graph node behind the same build (two aliases of one
@@ -308,16 +301,16 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // git clone without pnpm's `git+`.
         let recorded =
             |key: &str| recorded_source_builds.contains(&*aube_scripts::normalize_source_key(key));
-        let (approval_key, suspicions) = match source_key {
-            Some(source_key) if recorded(&source_key) => (source_key, Vec::new()),
-            Some(_) => {
+        let (approval_key, suspicions) = match (&pkg.local_source, source_key) {
+            (Some(_), Some(source_key)) if recorded(&source_key) => (source_key, Vec::new()),
+            (Some(_), _) => {
                 seen.insert(key, None);
                 continue;
             }
-            None => {
+            (None, source_key) => {
                 let read_key = pkg.integrity.as_deref().or_else(|| {
                     no_integrity_index
-                        .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
+                        .get(&pkg.registry_key())
                         .map(String::as_str)
                 });
                 let Some(suspicions) =
@@ -326,7 +319,8 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
                     seen.insert(key, None);
                     continue;
                 };
-                (report_name.to_string(), suspicions)
+                let approval_key = source_key.unwrap_or_else(|| report_name.to_string());
+                (approval_key, suspicions)
             }
         };
         seen.insert(key, Some(out.len()));
