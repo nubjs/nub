@@ -3,6 +3,8 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
+pub use driver::{is_registry_alias, parse_named_registry_spec};
+
 use crate::local_source::is_non_registry_specifier;
 use crate::semver_util::version_satisfies;
 use crate::{
@@ -126,6 +128,7 @@ impl Resolver {
             && !aube_util::pkg::is_npm_spec(range)
             && !aube_util::pkg::is_jsr_spec(range)
             && !is_non_registry_specifier(range)
+            && parse_named_registry_spec(range, name, &self.named_registries).is_none()
             && !self.overrides.contains_key(name)
             && !workspace_hit
     }
@@ -247,6 +250,7 @@ impl Resolver {
         let canonical = LockfileGraph {
             importers,
             packages: resolved,
+            unlinked_members: Default::default(),
             settings: aube_lockfile::LockfileSettings {
                 auto_install_peers: self.auto_install_peers,
                 exclude_links_from_lockfile: self.exclude_links_from_lockfile,
@@ -356,10 +360,15 @@ impl Resolver {
         // standalone aube (empty map) is byte-identical.
         if !self.named_registries.is_empty() {
             for pkg in contextualized.packages.values_mut() {
+                let name = pkg.registry_name();
+                // A named registry can hand out the configured one's addresses, so
+                // its own packages always keep theirs: one without is taken for
+                // the configured registry's (`misplaced_packages`).
                 if pkg.local_source.is_none()
-                    && self
-                        .client
-                        .is_pinned_elsewhere(pkg.registry_name(), pkg.tarball_url.as_deref())
+                    && (self.client.has_named_route(name)
+                        || self
+                            .client
+                            .is_pinned_elsewhere(name, pkg.tarball_url.as_deref()))
                 {
                     pkg.force_tarball_url = true;
                 }

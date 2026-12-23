@@ -542,7 +542,7 @@ async fn run_inner(
     // scoping the guard to whole-project `--latest` left two of the three
     // latest-targeting paths unprotected.
     let preserve_pin: BTreeSet<String> = if (latest || !explicit_specs.is_empty()) && !rich_picker {
-        let client = std::sync::Arc::new(super::make_client(&cwd));
+        let client = std::sync::Arc::new(client_for(&cwd, &all_specifiers));
         // The release-age window is checked against per-version publish times,
         // which the abbreviated packument does not carry — so a project with a
         // window in effect needs the full document here, exactly as `outdated`
@@ -1556,7 +1556,7 @@ async fn pick_update_interactively(
         }));
     }
 
-    let client = std::sync::Arc::new(super::make_client(cwd));
+    let client = std::sync::Arc::new(client_for(cwd, specifiers));
     let (minimum_release_age, registry_supports_time) = super::with_settings_ctx(cwd, |ctx| {
         (
             super::install::resolve_minimum_release_age(ctx, None),
@@ -1701,15 +1701,24 @@ async fn pick_update_interactively(
     }))
 }
 
+fn client_for(
+    cwd: &std::path::Path,
+    specifiers: &BTreeMap<String, String>,
+) -> aube_registry::client::RegistryClient {
+    let specs = specifiers.iter();
+    super::make_client_for(cwd, specs.map(|(key, spec)| (key.as_str(), spec.as_str())))
+}
+
 /// Concurrently fetch (cache-aware) packuments for the picker rows. A
 /// per-package fetch failure drops that package from the picker with a
 /// warning rather than failing the whole command.
 async fn fetch_packuments(
     registry_keys: &[&String],
+    specifiers: &BTreeMap<String, String>,
     real_names: &BTreeMap<String, String>,
     cwd: &std::path::Path,
 ) -> miette::Result<HashMap<String, aube_registry::Packument>> {
-    let client = std::sync::Arc::new(super::make_client(cwd));
+    let client = std::sync::Arc::new(client_for(cwd, specifiers));
     let cache_dir = super::packument_cache_dir();
     // A release-age window is checked against per-version publish times, which
     // the abbreviated packument does not carry. Callers that gate a pick off
@@ -1825,7 +1834,7 @@ async fn pick_update_rich(
         return Ok(RichPick::NothingOutdated);
     }
 
-    let packuments = fetch_packuments(&registry_keys, real_names, cwd).await?;
+    let packuments = fetch_packuments(&registry_keys, specifiers, real_names, cwd).await?;
     let gate = super::outdated::age_gate_for(cwd);
     let mut rows = Vec::new();
     let mut warned = std::collections::HashSet::new();
