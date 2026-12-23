@@ -146,7 +146,7 @@ pub(crate) use manifest_io::{
     write_manifest_dep_sections,
 };
 pub(crate) use package_spec::{
-    encode_package_name, policy_version_info, record_age_gated_update, resolve_version,
+    encode_package_name, fetch_version, policy_version_info, record_age_gated_update,
     split_name_spec, wanted_version, warn_age_gated_updates,
 };
 pub(crate) use project_lock::take_install_project_lock;

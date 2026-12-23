@@ -8,13 +8,14 @@
 // advisories are only in one, and most are in both under two names. The crates come from
 // `cargo tree`, not from the lockfiles, because cargo also locks crates that no feature
 // combination compiles (quinn, behind reqwest's `quinn?/…` weak feature). Nothing is compiled.
+// A crate copied into vendor/ counts as the one it was copied from, at the version it still names.
 // The npm packages are the ones the build vendors into the runtime, at nub.lock's versions.
 //
 // An advisory Nub isn't affected by goes in advisories-acknowledged.json with the reason. Any of
 // its names will do, and the entry covers that advisory alone.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, realpathSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { vendoredRuntimePackages } from "./vendored-runtime.mts";
 
@@ -35,9 +36,10 @@ const KNOWN = [
 
 const TREE = "tree --locked --workspace --all-features --target all --edges normal,build,dev --prefix none --format {p}".split(" ");
 
-/** The registry crates in `cargo tree` output, as "name version". A path dependency prints its directory too. */
-export function registryCrates(tree: string): string[] {
-  return [...new Set([...tree.matchAll(/^(\S+) v(\S+)(?: \(proc-macro\))?(?: \(\*\))?$/gm)].map((m) => `${m[1]} ${m[2]}`))];
+/** The crates in `cargo tree` output, as "name version", without Nub's own: the ones it prints with a path in `own`. */
+export function upstreamCrates(tree: string, own: string): string[] {
+  const theirs = tree.split("\n").filter((line) => line && !line.includes(` (${own}${sep}`));
+  return [...new Set(theirs.map((line) => line.replace(/^(\S+) v(\S+).*$/, "$1 $2")))];
 }
 
 /** The versions nub.lock has of these packages. A name it doesn't have is an error. */
@@ -68,19 +70,19 @@ export function findings(matches: { pkg: Package; vulns: Vuln[] }[]): Finding[] 
   return found;
 }
 
+/** The advisories under the package they are about, with exactly the versions and lockfiles they apply to. */
 export function report(open: Finding[]): string {
-  const byName = Map.groupBy(open, (f) => f.packages[0].name);
-  return [...byName].map(([name, group]) => {
-    const packages = [...new Set(group.flatMap((f) => f.packages))];
-    return [
-      `${name} ${packages.map((p) => `${p.version} (${p.lockfiles.join(", ")})`).join(", ")}`,
-      ...group.flatMap(({ ids, summary, fixed }) => [
-        `  ${summary}`,
-        `    ${fixed.length ? `fixed in ${fixed.join(", ")}` : "no fixed version"}, https://osv.dev/vulnerability/${ids[0]}`,
-      ]),
-      "",
-    ].join("\n");
-  }).join("\n");
+  const affected = ({ packages }: Finding) =>
+    `${packages[0].name} ${packages.map((p) => `${p.version} (${p.lockfiles.join(", ")})`).join(", ")}`;
+  const groups = [...Map.groupBy(open, affected)].sort(([a], [b]) => a.localeCompare(b));
+  return groups.map(([heading, group]) => [
+    heading,
+    ...group.flatMap(({ ids, summary, fixed }) => [
+      `  ${summary}`,
+      `    ${fixed.length ? `fixed in ${fixed.join(", ")}` : "no fixed version"}, https://osv.dev/vulnerability/${ids[0]}`,
+    ]),
+    "",
+  ].join("\n")).join("\n");
 }
 
 function shippedPackages(): Package[] {
@@ -88,7 +90,7 @@ function shippedPackages(): Package[] {
   const lockfiles = execFileSync("git", ["ls-files", "Cargo.lock", "*/Cargo.lock"], { encoding: "utf8" }).trim().split("\n");
   for (const lockfile of lockfiles) {
     const tree = execFileSync("cargo", TREE, { cwd: dirname(lockfile), encoding: "utf8", maxBuffer: 1 << 28, stdio: "pipe" });
-    for (const key of registryCrates(tree)) {
+    for (const key of upstreamCrates(tree, resolve("crates"))) {
       const [name, version] = key.split(" ");
       if (!crates.has(key)) crates.set(key, { ecosystem: "crates.io", name, version, lockfiles: [] });
       crates.get(key)!.lockfiles.push(lockfile);
