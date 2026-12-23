@@ -4317,23 +4317,41 @@ fn resolve_bare_preload(resolver: &oxc_resolver::Resolver, spec: &str) -> String
 ///   rule. The generic `.npmrc` surface should not override nub's own config.
 ///
 /// The env form is npm's own `npm_config_node_options` and takes precedence over
-/// the file, matching npm's config precedence. Skipped in compat mode by the caller,
+/// the files, matching npm's config precedence. Skipped in compat mode by the caller,
 /// consistent with nub.jsonc `nodeOptions` being skipped there.
-fn npmrc_script_node_options(project_root: &Path) -> Vec<String> {
-    env::var("NPM_CONFIG_NODE_OPTIONS")
-        .or_else(|_| env::var("npm_config_node_options"))
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> Vec<String> {
+    npm_config_env("node_options")
+        .or_else(|| pnpm_workspace_text(project, "nodeOptions"))
         .or_else(|| {
             crate::pm_engine::unsupported_config::npmrc_scalar_value(
-                project_root,
+                &project.root,
                 "node-options",
                 true,
             )
             .filter(|value| !value.trim().is_empty())
+            .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
         })
         .map(|value| nub_core::node::spawn::split_node_options(&value))
         .unwrap_or_default()
+}
+
+/// npm's environment form of a setting, which outranks every file.
+fn npm_config_env(key: &str) -> Option<String> {
+    env::var(format!("NPM_CONFIG_{}", key.to_ascii_uppercase()))
+        .or_else(|_| env::var(format!("npm_config_{key}")))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// What a pnpm project's `pnpm-workspace.yaml` says for a script run, which
+/// outranks `.npmrc` in every pnpm major and is the only file from pnpm 11 on.
+fn pnpm_workspace_text(
+    project: &nub_core::workspace::detect::Project,
+    key: &str,
+) -> Option<String> {
+    let value = crate::pm_engine::unsupported_config::pnpm_workspace_setting(&project.root, key)?;
+    let text = value.as_str()?;
+    (!text.trim().is_empty()).then(|| text.to_string())
 }
 
 /// The tsconfig warnings this process already wrote, ready to hand to the child.
@@ -5608,6 +5626,29 @@ fn run_workspace_target(
 
     let members = read_members(selection.projects(), &chunks, ws_root)?;
 
+    if let WorkspaceTarget::Script(script, _) = &target
+        && aube::commands::required_scripts(ws_root)
+            .iter()
+            .any(|required| required == script)
+    {
+        let missing: Vec<String> = chunks
+            .iter()
+            .flatten()
+            .map(|idx| &members[idx])
+            .filter(|m| m.manifest["scripts"][*script].is_null())
+            .map(|m| match m.name.as_str() {
+                "" => m.dir.display().to_string(),
+                name => name.to_string(),
+            })
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "Missing script \"{script}\" in packages: {}",
+                missing.join(", ")
+            );
+        }
+    }
+
     // After the zero-match return and `--resume-from`: a run of nothing leaves a
     // stale tree alone, as pnpm's does, where the freshness gate could reinstall
     // it. The members walked are the ones that will execute — a member without
@@ -6274,7 +6315,7 @@ fn build_script_command(
     } else {
         // npmrc first so nub.jsonc `nodeOptions` wins a conflicting flag under
         // Node's last-wins rule. See npmrc_script_node_options.
-        let mut options = npmrc_script_node_options(&project.root);
+        let mut options = npmrc_script_node_options(project);
         runtime.content_mapper_anchor = Some(project.root.clone());
         // The shell line is not the program: each `node` in it re-enters through the
         // shim and answers for its own entry.
@@ -6307,8 +6348,10 @@ fn build_script_command(
         &ua_product,
     );
 
-    // Shell precedence: an explicit `--script-shell <path>` flag wins, then a
-    // `.npmrc` `script-shell=` setting, then the platform default. The default is
+    // Shell precedence: an explicit `--script-shell <path>` flag wins, then
+    // `npm_config_script_shell`, then `scriptShell` in a pnpm project's workspace
+    // yaml, then a `.npmrc` `script-shell=` setting where the package manager
+    // reads one, then the platform default. The default is
     // the system `/bin/sh` on Unix and, on Windows, a bundled busybox-w32 POSIX
     // `sh` resolved next to nub.exe — a real spawnable child process, so one POSIX
     // script body runs identically on macOS/Linux/Windows and a future OS sandbox
@@ -6320,7 +6363,12 @@ fn build_script_command(
     // behaves identically whether `nub run` or a `postinstall` runs it.
     let custom_shell = script_shell_override
         .map(str::to_string)
-        .or_else(|| nub_core::workspace::scripts::script_shell(&project.root));
+        .or_else(|| npm_config_env("script_shell"))
+        .or_else(|| pnpm_workspace_text(project, "scriptShell"))
+        .or_else(|| {
+            nub_core::workspace::scripts::script_shell(&project.root)
+                .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
+        });
     let (shell, shell_args): (String, Vec<&str>) = match custom_shell {
         Some(ref s) => (s.clone(), vec!["-c"]),
         None if cfg!(windows) => (resolve_bundled_busybox()?, BUSYBOX_SH_ARGS.to_vec()),
@@ -6554,8 +6602,11 @@ fn build_script_command(
     // script reading `$npm_config_registry` (publish wrappers, custom fetch
     // tooling) saw `undefined` under nub but a real URL under npm/pnpm. Read
     // the resolved registry from the project's `.npmrc`/config chain — the same
-    // `NpmConfig` the engine resolves installs against — and export it. Set
-    // before the `npm_env` loop so a user-set value still wins.
+    // `NpmConfig` the engine resolves installs against, under the same config
+    // policy: without one the loader reads as pnpm does, and an npm project
+    // would export the registry of a leftover `pnpm-workspace.yaml`. Set before
+    // the `npm_env` loop so a user-set value still wins.
+    crate::pm_engine::ensure_engine_config_policy();
     let registry = aube_registry::config::NpmConfig::load(&project.root)
         .registry_for("")
         .to_string();

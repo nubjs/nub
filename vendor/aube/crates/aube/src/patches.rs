@@ -360,7 +360,8 @@ pub fn upsert_patched_dependency(cwd: &Path, key: &str, rel_patch_path: &str) ->
             return Ok(cwd.join("package.json"));
         }
         Some(aube_lockfile::LockfileKind::Pnpm)
-            if aube_manifest::workspace::workspace_yaml_existing(cwd).is_none() =>
+            if aube_manifest::workspace::config_write_target(cwd)
+                == ConfigWriteTarget::PackageJson =>
         {
             // Standalone aube (reads pnpm config): nest under `pnpm` so real
             // pnpm accepts the lockfile. An embedder that ignores pnpm config:

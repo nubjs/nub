@@ -48,13 +48,10 @@ impl LifecycleScripts {
     }
 
     /// For a command that runs hooks outside the install pipeline, given its
-    /// `--ignore-scripts`. `.npmrc` is layered from the workspace root down to
-    /// `cwd`; the workspace file sits at the root alone.
+    /// `--ignore-scripts`.
     pub(crate) fn for_cwd(cwd: &Path, flag: Option<bool>) -> Self {
-        let root = crate::dirs::find_workspace_root(cwd);
         let files = FileSources::load(cwd);
-        let raw_workspace =
-            aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(cwd)).unwrap_or_default();
+        let raw_workspace = super::workspace_yaml_settings(cwd);
         let cli: Vec<_> = ignore_scripts_flag(flag).into_iter().collect();
         Self::resolve(&files.ctx(&raw_workspace, aube_settings::values::process_env(), &cli))
             .inside_project_script(super::project_lock::inside_project_script(cwd))
@@ -202,7 +199,8 @@ pub(crate) fn configure_script_settings_for_cwd(
     command: Option<&str>,
 ) -> miette::Result<()> {
     let files = FileSources::load(cwd);
-    let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
+    let root = crate::dirs::find_workspace_yaml_root(cwd);
+    let (_, raw_workspace) = aube_manifest::workspace::load_both(root.as_deref().unwrap_or(cwd))
         .into_diagnostic()
         .wrap_err("failed to load workspace config")?;
     let env_snapshot = aube_settings::values::capture_env();

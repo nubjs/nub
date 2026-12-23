@@ -443,6 +443,11 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "neverBuiltDependencies")]
     pub never_built_dependencies: Vec<String>,
 
+    /// The builds the user turned down in pnpm 10's `approve-builds`. An
+    /// approval anywhere outranks an entry here.
+    #[serde(default, rename = "ignoredBuiltDependencies")]
+    pub ignored_built_dependencies: Vec<String>,
+
     /// Maximum number of dep lifecycle scripts running in parallel
     /// during the post-link `allowBuilds` phase. Defaults to 5 when
     /// unset. Mirrors pnpm's `childConcurrency` setting.
@@ -876,8 +881,29 @@ pub fn load_raw(project_dir: &Path) -> Result<BTreeMap<String, yaml_serde::Value
         if content.trim().is_empty() {
             return Ok(BTreeMap::new());
         }
-        crate::parse_yaml(&path, content)
+        let mut raw = crate::parse_yaml(&path, content)?;
+        resolve_script_shell(&mut raw, project_dir);
+        Ok(raw)
     })
+}
+
+fn resolve_script_shell(raw: &mut BTreeMap<String, yaml_serde::Value>, dir: &Path) {
+    if let Some(yaml_serde::Value::String(shell)) = raw.get_mut("scriptShell") {
+        *shell = script_shell_in(dir, shell);
+    }
+}
+
+/// The `scriptShell` a workspace yaml in `dir` names. A path starts at `dir`, as
+/// in pnpm 11 and 12, for scripts run in every member and dependency; a bare
+/// name is a command for `PATH`. pnpm 10 joins nothing, so there a path works
+/// only for a script of the root's own.
+pub fn script_shell_in(dir: &Path, shell: &str) -> String {
+    if Path::new(shell).has_root() || !shell.contains(['/', '\\']) {
+        return shell.to_string();
+    }
+    aube_util::path::normalize_lexical(&dir.join(shell))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// One top-level key of the workspace yaml, `None` when it is absent or null.
@@ -920,8 +946,9 @@ pub fn load_both(
     let value: yaml_serde::Value = crate::parse_yaml(&path, content.clone())?;
     let typed: WorkspaceConfig = yaml_serde::from_value(value.clone())
         .map_err(|e| crate::Error::parse_yaml_err(&path, content.clone(), &e))?;
-    let raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
+    let mut raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
         .map_err(|e| crate::Error::parse_yaml_err(&path, content, &e))?;
+    resolve_script_shell(&mut raw, project_dir);
     RAW_CACHE.insert(project_dir, now, raw.clone());
     Ok((typed, raw))
 }
@@ -987,13 +1014,19 @@ pub enum ConfigWriteTarget {
     WorkspaceYaml(PathBuf),
 }
 
+fn manifest_settings_are_read() -> bool {
+    let ctx = aube_util::engine_context();
+    !ctx.read_branded_pnpm_config || ctx.read_pnpm_manifest_settings
+}
+
 /// Pick which file a workspace-level config write should mutate. Pure
 /// file-existence rule: when the workspace yaml exists, write there
 /// (the pnpm v10+ canonical home, where YAML comments can document
 /// each entry); otherwise write to `package.json`. We deliberately do
 /// not introspect contents — a project with a workspace yaml gets all
 /// its workspace-level config there even when prior entries lived in
-/// `package.json`.
+/// `package.json`. Under a pnpm that reads no settings from `package.json` the
+/// workspace yaml is the only home, and the write creates it, as that pnpm does.
 ///
 /// Used by every aube command that mutates a setting which can live in
 /// either file (`aube patch-commit`, `aube patch-remove`,
@@ -1001,6 +1034,9 @@ pub enum ConfigWriteTarget {
 pub fn config_write_target(project_dir: &Path) -> ConfigWriteTarget {
     match workspace_yaml_existing(project_dir) {
         Some(path) => ConfigWriteTarget::WorkspaceYaml(path),
+        None if !manifest_settings_are_read() => {
+            ConfigWriteTarget::WorkspaceYaml(workspace_yaml_target(project_dir))
+        }
         None => ConfigWriteTarget::PackageJson,
     }
 }

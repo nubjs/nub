@@ -426,6 +426,38 @@ fn ran(root: &Path, args: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// `requiredScripts` guards the recursive run of a script it lists, among the
+/// projects selected. An install doesn't look at it.
+#[test]
+fn a_required_script_must_be_in_every_selected_project() {
+    let root = members_workspace(
+        "required",
+        "",
+        &[("packages/a", ""), ("packages/b", ""), ("packages/c", "")],
+    );
+    write(
+        &root.join("pnpm-workspace.yaml"),
+        "packages: ['packages/*']\nrequiredScripts: [who]\n",
+    );
+    write(
+        &root.join("packages/b/package.json"),
+        r#"{"name":"b","version":"1.0.0","scripts":{"other":"echo RAN:b"}}"#,
+    );
+
+    let (stdout, stderr, code) = run_nub(&root, &["install"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let (stdout, stderr, code) = run_nub(&root, &["run", "-r", "who"]);
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("Missing script \"who\" in packages: b"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("RAN:"), "{stdout}");
+    let (stdout, _, code) = run_nub(&root, &["run", "-r", "other"]);
+    assert_eq!(code, 0, "a script that isn't listed: {stdout}");
+    assert_eq!(ran(&root, &["--filter", "a"]), ["a"]);
+}
+
 #[test]
 fn a_recursive_run_takes_projects_in_dependency_order() {
     let root = members_workspace(

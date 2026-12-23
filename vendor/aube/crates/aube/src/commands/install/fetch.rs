@@ -677,9 +677,7 @@ pub(in crate::commands) async fn fetch_packages(
     // path share the same hardcoded fallback behavior when no
     // setting is configured.
     let files = crate::commands::FileSources::load(&cwd);
-    let raw_workspace = aube_manifest::workspace::load_both(&cwd)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
+    let raw_workspace = crate::commands::workspace_yaml_settings(&cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let network_concurrency = resolve_network_concurrency(&ctx);

@@ -26,7 +26,7 @@ mod yaml_render;
 
 pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
-    config_write_target, load_both, load_key, load_raw, workspace_yaml_existing,
+    config_write_target, load_both, load_key, load_raw, script_shell_in, workspace_yaml_existing,
     workspace_yaml_names, workspace_yaml_target,
 };
 pub use edits::{
@@ -53,6 +53,15 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
             workspace_yaml_existing(dir).is_some()
                 || (manifest.is_file() && package_json_has_workspaces(&manifest))
         })
+        .map(Path::to_path_buf)
+}
+
+/// The nearest ancestor of `start`, or `start` itself, that holds a workspace
+/// yaml. Unlike [`find_workspace_root`], this ignores `package.json#workspaces`:
+/// it is for callers that want what the file says.
+pub fn find_workspace_yaml_root(start: &Path) -> Option<PathBuf> {
+    aube_util::path::project_ancestors(start)
+        .find(|dir| workspace_yaml_existing(dir).is_some())
         .map(Path::to_path_buf)
 }
 

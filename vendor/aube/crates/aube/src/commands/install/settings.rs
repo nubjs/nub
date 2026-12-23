@@ -1,6 +1,6 @@
 use super::version_from_dep_path;
 use aube_util::overrides::OverrideMap;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::miette;
 use std::collections::BTreeMap;
 
 /// Whether an install writing `kind` links a `file:` directory as npm does,
@@ -800,9 +800,7 @@ pub(crate) async fn finalize_lockfile_graph(
     pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let files = crate::commands::FileSources::load(cwd);
-    let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config for lockfile finalization")?;
+    let raw_workspace = crate::commands::workspace_yaml_settings(cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);

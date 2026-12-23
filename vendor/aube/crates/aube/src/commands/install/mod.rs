@@ -66,10 +66,7 @@ pub(crate) use lifecycle::{
     BuildCandidates, JailBuildPolicy, build_policy_from_manifest_sources,
     run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
-use lifecycle::{
-    resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script,
-    validate_required_scripts,
-};
+use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
 pub use resolve::backfill_imported_graph;
 pub use workspace::{
     fold_project_lockfile, import_destinations, projects_missing_from,
@@ -981,9 +978,6 @@ async fn run_inner(
     // instead of being silently skipped.
     let strict_dep_builds_setting = aube_settings::resolved::strict_dep_builds(&settings_ctx)
         || aube_settings::resolved::paranoid(&settings_ctx);
-    let required_scripts =
-        aube_settings::resolved::required_scripts(&settings_ctx).unwrap_or_default();
-    validate_required_scripts(&cwd, &manifest, &required_scripts)?;
     warn_accepted_noop_install_settings(&settings_ctx);
     // `dlxCacheMaxAge` has no consumer yet (aube `dlx` uses a
     // tempdir per invocation) but resolving it here keeps the value

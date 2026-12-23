@@ -72,8 +72,7 @@ fn read_manifest(dir: &std::path::Path) -> serde_json::Value {
 /// mid-body from leaking a surface into whatever runs next.
 struct SurfaceGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
-    branded_pnpm: bool,
-    manifest_root: bool,
+    before: std::sync::Arc<aube_util::EngineContext>,
 }
 
 impl SurfaceGuard {
@@ -83,22 +82,16 @@ impl SurfaceGuard {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let ctx = aube_util::engine_context();
         Self {
             _lock: lock,
-            branded_pnpm: ctx.read_branded_pnpm_config,
-            manifest_root: ctx.read_manifest_root_config,
+            before: aube_util::engine_context(),
         }
     }
 }
 
 impl Drop for SurfaceGuard {
     fn drop(&mut self) {
-        let (branded_pnpm, manifest_root) = (self.branded_pnpm, self.manifest_root);
-        aube_util::update_engine_context(|ctx| {
-            ctx.read_branded_pnpm_config = branded_pnpm;
-            ctx.read_manifest_root_config = manifest_root;
-        });
+        aube_util::set_engine_context(self.before.clone());
     }
 }
 
@@ -375,6 +368,43 @@ fn set_allow_builds_writes_pnpm_allow_builds_map_for_denial_no_yaml() {
         ),
         "read side must see the denial on the pnpm-compat surface"
     );
+}
+
+/// pnpm 11 and later read no settings from `package.json`, so an approval
+/// creates the workspace yaml. Which builds an older version approved or turned
+/// down in `package.json` still counts, and nothing else there does.
+#[test]
+fn a_pnpm_that_ignores_package_json_gets_the_workspace_yaml() {
+    let _surface = SurfaceGuard::acquire();
+    aube_util::set_embedder(&ROOT_TOOL);
+    aube_util::update_engine_context(|ctx| {
+        ctx.read_branded_pnpm_config = true;
+        ctx.read_manifest_root_config = false;
+        ctx.read_pnpm_manifest_settings = false;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package.json");
+    let manifest = r#"{
+        "name": "x",
+        "pnpm": {
+            "onlyBuiltDependencies": ["old"],
+            "neverBuiltDependencies": ["refused"],
+            "patchedDependencies": {"a@1.0.0": "patches/a.patch"}
+        }
+    }"#;
+    std::fs::write(&path, manifest).unwrap();
+
+    let written = set_allow_builds(tmp.path(), &["core-js".to_string()], true).unwrap();
+    assert_eq!(written, tmp.path().join("pnpm-workspace.yaml"));
+    let yaml = std::fs::read_to_string(&written).unwrap();
+    assert!(yaml.contains("core-js: true"), "{yaml}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), manifest);
+
+    let parsed = PackageJson::parse(&path, manifest.to_string()).unwrap();
+    assert_eq!(parsed.pnpm_only_built_dependencies(), ["old"]);
+    assert_eq!(parsed.pnpm_never_built_dependencies(), ["refused"]);
+    assert!(parsed.pnpm_patched_dependencies().is_empty());
 }
 
 /// `approve-builds` HEALS on the NonPnpmCompat (npm/bun/yarn incumbent)
