@@ -1863,17 +1863,21 @@ fn run_node_executable_command(
         stderr: stderr.trim().to_string(),
     };
 
-    let mut shell = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut shell = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.arg("/C");
+        // `cmd` reads the line as it is written. `/s` takes off the outer quotes only.
+        c.raw_arg(format!("/s /c \"{command}\""));
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut shell = {
         let mut c = Command::new("sh");
-        c.arg("-c");
+        c.arg("-c").arg(command);
         c
     };
     let output = shell
-        .arg(command)
         .current_dir(&setting.cwd)
         .env("PATH", node_executable_command_path())
         .output()

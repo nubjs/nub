@@ -146,6 +146,18 @@ fn a_script_and_a_lifecycle_script_have_a_temp_dir() {
     }
 }
 
+/// An installed program that writes its arguments to `seen.txt`.
+fn tool(dir: &Path) {
+    let bin = dir.join("node_modules").join(".bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("tool.cmd"), "@node \"%~dp0tool.cjs\" %*\r\n").unwrap();
+    std::fs::write(
+        bin.join("tool.cjs"),
+        "require('fs').writeFileSync('seen.txt', JSON.stringify(process.argv.slice(2)));",
+    )
+    .unwrap();
+}
+
 /// The program is in the project's `node_modules/.bin`, so its folder reaches it through
 /// `PATH`, and its argument through the shell.
 #[test]
@@ -160,22 +172,43 @@ fn a_script_keeps_names_the_system_code_page_lacks() {
     };
     let nub = nub_with_shells("unicode", shells);
     let dir = fixture("\u{17e}lu\u{165} \u{4f60}\u{597d}", "tool \u{4f60}\u{597d}");
-    let bin = dir.join("node_modules").join(".bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("tool.cmd"), "@node \"%~dp0tool.cjs\" %*\r\n").unwrap();
-    std::fs::write(
-        bin.join("tool.cjs"),
-        "require('fs').writeFileSync('seen.txt', process.argv[2]);",
-    )
-    .unwrap();
+    tool(&dir);
 
     let mut command = Command::new(nub);
     command.env_remove("__NUB_BUSYBOX_EXE");
     run(command, &dir, &["run", "probe"]);
     assert_eq!(
         std::fs::read_to_string(dir.join("seen.txt")).unwrap(),
-        "\u{4f60}\u{597d}"
+        "[\"\u{4f60}\u{597d}\"]"
     );
+}
+
+/// `cmd` reads its command line with rules of its own, and a `.cmd` program hands its
+/// arguments to `cmd` a second time. The `'` tells the shells apart: only `sh` drops it.
+#[test]
+fn a_script_and_a_lifecycle_script_run_in_cmd_when_it_is_the_script_shell() {
+    let dir = fixture("cmd", r#"tool \"%OS% b\" 'x'"#);
+    tool(&dir);
+    std::fs::write(
+        dir.join(".npmrc"),
+        "registry=http://127.0.0.1:1/\nscript-shell=cmd\n",
+    )
+    .unwrap();
+    for (args, seen) in [
+        (&["install"][..], r#"["Windows_NT b","'x'"]"#),
+        (
+            &["run", "probe", "c&d", "%OS%"],
+            r#"["Windows_NT b","'x'","c&d","%OS%"]"#,
+        ),
+    ] {
+        nub(&dir, args);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("seen.txt")).unwrap(),
+            seen,
+            "nub {args:?}"
+        );
+        std::fs::remove_file(dir.join("seen.txt")).unwrap();
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

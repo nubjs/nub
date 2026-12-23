@@ -126,10 +126,10 @@ fn dep_build_policy_hash(
     hasher.update(engine.as_bytes());
     // The shell the builds run under, for the engine's reason: output from
     // another shell can be wrong (`cmd.exe` exits 0 having written `${VAR}`
-    // literally), so a shell change must widen the scan. The platform default
-    // adds nothing, so a hash written before this existed still matches and an
-    // upgrade does not force a full rescan everywhere.
-    if shell_id != aube_scripts::PLATFORM_DEFAULT_SHELL_ID {
+    // literally), so a shell change must widen the scan. `sh` adds nothing on
+    // macOS and Linux, so a hash written before this existed still matches and
+    // an upgrade does not force a full rescan everywhere.
+    if shell_id != aube_scripts::UNKEYED_SHELL_ID {
         hasher.update(&(shell_id.len() as u64).to_le_bytes());
         hasher.update(shell_id.as_bytes());
     }
@@ -1041,7 +1041,7 @@ mod tests {
             super::super::default_trust::DefaultTrustFloor::disabled(),
         );
         let h = |v: Option<&str>| {
-            dep_build_policy_hash(&policy, &floor, v, aube_scripts::PLATFORM_DEFAULT_SHELL_ID)
+            dep_build_policy_hash(&policy, &floor, v, aube_scripts::UNKEYED_SHELL_ID)
         };
 
         assert_ne!(
@@ -1072,7 +1072,7 @@ mod tests {
         let h = |shell: &str| dep_build_policy_hash(&policy, &floor, Some("26.5.0"), shell);
         let other = if cfg!(windows) { "sh" } else { "bash" };
         assert_ne!(
-            h(aube_scripts::PLATFORM_DEFAULT_SHELL_ID),
+            h(aube_scripts::UNKEYED_SHELL_ID),
             h(other),
             "a lifecycle shell change must widen the lifecycle scan"
         );

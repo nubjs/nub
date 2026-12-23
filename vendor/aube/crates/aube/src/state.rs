@@ -3211,9 +3211,9 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // rather than from `ScriptSettings`, which the settings pass has not filled
     // in at the freshness check.
     //
-    // The PLATFORM DEFAULT contributes nothing, so every install written before
-    // this existed — all of which used that default — stays warm, and only a
-    // real shell change pays a slow install.
+    // `sh` contributes nothing on macOS and Linux, so every install written
+    // before this existed stays warm, and only a real shell change pays a slow
+    // install.
     let lifecycle_shell = aube_scripts::shell_id_for(
         aube_settings::resolved::script_shell(&ctx)
             .map(|s| s.trim().to_string())
@@ -3222,7 +3222,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
             .map(Path::new),
         aube_util::engine_context().default_script_shell.as_ref(),
     );
-    if lifecycle_shell != aube_scripts::PLATFORM_DEFAULT_SHELL_ID {
+    if lifecycle_shell != aube_scripts::UNKEYED_SHELL_ID {
         hasher.update(b"lifecycle_shell=");
         hasher.update(lifecycle_shell.as_bytes());
         hasher.update(b"\0");
@@ -3425,7 +3425,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // The rules `install::bin_linking` decides a shared bin name by. Bump when
     // they change what a `.bin` holds: an upgrade would otherwise keep the old
     // shims behind "already up to date" until something else moved this hash.
-    hasher.update(b"bin_rules=2\0");
+    hasher.update(b"bin_rules=3\0");
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 

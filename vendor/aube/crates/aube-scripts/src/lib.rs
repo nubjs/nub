@@ -517,56 +517,46 @@ mod path_entry_tests {
     }
 }
 
-/// How a script body is handed to its shell. Resolved from
-/// [`ScriptSettings`] by [`resolve_shell`], which is the single source of truth
-/// the spawn AND [`shell_quote_arg`] both read — quoting the body for one
-/// dialect and parsing it with another is a silent-wrong-command bug, so the
-/// two are derived from one place rather than each deciding by `cfg`.
-enum ShellInvocation {
-    /// `<program> <args…> <body>`, the body a single argv element. `args` is
-    /// `["-c"]` for a plain shell and `["sh", "-c"]` for a multi-call binary
-    /// that dispatches on an applet name (busybox).
-    Args {
-        program: PathBuf,
-        args: Vec<String>,
-        /// See [`aube_util::ScriptShell::busybox`].
-        busybox: bool,
-    },
-    /// `cmd.exe /d /s /c "<body>"`, built with `raw_arg` — see
-    /// [`spawn_shell`].
-    #[cfg(windows)]
-    CmdRaw,
-}
-
 /// Precedence: the user's explicit `script-shell` → an embedder's replacement
 /// default ([`ScriptSettings::default_shell`]) → aube's platform default.
-fn resolve_shell(settings: &ScriptSettings) -> ShellInvocation {
-    if let Some(shell) = settings.script_shell.as_deref() {
-        return ShellInvocation::Args {
-            program: shell.to_path_buf(),
-            args: vec!["-c".to_string()],
-            busybox: false,
-        };
+///
+/// The spawn and [`shell_quote_arg`] both read this: quoting the body for one
+/// dialect and parsing it with another is a silent wrong command.
+fn resolve_shell(settings: &ScriptSettings) -> aube_util::ScriptShell {
+    let program = match (&settings.script_shell, &settings.default_shell) {
+        (Some(shell), _) => shell.clone(),
+        (None, Some(shell)) => return shell.clone(),
+        (None, None) => PathBuf::from(if cfg!(windows) { "cmd.exe" } else { "sh" }),
+    };
+    aube_util::ScriptShell {
+        args: shell_args(&program).iter().map(|&arg| arg.into()).collect(),
+        program,
+        busybox: false,
     }
-    if let Some(spec) = &settings.default_shell {
-        return ShellInvocation::Args {
-            program: spec.program.clone(),
-            args: spec.args.clone(),
-            busybox: spec.busybox,
-        };
+}
+
+/// What stands between a shell and the script body it runs.
+pub fn shell_args(program: &Path) -> &'static [&'static str] {
+    if is_cmd_program(program) {
+        // `/d` skips AutoRun. `/s` takes off the body's outer quotes and no others.
+        &["/d", "/s", "/c"]
+    } else {
+        &["-c"]
     }
+}
+
+/// Add the script body to a `cmd` started with [`shell_args`]. `cmd` reads its
+/// command line as it is written and doesn't know `\"`, so
+/// `node -e "require('is-odd')(3)"` goes in unchanged, between the quotes that
+/// `/s` takes off. npm does the same.
+pub fn append_cmd_body(command: &mut std::process::Command, script_cmd: &str) {
     #[cfg(windows)]
     {
-        ShellInvocation::CmdRaw
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(format!("\"{script_cmd}\""));
     }
     #[cfg(not(windows))]
-    {
-        ShellInvocation::Args {
-            program: PathBuf::from("sh"),
-            args: vec!["-c".to_string()],
-            busybox: false,
-        }
-    }
+    command.arg(script_cmd);
 }
 
 /// A stable identity for the shell lifecycle scripts will actually run under,
@@ -575,7 +565,7 @@ fn resolve_shell(settings: &ScriptSettings) -> ShellInvocation {
 /// (`cmd.exe` exits 0 while writing an unexpanded `${VAR:-default}` literally),
 /// so restoring it under a changed shell is a silent correctness bug.
 ///
-/// Deliberately the applet/program NAME (`sh`, `bash`, `cmd`), never the
+/// Deliberately the applet/program NAME (`sh`, `bash`), never the
 /// resolved program PATH: an embedder's bundled shell lives at a per-machine,
 /// per-release path, and keying on that would invalidate every entry on an
 /// upgrade that only moved the binary.
@@ -583,10 +573,13 @@ pub fn resolved_shell_id() -> String {
     shell_id(&resolve_shell(&script_settings()))
 }
 
-/// The shell aube runs script bodies under when nothing replaces it. A caller
-/// keying persisted state on the shell compares against this, so state written
-/// under the default keeps the identity it already had.
-pub const PLATFORM_DEFAULT_SHELL_ID: &str = if cfg!(windows) { "cmd" } else { "sh" };
+/// The shell that persisted state is from when its key names none. A caller adds
+/// any other [`resolved_shell_id`] to its key.
+///
+/// On Windows no shell has this id any more, so all such state is out of date there.
+/// Nub 0.11.8 and older started `script-shell=cmd` with `-c`. `cmd` ran nothing then
+/// and exited 0, so builds that never ran are recorded as done.
+pub const UNKEYED_SHELL_ID: &str = if cfg!(windows) { "cmd" } else { "sh" };
 
 /// [`resolved_shell_id`] for a caller holding the two shell settings but no
 /// configured [`ScriptSettings`] — the install-freshness hash, which runs
@@ -602,20 +595,21 @@ pub fn shell_id_for(
     }))
 }
 
-fn shell_id(invocation: &ShellInvocation) -> String {
-    let raw = match invocation {
+fn shell_id(shell: &aube_util::ScriptShell) -> String {
+    if is_cmd_program(&shell.program) {
+        // Not `cmd`, for the reason `UNKEYED_SHELL_ID` gives.
+        return "cmd-s".to_string();
+    }
+    let raw = match shell.args.first() {
         // A multi-call binary dispatches on its leading argument (busybox
         // `sh -c`), so that applet — not the binary's own filename — names the
         // dialect that parses the script body.
-        ShellInvocation::Args { program, args, .. } => match args.first() {
-            Some(applet) if !applet.starts_with('-') => applet.clone(),
-            _ => program
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        },
-        #[cfg(windows)]
-        ShellInvocation::CmdRaw => "cmd".to_string(),
+        Some(applet) if !applet.starts_with(['-', '/']) => applet.clone(),
+        _ => shell
+            .program
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
     };
     sanitize_shell_id(&raw)
 }
@@ -645,21 +639,6 @@ fn sanitize_shell_id(raw: &str) -> String {
 /// Windows through `cmd.exe /d /s /c` — matching what npm passes in
 /// `@npmcli/run-script` — unless an embedder supplied a replacement default
 /// ([`ScriptSettings::default_shell`]) or the user set `script-shell`.
-///
-/// On Windows, the script command line is appended with
-/// [`std::os::windows::process::CommandExt::raw_arg`] instead of
-/// the normal `.arg()` path. `.arg()` would run the string through
-/// Rust's `CommandLineToArgvW`-oriented encoder, which wraps it in
-/// `"..."` and escapes interior `"` as `\"` — but `cmd.exe` parses
-/// command lines with a different set of rules and does not
-/// understand `\"`, so a script like
-/// `node -e "require('is-odd')(3)"` arrives mangled. `raw_arg`
-/// hands the command line to `CreateProcessW` verbatim, so we
-/// control the exact bytes cmd.exe sees. We wrap the whole script
-/// in an outer pair of double quotes, which `/s` tells cmd.exe to
-/// strip (just those outer quotes — the rest of the string is
-/// preserved literally). This is the same trick
-/// `@npmcli/run-script` and `node-cross-spawn` use.
 pub fn spawn_shell(script_cmd: &str) -> tokio::process::Command {
     let settings = script_settings();
     spawn_shell_with_settings(script_cmd, &settings)
@@ -726,15 +705,9 @@ fn spawn_shell_with_settings(
 /// returns, and [`append_script_body`] needs the final environment, so the
 /// body is a separate step.
 fn shell_command(settings: &ScriptSettings) -> tokio::process::Command {
-    let mut cmd = match resolve_shell(settings) {
-        ShellInvocation::Args { program, args, .. } => {
-            let mut cmd = tokio::process::Command::new(program);
-            cmd.args(args);
-            cmd
-        }
-        #[cfg(windows)]
-        ShellInvocation::CmdRaw => tokio::process::Command::new("cmd.exe"),
-    };
+    let shell = resolve_shell(settings);
+    let mut cmd = tokio::process::Command::new(shell.program);
+    cmd.args(shell.args);
     apply_script_settings_env(&mut cmd, settings);
     // Aborting the `JoinSet` that drives the parallel lifecycle pass
     // drops the spawned `Child`, which without `kill_on_drop` would
@@ -756,22 +729,14 @@ fn append_script_body(
     settings: &ScriptSettings,
     script_cmd: &str,
 ) {
-    match resolve_shell(settings) {
-        ShellInvocation::Args { busybox: true, .. } => {
-            let prologue = busybox_prologue(cmd.as_std(), script_cmd);
-            cmd.arg(format!("{prologue}{script_cmd}"));
-        }
-        ShellInvocation::Args { .. } => {
-            cmd.arg(script_cmd);
-        }
-        #[cfg(windows)]
-        ShellInvocation::CmdRaw => {
-            // `/d` skips AutoRun, `/s` flips the quote-stripping rule
-            // so only the *outer* `"..."` pair is removed, `/c` runs
-            // the command and exits. Build the raw argv tail manually
-            // so cmd.exe sees the original script bytes.
-            cmd.raw_arg("/d /s /c \"").raw_arg(script_cmd).raw_arg("\"");
-        }
+    let shell = resolve_shell(settings);
+    if shell.busybox {
+        let prologue = busybox_prologue(cmd.as_std(), script_cmd);
+        cmd.arg(format!("{prologue}{script_cmd}"));
+    } else if is_cmd_program(&shell.program) {
+        append_cmd_body(cmd.as_std_mut(), script_cmd);
+    } else {
+        cmd.arg(script_cmd);
     }
 }
 
@@ -914,9 +879,8 @@ fn jailed_shell_command(
     home: &Path,
 ) -> tokio::process::Command {
     // Same shell resolution as the unjailed path, just re-hosted under
-    // `sandbox-exec` — `CmdRaw` is unreachable here (macOS-only fn). The body
-    // is appended by the caller, as for `shell_command`.
-    let ShellInvocation::Args { program, args, .. } = resolve_shell(settings);
+    // `sandbox-exec`. The body is appended by the caller, as for `shell_command`.
+    let aube_util::ScriptShell { program, args, .. } = resolve_shell(settings);
     let profile = jail_profile(jail, home);
     let mut cmd = tokio::process::Command::new("sandbox-exec");
     cmd.arg("-p").arg(profile).arg("--").arg(program).args(args);
@@ -990,9 +954,10 @@ pub fn shell_quote_arg(arg: &str) -> String {
 }
 
 fn shell_quote_arg_with_settings(arg: &str, settings: &ScriptSettings) -> String {
-    match resolve_shell(settings) {
-        ShellInvocation::Args { ref program, .. } if !is_cmd_program(program) => quote_posix(arg),
-        _ => quote_cmd(arg),
+    if is_cmd_program(&resolve_shell(settings).program) {
+        quote_cmd(arg)
+    } else {
+        quote_posix(arg)
     }
 }
 
@@ -1003,7 +968,7 @@ fn shell_quote_arg_with_settings(arg: &str, settings: &ScriptSettings) -> String
 /// treat `\` as one off Windows — a Windows path reaching this on any host
 /// (a settings snapshot in a test, a cross-platform fixture) must still resolve
 /// to its last component.
-fn is_cmd_program(program: &Path) -> bool {
+pub fn is_cmd_program(program: &Path) -> bool {
     let Some(path) = program.to_str() else {
         return false;
     };
@@ -3093,13 +3058,8 @@ mod shell_resolution_tests {
     }
 
     fn invocation(settings: &ScriptSettings) -> (String, Vec<String>) {
-        match resolve_shell(settings) {
-            ShellInvocation::Args { program, args, .. } => {
-                (program.to_string_lossy().into_owned(), args)
-            }
-            #[cfg(windows)]
-            ShellInvocation::CmdRaw => ("cmd.exe".to_string(), vec!["/d /s /c".to_string()]),
-        }
+        let shell = resolve_shell(settings);
+        (shell.program.to_string_lossy().into_owned(), shell.args)
     }
 
     /// The embedder default replaces the PLATFORM default and carries its own
@@ -3142,11 +3102,11 @@ mod shell_resolution_tests {
         let (program, args) = invocation(&ScriptSettings::default());
         if cfg!(windows) {
             assert_eq!(
-                (program.as_str(), args[0].as_str()),
-                ("cmd.exe", "/d /s /c")
+                (program.as_str(), args.join(" ")),
+                ("cmd.exe", "/d /s /c".into())
             );
         } else {
-            assert_eq!((program.as_str(), args[0].as_str()), ("sh", "-c"));
+            assert_eq!((program.as_str(), args.join(" ")), ("sh", "-c".into()));
         }
     }
 
@@ -3191,7 +3151,10 @@ mod shell_resolution_tests {
     /// invalidate a warm install or invalidate every one of them.
     #[test]
     fn the_hash_helper_and_the_spawn_agree_on_the_shell() {
-        assert_eq!(shell_id_for(None, None), PLATFORM_DEFAULT_SHELL_ID);
+        assert_eq!(
+            shell_id_for(None, None),
+            if cfg!(windows) { "cmd-s" } else { "sh" }
+        );
         assert_eq!(
             shell_id_for(None, Some(&busybox())),
             "sh",
@@ -3205,19 +3168,16 @@ mod shell_resolution_tests {
     }
 
     /// `cmd.exe` and POSIX `sh` must never share a key: the same script body
-    /// under cmd can exit 0 having written unexpanded `${VAR:-default}` bytes.
+    /// under cmd can exit 0 having written unexpanded `${VAR:-default}` bytes. Nor
+    /// may `cmd` have the id of builds that it exited 0 for without running them.
     #[test]
     fn cmd_and_sh_have_distinct_ids() {
-        assert_eq!(
-            shell_id(&ShellInvocation::Args {
-                program: PathBuf::from("sh"),
-                args: vec!["-c".to_string()],
-                busybox: false,
-            }),
-            "sh"
-        );
-        #[cfg(windows)]
-        assert_eq!(shell_id(&ShellInvocation::CmdRaw), "cmd");
+        let id = |program: &str| shell_id_for(Some(Path::new(program)), None);
+        assert_eq!(id("sh"), "sh");
+        for cmd in ["cmd", "cmd.exe", r"C:\Windows\System32\CMD.EXE"] {
+            assert_eq!(id(cmd), "cmd-s", "{cmd}");
+            assert_ne!(id(cmd), UNKEYED_SHELL_ID, "{cmd}");
+        }
     }
 
     /// The prologue restores the lowercase names busybox-w32 up-cases, and the
@@ -3406,6 +3366,21 @@ mod shell_resolution_tests {
             "the body must reach a POSIX shell as one argv element, through the \
              embedder's leading args"
         );
+    }
+
+    #[test]
+    fn cmd_is_told_by_its_file_name() {
+        for program in [
+            "cmd",
+            "CMD.EXE",
+            r"C:\Windows\System32\cmd.exe",
+            "C:/Windows/System32/cmd.exe",
+        ] {
+            assert!(is_cmd_program(Path::new(program)), "{program}");
+        }
+        for program in ["bash", "/bin/sh", "mycmd"] {
+            assert!(!is_cmd_program(Path::new(program)), "{program}");
+        }
     }
 
     /// Arg quoting must follow the RESOLVED shell, not the platform. Under a
