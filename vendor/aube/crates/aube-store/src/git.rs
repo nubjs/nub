@@ -282,6 +282,7 @@ pub fn git_expand_commit(remotes: &[String], commit: &str, network: NetworkMode)
 pub fn git_resolve_ref(
     remotes: &[String],
     committish: Option<&str>,
+    tag_id: TagId,
     network: NetworkMode,
 ) -> Result<String, Error> {
     for url in remotes {
@@ -322,7 +323,7 @@ pub fn git_resolve_ref(
         }
     }
     if let Some(want) = committish {
-        if let Some(sha) = find_ref(&stdout, want) {
+        if let Some(sha) = find_ref(&stdout, want, tag_id) {
             return Ok(sha);
         }
         // ls-remote only advertises branches and tags, so an
@@ -359,11 +360,19 @@ pub fn git_resolve_ref(
     }
 }
 
+/// Which id an annotated tag has: the commit it points at, which a checkout lands
+/// on, or its own, by which GitHub names the archive of a tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagId {
+    Commit,
+    Own,
+}
+
 /// The commit `want` names in `git ls-remote` output, looked up in
 /// pnpm's order: the ref exactly as advertised (`HEAD`,
 /// `refs/heads/main`), then under `refs/` (`pull/1/head`), then a tag,
 /// then a branch.
-pub(crate) fn find_ref(refs: &str, want: &str) -> Option<String> {
+pub(crate) fn find_ref(refs: &str, want: &str, tag_id: TagId) -> Option<String> {
     let advertised = |name: &str| {
         refs.lines().find_map(|line| {
             let (sha, advertised) = line.split_once('\t')?;
@@ -371,8 +380,10 @@ pub(crate) fn find_ref(refs: &str, want: &str) -> Option<String> {
         })
     };
     // An annotated tag is advertised as the tag object, then as `<ref>^{}`
-    // the commit it points at, which is what a checkout lands on.
-    let lookup = |name: &str| advertised(&format!("{name}^{{}}")).or_else(|| advertised(name));
+    // the commit it points at.
+    let peeled =
+        |name: &str| (tag_id == TagId::Commit).then(|| advertised(&format!("{name}^{{}}")));
+    let lookup = |name: &str| peeled(name).flatten().or_else(|| advertised(name));
     lookup(want)
         .or_else(|| lookup(&format!("refs/{want}")))
         .or_else(|| lookup(&format!("refs/tags/{want}")))

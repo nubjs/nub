@@ -7442,6 +7442,86 @@ fn a_project_stays_linked_when_its_version_is_published() {
     }
 }
 
+/// What `git <args>` prints in `repo`, with `gitconfig` as the only configuration.
+fn git(repo: &Path, gitconfig: &Path, args: &str) -> String {
+    let out = Command::new("git")
+        .args(args.split(' '))
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", gitconfig)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Bun fetches GitHub's archive of a tag, which GitHub names by the tag's own id where
+/// it has one. Nub pins that id in a Bun project, so an update finds Bun's entry and
+/// keeps the hash in it. What Bun clones is pinned by its commit.
+#[test]
+fn a_bun_project_pins_an_annotated_tag_as_bun_does() {
+    let registry = Registry::start(&[]);
+    let project = registry.project();
+    let repo = registry.root.join("acme/leaf");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&project.home).unwrap();
+    let served = registry.root.to_string_lossy().replace('\\', "/");
+    let served = served.trim_start_matches('/');
+    let gitconfig = project.home.join(".gitconfig");
+    std::fs::write(
+        &gitconfig,
+        format!(
+            "[user]\n name = t\n email = t@example.com\n\
+             [url \"file:///{served}/acme/leaf\"]\n \
+             insteadOf = https://github.com/acme/leaf.git\n \
+             insteadOf = ssh://git@github.com/acme/leaf.git\n"
+        ),
+    )
+    .unwrap();
+    let manifest = r#"{"name":"leaf","version":"1.0.0"}"#;
+    std::fs::write(repo.join("package.json"), manifest).unwrap();
+    for args in ["init -q", "add -A", "commit -qm init", "tag -a v1 -m v1"] {
+        git(&repo, &gitconfig, args);
+    }
+    let commit = git(&repo, &gitconfig, "rev-parse HEAD");
+    let tag = &git(&repo, &gitconfig, "rev-parse v1")[..7];
+    assert!(!commit.starts_with(tag));
+    // Refuses the tunnel to the host's archive.
+    project.write(".npmrc", &format!("https-proxy={}\n", registry.url));
+
+    let archived = format!(r#""leaf@github:acme/leaf#{tag}", {{}}, "acme-leaf-{tag}""#);
+    let cloned =
+        format!(r#""leaf@git+ssh://git@github.com/acme/leaf.git#{commit}", {{}}, "{commit}""#);
+    for (declared, entry) in [
+        ("github:acme/leaf#v1", &archived),
+        ("git+https://github.com/acme/leaf.git#v1", &archived),
+        ("git+ssh://git@github.com/acme/leaf.git#v1", &cloned),
+    ] {
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "packageManager": "bun@1.5.0",
+                "dependencies": { "leaf": declared },
+            })
+            .to_string(),
+        );
+        let _ = std::fs::remove_file(project.dir.join("bun.lock"));
+        let lockfile = || std::fs::read_to_string(project.dir.join("bun.lock")).unwrap();
+        project.nub(&["install"]);
+        let written = lockfile();
+        assert!(written.contains(entry), "{declared}: {entry} in\n{written}");
+
+        let kept = match entry == &archived {
+            true => format!(r#"{entry}, "sha512-YnVuJ3MgaGFzaA==""#),
+            false => entry.clone(),
+        };
+        project.write("bun.lock", &written.replace(entry, &kept));
+        project.nub(&["update"]);
+        let updated = lockfile();
+        assert!(updated.contains(&kept), "{declared}: {kept} in\n{updated}");
+    }
+}
+
 /// pnpm clones the address its lockfile records. pnpm 11 records one that works:
 /// SSH's where only SSH reaches the repository or the project asks for it, HTTPS's
 /// otherwise. pnpm 12 always records HTTPS's. Either ends in `.git` however the
@@ -7474,19 +7554,8 @@ fn a_private_repository_is_recorded_as_the_projects_pnpm_does() {
         r#"{"name":"leaf","version":"1.0.0"}"#,
     )
     .unwrap();
-    for args in [
-        &["init", "-q"][..],
-        &["add", "-A"],
-        &["commit", "-qm", "init"],
-    ] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", &gitconfig)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
+    for args in ["init -q", "add -A", "commit -qm init"] {
+        git(&repo, &gitconfig, args);
     }
     // Refuses the tunnel to the host's archive.
     project.write(
