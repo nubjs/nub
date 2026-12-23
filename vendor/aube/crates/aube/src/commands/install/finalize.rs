@@ -1,6 +1,6 @@
 use super::bin_linking::{
-    LinkAllBinsInput, ManagedBinLinks, link_all_bins, packages_in, remove_managed_bin_links,
-    remove_unclaimed_preserved_bin_links,
+    LinkAllBinsInput, ManagedBinLinks, is_built, link_all_bins, packages_in,
+    remove_managed_bin_links, remove_unclaimed_preserved_bin_links, unbuilt_links,
 };
 use super::dep_selection::DepSelection;
 use super::lifecycle::{
@@ -581,7 +581,18 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         if project_stages == super::ProjectStages::Npm {
             projects.sort_by_key(|(importer_path, _)| importer_path == ".");
         }
+        // A hook can build the directory that later projects link to, and with it
+        // the bins that their own hooks run.
+        let mut unbuilt = unbuilt_links(cwd, graph_for_link);
+        let mut relink_built = || -> miette::Result<()> {
+            if unbuilt.iter().any(|link| is_built(cwd, link)) {
+                relink_bins(graph_for_link)?;
+                unbuilt.retain(|link| !is_built(cwd, link));
+            }
+            Ok(())
+        };
         for (importer_path, importer_manifest) in projects {
+            relink_built()?;
             let project_dir = importer_project_dir(cwd, importer_path);
             let hooks = project_stages.hooks(include_dev, importer_path == ".");
             for &hook in hooks {
@@ -623,6 +634,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 )?;
             }
         }
+        relink_built()?;
         phase_timings.record("root_lifecycle", phase_start.elapsed());
     }
 

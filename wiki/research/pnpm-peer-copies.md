@@ -118,6 +118,8 @@ A copy made before a project's own scripts ran lacks what `prepare` builds. pnpm
 
 The same file handles `publishConfig.directory`. A link to such a project leads to that directory, and pnpm 10, 11 and 12 record it as `publishDirectory`. pnpm 11 and 12 also record `linkDirectory: false`, which turns it off.
 
+The directory is a build's output as a rule, so the first install often links one that isn't there. Its `package.json` names its commands. pnpm 10 links them on the first install after the build, pnpm 11 also before it from the project's own `package.json`, and pnpm 12 not at all. Nub does what pnpm 11 does. It links them again when a script of the install makes the directory, and on the next install when something else did.
+
 ## Projects npm, Bun and Yarn manage
 
 A lockfile that npm, Bun or Yarn wrote says where its packages go, so none of pnpm's rules apply to its peers. A resolve with no lockfile binds them as that package manager does.
@@ -168,6 +170,7 @@ Revision history.
 - 2026-12-22 — Added the optional peers that only a `bun.lock` leads to.
 - 2026-12-22 — Added the split of a package that only passes a peer on, and the order of naming and merging.
 - 2026-12-22 — Added when a package's own dependency provides its peer, when a required peer counts as missing, and copies on a peer cycle.
+- 2026-12-22 — Added the commands of a published directory that is built after it was linked.
 - 2026-12-23 — Added when an injected copy is filled again.
 - 2026-12-23 — Added what stands for a key that two different copies share.
 - 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.

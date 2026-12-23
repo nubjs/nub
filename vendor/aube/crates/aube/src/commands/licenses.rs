@@ -423,8 +423,12 @@ fn virtual_store_pkg_dir(
 ///
 /// Returns `None` when the manifest is unreadable or the field is missing.
 pub(crate) fn read_license(pkg_dir: &Path) -> Option<String> {
-    let manifest: ManifestLicenseFields =
-        aube_util::package_json::load(pkg_dir.join("package.json")).ok()?;
+    let load = |dir: &Path| {
+        let manifest = aube_util::package_json::load(dir.join("package.json"));
+        manifest.ok()
+    };
+    let unbuilt = || load(&super::install::project_published_from(pkg_dir)?);
+    let manifest: ManifestLicenseFields = load(pkg_dir).or_else(unbuilt)?;
     license_from_values(manifest.license.as_ref(), manifest.licenses.as_ref())
 }
 

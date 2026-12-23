@@ -479,6 +479,10 @@ pub struct InstallLayoutState {
     /// `None` identifies state written before this topology check existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gvs_nested_links: Option<BTreeMap<String, String>>,
+    /// The linked directories that had no `package.json`, so that their bins may
+    /// be missing. The next install links them once a build has made one.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unbuilt_links: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -946,6 +950,17 @@ fn check_needs_install_compute(
     // Only the install path: the tree is what a frozen install was asked for.
     if cli_flags.is_some() && state.local_drift_accepted {
         return Some("a frozen install accepted a lockfile this one updates".into());
+    }
+
+    // Only the install path too: nothing else has to do with the bins.
+    if cli_flags.is_some()
+        && let Some(layout) = &state.layout
+        && let Some(built) = layout
+            .unbuilt_links
+            .iter()
+            .find(|link| crate::commands::install::is_built(project_dir, link))
+    {
+        return Some(format!("{} has been built", built.display()));
     }
 
     // Only the install path holds a `--filter` install to its selection.
@@ -2808,6 +2823,7 @@ impl InstallLayoutState {
             direct_entries,
             packages,
             gvs_nested_links,
+            unbuilt_links: crate::commands::install::unbuilt_links(project_dir, layout.graph),
         })
     }
 }
@@ -3444,7 +3460,7 @@ mod tests {
         release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
         write_hoisted_placements, write_linked_graph, write_state,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
     /// A first install downloads the archive of a GitHub commit. A lockfile names the
@@ -3617,6 +3633,7 @@ mod tests {
                     },
                 )]),
                 gvs_nested_links: None,
+                unbuilt_links: BTreeSet::new(),
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
@@ -3676,6 +3693,7 @@ mod tests {
                 },
             )]),
             gvs_nested_links: None,
+            unbuilt_links: BTreeSet::new(),
         };
 
         assert_eq!(verify_install_layout(&project_dir, Some(&state)), None);
@@ -3820,6 +3838,7 @@ mod tests {
             )]),
             packages: BTreeMap::new(),
             gvs_nested_links: None,
+            unbuilt_links: BTreeSet::new(),
         };
 
         assert_eq!(
@@ -3849,6 +3868,7 @@ mod tests {
                 "node_modules/.aube/parent@1.0.0/node_modules/child".to_string(),
                 "../../child@1.0.0/node_modules/child".to_string(),
             )])),
+            unbuilt_links: BTreeSet::new(),
         };
         assert!(gvs_nested_links_are_current(&project_dir, &state));
 
@@ -4254,6 +4274,7 @@ mod tests {
                 direct_entries: BTreeMap::new(),
                 packages: BTreeMap::new(),
                 gvs_nested_links: None,
+                unbuilt_links: BTreeSet::new(),
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
