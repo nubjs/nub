@@ -372,13 +372,17 @@ pub(crate) fn pick_version<'a>(
     // line, or unwithdrawn experimental publish). Skipped when
     // `pick_lowest` is on (TimeBased mode wants the floor of the range,
     // not the publisher's preferred build).
-    if !pick_lowest
-        && let Some(latest_ver) = packument.dist_tags.get("latest")
-        && let Ok(v) = node_semver::Version::parse(latest_ver)
-        && range.satisfies_node(&v)
-        && passes_cutoff(latest_ver, Some(&v))
-        && let Some(meta) = packument.versions.get(latest_ver)
-    {
+    //
+    // A deprecated `latest` is the pick only where the range admits nothing
+    // but deprecated versions, or the project's package manager takes it anyway.
+    let latest = packument.dist_tags.get("latest").filter(|latest| {
+        !pick_lowest
+            && node_semver::Version::parse(latest)
+                .is_ok_and(|v| range.satisfies_node(&v) && passes_cutoff(latest, Some(&v)))
+    });
+    let latest = latest.and_then(|latest| packument.versions.get(latest));
+    let takes_deprecated = aube_util::engine_context().takes_deprecated_latest;
+    if let Some(meta) = latest.filter(|meta| takes_deprecated || meta.deprecated.is_none()) {
         return PickResult::Found(meta);
     }
 
@@ -426,7 +430,8 @@ pub(crate) fn pick_version<'a>(
     }
 
     if let Some((_, meta)) = best {
-        return PickResult::Found(meta);
+        let latest = latest.filter(|_| meta.deprecated.is_some());
+        return PickResult::Found(latest.unwrap_or(meta));
     }
 
     // Strict mode (or no cutoff active): give up. Distinguish age-gate

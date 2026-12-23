@@ -3102,6 +3102,7 @@ impl<'a> ResolveDriver<'a> {
                         spec.clone()
                     });
                 }
+                let spec = self.resolver.with_path_protocol(spec);
                 // Overrides are declared at the project root, so a substituted
                 // `link:`, `file:` or `workspace:` path is project-root-relative —
                 // mark the task so the local-source branch anchors it correctly.
@@ -3118,6 +3119,10 @@ impl<'a> ResolveDriver<'a> {
                         .or_default()
                         .insert(task.name.clone(), range.clone());
                     task.range = range;
+                }
+                if aube_util::pkg::is_path_spec(&task.range) {
+                    let path = std::mem::take(&mut task.range);
+                    task.range = self.resolver.with_path_protocol(path);
                 }
             }
         }

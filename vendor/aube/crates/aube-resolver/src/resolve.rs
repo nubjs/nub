@@ -104,6 +104,14 @@ impl Resolver {
             .await
     }
 
+    /// `spec`, with `link:` or `file:` in front when it is a bare path.
+    fn with_path_protocol(&self, spec: String) -> String {
+        if !aube_util::pkg::is_path_spec(&spec) || aube_lockfile::parse_git_spec(&spec).is_some() {
+            return spec;
+        }
+        aube_util::pkg::path_protocol(&spec, self.linked_paths).to_string() + &spec
+    }
+
     /// Is `(name, range)` safe to speculatively prefetch against the
     /// registry?
     ///

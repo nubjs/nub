@@ -581,6 +581,31 @@ impl OverrideSelection {
             )
     }
 
+    /// Whether the specifier `recorded` for a dependency of the importer at
+    /// `importer_path` is the replacement `value`. A relative path that starts at
+    /// the root is recorded from the importer, normalized. A lockfile may hold a
+    /// `file:` or `link:` path as the override writes it, but not a `workspace:`
+    /// path: that names another folder to the pnpm that starts it at the importer.
+    pub fn records(self, recorded: &str, value: &str, importer_path: &str) -> bool {
+        let same_path = |protocol: &str| {
+            let (recorded, value) = recorded
+                .strip_prefix(protocol)
+                .zip(value.strip_prefix(protocol))?;
+            let recorded = std::path::Path::new(importer_path).join(recorded);
+            let normalize = crate::path::normalize_dep_path;
+            Some(normalize(&recorded.to_string_lossy()) == normalize(value))
+        };
+        if let Some(crate::pkg::WorkspaceSpec::Path(_)) = crate::pkg::parse_workspace_spec(value)
+            && self.starts_at_root(value)
+        {
+            return same_path("workspace:").unwrap_or_default();
+        }
+        recorded == value
+            || same_path("file:")
+                .or_else(|| same_path("link:"))
+                .unwrap_or_default()
+    }
+
     /// The replacement for a dependency `name` declared as `spec`. `range` is
     /// `spec`, or for a `catalog:` reference the catalog's range.
     pub fn pick<'a>(
@@ -759,31 +784,6 @@ impl SelectionOrder {
             }
         }
     }
-}
-
-/// Whether the specifier `recorded` for a dependency of the importer at
-/// `importer_path` is the override value `value`. An override takes a relative
-/// `file:`, `link:` or `workspace:` path from the project root, and pnpm records
-/// it from the importer, normalized.
-pub fn records_override(recorded: &str, value: &str, importer_path: &str) -> bool {
-    let same_path = |protocol: &str| {
-        let (recorded, value) = recorded
-            .strip_prefix(protocol)
-            .zip(value.strip_prefix(protocol))?;
-        let recorded = std::path::Path::new(importer_path).join(recorded);
-        let normalize = crate::path::normalize_dep_path;
-        Some(normalize(&recorded.to_string_lossy()) == normalize(value))
-    };
-    recorded == value
-        || same_path("file:")
-            .or_else(|| same_path("link:"))
-            .or_else(|| {
-                value
-                    .starts_with("workspace:.")
-                    .then(|| same_path("workspace:"))
-                    .flatten()
-            })
-            .unwrap_or_default()
 }
 
 /// The package an override key targets, ancestor chains included
@@ -1156,13 +1156,20 @@ mod tests {
 
     #[test]
     fn a_recorded_local_path_starts_from_its_importer() {
-        let records = |recorded, value, importer| records_override(recorded, value, importer);
+        let records = |recorded, value, importer| {
+            OverrideSelection::CURRENT.records(recorded, value, importer)
+        };
         assert!(records("file:bare", "file:./bare", "."));
         assert!(records("link:../../libs/x", "link:./libs/x", "packages/a"));
         assert!(records("link:../../../x", "link:../x", "packages/a"));
         assert!(!records("link:libs/x", "link:./libs/y", "packages/a"));
         assert!(!records("link:bare", "file:./bare", "."));
         assert!(records("7.6.0", "7.6.0", "packages/a"));
+        assert!(records("workspace:../ui", "workspace:./ui", "app"));
+        assert!(!records("workspace:./ui", "workspace:./ui", "app"));
+        let older = OverrideSelection::of_pnpm((11, 28, 6))[0];
+        assert!(older.records("workspace:./ui", "workspace:./ui", "app"));
+        assert!(!older.records("workspace:../ui", "workspace:./ui", "app"));
     }
 
     #[test]

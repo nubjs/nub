@@ -93,6 +93,8 @@ fn without_named_registries(cwd: &Path, packages: &[String]) -> miette::Result<V
         named_registries: &crate::commands::discover_named_registries(cwd),
         manifest: &crate::commands::load_manifest_or_default(cwd)?,
         catalogs: &crate::commands::load_workspace_catalogs(cwd)?,
+        // What a path is saved as says nothing about a registry.
+        links_directories: true,
     };
     let named = |spec: &String| entries.parse(spec).is_ok_and(|it| it.named.is_some());
     Ok(packages.iter().filter(|it| !named(it)).cloned().collect())

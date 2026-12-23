@@ -146,7 +146,8 @@ pub(crate) use settings::PeerDependencyRules;
 pub(crate) use settings::resolve_catalog_prune;
 pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{
-    ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
+    ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, links_bare_directories,
+    resolve_dependency_policy,
 };
 pub(crate) use settings::{declared_overrides, root_is_unlinked};
 pub(crate) use side_effects_cache::{

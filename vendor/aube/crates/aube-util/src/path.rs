@@ -98,6 +98,15 @@ pub fn lies_under(path: &Path, dir: &Path) -> bool {
         .any(|folder| std::fs::canonicalize(folder).is_ok_and(|folder| folder == dir))
 }
 
+/// The path a dependency's specifier names, where npm and pnpm read a leading
+/// `~/` as the home directory. `None` when that is unknown.
+pub fn expand_home(path: &str) -> Option<PathBuf> {
+    match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Some(rest) => Some(crate::env::home_dir()?.join(rest)),
+        None => Some(PathBuf::from(path)),
+    }
+}
+
 /// A local dependency path in the form pnpm records it: forward slashes,
 /// lexically normalized (`./dep`, `unused/../dep` -> `dep`), and `.` for the
 /// project itself. Two spellings of one path give the same string.

@@ -42,6 +42,53 @@ pub fn is_link_spec(spec: &str) -> bool {
     spec.starts_with("link:")
 }
 
+/// Whether `spec` is a path without `file:` or `link:` in front: `./dir`,
+/// `../lib.tgz`, `/dir`, `C:\dir`, `lib.tgz`, `vendor/deep/lib`. It names the folder
+/// or the tarball to install. `acme/lib.tgz` is also a repository on GitHub, which
+/// wins, so ask about git first.
+pub fn is_path_spec(spec: &str) -> bool {
+    let rooted = |spec: &str| spec.starts_with(['/', '\\']);
+    if rooted(spec) || matches!(spec, "." | "..") {
+        return true;
+    }
+    if [".", "..", "~"]
+        .iter()
+        .any(|start| spec.strip_prefix(start).is_some_and(rooted))
+    {
+        return true;
+    }
+    match spec.split_once(':') {
+        // `a:1.0.0` is an alias.
+        Some((drive, rest)) => {
+            drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() && rooted(rest)
+        }
+        // A repository has one slash. A locked package's key can have more, in the
+        // peers it names: `1.0.0(@acme/a@1.0.0(@acme/b@1.0.0))`.
+        None => {
+            let nested = spec.matches('/').count() > 1 && !spec.contains('(');
+            !spec.contains('#') && (nested || is_tarball_name(spec))
+        }
+    }
+}
+
+/// The protocol a bare path stands for. A tarball is always `file:`. A directory
+/// is `link:` to pnpm, which `links_directories` says, and `file:` to npm, Yarn
+/// and Bun.
+pub fn path_protocol(path: &str, links_directories: bool) -> &'static str {
+    if links_directories && !is_tarball_name(path) {
+        "link:"
+    } else {
+        "file:"
+    }
+}
+
+pub fn is_tarball_name(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".tgz", ".tar.gz", ".tar"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
 /// A `workspace:` specifier, classified by which member it names and
 /// how. See [`parse_workspace_spec`].
 #[derive(Debug, PartialEq, Eq)]
@@ -192,6 +239,48 @@ mod tests {
         assert_eq!(catalog_name("catalog:"), Some("default"));
         assert_eq!(catalog_name("catalog:old"), Some("old"));
         assert_eq!(catalog_name("cat:foo"), None);
+    }
+
+    #[test]
+    fn a_bare_path_is_told_from_a_range_a_tag_and_an_alias() {
+        for path in [
+            ".",
+            "..",
+            "./lib",
+            "../lib",
+            "/lib",
+            "~/lib",
+            ".\\lib",
+            "C:\\lib",
+            "c:/lib",
+            "./lib.tgz",
+            "lib.tgz",
+            "lib-1.0.0.TAR.GZ",
+            "vendor/deep/lib.tar",
+            "vendor/deep/lib",
+            "vendor/@acme/lib",
+        ] {
+            assert!(is_path_spec(path), "{path}");
+        }
+        for other in [
+            "",
+            "*",
+            "1.0.0",
+            "^1.0.0",
+            ".5",
+            "latest",
+            "acme/lib",
+            "@acme/lib",
+            "1.0.0(@acme/a@1.0.0(@acme/b@1.0.0))",
+            "a:1.0.0",
+            "npm:lib@1",
+            "file:./lib",
+            "link:../lib",
+            "workspace:./lib",
+            "https://example.com/lib.tgz",
+        ] {
+            assert!(!is_path_spec(other), "{other}");
+        }
     }
 
     fn alias(name: &'static str, range: &'static str) -> WorkspaceSpec<'static> {

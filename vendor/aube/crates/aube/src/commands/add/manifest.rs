@@ -279,10 +279,13 @@ pub(super) async fn update_manifest_for_add(
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode));
     let named_registries = crate::commands::discover_named_registries(cwd);
+    let lockfile_kind =
+        crate::commands::lockfile_kind_for_write(&crate::commands::lockfile_project_dir(cwd))?;
     let entries = ProjectEntries {
         named_registries: &named_registries,
         manifest: &manifest,
         catalogs: &workspace_catalogs,
+        links_directories: crate::commands::install::links_bare_directories(Some(lockfile_kind)),
     };
     let mut parsed: Vec<_> = packages
         .iter()

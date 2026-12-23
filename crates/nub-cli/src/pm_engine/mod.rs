@@ -1844,14 +1844,14 @@ pub(crate) fn parse_major_minor(version: &str) -> (Option<u64>, Option<u64>) {
     (major, minor)
 }
 
-/// Whether an exact pnpm pin is older than 11.28.7. A partial version or a range
+/// Whether an exact pnpm pin is older than `release`. A partial version or a range
 /// is not, so it gets the current behavior.
-fn predates_pnpm_11_28_7(version: &str) -> bool {
+fn predates(version: &str, release: (u64, u64, u64)) -> bool {
     let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
     let mut next = || parts.next().flatten();
     matches!(
         (next(), next(), next()),
-        (Some(major), Some(minor), Some(patch)) if (major, minor, patch) < (11, 28, 7)
+        (Some(major), Some(minor), Some(patch)) if (major, minor, patch) < release
     )
 }
 
@@ -2744,8 +2744,18 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     let pnpm_version = read_branded_pnpm_config
         .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
         .flatten();
-    let frozen_accepts_local_drift =
-        pnpm_10_or_older || pnpm_version.as_deref().is_some_and(predates_pnpm_11_28_7);
+    let pnpm_predates = |release| {
+        let version = pnpm_version.as_deref();
+        version.is_some_and(|version| predates(version, release))
+    };
+    let frozen_accepts_local_drift = pnpm_10_or_older || pnpm_predates((11, 28, 7));
+    let takes_deprecated_latest = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
+            nub_core::pm::resolve::declared_pm_version(dir, "bun")
+                .is_some_and(|version| predates(&version, (1, 4, 4)))
+        }
+        _ => pnpm_10_or_older || pnpm_predates((11, 28, 0)),
+    };
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
     let override_selections: &'static [OverrideSelection] = match &surface {
         ConfigSurface::PnpmOrFresh => pnpm_version
@@ -2802,6 +2812,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
+        c.takes_deprecated_latest = takes_deprecated_latest;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;

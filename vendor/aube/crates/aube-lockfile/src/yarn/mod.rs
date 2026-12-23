@@ -291,6 +291,7 @@ fn is_path(range: &str) -> bool {
     ["file:", "link:", "portal:"]
         .iter()
         .any(|protocol| range.starts_with(protocol))
+        || aube_util::pkg::is_path_spec(range)
 }
 
 /// Every package the importers' declared dependencies reach, through any

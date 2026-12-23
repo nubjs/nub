@@ -31,7 +31,8 @@ pub use error::{
 };
 pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
-    LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+    LocalManifest, is_non_registry_specifier, read_local_manifest, read_tarball_package_json,
+    resolve_exec_script_path,
 };
 pub use named_registry::{MisplacedPackage, misplaced_packages};
 pub use npm_links::{LinkedDirectories, npm_linked_directories};
@@ -223,6 +224,8 @@ pub struct Resolver {
     highest_preferred_version: bool,
     /// See [`Resolver::with_npm_links`].
     npm_links: bool,
+    /// See [`Resolver::with_linked_paths`].
+    linked_paths: bool,
     /// See [`Resolver::with_section_precedence`].
     section_precedence: aube_lockfile::SectionPrecedence,
     /// The `file:` directories a resolve links, project-relative, found from
