@@ -2038,6 +2038,9 @@ fn lifecycle_ua_product(
 /// (a malformed/ambiguous lockfile is surfaced loudly elsewhere; the UA must
 /// never panic a script spawn).
 pub(crate) fn run_lifecycle_ua_product(cwd: &Path, node_version: &str) -> String {
+    // A lockfile's name can depend on `pnpm-workspace.yaml`, which only a pnpm
+    // project has read.
+    ensure_engine_config_policy();
     let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Lenient)
         .ok()
         .flatten();
@@ -2614,7 +2617,7 @@ static CONFIG_POLICY_APPLIED: std::sync::atomic::AtomicBool =
 
 /// The project's config policy for a read outside any engine verb: a
 /// package-manager download (`nub pm which`, `nub pm update`, a cold shim), or
-/// the registry `nub run` hands a script. It sets the engine context
+/// what `nub run` starts a script with. It sets the engine context
 /// [`engine_brand_preflight`] does, so the read takes the registry and user rc
 /// an install in this project would, without the preflight's ignored-config
 /// warnings. A no-op once the policy is applied.

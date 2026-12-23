@@ -882,6 +882,12 @@ impl<T: Clone + Default + serde::de::DeserializeOwned> FileCache<T> {
     }
 
     fn get_or_read(&self, project_dir: &Path) -> Result<T, crate::Error> {
+        self.pick(project_dir, T::clone)
+    }
+
+    /// What `pick` takes from the settings. They may hold a catalog of
+    /// thousands, too much to copy for one key.
+    fn pick<R>(&self, project_dir: &Path, pick: impl FnOnce(&T) -> R) -> Result<R, crate::Error> {
         // Taken before the read, so a write in between is seen next time.
         let files = stamps(project_dir);
         if let Ok(cache) = self.0.lock()
@@ -889,7 +895,7 @@ impl<T: Clone + Default + serde::de::DeserializeOwned> FileCache<T> {
             && cached.files == files
             && (cached.included.iter()).all(|then| stamp_file(&then.0).as_ref() == Some(then))
         {
-            return Ok(cached.value.clone());
+            return Ok(pick(&cached.value));
         }
         let (value, included) = match find_and_read(project_dir)? {
             Some((path, content, included)) if !content.trim().is_empty() => {
@@ -898,7 +904,7 @@ impl<T: Clone + Default + serde::de::DeserializeOwned> FileCache<T> {
             _ => (T::default(), Vec::new()),
         };
         self.insert(project_dir, files, included, &value);
-        Ok(value)
+        Ok(pick(&value))
     }
 
     fn insert(
@@ -946,12 +952,12 @@ pub(super) fn invalidate_cache(project_dir: &Path) {
 /// directory; [`load_both`] fills the same cache.
 pub fn load_raw(project_dir: &Path) -> Result<BTreeMap<String, yaml_serde::Value>, crate::Error> {
     let mut raw = RAW_CACHE.get_or_read(project_dir)?;
-    resolve_script_shell(&mut raw, project_dir);
+    resolve_script_shell(raw.get_mut("scriptShell"), project_dir);
     Ok(raw)
 }
 
-fn resolve_script_shell(raw: &mut BTreeMap<String, yaml_serde::Value>, dir: &Path) {
-    if let Some(yaml_serde::Value::String(shell)) = raw.get_mut("scriptShell") {
+fn resolve_script_shell(value: Option<&mut yaml_serde::Value>, dir: &Path) {
+    if let Some(yaml_serde::Value::String(shell)) = value {
         *shell = script_shell_in(dir, shell);
     }
 }
@@ -978,9 +984,12 @@ pub fn load_key<T: serde::de::DeserializeOwned>(
     project_dir: &Path,
     key: &str,
 ) -> Result<Option<T>, crate::Error> {
-    let Some(value) = load_raw(project_dir)?.remove(key) else {
+    let Some(mut value) = RAW_CACHE.pick(project_dir, |raw| raw.get(key).cloned())? else {
         return Ok(None);
     };
+    if key == "scriptShell" {
+        resolve_script_shell(Some(&mut value), project_dir);
+    }
     yaml_serde::from_value(value).map_err(|e| {
         let path = workspace_yaml_target(project_dir);
         crate::Error::YamlParse(path, format!("{key}: {e}"))
@@ -1009,7 +1018,7 @@ pub fn load_both(
         .map_err(|e| crate::Error::parse_yaml_err(&path, content.clone(), &e))?;
     let mut raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
         .map_err(|e| crate::Error::parse_yaml_err(&path, content, &e))?;
-    resolve_script_shell(&mut raw, project_dir);
+    resolve_script_shell(raw.get_mut("scriptShell"), project_dir);
     RAW_CACHE.insert(project_dir, now, included, &raw);
     Ok((typed, raw))
 }
