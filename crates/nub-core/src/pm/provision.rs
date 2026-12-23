@@ -264,7 +264,7 @@ pub fn provision_pm_announced(
                 &dist.version
             };
             crate::incumbent::pnpm_lockfile_integrity(
-                &super::resolve::pin_target_dir(project_root),
+                &super::resolve::declaration_dir(project_root),
                 pinned,
             )
         })

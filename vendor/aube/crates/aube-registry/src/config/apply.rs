@@ -34,6 +34,24 @@ pub fn is_registry_npmrc_key(key: &str) -> bool {
         )
 }
 
+/// What `heir` gets for one of the `.npmrc` entries of the project at `root`, or `None`
+/// for an entry it does not inherit. A relative certificate path is resolved against
+/// `root`, where the project's own install would look for it.
+pub fn inherited_npmrc_value(
+    heir: aube_settings::Heir,
+    key: &str,
+    value: String,
+    root: &std::path::Path,
+) -> Option<String> {
+    let base = aube_settings::npmrc_base_key(key);
+    let inherited = is_registry_npmrc_key(base) || heir.takes_npmrc_key(base);
+    let field = base.rsplit(':').next().unwrap_or(base);
+    inherited.then(|| match field {
+        "cafile" | "caFile" => root.join(&value).to_string_lossy().into_owned(),
+        _ => value,
+    })
+}
+
 impl NpmConfig {
     /// Register default scope→registry mappings that aube ships with
     /// out of the box. Currently only `@jsr` → <https://npm.jsr.io/>,

@@ -47,7 +47,7 @@ use std::collections::BTreeSet;
 
 /// What in a pattern matches a name's leading `.`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Dots {
+pub enum Dots {
     /// A `.` and nothing else, as in npm and pnpm 12.
     Spelled,
     /// A character class too, as in micromatch.
@@ -57,14 +57,14 @@ pub(crate) enum Dots {
 }
 
 /// A path pattern with no braces left in it.
-pub(crate) struct PathGlob {
-    pub(crate) segments: Vec<Segment>,
+pub struct PathGlob {
+    pub segments: Vec<Segment>,
 }
 
 impl PathGlob {
     /// One glob per brace alternative of `pattern`, and none when a `{` is
     /// left open, which picomatch compiles to a pattern matching nothing.
-    pub(crate) fn alternatives(pattern: &str) -> Vec<PathGlob> {
+    pub fn alternatives(pattern: &str) -> Vec<PathGlob> {
         if has_unmatched_open_brace(pattern) {
             return Vec::new();
         }
@@ -76,7 +76,7 @@ impl PathGlob {
 
     /// `pattern` read with its braces already expanded. A `/` inside a
     /// character class, as in `[^/]*`, separates nothing.
-    pub(crate) fn new(pattern: &str) -> PathGlob {
+    pub fn new(pattern: &str) -> PathGlob {
         let names = match pattern {
             "" => Vec::new(),
             pattern => split_top_level(pattern, &['/']),
@@ -86,7 +86,7 @@ impl PathGlob {
         }
     }
 
-    pub(crate) fn is_match(&self, candidate: &str, dots: Dots) -> bool {
+    pub fn is_match(&self, candidate: &str, dots: Dots) -> bool {
         match_segments(&self.segments, &parts(candidate), dots)
     }
 }
@@ -101,13 +101,13 @@ fn parts(path: &str) -> Vec<&str> {
 
 /// A directory glob parsed once and matched against many candidate paths.
 /// The [module documentation](self) describes the syntax it accepts.
-pub(crate) struct DirGlob {
+pub struct DirGlob {
     normalized: String,
     alternatives: Vec<PathGlob>,
 }
 
 impl DirGlob {
-    pub(crate) fn new(pattern: &str) -> Self {
+    pub fn new(pattern: &str) -> Self {
         let normalized = normalize(pattern);
         DirGlob {
             alternatives: PathGlob::alternatives(&normalized),
@@ -116,7 +116,7 @@ impl DirGlob {
     }
 
     /// Whether `candidate` matches this glob.
-    pub(crate) fn is_match(&self, candidate: &str) -> bool {
+    pub fn is_match(&self, candidate: &str) -> bool {
         let candidate = normalize(candidate);
         candidate == self.normalized
             || self
@@ -157,7 +157,7 @@ const MAX_BRACE_DEPTH: usize = 32;
 /// Expand `{a,b}` alternatives into the patterns they stand for. A pattern
 /// without an expandable group, or one whose expansion is refused by
 /// [`expand_alternatives`], yields itself.
-pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
+pub fn expand_braces(pattern: &str) -> Vec<String> {
     expand_alternatives(pattern).unwrap_or_else(|| vec![pattern.to_string()])
 }
 
@@ -367,7 +367,7 @@ fn brace_spans(chars: &[char]) -> BraceSpans {
 
 /// One `/`-delimited part of a pattern.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Segment {
+pub enum Segment {
     /// `**`, which spans whole segments rather than characters.
     Globstar,
     /// A name with no wildcard in it, `.` and `..` included.
@@ -392,7 +392,7 @@ impl Segment {
     }
 
     /// Whether this segment, `**` aside, matches the one name `name`.
-    pub(crate) fn matches(&self, name: &str, dots: Dots) -> bool {
+    pub fn matches(&self, name: &str, dots: Dots) -> bool {
         match self {
             Segment::Globstar => false,
             Segment::Literal(literal) => literal == name,
@@ -430,7 +430,7 @@ fn parse_tokens(chars: &[char]) -> Vec<Token> {
 
 /// One element of a parsed pattern segment.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Token {
+pub enum Token {
     /// `*`: any (possibly empty) run of characters.
     Star,
     Char(CharPattern),
@@ -439,7 +439,7 @@ pub(crate) enum Token {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GroupKind {
+pub enum GroupKind {
     One,
     AtMostOne,
     AnyNumber,
@@ -497,7 +497,7 @@ impl Token {
 
 /// A pattern element that consumes exactly one character.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CharPattern {
+pub enum CharPattern {
     /// `?`
     Any,
     Literal(char),
@@ -516,7 +516,7 @@ impl CharPattern {
 
 /// A `[...]` bracket expression.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CharClass {
+pub struct CharClass {
     negated: bool,
     members: Vec<ClassMember>,
 }
@@ -613,7 +613,7 @@ fn bracket_end(
 }
 
 /// Whether a `**` may stand for a directory called `name`.
-pub(crate) fn globstar_spans(name: &str, dots: Dots) -> bool {
+pub fn globstar_spans(name: &str, dots: Dots) -> bool {
     match dots {
         Dots::Spelled | Dots::SpelledOrClass => !name.starts_with('.'),
         Dots::Match => !matches!(name, "." | ".."),

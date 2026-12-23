@@ -61,14 +61,7 @@ fn find_project_root_uncached(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Walk upward from `start` looking for the nearest workspace root.
-///
-/// A workspace root is any ancestor that either:
-/// - contains `aube-workspace.yaml` or `pnpm-workspace.yaml`, or
-/// - has a `package.json` with a `workspaces` field (yarn / npm / bun).
-///
-/// The aube-owned yaml name wins at read time elsewhere, but discovery
-/// only needs to know whether any of those markers fixes the root.
+/// [`aube_manifest::workspace::find_workspace_root`], cached.
 pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     // Same positive-only caching as `find_project_root`: bootstrap
     // commands like `aube add` may create the workspace boundary
@@ -79,12 +72,8 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     if let Some(hit) = CACHE.get(&key) {
         return Some((*hit).clone());
     }
-    let result = find_workspace_root_uncached(start)?;
+    let result = aube_manifest::workspace::find_workspace_root(start)?;
     Some((*CACHE.get_or_compute(key, || result)).clone())
-}
-
-fn find_workspace_root_uncached(start: &Path) -> Option<PathBuf> {
-    aube_manifest::workspace::find_workspace_root(start)
 }
 
 pub use aube_manifest::workspace::find_workspace_yaml_root;

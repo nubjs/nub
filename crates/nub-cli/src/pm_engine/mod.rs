@@ -86,9 +86,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
+use aube_manifest::workspace::WorkspaceRule;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
-use aube_util::{AddConvention, PeerHoisting, PnpmSettings};
+use aube_util::{AddConvention, PeerHoisting, PnpmSettings, WorkspaceMembership};
 
 /// Serializes tests that touch the process-global engine state — the
 /// `aube_util` embedder profile (`set_embedder`, set-once) and the
@@ -694,9 +695,11 @@ pub(crate) struct EngineSession {
     /// on the virgin install (and never over an existing `devEngines` pin).
     /// Always `false` on a detached session, which has no project to stamp.
     pub(crate) truly_fresh: bool,
-    /// The resolved working directory the session ran in (after `--dir`). The
-    /// install family writes the virgin `devEngines` stamp relative to it.
+    /// The resolved working directory the session ran in (after `--dir`).
     pub(crate) cwd: PathBuf,
+    /// The project the command acts on ([`install_root`]), or `cwd` with none around
+    /// it. What the install family writes itself, it writes here.
+    pub(crate) root: PathBuf,
     /// Built by [`engine_session_global_install`] or [`engine_session_scratch`]:
     /// the command installs or links into a directory nub owns, never the project at `cwd`, so the install
     /// family's post-steps that write the project (the engine stamp, the
@@ -972,11 +975,12 @@ fn engine_session_inner(
         engine_brand_preflight();
     }
     let cwd = std::env::current_dir()?;
+    let root = install_root(&cwd).unwrap_or_else(|| cwd.clone());
     let detached = target != SessionTarget::Project;
     let detected = if detached {
         None
     } else {
-        resolve_identity_walk_up(&cwd, strictness)?
+        resolve_project_identity(&cwd, strictness)?
     };
     // Role-first lifecycle UA (two-mode model, the maintainer 2026-06-10): in compat
     // mode nub plays the incumbent PM's role completely, so the UA dep
@@ -996,7 +1000,7 @@ fn engine_session_inner(
     if detached {
         apply_detached_config_scope();
     } else {
-        apply_config_scope(detected.as_ref(), &cwd, noise)?;
+        apply_config_scope(detected.as_ref(), &root, noise)?;
     }
     // Abort the install when the project requests Plug'n'Play (nodeLinker: pnp
     // in .yarnrc.yml, or Yarn Berry's default): nub installs a node_modules
@@ -1017,17 +1021,17 @@ fn engine_session_inner(
     // `truly_fresh` proves no other PM owns the project (the symmetric brand
     // boundary). `nub pm use nub@<exact>` remains the explicit opt-in for the
     // hard `packageManager: nub@<v>` pin.
-    let truly_fresh = !detached && is_truly_fresh_project(&cwd, detected.as_ref());
+    let truly_fresh = !detached && is_truly_fresh_project(&root, detected.as_ref());
     // Set-unless-user-set: ranks below CLI flags, env vars, and every
     // config file in the engine's settings precedence. A detached session's
     // target is a directory nub made, so it gets a fresh Nub directory's.
     let mut setting_defaults = if detached {
-        setting_defaults_for(None, true, store_locality)
+        setting_defaults_for(None, "nub", store_locality)
     } else {
-        nub_setting_defaults(detected.as_ref(), truly_fresh, &cwd, store_locality)
+        nub_setting_defaults(detected.as_ref(), truly_fresh, &root, store_locality)
     };
     // A detached session installs into a directory nub made, so nub owns it.
-    let native_mode = detached || native_pm_mode(detected.as_ref(), truly_fresh, &cwd);
+    let native_mode = detached || native_pm_mode(detected.as_ref(), truly_fresh, &root);
     // The `nub.jsonc` layout fields apply under every identity. Resolution
     // fields remain Nub-identity-only in `scoped_install_settings`. Quiet
     // project-graph readers apply the same split without warning.
@@ -1059,7 +1063,7 @@ fn engine_session_inner(
         && noise == ConfigScopeNoise::Warn
         && let Some(install) = install
     {
-        warn_install_config_scoped_out(install, detected.as_ref(), &cwd);
+        warn_install_config_scoped_out(install, detected.as_ref(), &root);
     }
     let scoped = scoped_install_settings(&native_install, native_mode, store_locality);
     aube_settings::set_embedder_defaults(setting_defaults);
@@ -1099,6 +1103,7 @@ fn engine_session_inner(
         runtime: build_runtime()?,
         truly_fresh,
         cwd,
+        root,
         detached,
     })
 }
@@ -1219,9 +1224,10 @@ fn native_pm_mode(detected: Option<&DetectedLockfile>, truly_fresh: bool, cwd: &
 /// [`native_pm_mode`] for the project at or above `cwd`, for a caller with no
 /// session of its own for that project.
 fn nub_manages(cwd: &Path) -> bool {
-    let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Lenient).unwrap_or(None);
-    let truly_fresh = is_truly_fresh_project(cwd, detected.as_ref());
-    native_pm_mode(detected.as_ref(), truly_fresh, cwd)
+    let root = install_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let detected = resolve_project_identity(cwd, IdentityStrictness::Lenient).unwrap_or(None);
+    let truly_fresh = is_truly_fresh_project(&root, detected.as_ref());
+    native_pm_mode(detected.as_ref(), truly_fresh, &root)
 }
 
 /// The engine settings this project's own `nub.jsonc` supplies, plus whether
@@ -1242,13 +1248,14 @@ fn nub_manages(cwd: &Path) -> bool {
 /// write the install would have honored — a false refusal, which is the worst
 /// failure this guard has, since it breaks a configuration that works.
 pub(crate) fn project_supplied_settings(cwd: &Path) -> (Vec<String>, bool) {
-    let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Lenient).unwrap_or(None);
-    let truly_fresh = is_truly_fresh_project(cwd, detected.as_ref());
-    let native_mode = native_pm_mode(detected.as_ref(), truly_fresh, cwd);
+    let root = install_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let detected = resolve_project_identity(cwd, IdentityStrictness::Lenient).unwrap_or(None);
+    let truly_fresh = is_truly_fresh_project(&root, detected.as_ref());
+    let native_mode = native_pm_mode(detected.as_ref(), truly_fresh, &root);
     let defaults = nub_setting_defaults(
         detected.as_ref(),
         truly_fresh,
-        cwd,
+        &root,
         VirtualStoreLocality::Default,
     );
     // The config verbs dispatch through `lookup_verb` and RETURN before the
@@ -1570,12 +1577,12 @@ pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
 /// at their upstream defaults.
 fn apply_config_scope(
     detected: Option<&DetectedLockfile>,
-    cwd: &Path,
+    root: &Path,
     noise: ConfigScopeNoise,
 ) -> Result<()> {
     use config_scope::Role;
 
-    let declared = nub_core::pm::resolve::declared_pm_raw(cwd);
+    let declared = nub_core::pm::resolve::declared_pm_raw(root);
     let role = config_scope::role_of(
         declared.as_ref().map(|(n, _)| n.as_str()),
         detected.map(|d| d.kind),
@@ -1585,7 +1592,7 @@ fn apply_config_scope(
     .unwrap_or(Role::Nub);
     // The nearest lockfile is the project's own in a workspace that keeps one per
     // project, whose graph-shaping config is still the root's.
-    let dir = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
+    let dir = detected.map(|d| d.dir.as_path()).unwrap_or(root);
     let workspace = aube::commands::install::unshared_lockfile_workspace_root(dir);
     apply_config_scope_as(role, workspace.as_deref().unwrap_or(dir), noise)
 }
@@ -1888,15 +1895,30 @@ pub(crate) fn parse_major_minor(version: &str) -> (Option<u64>, Option<u64>) {
     (major, minor)
 }
 
-/// Whether an exact pnpm pin is older than `release`. A partial version or a range
-/// is not, so it gets the current behavior.
-fn predates(version: &str, release: (u64, u64, u64)) -> bool {
+/// The release an exact pin names. A partial version or a range names none, and gets
+/// the current behavior.
+fn pinned_release(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
     let mut next = || parts.next().flatten();
-    matches!(
-        (next(), next(), next()),
-        (Some(major), Some(minor), Some(patch)) if (major, minor, patch) < release
-    )
+    Some((next()?, next()?, next()?))
+}
+
+/// Whether an exact pin is older than `release`.
+fn predates(version: &str, release: (u64, u64, u64)) -> bool {
+    pinned_release(version).is_some_and(|pinned| pinned < release)
+}
+
+/// Whether this pnpm installs a project its workspace doesn't list by itself, with a
+/// lockfile of its own: from 11.27.1 and 12.6.0 on (each release measured). pnpm 10
+/// installs the workspace around it.
+fn pnpm_leaves_out_unlisted_projects(version: &str) -> bool {
+    match pinned_release(version) {
+        Some(release) if release.0 == 11 => release >= (11, 27, 1),
+        Some(release) => release >= (12, 6, 0),
+        None => parse_major_minor(version)
+            .0
+            .is_some_and(|major| major >= 11),
+    }
 }
 
 /// Whether an exact Bun pin is older than 1.4.
@@ -1948,6 +1970,7 @@ pub(crate) fn register_incumbent_probe() {
         member_npmrc: |dir| {
             workspace_npmrc_model(&resolve_config_surface(dir), declared_pnpm_major_in(dir))
         },
+        install_root,
         user_npmrc: || {
             ensure_engine_config_policy();
             aube_registry::config::user_npmrc_path()
@@ -2091,7 +2114,7 @@ pub(crate) fn run_lifecycle_ua_product(cwd: &Path, node_version: &str) -> String
     // A lockfile's name can depend on `pnpm-workspace.yaml`, which only a pnpm
     // project has read.
     ensure_engine_config_policy();
-    let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Lenient)
+    let detected = resolve_project_identity(cwd, IdentityStrictness::Lenient)
         .ok()
         .flatten();
     compose_lifecycle_ua(
@@ -2249,11 +2272,11 @@ fn augmentation_to_lifecycle_overlay(
 /// caches, must be the root's pin rather than whichever member the shell sits
 /// in. Anchoring at the raw cwd instead lets a member's own `.nvmrc` flip the
 /// engine key against a root-anchored state file, thrashing the warm path.
-/// `detect_project` walks up by the same rule aube's root does. Shares
-/// [`crate::install_engine::anchor`] so the engine stamp an install records
-/// sits at the same root as the Node it names.
+/// [`install_root`] is that root, and the engine stamp an install records sits there
+/// too. A project its workspace doesn't list has a tree of its own, built for the
+/// Node its own scripts run on.
 fn lifecycle_node_anchor(cwd: &Path) -> PathBuf {
-    crate::install_engine::anchor(cwd).unwrap_or_else(|| cwd.to_path_buf())
+    install_root(cwd).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// Install nub's runtime augmentation onto the engine's lifecycle-script spawn
@@ -2482,13 +2505,81 @@ pub(crate) fn apply_dir(dir: Option<&Path>) -> Result<()> {
 
 pub(crate) struct DetectedLockfile {
     pub(crate) kind: LockfileKind,
-    /// Directory the identity resolved in (project / workspace root).
+    /// The project the command acts on ([`install_root`]), or from
+    /// [`resolve_identity_walk_up`] the directory that names the kind.
     pub(crate) dir: PathBuf,
-    /// True when no lockfile exists on disk yet: the kind comes from the
-    /// manifest declaration alone (`ResolvedLockfileKind::DeclaredFresh`) or
-    /// from a `.yarnrc.yml` beside `package.json`. The yarn write gate branches
-    /// on this: a fresh Yarn install would *create* yarn.lock, which is gated.
+    /// True when `dir` holds no lockfile yet: the kind comes from the
+    /// manifest declaration alone (`ResolvedLockfileKind::DeclaredFresh`),
+    /// from a `.yarnrc.yml` beside `package.json`, or from a project around this
+    /// one. The yarn write gate branches on this: a fresh Yarn install would
+    /// *create* yarn.lock, which is gated.
     pub(crate) fresh: bool,
+}
+
+/// The project a package-manager command run from `cwd` acts on: its workspace's root,
+/// or the nearest `package.json`, which is also where a project the workspace doesn't
+/// list installs by itself. `None` with no project around `cwd`.
+///
+/// Read from the files alone, so it can be asked before the engine's policy is applied.
+/// Node discovery, `nub.jsonc` and `nub run` keep asking
+/// [`nub_core::workspace::detect::detect_project`]: they take what the enclosing
+/// workspace configures, listed or not.
+pub(crate) fn install_root(cwd: &Path) -> Option<PathBuf> {
+    workspace_rule(&resolve_config_surface(cwd), cwd).find_install_root(cwd)
+}
+
+/// Which folders below a workspace the package manager of `surface` counts as its
+/// projects. Read from single directories: [`nub_core::pm::resolve`] asks
+/// [`install_root`] where to look for a declaration.
+fn workspace_rule(surface: &ConfigSurface, cwd: &Path) -> WorkspaceRule {
+    use WorkspaceMembership::{EveryProject, ListedByAny, ListedByNearest};
+    let is_yarn_1 = matches!(surface, ConfigSurface::NonPnpmCompat { role: "yarn", dir }
+        if yarn_surface_is_classic(dir));
+    let membership = match surface {
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => ListedByNearest,
+        _ if is_yarn_1 => ListedByNearest,
+        ConfigSurface::NonPnpmCompat { .. } | ConfigSurface::NubIdentity(_) => ListedByAny,
+        ConfigSurface::PnpmOrFresh => {
+            let version = cwd
+                .ancestors()
+                .take(16)
+                .filter(|dir| speaks_for_project(dir, cwd))
+                .find_map(|dir| aube_lockfile::declared_version_for(dir, "pnpm"));
+            match version {
+                Some(version) if pnpm_leaves_out_unlisted_projects(&version) => ListedByNearest,
+                _ => EveryProject,
+            }
+        }
+    };
+    WorkspaceRule {
+        pnpm_yaml: matches!(surface, ConfigSurface::PnpmOrFresh),
+        exclusions: !is_yarn_1,
+        membership,
+    }
+}
+
+/// The package manager of the project a command run from `cwd` acts on. Which project
+/// comes first: a member's stray lockfile doesn't speak for its workspace, and a lockfile
+/// above the project names its package manager without being its lockfile.
+fn resolve_project_identity(
+    cwd: &Path,
+    strictness: IdentityStrictness,
+) -> Result<Option<DetectedLockfile>> {
+    let Some(root) = install_root(cwd) else {
+        return resolve_identity_walk_up(cwd, strictness);
+    };
+    let found = match resolve_identity_walk_up(&root, strictness)? {
+        // A workspace that keeps a lockfile per project can have none that says it.
+        None if aube::commands::install::unshared_lockfile_workspace_root(cwd).is_some() => {
+            resolve_identity_walk_up(cwd, strictness)?
+        }
+        found => found,
+    };
+    Ok(found.map(|found| DetectedLockfile {
+        fresh: found.fresh || found.dir != root,
+        dir: root,
+        ..found
+    }))
 }
 
 /// Resolve the project's PM identity, walking up like the PM-redirect
@@ -2736,16 +2827,21 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     // root-level config migrated by `nub pm use nub` is the native surface.
     // `pnpmfile_default_enabled` gates the cwd-default `.pnpmfile` and the
     // `pnpmfile`/`globalPnpmfile` settings; true only in the PnpmOrFresh arm.
-    // The probe is engine-free (plain manifest/lockfile-presence reads): ONE
-    // walk up the tree, ONE `current_dir()` read (see [`resolve_config_surface`]).
+    // The probe is engine-free (plain manifest/lockfile-presence reads), with
+    // ONE `current_dir()` read (see [`resolve_config_surface`]). The package
+    // manager named nearest to the cwd says which project the command acts on
+    // ([`install_root`]), and that project then speaks for itself.
     let cwd = std::env::current_dir().ok();
-    let surface = match target {
-        SessionTarget::Global => ConfigSurface::NubIdentity(cwd.clone().unwrap_or_default()),
-        SessionTarget::Project | SessionTarget::Scratch => cwd
-            .as_deref()
-            .map(resolve_config_surface)
-            .unwrap_or(ConfigSurface::PnpmOrFresh),
+    let mut surface = match (target, cwd.as_deref()) {
+        (SessionTarget::Global, _) => ConfigSurface::NubIdentity(cwd.clone().unwrap_or_default()),
+        (_, Some(cwd)) => resolve_config_surface(cwd),
+        (_, None) => ConfigSurface::PnpmOrFresh,
     };
+    let rule = workspace_rule(&surface, cwd.as_deref().unwrap_or(Path::new("")));
+    let root = cwd.as_deref().and_then(|cwd| rule.find_install_root(cwd));
+    if let Some(root) = root.as_deref().filter(|_| target != SessionTarget::Global) {
+        surface = resolve_config_surface(root);
+    }
     let read_branded_pnpm_config = matches!(surface, ConfigSurface::PnpmOrFresh);
     let pnpm_v11_incumbent = cwd
         .as_deref()
@@ -2871,7 +2967,9 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     };
     let bunfig = match &surface {
         ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
-            bun_config::load_bunfig_npmrc_entries(dir)
+            let project = root.as_deref().unwrap_or(dir);
+            let around = rule.enclosing_workspace(project);
+            bun_config::load_bunfig_npmrc_entries(project, dir, around.as_deref())
         }
         _ => bun_config::BunfigNpmrcEntries::default(),
     };
@@ -2916,6 +3014,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.override_selections = override_selections;
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
+        c.workspace_membership = rule.membership;
         c.invocation_dir = cwd.clone();
         // `config.yaml` and `auth.ini` are pnpm-NAMED global files. Read them
         // only for a provable pnpm-v11+ incumbent; unknown majors use the v10
@@ -3335,13 +3434,14 @@ fn yarn_surface_is_classic(dir: &Path) -> bool {
             return true;
         }
     }
-    // No lockfile signal: fall back to the declared identity. `berry == false`
-    // on a yarn identity (e.g. `packageManager: yarn@1.22.x`) is classic; an
-    // absent/ambiguous identity stays NOT classic (conservative — Berry-leaning).
-    matches!(
-        nub_core::pm::resolve::project_pm_identity(dir),
-        Some(id) if id.name == "yarn" && !id.berry
-    )
+    // No lockfile signal: fall back to what this directory declares. Yarn with a
+    // major below 2 or no usable version (`packageManager: yarn@1.22.x`) is classic;
+    // an absent/ambiguous identity stays NOT classic (conservative — Berry-leaning).
+    // Not the project's pin: that one is looked up by [`install_root`], which asks here.
+    let major = aube_lockfile::declared_version_for(dir, "yarn")
+        .and_then(|version| nub_core::pm::resolve::yarn_range_major(&version));
+    aube_lockfile::declared_package_manager(dir).is_some_and(|it| it.name == "yarn")
+        && major.is_none_or(|major| major < 2)
 }
 
 /// Read up to `max_bytes` from the start of `path` as UTF-8 (lossy). Used for a
@@ -3511,22 +3611,36 @@ fn yarnrc_node_linker(root: &Path) -> Option<String> {
 ///   DOES veto GVS under the profile (per-project + hidden tree, always). A
 ///   higher-precedence CLI/environment values still win over native config;
 ///   incumbent projects keep resolving their own PM config unchanged.
-/// - Fresh-write lockfile format: a TRULY-fresh project (no PM-preference
-///   signal of any kind — `truly_fresh`) writes nub's neutral `nub.lock`
-///   (`defaultLockfileFormat=nub`); every other surface writes `pnpm-lock.yaml`,
-///   keeping a pnpm-incumbent / mixed project drop-in interoperable. A
-///   user-set `defaultLockfileFormat` (env/.npmrc/yaml) still wins on either
-///   path — this is only the embedder-tier default.
+/// - Fresh-write lockfile format ([`fresh_lockfile_format`]). A user-set
+///   `defaultLockfileFormat` (env/.npmrc/yaml) still wins; this is only the
+///   embedder-tier default.
 fn nub_setting_defaults(
     detected: Option<&DetectedLockfile>,
     truly_fresh: bool,
-    cwd: &Path,
+    root: &Path,
     store_locality: VirtualStoreLocality,
 ) -> Vec<(String, String)> {
-    // The incumbent's root when detected, else the cwd — a fresh project
-    // (`detected.is_none()`) is rooted at the cwd.
-    let root = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
-    setting_defaults_for(Some(root), truly_fresh, store_locality)
+    let fresh_format = fresh_lockfile_format(detected.map(|d| d.kind), truly_fresh);
+    setting_defaults_for(Some(root), fresh_format, store_locality)
+}
+
+/// The format of the first lockfile a project gets, by the package manager that
+/// [`resolve_project_identity`] found for it, perhaps in a project around it. A
+/// TRULY-fresh project (no PM-preference signal of any kind) gets Nub's neutral
+/// `nub.lock`; one with only a file named for pnpm gets `pnpm-lock.yaml`.
+///
+/// `nub`, not `aube`: same format, but the value is user-visible — `nub
+/// config` lists it — so the engine's brand must not be the answer to "what
+/// will the first install write". The engine accepts both spellings.
+fn fresh_lockfile_format(kind: Option<LockfileKind>, truly_fresh: bool) -> &'static str {
+    match kind {
+        Some(LockfileKind::Aube) => "nub",
+        Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap) => "npm",
+        Some(LockfileKind::Bun) => "bun",
+        Some(LockfileKind::Yarn | LockfileKind::YarnBerry) => "yarn",
+        None if truly_fresh => "nub",
+        Some(LockfileKind::Pnpm) | None => "pnpm",
+    }
 }
 
 /// [`nub_setting_defaults`] for the project rooted at `project`, or, for a
@@ -3534,13 +3648,9 @@ fn nub_setting_defaults(
 /// defaults every Nub directory gets apply.
 fn setting_defaults_for(
     project: Option<&Path>,
-    truly_fresh: bool,
+    fresh_format: &str,
     store_locality: VirtualStoreLocality,
 ) -> Vec<(String, String)> {
-    // `nub`, not `aube`: same format, but the value is user-visible — `nub
-    // config` lists it — so the engine's brand must not be the answer to "what
-    // will the first install write". The engine accepts both spellings.
-    let fresh_format = if truly_fresh { "nub" } else { "pnpm" };
     // The phantom-adapter disk-materialize list is no longer hand-curated: the
     // dynamic per-version scanner (`dynamic_phantom` → `phantom_closure`, on by
     // default) detects undeclared-import phantoms per content-fingerprint and
@@ -5164,57 +5274,41 @@ mod tests {
     }
 
     #[test]
-    fn fresh_write_format_flips_with_truly_fresh() {
-        let dir = tempfile::tempdir().unwrap();
-        // A truly-fresh project writes nub's neutral `nub.lock`
-        // (`defaultLockfileFormat=nub`); every other surface keeps the
-        // pnpm-lock fresh-write default for drop-in interop. The value is
-        // spelled `nub`, not the engine's `aube`, because `nub config` lists
-        // it — both spellings select the same format.
-        assert_eq!(
-            get(
-                &nub_setting_defaults(None, true, dir.path(), VirtualStoreLocality::Default),
-                "defaultLockfileFormat"
-            ),
-            Some("nub"),
-            "truly-fresh must write nub's nub.lock"
-        );
-        assert_eq!(
-            get(
-                &nub_setting_defaults(None, false, dir.path(), VirtualStoreLocality::Default),
-                "defaultLockfileFormat"
-            ),
-            Some("pnpm"),
-            "a project with a pnpm signal keeps the pnpm-lock fresh-write default"
-        );
-        let pnpm = DetectedLockfile {
-            kind: LockfileKind::Pnpm,
-            dir: dir.path().to_path_buf(),
-            fresh: false,
-        };
-        assert_eq!(
-            get(
-                &nub_setting_defaults(
-                    Some(&pnpm),
-                    false,
-                    dir.path(),
-                    VirtualStoreLocality::Default
-                ),
-                "defaultLockfileFormat"
-            ),
-            Some("pnpm"),
-            "an incumbent lockfile is never the truly-fresh path"
-        );
+    fn a_first_lockfile_is_the_projects_package_managers_own() {
+        // Spelled `nub`, not the engine's `aube`, because `nub config` lists it.
+        for (detected, truly_fresh, expected) in [
+            (None, true, "nub"),
+            (None, false, "pnpm"),
+            (Some(LockfileKind::Pnpm), false, "pnpm"),
+            (Some(LockfileKind::Aube), false, "nub"),
+            (Some(LockfileKind::Npm), false, "npm"),
+            (Some(LockfileKind::Bun), false, "bun"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = detected.map(|kind| DetectedLockfile {
+                kind,
+                dir: dir.path().to_path_buf(),
+                fresh: true,
+            });
+            let defaults = nub_setting_defaults(
+                project.as_ref(),
+                truly_fresh,
+                dir.path(),
+                VirtualStoreLocality::Default,
+            );
+            assert_eq!(
+                get(&defaults, "defaultLockfileFormat"),
+                Some(expected),
+                "{detected:?}"
+            );
+        }
     }
 
     #[test]
     fn setting_defaults_always_carry_the_nub_identity_settings() {
         // Every engine command gets the `.store` store/state location and the
-        // nub-namespaced global dirs regardless of detection; the non-truly-
-        // fresh surfaces also get the pnpm lockfile fresh-write default (the
-        // truly-fresh `nub`/`nub.lock` flip is covered separately). (These
-        // ride the engine's
-        // embedder-defaults tier, so any user source overrides them —
+        // nub-namespaced global dirs regardless of detection. (These ride the
+        // engine's embedder-defaults tier, so any user source overrides them —
         // precedence is covered by the engine's own tests and the
         // install_engine integration tests.)
         for detected in [None, Some(LockfileKind::Npm), Some(LockfileKind::Pnpm)] {
@@ -5224,17 +5318,12 @@ mod tests {
                 dir: dir.path().to_path_buf(),
                 fresh: false,
             });
-            // `truly_fresh = false` here: this exercises the
-            // identity-settings invariants for the non-truly-fresh surfaces
-            // (the truly-fresh lockfile-format flip is covered separately in
-            // `fresh_write_format_flips_with_truly_fresh`).
             let defaults = nub_setting_defaults(
                 detected.as_ref(),
                 false,
                 dir.path(),
                 VirtualStoreLocality::Default,
             );
-            assert_eq!(get(&defaults, "defaultLockfileFormat"), Some("pnpm"));
             assert_eq!(
                 get(&defaults, "minimumReleaseAge"),
                 Some("1440"),

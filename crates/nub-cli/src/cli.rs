@@ -10564,6 +10564,8 @@ fn run_pm(args: &[String]) -> Result<i32> {
             let res = resolve::resolve_pin_with_source(&cwd).context(
                 "no package manager is pinned to update — declare one with `nub pm use <pm>`",
             )?;
+            // The pin moves where it stands, perhaps in a workspace around the project.
+            let cwd = resolve::declaration_dir(&cwd);
             for w in &res.warnings {
                 eprintln!("{w}");
             }
@@ -11033,15 +11035,15 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     // A malformed package.json reads as "no project" downstream — surface the
     // parse failure (with its location) instead.
     check_manifest_json(cwd)?;
-    let Some(project) = nub_core::workspace::detect::detect_project(cwd) else {
+    if nub_core::workspace::detect::detect_project(cwd).is_none() {
         bail!(
             "no package.json found from {} — the declaration is written into the project manifest",
             cwd.display()
         );
-    };
-    // The declaration and the lockfiles live at the workspace root — the same
-    // dir write_declared_pm targets.
-    let root = project.workspace_root.unwrap_or(project.root);
+    }
+    // The declaration and the lockfiles live at the root of the project an install
+    // acts on — the same dir write_declared_pm targets.
+    let root = resolve::pin_target_dir(cwd);
 
     // These three move the catalogs out of `.yarnrc.yml`.
     if matches!(name, "nub" | "bun" | "pnpm")
@@ -11220,17 +11222,17 @@ fn run_pm_pin(arg: Option<&str>, cwd: &Path) -> Result<i32> {
         }
     };
 
-    // The pin is written into the workspace-root manifest (the same home `use`
-    // targets). Surface a malformed manifest first — resolution otherwise reads
-    // it as "no project" and this would misreport a typo as a missing manifest.
+    // The pin is written into the manifest `use` targets. Surface a malformed manifest
+    // first — resolution otherwise reads it as "no project" and this would misreport a
+    // typo as a missing manifest.
     check_manifest_json(cwd)?;
-    let Some(project) = nub_core::workspace::detect::detect_project(cwd) else {
+    if nub_core::workspace::detect::detect_project(cwd).is_none() {
         bail!(
             "no package.json found from {} — the pin is written into the project manifest",
             cwd.display()
         );
-    };
-    let root = project.workspace_root.unwrap_or(project.root);
+    }
+    let root = resolve::pin_target_dir(cwd);
 
     resolve::edit_root_manifest(&root, |obj| {
         use_nub::write_nub_identity_fields(obj, Some(&version), &version);
@@ -11333,18 +11335,10 @@ fn unusable_pin_error(cwd: &Path) -> Option<anyhow::Error> {
 /// `devEngines.packageManager.version` from the root manifest, when the field
 /// names the same PM as the pin — `nub pm update`'s re-resolve constraint (a
 /// user-stated range nub reads but never writes; Axiom 3). `None` (field
-/// absent, different PM named, or no version) → update resolves `latest`. The
-/// root manifest is the workspace root when one exists — the same file
-/// `resolve_pin` reads and `write_declared_pm` writes.
+/// absent, different PM named, or no version) → update resolves `latest`. Read from
+/// the file `resolve_pin` reads.
 fn dev_engines_range(cwd: &Path, pm_name: &str) -> Option<String> {
-    let project = nub_core::workspace::detect::detect_project(cwd)?;
-    let manifest: serde_json::Value = match &project.workspace_root {
-        Some(ws) if *ws != project.root => {
-            let raw = std::fs::read_to_string(ws.join("package.json")).ok()?;
-            serde_json::from_str(nub_core::strip_utf8_bom(&raw)).ok()?
-        }
-        _ => project.manifest,
-    };
+    let manifest = nub_core::pm::resolve::root_manifest(cwd)?;
     let dev = manifest.get("devEngines")?.get("packageManager")?;
     if dev.get("name").and_then(serde_json::Value::as_str) != Some(pm_name) {
         return None;
@@ -12031,7 +12025,7 @@ fn shim_plan_at(
         )
         && let Some(route) = shim::npm_install_route(args, node_env_is_production())
     {
-        let root = shim_lockfile_root(cwd);
+        let root = resolve::pin_target_dir(cwd);
         if root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file() {
             return Ok(ShimPlan::EngineInstall { route });
         }
@@ -12174,18 +12168,8 @@ fn shim_pin_state(
 /// Only called when a field-borne pin resolved, so the binary split is total.
 fn field_pin_provenance(cwd: &Path) -> nub_core::pm::shim::PinProvenance {
     use nub_core::pm::shim::PinProvenance;
-    let has_package_manager_field = nub_core::workspace::detect::detect_project(cwd)
-        .and_then(|project| {
-            let manifest: serde_json::Value = match &project.workspace_root {
-                Some(ws) if *ws != project.root => {
-                    let raw = std::fs::read_to_string(ws.join("package.json")).ok()?;
-                    serde_json::from_str(nub_core::strip_utf8_bom(&raw)).ok()?
-                }
-                _ => project.manifest,
-            };
-            Some(manifest.get("packageManager").is_some())
-        })
-        .unwrap_or(false);
+    let has_package_manager_field = nub_core::pm::resolve::root_manifest(cwd)
+        .is_some_and(|manifest| manifest.get("packageManager").is_some());
     if has_package_manager_field {
         PinProvenance::PackageManagerField
     } else {
@@ -12250,13 +12234,15 @@ fn shim_nub_refusal_message(
     )
 }
 
-/// The dir whose lockfile governs inference: the workspace root when one
-/// exists, else the nearest project root, else `cwd` itself.
+/// The dir whose lockfile says which package manager this is: the project's own, or
+/// the one its package manager is declared in while it has no lockfile yet.
 fn shim_lockfile_root(cwd: &Path) -> PathBuf {
-    match nub_core::workspace::detect::detect_project(cwd) {
-        Some(p) => p.workspace_root.clone().unwrap_or(p.root),
-        None => cwd.to_path_buf(),
+    use nub_core::pm::{lockfile_version::infer, resolve};
+    let own = resolve::pin_target_dir(cwd);
+    if infer(&own).is_some() {
+        return own;
     }
+    resolve::declaration_dir(cwd)
 }
 
 /// The lockfile-implied pin for `pm`, when the committed lockfile belongs to that

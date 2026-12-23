@@ -3210,6 +3210,20 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         }
     }
     hasher.update(b"\0");
+    // The files that a workspace above, which doesn't list this project, keeps its
+    // safeguards in. They hold here too, a build it approves later included.
+    if let Some(workspace) = aube_manifest::workspace::enclosing_workspace(project_dir) {
+        hasher.update(b"enclosing=");
+        let yaml = aube_manifest::workspace::workspace_yaml_existing(&workspace);
+        let own = ["package.json", ".npmrc"].map(|name| workspace.join(name));
+        for path in own.into_iter().chain(yaml) {
+            hasher.update(hashed_path(&path).as_os_str().as_encoded_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(&std::fs::read(&path).unwrap_or_default());
+            hasher.update(b"\x1e");
+        }
+        hasher.update(b"\0");
+    }
     // pnpmfile content. A pnpmfile's `readPackage` / `afterAllResolved`
     // hook rewrites the resolved tree, so editing it must re-resolve. The
     // settings hash above only catches the `pnpmfile` *setting*, not the

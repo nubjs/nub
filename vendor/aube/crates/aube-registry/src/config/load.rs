@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::apply::inherited_npmrc_value;
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
 use super::npmrc::{parse_npmrc, parse_npmrc_untrusted};
 use super::types::{NpmConfig, NpmrcSource};
 use super::yarnrc;
+use aube_settings::Heir;
 
 /// Whether the loader reads pnpm's global `~/.config/pnpm/auth.ini`
 /// (`<XDG_CONFIG_HOME>/pnpm/auth.ini`). Sourced from the engine context's
@@ -220,13 +222,14 @@ fn workspace_yaml_entries(project_dir: &Path) -> Vec<(String, String)> {
         };
         entries.push((key.to_string(), value));
     }
-    entries
+    nearest_wins(entries, project_dir)
 }
 
 /// The registries the workspace yaml gives the project at `project_dir`, under
 /// the `.npmrc` keys that name them: `registry` and `@scope:registry`.
 pub fn workspace_yaml_registries(project_dir: &Path) -> Vec<(String, String)> {
-    yaml_registries(&workspace_yaml_at_root(project_dir))
+    let entries = yaml_registries(&workspace_yaml_at_root(project_dir));
+    nearest_wins(entries, project_dir)
 }
 
 fn workspace_yaml_at_root(project_dir: &Path) -> BTreeMap<String, yaml_serde::Value> {
@@ -259,6 +262,27 @@ fn yaml_registries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String, St
             }
         }
     }
+    entries
+}
+
+/// `entries` of the workspace yaml that answers for `project_dir`, which is another
+/// project's where a workspace doesn't list this one.
+fn nearest_wins(entries: Vec<(String, String)>, project_dir: &Path) -> Vec<(String, String)> {
+    match aube_manifest::workspace::find_workspace_yaml_root(project_dir) {
+        Some(_) => entries,
+        None => beneath_own_npmrc(entries, project_dir),
+    }
+}
+
+/// `entries` without what the `.npmrc` of the project at `project_dir` sets itself. They
+/// come from a file that ranks above every `.npmrc`, but it is the workspace's, and the
+/// project stands alone inside it: there its own file is the nearer one.
+pub fn beneath_own_npmrc(
+    mut entries: Vec<(String, String)>,
+    project_dir: &Path,
+) -> Vec<(String, String)> {
+    let own = parse_npmrc_untrusted(&project_dir.join(".npmrc")).unwrap_or_default();
+    entries.retain(|(key, _)| own.iter().all(|(set, _)| set != key));
     entries
 }
 
@@ -823,6 +847,9 @@ fn load_project_npmrc_entries_tagged(
 /// (no recorded invocation dir, and a process cwd elsewhere) gets the target
 /// itself as the invoking package, the way `pnpm -C <dir>` makes `<dir>` the
 /// local prefix. Outside a workspace this is just `project_dir`.
+///
+/// [`read_project_npmrc_layers`] puts an enclosing workspace's safeguards beneath
+/// these.
 fn project_npmrc_dirs(project_dir: &Path) -> Vec<PathBuf> {
     let Some(root) = aube_manifest::workspace::find_workspace_root(project_dir) else {
         return vec![project_dir.to_path_buf()];
@@ -873,9 +900,15 @@ fn package_dir_below_root(dir: &Path, root: &Path) -> Option<PathBuf> {
 /// skipping one that is the user rc itself. A relative `npmrc-auth-file` in a
 /// file outside `project_dir` is anchored to that file's directory here, since
 /// the shared resolver anchors relative paths to `project_dir`.
+///
+/// A project alone inside a workspace that doesn't list it takes the registries and
+/// safeguards of the workspace's file beneath its own. No package manager does. All of
+/// them would ask the public registry for a private name there.
 fn read_project_npmrc_layers(project_dir: &Path, user_rc: Option<&Path>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for dir in project_npmrc_dirs(project_dir) {
+    let enclosing = aube_manifest::workspace::enclosing_workspace(project_dir);
+    let own = project_npmrc_dirs(project_dir);
+    for dir in enclosing.iter().chain(&own) {
         let rc = dir.join(".npmrc");
         if !rc.exists() || is_same_npmrc_file(&rc, user_rc) {
             continue;
@@ -884,17 +917,19 @@ fn read_project_npmrc_layers(project_dir: &Path, user_rc: Option<&Path>) -> Vec<
             continue;
         };
         let anchor_auth_file = dir != project_dir;
-        out.extend(entries.into_iter().map(|(k, v)| {
-            if anchor_auth_file
-                && matches!(k.as_str(), "npmrcAuthFile" | "npmrc-auth-file")
-                && !v.starts_with('~')
-                && Path::new(&v).is_relative()
-            {
-                let anchored = dir.join(&v).to_string_lossy().into_owned();
-                (k, anchored)
-            } else {
-                (k, v)
+        out.extend(entries.into_iter().filter_map(|(k, v)| {
+            if matches!(k.as_str(), "npmrcAuthFile" | "npmrc-auth-file") {
+                let anchor = anchor_auth_file && !v.starts_with('~') && Path::new(&v).is_relative();
+                let path = anchor.then(|| dir.join(&v).to_string_lossy().into_owned());
+                return Some((k, path.unwrap_or(v)));
             }
+            let v = match enclosing.as_ref() {
+                Some(workspace) if workspace == dir => {
+                    inherited_npmrc_value(Heir::Enclosed, &k, v, dir)?
+                }
+                _ => v,
+            };
+            Some((k, v))
         }));
     }
     out

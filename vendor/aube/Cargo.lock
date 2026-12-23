@@ -375,8 +375,10 @@ name = "aube-manifest"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-settings",
  "aube-util",
  "miette",
+ "pathdiff",
  "serde",
  "serde_json",
  "sonic-rs",

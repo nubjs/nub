@@ -130,6 +130,21 @@ impl PeerHoisting {
     }
 }
 
+/// Which projects below a workspace root are the workspace's. One that isn't
+/// installs by itself, with a lockfile of its own (measured on pnpm 10.34 to 12.30,
+/// npm 10 and 11, Yarn 1.22 and Bun 1.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorkspaceMembership {
+    /// Every one, listed or not: pnpm 10, 11 before 11.27.1 and 12 before 12.6.0.
+    #[default]
+    EveryProject,
+    /// Those that the nearest workspace above them lists: pnpm since, Bun, Yarn 1.
+    ListedByNearest,
+    /// Those that any workspace above them lists, past nearer ones that don't: npm,
+    /// Yarn 2.
+    ListedByAny,
+}
+
 /// Per-invocation values an embedder computes and hands to aube.
 ///
 /// Every field defaults to aube's upstream behavior, so an unset context is
@@ -376,6 +391,9 @@ pub struct EngineContext {
     /// root's; see [`WorkspaceNpmrc`]. Both layers are project-scope, so both
     /// keep the project trust tier.
     pub workspace_npmrc: WorkspaceNpmrc,
+
+    /// Which projects below a workspace root are the workspace's.
+    pub workspace_membership: WorkspaceMembership,
 
     /// The directory the command was invoked from, after `--dir`/`-C`, which
     /// decides the invoking package for [`WorkspaceNpmrc::RootBeneathMember`].
@@ -715,6 +733,7 @@ impl Default for EngineContext {
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
+            workspace_membership: WorkspaceMembership::EveryProject,
             invocation_dir: None,
             read_yarn_config: false,
             yarn_is_classic: false,
