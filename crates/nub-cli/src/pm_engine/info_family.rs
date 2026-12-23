@@ -734,12 +734,15 @@ mod tests {
     /// nub-side additions (-C, filter flags) coexist on every verb.
     #[test]
     fn wrappers_parse_the_engine_arg_surface() {
-        let list = parse!(ListCli, &["lodash", "--json", "-r", "--depth", "2"]);
-        assert_eq!(list.args.pattern.as_deref(), Some("lodash"));
+        let list = parse!(
+            ListCli,
+            &["lodash", "zod@3", "--json", "-r", "--depth", "2"]
+        );
+        assert_eq!(list.args.packages, ["lodash", "zod@3"]);
         assert!(list.args.json && list.filter.recursive);
 
-        let why = parse!(WhyCli, &["debug", "--parseable", "-F", "app..."]);
-        assert_eq!(why.args.package, "debug");
+        let why = parse!(WhyCli, &["debug", "ms", "--parseable", "-F", "app..."]);
+        assert_eq!(why.args.packages, ["debug", "ms"]);
         assert!(why.args.parseable);
         assert_eq!(why.filter.filter, vec!["app..."]);
 

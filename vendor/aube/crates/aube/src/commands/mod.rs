@@ -46,6 +46,7 @@ pub mod npmrc;
 pub mod outdated;
 pub mod owner;
 pub mod pack;
+mod package_query;
 pub mod patch;
 pub mod patch_commit;
 pub mod patch_remove;

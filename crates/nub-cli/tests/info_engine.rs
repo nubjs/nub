@@ -154,6 +154,122 @@ fn lockfile_read_verbs_work_offline_and_stay_brand_clean() {
     );
 }
 
+/// `list`, `why` and `outdated` read the packages named on the command line as pnpm
+/// does: exact names and globs, a version behind `@`, an `npm:` alias by either name.
+#[test]
+fn packages_are_named_as_pnpm_names_them() {
+    let dir = pm_tmpdir("queries");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"queries","version":"1.0.0","dependencies":{"num":"npm:is-number@6.0.0","post":"1.0.0"},"devDependencies":{"post-import":"2.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("pnpm-lock.yaml"),
+        r#"lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      num:
+        specifier: npm:is-number@6.0.0
+        version: is-number@6.0.0
+      post:
+        specifier: 1.0.0
+        version: 1.0.0
+    devDependencies:
+      post-import:
+        specifier: 2.0.0
+        version: 2.0.0
+
+packages:
+
+  deep@1.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+  is-number@6.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+  post-import@2.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+  post@1.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+snapshots:
+
+  deep@1.0.0: {}
+
+  is-number@6.0.0: {}
+
+  post-import@2.0.0:
+    dependencies:
+      post: 1.0.0
+
+  post@1.0.0:
+    dependencies:
+      deep: 1.0.0
+"#,
+    )
+    .unwrap();
+
+    let list = |args: &str| {
+        let line = format!("list --parseable {args}");
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        let (stdout, stderr, code) = run_nub(&dir, &argv);
+        assert_eq!(code, 0, "nub {line}: {stderr}");
+        let paths = stdout.lines().filter_map(|row| row.split('\t').next());
+        paths.collect::<Vec<_>>().join(" ")
+    };
+    for (args, shown) in [
+        ("post", "post@1.0.0"),
+        ("post*", "post-import@2.0.0 post@1.0.0"),
+        ("post num", "num@6.0.0 post@1.0.0"),
+        ("is-number@6", "num@6.0.0"),
+        ("post@2", ""),
+        ("po", ""),
+        // A package below a dependency is found as deep as `--depth` goes, and is
+        // shown with what leads to it.
+        ("deep", ""),
+        ("deep --depth 1", "deep@1.0.0 post@1.0.0"),
+        ("deep --depth 2", "deep@1.0.0 post-import@2.0.0 post@1.0.0"),
+        ("num --depth 2", "num@6.0.0"),
+    ] {
+        assert_eq!(list(args), shown, "nub list {args}");
+    }
+    let (stdout, _, code) = run_nub(&dir, &["list", "nope"]);
+    assert_eq!((stdout.as_str(), code), ("", 0), "a search without a match");
+    let (_, stderr, code) = run_nub(&dir, &["list", "post@latest"]);
+    assert_eq!(code, 1, "a tag is no version: {stderr}");
+
+    let (stdout, _, _) = run_nub(&dir, &["why", "--parseable", "deep", "is-number"]);
+    let mut chains: Vec<&str> = stdout.lines().collect();
+    chains.sort();
+    assert_eq!(
+        chains,
+        [
+            ".\tdependencies\tnum@6.0.0",
+            ".\tdependencies\tpost@1.0.0\tdeep@1.0.0",
+            ".\tdevDependencies\tpost-import@2.0.0\tpost@1.0.0\tdeep@1.0.0",
+        ]
+    );
+
+    // Refused before anything is fetched. `deep` is no dependency of the project,
+    // `num` none under its real name, and `post-import` none in production.
+    for args in ["deep", "post nope", "po", "is-number", "--prod post-import"] {
+        let line = format!("outdated {args}");
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        let (stdout, stderr, code) = run_nub(&dir, &argv);
+        assert_eq!(code, 1, "nub {line}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("no dependency matches"),
+            "nub {line}: {stderr}"
+        );
+        assert_no_engine_branding(&[("stdout", &stdout), ("stderr", &stderr)]);
+    }
+}
+
 /// The no-lockfile pre-flight: the engine's own handling of this case is a
 /// direct branded eprintln, so nub short-circuits it — same message shape,
 /// nub spelling, exit 0 (matching the engine's exit behavior).
