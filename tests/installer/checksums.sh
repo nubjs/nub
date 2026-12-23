@@ -155,3 +155,37 @@ if command -v shasum >/dev/null 2>&1; then
 else
     echo "skip - shasum fallback (shasum unavailable)"
 fi
+
+# NUB_INSTALL_DIR can be a directory of the user's own, such as ~/.local.
+shared="$fixture/shared"
+mkdir -p "$shared/dotfiles-bin" "$shared/dir/share/licenses" "$build/share/licenses/nub"
+printf 'THEIRS\n' | tee "$shared/dotfiles-bin/other-program" > "$shared/dir/LICENSE"
+ln -s ../dotfiles-bin "$shared/dir/bin"
+chmod 700 "$shared/dir/share" "$shared/dir/share/licenses" "$shared/dotfiles-bin"
+printf 'NOTICES\n' > "$build/share/licenses/nub/THIRD_PARTY_NOTICES.md"
+chmod -R a+rX "$build"
+rm "$build/runtime/from-archive"
+# With an entry for each directory, as in the archives up to 0.11.8.
+tar -czf "$assets/$archive_name" -C "$build" bin runtime share
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$assets" && sha256sum "$archive_name" > "$archive_name.sha256")
+else
+    (cd "$assets" && shasum -a 256 "$archive_name" > "$archive_name.sha256")
+fi
+mkdir "$shared/home"
+output=$(HOME="$shared/home" NUB_INSTALL_DIR="$shared/dir" NUB_NO_MODIFY_PATH=1 NUB_TEST_ASSET_DIR="$assets" \
+    PATH="$mock_bin:$original_path" SHELL=/bin/zsh "$repo_root/install.sh" 9.9.9 2>&1) ||
+    { echo "shared directory: $output" >&2; exit 1; }
+check() { "${@:2}" || { echo "shared directory: $1" >&2; exit 1; }; }
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+check "bin/ is no longer the user's symlink" test -L "$shared/dir/bin"
+check "the binary was not installed" grep -q NEW-NUB "$shared/dotfiles-bin/nub"
+check "nubx: not a symlink to nub" test "$(readlink "$shared/dotfiles-bin/nubx")" = nub
+check "another program is gone" test -f "$shared/dotfiles-bin/other-program"
+check "the notices were not installed" test -f "$shared/dir/share/licenses/nub/THIRD_PARTY_NOTICES.md"
+check "the user's LICENSE changed" grep -q THEIRS "$shared/dir/LICENSE"
+check "an empty runtime/ was left behind" test ! -e "$shared/dir/runtime"
+for dir in "$shared/dotfiles-bin" "$shared/dir/share" "$shared/dir/share/licenses"; do
+    check "the mode of $dir changed" test "$(mode "$dir")" = 700
+done
+echo "ok - shared directory"
