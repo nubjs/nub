@@ -100,14 +100,17 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = "0.11"
 sha2 = "0.11"
 tar = "0.4"
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
+# Windows Node archives, unpacked in process (no Expand-Archive, no tar.exe) on
+# Windows and, for a cross-compile, on every other host. They use DEFLATE alone, so
+# the other codecs, AES and `deflate`'s write-only zopfli encoder stay out.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 thiserror = "2"
 tracing = "0.1"
 # Pure-Rust zstd DECODER for inflating the embedded runtime blob on first run
 # (embed-runtime only). Pure-Rust on purpose: no libzstd/C toolchain in the
 # shipped binary; the one-time ~tens-of-ms decode is irrelevant. Encode happens
 # at build time with the `zstd` build-dep (libzstd) — decode never needs it.
-ruzstd = { version = "0.8", optional = true }
+ruzstd = { version = "0.9", optional = true }
 # R2 verify-on-load digest (embed-runtime only). BLAKE3, not SHA-256: the verify
 # re-hashes the ~9 MB addon on EVERY warm load, and software SHA-256 measured ~28 ms
 # on aarch64 (Apple Silicon — no auto HW-SHA there; sha2's `asm` path won't build on

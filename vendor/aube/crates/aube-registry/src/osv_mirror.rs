@@ -459,11 +459,13 @@ fn build_index_from_zip(bytes: &[u8]) -> Result<HashMap<String, Vec<AdvisoryEntr
         // directory in order without re-cloning the archive
         // reader. Holds a mutable borrow for one iteration each.
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_owned();
-        if !is_mal_filename(&name) {
+        // A name that doesn't decode can't be a `MAL-*.json` file.
+        if !entry.name().is_ok_and(|name| is_mal_filename(&name)) {
             continue;
         }
-        let mut buf = String::with_capacity(entry.size() as usize);
+        // The size is the archive's own claim, and allocating an absurd one aborts the
+        // process, so it only ever pre-sizes the buffer up to 64 KiB.
+        let mut buf = String::with_capacity(entry.size().min(64 << 10) as usize);
         if entry.read_to_string(&mut buf).is_err() {
             // Skip entries with non-UTF-8 contents instead of
             // failing the whole sync — the dump is human-curated
@@ -713,6 +715,27 @@ mod tests {
         let idx = build_index_from_zip(&zip).expect("parse ok");
         assert_eq!(idx.len(), 1);
         assert_eq!(idx["lodashh"], vec![entry("MAL-2024-0001", &["1.2.3"])]);
+    }
+
+    /// The size in a zip header is only the archive's claim, and allocating this one
+    /// would abort the process.
+    #[test]
+    fn build_index_reads_an_entry_that_claims_four_exbibytes() {
+        let name = "MAL-2024-0001.json";
+        let mut zip = write_zip(&[(
+            name,
+            r#"{"id":"MAL-2024-0001","affected":[{"package":{"name":"evil","ecosystem":"npm"},"versions":["1.0.0"]}]}"#,
+        )]);
+        let find = |magic: &[u8]| zip.windows(4).position(|w| w == magic).unwrap();
+        let (central, end) = (find(b"PK\x01\x02"), find(b"PK\x05\x06"));
+        // A size past 4 GiB goes in a ZIP64 extra field, after the name.
+        let claim = [&[1, 0, 8, 0][..], &(1u64 << 62).to_le_bytes()].concat();
+        zip[end + 12] += claim.len() as u8;
+        zip[central + 24..central + 28].fill(0xff);
+        zip[central + 30] = claim.len() as u8;
+        let extra = central + 46 + name.len();
+        zip.splice(extra..extra, claim);
+        assert!(build_index_from_zip(&zip).unwrap().contains_key("evil"));
     }
 
     #[test]
