@@ -15620,6 +15620,128 @@ fn an_npm_project_downloads_from_its_registry_what_the_lockfile_has_on_another()
     assert!(error.contains("old.invalid"), "{error}");
 }
 
+/// npm 6 writes where a package comes from in place of its version, unless that is the
+/// registry, and npm 7 and later read it so. The registry has no such version.
+#[test]
+fn an_npm_6_lockfile_installs_what_is_not_from_the_registry() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'leaf 1'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@2.0.0",
+            source: "module.exports = 'leaf 2'",
+            ..Default::default()
+        },
+        Package {
+            spec: "branch@1.0.0",
+            source: "module.exports = 'branch, ' + require('leaf')",
+            dependencies: &["leaf@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "packed@1.0.0",
+            source: "module.exports = 'packed, ' + require('leaf')",
+            dependencies: &["leaf@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "added@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let package = |name: &str, dependency: &str| {
+        let source = format!("module.exports = '{name}, ' + require('{dependency}')");
+        let manifest = json!({
+            "name": name, "version": "3.0.0", "dependencies": { dependency: "1.0.0" },
+        });
+        (manifest.to_string(), source)
+    };
+    let (manifest, source) = package("cloned", "leaf");
+    let cloned = registry.repository(
+        "cloned",
+        &[("package.json", &manifest), ("index.js", &source)],
+    );
+    let gitconfig = registry.root.join("gitconfig");
+    let commit = git(&registry.root.join("cloned"), &gitconfig, "rev-parse HEAD");
+
+    let project = registry.project();
+    let (manifest, source) = package("folder", "branch");
+    std::fs::create_dir_all(project.dir.join("folder")).unwrap();
+    project.write("folder/package.json", &manifest);
+    project.write("folder/index.js", &source);
+    let archive = |spec: &str| {
+        let (name, version) = split(spec);
+        format!("{}{name}/-/{name}-{version}.tgz", registry.url)
+    };
+    let packed = archive("packed@1.0.0");
+    let specs = json!({
+        "cloned": cloned, "folder": "file:folder", "leaf": "2.0.0", "other": "npm:leaf@1.0.0",
+        "packed": packed,
+    });
+    let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": specs });
+    project.write("package.json", &manifest.to_string());
+
+    let published = |version: &str, spec: &str| {
+        json!({
+            "version": version, "resolved": archive(spec),
+            "integrity": registry.integrity[spec],
+        })
+    };
+    let leaf_1 = published("1.0.0", "leaf@1.0.0");
+    let requires = json!({ "leaf": "1.0.0" });
+    let mut branch = published("1.0.0", "branch@1.0.0");
+    branch["requires"] = requires.clone();
+    let lockfile = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 1, "requires": true,
+        "dependencies": {
+            "cloned": {
+                "version": format!("{cloned}#{commit}"), "from": cloned,
+                "requires": requires, "dependencies": { "leaf": leaf_1 },
+            },
+            "folder": {
+                "version": "file:folder", "requires": { "branch": "1.0.0" },
+                "dependencies": { "branch": branch, "leaf": leaf_1 },
+            },
+            "leaf": published("2.0.0", "leaf@2.0.0"),
+            "other": published("npm:leaf@1.0.0", "leaf@1.0.0"),
+            "packed": {
+                "version": packed, "integrity": registry.integrity["packed@1.0.0"],
+                "requires": requires, "dependencies": { "leaf": leaf_1 },
+            },
+        },
+    })
+    .to_string();
+    let loads = |after: &str| {
+        for (name, loaded) in [
+            ("cloned", "cloned, leaf 1"),
+            ("folder", "folder, branch, leaf 1"),
+            ("leaf", "leaf 2"),
+            ("other", "leaf 1"),
+            ("packed", "packed, leaf 1"),
+        ] {
+            assert_eq!(project.load(name), loaded, "{after}");
+        }
+    };
+    project.write("package-lock.json", &lockfile);
+    for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
+        project.nub(args);
+        loads(&args.join(" "));
+        assert_eq!(project.read("package-lock.json"), lockfile, "{args:?}");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    }
+    project.nub_outside_ci(&["add", "added@1.0.0"]);
+    loads("add");
+    let written = project.read("package-lock.json");
+    let written: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(written["lockfileVersion"], 3);
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--frozen-lockfile"]);
+    loads("a frozen install after it");
+}
+
 /// `published` early in 2020 or at the start of 2021. [`SUMMER_2020`] is between them.
 fn releases(old: &[&'static str], new: &[&'static str]) -> Vec<Package> {
     let new = new.iter().map(|spec| (*spec, "2021-01-01T00:00:00.000Z"));

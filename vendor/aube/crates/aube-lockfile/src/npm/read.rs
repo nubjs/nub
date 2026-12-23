@@ -217,12 +217,10 @@ fn build_graph(
         .collect();
     let mut pointer_links: Vec<(String, String)> = Vec::new();
     // Older npm lists what a linked folder outside the project has installed too. One entry
-    // speaks for all copies of a version, so the project's own go first.
-    let (own, outside): (Vec<_>, Vec<_>) = raw
-        .packages
-        .iter()
-        .partition(|(path, _)| inside_project(path));
-    let entries = [own, outside].concat();
+    // speaks for all copies of a version, so the project's own go first, and among those the
+    // ones with a hash: npm has none for a copy that came in another package's archive.
+    let mut entries: Vec<_> = raw.packages.iter().collect();
+    entries.sort_by_key(|(path, entry)| (!inside_project(path), entry.integrity.is_none()));
 
     // Map each install_path to the locked dep_path it resolves to. We need
     // this for the nested-resolution walk, including local/workspace links
@@ -306,14 +304,14 @@ fn build_graph(
                 Some(local),
             )
         } else {
-            // Only a package whose manifest has no version lacks one here, and
-            // only git can bring one.
+            // A package whose manifest has no version lacks one here, which only git
+            // can bring, and so does one that npm 5 or 6 recorded an address for.
             let version = entry.version.clone().unwrap_or_else(|| "0.0.0".to_string());
             let local_source = entry.resolved.as_deref().and_then(|r| {
                 crate::npm::source::local_git_source_from_resolved(r)
                     .or_else(|| crate::npm::source::local_file_source_from_resolved(r))
                     .or_else(|| {
-                        remote_tarball_specs.contains(r).then(|| {
+                        (entry.remote_tarball || remote_tarball_specs.contains(r)).then(|| {
                             LocalSource::RemoteTarball(crate::RemoteTarballSource {
                                 url: r.to_string(),
                                 integrity: entry.integrity.clone().unwrap_or_default(),
@@ -403,7 +401,6 @@ fn build_graph(
             LockedPackage {
                 name: install_name,
                 version,
-                // Only a linked folder may record none.
                 version_unrecorded: package_entry.version.is_none(),
                 integrity: package_entry.integrity.clone(),
                 dependencies: deps,
@@ -1002,7 +999,27 @@ pub(super) fn lift_legacy_to_packages(
         },
     );
 
-    lift_legacy_tree(&legacy.dependencies, "node_modules", &mut packages);
+    lift_legacy_tree(&legacy.dependencies, "", false, &mut packages);
+
+    // As npm 7 does: an optional entry is an optional dependency of what requires it,
+    // unless that is optional too, which leaves it open.
+    let optional: Vec<(String, String)> = packages
+        .iter()
+        .filter(|(path, entry)| !path.is_empty() && !entry.optional)
+        .flat_map(|(path, entry)| entry.dependencies.keys().map(move |name| (path, name)))
+        .filter(|(path, name)| {
+            crate::npm::layout::resolve_nested(path, name, &packages)
+                .is_some_and(|dependency| packages[&dependency].optional)
+        })
+        .map(|(path, name)| (path.clone(), name.clone()))
+        .collect();
+    for (path, name) in optional {
+        if let Some(entry) = packages.get_mut(&path)
+            && let Some(range) = entry.dependencies.remove(&name)
+        {
+            entry.optional_dependencies.insert(name, range);
+        }
+    }
 
     // Honesty diagnostic for the pre-npm-5 flat-shrinkwrap limitation
     // (see `legacy_unreferenced_top_level`): a fully-hoisted npm 3/4
@@ -1054,7 +1071,11 @@ pub(super) fn legacy_unreferenced_top_level(
         if install_path.is_empty() {
             continue;
         }
-        for dep_name in pkg.dependencies.keys() {
+        for dep_name in pkg
+            .dependencies
+            .keys()
+            .chain(pkg.optional_dependencies.keys())
+        {
             referenced.insert(dep_name.as_str());
         }
     }
@@ -1066,33 +1087,44 @@ pub(super) fn legacy_unreferenced_top_level(
         .collect()
 }
 
-/// Recursively flatten one level of the legacy `dependencies` tree at
-/// install-path `prefix` (`node_modules` for the top level), pushing one
+/// Recursively flatten one level of the legacy `dependencies` tree, the
+/// packages installed under `parent` (empty for the project), pushing one
 /// `RawNpmPackage` per entry and recursing into nested `dependencies`
 /// one `node_modules` level deeper.
+///
+/// In a linked folder (`in_folder`) npm 5 marks all of them as bundled, which is
+/// wrong: no archive has them.
 fn lift_legacy_tree(
     deps: &BTreeMap<String, RawNpmLegacyDep>,
-    prefix: &str,
+    parent: &str,
+    in_folder: bool,
     out: &mut BTreeMap<String, RawNpmPackage>,
 ) {
     for (name, dep) in deps {
-        let install_path = format!("{prefix}/{name}");
+        let mut location = if parent.is_empty() {
+            format!("node_modules/{name}")
+        } else {
+            format!("{parent}/node_modules/{name}")
+        };
+        let address = dep.version.as_deref().and_then(LegacyAddress::parse);
+        let children_in_folder =
+            matches!(address, Some(LegacyAddress::Folder(_))) || in_folder && dep.is_bundled();
         // Edges come from `requires` (declared name → range), which the
         // reader uses to seed forward-refs and preserve declared ranges;
         // the second pass resolves the actual target via the nested-tree
-        // walk. Pre-npm-5 shrinkwraps omit `requires` entirely and
-        // express edges ONLY through nesting, so a nested child IS a
-        // declared dependency of its parent — fold those names in (a `*`
-        // range stands in for the unrecorded specifier; the resolved
+        // walk. Next to those, a nested child is only where npm put a
+        // dependency of a dependency. Pre-npm-5 shrinkwraps omit `requires`
+        // entirely and express edges ONLY through nesting, so there a nested
+        // child IS a declared dependency of its parent — take those names (a
+        // `*` range stands in for the unrecorded specifier; the resolved
         // target still comes from the nested-tree walk). A hoisted-to-root
         // transitive of a no-`requires` shrinkwrap has no edge anywhere in
         // the file and stays unrecoverable — a flat-layout limitation
         // documented in the PR.
         let mut dependencies = dep.requires.clone();
-        for child_name in dep.dependencies.keys() {
-            dependencies
-                .entry(child_name.clone())
-                .or_insert_with(|| "*".to_string());
+        if dependencies.is_empty() {
+            let nested = dep.dependencies.keys();
+            dependencies.extend(nested.map(|child| (child.clone(), "*".to_string())));
         }
         // v1 records bundled deps only as a per-entry `bundled: true`
         // flag on each nested child; it has no parent-level
@@ -1105,28 +1137,114 @@ fn lift_legacy_tree(
         let bundle_dependencies: Vec<String> = dep
             .dependencies
             .iter()
-            .filter(|(_, child)| child.is_bundled())
+            .filter(|(_, child)| child.is_bundled() && !children_in_folder)
             .map(|(child_name, _)| child_name.clone())
             .collect();
-        out.insert(
-            install_path.clone(),
-            RawNpmPackage {
-                version: dep.version.clone(),
-                resolved: match &dep.resolved {
-                    Some(serde_json::Value::String(url)) => Some(url.clone()),
-                    _ => None,
-                },
-                integrity: dep.integrity.clone(),
-                dependencies,
-                in_bundle: dep.is_bundled(),
-                bundle_dependencies,
-                ..Default::default()
+        let mut entry = RawNpmPackage {
+            version: dep.version.clone(),
+            resolved: match &dep.resolved {
+                Some(serde_json::Value::String(url)) => Some(url.clone()),
+                _ => None,
             },
-        );
-        if !dep.dependencies.is_empty() {
-            let child_prefix = format!("{install_path}/node_modules");
-            lift_legacy_tree(&dep.dependencies, &child_prefix, out);
+            integrity: dep.integrity.clone(),
+            dependencies,
+            optional: dep.optional,
+            in_bundle: dep.is_bundled() && !in_folder,
+            bundle_dependencies,
+            ..Default::default()
+        };
+        match address {
+            Some(LegacyAddress::Registry {
+                name,
+                version,
+                archive,
+            }) => {
+                entry.name = Some(name);
+                entry.version = Some(version.to_string());
+                entry.resolved = archive.map(str::to_string).or(entry.resolved);
+            }
+            Some(LegacyAddress::Package { address, archive }) => {
+                entry.version = None;
+                entry.resolved = Some(address.to_string());
+                entry.remote_tarball = archive;
+            }
+            // npm 7 writes a link to the folder, and what the folder has
+            // installed goes under the folder's own path.
+            Some(LegacyAddress::Folder(folder)) => {
+                let link = RawNpmPackage {
+                    link: true,
+                    optional: dep.optional,
+                    resolved: Some(folder.clone()),
+                    ..Default::default()
+                };
+                out.insert(location, link);
+                location = folder;
+                entry.version = None;
+            }
+            None => {}
         }
+        // Two links can have the same folder, and a folder can be the project itself.
+        out.entry(location.clone()).or_insert(entry);
+        lift_legacy_tree(&dep.dependencies, &location, children_in_folder, out);
+    }
+}
+
+/// What npm 5 and 6 write as the `version` of an entry that isn't the registry's
+/// `name@version`. npm 7 and later have it in the entry's `name` and `resolved`, and
+/// `version` is from the package's manifest.
+enum LegacyAddress<'a> {
+    /// An alias, `npm:is-number@7.0.0`, or the archive that the registry has of a
+    /// version, which is how the first npm 5 wrote every package.
+    Registry {
+        name: String,
+        version: &'a str,
+        archive: Option<&'a str>,
+    },
+    /// `file:packages/tool`, as the path of the folder.
+    Folder(String),
+    /// A git repository at a commit, or an archive: by URL, or by `file:` path.
+    Package { address: &'a str, archive: bool },
+}
+
+impl<'a> LegacyAddress<'a> {
+    /// `None` for a version, and for an address of a kind that npm didn't write.
+    fn parse(version: &'a str) -> Option<Self> {
+        if let Some(alias) = version.strip_prefix("npm:") {
+            let (name, version) = alias.rsplit_once('@')?;
+            return Some(Self::Registry {
+                name: name.to_string(),
+                version,
+                archive: None,
+            });
+        }
+        if let Some(path) = version.strip_prefix("file:")
+            && !LocalSource::path_looks_like_tarball(Path::new(path))
+        {
+            let folder = aube_util::path::normalize_dep_path(path);
+            // npm's path of the project itself is empty.
+            let is_project = folder == ".";
+            return Some(Self::Folder(if is_project {
+                String::new()
+            } else {
+                folder
+            }));
+        }
+        let git = crate::npm::source::local_git_source_from_resolved(version).is_some();
+        let archive = !git && LocalSource::looks_like_remote_tarball_url(version);
+        if archive
+            && let Some((name, published)) = aube_util::url::registry_tarball_package(version)
+            && node_semver::Version::parse(published).is_ok()
+        {
+            return Some(Self::Registry {
+                name,
+                version: published,
+                archive: Some(version),
+            });
+        }
+        (git || archive || version.starts_with("file:")).then_some(Self::Package {
+            address: version,
+            archive,
+        })
     }
 }
 

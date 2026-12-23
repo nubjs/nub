@@ -794,7 +794,7 @@ pub(crate) fn render(
         let own = disk_manifest.filter(|own| own.name.is_some() || own.version.is_some());
         let member_version = match own {
             Some(own) => own.version.as_deref(),
-            None => linked.map(|link| link.version.as_str()),
+            None => linked.and_then(|link| link.recorded_version()),
         };
         let peer_dependencies = match (own, linked) {
             (Some(own), _) => borrow_map(&own.peer_dependencies),
@@ -1063,7 +1063,7 @@ pub(crate) fn render(
             install_path.clone(),
             WriteNpmPackage {
                 name: alias_name,
-                version: Some(pkg.version.as_str()),
+                version: pkg.recorded_version(),
                 resolved,
                 integrity: pkg.integrity.as_deref(),
                 license: pkg.license.as_deref(),
@@ -1222,8 +1222,10 @@ impl<'r> LinkEntries<'r> {
     /// The entry of a folder that is no importer, with its manifest's sections.
     fn folder<'a>(&'a self, path: &str, pkg: &'a LockedPackage) -> WriteNpmPackage<'a> {
         let manifest = self.manifests.get(path);
-        let version = manifest.map_or(Some(&pkg.version), |manifest| manifest.version.as_ref());
-        let version = version.map(String::as_str);
+        let version = match manifest {
+            Some(manifest) => manifest.version.as_deref(),
+            None => pkg.recorded_version(),
+        };
         let mut entry = self.entry(path, &pkg.name, version, manifest);
         if let Some(manifest) = manifest {
             entry.dependencies = npm_dependencies(manifest);
