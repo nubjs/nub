@@ -335,7 +335,7 @@ fn access_package_url(registry_url: &str, name: &str, suffix: &str) -> String {
     )
 }
 
-fn encode_access_component(value: &str) -> String {
+pub(super) fn encode_access_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {

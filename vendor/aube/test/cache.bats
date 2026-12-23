@@ -138,7 +138,7 @@ EOF
 	assert_output --partial "etag:          W/\"abc123\""
 }
 
-@test "aube cache view --json dumps the raw cache file" {
+@test "aube cache view --json prints the cache files by path" {
 	_fake_cache_entry "lodash"
 	run aube cache view --json lodash
 	assert_success

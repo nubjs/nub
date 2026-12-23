@@ -8,8 +8,12 @@
 //! operations, not metadata reads.
 
 use super::RegistryClient;
+use super::access::encode_access_component;
 use super::dist_tags::encoded_name;
 use crate::{Error, RegistryPackage};
+
+/// Before the key of a token, or the token itself, in an address.
+pub(super) const TOKEN_PATH: &str = "/-/npm/v1/tokens/token/";
 
 /// One package owner / maintainer (npm `-/package/<pkg>/collaborators`
 /// and the packument `maintainers` array use this shape).
@@ -269,18 +273,20 @@ impl RegistryClient {
     }
 
     /// `DELETE {registry}/-/npm/v1/tokens/token/<key>` — revoke a token by
-    /// its key. Requires auth.
+    /// its key, or by the token itself. Requires auth. The address can hold a
+    /// token, so no error and no warning about a retry prints it.
     pub async fn revoke_token(&self, key: &str) -> Result<(), Error> {
         let registry_url = self.config.registry.clone();
         let url = format!(
-            "{}/-/npm/v1/tokens/token/{}",
+            "{}{TOKEN_PATH}{}",
             registry_url.trim_end_matches('/'),
-            key,
+            encode_access_component(key),
         );
         let request = self.authed_request(reqwest::Method::DELETE, &url, &registry_url);
-        let resp = self.send_retried(request).await?;
+        let resp = self.send_retried(request).await;
+        let resp = resp.map_err(|e| e.without_url())?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(Error::NotFound(format!("token {key}")));
+            return Err(Error::NotFound("token".to_string()));
         }
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Error::Unauthorized);
@@ -300,7 +306,7 @@ impl RegistryClient {
 #[cfg(test)]
 mod tests {
     use crate::client::RegistryClient;
-    use crate::config::NpmConfig;
+    use crate::config::{FetchPolicy, NpmConfig};
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -310,6 +316,26 @@ mod tests {
             ..Default::default()
         };
         RegistryClient::from_config(config)
+    }
+
+    #[tokio::test]
+    async fn an_error_does_not_print_the_token_it_is_about() {
+        let without_tokens = MockServer::start().await;
+        // The last two are no addresses.
+        let uri = without_tokens.uri();
+        for registry in [uri.as_str(), "http://127.0.0.1:1/", "localhost:4873/", "/"] {
+            let config = NpmConfig {
+                registry: registry.to_string(),
+                ..Default::default()
+            };
+            let once = FetchPolicy {
+                retries: 0,
+                ..Default::default()
+            };
+            let client = RegistryClient::from_config_with_policy(config, once);
+            let error = client.revoke_token("npm_secret").await.unwrap_err();
+            assert!(!error.to_string().contains("npm_secret"), "{error}");
+        }
     }
 
     #[tokio::test]
