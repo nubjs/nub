@@ -247,6 +247,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         });
     let used_lockfile_prune = graph.is_some();
     if let Some(graph) = graph.as_mut() {
+        graph.drop_unasked_catalog_entries(lockfile_kind);
         eprintln!("Pruned lockfile to {} packages", graph.packages.len());
         install::finalize_lockfile_graph(&cwd, graph, &manifest, &Default::default()).await?;
         super::write_and_log_lockfile(&cwd, graph, &manifest)?;

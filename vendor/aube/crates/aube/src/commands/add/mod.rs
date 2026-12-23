@@ -12,7 +12,7 @@ use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
-use manifest::{AddManifestOptions, Picks, flag_pair, update_manifest_for_add};
+use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
 use miette::{Context, IntoDiagnostic, miette};
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -106,13 +106,17 @@ pub(super) fn apply_add_lifecycle(
 fn install_picks(
     opts: &mut install::InstallOptions,
     project_dir: &std::path::Path,
-    picks: Picks,
+    picks: ProjectPicks,
 ) -> miette::Result<()> {
     // Not the lock's directory: Windows spells a canonical path in another way.
     let root = crate::dirs::find_workspace_root(project_dir);
     let root = root.as_deref().unwrap_or(project_dir);
     let importer = super::workspace_importer_path(root, project_dir)?;
-    opts.picks.insert(importer, picks);
+    let all = &mut opts.picks;
+    all.projects.insert(importer, picks.project);
+    for (catalog, picks) in picks.catalogs {
+        all.catalogs.entry(catalog).or_default().extend(picks);
+    }
     Ok(())
 }
 
@@ -166,7 +170,7 @@ pub(crate) async fn add_to_project_with_overrides(
         tokio::select! {
             biased;
             _ = mutation_control.cancelled() => {
-                mutation_control.check_cancelled().map(|()| Picks::new())
+                mutation_control.check_cancelled().map(|()| ProjectPicks::default())
             }
             result = async {
                 let manifest_options = AddManifestOptions {
@@ -426,28 +430,20 @@ pub struct AddArgs {
     pub pnpmfile: Option<std::path::PathBuf>,
     /// Save the new dependency into the workspace's default catalog.
     ///
-    /// Writes `catalog:` into `package.json` and seeds/upserts the
-    /// resolved range under `catalog:` in the workspace yaml. Mirrors
+    /// `package.json` gets `catalog:`, and a package the catalog doesn't
+    /// list yet gets an entry with the range. An entry that has the package
+    /// in another range stays, and the range goes to `package.json`. Mirrors
     /// `pnpm add --save-catalog`.
     ///
-    /// Workspace and aliased specs (`workspace:*`, `npm:`, `jsr:`) are
-    /// never catalogized — the manifest gets the original spec and
-    /// the catalog yaml is left alone. If the package is already in
-    /// the target catalog, the existing entry is preserved (never
-    /// overwritten); the manifest then gets `catalog:` only when the
-    /// existing entry is compatible with the user's range.
+    /// Packages of the workspace and paths stay out of catalogs.
     ///
-    /// Conflicts with `--no-save`: catalog mutations write to the
-    /// workspace yaml, which the `--no-save` restore path doesn't
-    /// snapshot — combining the two would silently leave an orphaned
-    /// catalog entry behind.
+    /// Conflicts with `--no-save`.
     #[usage(long, conflicts("--save-catalog-name", "--no-save"))]
     pub save_catalog: bool,
     /// Save the new dependency into a *named* catalog.
     ///
-    /// Writes the entry to `catalogs.<name>` in the workspace yaml and
-    /// `catalog:<name>` into `package.json`. Same workspace/alias
-    /// exclusions and `--no-save` conflict as `--save-catalog`. Mirrors
+    /// Like `--save-catalog`, for the catalog `catalogs.<name>`:
+    /// `package.json` gets `catalog:<name>`. Mirrors
     /// `pnpm add --save-catalog-name=<name>`.
     #[usage(long, value_name = "NAME", conflicts = "--no-save")]
     pub save_catalog_name: Option<String>,

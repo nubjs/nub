@@ -2021,6 +2021,26 @@ impl LockfileGraph {
         }
     }
 
+    /// Drop each catalog entry that no importer's specifier asks for any more.
+    /// pnpm records only the others. Bun records every entry the project
+    /// declares, so a `bun.lock` keeps them all.
+    pub fn drop_unasked_catalog_entries(&mut self, kind: LockfileKind) {
+        if kind == LockfileKind::Bun {
+            return;
+        }
+        let direct = self.importers.values().flatten();
+        let skipped = self.skipped_optional_dependencies.values().flatten();
+        let asked: BTreeSet<(&str, &str)> = direct
+            .filter_map(|dep| Some((dep.name.as_str(), dep.specifier.as_deref()?)))
+            .chain(skipped.map(|(name, specifier)| (name.as_str(), specifier.as_str())))
+            .filter_map(|(name, specifier)| Some((aube_util::pkg::catalog_name(specifier)?, name)))
+            .collect();
+        self.catalogs.retain(|catalog, entries| {
+            entries.retain(|name, _| asked.contains(&(catalog.as_str(), name.as_str())));
+            !entries.is_empty()
+        });
+    }
+
     /// Produce a new `LockfileGraph` rooted at the importer at
     /// `importer_path`, with its transitive closure preserved and every
     /// other importer dropped. The retained importer is remapped to

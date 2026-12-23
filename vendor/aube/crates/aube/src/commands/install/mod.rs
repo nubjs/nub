@@ -148,6 +148,7 @@ use materialize::{
 };
 pub(crate) use settings::PeerDependencyRules;
 pub(crate) use settings::declared_overrides;
+pub(crate) use settings::maybe_cleanup_unused_catalogs;
 pub(crate) use settings::resolve_catalog_prune;
 pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, links_bare_directories,
@@ -160,11 +161,10 @@ pub(crate) use side_effects_cache::{
 };
 
 use settings::{
-    check_unmet_peers, default_streaming_network_concurrency, maybe_cleanup_unused_catalogs,
-    resolve_git_shallow_hosts, resolve_link_concurrency, resolve_network_concurrency,
-    resolve_side_effects_cache, resolve_side_effects_cache_readonly,
-    resolve_strict_peer_dependencies, resolve_strict_store_pkg_content_check,
-    resolve_verify_store_integrity,
+    check_unmet_peers, default_streaming_network_concurrency, resolve_git_shallow_hosts,
+    resolve_link_concurrency, resolve_network_concurrency, resolve_side_effects_cache,
+    resolve_side_effects_cache_readonly, resolve_strict_peer_dependencies,
+    resolve_strict_store_pkg_content_check, resolve_verify_store_integrity,
 };
 use startup::{
     apply_force_state_reset, emit_up_to_date, merge_branch_lockfiles_if_needed,

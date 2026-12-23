@@ -315,7 +315,7 @@ pub(crate) fn resolve_catalog_prune(ctx: &aube_settings::ResolveCtx<'_>) -> bool
 /// references, and one to the default catalog keeps the package's entry in
 /// every catalog. `used`, what the resolver took from the catalogs, has neither
 /// a peer nor an override, nor a range that an override replaced.
-pub(super) fn maybe_cleanup_unused_catalogs(
+pub(crate) fn maybe_cleanup_unused_catalogs(
     cwd: &std::path::Path,
     ctx: &aube_settings::ResolveCtx<'_>,
     manifests: &[(String, aube_manifest::PackageJson)],
@@ -357,7 +357,7 @@ pub(super) fn maybe_cleanup_unused_catalogs(
                 .filter_map(|rule| Some((rule.target.name.as_str(), rule.replacement.as_deref()?))),
         )
         .filter_map(|(name, spec)| {
-            let catalog = super::super::update::catalog_name_from_spec(spec)?;
+            let catalog = aube_util::pkg::catalog_name(spec)?;
             Some((catalog, name))
         })
         .collect();

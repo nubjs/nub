@@ -64,8 +64,8 @@ pub use trust::{
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
-    DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, ReadPackageHook, ResolutionMode,
-    ResolvedPackage,
+    DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, Picks, ReadPackageHook,
+    ResolutionMode, ResolvedPackage,
 };
 
 pub const YARN_EXEC_WRAPPER: &str = r#"
@@ -272,7 +272,7 @@ pub struct Resolver {
     /// caller can report the advisory as remaining.
     vulnerable_ranges: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_picks`].
-    picks: BTreeMap<String, BTreeMap<String, Pick>>,
+    picks: Picks,
     /// Hosts for which aube performs shallow git clones, mirroring
     /// pnpm's `git-shallow-hosts`. When a git dep's URL host is in
     /// this list, the store attempts `git fetch --depth 1 origin

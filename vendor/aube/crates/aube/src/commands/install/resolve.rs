@@ -115,10 +115,7 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub ws_package_versions: &'a HashMap<String, String>,
     pub write_lockfile: bool,
     pub rewrite_lockfile: bool,
-    pub picks: &'a std::collections::BTreeMap<
-        String,
-        std::collections::BTreeMap<String, aube_resolver::Pick>,
-    >,
+    pub picks: &'a aube_resolver::Picks,
     pub prog_ref: Option<&'a InstallProgress>,
 }
 
@@ -272,6 +269,15 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                 network_mode,
             )
             .await?;
+        }
+        if let Some((locked, _)) = lockfile_pre_parse {
+            maybe_cleanup_unused_catalogs(
+                cwd,
+                settings_ctx,
+                manifests,
+                workspace_catalogs,
+                &locked.catalogs,
+            )?;
         }
         super::control::output(
             super::InstallOutputLevel::Info,

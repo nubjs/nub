@@ -396,10 +396,9 @@ pub struct InstallOptions {
     /// *before* the local one, so org-wide rules can be layered under
     /// per-project hooks.
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// What `add` picked for each direct dependency it saved, by importer path and
-    /// name. The range it saved may admit others.
-    pub picks:
-        std::collections::BTreeMap<String, std::collections::BTreeMap<String, aube_resolver::Pick>>,
+    /// What `add` picked for each direct dependency it saved. The range it saved may
+    /// admit others.
+    pub picks: aube_resolver::Picks,
     /// Set by a command that already ran `preResolution` itself and is
     /// now chaining an install to materialize what it resolved — today
     /// only `aube update`. pnpm fires the hook once per install

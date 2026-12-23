@@ -4074,7 +4074,13 @@ impl<'a> ResolveDriver<'a> {
 
     /// What the command behind this resolve picked for a direct dependency.
     fn pick(&self, task: &ResolveTask) -> Option<&Pick> {
-        self.resolver.picks.get(&task.importer)?.get(&task.name)
+        let picks = &self.resolver.picks;
+        let declared = task.original_specifier.as_deref();
+        match declared.and_then(aube_util::pkg::catalog_name) {
+            Some(catalog) => picks.catalogs.get(catalog),
+            None => picks.projects.get(&task.importer),
+        }?
+        .get(&task.name)
     }
 
     /// Whether an update lets `name`, below `ancestors` in `importer`'s tree,

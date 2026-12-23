@@ -89,6 +89,7 @@ pub mod why;
 
 mod auto_install;
 mod catalog_discovery;
+mod catalog_saving;
 mod dep_filter;
 mod exportable_manifest;
 mod fs_helpers;

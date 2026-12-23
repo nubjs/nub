@@ -3436,24 +3436,25 @@ sources.workspaceYaml = ["shellEmulator"]
 examples = []
 
 [catalogMode]
-description = "How catalog references in `package.json` are handled by `aube add`."
+description = "Whether `aube add` and `aube update` save dependencies in a catalog."
 type = '"manual" | "strict" | "prefer"'
 default = "\"manual\""
 docs = """
-`manual` (the default) writes whatever range `aube add` resolved, even
-when the package is declared in the default catalog. `prefer` rewrites
-the saved specifier to `catalog:` whenever the added package appears in
-the default catalog and the user's range is compatible with the catalog
-entry (i.e. they didn't ask for something different). `strict` goes
-further: if the package is in the default catalog the manifest *always*
-gets `catalog:` written, and an explicit `aube add pkg@range` whose
-range disagrees with the catalog fails fast instead of silently drifting
-from the catalog.
+With `manual` (the default) `package.json` gets a range. A package that
+the default catalog lists still gets `catalog:` when `aube add` is given
+no version for it.
 
-Named catalogs (`catalog:<name>`) are never auto-picked — users still
-have to opt in by naming the catalog. Specs written as `npm:` aliases
-are also left alone since aliasing and catalog rewrites can't both
-apply cleanly.
+`strict` and `prefer` save every dependency in the default catalog, or the
+one `saveCatalogName` names: `package.json` gets `catalog:`, and a package
+the catalog doesn't list yet gets an entry. `aube update` does so for a
+dependency it gives a new range (`--latest` or `<pkg>@<version>`).
+
+They differ when the catalog has the package in another range than the one
+to save: `strict` fails, `prefer` warns and leaves the range in
+`package.json`. An exact version that the entry admits raises the entry,
+for every project that uses it.
+
+Packages of the workspace and paths stay out of catalogs.
 """
 sources.cli = []
 sources.env = ["npm_config_catalog_mode", "NPM_CONFIG_CATALOG_MODE", "AUBE_CATALOG_MODE"]
@@ -3496,6 +3497,22 @@ sources.cli = []
 sources.env = ["npm_config_catalog_prune", "NPM_CONFIG_CATALOG_PRUNE", "AUBE_CATALOG_PRUNE"]
 sources.npmrc = ["catalogPrune"]
 sources.workspaceYaml = ["catalogPrune"]
+examples = []
+
+[saveCatalogName]
+description = "The catalog that `aube add` saves dependencies in."
+type = "string"
+default = "undefined"
+docs = """
+Set to `default` or the name of a catalog, `aube add` saves new
+dependencies there, as with `--save-catalog-name`. An entry that has the
+package in another range stays, and the range goes to `package.json`,
+unless `catalogMode` is `strict`.
+"""
+sources.cli = []
+sources.env = ["npm_config_save_catalog_name", "NPM_CONFIG_SAVE_CATALOG_NAME", "AUBE_SAVE_CATALOG_NAME"]
+sources.npmrc = ["saveCatalogName"]
+sources.workspaceYaml = ["saveCatalogName"]
 examples = []
 
 [cleanupUnusedCatalogs]

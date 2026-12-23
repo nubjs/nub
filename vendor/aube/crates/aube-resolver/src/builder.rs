@@ -1,5 +1,5 @@
 use crate::{
-    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, Pick, ReadPackageHook,
+    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, Picks, ReadPackageHook,
     ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked, locked_commits,
     override_rule,
 };
@@ -68,7 +68,7 @@ impl Resolver {
             unlocked: BTreeMap::new(),
             workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
-            picks: BTreeMap::new(),
+            picks: Picks::default(),
             git_shallow_hosts: Vec::new(),
             store: None,
             optional_importer_peers: false,
@@ -142,7 +142,7 @@ impl Resolver {
                 unlocked: BTreeMap::new(),
                 workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
-                picks: BTreeMap::new(),
+                picks: Picks::default(),
                 git_shallow_hosts: Vec::new(),
                 store: None,
                 optional_importer_peers: false,
@@ -641,11 +641,10 @@ impl Resolver {
         self
     }
 
-    /// Install these picks of direct dependencies: importer path, then name in
-    /// `package.json`. For a command that picked one and saved a range that may admit
-    /// others. An override of the dependency, or a range that doesn't admit the
-    /// version, has the last word.
-    pub fn with_picks(mut self, picks: BTreeMap<String, BTreeMap<String, Pick>>) -> Self {
+    /// Install these picks of direct dependencies. For a command that picked one and
+    /// saved a range that may admit others. An override of the dependency, or a range
+    /// that doesn't admit the version, has the last word.
+    pub fn with_picks(mut self, picks: Picks) -> Self {
         self.picks = picks;
         self
     }
