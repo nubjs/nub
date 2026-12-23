@@ -132,6 +132,7 @@ pub(crate) fn settings_hoisting_limits_to_linker(
         }
     }
 }
+pub use aube_registry::config::load_global_config_yaml;
 pub(crate) use catalog_discovery::{
     CatalogMap, CatalogSource, catalog_entry_source, discover_catalogs,
     discover_catalogs_for_install, discover_named_registries, load_workspace_catalogs,
@@ -176,8 +177,7 @@ pub(crate) use settings_context::{
     with_settings_ctx_and_cli, with_user_settings_ctx, workspace_yaml_settings,
 };
 pub use settings_context::{
-    StoreV1Dirs, load_global_config_yaml, required_scripts, resolved_project_store_dir,
-    resolved_project_store_v1_dirs,
+    StoreV1Dirs, required_scripts, resolved_project_store_dir, resolved_project_store_v1_dirs,
 };
 pub(crate) use workspace_helpers::{
     NoMatchReport, collect_dep_closure, dep_closure_from, find_workspace_root,

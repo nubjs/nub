@@ -32,6 +32,9 @@ pub(crate) enum NpmrcSource {
     /// `~/.config/pnpm/auth.ini`. pnpm's global auth file. Trusted
     /// (same filesystem scope as the user `.npmrc`).
     PnpmAuth,
+    /// `~/.config/pnpm/config.yaml`, pnpm's global settings. Trusted like the
+    /// `auth.ini` beside it.
+    PnpmConfigYaml,
     /// `<project>/.npmrc`. Committed alongside the project and
     /// therefore attacker controlled when the project came from a
     /// hostile clone.
@@ -68,6 +71,7 @@ impl NpmrcSource {
                 | Self::User
                 | Self::UserSynthetic
                 | Self::PnpmAuth
+                | Self::PnpmConfigYaml
                 | Self::UserNpmrcAuthFile
                 | Self::Env
         )

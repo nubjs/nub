@@ -468,6 +468,7 @@ fn serve_one(
     }
     let headers = String::from_utf8_lossy(&request);
     let path = headers.split_whitespace().nth(1).unwrap_or("/");
+    let path = &path.replace("%2F", "/");
     asked.lock().unwrap().push(path.to_string());
     let (status, body) = match responses.get(path) {
         Some(all) if path == ADVISORIES => ("200 OK", advisories_for(all, posted.unwrap_or(&[]))),
@@ -2293,6 +2294,51 @@ fn a_bun_project_asks_the_registry_its_bun_asks() {
             "{bun}: {stderr}"
         );
         assert_eq!(project.load("leaf"), "2.0.0", "{bun}");
+    }
+}
+
+/// pnpm's global `config.yaml` outranks every `.npmrc` from pnpm 11 on, for a scope
+/// too, and the `pnpm-workspace.yaml` outranks it. pnpm 10 has no such file.
+#[test]
+fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let npmrcs = Registry::start(&[leaf("leaf@1.0.0"), leaf("@acme/leaf@1.0.0")]);
+    let globals = Registry::start(&[leaf("leaf@2.0.0"), leaf("@acme/leaf@2.0.0")]);
+    let project = npmrcs.project();
+    let config = project.home.join("config/pnpm/config.yaml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let default = format!("registry: {}\n", globals.url);
+    let scope = format!("registries: {{ '@acme': '{}' }}\n", globals.url);
+    let variable = format!("registry: '{}${{EMPTY}}'\n", globals.url);
+    let workspace = format!("registry: {}\n", npmrcs.url);
+    for (pnpm, yaml, workspace, loaded) in [
+        ("pnpm@11.29.1", &default, "", ["2.0.0", "2.0.0"]),
+        ("pnpm@12.30.1", &default, "", ["2.0.0", "2.0.0"]),
+        ("pnpm@12.30.1", &scope, "", ["1.0.0", "2.0.0"]),
+        ("pnpm@12.30.1", &variable, "", ["2.0.0", "2.0.0"]),
+        ("pnpm@12.30.1", &default, &workspace, ["1.0.0", "1.0.0"]),
+        ("pnpm@10.34.10", &default, "", ["1.0.0", "1.0.0"]),
+    ] {
+        let project = npmrcs.project();
+        let manifest = json!({
+            "packageManager": pnpm,
+            "dependencies": { "leaf": "*", "@acme/leaf": "*" },
+        });
+        project.write("package.json", &manifest.to_string());
+        if !workspace.is_empty() {
+            project.write("pnpm-workspace.yaml", workspace);
+        }
+        std::fs::write(&config, yaml).unwrap();
+        let out = project.command(&["install"]).env("EMPTY", "").output();
+        let out = out.expect("spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{pnpm}, {yaml}{stderr}");
+        let read = ["leaf", "@acme/leaf"].map(|name| project.load(name));
+        assert_eq!(read, loaded, "{pnpm}, {yaml}{workspace}");
     }
 }
 
