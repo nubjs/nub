@@ -36,7 +36,7 @@ use aube_lockfile::{
     DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind, PeerDepMeta,
 };
 use aube_util::PeerHoisting;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A peer dependency whose declared range doesn't match the version the
 /// tree actually ends up providing. Emitted as a warning by `aube install`.
@@ -509,6 +509,17 @@ pub fn hoist_missing_peers(
     options: &PeerContextOptions,
     auto_install_peers: bool,
 ) -> LockfileGraph {
+    if options.lockfile_per_project {
+        let options = &PeerContextOptions {
+            lockfile_per_project: false,
+            ..*options
+        };
+        for project in split_by_importer(&graph) {
+            let project = hoist_missing_peers(project, hoisted, options, auto_install_peers);
+            graph.importers.extend(project.importers);
+        }
+        return graph;
+    }
     // Where the root's version doesn't always win, it is left out of the probes and
     // weighed in `hoistable_peers`: one out of range is what an optional peer falls
     // back to when nothing can be hoisted.
@@ -764,6 +775,28 @@ fn reachable<'g>(graph: &'g LockfileGraph, roots: &[DirectDep]) -> Vec<&'g Locke
     packages
 }
 
+/// `graph` as one graph per importer, each with the packages that importer reaches.
+/// A package's key names the peers it bound, so what the peer passes make of these
+/// goes back into one graph.
+fn split_by_importer(graph: &LockfileGraph) -> Vec<LockfileGraph> {
+    let alone = |(importer, deps): (&String, &Vec<DirectDep>)| LockfileGraph {
+        importers: BTreeMap::from([(importer.clone(), deps.clone())]),
+        packages: reachable(graph, deps)
+            .into_iter()
+            .map(|pkg| (pkg.dep_path.clone(), pkg.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    graph.importers.iter().map(alone).collect()
+}
+
+/// Whether a key stands for the same copy of a package in all of `graphs`.
+fn name_one_copy_each(graphs: &[LockfileGraph]) -> bool {
+    let mut seen: BTreeMap<&str, &LockedPackage> = BTreeMap::new();
+    let mut packages = graphs.iter().flat_map(|graph| &graph.packages);
+    packages.all(|(key, pkg)| seen.entry(key).or_insert(pkg).dependencies == pkg.dependencies)
+}
+
 /// Strip the importer entries [`hoist_auto_installed_peers`] synthesized,
 /// once the peer-context and graph-filter passes that needed them have
 /// run.
@@ -849,10 +882,10 @@ pub struct PeerContextOptions {
     /// after every iteration of the fixed-point loop. Matches pnpm's
     /// default.
     pub dedupe_peer_dependents: bool,
-    /// When true, emit suffixes as `(version)` instead of
-    /// `(name@version)`. Affects both the package key, the reference
-    /// tails stored in `dependencies`, and the cycle-break form of
-    /// `contains_canonical_back_ref`.
+    /// When true, a suffix names each peer as `name@version`, without the
+    /// peers that peer resolved: `(react-dom@18.2.0)(react@18.2.0)` instead of
+    /// `(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Contexts that differ
+    /// in nothing else share one copy.
     pub dedupe_peers: bool,
     /// When true, unresolved peers can be satisfied by a dep declared
     /// at the root importer (`"."`) even if no ancestor scope carries
@@ -867,6 +900,10 @@ pub struct PeerContextOptions {
     pub peers_suffix_max_length: usize,
     /// Whose rules supply a peer with no provider on its package's path.
     pub hoisting: PeerHoisting,
+    /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so
+    /// [`hoist_missing_peers`] and [`apply_peer_contexts`] take each importer alone.
+    /// A package finds a peer among those of its project, never in another one.
+    pub lockfile_per_project: bool,
 }
 
 impl Default for PeerContextOptions {
@@ -877,6 +914,7 @@ impl Default for PeerContextOptions {
             resolve_from_workspace_root: true,
             peers_suffix_max_length: 1000,
             hoisting: PeerHoisting::Pnpm11,
+            lockfile_per_project: false,
         }
     }
 }
@@ -901,6 +939,32 @@ pub fn apply_peer_contexts(
     canonical: LockfileGraph,
     options: &PeerContextOptions,
 ) -> Result<LockfileGraph, crate::Error> {
+    if options.lockfile_per_project {
+        let alone = split_by_importer(&canonical);
+        let pass = |dedupe_peers| {
+            let options = &PeerContextOptions {
+                lockfile_per_project: false,
+                dedupe_peers,
+                ..*options
+            };
+            let resolved = alone.iter().cloned();
+            let resolved = resolved.map(|project| apply_peer_contexts(project, options));
+            resolved.collect::<Result<Vec<_>, _>>()
+        };
+        let mut projects = pass(options.dedupe_peers)?;
+        // A short suffix leaves out the peers of a peer, which another project can
+        // have others of. One graph holds them all, so it needs the full ones then.
+        if options.dedupe_peers && !name_one_copy_each(&projects) {
+            projects = pass(false)?;
+        }
+        let mut graph = canonical;
+        graph.packages.clear();
+        for project in projects {
+            graph.importers.extend(project.importers);
+            graph.packages.extend(project.packages);
+        }
+        return Ok(graph);
+    }
     // This pass joins `name@tail` by hand. That is the key, for a git or tarball
     // package too: the resolver and the npm, yarn and bun readers store what
     // follows the name in it. Only the pnpm reader stores a URL, and its graph
@@ -998,21 +1062,9 @@ pub fn apply_peer_contexts(
     // sits between an importer and its peer-bearing descendant.
     //
     // Runs after the fixed-point loop converges so all self-suffixes
-    // are stable, and before `dedupe_peer_suffixes` so the latter's
-    // `(name@version)` → `(version)` collapse acts on the propagated
-    // form too.
-    let current = propagate_peer_suffixes_to_ancestors(current, options);
-    // `dedupe-peers=true` rewrites the parenthesized peer suffix to
-    // drop the `name@` prefix. Done as a post-pass rather than inline
-    // so cycle detection during the fixed-point loop keeps the full
-    // `name@version` form (otherwise unrelated same-version packages
-    // would false-positive as back-references).
-    let result = if options.dedupe_peers {
-        dedupe_peer_suffixes(current)
-    } else {
-        current
-    };
-    Ok(result)
+    // are stable. It also writes the suffixes `dedupe_peers` asks for: the
+    // loop needs the nested form to tell contexts apart.
+    Ok(propagate_peer_suffixes_to_ancestors(current, options))
 }
 
 /// The peer pass every *import* path runs after parsing a foreign lockfile,
@@ -1033,8 +1085,8 @@ pub fn apply_peer_contexts(
 ///   imported lockfile stays cross-platform, so no host pruning.
 /// * A yarn v1 graph has to have its `peerDependencies` filled in first (the
 ///   format records none), or the pass has nothing to resolve.
-/// * [`PeerContextOptions::default()`] is used because import threads no
-///   settings context. Those defaults match aube's own settings defaults, so a
+/// * The options are [`PeerContextOptions::default()`]'s but for
+///   `lockfile_per_project`, because import threads no settings context. Those defaults match aube's own settings defaults, so a
 ///   project with no peer-knob overrides gets install-identical suffixes; one
 ///   that DOES override a knob (e.g. `dedupe-peers`) won't see it reflected —
 ///   a fidelity gap, never a runtime break, since a later install reads the
@@ -1044,11 +1096,15 @@ pub fn peer_pass_for_import(
     graph: LockfileGraph,
     kind: LockfileKind,
     project_dir: &std::path::Path,
+    lockfile_per_project: bool,
 ) -> Result<LockfileGraph, crate::Error> {
     if kind.records_peer_contexts() {
         return Ok(graph);
     }
-    let options = PeerContextOptions::default();
+    let options = PeerContextOptions {
+        lockfile_per_project,
+        ..Default::default()
+    };
     resolve_lockfile_peers(graph, project_dir, &options, true, |_| {})
 }
 
@@ -1210,6 +1266,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
     let LockfileGraph {
         importers,
         packages,
+        unlinked_members,
         settings,
         overrides,
         package_extensions_checksum,
@@ -1219,6 +1276,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
         skipped_optional_dependencies,
         catalogs,
         bun_config_version,
+        bun_lockfile_version,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies,
@@ -1260,6 +1318,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
     LockfileGraph {
         importers: new_importers,
         packages: new_packages,
+        unlinked_members,
         settings,
         overrides,
         package_extensions_checksum,
@@ -1269,6 +1328,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
         skipped_optional_dependencies,
         catalogs,
         bun_config_version,
+        bun_lockfile_version,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies,
@@ -1454,6 +1514,7 @@ fn apply_peer_contexts_once(
     LockfileGraph {
         importers: new_importers,
         packages: out_packages,
+        unlinked_members: canonical.unlinked_members,
         // The post-pass is pure — settings + overrides carry through
         // from the input graph untouched.
         settings: canonical.settings,
@@ -1466,6 +1527,7 @@ fn apply_peer_contexts_once(
         skipped_optional_dependencies: canonical.skipped_optional_dependencies,
         catalogs: canonical.catalogs,
         bun_config_version: canonical.bun_config_version,
+        bun_lockfile_version: canonical.bun_lockfile_version,
         patched_dependencies: canonical.patched_dependencies,
         patched_dependency_hashes: canonical.patched_dependency_hashes,
         trusted_dependencies: canonical.trusted_dependencies,
@@ -1524,7 +1586,14 @@ fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerPr
         aube_lockfile::resolve_dep_edge(name, target_tail, |key| graph.packages.contains_key(key))
             .and_then(|key| graph.packages.get(&key))
             .filter(|pkg| pkg.local_source.is_some());
-    let local = from_a_source.filter(|pkg| !is_fetched_by_url(pkg));
+    // A suffix names a `link:` by its path, and a `portal:`, which pnpm lacks, by its
+    // version. Everything else is named by its key.
+    let local = from_a_source.filter(|pkg| {
+        matches!(
+            pkg.local_source,
+            Some(LocalSource::Link(_) | LocalSource::Portal(_))
+        )
+    });
     // The tail may carry a nested peer suffix on fixed-point iterations 2+.
     let version = from_a_source.map_or(canonical_tail(target_tail), |pkg| &pkg.version);
     let context_tail = local
@@ -1752,6 +1821,24 @@ fn peer_name_from_segment(seg: &str) -> Option<&str> {
     head.rfind('@').map(|idx| &head[..idx])
 }
 
+/// How far below a project each package first appears.
+fn depths(
+    importers: &BTreeMap<String, Vec<DirectDep>>,
+    children: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, usize> {
+    let roots = importers.values().flatten().map(|dep| &dep.dep_path);
+    let mut queue: VecDeque<(&String, usize)> = roots.map(|key| (key, 0)).collect();
+    let mut depth = BTreeMap::new();
+    while let Some((key, at)) = queue.pop_front() {
+        if !depth.contains_key(key) {
+            depth.insert(key.clone(), at);
+            let below = children.get(key).into_iter().flatten();
+            queue.extend(below.map(|child| (child, at + 1)));
+        }
+    }
+    depth
+}
+
 /// The strongly connected component of every node in `edges`, numbered, by
 /// Kosaraju's two passes. Two nodes share a number exactly when each reaches the
 /// other, and a node on a self-loop shares one with itself.
@@ -1874,7 +1961,7 @@ fn with_cyclic_peer_contexts(
 /// One `(name@version…)` segment of a peer suffix, with the key of the package
 /// it names when that is certain: the segment's text is the target of the owning
 /// package's edge for the peer, in full or bare, as a peer cycle member is written
-/// once the first pass shortens it. A `file:` peer shows its manifest version,
+/// once the first pass shortens it. A `portal:` peer shows its manifest version,
 /// which can also be the key of an unrelated registry copy, so its provider stays
 /// unknown and its segment is kept as written.
 #[derive(Clone)]
@@ -1893,6 +1980,28 @@ impl PeerSegment {
         Self {
             text: text.to_string(),
             provider,
+        }
+    }
+
+    /// The segment as `dedupe-peers` writes it: the peer's name and version alone.
+    /// One from git or a URL has its source there, as pnpm 12 writes it: that release
+    /// refuses the version, and 10 and 11, which write the version, take either.
+    fn without_nested(&self, graph: &LockfileGraph) -> String {
+        match self
+            .provider
+            .as_ref()
+            .and_then(|key| graph.packages.get(key))
+        {
+            Some(peer) => {
+                let name = peer.alias_of.as_ref().unwrap_or(&peer.name);
+                match &peer.local_source {
+                    Some(source) if source.is_globally_shareable() => {
+                        format!("({})", source.dep_path(name))
+                    }
+                    _ => format!("({name}@{})", peer.version),
+                }
+            }
+            None => format!("({})", canonical_tail(self.text.trim_matches(['(', ')']))),
         }
     }
 }
@@ -1991,7 +2100,7 @@ fn propagate_peer_suffixes_to_ancestors(
 
     fn collect(
         key: &str,
-        packages: &BTreeMap<String, LockedPackage>,
+        graph: &LockfileGraph,
         forward: &BTreeMap<String, Vec<String>>,
         child_names: &BTreeMap<String, BTreeSet<String>>,
         cumulative: &mut BTreeMap<String, BTreeMap<String, PeerSegment>>,
@@ -2014,12 +2123,22 @@ fn propagate_peer_suffixes_to_ancestors(
         // Self-suffix segments. Each segment becomes one (name → segment)
         // entry. Nested segments like `(react-dom@18.2.0(react@18.2.0))`
         // are preserved as a single segment with the nested form intact.
-        let self_segments = outer_paren_segments(key);
+        // A hashed suffix names no peer, so the package's edges stand in.
+        let owner = graph.packages.get(key);
         let mut acc: BTreeMap<String, PeerSegment> = BTreeMap::new();
-        for seg in &self_segments {
+        if is_hashed_peer_suffix(&key[canonical_tail(key).len()..]) {
+            for (name, tail) in owner.into_iter().flat_map(|pkg| &pkg.dependencies) {
+                if owner.is_some_and(|pkg| pkg.peer_dependencies.contains_key(name)) {
+                    let peer = peer_provider(graph, name, tail).suffix_tail;
+                    let seg = PeerSegment::new(&format!("({name}@{peer})"), owner, name);
+                    acc.insert(name.clone(), seg);
+                }
+            }
+        }
+        for seg in outer_paren_segments(key) {
             if let Some(name) = peer_name_from_segment(seg) {
                 acc.entry(name.to_string())
-                    .or_insert_with(|| PeerSegment::new(seg, packages.get(key), name));
+                    .or_insert_with(|| PeerSegment::new(seg, owner, name));
             }
         }
 
@@ -2068,8 +2187,7 @@ fn propagate_peer_suffixes_to_ancestors(
         // Child contributions.
         if let Some(children) = forward.get(key) {
             for child in children {
-                let child_peers =
-                    collect(child, packages, forward, child_names, cumulative, visiting);
+                let child_peers = collect(child, graph, forward, child_names, cumulative, visiting);
                 for (name, seg) in child_peers {
                     if suppressed.contains(&name) {
                         continue;
@@ -2090,7 +2208,7 @@ fn propagate_peer_suffixes_to_ancestors(
     for key in &pkg_keys {
         collect(
             key,
-            &graph.packages,
+            &graph,
             &forward,
             &child_names,
             &mut cumulative,
@@ -2101,7 +2219,7 @@ fn propagate_peer_suffixes_to_ancestors(
         for dep in deps {
             collect(
                 &dep.dep_path,
-                &graph.packages,
+                &graph,
                 &forward,
                 &child_names,
                 &mut cumulative,
@@ -2118,13 +2236,9 @@ fn propagate_peer_suffixes_to_ancestors(
     //
     // Hashed-suffix keys (`name@version(<short-hash>)`, produced when a
     // package's own peer suffix exceeded `peersSuffixMaxLength`) are
-    // left untouched. The hash form discards the textual peer set
-    // by design — `outer_paren_segments` can't recover its
-    // contribution, so any rewrite we built for it would either drop
-    // the hash entirely (losing identity) or merge an incomplete
-    // descendant set with the hashed self. Preserving the original
-    // form is the conservative choice; pnpm's parity gap in that
-    // regime is bounded by the hash collision space anyway.
+    // left untouched: pnpm's parity gap in that regime is bounded by the
+    // hash collision space. Under `dedupe-peers` they are rewritten, since
+    // the shorter suffix may well fit.
     //
     // If the propagated suffix itself exceeds the cap, hash it the
     // same way `visit_peer_context` does for self suffixes — keeps
@@ -2169,15 +2283,18 @@ fn propagate_peer_suffixes_to_ancestors(
             .local_source
             .as_ref()
             .is_some_and(|s| s.is_globally_shareable())
-            || is_hashed_peer_suffix(&key[canonical.len()..])
+            || (is_hashed_peer_suffix(&key[canonical.len()..]) && !options.dedupe_peers)
         {
             return key.to_string();
         }
         let suffix = join_peer_segments(segments.values().map(|seg| {
+            if options.dedupe_peers {
+                return seg.without_nested(graph);
+            }
             let Some(provider) = &seg.provider else {
                 return seg.text.clone();
             };
-            // A package on a peer cycle is named bare, as `name@version`, in
+            // A package on a peer cycle is named without its own peers in
             // every key that names it: pnpm settles each dep path on a cycle to
             // that, so the members' own keys and `eslint-module-utils`, which
             // names `eslint-import-resolver-typescript` from outside its cycle
@@ -2185,12 +2302,16 @@ fn propagate_peer_suffixes_to_ancestors(
             // contextualized keys: two contexts of one `name@version` on an
             // acyclic chain both expand.
             if on_cycle.contains(provider) {
-                return format!("({})", canonical_tail(provider));
+                return seg.without_nested(graph);
             }
-            format!(
-                "({})",
-                propagated_key(provider, graph, segments_of, options, on_cycle, memo)
-            )
+            let peer_key = propagated_key(provider, graph, segments_of, options, on_cycle, memo);
+            // pnpm names the package, not the alias it is installed under.
+            let renamed = graph.packages.get(provider).and_then(|peer| {
+                let name = peer.alias_of.as_ref()?;
+                let version = peer_key.strip_prefix(&peer.name)?;
+                Some(format!("({name}{version})"))
+            });
+            renamed.unwrap_or_else(|| format!("({peer_key})"))
         }));
         let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
         let new_key = format!("{canonical}{effective_suffix}");
@@ -2293,6 +2414,7 @@ fn propagate_peer_suffixes_to_ancestors(
     let LockfileGraph {
         importers,
         packages,
+        unlinked_members,
         settings,
         overrides,
         package_extensions_checksum,
@@ -2302,6 +2424,7 @@ fn propagate_peer_suffixes_to_ancestors(
         skipped_optional_dependencies,
         catalogs,
         bun_config_version,
+        bun_lockfile_version,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies,
@@ -2310,6 +2433,11 @@ fn propagate_peer_suffixes_to_ancestors(
         workspace_extra_fields,
     } = graph;
 
+    let mut packages: Vec<(String, LockedPackage)> = packages.into_iter().collect();
+    if options.dedupe_peers {
+        let depth = depths(&importers, &forward);
+        packages.sort_by_key(|(key, _)| depth.get(key).copied().unwrap_or(usize::MAX));
+    }
     let mut new_packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
     for (old_key, mut pkg) in packages {
         if let Some(edges) = peer_edges.remove(&old_key) {
@@ -2332,14 +2460,10 @@ fn propagate_peer_suffixes_to_ancestors(
             *tail = rewrite_tail(name, tail);
         }
         pkg.dep_path = new_key.clone();
-        // Two old keys mapping to one new key: the lex-smaller old key
-        // wins. Because `packages` is a `BTreeMap` we iterate
-        // `(old_key, pkg)` pairs in lex order — the first insertion
-        // for any given `new_key` is therefore the one whose old_key
-        // sorts lowest, and `or_insert` makes every subsequent
-        // collision a no-op. Bodies are equal in the common case
-        // anyway (same canonical_base + same cumulative ⇒ same dep
-        // tree), so this is effectively cosmetic determinism.
+        // Two old keys mapping to one new key: the first wins. Under
+        // `dedupe-peers` that is the copy nearest to a project, as in pnpm,
+        // and otherwise the lex-smaller old key, whose body is equal in the
+        // common case (same canonical_base + same cumulative ⇒ same dep tree).
         new_packages.entry(new_key).or_insert(pkg);
     }
 
@@ -2362,9 +2486,10 @@ fn propagate_peer_suffixes_to_ancestors(
         })
         .collect();
 
-    LockfileGraph {
+    let mut graph = LockfileGraph {
         importers: new_importers,
         packages: new_packages,
+        unlinked_members,
         settings,
         overrides,
         package_extensions_checksum,
@@ -2374,232 +2499,19 @@ fn propagate_peer_suffixes_to_ancestors(
         skipped_optional_dependencies,
         catalogs,
         bun_config_version,
+        bun_lockfile_version,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies,
         runtimes,
         extra_fields,
         workspace_extra_fields,
-    }
-}
-
-/// Dedupe-peers post-pass: strip the `name@` prefix from every
-/// parenthesized peer segment in every dep_path key and reference,
-/// turning `react-dom@18.2.0(react@18.2.0)` into
-/// `react-dom@18.2.0(18.2.0)`. Nested segments get the same treatment
-/// so `a@1(b@2(c@3))` becomes `a@1(2(3))`.
-///
-/// Running this as a final post-pass (instead of inline during suffix
-/// assembly in `visit_peer_context`) keeps cycle detection correct:
-/// the detection path works against the full `name@version` form
-/// throughout the fixed-point loop, and only the serialized output
-/// gets the shorter form. A version-only inline approach would
-/// false-positive on unrelated packages that coincidentally share a
-/// version with the current package's canonical base.
-///
-/// Pure: no-op when `dedupe_peers` is off (caller gates the call);
-/// otherwise rewrites every package key, every `LockedPackage.dep_path`
-/// and `LockedPackage.dependencies` value, and every `importers[*]`
-/// DirectDep `dep_path` through the same `apply_dedupe_peers_to_tail`
-/// helper. Package bodies (integrity, metadata, etc.) are cloned
-/// verbatim.
-pub(crate) fn dedupe_peer_suffixes(graph: LockfileGraph) -> LockfileGraph {
-    // Pass 1: compute the intended deduped key for each package and
-    // tally how many distinct full-form keys map to it. Stripping
-    // `name@` from suffix segments is lossy — two variants whose peer
-    // *names* differ but whose peer *versions* coincide would collapse
-    // onto the same deduped key (e.g. `consumer@1.0.0(foo@1.0.0)` and
-    // `consumer@1.0.0(bar@1.0.0)` both → `consumer@1.0.0(1.0.0)`).
-    // `dedupe_peer_variants` already merged the peer-equivalent
-    // duplicates, so any remaining collision here represents genuinely
-    // distinct variants — losing one would silently drop its
-    // dependency wiring. We detect those collisions and keep both
-    // sides in full form.
-    let mut target_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut intended: BTreeMap<String, String> = BTreeMap::new();
-    for key in graph.packages.keys() {
-        let new_key = apply_dedupe_peers_to_key(key);
-        *target_counts.entry(new_key.clone()).or_insert(0) += 1;
-        intended.insert(key.clone(), new_key);
-    }
-    let rewrite: BTreeMap<String, String> = intended
-        .into_iter()
-        .map(|(old, new)| {
-            if target_counts.get(&new).copied().unwrap_or(0) > 1 {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_PEER_DEDUPE_COLLISION,
-                    "dedupe-peers: collision on {new} — keeping {old} in full form to avoid \
-                     dropping a distinct peer-variant"
-                );
-                (old.clone(), old)
-            } else {
-                (old, new)
-            }
-        })
-        .collect();
-
-    // Rewrite a `(child_name, tail)` reference by reconstructing the
-    // target's full-form key, looking up its effective rewrite, and
-    // stripping `child_name@` off the result to recover the tail.
-    // Tails always follow their target package's rewrite decision,
-    // so references stay consistent when a collision forces a target
-    // back to full form.
-    let rewrite_tail = |child_name: &str, tail: &str| -> String {
-        let old_key = format!("{child_name}@{tail}");
-        match rewrite.get(&old_key) {
-            Some(new_key) => new_key
-                .strip_prefix(&format!("{child_name}@"))
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| tail.to_string()),
-            None => apply_dedupe_peers_to_tail(tail),
-        }
     };
-
-    let mut new_packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
-    for (old_key, pkg) in graph.packages {
-        let new_key = rewrite
-            .get(&old_key)
-            .cloned()
-            .unwrap_or_else(|| old_key.clone());
-        let new_dependencies: BTreeMap<String, String> = pkg
-            .dependencies
-            .into_iter()
-            .map(|(n, v)| {
-                let new_v = rewrite_tail(&n, &v);
-                (n, new_v)
-            })
-            .collect();
-        let new_optional_dependencies: BTreeMap<String, String> = pkg
-            .optional_dependencies
-            .into_iter()
-            .map(|(n, v)| {
-                let new_v = rewrite_tail(&n, &v);
-                (n, new_v)
-            })
-            .collect();
-        new_packages.insert(
-            new_key.clone(),
-            LockedPackage {
-                name: pkg.name,
-                version: pkg.version,
-                integrity: pkg.integrity,
-                dependencies: new_dependencies,
-                optional_dependencies: new_optional_dependencies,
-                peer_dependencies: pkg.peer_dependencies,
-                peer_dependencies_meta: pkg.peer_dependencies_meta,
-                meta_only_peers: pkg.meta_only_peers,
-                dep_path: new_key,
-                local_source: pkg.local_source,
-                os: pkg.os,
-                cpu: pkg.cpu,
-                libc: pkg.libc,
-                bundled_dependencies: pkg.bundled_dependencies,
-                optional: pkg.optional,
-                transitive_peer_dependencies: pkg.transitive_peer_dependencies,
-                tarball_url: pkg.tarball_url,
-                registry_git_hosted: pkg.registry_git_hosted,
-                force_tarball_url: pkg.force_tarball_url,
-                alias_of: pkg.alias_of,
-                yarn_checksum: pkg.yarn_checksum,
-                engines: pkg.engines,
-                bin: pkg.bin,
-                declared_dependencies: pkg.declared_dependencies,
-                declared_dependencies_known: pkg.declared_dependencies_known,
-                license: pkg.license,
-                funding_url: pkg.funding_url,
-                extra_meta: pkg.extra_meta,
-                has_install_script: pkg.has_install_script,
-                has_shrinkwrap: pkg.has_shrinkwrap,
-                in_bundle: pkg.in_bundle,
-                deprecated: pkg.deprecated,
-            },
-        );
+    if options.dedupe_peers {
+        // What only a copy that lost out depended on.
+        graph.retain_reached();
     }
-
-    let new_importers: BTreeMap<String, Vec<DirectDep>> = graph
-        .importers
-        .into_iter()
-        .map(|(path, deps)| {
-            let rewritten = deps
-                .into_iter()
-                .map(|d| {
-                    let new_dep_path = rewrite
-                        .get(&d.dep_path)
-                        .cloned()
-                        .unwrap_or_else(|| apply_dedupe_peers_to_key(&d.dep_path));
-                    DirectDep {
-                        name: d.name,
-                        dep_path: new_dep_path,
-                        dep_type: d.dep_type,
-                        specifier: d.specifier,
-                    }
-                })
-                .collect();
-            (path, rewritten)
-        })
-        .collect();
-
-    LockfileGraph {
-        importers: new_importers,
-        packages: new_packages,
-        settings: graph.settings,
-        overrides: graph.overrides,
-        package_extensions_checksum: graph.package_extensions_checksum,
-        pnpmfile_checksum: graph.pnpmfile_checksum,
-        ignored_optional_dependencies: graph.ignored_optional_dependencies,
-        runtimes: graph.runtimes,
-        times: graph.times,
-        skipped_optional_dependencies: graph.skipped_optional_dependencies,
-        catalogs: graph.catalogs,
-        bun_config_version: graph.bun_config_version,
-        patched_dependencies: graph.patched_dependencies,
-        patched_dependency_hashes: graph.patched_dependency_hashes,
-        trusted_dependencies: graph.trusted_dependencies,
-        extra_fields: graph.extra_fields,
-        workspace_extra_fields: graph.workspace_extra_fields,
-    }
-}
-
-/// Strip `name@` from inside every parenthesized segment of a full
-/// dep_path key (e.g. `react-dom@18.2.0(react@18.2.0)` →
-/// `react-dom@18.2.0(18.2.0)`). The first `name@version` outside any
-/// parens is preserved verbatim — that's the canonical head of the
-/// dep_path and `dedupe-peers` only affects the peer suffix.
-pub(crate) fn apply_dedupe_peers_to_key(key: &str) -> String {
-    let mut parts = key.split('(');
-    let Some(first) = parts.next() else {
-        return key.to_string();
-    };
-    let mut out = String::with_capacity(key.len());
-    out.push_str(first);
-    for part in parts {
-        out.push('(');
-        // In a well-formed key, `part` looks like `name@version)` /
-        // `name@version` / `version)` / ... We strip everything up to
-        // and including the LAST `@` (scoped packages like
-        // `@types/react@18.2.0` contain two `@`s; the separator is the
-        // rightmost one). We only strip if that `@` comes before the
-        // first `)` or `(` (i.e. the segment actually starts with
-        // `name@`, not the outer parens closing with no name inside).
-        if let Some(at_idx) = part.rfind('@') {
-            let close_idx = part.find([')', '(']).unwrap_or(usize::MAX);
-            if at_idx < close_idx {
-                out.push_str(&part[at_idx + 1..]);
-                continue;
-            }
-        }
-        out.push_str(part);
-    }
-    out
-}
-
-/// Same as [`apply_dedupe_peers_to_key`] but for dep-tail values
-/// stored in `LockedPackage.dependencies` (e.g. `18.2.0(react@18.2.0)`
-/// → `18.2.0(18.2.0)`). Tails differ from keys only by lacking the
-/// leading `name@` prefix — both use the same parens-based suffix
-/// shape, so the algorithm is identical.
-fn apply_dedupe_peers_to_tail(tail: &str) -> String {
-    apply_dedupe_peers_to_key(tail)
+    graph
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2804,12 +2716,8 @@ fn visit_peer_context<'g>(
     // breaking is cosmetic and should not change what packages exist
     // or which snapshot entries reference each other.
     //
-    // Cycle detection is always done against the full `name@version`
-    // canonical base — even when `dedupe-peers=true` is on, because
-    // the version-only form is ambiguous (two unrelated packages at
-    // the same version would false-positive). `dedupe-peers` is
-    // applied as a post-pass over the final graph in
-    // `dedupe_peer_suffixes` after cycle detection is done.
+    // `dedupe-peers` changes nothing here: contexts are told apart by the
+    // nested form, and `propagate_peer_suffixes_to_ancestors` shortens it.
     let suffix = join_peer_segments(peer_context.iter().map(|(n, provider)| {
         let cycles_back = contains_canonical_back_ref(&provider.context_tail, &canonical_base);
         let display_v = if cycles_back {
@@ -2980,6 +2888,7 @@ fn visit_peer_context<'g>(
             force_tarball_url: pkg.force_tarball_url,
             alias_of: pkg.alias_of.clone(),
             yarn_checksum: pkg.yarn_checksum.clone(),
+            bun_git_tag: pkg.bun_git_tag.clone(),
             engines: pkg.engines.clone(),
             bin: pkg.bin.clone(),
             declared_dependencies: pkg.declared_dependencies.clone(),

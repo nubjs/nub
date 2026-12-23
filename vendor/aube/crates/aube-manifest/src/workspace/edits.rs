@@ -7,8 +7,12 @@
 //! `remove_map_entry` pair that routes through `config_write_target`
 //! to mutate whichever file holds the value today.
 
-use super::config::{ConfigWriteTarget, config_write_target, workspace_yaml_existing};
+use super::config::{
+    ConfigWriteTarget, config_write_target, pnpm_setting_target, workspace_yaml_existing,
+};
+use super::document::Document;
 use super::yaml_render::render_document;
+use aube_util::OverridesHome;
 use std::path::{Path, PathBuf};
 
 /// The manifest config namespaces, compatible first (lower precedence),
@@ -368,6 +372,85 @@ pub fn set_pnpm_allow_builds_entries(
     Ok(())
 }
 
+/// Add `entries` to the map `name` in `package.json`, at the top level or in
+/// the `namespace` object, creating what is missing.
+pub fn extend_manifest_map<'a>(
+    project_dir: &Path,
+    namespace: Option<&str>,
+    name: &str,
+    entries: impl IntoIterator<Item = (&'a str, serde_json::Value)>,
+) -> Result<PathBuf, crate::Error> {
+    let path = project_dir.join("package.json");
+    let raw = std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
+    let style = crate::detect_json_style(&raw);
+    let mut json = crate::parse_json::<serde_json::Value>(&path, raw)?;
+    let mut at = &mut json;
+    for key in namespace.into_iter().chain([name]) {
+        at = at
+            .as_object_mut()
+            .map(|object| object.entry(key).or_insert_with(|| serde_json::json!({})))
+            .filter(|value| value.is_object())
+            .ok_or_else(|| {
+                crate::Error::YamlParse(path.clone(), format!("`{key}` is not an object"))
+            })?;
+    }
+    for (key, value) in entries {
+        at[key] = value;
+    }
+    let out = crate::serialize_json_with_style(&json, &style)
+        .map_err(|e| crate::Error::YamlParse(path.clone(), format!("failed to serialize: {e}")))?;
+    aube_util::fs_atomic::atomic_write(&path, out.as_bytes())
+        .map_err(|e| crate::Error::Io(path.clone(), e))?;
+    Ok(path)
+}
+
+/// Add `entries` to the map `name` among a pnpm project's settings, where that
+/// pnpm reads it. Returns the file and the field in it.
+pub fn extend_pnpm_setting<'a>(
+    project_dir: &Path,
+    name: &str,
+    entries: impl IntoIterator<Item = (&'a str, serde_json::Value)>,
+) -> Result<(PathBuf, String), crate::Error> {
+    match pnpm_setting_target(project_dir, name)? {
+        ConfigWriteTarget::WorkspaceYaml(path) => {
+            edit_workspace_yaml(&path, |map| {
+                let submap = workspace_yaml_submap(map, name, &path)?;
+                for (key, value) in entries {
+                    let value = yaml_serde::to_value(value)
+                        .map_err(|e| crate::Error::YamlParse(path.clone(), e.to_string()))?;
+                    submap.insert(key.into(), value);
+                }
+                Ok(())
+            })?;
+            Ok((path, name.to_string()))
+        }
+        ConfigWriteTarget::PackageJson => {
+            let path = extend_manifest_map(project_dir, Some("pnpm"), name, entries)?;
+            Ok((path, format!("pnpm.{name}")))
+        }
+    }
+}
+
+/// Add `overrides` where the project's package manager reads them. Returns the
+/// file and the field in it.
+pub fn add_overrides(
+    project_dir: &Path,
+    overrides: &aube_util::overrides::OverrideMap,
+) -> Result<(PathBuf, String), crate::Error> {
+    let entries = overrides
+        .iter()
+        .map(|(name, version)| (name.as_str(), version.as_str().into()));
+    let field = match aube_util::engine_context().overrides_home {
+        OverridesHome::Overrides => "overrides",
+        OverridesHome::Resolutions => "resolutions",
+        OverridesHome::PnpmSettings => {
+            return extend_pnpm_setting(project_dir, "overrides", entries);
+        }
+    };
+    let path = extend_manifest_map(project_dir, None, field, entries)?;
+    Ok((path, field.to_string()))
+}
+
 /// Upsert a single `<map>.<entry>` pair into the project's
 /// workspace-level config. Routes through [`config_write_target`]:
 /// workspace yaml when one exists, otherwise `<pnpm|aube>.<map>` in
@@ -477,21 +560,14 @@ pub(super) fn workspace_yaml_submap<'a>(
 /// reconcile). Used to merge an auto-persisted list setting with what's already
 /// recorded before writing the canonical form back.
 pub fn read_workspace_yaml_string_list(path: &Path, key: &str) -> Vec<String> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = crate::parse_yaml::<yaml_serde::Value>(path, content) else {
-        return Vec::new();
-    };
-    doc.as_mapping()
-        .and_then(|m| m.get(yaml_serde::Value::String(key.to_string())))
-        .and_then(|v| v.as_sequence())
-        .map(|seq| {
-            seq.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    let settings = super::config::read_workspace_yaml(path).unwrap_or_default();
+    settings
+        .get(key)
+        .and_then(yaml_serde::Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
 }
 
 /// Set the top-level string-sequence `key` in the workspace yaml at `path` to
@@ -517,48 +593,19 @@ pub fn edit_workspace_yaml<F>(path: &Path, f: F) -> Result<PathBuf, crate::Error
 where
     F: FnOnce(&mut yaml_serde::Mapping) -> Result<(), crate::Error>,
 {
-    use yaml_serde::{Mapping, Value};
-
-    let original_source: Option<String> = if path.exists() {
-        let content =
-            std::fs::read_to_string(path).map_err(|e| crate::Error::Io(path.to_path_buf(), e))?;
-        if content.trim().is_empty() {
-            None
-        } else {
-            Some(content)
+    let document = Document::read(path)?;
+    let before = document.settings()?;
+    let mut after = before.clone();
+    f(&mut after)?;
+    let mut written = path.to_path_buf();
+    for (file, settings) in document.changes(&before, &after) {
+        write_workspace_yaml(&file.path, file.source.as_deref(), &file.written, &settings)?;
+        written.clone_from(&file.path);
+        if let Some(project_dir) = path.parent() {
+            super::config::invalidate_cache(project_dir);
         }
-    } else {
-        None
-    };
-
-    let mut doc: Value = match original_source.as_deref() {
-        Some(content) => crate::parse_yaml(path, content.to_string())?,
-        None => Value::Null,
-    };
-    // A file holding only comments parses to null, like an empty one.
-    if doc.is_null() {
-        doc = Value::Mapping(Mapping::new());
     }
-
-    let map = doc.as_mapping_mut().ok_or_else(|| {
-        crate::Error::YamlParse(
-            path.to_path_buf(),
-            "top-level yaml must be a mapping".to_string(),
-        )
-    })?;
-
-    let before = map.clone();
-    f(map)?;
-    if *map == before {
-        return Ok(path.to_path_buf());
-    }
-
-    let after = std::mem::take(map);
-    write_workspace_yaml(path, original_source.as_deref(), &before, &after)?;
-    if let Some(project_dir) = path.parent() {
-        super::config::invalidate_cache(project_dir);
-    }
-    Ok(path.to_path_buf())
+    Ok(written)
 }
 
 /// Persist a structural change against `path` while preserving untouched

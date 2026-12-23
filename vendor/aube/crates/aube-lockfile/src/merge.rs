@@ -15,7 +15,11 @@
 //! `tracing`. Stable tie-breaking: equal semver keeps the base file
 //! value (or the first branch file in sorted-filename order).
 
-use crate::{DirectDep, LockfileGraph, pnpm};
+use crate::io::parse_one;
+use crate::{
+    DirectDep, Error, LockfileGraph, LockfileKind, ParseOptions, lockfile_to_read, pnpm,
+    read_lockfile,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -98,6 +102,51 @@ pub fn merge_branch_lockfiles(
     }
 
     Ok(report)
+}
+
+/// The two sides of a lockfile Git left with conflict markers, merged as
+/// branch lockfiles are, so an install keeps the versions either side locked.
+/// `None` when the file has no such markers, and an error when a side of it
+/// doesn't parse.
+pub fn merge_conflicted_lockfile(
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+    options: ParseOptions,
+) -> Option<Result<(LockfileGraph, LockfileKind), Error>> {
+    let (path, kind) = lockfile_to_read(project_dir)?;
+    let [ours, theirs] = conflict_sides(&read_lockfile(&path).ok()?)?;
+    let parse = |side| parse_one(&path, side, kind, manifest, options);
+    Some(parse(ours).and_then(|mut merged| {
+        merge_into(&mut merged, parse(theirs)?, &mut MergeReport::default());
+        Ok((merged, kind))
+    }))
+}
+
+/// Our text and theirs, from a file with Git conflict markers. What the diff3
+/// styles put between `|||||||` and `=======`, the common ancestor, is in
+/// neither.
+fn conflict_sides(content: &str) -> Option<[String; 2]> {
+    let mut sides = [String::new(), String::new()];
+    let mut in_sides = [true, true];
+    let mut conflicted = false;
+    for line in content.split_inclusive('\n') {
+        in_sides = match line.get(..7) {
+            Some("<<<<<<<") => {
+                conflicted = true;
+                [true, false]
+            }
+            Some("|||||||") if conflicted => [false, false],
+            Some("=======") if conflicted => [false, true],
+            Some(">>>>>>>") if conflicted => [true, true],
+            _ => {
+                for (side, _) in sides.iter_mut().zip(in_sides).filter(|(_, on)| *on) {
+                    side.push_str(line);
+                }
+                continue;
+            }
+        };
+    }
+    conflicted.then_some(sides)
 }
 
 /// Return whether the current git branch (if any) matches the
@@ -334,11 +383,12 @@ fn merge_into(dst: &mut LockfileGraph, src: LockfileGraph, report: &mut MergeRep
             }
         }
     }
-    let mut seen: aube_util::collections::FxSet<String> =
-        dst.trusted_dependencies.iter().cloned().collect();
-    for name in src.trusted_dependencies {
-        if seen.insert(name.clone()) {
-            dst.trusted_dependencies.push(name);
+    if let Some(names) = src.trusted_dependencies {
+        let merged = dst.trusted_dependencies.get_or_insert_default();
+        for name in names {
+            if !merged.contains(&name) {
+                merged.push(name);
+            }
         }
     }
     for (importer_key, entries) in src.skipped_optional_dependencies {
@@ -519,6 +569,18 @@ mod tests {
     }
 
     #[test]
+    fn conflict_sides_are_each_side_with_what_both_share() {
+        let merge = "a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\nz\n";
+        let diff3 = merge.replace("=======", "||||||| base\nancestor\n=======");
+        for content in [merge.to_string(), diff3, merge.replace('\n', "\r\n")] {
+            let [ours, theirs] = conflict_sides(&content).unwrap();
+            assert_eq!(ours.lines().collect::<Vec<_>>(), ["a", "ours", "z"]);
+            assert_eq!(theirs.lines().collect::<Vec<_>>(), ["a", "theirs", "z"]);
+        }
+        assert!(conflict_sides("a\n=======\nb\n").is_none());
+    }
+
+    #[test]
     fn existing_version_from_dep_path_handles_forms() {
         let plain = DirectDep {
             name: "react".into(),
@@ -630,14 +692,12 @@ mod tests {
     #[test]
     fn merge_into_preserves_trusted_dependencies() {
         let mut dst = LockfileGraph::default();
-        let mut src = LockfileGraph::default();
-        src.trusted_dependencies.push("esbuild".into());
+        let src = LockfileGraph {
+            trusted_dependencies: Some(vec!["esbuild".into()]),
+            ..Default::default()
+        };
         let mut report = MergeReport::default();
         merge_into(&mut dst, src, &mut report);
-        assert!(
-            dst.trusted_dependencies.iter().any(|n| n == "esbuild"),
-            "trusted_dependencies was dropped on merge: {:?}",
-            dst.trusted_dependencies
-        );
+        assert_eq!(dst.trusted_dependencies, Some(vec!["esbuild".to_string()]));
     }
 }

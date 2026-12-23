@@ -66,10 +66,6 @@
 //!   engine entry.) Approximations vs upstream: no project-file lock during
 //!   the write (`take_project_lock` is crate-private; the write itself is
 //!   atomic), and the manifest root is a bounded package.json walk-up.
-//! - **`update --depth` is intercepted** (cleared before dispatch, nub-side
-//!   warning emitted): the engine's own warning names aube and
-//!   `aube-lock.yaml` via a raw `eprintln!` the presentation layer can't
-//!   reach.
 //! - **`dlx` with no command / leading `--help`** renders nub-side help: the
 //!   engine's internal help path prints aube's own CLI help (the trailing
 //!   var-arg swallows `--help` before the parser can settle it).
@@ -720,16 +716,7 @@ fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
 }
 
 fn run_update(typed: &str, args: &[String]) -> Result<i32> {
-    let (globals, mut verb) = parse_or_return!(UpdateCli, typed, args);
-    // Intercept `--depth` (engine parity no-op): the engine's own warning
-    // names aube + aube-lock.yaml via a raw eprintln the rewrite can't
-    // reach. Same semantics, nub's wording.
-    if let Some(depth) = verb.depth.take() {
-        present::warn(&format!(
-            "warn: --depth {depth} is ignored; nub only refreshes direct deps. \
-             For a full refresh, delete the lockfile and run `nub install`."
-        ));
-    }
+    let (globals, verb) = parse_or_return!(UpdateCli, typed, args);
     // Same ordering requirement as `run_install` / `run_add`.
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
@@ -813,7 +800,9 @@ fn run_prune(typed: &str, args: &[String]) -> Result<i32> {
     // reprint is suppressed too; the guard drops before `finish`.
     let result = with_output(&globals.output, || {
         let (result, captured) = super::with_fd_captured(2, || {
-            session.runtime.block_on(aube::commands::prune::run(verb))
+            session
+                .runtime
+                .block_on(aube::commands::prune::run(verb, globals.effective_filter()))
         });
         eprint!(
             "{}",
@@ -856,7 +845,10 @@ fn run_unlink(typed: &str, args: &[String]) -> Result<i32> {
     // `--silent` the output guard redirects stderr, suppressing the reprint.
     let result = with_output(&globals.output, || {
         let (result, captured) = super::with_fd_captured(2, || {
-            session.runtime.block_on(aube::commands::unlink::run(verb))
+            session.runtime.block_on(aube::commands::unlink::run(
+                verb,
+                globals.effective_filter(),
+            ))
         });
         eprint!("{}", present::rewrite(&captured));
         result
@@ -1203,75 +1195,105 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
     // moved aside for the parse (so detection falls through to the foreign
     // formats) and deleted on success / restored on failure — gated on
     // `--force`, mirroring upstream's existence check on its own target.
-    let target_name = aube_lockfile::pnpm_lock_filename(&root);
-    let target = root.join(&target_name);
-    let backup = if target.exists() {
-        if !force {
-            return Err(miette!(
-                "{target_name} already exists\nRemove it first, or pass --force to overwrite"
-            ));
-        }
-        let aside = root.join(format!("{target_name}.import-backup"));
-        std::fs::rename(&target, &aside)
+    let destinations = aube::commands::install::import_destinations(&root)?;
+    let targets: Vec<PathBuf> = destinations
+        .iter()
+        .map(|dir| dir.join(aube_lockfile::pnpm_lock_filename(dir)))
+        .collect();
+    let shown = |target: &Path| {
+        let path = target.strip_prefix(&root).unwrap_or(target);
+        path.display().to_string()
+    };
+    if let Some(target) = targets.iter().find(|target| target.exists() && !force) {
+        return Err(miette!(
+            "{} already exists\nRemove it first, or pass --force to overwrite",
+            shown(target)
+        ));
+    }
+    let mut replaced = ReplacedLockfiles::default();
+    for target in &targets {
+        replaced
+            .set_aside(target)
             .into_diagnostic()
-            .wrap_err_with(|| format!("failed to move {target_name} aside"))?;
-        Some(aside)
-    } else {
-        None
-    };
-    let restore = |aside: &Option<PathBuf>| {
-        if let Some(aside) = aside {
-            let _ = std::fs::rename(aside, &target);
-        }
-    };
+            .wrap_err_with(|| format!("failed to move {} aside", shown(target)))?;
+    }
 
     let (mut graph, kind) = match aube_lockfile::parse_for_import(&root, &manifest) {
         Ok(pair) => pair,
         Err(aube_lockfile::Error::NotFound(_)) => {
-            restore(&backup);
             return Err(miette!(
                 "no source lockfile found\n\
                  Expected one of: package-lock.json, npm-shrinkwrap.json, yarn.lock, bun.lock"
             ));
         }
-        Err(e) => {
-            restore(&backup);
-            return Err(miette::Report::new(e)).wrap_err("failed to parse source lockfile");
-        }
+        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse source lockfile"),
     };
 
-    if let Err(e) = super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root) {
-        restore(&backup);
-        return Err(miette!("{e:#}"));
-    }
+    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root)
+        .map_err(|e| miette!("{e:#}"))?;
 
     // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
     // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
     // contextualized here or nothing downstream ever restores the edges (#453).
-    let graph = match aube_resolver::peer_pass_for_import(graph, kind, &root) {
-        Ok(graph) => graph,
-        // Restore a moved-aside pnpm-lock like every other error path here;
-        // a bare `?` would orphan the user's original as `.import-backup`.
-        Err(e) => {
-            restore(&backup);
-            return Err(miette!("peer-context pass failed: {e}"));
-        }
-    };
+    let per_project = destinations.len() > 1;
+    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root, per_project)
+        .map_err(|e| miette!("peer-context pass failed: {e}"))?;
 
-    match aube_lockfile::write_lockfile_as(&root, &graph, &manifest, LockfileKind::Pnpm) {
-        Ok(_) => {
-            if let Some(aside) = backup {
-                let _ = std::fs::remove_file(aside);
+    let write = aube::commands::install::write_imported_lockfile;
+    let written = write(&root, &graph, &destinations, LockfileKind::Pnpm)?;
+    replaced.discard();
+    let projects = match written {
+        1 => String::new(),
+        n => format!(" in {n} projects"),
+    };
+    Ok(format!(
+        "Imported {} packages from {} to {}{projects}",
+        graph.packages.len(),
+        kind.filename(),
+        shown(&targets[0]),
+    ))
+}
+
+/// The lockfiles an import replaces. Unless it succeeds, each is put back and one
+/// that wasn't there before is removed.
+#[derive(Default)]
+struct ReplacedLockfiles(Vec<(PathBuf, Option<PathBuf>)>);
+
+impl ReplacedLockfiles {
+    fn set_aside(&mut self, target: &Path) -> std::io::Result<()> {
+        let aside = if target.exists() {
+            let mut name = target.as_os_str().to_owned();
+            name.push(".import-backup");
+            let aside = PathBuf::from(name);
+            std::fs::rename(target, &aside)?;
+            Some(aside)
+        } else {
+            None
+        };
+        self.0.push((target.to_path_buf(), aside));
+        Ok(())
+    }
+
+    /// A project that the imported lockfile doesn't know gets its own back.
+    fn discard(mut self) {
+        for (target, aside) in std::mem::take(&mut self.0) {
+            if let Some(aside) = aside {
+                let _ = match target.exists() {
+                    true => std::fs::remove_file(aside),
+                    false => std::fs::rename(aside, target),
+                };
             }
-            Ok(format!(
-                "Imported {} packages from {} to {target_name}",
-                graph.packages.len(),
-                kind.filename(),
-            ))
         }
-        Err(e) => {
-            restore(&backup);
-            Err(miette::Report::new(e)).wrap_err_with(|| format!("failed to write {target_name}"))
+    }
+}
+
+impl Drop for ReplacedLockfiles {
+    fn drop(&mut self) {
+        for (target, aside) in &self.0 {
+            let _ = match aside {
+                Some(aside) => std::fs::rename(aside, target),
+                None => std::fs::remove_file(target),
+            };
         }
     }
 }
@@ -1540,9 +1562,6 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         super::note_explicit_pnpmfile_choice();
     }
     let session = super::engine_session(flags.dir.as_deref())?;
-    if let Some(err) = pnpm_lockfile_version_preflight(&session) {
-        return Err(err);
-    }
     if let Some(code) = settled_empty_selection(
         &flags.output,
         &session,
@@ -1632,6 +1651,12 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         cli_flags,
         super::env_snapshot(),
     );
+    // `No` starts over from a lockfile it can't read, as pnpm does.
+    if opts.mode != FrozenMode::No
+        && let Some(err) = pnpm_lockfile_version_preflight(&session)
+    {
+        return Err(err);
+    }
     // The settings hash makes release-policy drift miss the no-op warm path.
     // Once there is real install work, opt into revalidating the existing
     // lockfile picks under the effective age gate. The engine only re-resolves
@@ -2011,15 +2036,13 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
 
 /// The pnpm `lockfileVersion` major that nub's embedded reader understands.
 /// pnpm 9+ writes `lockfileVersion: '9.0'`; pnpm 8 wrote `'6.0'`, pnpm 7
-/// `'5.4'`, and so on. The reader only models the v9 `importers:` shape — a
-/// v6/v5.4 lockfile's top-level `dependencies:` map deserializes as an empty
-/// project, so an install against it would silently link nothing. This gate
-/// turns that silent no-op into an upfront refusal.
+/// `'5.4'`, and so on, and pnpm 12 writes `'13.0'` where `lockfile.format`
+/// asks for it. The engine refuses the others too, but only once it reads the
+/// lockfile, and `nub ci` has deleted `node_modules` by then.
 const PNPM_SUPPORTED_LOCKFILE_MAJOR: u64 = 9;
 
 /// Pre-flight: refuse an install when the active `pnpm-lock.yaml` is a
-/// `lockfileVersion` nub can't read (anything but v9 today), instead of
-/// treating the unreadable lockfile as an empty project and linking nothing.
+/// `lockfileVersion` nub can't read (anything but v9 today).
 ///
 /// Returns `Some(err)` to abort, `None` to proceed. Fires only for a real
 /// on-disk `pnpm-lock.yaml` that is the project's *resolved* lockfile (kind
@@ -2046,21 +2069,20 @@ fn pnpm_lockfile_version_preflight(session: &EngineSession) -> Option<anyhow::Er
     if major == Some(PNPM_SUPPORTED_LOCKFILE_MAJOR) {
         return None;
     }
-    Some(unsupported_lockfile_version_error(&version))
+    Some(unsupported_lockfile_version_error(version))
 }
 
-/// Read just the top-level `lockfileVersion` scalar from a `pnpm-lock.yaml`,
-/// normalized to a dotted string. pnpm has written it both quoted
-/// (`'9.0'` / `'6.0'`) and bare-numeric (`5.4`), so we accept either YAML
-/// scalar shape and render it back as a dotted version string.
-fn parse_pnpm_lockfile_version(content: &str) -> Option<String> {
-    let root: serde_yaml::Value = serde_yaml::from_str(content).ok()?;
-    let version = root.get("lockfileVersion")?;
-    match version {
-        serde_yaml::Value::String(s) => Some(s.clone()),
-        serde_yaml::Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
+/// The `lockfileVersion` a `pnpm-lock.yaml` declares, read off its own line in
+/// the document after pnpm 11's leading one. pnpm has written it quoted
+/// (`'9.0'`), bare (`5.4`) and, in the v13 format, as JSON.
+fn parse_pnpm_lockfile_version(content: &str) -> Option<&str> {
+    let (_, main) = aube_lockfile::pnpm::split_env_document(content);
+    main.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        let version = value.trim_matches(|c: char| !c.is_ascii_digit());
+        (key.trim().trim_matches('"') == "lockfileVersion" && !version.is_empty())
+            .then_some(version)
+    })
 }
 
 /// The hard-error for an unreadable `pnpm-lock.yaml` version. Carries the
@@ -2069,9 +2091,14 @@ fn parse_pnpm_lockfile_version(content: &str) -> Option<String> {
 /// detected version plus the re-lock remedy.
 fn unsupported_lockfile_version_error(version: &str) -> anyhow::Error {
     let pnpm_era = pnpm_era_for_lockfile_version(version);
+    let help = if version.starts_with("13") {
+        "Remove `format: v13` under `lockfile` in pnpm-workspace.yaml and re-lock (`pnpm install`), then `nub install`."
+    } else {
+        "Re-lock under pnpm 9+ (`pnpm install`), then `nub install`."
+    };
     let report = miette::miette!(
         code = aube_codes::errors::ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT,
-        help = "Re-lock under pnpm 9+ (`pnpm install`), then `nub install`.",
+        help = help,
         "pnpm-lock.yaml is lockfileVersion {version}{pnpm_era}; nub reads v9 (pnpm 9+)."
     );
     anyhow::anyhow!("{}", present::render_report(&report))
@@ -2704,24 +2731,24 @@ mod tests {
         }
     }
 
-    /// The pnpm lockfile-version scalar is read from either YAML shape pnpm
-    /// has shipped — quoted (`'9.0'` / `'6.0'`) and bare-numeric (`5.4`) —
-    /// and missing/garbage returns None (the engine diagnoses those).
+    /// The pnpm lockfile version is read from every shape pnpm has shipped,
+    /// past pnpm 11's leading document, whose own version says nothing about
+    /// the project's. Missing or garbage returns None (the engine diagnoses
+    /// those).
     #[test]
-    fn pnpm_lockfile_version_parses_quoted_and_numeric_scalars() {
-        assert_eq!(
-            parse_pnpm_lockfile_version("lockfileVersion: '9.0'\nimporters:\n"),
-            Some("9.0".to_string())
-        );
-        assert_eq!(
-            parse_pnpm_lockfile_version("lockfileVersion: '6.0'\ndependencies:\n"),
-            Some("6.0".to_string())
-        );
-        assert_eq!(
-            parse_pnpm_lockfile_version("lockfileVersion: 5.4\ndependencies:\n"),
-            Some("5.4".to_string())
-        );
-        assert_eq!(parse_pnpm_lockfile_version("importers:\n  .: {}\n"), None);
+    fn pnpm_lockfile_version_is_read_from_every_shape_pnpm_writes() {
+        for (content, version) in [
+            ("lockfileVersion: '9.0'\nimporters:\n", Some("9.0")),
+            ("lockfileVersion: '6.0'\ndependencies:\n", Some("6.0")),
+            ("lockfileVersion: 5.4\ndependencies:\n", Some("5.4")),
+            (
+                "---\nlockfileVersion: '9.0'\n\n---\n{\n\t\"lockfileVersion\": \"13.0\",\n",
+                Some("13.0"),
+            ),
+            ("importers:\n  .: {}\n", None),
+        ] {
+            assert_eq!(parse_pnpm_lockfile_version(content), version, "{content}");
+        }
     }
 
     /// The refusal names the detected version, the pnpm era that wrote it,
@@ -2738,6 +2765,10 @@ mod tests {
             msg.contains("ERR_NUB_LOCKFILE_UNSUPPORTED_FORMAT") && !msg.contains("ERR_AUBE_"),
             "code must be rebranded to nub's namespace: {msg}"
         );
+
+        let msg = unsupported_lockfile_version_error("13.0").to_string();
+        assert!(msg.contains("lockfileVersion 13.0;"), "{msg}");
+        assert!(msg.contains("Remove `format: v13`"), "{msg}");
 
         // An unrecognized version still refuses, just without the era hint.
         let msg = unsupported_lockfile_version_error("4.0").to_string();

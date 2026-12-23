@@ -346,7 +346,8 @@ pub(crate) const PHANTOM_SCANNER_VERSION: u32 = 7;
 ///
 /// Version 2 is the same story through the planner: ejecting a registry package
 /// with a project-local child moves no hash either, so a tree holding that dangling
-/// link would otherwise stay "up to date".
+/// link would otherwise stay "up to date". Version 3 adds the parents of `link:`
+/// children, whose link led to whichever project was installed last.
 ///
 /// Same shape and same remedy as aube's `hoisted_layout_algo` salt, which exists
 /// because a hoisted-layout algorithm change likewise left the graph hash
@@ -364,7 +365,7 @@ pub(crate) const PHANTOM_SCANNER_VERSION: u32 = 7;
 /// non-empty" is NOT available — the closure needs the resolved graph, and this
 /// hash is computed before resolution. The auto-install path (`nub run`) does not
 /// pay it at all: it passes no CLI flags, which skips the settings-hash check.
-pub(crate) const GVS_EJECT_ALGO_VERSION: u32 = 2;
+pub(crate) const GVS_EJECT_ALGO_VERSION: u32 = 3;
 
 /// THE single source of truth for a phantom sidecar's location: the versioned
 /// subdir `<phantom_cache_dir>/s<PHANTOM_SCANNER_VERSION>/<fingerprint>.json`.

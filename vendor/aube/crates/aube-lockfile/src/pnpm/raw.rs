@@ -1,7 +1,9 @@
-use crate::{GitSource, LocalSource, RemoteTarballSource};
+use crate::{GitSource, LocalSource, RemoteTarballSource, ResolutionSettings};
 use aube_manifest::BundledDependencies;
 use aube_util::overrides::OverrideMap;
+use aube_util::pkg::PlainRanges;
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Parse `pnpm-lock.yaml` content, tolerating pnpm v11's multi-document
@@ -134,8 +136,11 @@ pub(super) fn parse_raw_lockfile_serde(
         }
     }
     match (best, first_err) {
-        (Some((_, raw)), _) => Ok(raw),
-        (None, Some(e)) => Err(e),
+        // Also when an earlier document parsed: pnpm 11+ leads with an env
+        // document, and taking that one for the project's would drop every
+        // dependency of a project document Git left conflicted.
+        (_, Some(e)) => Err(e),
+        (Some((_, raw)), None) => Ok(raw),
         // No documents at all — defer to the single-doc parser so the
         // error surface matches what callers saw before.
         (None, None) => yaml_serde::from_str(content),
@@ -283,7 +288,49 @@ pub(super) struct RawSettings {
     #[serde(default)]
     pub(super) exclude_links_from_lockfile: Option<bool>,
     #[serde(default)]
+    pub(super) dedupe_peers: Option<bool>,
+    #[serde(default)]
+    pub(super) peers_suffix_max_length: Option<u64>,
+    #[serde(default)]
+    pub(super) inject_workspace_packages: Option<bool>,
+    #[serde(default)]
+    pub(super) auto_dedupe: Option<bool>,
+    #[serde(default)]
+    pub(super) dedupe_injected_deps: Option<bool>,
+    #[serde(default)]
+    pub(super) dedupe_peer_dependents: Option<bool>,
+    #[serde(default)]
+    pub(super) link_workspace_packages: Option<Value>,
+    #[serde(default)]
     pub(super) lockfile_include_tarball_url: Option<bool>,
+}
+
+impl RawSettings {
+    /// `None` unless every one is there, in a value known here.
+    pub(super) fn resolution(&self) -> Option<ResolutionSettings> {
+        let recorded = self.link_workspace_packages.as_ref()?;
+        Some(ResolutionSettings {
+            auto_dedupe: self.auto_dedupe?,
+            dedupe_injected_deps: self.dedupe_injected_deps?,
+            dedupe_peer_dependents: self.dedupe_peer_dependents?,
+            plain_ranges: [
+                PlainRanges::Registry,
+                PlainRanges::Projects,
+                PlainRanges::ProjectsDeep,
+            ]
+            .into_iter()
+            .find(|plain_ranges| link_workspace_packages(*plain_ranges) == *recorded)?,
+        })
+    }
+}
+
+/// `linkWorkspacePackages` as the header records it.
+pub(super) fn link_workspace_packages(plain_ranges: PlainRanges) -> Value {
+    match plain_ranges {
+        PlainRanges::Registry => Value::Bool(false),
+        PlainRanges::Members | PlainRanges::Projects => Value::Bool(true),
+        PlainRanges::ProjectsDeep => Value::String("deep".to_string()),
+    }
 }
 
 #[derive(Debug, Deserialize)]

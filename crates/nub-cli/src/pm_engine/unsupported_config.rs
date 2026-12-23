@@ -453,6 +453,28 @@ pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -
     npmrc_value_in(&npmrc_paths_inner(root, include_global), key)
 }
 
+/// A setting from the `pnpm-workspace.yaml` an install of the project at `dir`
+/// reads, for the commands that start without the engine. The file is pnpm's,
+/// so only a pnpm project has it read. Its text is searched for `key` first:
+/// `nub run` asks on every start, and parsing a big catalog would cost more than
+/// the rest of the lookup.
+pub(crate) fn pnpm_workspace_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
+    let root = aube_util::path::project_ancestors(dir)
+        .find(|dir| dir.join("pnpm-workspace.yaml").is_file())?;
+    let text = read_config_text(&root.join("pnpm-workspace.yaml"))?;
+    if !text.contains(key) || !super::reads_pnpm_files(dir) {
+        return None;
+    }
+    let settings = crate::pm_engine::use_nub::read_workspace_yaml(root).ok()??;
+    let value = settings.get(key)?;
+    match value.as_str() {
+        Some(shell) if key == "scriptShell" => {
+            Some(aube_manifest::workspace::script_shell_in(root, shell).into())
+        }
+        _ => Some(value.clone()),
+    }
+}
+
 fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {
     npmrc_value_in(paths, key).is_some_and(|v| {
         let v = v.trim();
@@ -625,7 +647,7 @@ mod tests {
     /// set→use→restore window must be held under a lock or it races sibling
     /// tests — every `scan_unsupported_config` call reads
     /// `dirs_next::home_dir()`. Poison-recovering, matching the crate's other
-    /// process-global seams (`RELEASE_ENV_LOCK`, `CWD_LOCK`).
+    /// process-global seams (`env_lock`, `CWD_LOCK`).
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// [`npm_omit_include`]'s read for `project`, with an empty temp dir as the

@@ -20,14 +20,12 @@ pub(super) struct GvsPrewarmInputs {
     /// from the probe linker's built-in `<modulesDir>/.aube` fallback
     /// instead materialized a SECOND store next to the configured one.
     pub virtual_store_dir: std::path::PathBuf,
-    /// Host platform + `ignoredOptionalDependencies`, applied to the
-    /// prewarm's graph clone under BOTH layouts via
-    /// [`aube_resolver::platform::filter_graph`], so the prewarm
-    /// materializes the SAME host-only graph the link phase will. See the
-    /// filter call in [`run_gvs_prewarm_materializer`] for the two
+    /// The install's one filter, applied to the prewarm's graph clone under
+    /// BOTH layouts via [`aube_resolver::platform::filter_graph`], so the
+    /// prewarm materializes the SAME host-only graph the link phase will. See
+    /// the filter call in [`run_gvs_prewarm_materializer`] for the two
     /// distinct failures a graph mismatch here causes.
-    pub supported_architectures: aube_resolver::SupportedArchitectures,
-    pub ignored_optional_dependencies: std::collections::BTreeSet<String>,
+    pub optional_filter: aube_resolver::OptionalFilter,
     /// The names the hidden hoist admits, under the shared store; see
     /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
     pub optional_peer_hoist: Option<aube_linker::NamePatterns>,
@@ -109,11 +107,12 @@ impl VirtualStorePlan {
 
 /// Everything [`plan_virtual_store`] needs to name each package's
 /// virtual-store subdir. Mirrors the inputs the link phase folds into
-/// `compute_graph_hashes_full`, minus the per-package content
-/// fingerprints — those depend on trees the fetch phase hasn't imported
-/// yet, so a source-backed dep and its ancestors simply miss the
+/// `compute_graph_hashes_full`, minus the content fingerprints of
+/// source-backed deps — those depend on trees the fetch phase hasn't
+/// imported yet, so such a dep and its ancestors simply miss the
 /// already-linked shortcut and take the verified path instead.
 pub(super) struct VirtualStorePlanInputs<'a> {
+    pub cwd: &'a std::path::Path,
     pub graph: &'a std::sync::Arc<aube_lockfile::LockfileGraph>,
     pub store: &'a aube_store::Store,
     pub link_strategy: aube_linker::LinkStrategy,
@@ -125,11 +124,10 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     /// See [`super::build_may_key_engine`] — the plan must key exactly as the
     /// link phase will, or link discards these hashes and recomputes.
     pub default_trust_enabled: bool,
-    /// Host platform + `ignoredOptionalDependencies`. The hashes are computed
-    /// over the host-filtered graph so they name the same subdirs the link
-    /// phase will — see the filter call in [`run_gvs_prewarm_materializer`].
-    pub supported_architectures: aube_resolver::SupportedArchitectures,
-    pub ignored_optional_dependencies: std::collections::BTreeSet<String>,
+    /// The install's one filter. The hashes are computed over the
+    /// host-filtered graph so they name the same subdirs the link phase
+    /// will — see the filter call in [`run_gvs_prewarm_materializer`].
+    pub optional_filter: &'a aube_resolver::OptionalFilter,
     /// The names the hidden hoist admits, under the shared store; see
     /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
     pub optional_peer_hoist: Option<aube_linker::NamePatterns>,
@@ -153,6 +151,7 @@ pub(super) async fn plan_virtual_store(
     inputs: VirtualStorePlanInputs<'_>,
 ) -> miette::Result<VirtualStorePlan> {
     let VirtualStorePlanInputs {
+        cwd,
         graph,
         store,
         link_strategy,
@@ -162,8 +161,7 @@ pub(super) async fn plan_virtual_store(
         node_version,
         build_policy,
         default_trust_enabled,
-        supported_architectures,
-        ignored_optional_dependencies,
+        optional_filter,
         optional_peer_hoist,
     } = inputs;
 
@@ -187,11 +185,7 @@ pub(super) async fn plan_virtual_store(
     // phase never writes — see `run_gvs_prewarm_materializer`.
     let graph = {
         let mut host_graph = (**graph).clone();
-        aube_resolver::platform::filter_graph(
-            &mut host_graph,
-            &supported_architectures,
-            &ignored_optional_dependencies,
-        );
+        aube_resolver::platform::filter_graph(&mut host_graph, optional_filter);
         if let Some(names) = &optional_peer_hoist {
             host_graph.link_unresolved_optional_peers(&|name| names.matches(name));
         }
@@ -204,6 +198,7 @@ pub(super) async fn plan_virtual_store(
     );
     // CPU-bound BLAKE3 walk over every package; keep it off the tokio
     // worker so the caller's remaining setup keeps making progress.
+    let cwd = cwd.to_path_buf();
     let hashes = tokio::task::spawn_blocking(move || {
         let _diag = aube_util::diag::Span::new(
             aube_util::diag::Category::Materialize,
@@ -216,11 +211,13 @@ pub(super) async fn plan_virtual_store(
             let key = format!("{name}@{version}");
             patch_hashes.get(&key).cloned()
         };
-        aube_lockfile::graph_hash::compute_graph_hashes_with_patches(
+        let sources = crate::state::no_integrity_sources(&cwd, &graph);
+        aube_lockfile::graph_hash::compute_graph_hashes_full(
             &graph,
             &allow,
             Some(&engine),
             &patch_hash_fn,
+            &|dep_path| sources.get(dep_path).cloned(),
         )
     })
     .await
@@ -341,8 +338,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         use_global_virtual_store_override,
         virtual_store_plan,
         virtual_store_dir,
-        supported_architectures,
-        ignored_optional_dependencies,
+        optional_filter,
         optional_peer_hoist,
     } = inputs;
 
@@ -374,20 +370,15 @@ pub(super) async fn run_gvs_prewarm_materializer(
     // filter_graph is the hash-affecting transform between prewarm-spawn and
     // link for a public-registry tree: the intervening lockfile-metadata
     // mutations (pnpm-config checksums, `optional`/transitivePeerDeps stamping)
-    // don't feed the node hash. `apply_computed_integrities` also feeds it
-    // (integrity is folded into `full_pkg_id`), but only for a package that
-    // resolved WITHOUT integrity — a no-op for registry packages whose
-    // packument carries the SRI at resolve time (all of Parcel's tree).
-    // Integrity-less-at-resolve nodes are the git/tarball deps the prewarm
-    // already defers via `content_affected`. So filtering here makes the two
-    // phases agree and the link phase's reuse fast-path re-engages.
+    // don't feed the node hash. Nor does `apply_computed_integrities`: the link
+    // phase takes the plan's hashes, in which a package without a checksum goes
+    // by the URL it comes from. A graph with git or URL packages is hashed again
+    // there, checksums included, and gets a second folder for such a package.
+    // So filtering here makes the two phases agree and the link phase's reuse
+    // fast-path re-engages.
     let graph = {
         let mut host_graph = (*graph).clone();
-        aube_resolver::platform::filter_graph(
-            &mut host_graph,
-            &supported_architectures,
-            &ignored_optional_dependencies,
-        );
+        aube_resolver::platform::filter_graph(&mut host_graph, &optional_filter);
         if virtual_store_plan.hashes().is_some()
             && let Some(names) = &optional_peer_hoist
         {

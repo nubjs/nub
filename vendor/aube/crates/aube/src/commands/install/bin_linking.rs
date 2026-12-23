@@ -623,6 +623,13 @@ pub(crate) fn maybe_link_dep_bins(
 /// shims for the root's *direct* deps. `run_dep_hook` walks the enclosing
 /// `.bin` chain closest-first, so the dep's own transitive bins win.
 ///
+/// Each target goes through the link the linker put beside the package
+/// (`../<child>/<bin>`), never up to the child's own entry. The directory can be
+/// one that projects share, reached by a link whose name differs from the entry's,
+/// so a path that leaves it means one place to Node, which resolves `..` in the
+/// text, and another to the kernel. A dependency on another version of the package
+/// itself is the exception: it has no such link.
+///
 /// Packages with bundled dependencies also get [`link_bundled_bins`], in either
 /// layout.
 ///
@@ -725,11 +732,21 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
             if child_dep_path == *dep_path && child_name == &pkg.name {
                 continue;
             }
-            // The sibling may have been filtered (optional on another
-            // platform); `claim_bins_for_dep` already returns Ok when
-            // the target pkg_json is absent, so just call through.
-            claim_bins_for_dep(
-                &mut claims,
+            // A package that depends on another version of itself has its own files at
+            // that name, so only the child's entry has the child's commands.
+            let child_dir = if child_name == &pkg.name {
+                materialized_pkg_dir(
+                    aube_dir,
+                    &child_dep_path,
+                    child_name,
+                    virtual_store_dir_max_length,
+                    placements,
+                )
+            } else {
+                dep_modules_dir.join(child_name)
+            };
+            // `None` for a sibling that was filtered (optional on another platform).
+            let child_json = read_materialized_pkg_json_cached(
                 cache,
                 aube_dir,
                 &child_dep_path,
@@ -737,6 +754,9 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
                 virtual_store_dir_max_length,
                 placements,
             )?;
+            if let Some(child_json) = child_json {
+                claims.offer_pkg(&child_dir, child_name, child_json)?;
+            }
         }
         claims.link(&bin_dir, shim_opts, managed, preserved)?;
     }
@@ -1444,6 +1464,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(child_dir.join("bin/build.js"), "#!/usr/bin/env node\n").unwrap();
+        aube_linker::create_dir_link(
+            &child_dir,
+            &dep_modules_dir_for(&parent_dir, "lmdb").join("node-gyp-build-optional-packages"),
+        )
+        .unwrap();
 
         let mut parent = locked("lmdb", "3.0.0", BTreeMap::new());
         parent.dependencies.insert(
@@ -1641,6 +1666,70 @@ mod tests {
             !expected_shim2.exists(),
             "with no allow rule and the floor closed, no scripts run, so the \
              dep-bin pass must be skipped (fast path) — no shim should appear"
+        );
+    }
+
+    /// The package's own files are at that name, and they don't have the command.
+    #[test]
+    fn a_dependency_on_another_version_of_itself_keeps_its_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let aube_dir = dir.path().join("node_modules/.aube");
+        let package = |version: &str, manifest: &str| {
+            let dir =
+                materialized_pkg_dir(&aube_dir, &format!("tool@{version}"), "tool", 120, None);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            std::fs::write(dir.join("old.js"), "#!/usr/bin/env node\n").unwrap();
+            dir
+        };
+        let old = r#"{"name":"tool","version":"1.0.0","bin":{"old-tool":"old.js"}}"#;
+        let old = package("1.0.0", old);
+        let new = package("2.0.0", r#"{"name":"tool","version":"2.0.0"}"#);
+        let mut parent = locked("tool", "2.0.0", BTreeMap::new());
+        parent
+            .dependencies
+            .insert("tool".to_string(), "1.0.0".to_string());
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([
+                (
+                    "tool@1.0.0".to_string(),
+                    locked("tool", "1.0.0", BTreeMap::new()),
+                ),
+                ("tool@2.0.0".to_string(), parent),
+            ]),
+            ..Default::default()
+        };
+        maybe_link_dep_bins(
+            false,
+            true,
+            false,
+            &aube_dir,
+            &graph,
+            120,
+            None,
+            aube_linker::BinShimOptions {
+                prefer_symlinked_executables: Some(false),
+                ..Default::default()
+            },
+            &mut PkgJsonCache::new(),
+            &mut ManagedBinLinks::default(),
+            None,
+        )
+        .unwrap();
+        // Only the `.cmd` form is read back on Windows.
+        let shim = if cfg!(windows) {
+            "old-tool.cmd"
+        } else {
+            "old-tool"
+        };
+        let shim = new.with_file_name(".bin").join(shim);
+        let target = aube_linker::sys::resolve_bin_shim(&shim)
+            .unwrap()
+            .unwrap()
+            .target;
+        assert_eq!(
+            std::fs::canonicalize(target).unwrap(),
+            std::fs::canonicalize(old.join("old.js")).unwrap()
         );
     }
 

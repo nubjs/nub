@@ -1,6 +1,7 @@
 mod checksum;
 mod dep_path;
 mod env;
+mod excluded_links;
 mod format;
 pub mod hook_view;
 mod raw;
@@ -16,6 +17,7 @@ pub use env::{
     EnvDependency, EnvLockfile, compose_with_env_document, read_env_document,
     render_package_manager_env, split_env_document,
 };
+pub(crate) use read::parse_str;
 pub use read::{parse, parse_with_options};
 pub use write::write;
 

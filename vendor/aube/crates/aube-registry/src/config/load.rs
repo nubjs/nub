@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
@@ -149,6 +150,11 @@ impl NpmConfig {
             &global_paths,
         );
         let mut tagged = merge_yarnrc_tagged_entries(tagged, home.as_deref(), project_dir);
+        tagged.extend(
+            workspace_yaml_entries(project_dir)
+                .into_iter()
+                .map(|(k, v)| (NpmrcSource::WorkspaceYaml, k, v)),
+        );
         if aube_util::engine_context().read_yarn_config {
             tagged.extend(
                 yarnrc::yarn_env_entries_from(env)
@@ -181,6 +187,79 @@ impl NpmConfig {
         config.apply_builtin_scoped_defaults();
         config
     }
+}
+
+/// What the workspace yaml says to the registry client, spelled as `.npmrc`
+/// spells it. The yaml ranks above every `.npmrc`, as in [`aube_settings`]. As
+/// in a committed `.npmrc`, `${VAR}` is not expanded, so a request to such a
+/// registry fails instead of going to another one.
+fn workspace_yaml_entries(project_dir: &Path) -> Vec<(String, String)> {
+    let raw = workspace_yaml_at_root(project_dir);
+    let mut entries = yaml_registries(&raw);
+    for key in [
+        "httpsProxy",
+        "httpProxy",
+        "proxy",
+        "noProxy",
+        "noproxy",
+        "strictSsl",
+        "localAddress",
+        "maxSockets",
+        "maxsockets",
+    ] {
+        let value = match raw.get(key) {
+            Some(yaml_serde::Value::String(value)) => value.clone(),
+            Some(yaml_serde::Value::Number(value)) => value.to_string(),
+            Some(yaml_serde::Value::Bool(value)) => value.to_string(),
+            _ => continue,
+        };
+        let key = if key == "maxSockets" {
+            "maxsockets"
+        } else {
+            key
+        };
+        entries.push((key.to_string(), value));
+    }
+    entries
+}
+
+/// The registries the workspace yaml gives the project at `project_dir`, under
+/// the `.npmrc` keys that name them: `registry` and `@scope:registry`.
+pub fn workspace_yaml_registries(project_dir: &Path) -> Vec<(String, String)> {
+    yaml_registries(&workspace_yaml_at_root(project_dir))
+}
+
+fn workspace_yaml_at_root(project_dir: &Path) -> BTreeMap<String, yaml_serde::Value> {
+    let root = aube_manifest::workspace::find_workspace_yaml_root(project_dir);
+    aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(project_dir)).unwrap_or_default()
+}
+
+fn yaml_registries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    // pnpm 10 takes the default registry from `registries` alone.
+    if aube_util::engine_context().npmrc_settings_allowlist
+        && let Some(url) = raw.get("registry").and_then(|url| url.as_str())
+    {
+        entries.push(("registry".to_string(), url.to_string()));
+    }
+    // `<scope>: <url>`, or pnpm 12's `<url>: { scopes: [<scope>] }`.
+    if let Some(yaml_serde::Value::Mapping(registries)) = raw.get("registries") {
+        let registry_key = |scope: &str| match scope {
+            "default" | "@" => "registry".to_string(),
+            scope => format!("{scope}:registry"),
+        };
+        for (key, value) in registries {
+            let Some(key) = key.as_str() else { continue };
+            if let Some(url) = value.as_str() {
+                entries.push((registry_key(key), url.to_string()));
+            }
+            let scopes = value.get("scopes").and_then(|scopes| scopes.as_sequence());
+            for scope in scopes.into_iter().flatten().filter_map(|s| s.as_str()) {
+                entries.push((registry_key(scope), key.to_string()));
+            }
+        }
+    }
+    entries
 }
 
 /// Scope-split view of [`load_npmrc_entries`]. Returns user-scope
@@ -227,9 +306,15 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
     } else {
         Vec::new()
     };
+    let synthetic_npmrc_wins = aube_util::engine_context().synthetic_npmrc_wins;
     let mut split = SplitNpmrcEntries::default();
     for (src, k, v) in tagged {
         match src {
+            // The two lists keep the order the files have in `tagged`.
+            NpmrcSource::UserSynthetic if !split.project.is_empty() => split.project.push((k, v)),
+            NpmrcSource::ProjectSynthetic if !synthetic_npmrc_wins && !is_release_age(&k) => {
+                split.user.push((k, v));
+            }
             // Builtin + global sit below user in precedence but are
             // still non-project (locality: project wins over all of
             // them). They're emitted ahead of user by the walker, so
@@ -238,14 +323,17 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
             NpmrcSource::Builtin
             | NpmrcSource::Global
             | NpmrcSource::User
+            | NpmrcSource::UserSynthetic
             | NpmrcSource::PnpmAuth
             | NpmrcSource::UserNpmrcAuthFile => {
                 split.user.push((k, v));
             }
-            NpmrcSource::Project | NpmrcSource::ProjectNpmrcAuthFile => split.project.push((k, v)),
-            // Env-derived entries (npm_config_*) aren't loaded by the
-            // tagged file walker, so this arm is unreachable here.
-            NpmrcSource::Env => continue,
+            NpmrcSource::Project
+            | NpmrcSource::ProjectSynthetic
+            | NpmrcSource::ProjectNpmrcAuthFile => split.project.push((k, v)),
+            // Entries from the environment and the workspace yaml aren't loaded
+            // by the tagged file walker, so this arm is unreachable here.
+            NpmrcSource::Env | NpmrcSource::WorkspaceYaml => continue,
         }
     }
     split.project.extend(yarn_env);
@@ -421,6 +509,7 @@ struct NpmrcCacheKey {
     npmrc_settings_allowlist: bool,
     npmrc_lossy_env: bool,
     workspace_npmrc: aube_util::WorkspaceNpmrc,
+    synthetic_npmrc_wins: bool,
     read_yarn_config: bool,
     synthetic_user_npmrc_entries: Vec<(String, String)>,
     synthetic_project_npmrc_entries: Vec<(String, String)>,
@@ -448,9 +537,10 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         npmrc_settings_allowlist: ctx.npmrc_settings_allowlist,
         npmrc_lossy_env: ctx.npmrc_lossy_env,
         workspace_npmrc: ctx.workspace_npmrc,
+        synthetic_npmrc_wins: ctx.synthetic_npmrc_wins,
         read_yarn_config: ctx.read_yarn_config,
-        synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries,
-        synthetic_project_npmrc_entries: ctx.synthetic_project_npmrc_entries,
+        synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries.clone(),
+        synthetic_project_npmrc_entries: ctx.synthetic_project_npmrc_entries.clone(),
         yarn_env_entries,
         bun_env_entries,
     }
@@ -544,21 +634,8 @@ pub(super) fn load_npmrc_entries_tagged_with_globals(
                 .map(|(k, v)| (NpmrcSource::Global, k, v)),
         );
     }
-    let engine_context = aube_util::engine_context();
-    out.extend(
-        engine_context
-            .synthetic_user_npmrc_entries
-            .iter()
-            .cloned()
-            .map(|(k, v)| (NpmrcSource::User, k, v)),
-    );
-    out.extend(
-        engine_context
-            .synthetic_project_npmrc_entries
-            .iter()
-            .cloned()
-            .map(|(k, v)| (NpmrcSource::Project, k, v)),
-    );
+    let synthetic = [NpmrcSource::UserSynthetic, NpmrcSource::ProjectSynthetic];
+    out.extend(synthetic_entries(false, &synthetic));
     // User-level rc: explicit override (from `NPM_CONFIG_USERCONFIG`)
     // wins over `$HOME/.npmrc`. Keeps the `User` source tag either
     // way — the user chose the file location, so `apply_tagged`'s
@@ -613,7 +690,31 @@ pub(super) fn load_npmrc_entries_tagged_with_globals(
                 .map(|(k, v)| (NpmrcSource::ProjectNpmrcAuthFile, k, v)),
         );
     }
+    out.extend(synthetic_entries(true, &synthetic));
     out
+}
+
+/// The embedder's entries of these sources, for the place below the user's
+/// `.npmrc` or the one `above` the project's, whichever
+/// [`synthetic_npmrc_wins`](aube_util::EngineContext::synthetic_npmrc_wins) picks.
+fn synthetic_entries(above: bool, sources: &[NpmrcSource]) -> Vec<(NpmrcSource, String, String)> {
+    let ctx = aube_util::engine_context();
+    let wins = |key: &str| ctx.synthetic_npmrc_wins && !is_release_age(key);
+    let tagged = |&source: &NpmrcSource| {
+        let entries = match source {
+            NpmrcSource::UserSynthetic => &ctx.synthetic_user_npmrc_entries,
+            _ => &ctx.synthetic_project_npmrc_entries,
+        };
+        let entries = entries.iter().filter(|(key, _)| wins(key) == above);
+        entries.map(move |(key, value)| (source, key.clone(), value.clone()))
+    };
+    sources.iter().flat_map(tagged).collect()
+}
+
+/// Bun knows no release age in `.npmrc`, so its order says nothing about one set
+/// there: under either order that one keeps its rank.
+fn is_release_age(key: &str) -> bool {
+    key.starts_with("minimumReleaseAge")
 }
 
 fn load_user_npmrc_entries_tagged(
@@ -645,13 +746,7 @@ fn load_user_npmrc_entries_tagged(
                 .map(|(k, v)| (NpmrcSource::Global, k, v)),
         );
     }
-    out.extend(
-        aube_util::engine_context()
-            .synthetic_user_npmrc_entries
-            .iter()
-            .cloned()
-            .map(|(k, v)| (NpmrcSource::User, k, v)),
-    );
+    out.extend(synthetic_entries(false, &[NpmrcSource::UserSynthetic]));
     let user_rc = user_rc_override
         .map(PathBuf::from)
         .or_else(|| home.map(|h| h.join(".npmrc")));
@@ -682,6 +777,7 @@ fn load_user_npmrc_entries_tagged(
                 .map(|(k, v)| (NpmrcSource::UserNpmrcAuthFile, k, v)),
         );
     }
+    out.extend(synthetic_entries(true, &[NpmrcSource::UserSynthetic]));
     out
 }
 
@@ -690,13 +786,7 @@ fn load_project_npmrc_entries_tagged(
     project_dir: &Path,
 ) -> Vec<(NpmrcSource, String, String)> {
     let mut out: Vec<(NpmrcSource, String, String)> = Vec::new();
-    out.extend(
-        aube_util::engine_context()
-            .synthetic_project_npmrc_entries
-            .iter()
-            .cloned()
-            .map(|(k, v)| (NpmrcSource::Project, k, v)),
-    );
+    out.extend(synthetic_entries(false, &[NpmrcSource::ProjectSynthetic]));
     let user_rc = resolve_user_rc_path(home);
     out.extend(
         read_project_npmrc_layers(project_dir, user_rc.as_deref())
@@ -714,6 +804,7 @@ fn load_project_npmrc_entries_tagged(
                 .map(|(k, v)| (NpmrcSource::ProjectNpmrcAuthFile, k, v)),
         );
     }
+    out.extend(synthetic_entries(true, &[NpmrcSource::ProjectSynthetic]));
     out
 }
 

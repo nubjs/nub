@@ -56,7 +56,7 @@ pub struct PackageNameMatcher {
 impl PackageNameMatcher {
     /// Generic over the element so a caller holding `&str`s need not materialize
     /// a `Vec<String>` purely to be read once.
-    pub fn new<S: AsRef<str>>(patterns: &[S]) -> Self {
+    pub fn new<S: AsRef<str>>(patterns: impl IntoIterator<Item = S>) -> Self {
         let mut literals = HashSet::new();
         let mut globs = Vec::new();
         for pattern in patterns {

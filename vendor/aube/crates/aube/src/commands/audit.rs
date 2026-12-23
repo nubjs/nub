@@ -19,7 +19,9 @@ use super::specifier;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
+use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
 use miette::{Context, IntoDiagnostic, miette};
+use node_semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -63,8 +65,8 @@ pub struct AuditArgs {
 
     /// Fix advisories.
     ///
-    /// Bare `--fix` writes package.json overrides for backwards compatibility.
-    /// `--fix=update` refreshes the lockfile without writing overrides.
+    /// Bare `--fix` writes overrides where the project's package manager reads
+    /// them; `--fix=update` refreshes the lockfile without writing overrides.
     #[usage(long, value_enum, default_missing = "override")]
     pub fix: Option<FixMode>,
 
@@ -143,7 +145,7 @@ pub enum Severity {
 pub enum FixMode {
     /// Refresh the lockfile to patched versions allowed by existing ranges.
     Update,
-    /// Write package.json overrides that force patched versions.
+    /// Write overrides that force patched versions.
     Override,
 }
 
@@ -246,7 +248,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
         }
     };
 
-    let ignored_ids = configured_audit_ignores(&cwd, &manifest, &args.ignore)?;
+    let ignored_ids = configured_audit_ignores(&cwd, &manifest, &args.ignore);
 
     // `--ignore` / auditConfig ignores are cheap JSON filters. Run
     // them first so we don't bother fetching packuments for advisories
@@ -300,6 +302,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                     filter,
                     args.no_optional,
                     &selected,
+                    true,
                 )
                 .await?;
                 if remaining.is_empty() {
@@ -312,8 +315,24 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                 return Ok(Some(1));
             }
             FixMode::Override => {
-                write_fix_overrides(&cwd, &selected, &client).await?;
-                return Ok(None);
+                let remaining = write_fix_overrides(
+                    &cwd,
+                    &manifest,
+                    &graph,
+                    filter,
+                    args.no_optional,
+                    &selected,
+                    &client,
+                )
+                .await?;
+                if remaining.is_empty() {
+                    return Ok(None);
+                }
+                render_fix_remaining(&selected, &remaining);
+                eprintln!(
+                    "\nnpm refuses an override of a package that package.json depends on. The ranges that ask for these have to change."
+                );
+                return Ok(Some(1));
             }
         }
     }
@@ -434,9 +453,9 @@ fn configured_audit_ignores(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     cli: &[String],
-) -> miette::Result<Vec<String>> {
+) -> Vec<String> {
     let mut out = cli.to_vec();
-    let canonical = with_audit_settings_ctx(cwd, aube_settings::resolved::audit_ignore)?;
+    let canonical = super::with_settings_ctx(cwd, aube_settings::resolved::audit_ignore);
     if let Some(canonical) = canonical {
         out.extend(canonical);
     } else {
@@ -460,24 +479,22 @@ fn configured_audit_ignores(
                 }
             }
         }
-        with_audit_settings_ctx(cwd, |ctx| {
+        super::with_settings_ctx(cwd, |ctx| {
             out.extend(aube_settings::resolved::audit_config_ignore_ghsas(ctx).unwrap_or_default());
             out.extend(aube_settings::resolved::audit_config_ignore_cves(ctx).unwrap_or_default());
-        })?;
+        });
     }
-    Ok(out)
+    out
 }
 
 fn resolve_audit_level(cwd: &std::path::Path, cli: Option<Severity>) -> miette::Result<Severity> {
     if let Some(level) = cli {
         return Ok(level);
     }
-    let configured = with_audit_settings_ctx(cwd, aube_settings::resolved::audit_level)?
+    let configured = super::with_settings_ctx(cwd, aube_settings::resolved::audit_level)
         .map(|value| ("audit.level", value))
         .or_else(|| {
-            let yaml_root =
-                crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-            let raw = aube_manifest::workspace::load_raw(&yaml_root).ok()?;
+            let raw = super::workspace_yaml_settings(cwd);
             aube_settings::workspace_yaml_value(&raw, "auditLevel")
                 .and_then(yaml_serde::Value::as_str)
                 .map(|value| ("auditLevel", value.to_string()))
@@ -487,25 +504,6 @@ fn resolve_audit_level(cwd: &std::path::Path, cli: Option<Severity>) -> miette::
             miette!("invalid {key} {raw:?}; expected one of: info, low, moderate, high, critical")
         })
     })
-}
-
-fn with_audit_settings_ctx<T>(
-    cwd: &std::path::Path,
-    f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
-) -> miette::Result<T> {
-    let yaml_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let files = crate::commands::FileSources::load(&yaml_root);
-    let raw_workspace = aube_manifest::workspace::load_raw(&yaml_root).unwrap_or_else(|error| {
-        tracing::debug!(
-            %error,
-            workspace_root = %yaml_root.display(),
-            "ignoring invalid workspace config while resolving audit settings"
-        );
-        BTreeMap::new()
-    });
-    let env = aube_settings::values::process_env();
-    let ctx = files.ctx(&raw_workspace, env, &[]);
-    Ok(f(&ctx))
 }
 
 fn filter_ignored_ids(v: &serde_json::Value, ignore: &[String]) -> serde_json::Value {
@@ -648,65 +646,196 @@ fn is_local_folder(pkg: &aube_lockfile::LockedPackage) -> bool {
     )
 }
 
+/// Write overrides that force a patched version, and return the advisories left
+/// that only `package.json` can fix.
 async fn write_fix_overrides(
     cwd: &std::path::Path,
+    manifest: &aube_manifest::PackageJson,
+    graph: &aube_lockfile::LockfileGraph,
+    filter: DepFilter,
+    no_optional: bool,
     rows: &[Row],
     client: &RegistryClient,
-) -> miette::Result<()> {
-    let manifest_path = cwd.join("package.json");
-    let content = std::fs::read_to_string(&manifest_path)
-        .into_diagnostic()
-        .wrap_err("failed to read package.json")?;
-    let mut root = aube_manifest::parse_json::<serde_json::Value>(&manifest_path, content)
-        .map_err(miette::Report::new)
-        .wrap_err("failed to parse package.json")?;
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| miette!("package.json root must be an object"))?;
-
+) -> miette::Result<Vec<Row>> {
     let cache_dir = super::packument_cache_dir();
-    let mut vulnerable_ranges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for row in rows {
-        vulnerable_ranges
-            .entry(row.name.clone())
-            .or_default()
-            .push(row.vulnerable_versions.clone());
-    }
 
-    let mut fixes = BTreeMap::new();
-    for (name, ranges) in vulnerable_ranges {
+    // Bun and Yarn have no selector for one line of versions.
+    use aube_lockfile::LockfileKind::{Bun, Npm, NpmShrinkwrap, Yarn, YarnBerry};
+    let kind = aube_lockfile::detect_existing_lockfile_kind(cwd);
+    let by_line = !matches!(kind, Some(Bun | Yarn | YarnBerry));
+    let is_npm = matches!(kind, Some(Npm | NpmShrinkwrap));
+    let mut fixes = OverrideMap::new();
+    let mut patched = 0;
+    let mut declared = Vec::new();
+    for (name, ranges) in vulnerable_ranges_by_name(rows) {
         let packument = client
             .fetch_packument_cached(&name, &cache_dir)
             .await
             .map_err(|e| miette!("failed to fetch packument for {name}: {e}"))?;
-        if let Some(version) = best_non_vulnerable(&packument, &ranges) {
-            fixes.insert(name.clone(), version);
-        } else {
+        let installed: Vec<_> = graph
+            .packages
+            .values()
+            .filter(|pkg| pkg.registry_name() == name && pkg.local_source.is_none())
+            .filter_map(|pkg| Version::parse(&pkg.version).ok())
+            .collect();
+        let mut found = fixes_by_selector(&name, &packument, &ranges, &installed, by_line);
+        if found.is_empty() {
             eprintln!("warn: no patched version found for {name}");
+            continue;
+        }
+        if is_npm && overrides_declared_dependency(manifest, &name, &found) {
+            declared.push(name);
+            continue;
+        }
+        let lowers = |fix: &String| {
+            Version::parse(fix).is_ok_and(|fix| installed.iter().any(|version| *version > fix))
+        };
+        if found.values().any(lowers) {
+            let requests = requests_for(&name, graph, client, &cache_dir).await;
+            for (selector, fix, version) in drop_lowering(&name, &mut found, &requests) {
+                eprintln!(
+                    "warn: {name} is not fixed: `{selector}: {fix}` would also replace {version}"
+                );
+            }
+        }
+        patched += usize::from(!found.is_empty());
+        fixes.extend(found);
+    }
+
+    if !fixes.is_empty() {
+        // A project with a lockfile of its own still reads them from its workspace.
+        let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        let (path, field) = aube_manifest::workspace::add_overrides(&root, &fixes)
+            .map_err(miette::Report::new)
+            .wrap_err("failed to write the overrides")?;
+        eprintln!(
+            "Updated {} {field} for {patched} {}.",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            if patched == 1 { "package" } else { "packages" },
+        );
+    } else if declared.is_empty() {
+        eprintln!("No audit fixes available.");
+    }
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<Row> = rows
+        .iter()
+        .filter(|row| declared.contains(&row.name))
+        .cloned()
+        .collect();
+    // npm raises what `package.json` pins only with `--force`.
+    write_fix_lockfile_update(cwd, manifest, graph, filter, no_optional, &rows, false).await
+}
+
+/// Whether one of `fixes` changes what npm's root project itself asks of `name`.
+/// npm refuses to install with such an override (`EOVERRIDE`).
+fn overrides_declared_dependency(
+    manifest: &aube_manifest::PackageJson,
+    name: &str,
+    fixes: &OverrideMap,
+) -> bool {
+    let rules = overrides::compile(fixes);
+    let above = Above {
+        parents: &[],
+        blocks: &Blocks::default(),
+    };
+    [
+        &manifest.dependencies,
+        &manifest.dev_dependencies,
+        &manifest.optional_dependencies,
+        &manifest.peer_dependencies,
+    ]
+    .iter()
+    .filter_map(|section| section.get(name))
+    .any(|spec| {
+        OverrideSelection::NPM
+            .pick(&rules, name, spec, spec, above)
+            .is_some_and(|fix| fix != spec)
+    })
+}
+
+/// The range each project and package of `graph` asks of `name`, and the version
+/// it has. A range nothing tells is empty, which any selector claims.
+async fn requests_for(
+    name: &str,
+    graph: &aube_lockfile::LockfileGraph,
+    client: &RegistryClient,
+    cache_dir: &Path,
+) -> Vec<(String, Version)> {
+    let version_at = |dep_path: &str| {
+        let pkg = graph.get_package(dep_path)?;
+        Version::parse(&pkg.version).ok()
+    };
+    let mut requests = Vec::new();
+    for dep in graph.importers.values().flatten() {
+        if dep.name == name
+            && let Some(version) = version_at(&dep.dep_path)
+        {
+            requests.push((dep.specifier.clone().unwrap_or_default(), version));
         }
     }
-
-    if fixes.is_empty() {
-        eprintln!("No audit fixes available.");
-        return Ok(());
+    for pkg in graph.packages.values() {
+        // A peer takes the version its surroundings have.
+        if pkg.peer_dependencies.contains_key(name) {
+            continue;
+        }
+        let edge = pkg.dependencies.get(name);
+        let Some(version) = edge
+            .and_then(|edge| graph.edge_target(name, edge))
+            .and_then(|dep_path| version_at(&dep_path))
+        else {
+            continue;
+        };
+        let mut range = pkg.declared_dependencies.get(name).cloned();
+        // A pnpm lockfile records no ranges of packages.
+        if range.is_none() && pkg.local_source.is_none() {
+            range = client
+                .fetch_packument_cached(pkg.registry_name(), cache_dir)
+                .await
+                .ok()
+                .and_then(|packument| {
+                    let meta = packument.versions.get(&pkg.version)?;
+                    let optional = meta.optional_dependencies.get(name);
+                    optional.or(meta.dependencies.get(name)).cloned()
+                });
+        }
+        requests.push((range.unwrap_or_default(), version));
     }
+    requests
+}
 
-    let overrides = obj
-        .entry("overrides".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let overrides = overrides
-        .as_object_mut()
-        .ok_or_else(|| miette!("package.json `overrides` must be an object for audit --fix"))?;
-    for (name, version) in &fixes {
-        overrides.insert(name.clone(), serde_json::Value::String(version.clone()));
+/// Take out each fix that would give one of `requests` an older version than it
+/// has, and return them with that version. A selector claims every request whose
+/// range meets it, not only those that got the vulnerable version.
+fn drop_lowering(
+    name: &str,
+    fixes: &mut OverrideMap,
+    requests: &[(String, Version)],
+) -> Vec<(String, String, Version)> {
+    let selection = aube_util::engine_context().override_selections[0];
+    let above = Above {
+        parents: &[],
+        blocks: &Blocks::default(),
+    };
+    let mut dropped = Vec::new();
+    loop {
+        let rules = overrides::compile(fixes);
+        let lowered = requests.iter().find_map(|(range, version)| {
+            let fix = selection.pick(&rules, name, range, range, above)?;
+            (Version::parse(fix).ok()? < *version).then(|| (fix.to_string(), version.clone()))
+        });
+        let Some((fix, version)) = lowered else {
+            return dropped;
+        };
+        fixes.retain(|selector, value| {
+            let keeps = *value != fix;
+            if !keeps {
+                dropped.push((selector.clone(), fix.clone(), version.clone()));
+            }
+            keeps
+        });
     }
-
-    super::write_manifest_json(&manifest_path, &root)?;
-    eprintln!(
-        "Updated package.json overrides for {} package(s).",
-        fixes.len()
-    );
-    Ok(())
 }
 
 async fn write_fix_lockfile_update(
@@ -716,6 +845,7 @@ async fn write_fix_lockfile_update(
     filter: DepFilter,
     no_optional: bool,
     rows: &[Row],
+    raise_pins: bool,
 ) -> miette::Result<Vec<Row>> {
     let vulnerable_ranges = vulnerable_ranges_by_name(rows);
     let vulnerable_names: BTreeSet<String> = vulnerable_ranges.keys().cloned().collect();
@@ -731,7 +861,7 @@ async fn write_fix_lockfile_update(
         projects.extend(super::member_manifests(cwd, &members)?.0);
     }
     let mut resolved = projects.clone();
-    for (importer, project) in &mut resolved {
+    for (importer, project) in resolved.iter_mut().filter(|_| raise_pins) {
         let direct = direct_versions(graph, importer);
         widen_vulnerable_direct_pins(project, &direct, &vulnerable_ranges);
     }
@@ -1000,7 +1130,7 @@ fn resolved_versions_by_name(
 }
 
 fn version_is_vulnerable(version: &str, vulnerable_versions: &[String]) -> bool {
-    let Ok(version) = node_semver::Version::parse(version) else {
+    let Ok(version) = Version::parse(version) else {
         return false;
     };
     vulnerable_versions
@@ -1009,31 +1139,86 @@ fn version_is_vulnerable(version: &str, vulnerable_versions: &[String]) -> bool 
         .any(|range| range.satisfies_node(&version))
 }
 
-/// Atomic package.json write via tempfile + rename. Crash or Ctrl+C
+/// The newest stable release outside every vulnerable range.
 fn best_non_vulnerable(packument: &Packument, vulnerable_versions: &[String]) -> Option<String> {
-    let vulnerable: Vec<aube_semver::Range> = vulnerable_versions
-        .iter()
-        .filter_map(|range| aube_semver::parse_range(range).ok())
+    let vulnerable = parse_ranges(vulnerable_versions);
+    let newest = non_vulnerable(packument, &vulnerable).pop();
+    newest.map(|version| version.to_string())
+}
+
+fn parse_ranges(ranges: &[String]) -> Vec<aube_semver::Range> {
+    let parsed = ranges.iter().map(|range| aube_semver::parse_range(range));
+    parsed.filter_map(Result::ok).collect()
+}
+
+/// The stable releases outside every `vulnerable` range, oldest first.
+fn non_vulnerable(packument: &Packument, vulnerable: &[aube_semver::Range]) -> Vec<Version> {
+    let mut safe: Vec<Version> = packument
+        .versions
+        .keys()
+        .filter_map(|version| Version::parse(version).ok())
+        .filter(|version| version.pre_release.is_empty())
+        .filter(|version| !vulnerable.iter().any(|range| range.satisfies_node(version)))
         .collect();
-    let mut best: Option<(&str, node_semver::Version)> = None;
-    for ver_str in packument.versions.keys() {
-        let Ok(version) = node_semver::Version::parse(ver_str) else {
+    safe.sort();
+    safe
+}
+
+/// The overrides that take `name` out of the `vulnerable` ranges, as selector
+/// and version.
+///
+/// A fix stays in the line of the `installed` version it replaces, the one
+/// `^1.2.3` allows, and moves to the next line above only when this one has no
+/// patched release: whoever asked for 1.x can break on the newest major. With
+/// several lines installed each gets its own fix, where `by_line` says that the
+/// package manager can select one. The highest line comes first: of two selectors
+/// that claim one request (`>=5 <8`), the first decides, and it must not lower it.
+fn fixes_by_selector(
+    name: &str,
+    packument: &Packument,
+    vulnerable: &[String],
+    installed: &[Version],
+    by_line: bool,
+) -> OverrideMap {
+    let vulnerable = parse_ranges(vulnerable);
+    let safe = non_vulnerable(packument, &vulnerable);
+    let lines: BTreeSet<String> = installed.iter().map(line).collect();
+    let mut fixes: BTreeMap<String, &Version> = BTreeMap::new();
+    for version in installed {
+        if !vulnerable.iter().any(|range| range.satisfies_node(version)) {
+            continue;
+        }
+        let above = || safe.iter().filter(|candidate| *candidate > version);
+        let newest_in = |wanted: String| above().rfind(|candidate| line(candidate) == wanted);
+        let Some(fix) = newest_in(line(version))
+            .or_else(|| newest_in(line(above().next()?)))
+            .or(safe.last())
+        else {
             continue;
         };
-        if !version.pre_release.is_empty() {
-            continue;
-        }
-        if vulnerable
-            .iter()
-            .any(|range| range.satisfies_node(&version))
-        {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(_, current)| version > *current) {
-            best = Some((ver_str.as_str(), version));
-        }
+        let selector = if by_line && lines.len() > 1 {
+            format!("{name}@{}", line(version))
+        } else {
+            name.to_string()
+        };
+        let chosen = fixes.entry(selector).or_insert(fix);
+        *chosen = (*chosen).max(fix);
     }
-    best.map(|(raw, _)| raw.to_string())
+    let mut fixes: Vec<_> = fixes.into_iter().collect();
+    fixes.sort_by(|(_, a), (_, b)| b.cmp(a));
+    fixes
+        .into_iter()
+        .map(|(selector, version)| (selector, version.to_string()))
+        .collect()
+}
+
+/// The versions `^version` allows, as a range: `1`, `0.4` or `0.0.3`.
+fn line(version: &Version) -> String {
+    match (version.major, version.minor, version.patch) {
+        (0, 0, patch) => format!("0.0.{patch}"),
+        (0, minor, _) => format!("0.{minor}"),
+        (major, ..) => major.to_string(),
+    }
 }
 
 /// Reachable packages from the filtered roots, keyed by `dep_path`.
@@ -1594,8 +1779,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let ignores =
-            configured_audit_ignores(dir.path(), &manifest, &["1404".to_string()]).unwrap();
+        let ignores = configured_audit_ignores(dir.path(), &manifest, &["1404".to_string()]);
         assert_eq!(
             ignores,
             vec![
@@ -1617,7 +1801,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            configured_audit_ignores(dir.path(), &manifest, &[]).unwrap(),
+            configured_audit_ignores(dir.path(), &manifest, &[]),
             vec!["GHSA-legacy".to_string()]
         );
     }
@@ -1637,7 +1821,7 @@ mod tests {
             Severity::Critical
         );
         assert_eq!(
-            configured_audit_ignores(dir.path(), &manifest, &[]).unwrap(),
+            configured_audit_ignores(dir.path(), &manifest, &[]),
             vec!["GHSA-aaaa-bbbb-cccc".to_string()]
         );
     }
@@ -1657,7 +1841,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            configured_audit_ignores(dir.path(), &manifest, &["CLI-IGNORE".to_string()]).unwrap(),
+            configured_audit_ignores(dir.path(), &manifest, &["CLI-IGNORE".to_string()]),
             vec!["CLI-IGNORE".to_string(), "GHSA-canonical".to_string()]
         );
     }

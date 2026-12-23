@@ -398,7 +398,7 @@ impl NpmConfig {
                 if !source.is_trusted_for_subprocess_settings() {
                     tracing::warn!(
                         code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_PROXY,
-                        "ignoring {key} from untrusted source {source:?}: committed `.npmrc` cannot set registry proxies"
+                        "ignoring {key} from untrusted source {source:?}: a committed file cannot set registry proxies"
                     );
                 } else {
                     match key.as_str() {
@@ -431,7 +431,7 @@ impl NpmConfig {
                     if !b && !source.is_trusted_for_subprocess_settings() {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_STRICT_SSL_DISABLE,
-                            "ignoring strict-ssl=false: {source:?} source is not trusted (committed `.npmrc` cannot disable TLS validation)"
+                            "ignoring strict-ssl=false: {source:?} source is not trusted (a committed file cannot disable TLS validation)"
                         );
                     } else {
                         self.strict_ssl = b;
@@ -740,8 +740,11 @@ struct SourceRegistries {
     builtin: String,
     global: String,
     user: String,
+    user_synthetic: String,
     pnpm_auth: String,
     project: String,
+    project_synthetic: String,
+    workspace_yaml: String,
     npmrc_auth_file: String,
     env: String,
 }
@@ -753,8 +756,11 @@ impl Default for SourceRegistries {
             builtin: default(),
             global: default(),
             user: default(),
+            user_synthetic: default(),
             pnpm_auth: default(),
             project: default(),
+            project_synthetic: default(),
+            workspace_yaml: default(),
             npmrc_auth_file: default(),
             env: default(),
         }
@@ -767,8 +773,11 @@ impl SourceRegistries {
             NpmrcSource::Builtin => &self.builtin,
             NpmrcSource::Global => &self.global,
             NpmrcSource::User => &self.user,
+            NpmrcSource::UserSynthetic => &self.user_synthetic,
             NpmrcSource::PnpmAuth => &self.pnpm_auth,
             NpmrcSource::Project => &self.project,
+            NpmrcSource::ProjectSynthetic => &self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &self.npmrc_auth_file
             }
@@ -781,8 +790,11 @@ impl SourceRegistries {
             NpmrcSource::Builtin => &mut self.builtin,
             NpmrcSource::Global => &mut self.global,
             NpmrcSource::User => &mut self.user,
+            NpmrcSource::UserSynthetic => &mut self.user_synthetic,
             NpmrcSource::PnpmAuth => &mut self.pnpm_auth,
             NpmrcSource::Project => &mut self.project,
+            NpmrcSource::ProjectSynthetic => &mut self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &mut self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &mut self.npmrc_auth_file
             }

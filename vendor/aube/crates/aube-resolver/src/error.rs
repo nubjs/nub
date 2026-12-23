@@ -60,6 +60,14 @@ pub enum Error {
         "peer-context fixed-point did not converge after {0} iterations; lockfile would be incomplete"
     )]
     PeerContextDivergence(usize),
+    /// `error` for a package that is also a project of the workspace, which
+    /// [`PlainRanges::Registry`](aube_util::pkg::PlainRanges) left unlinked.
+    #[error("{error}")]
+    UnlinkedSibling {
+        name: String,
+        range: String,
+        error: Box<Error>,
+    },
 }
 
 /// Context attached to a `WorkspacePkgNotFound` error.
@@ -210,6 +218,7 @@ impl miette::Diagnostic for Error {
             Self::WorkspacePkgNotFound(_) => ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
             Self::WorkspaceVersionMismatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::PeerContextDivergence(_) => ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED,
+            Self::UnlinkedSibling { error, .. } => return error.code(),
         }))
     }
 
@@ -234,6 +243,18 @@ impl miette::Diagnostic for Error {
                 range = d.range,
             ))),
             Self::PeerContextDivergence(_) => None,
+            Self::UnlinkedSibling { name, range, error } => {
+                let range = if range.is_empty() { "*" } else { range };
+                let mut help = format!(
+                    "`{name}` is a package in this workspace, but pnpm resolves `{range}` from the \
+                     registry. To link it instead, use `workspace:{range}` or set \
+                     `linkWorkspacePackages: true` in `pnpm-workspace.yaml`."
+                );
+                if let Some(more) = error.help() {
+                    help.push_str(&format!("\n{more}"));
+                }
+                Some(Box::new(help))
+            }
         }
     }
 }

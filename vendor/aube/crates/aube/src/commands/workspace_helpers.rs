@@ -32,13 +32,20 @@ pub(crate) fn load_graph(
     }
 }
 
-/// The folder whose lockfile covers the project at `project_dir`: the root of its
-/// workspace, unless the project has a lockfile of its own.
+/// The folder whose lockfile covers the project at `project_dir`, as an install picks
+/// it: the root of its workspace, unless each project has its own. A lockfile the
+/// project was left with loses to the one it shares.
 pub(crate) fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
-    let own = aube_lockfile::lockfile_to_read(project_dir).is_some()
-        || super::install::unshared_lockfile_workspace_root(project_dir).is_some();
+    let has_lockfile = |dir: &Path| aube_lockfile::lockfile_to_read(dir).is_some();
+    let shares = |root: &PathBuf| {
+        super::install::unshared_lockfile_workspace_root(project_dir).is_none()
+            && (!has_lockfile(project_dir)
+                || has_lockfile(root)
+                    && aube_workspace::find_workspace_packages(root)
+                        .is_ok_and(|projects| projects.iter().any(|dir| dir == project_dir)))
+    };
     crate::dirs::find_workspace_root(project_dir)
-        .filter(|_| !own)
+        .filter(shares)
         .unwrap_or_else(|| project_dir.to_path_buf())
 }
 
@@ -170,14 +177,9 @@ pub(crate) fn prepare_resolved_graph_for_lockfile_write(graph: &mut aube_lockfil
 /// `resolution-mode=time-based`. Best-effort: a config-read failure
 /// degrades to the default (`Highest`).
 pub(crate) fn resolution_mode_for_cwd(cwd: &Path) -> aube_resolver::ResolutionMode {
-    let files = crate::commands::FileSources::load(cwd);
-    let yaml_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let raw_workspace = aube_manifest::workspace::load_both(&yaml_root)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
-    let env = aube_settings::values::process_env();
-    let ctx = files.ctx(&raw_workspace, env, &[]);
-    crate::commands::install::settings::resolve_resolution_mode(&ctx)
+    crate::commands::with_settings_ctx(cwd, |ctx| {
+        crate::commands::install::settings::resolve_resolution_mode(ctx)
+    })
 }
 
 /// Give every registry package its tarball URL, for the lockfile to record under
@@ -228,6 +230,7 @@ pub(crate) fn write_and_log_lockfile(
         if !persist_times {
             g.times.clear();
         }
+        super::install::link_workspace_projects(cwd, &mut g)?;
         g
     };
     // Preserve the project's resolved lockfile format — the existing
@@ -368,6 +371,38 @@ pub(crate) fn no_projects_matched(
     Ok(())
 }
 
+/// `shamefully-hoist` and `public-hoist-pattern`: what the isolated linker
+/// also links into the root's `node_modules`.
+pub(crate) fn root_hoist_rules(workspace_root: &Path) -> (bool, aube_linker::NamePatterns) {
+    super::with_settings_ctx(workspace_root, |ctx| {
+        (
+            aube_settings::resolved::shamefully_hoist(ctx),
+            aube_linker::NamePatterns::new(&aube_settings::resolved::public_hoist_pattern(ctx)),
+        )
+    })
+}
+
+/// The workspace projects those rules link into the root's `node_modules`.
+pub(crate) fn hoisted_workspace_members(workspace_root: &Path) -> Vec<String> {
+    if !super::with_settings_ctx(
+        workspace_root,
+        aube_settings::resolved::hoist_workspace_packages,
+    ) {
+        return Vec::new();
+    }
+    let (shamefully_hoist, public_hoist) = root_hoist_rules(workspace_root);
+    aube_workspace::find_workspace_packages(workspace_root)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|dir| {
+            aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+                .ok()?
+                .name
+        })
+        .filter(|name| aube_linker::hoists_workspace_member(name, shamefully_hoist, &public_hoist))
+        .collect()
+}
+
 /// The workspace projects `filter` selects for `command`, the way pnpm
 /// selects them: directory selectors resolve against the project the
 /// command was invoked in (the nearest `package.json` at or above the
@@ -381,6 +416,52 @@ pub(crate) fn select_projects(
     filter: &aube_workspace::selector::EffectiveFilter,
     command: &str,
 ) -> miette::Result<Vec<aube_workspace::selector::SelectedPackage>> {
+    select_workspace(workspace_root, workspace_pkgs, filter, command).map(|s| s.into_projects())
+}
+
+/// How an install at `workspace_root` links its projects to each other. `base` is
+/// the root as the graph's own project directories write it.
+pub(crate) fn workspace_linking(
+    workspace_root: &Path,
+    base: &Path,
+) -> miette::Result<aube_workspace::graph::Linking> {
+    let manifest = aube_manifest::PackageJson::from_path(&workspace_root.join("package.json"))
+        .unwrap_or_default();
+    let (mut overrides, plain_ranges) = super::with_settings_ctx(workspace_root, |ctx| {
+        let overrides = super::install::declared_overrides(ctx, &manifest);
+        (overrides, plain_ranges(ctx))
+    });
+    manifest.resolve_override_refs(&mut overrides);
+    Ok(aube_workspace::graph::Linking {
+        catalogs: super::discover_catalogs(workspace_root)?,
+        plain_ranges,
+        overrides: aube_workspace::graph::Overrides {
+            rules: aube_util::overrides::compile(&overrides),
+            selection: aube_util::engine_context().override_selections[0],
+            root: base.to_path_buf(),
+        },
+    })
+}
+
+/// `linkWorkspacePackages` as an install follows it.
+pub(crate) fn plain_ranges(ctx: &aube_settings::ResolveCtx<'_>) -> aube_util::pkg::PlainRanges {
+    use aube_settings::resolved::LinkWorkspacePackages as Setting;
+    use aube_util::pkg::PlainRanges;
+    match aube_settings::resolved::link_workspace_packages_explicit(ctx) {
+        Some(Setting::False) => PlainRanges::Registry,
+        Some(Setting::True) => PlainRanges::Projects,
+        Some(Setting::Deep) => PlainRanges::ProjectsDeep,
+        None => aube_util::engine_context().plain_ranges,
+    }
+}
+
+/// [`select_projects`] with the graph that orders what it selected.
+pub fn select_workspace(
+    workspace_root: &Path,
+    workspace_pkgs: &[PathBuf],
+    filter: &aube_workspace::selector::EffectiveFilter,
+    command: &str,
+) -> miette::Result<aube_workspace::selector::Selection> {
     let cwd = crate::dirs::cwd()?;
     let prefix = crate::dirs::find_project_root(&cwd)
         .filter(|project| project.starts_with(workspace_root))
@@ -397,6 +478,7 @@ pub(crate) fn select_projects(
         aube_workspace::SelectOptions {
             prefix: &prefix,
             root,
+            linking: &workspace_linking(workspace_root, workspace_root)?,
         },
     )
     .map_err(|e| miette!("invalid --filter selector: {e}"))

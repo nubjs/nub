@@ -3,6 +3,8 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
+pub use driver::{is_registry_alias, parse_named_registry_spec};
+
 use crate::local_source::is_non_registry_specifier;
 use crate::semver_util::version_satisfies;
 use crate::{
@@ -39,10 +41,8 @@ impl Resolver {
     ///
     /// `manifests` is a list of (importer_path, PackageJson) — e.g. (".", root), ("packages/app", app).
     /// `workspace_packages` maps package name → version. Used both for
-    /// explicit `workspace:` protocol resolution and for yarn/npm/bun
-    /// style linkage where a bare semver range on a workspace-package
-    /// name resolves to the local copy when its version satisfies the
-    /// range.
+    /// explicit `workspace:` protocol resolution and for a bare semver range
+    /// that a member meets, where [`Self::with_plain_ranges`] links those.
     pub async fn resolve_workspace(
         &mut self,
         manifests: &[(String, PackageJson)],
@@ -102,6 +102,14 @@ impl Resolver {
             .await
     }
 
+    /// `spec`, with `link:` or `file:` in front when it is a bare path.
+    fn with_path_protocol(&self, spec: String) -> String {
+        if !aube_util::pkg::is_path_spec(&spec) || aube_lockfile::parse_git_spec(&spec).is_some() {
+            return spec;
+        }
+        aube_util::pkg::path_protocol(&spec, self.linked_paths).to_string() + &spec
+    }
+
     /// Is `(name, range)` safe to speculatively prefetch against the
     /// registry?
     ///
@@ -117,16 +125,24 @@ impl Resolver {
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = workspace_packages
-            .get(name)
-            .is_some_and(|ws_v| version_satisfies(ws_v, range));
+        let workspace_hit = self.links_plain_range(name)
+            && workspace_packages
+                .get(name)
+                .is_some_and(|ws_v| version_satisfies(ws_v, range));
         !aube_util::pkg::is_workspace_spec(range)
             && !aube_util::pkg::is_catalog_spec(range)
             && !aube_util::pkg::is_npm_spec(range)
             && !aube_util::pkg::is_jsr_spec(range)
             && !is_non_registry_specifier(range)
+            && parse_named_registry_spec(range, name, &self.named_registries).is_none()
             && !self.overrides.contains_key(name)
             && !workspace_hit
+    }
+
+    /// Whether a plain range that the project `name` meets links it.
+    pub(crate) fn links_plain_range(&self, name: &str) -> bool {
+        let root = self.workspace_root_name.as_deref() == Some(name);
+        self.plain_ranges.link(root)
     }
 
     /// Whether an override decides `name`, for which the project at `path` asks
@@ -246,13 +262,17 @@ impl Resolver {
         let canonical = LockfileGraph {
             importers,
             packages: resolved,
+            unlinked_members: Default::default(),
             settings: aube_lockfile::LockfileSettings {
                 auto_install_peers: self.auto_install_peers,
                 exclude_links_from_lockfile: self.exclude_links_from_lockfile,
+                dedupe_peers: self.dedupe_peers,
+                peers_suffix_max_length: self.peers_suffix_max_length as u64,
                 // Tarball-URL recording is a lockfile-writer concern; the
                 // resolver never populates URLs itself. Install flips this
                 // on after the graph is built when the setting is active.
                 lockfile_include_tarball_url: false,
+                ..self.recorded_settings.clone()
             },
             // Stamp the pnpm-canonical override values into the output graph so
             // the writer and the next install's drift check see the same shape.
@@ -265,12 +285,13 @@ impl Resolver {
             // defaults `configVersion` to 1 when emitting a fresh
             // lockfile.
             bun_config_version: None,
+            bun_lockfile_version: None,
             // Fresh resolves don't carry over unknown blocks; the
             // install-side merge (`overlay_metadata_from`) copies
             // them back from the prior lockfile when round-tripping.
             patched_dependencies: BTreeMap::new(),
             patched_dependency_hashes: BTreeMap::new(),
-            trusted_dependencies: Vec::new(),
+            trusted_dependencies: None,
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),
             workspace_extra_fields: BTreeMap::new(),
@@ -287,6 +308,7 @@ impl Resolver {
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
             hoisting: self.peer_hoisting,
+            lockfile_per_project: self.lockfile_per_project,
         };
 
         // Second pass: temporarily hoist every auto-installed peer to its
@@ -353,15 +375,17 @@ impl Resolver {
         // standalone aube (empty map) is byte-identical.
         if !self.named_registries.is_empty() {
             for pkg in contextualized.packages.values_mut() {
+                let name = pkg.registry_name();
+                // A named registry can hand out the configured one's addresses, so
+                // its own packages always keep theirs: one without is taken for
+                // the configured registry's (`misplaced_packages`).
                 if pkg.local_source.is_none()
-                    && let Some(url) = pkg.tarball_url.as_deref()
+                    && (self.client.has_named_route(name)
+                        || self
+                            .client
+                            .is_pinned_elsewhere(name, pkg.tarball_url.as_deref()))
                 {
-                    let config_registry = self.client.config_registry_for(pkg.registry_name());
-                    if aube_registry::registry_host_key(url)
-                        != aube_registry::registry_host_key(&config_registry)
-                    {
-                        pkg.force_tarball_url = true;
-                    }
+                    pkg.force_tarball_url = true;
                 }
             }
         }

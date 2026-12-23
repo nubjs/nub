@@ -40,6 +40,7 @@ impl Linker {
             disk_materialize: self.disk_materialize.clone(),
             project_local_dep_paths: self.project_local_dep_paths.clone(),
             reusable_hoisted: self.reusable_hoisted.clone(),
+            unlisted: self.unlisted.clone(),
         }
     }
 
@@ -155,7 +156,12 @@ impl Linker {
         } else {
             None
         };
-        sweep_stale_top_level_entries(&nm, &root_dep_names, aube_dir_leaf.as_deref());
+        sweep_stale_top_level_entries(
+            &nm,
+            &root_dep_names,
+            aube_dir_leaf.as_deref(),
+            &self.unlisted,
+        );
 
         let mut stats = LinkStats::default();
 
@@ -1073,7 +1079,7 @@ impl Linker {
             } else {
                 None
             };
-            sweep_stale_top_level_entries(&nm, &preserve, aube_leaf_here);
+            sweep_stale_top_level_entries(&nm, &preserve, aube_leaf_here, &self.unlisted);
         }
 
         // Step 2b: Create top-level symlinks in parallel.
@@ -1320,11 +1326,9 @@ impl Linker {
         // (GVS-off) branch does — the local `.aube/<entry>`
         // name is dep_path-keyed regardless of GVS, so the
         // top-level and sibling symlinks resolve unchanged.
-        // Only registry packages reach here — source deps
-        // (git/tarball/file/link) were filtered from
-        // `step1_prep` above and keep the shared-store path;
-        // the curated disk-materialize list is registry-only,
-        // so that gap is unreachable in practice. A
+        // Only registry packages reach here. Git and tarball
+        // packages are ejected by the same list in
+        // `ensure_shared_local_in_global_store`. A
         // prior GVS install or the fetch prewarm may have left
         // a symlink here; replace it. An existing real
         // directory is reused as cached. Neither
@@ -1910,7 +1914,7 @@ impl Linker {
 /// Whether a project-local entry for `local` is materialized again on every
 /// full install rather than kept as a cache hit. `file:` directories,
 /// tarballs and portals are mutable while their dep_path is intentionally
-/// stable (it identifies the source path, not one generation of its
+/// stable (it identifies the source path or URL, not one generation of its
 /// contents), and a git-prepared package's dep_path names a commit that
 /// imports with or without the output of its `prepare`. A full install has
 /// just re-imported them. The install-state warm path prevents this work when
@@ -1918,8 +1922,12 @@ impl Linker {
 fn replaced_on_full_install(local: &LocalSource) -> bool {
     matches!(
         local,
-        LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
-    ) || local.is_git_prepared()
+        LocalSource::Directory(_)
+            | LocalSource::Tarball(_)
+            | LocalSource::Portal(_)
+            | LocalSource::Git(_)
+            | LocalSource::RemoteTarball(_)
+    )
 }
 
 pub(crate) fn reconcile_top_level_link(

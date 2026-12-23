@@ -62,9 +62,10 @@ pub async fn run(args: PeersArgs) -> miette::Result<Option<i32>> {
 }
 
 async fn check(args: PeersCheckArgs) -> miette::Result<Option<i32>> {
-    let cwd = crate::dirs::project_root()?;
+    // The whole lockfile is checked, whichever of its projects this runs in.
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_or_workspace_root()?);
 
-    let manifest = super::load_manifest(&cwd.join("package.json"))?;
+    let manifest = super::load_manifest_or_default(&cwd)?;
 
     let graph = match super::install::parse_installed_graph(&cwd, &manifest, false) {
         Ok(graph) => graph,

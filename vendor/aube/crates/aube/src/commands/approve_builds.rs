@@ -49,13 +49,13 @@ pub async fn run(args: ApproveBuildsArgs) -> miette::Result<()> {
         return run_global(args);
     }
 
-    let cwd = crate::dirs::project_root()?;
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_or_workspace_root()?);
     // The lock covers only the config write. It is dropped before the
     // build step: rebuild does not take the project lock, and holding a
     // write lock across arbitrarily long lifecycle scripts would block
     // every other engine command on the project for the whole build.
     let approved = {
-        let _lock = super::take_project_lock(&cwd)?;
+        let _lock = super::take_project_lock(&super::ignored_builds::approvals_dir(&cwd))?;
         run_project(&cwd, args.all, args.packages)?
     };
     if approved.is_empty() {
@@ -65,11 +65,7 @@ pub async fn run(args: ApproveBuildsArgs) -> miette::Result<()> {
     // scripts. The scoped form of rebuild is exactly the right shape —
     // it runs only the named deps' scripts and skips the root lifecycle
     // hooks; the approvals just written are what let them run.
-    super::rebuild::run(
-        super::rebuild::RebuildArgs { packages: approved },
-        aube_workspace::selector::EffectiveFilter::default(),
-    )
-    .await
+    super::rebuild::rebuild_project(&cwd, &approved, None).await
 }
 
 /// Approve builds for the current project and return the GRAPH names to
@@ -83,6 +79,7 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
         println!("No ignored builds to approve.");
         return Ok(Vec::new());
     }
+    let cwd = &super::ignored_builds::approvals_dir(cwd);
 
     // pnpm's selector: `!pkg` records a denial instead of an approval.
     let (denials, packages): (Vec<String>, Vec<String>) =

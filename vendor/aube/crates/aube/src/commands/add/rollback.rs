@@ -20,10 +20,13 @@ pub(super) struct Restored {
 impl Snapshot {
     /// Capture what an add writes for the project at `dir`: its manifest, its
     /// lockfile, and the workspace yaml that `--allow-build`, `--deny-build` and
-    /// `--save-catalog` write to.
+    /// `--save-catalog` write to, with the files it includes.
     pub(super) fn capture_project(&mut self, dir: &Path) -> miette::Result<()> {
         self.capture_manifest(dir)?;
         self.capture_lockfiles(dir)?;
+        for included in aube_manifest::workspace::included_files(dir) {
+            self.capture(included)?;
+        }
         self.capture(aube_manifest::workspace::workspace_yaml_target(dir))
     }
 

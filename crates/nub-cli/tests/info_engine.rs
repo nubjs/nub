@@ -154,9 +154,215 @@ fn lockfile_read_verbs_work_offline_and_stay_brand_clean() {
     );
 }
 
-/// The no-lockfile pre-flight: the engine's own handling of this case is a
-/// direct branded eprintln, so nub short-circuits it — same message shape,
-/// nub spelling, exit 0 (matching the engine's exit behavior).
+/// `list`, `why` and `outdated` read the packages named on the command line as pnpm
+/// does: exact names and globs, a version behind `@`, an `npm:` alias by either name.
+#[test]
+fn packages_are_named_as_pnpm_names_them() {
+    let dir = pm_tmpdir("queries");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"queries","version":"1.0.0","dependencies":{"num":"npm:is-number@6.0.0","post":"1.0.0"},"devDependencies":{"post-import":"2.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("pnpm-lock.yaml"),
+        r#"lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      num:
+        specifier: npm:is-number@6.0.0
+        version: is-number@6.0.0
+      post:
+        specifier: 1.0.0
+        version: 1.0.0
+    devDependencies:
+      post-import:
+        specifier: 2.0.0
+        version: 2.0.0
+
+packages:
+
+  deep@1.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+  is-number@6.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+  post-import@2.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+  post@1.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+snapshots:
+
+  deep@1.0.0: {}
+
+  is-number@6.0.0: {}
+
+  post-import@2.0.0:
+    dependencies:
+      post: 1.0.0
+
+  post@1.0.0:
+    dependencies:
+      deep: 1.0.0
+"#,
+    )
+    .unwrap();
+
+    let list = |args: &str| {
+        let line = format!("list --parseable {args}");
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        let (stdout, stderr, code) = run_nub(&dir, &argv);
+        assert_eq!(code, 0, "nub {line}: {stderr}");
+        let paths = stdout.lines().filter_map(|row| row.split('\t').next());
+        paths.collect::<Vec<_>>().join(" ")
+    };
+    for (args, shown) in [
+        ("post", "post@1.0.0"),
+        ("post*", "post-import@2.0.0 post@1.0.0"),
+        ("post num", "num@6.0.0 post@1.0.0"),
+        ("is-number@6", "num@6.0.0"),
+        ("post@2", ""),
+        ("po", ""),
+        // A package below a dependency is found as deep as `--depth` goes, and is
+        // shown with what leads to it.
+        ("deep", ""),
+        ("deep --depth 1", "deep@1.0.0 post@1.0.0"),
+        ("deep --depth 2", "deep@1.0.0 post-import@2.0.0 post@1.0.0"),
+        ("num --depth 2", "num@6.0.0"),
+    ] {
+        assert_eq!(list(args), shown, "nub list {args}");
+    }
+    let (stdout, _, code) = run_nub(&dir, &["list", "nope"]);
+    assert_eq!((stdout.as_str(), code), ("", 0), "a search without a match");
+    let (_, stderr, code) = run_nub(&dir, &["list", "post@latest"]);
+    assert_eq!(code, 1, "a tag is no version: {stderr}");
+
+    let (stdout, _, _) = run_nub(&dir, &["why", "--parseable", "deep", "is-number"]);
+    let mut chains: Vec<&str> = stdout.lines().collect();
+    chains.sort();
+    assert_eq!(
+        chains,
+        [
+            ".\tdependencies\tnum@6.0.0",
+            ".\tdependencies\tpost@1.0.0\tdeep@1.0.0",
+            ".\tdevDependencies\tpost-import@2.0.0\tpost@1.0.0\tdeep@1.0.0",
+        ]
+    );
+
+    // Refused before anything is fetched. `deep` is no dependency of the project,
+    // `num` none under its real name, and `post-import` none in production.
+    for args in ["deep", "post nope", "po", "is-number", "--prod post-import"] {
+        let line = format!("outdated {args}");
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        let (stdout, stderr, code) = run_nub(&dir, &argv);
+        assert_eq!(code, 1, "nub {line}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("no dependency matches"),
+            "nub {line}: {stderr}"
+        );
+        assert_no_engine_branding(&[("stdout", &stdout), ("stderr", &stderr)]);
+    }
+}
+
+/// At the root of a workspace `list` covers every project, as in pnpm 11 and 12. A
+/// pin on pnpm 10 or older keeps that pnpm's listing of the root alone.
+#[test]
+fn list_covers_every_project_at_a_workspace_root() {
+    let dir = pm_tmpdir("list-root");
+    std::fs::write(
+        dir.join("pnpm-workspace.yaml"),
+        "packages: ['packages/*']\n",
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        let project = dir.join("packages").join(name);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+        std::fs::write(project.join("package.json"), manifest).unwrap();
+    }
+    std::fs::create_dir(dir.join("docs")).unwrap();
+    std::fs::write(
+        dir.join("pnpm-lock.yaml"),
+        r#"lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  packages/a: {}
+
+  packages/b:
+    dependencies:
+      num:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  num@1.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+snapshots:
+
+  num@1.0.0: {}
+"#,
+    )
+    .unwrap();
+
+    let names = |from: &str, args: &[&str]| {
+        let args = [&["list", "--json", "--depth", "-1"], args].concat();
+        let (stdout, stderr, code) = run_nub(&dir.join(from), &args);
+        assert_eq!(code, 0, "nub {args:?} in {from:?}: {stderr}");
+        let projects: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+        let names = projects.iter().map(|project| project["name"].as_str());
+        names
+            .map(|name| name.unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    for (pin, at_the_root) in [
+        ("", &["root", "a", "b"][..]),
+        (r#","packageManager":"pnpm@12.30.1""#, &["root", "a", "b"]),
+        (r#","packageManager":"pnpm@11.0.0""#, &["root", "a", "b"]),
+        (r#","packageManager":"pnpm@10.34.0""#, &["root"]),
+        (r#","packageManager":"pnpm@9.15.0""#, &["root"]),
+    ] {
+        let manifest = format!(r#"{{"name":"root","version":"1.0.0"{pin}}}"#);
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        for from in ["", "docs"] {
+            assert_eq!(names(from, &[]), at_the_root, "{pin} in {from:?}");
+        }
+        for from in ["packages/a", "packages/a/src"] {
+            assert_eq!(names(from, &[]), ["a"], "{pin} in {from:?}");
+        }
+        assert_eq!(names("", &["-r"]), ["root", "a", "b"], "{pin}");
+        assert_eq!(names("", &["--filter", "."]), ["root"], "{pin}");
+    }
+
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let (stdout, _, _) = run_nub(&dir, &["list", "num"]);
+    let header = stdout.lines().next().unwrap_or_default();
+    assert!(
+        header.starts_with("b@1.0.0 ") && stdout.contains("num 1.0.0"),
+        "only `b` has the package: {stdout}"
+    );
+
+    // Listing the projects takes no lockfile.
+    std::fs::remove_file(dir.join("pnpm-lock.yaml")).unwrap();
+    assert_eq!(names("", &[]), ["root", "a", "b"]);
+    assert_eq!(names("packages/a", &[]), ["a"]);
+}
+
+/// Without a lockfile there is nothing to report, which is no failure.
 #[test]
 fn missing_lockfile_reports_the_nub_install_hint_and_exits_zero() {
     let dir = pm_tmpdir("nolock");
@@ -197,14 +403,6 @@ fn filter_workspace_root_error_is_brand_clean() {
         r#"{"name":"app","version":"1.0.0"}"#,
     )
     .unwrap();
-    // A lockfile so the no-lockfile pre-flight doesn't short-circuit before the
-    // --filter workspace-root check fires.
-    std::fs::write(
-        dir.join("pnpm-lock.yaml"),
-        "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies: {}\n",
-    )
-    .unwrap();
-
     for verb in [
         vec!["list", "--filter", "foo"],
         vec!["list", "-r", "--filter", "foo"],
@@ -316,8 +514,8 @@ fn tag_leaf(dir: &Path) -> String {
 /// the workspace-root walk — from a member directory with no lockfile of
 /// its own, `nub list` resolves the workspace root (which holds a lockfile)
 /// only if the yaml is honored. With the toggle, the member is a standalone
-/// project and the no-lockfile short-circuit fires; an identical fixture
-/// keyed by `pnpm-workspace.yaml` resolves the root and runs the engine.
+/// project without a lockfile; an identical fixture keyed by
+/// `pnpm-workspace.yaml` resolves the root.
 #[test]
 fn aube_workspace_yaml_is_not_consulted_for_workspace_discovery() {
     let fixture = |yaml_name: &str| {

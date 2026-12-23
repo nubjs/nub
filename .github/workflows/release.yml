@@ -874,9 +874,8 @@ jobs:
           const sample = digests.filter((_, i) => i % Math.ceil(digests.length / 20) === 0);
           const embedded = sample.filter((digest) => binary.includes(digest));
           console.log(`${embedded.length} of ${sample.length} sampled packages are in the binary`);
-          // Half, because build.rs may leave out a few packages it cannot store. It
-          // fails the build itself when those are more than 1%.
-          if (sample.length < 10 || embedded.length < sample.length / 2) {
+          // build.rs may leave out a package it cannot store.
+          if (sample.length < 10 || embedded.length < sample.length * 0.9) {
             console.log('::error::the binary does not embed the metadata primer: the "Download metadata primer" step or the AUBE_* passthrough in Cross.toml is broken');
             process.exit(1);
           }

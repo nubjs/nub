@@ -1,6 +1,7 @@
 use super::projects::{self, Projects};
-use crate::{DepType, Error, LocalSource, LockedPackage, LockfileGraph};
+use crate::{DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -57,7 +58,7 @@ pub fn write(
         canonical.insert(key.clone(), project);
     }
     let tree = crate::npm::build_hoist_tree(&canonical, &all_roots, None);
-    let asked_over_ssh = asked_over_ssh(graph);
+    let cloned_over_ssh = cloned_over_ssh(graph);
 
     // Build the `workspaces[path]` object for each importer.
     //
@@ -330,101 +331,57 @@ pub fn write(
         // collapsed to the alias name and produced a gratuitous diff
         // against bun's own output.
         let ident_name = pkg.alias_of.as_deref().unwrap_or(&pkg.name);
-        // A hosted-git dependency the resolver fetched through a codeload
-        // archive (or that pnpm recorded the same way) arrives as a
-        // `RemoteTarball { git_hosted: true }` rather than a
-        // `LocalSource::Git`. bun writes such a dep in its *git* form
-        // (`name@github:owner/repo#<sha>` key + `owner-repo-sha` repo-tag),
-        // and a cold-cache `bun install --frozen-lockfile` rejects the
-        // registry-shaped collapse with `IntegrityCheckFailed` (it fetches
-        // from GitHub and the registry tarball's integrity doesn't match).
-        // Normalize the stand-in tarball back to a git source so the git
-        // branch below renders bun's accepted form.
-        let hosted_git = match pkg.local_source.as_ref() {
-            Some(LocalSource::RemoteTarball(rt)) => rt.as_hosted_git_source(),
-            _ => None,
-        };
-        let git_source = match pkg.local_source.as_ref() {
-            Some(LocalSource::Git(git)) => Some(git.clone()),
-            _ => hosted_git,
-        };
-        let entry = if let Some(git) = git_source.as_ref() {
-            // bun's git tuple: `[ident, {meta}, "<owner>-<repo>-<commit>",
-            // integrity]` — no registry-URL slot, and the repo-tag string
-            // (bun's cache key) is required: bun 1.3.14 rejects a frozen
-            // install without it. The ident keeps the git specifier form
-            // (`ms@github:vercel/ms#<commit>`); a bun-authored lockfile
-            // round-trips its raw ident tail via `pkg.version`, while a
-            // fresh resolve carries the real semver there and the ident
-            // is rebuilt from the git source.
-            let version_is_git_ident = pkg.version.starts_with("github:")
-                || pkg.version.starts_with("git+")
-                || pkg.version.starts_with("git://")
-                || pkg.version.starts_with("git@");
-            // bun pins git idents to the SHORT (7-char) commit sha and
-            // silently skips the package on install when the ident
-            // carries the full 40-char form (bun 1.3.14 exits 0 but
-            // materializes nothing) — truncate exactly like bun does.
-            // Non-sha committishes (tags, branches) pass through.
+        let entry = if let Some(git) = git_source(pkg) {
+            // bun's git tuple: `[ident, {meta}, tag, integrity]`, with no
+            // registry-URL slot.
             let commit = if git.resolved.is_empty() {
-                git.committish.clone().unwrap_or_default()
+                git.committish.as_deref().unwrap_or_default()
             } else {
-                git.resolved.clone()
+                &git.resolved
             };
-            // bun has the host's archive for a plain address, and clones one
-            // with a login or over SSH, by its URL and whole commit.
+            // bun fetches GitHub's archive for a plain address there. It clones any
+            // other repository, by its URL and whole commit: one on another host, or
+            // one reached over SSH or with a login.
             let hosted = crate::parse_hosted_git(&git.url);
-            let cloned = hosted.as_ref().and_then(|hosted| {
-                if !hosted.login.is_empty() {
-                    Some(hosted.https_url())
-                } else {
-                    asked_over_ssh
-                        .contains(canonical_key)
-                        .then(|| hosted.ssh_url())
-                }
+            let over_ssh = cloned_over_ssh.contains(canonical_key);
+            let github = hosted.as_ref().filter(|hosted| {
+                hosted.host == crate::HostedGitHost::GitHub && hosted.login.is_empty() && !over_ssh
             });
-            let is_sha = commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
-            let commit = if is_sha && cloned.is_none() {
-                commit[..7].to_string()
-            } else {
-                commit
-            };
-            let ident_tail = if version_is_git_ident {
+            // A bun-authored lockfile round-trips its raw ident tail via
+            // `pkg.version`, while a fresh resolve carries the real semver there
+            // and the ident is rebuilt from the git source.
+            let recorded = ["github:", "git+", "git://", "git@"]
+                .iter()
+                .find(|prefix| pkg.version.starts_with(**prefix))
+                .is_some_and(|prefix| *prefix != "github:" || github.is_some());
+            let ident_tail = if recorded {
                 pkg.version.clone()
-            } else if let Some(url) = &cloned {
-                format!("git+{url}#{commit}")
-            } else if let Some(hosted) = &hosted {
-                let shorthand = match hosted.host {
-                    crate::HostedGitHost::GitHub => "github",
-                    crate::HostedGitHost::GitLab => "gitlab",
-                    crate::HostedGitHost::Bitbucket => "bitbucket",
-                };
-                format!("{shorthand}:{}/{}#{commit}", hosted.owner, hosted.repo)
-            } else if git.url.starts_with("git://") || git.url.starts_with("git+") {
-                format!("{}#{commit}", git.url)
+            } else if let Some(github) = github {
+                // bun pins GitHub idents to the SHORT (7-char) commit sha and
+                // silently skips the package on install when the ident
+                // carries the full 40-char form (bun 1.3.14 exits 0 but
+                // materializes nothing). Non-sha committishes pass through.
+                let is_sha = commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
+                let short = if is_sha { &commit[..7] } else { commit };
+                format!("github:{}/{}#{short}", github.owner, github.repo)
             } else {
-                format!("git+{}#{commit}", git.url)
+                let url = match &hosted {
+                    Some(hosted) if over_ssh && hosted.login.is_empty() => hosted.ssh_url(),
+                    Some(hosted) => hosted.https_url(),
+                    None => git.url.strip_prefix("git+").unwrap_or(&git.url).to_string(),
+                };
+                format!("git+{url}#{commit}")
             };
-            // Tag commit: prefer the committish embedded in a round-
-            // tripped ident (bun pins short SHAs there) so the tag and
-            // ident stay in step; full SHAs are accepted too.
-            let tag_commit = ident_tail
+            // bun requires the tag, which names what it fetches: the root
+            // folder of a GitHub archive (`vercel-ms-1c6264b`), and otherwise
+            // the commit it hands `git ls-tree` in its clone.
+            let (repository, commit) = ident_tail
                 .rsplit_once('#')
-                .map(|(_, c)| c.to_string())
-                .unwrap_or(commit);
-            let repo_tag = match hosted {
-                _ if cloned.is_some() => tag_commit,
-                Some(hosted) => format!("{}-{}-{tag_commit}", hosted.owner, hosted.repo),
-                None => {
-                    let stem = git
-                        .url
-                        .trim_end_matches('/')
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("repo")
-                        .trim_end_matches(".git");
-                    format!("{stem}-{tag_commit}")
-                }
+                .unwrap_or((ident_tail.as_str(), commit));
+            let repo_tag = match (repository.strip_prefix("github:"), &pkg.bun_git_tag) {
+                (Some(_), Some(tag)) if recorded => tag.clone(),
+                (Some(repo), _) => format!("{}-{commit}", repo.replace('/', "-")),
+                (None, _) => commit.to_string(),
             };
             let mut elems = vec![
                 Value::String(format!("{ident_name}@{ident_tail}")),
@@ -438,9 +395,7 @@ pub fn write(
             // be re-emitted. Fresh resolves carry aube's own tarball
             // SRI on `pkg.integrity`, which hashes a different artifact
             // — omit the element instead (bun accepts the 3-tuple).
-            if version_is_git_ident
-                && let Some(integrity) = pkg.integrity.clone().filter(|s| !s.is_empty())
-            {
+            if recorded && let Some(integrity) = pkg.integrity.clone().filter(|s| !s.is_empty()) {
                 elems.push(Value::String(integrity));
             }
             Value::Array(elems)
@@ -601,10 +556,10 @@ pub fn write(
         .map(|(segs, entry)| (segs.join("/"), entry))
         .collect();
 
-    // Echo back the parsed `configVersion` so a bun-bumped value round-
-    // trips instead of silently downgrading on re-emit. A lockfile written
-    // for the first time gets Bun's current one.
-    let config_version = graph.bun_config_version.unwrap_or(1);
+    // Echo back the parsed versions so a bun-bumped value round-trips instead
+    // of silently downgrading on re-emit. A lockfile written for the first time
+    // gets Bun's current `configVersion`.
+    let versions = [graph.bun_lockfile_version, graph.bun_config_version].map(|it| it.unwrap_or(1));
 
     // Collect top-level blocks bun understands natively. Overrides /
     // catalog / catalogs / patchedDependencies / trustedDependencies
@@ -617,12 +572,8 @@ pub fn write(
     // Push in the same order so a bun-authored lockfile round-trips
     // byte-identically rather than reshuffling the metadata blocks.
     let mut top_level_extras: Vec<(String, Value)> = Vec::new();
-    if !graph.trusted_dependencies.is_empty() {
-        let arr: Vec<Value> = graph
-            .trusted_dependencies
-            .iter()
-            .map(|s| Value::String(s.clone()))
-            .collect();
+    if let Some(names) = &graph.trusted_dependencies {
+        let arr = names.iter().map(|s| Value::String(s.clone())).collect();
         top_level_extras.push(("trustedDependencies".to_string(), Value::Array(arr)));
     }
     if !graph.patched_dependencies.is_empty() {
@@ -688,15 +639,66 @@ pub fn write(
     let body = format_bun_lockfile(
         &workspace_pairs,
         &package_entries,
-        config_version,
+        versions,
         &top_level_extras,
     );
     crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Bun)?;
     Ok(())
 }
 
-/// Canonical keys of the packages some dependent asks for over SSH.
-fn asked_over_ssh(graph: &LockfileGraph) -> BTreeSet<String> {
+/// The repository and commit `pkg` comes from.
+///
+/// A hosted-git dependency the resolver fetched through a codeload archive (or
+/// that pnpm recorded the same way) arrives as a `RemoteTarball { git_hosted:
+/// true }`. bun writes such a dep in its *git* form, and a cold-cache `bun install
+/// --frozen-lockfile` rejects the registry-shaped collapse with
+/// `IntegrityCheckFailed` (it fetches from GitHub and the registry tarball's
+/// integrity doesn't match).
+fn git_source(pkg: &LockedPackage) -> Option<Cow<'_, GitSource>> {
+    match pkg.local_source.as_ref()? {
+        LocalSource::Git(git) => Some(Cow::Borrowed(git)),
+        LocalSource::RemoteTarball(tarball) => tarball.as_hosted_git_source().map(Cow::Owned),
+        _ => None,
+    }
+}
+
+/// Gives each GitHub package of `graph` the entry `prior` has for it, as long as its
+/// repository and commit are the same. A resolve can't tell what bun recorded: the hash
+/// of the archive as bun fetches it, and the archive's root folder. Without the right
+/// folder bun 1.3 installs nothing, with exit 0.
+pub(crate) fn keep_github_entries(graph: &mut LockfileGraph, prior: &LockfileGraph) {
+    let prior = prior.packages.values();
+    let recorded: Vec<_> = prior
+        .filter(|pkg| pkg.version.starts_with("github:"))
+        .filter_map(|pkg| Some((pkg, git_source(pkg)?)))
+        .collect();
+    if recorded.is_empty() {
+        return;
+    }
+    for pkg in graph.packages.values_mut() {
+        let Some(git) = git_source(pkg) else {
+            continue;
+        };
+        // GitHub finds a repository whatever the capitals.
+        let entry = recorded.iter().find(|(entry, source)| {
+            entry.name == pkg.name
+                && source.url.eq_ignore_ascii_case(&git.url)
+                && crate::git_commits_match(&source.resolved, &git.resolved)
+        });
+        if let Some((entry, _)) = entry {
+            pkg.alias_of.clone_from(&entry.alias_of);
+            pkg.version.clone_from(&entry.version);
+            pkg.integrity.clone_from(&entry.integrity);
+            pkg.bun_git_tag.clone_from(&entry.bun_git_tag);
+        }
+    }
+}
+
+/// Canonical keys of the packages bun records by an SSH address: some dependent
+/// asks for them by one, or by GitLab's or Bitbucket's shorthand. bun tries HTTPS
+/// first for such an address, but never SSH for an HTTPS one, so a private
+/// repository would be out of reach.
+fn cloned_over_ssh(graph: &LockfileGraph) -> BTreeSet<String> {
     let direct = graph.importers.values().flatten().filter_map(|dep| {
         let key = crate::npm::canonical_key_from_dep_path(&dep.dep_path);
         Some((key, dep.specifier.as_ref()?))
@@ -710,7 +712,9 @@ fn asked_over_ssh(graph: &LockfileGraph) -> BTreeSet<String> {
     direct
         .chain(transitive)
         .filter(|(_, range)| {
-            crate::parse_git_spec(range).is_some_and(|(url, ..)| url.starts_with("ssh://"))
+            range.starts_with("gitlab:")
+                || range.starts_with("bitbucket:")
+                || crate::parse_git_spec(range).is_some_and(|(url, ..)| url.starts_with("ssh://"))
         })
         .map(|(key, _)| key)
         .collect()
@@ -733,17 +737,17 @@ fn asked_over_ssh(graph: &LockfileGraph) -> BTreeSet<String> {
 /// map in BTreeMap order — each is rendered as a single-line
 /// `[ident, "", {meta}, integrity]` array.
 ///
-/// `config_version` is echoed back into the output as bun itself does —
-/// hardcoding would silently downgrade the field when bun bumps it.
+/// `lockfileVersion` and `configVersion` are echoed back into the output as bun
+/// itself does — hardcoding would silently downgrade a field when bun bumps it.
 fn format_bun_lockfile(
     workspaces: &[(String, Vec<(String, serde_json::Value)>)],
     package_entries: &[(String, serde_json::Value)],
-    config_version: u32,
+    [lockfile_version, config_version]: [u32; 2],
     top_level_extras: &[(String, serde_json::Value)],
 ) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("{\n");
-    out.push_str("  \"lockfileVersion\": 1,\n");
+    out.push_str(&format!("  \"lockfileVersion\": {lockfile_version},\n"));
     out.push_str(&format!("  \"configVersion\": {config_version},\n"));
 
     // Workspaces block. Emits root (`""`) first, then each non-root

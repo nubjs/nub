@@ -201,7 +201,8 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
     // that importer's roots and garbage-collect packages that are no longer
     // reachable. Anything that path declines — a shared-workspace graph, a
     // surviving package that took a peer from the removed one, patch or
-    // catalog drift — falls through to the install pipeline below.
+    // catalog drift, a package from the wrong registry — falls through to
+    // the install pipeline below.
     let workspace_config = aube_manifest::WorkspaceConfig::load(&cwd)
         .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
@@ -230,6 +231,7 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
                     graph.check_catalogs_drift(&workspace_catalogs),
                     aube_lockfile::DriftStatus::Fresh
                 )
+                && super::misplaced_packages(&cwd, graph).is_empty()
         });
     let used_lockfile_prune = graph.is_some();
     if let Some(graph) = graph.as_mut() {
@@ -266,24 +268,28 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
         // normal remove path offline only when the entire retained registry
         // graph is ready locally; otherwise let one online install repair it.
         // Starting in the right mode avoids rerunning lifecycle side effects.
+        // This graph is not all that install links when every project has a
+        // lockfile of its own.
         let store = super::open_store(&cwd)?;
-        let fully_cached = graph.packages.values().all(|pkg| {
-            pkg.local_source.as_ref().map_or_else(
-                || {
-                    store
-                        .load_index_verified(
-                            pkg.registry_name(),
-                            &pkg.version,
-                            pkg.integrity.as_deref(),
-                        )
-                        .is_some()
-                },
-                // file/link/portal/exec sources can be rematerialized from
-                // disk. Git and URL sources use their own remote caches and
-                // may need the network when those caches are cold.
-                |local| local.path().is_some(),
-            )
-        });
+        let whole = install::per_project_lockfile_root(&cwd).is_none();
+        let fully_cached = whole
+            && graph.packages.values().all(|pkg| {
+                pkg.local_source.as_ref().map_or_else(
+                    || {
+                        store
+                            .load_index_verified(
+                                pkg.registry_name(),
+                                &pkg.version,
+                                pkg.integrity.as_deref(),
+                            )
+                            .is_some()
+                    },
+                    // file/link/portal/exec sources can be rematerialized from
+                    // disk. Git and URL sources use their own remote caches and
+                    // may need the network when those caches are cold.
+                    |local| local.path().is_some(),
+                )
+            });
         opts.network_mode = if fully_cached {
             aube_registry::NetworkMode::Offline
         } else {
@@ -473,14 +479,17 @@ async fn run_filtered(
     // unlinks anything and every `postuninstall` after, each batch in
     // dependency order.
     let hook_projects: Vec<(std::path::PathBuf, aube_manifest::PackageJson)> =
-        install::order_lifecycle_manifests(hook_order)
-            .into_iter()
-            .filter_map(|(importer, manifest)| {
-                plan.iter()
-                    .find(|(key, _, _)| *key == importer)
-                    .map(|(_, dir, _)| (dir.clone(), manifest))
-            })
-            .collect();
+        install::order_lifecycle_manifests(
+            hook_order,
+            &super::workspace_linking(&root, std::path::Path::new("."))?,
+        )
+        .into_iter()
+        .filter_map(|(importer, manifest)| {
+            plan.iter()
+                .find(|(key, _, _)| *key == importer)
+                .map(|(_, dir, _)| (dir.clone(), manifest))
+        })
+        .collect();
     let scripts = super::LifecycleScripts::for_cwd(&root, args.ignore_scripts);
     let result = async {
         install::run_dev_preinstall(scripts, &root, false, false, Some("remove")).await?;
