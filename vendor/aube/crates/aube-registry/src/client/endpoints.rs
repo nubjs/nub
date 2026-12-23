@@ -5,7 +5,7 @@ use super::{
     dist_tag_root_url, dist_tag_url, forbidden_with_body, map_dist_tag_error, parse_full_response,
     parse_full_response_seed,
 };
-use crate::{Error, NetworkMode};
+use crate::{Error, NetworkMode, RegistryPackage};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::path::Path;
@@ -134,15 +134,16 @@ impl RegistryClient {
     /// the caller falls back.
     pub async fn fetch_single_version_metadata(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         version: &str,
     ) -> Result<crate::VersionMetadata, Error> {
+        let name = package.name();
         if self.network_mode == NetworkMode::Offline {
             return Err(Error::Offline(format!(
                 "version metadata for {name}@{version}"
             )));
         }
-        let (packument_url, registry_url) = self.packument_url(name);
+        let (packument_url, registry_url) = self.packument_url(package);
         let url = format!("{packument_url}/{version}");
         let resp = self
             .authed_get_for_package(&url, &registry_url, name)
@@ -166,13 +167,14 @@ impl RegistryClient {
     /// metadata is discarded during deserialization.
     pub async fn fetch_exact_version_packument(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         version: &str,
     ) -> Result<crate::ExactVersionPackument, Error> {
+        let name = package.name();
         if self.network_mode == NetworkMode::Offline {
             return Err(Error::Offline(format!("trust history for {name}")));
         }
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(package);
         let resp = self
             .send_metadata_with_retry(&format!("trust history {name}"), || {
                 self.authed_get_for_package(&url, &registry_url, name)
@@ -196,11 +198,15 @@ impl RegistryClient {
     /// that need a fresh read-modify-write against the authoritative copy
     /// on the registry — a stale cached document would roll back other
     /// publishers' changes on the subsequent PUT.
-    pub async fn fetch_packument_json_fresh(&self, name: &str) -> Result<serde_json::Value, Error> {
+    pub async fn fetch_packument_json_fresh(
+        &self,
+        package: &RegistryPackage,
+    ) -> Result<serde_json::Value, Error> {
+        let name = package.name();
         if self.network_mode == NetworkMode::Offline {
             return Err(Error::Offline(format!("packument for {name}")));
         }
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(package);
         let resp = self
             .send_metadata_with_retry(&format!("packument {name}"), || {
                 self.authed_get_for_package(&url, &registry_url, name)
@@ -229,7 +235,7 @@ impl RegistryClient {
         body: &serde_json::Value,
         otp: Option<&str>,
     ) -> Result<serde_json::Value, Error> {
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(&RegistryPackage::configured(name));
 
         let mut req = self.authed_for_package(
             self.http_for_package(&registry_url, name)
@@ -263,7 +269,7 @@ impl RegistryClient {
     /// and I/O errors are swallowed — the cache is advisory, not load
     /// bearing.
     pub fn invalidate_full_packument_cache(&self, name: &str, cache_dir: &Path) {
-        let registry_url = self.registry_url_for(name);
+        let registry_url = self.config_registry_for(name);
         if let Some(path) = packument_full_cache_path(cache_dir, name, &registry_url) {
             let _ = std::fs::remove_file(&path);
         }
@@ -278,11 +284,11 @@ impl RegistryClient {
         &self,
         name: &str,
     ) -> Result<std::collections::BTreeMap<String, String>, Error> {
-        let registry_url = self.registry_url_for(name);
-        let url = dist_tag_root_url(&registry_url, name);
+        let registry_url = self.config_registry_for(name);
+        let url = dist_tag_root_url(registry_url, name);
         let resp = self
             .send_metadata_with_retry(&format!("dist-tags {name}"), || {
-                self.authed_get_for_package(&url, &registry_url, name)
+                self.authed_get_for_package(&url, registry_url, name)
             })
             .await?;
         let resp = check_dist_tag_status(resp, name).await?;
@@ -301,8 +307,8 @@ impl RegistryClient {
         version: &str,
         otp: Option<&str>,
     ) -> Result<(), Error> {
-        let registry_url = self.registry_url_for(name);
-        let url = dist_tag_url(&registry_url, name, tag);
+        let registry_url = self.config_registry_for(name);
+        let url = dist_tag_url(registry_url, name, tag);
 
         // serde_json is already a workspace dep and used elsewhere in
         // this file; hand-serializing would miss control-character
@@ -311,7 +317,7 @@ impl RegistryClient {
         let body = serde_json::to_string(version).map_err(std::io::Error::other)?;
 
         let mut req = self
-            .http_for_package(&registry_url, name)
+            .http_for_package(registry_url, name)
             .put(&url)
             .header("Content-Type", "application/json")
             .body(body);
@@ -323,7 +329,7 @@ impl RegistryClient {
         } else {
             req
         };
-        let request = self.authed_for_package(req, &registry_url, name);
+        let request = self.authed_for_package(req, registry_url, name);
         let resp = self.send_retried(request).await?;
         let resp = check_dist_tag_status(resp, name).await?;
         resp.error_for_status()?;
@@ -338,9 +344,9 @@ impl RegistryClient {
         tag: &str,
         otp: Option<&str>,
     ) -> Result<(), Error> {
-        let registry_url = self.registry_url_for(name);
-        let url = dist_tag_url(&registry_url, name, tag);
-        let mut req = self.http_for_package(&registry_url, name).delete(&url);
+        let registry_url = self.config_registry_for(name);
+        let url = dist_tag_url(registry_url, name, tag);
+        let mut req = self.http_for_package(registry_url, name).delete(&url);
         if self.config.is_public_npmjs(name) {
             req = req.header("npm-auth-type", "web");
         }
@@ -349,7 +355,7 @@ impl RegistryClient {
         } else {
             req
         };
-        let request = self.authed_for_package(req, &registry_url, name);
+        let request = self.authed_for_package(req, registry_url, name);
         let resp = self.send_retried(request).await?;
         // 404 here is ambiguous: package doesn't exist vs tag doesn't
         // exist on this package. Surface the `name@tag` form so the
@@ -370,8 +376,9 @@ impl RegistryClient {
 
     /// Construct the tarball URL for a package from the registry.
     /// Format: {registry}/{name}/-/{unscoped_name}-{version}.tgz
-    pub fn tarball_url(&self, name: &str, version: &str) -> String {
-        let registry_url = self.registry_url_for(name);
+    pub fn tarball_url(&self, package: &RegistryPackage, version: &str) -> String {
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let registry = registry_url.trim_end_matches('/');
         let unscoped = if let Some(rest) = name.strip_prefix('@') {
             // @scope/pkg -> pkg

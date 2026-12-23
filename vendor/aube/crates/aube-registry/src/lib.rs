@@ -158,6 +158,7 @@ pub mod config;
 pub mod jsr;
 pub mod osv_bloom_client;
 pub mod osv_mirror;
+mod package;
 pub mod slow_metadata;
 pub mod supply_chain;
 
@@ -166,6 +167,7 @@ pub mod supply_chain;
 // rather than defining its own copy. Re-exported for resolver callers
 // that already import this crate.
 pub use aube_manifest::BundledDependencies;
+pub use package::{NamedRegistry, RegistryPackage};
 
 /// Drop from `dependencies` every name `optional_dependencies` also declares.
 ///

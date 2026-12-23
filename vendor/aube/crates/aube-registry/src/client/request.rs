@@ -4,22 +4,21 @@ use super::body::{
 };
 use super::cache::{CacheTrust, now_secs};
 use super::{RegistryClient, encoded_name};
-use crate::{Error, NetworkMode};
+use crate::{Error, NetworkMode, RegistryPackage};
 
 impl RegistryClient {
-    /// The registry URL a package is fetched (and cached) against. A pnpm
-    /// `namedRegistries` route recorded for `name` wins over the config-derived
-    /// registry; otherwise this is exactly `config.registry_for(name)`. Returns
-    /// an owned `String` (not `&str`) because a route lookup borrows through a
-    /// lock guard that can't outlive the call — the default (empty-map) path is
-    /// behaviorally identical to the old `&str` return.
-    pub fn registry_url_for(&self, name: &str) -> String {
+    /// The registry URL a package is fetched (and cached) against: the one it
+    /// names, else a route recorded for its name, else the configured one.
+    pub fn registry_url_for(&self, package: &RegistryPackage) -> String {
+        if let Some(registry) = package.registry() {
+            return registry.url.clone();
+        }
         if let Ok(routes) = self.named_routes.read()
-            && let Some(url) = routes.get(name)
+            && let Some(url) = routes.get(package.name())
         {
             return url.clone();
         }
-        self.config.registry_for(name).to_string()
+        self.config.registry_for(package.name()).to_string()
     }
 
     /// Record a pnpm `namedRegistries` route so a subsequent fetch of `pkg`
@@ -49,8 +48,8 @@ impl RegistryClient {
     /// The config-derived registry URL for `name` — the DEFAULT/scoped registry
     /// a frozen install would reconstruct a tarball URL from, IGNORING any
     /// named-registry route.
-    pub fn config_registry_for(&self, name: &str) -> String {
-        self.config.registry_for(name).to_string()
+    pub fn config_registry_for(&self, name: &str) -> &str {
+        self.config.registry_for(name)
     }
 
     /// Whether `tarball_url` is outside [`Self::config_registry_for`]: on another
@@ -86,27 +85,27 @@ impl RegistryClient {
     }
 
     /// A cached document can be older than the version somebody asks for, within its
-    /// freshness window as well. Call this when the document of `name` has no answer:
+    /// freshness window as well. Call this when the document of `package` has no answer:
     /// from then on only one fetched later passes. Returns whether another fetch may tell
     /// more, which is once for each package, and never with `--offline`.
-    pub fn distrust_cached(&self, name: &str) -> bool {
+    pub fn distrust_cached(&self, package: &RegistryPackage) -> bool {
         if self.network_mode == NetworkMode::Offline {
             return false;
         }
         let mut distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
-        if distrusted.contains_key(name) {
+        if distrusted.contains_key(package) {
             return false;
         }
-        distrusted.insert(name.to_string(), now_secs());
+        distrusted.insert(package.clone(), now_secs());
         true
     }
 
-    pub(super) fn cache_trust(&self, name: &str) -> CacheTrust {
+    pub(super) fn cache_trust(&self, package: &RegistryPackage) -> CacheTrust {
         if self.network_mode == NetworkMode::Offline {
             return CacheTrust::AnyAge;
         }
         let distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
-        match (distrusted.get(name), self.network_mode) {
+        match (distrusted.get(package), self.network_mode) {
             (Some(then), _) => CacheTrust::FreshSince(*then),
             (None, NetworkMode::PreferOffline) => CacheTrust::AnyAge,
             (None, _) => CacheTrust::Fresh,
@@ -118,12 +117,12 @@ impl RegistryClient {
     /// that route on path segments (Artifactory's npm remote is the
     /// known offender) don't reject the request with 406. npm-cli and
     /// pnpm encode the same way.
-    pub(super) fn packument_url(&self, name: &str) -> (String, String) {
-        let registry_url = self.registry_url_for(name);
+    pub(super) fn packument_url(&self, package: &RegistryPackage) -> (String, String) {
+        let registry_url = self.registry_url_for(package);
         let url = format!(
             "{}/{}",
             registry_url.trim_end_matches('/'),
-            encoded_name(name),
+            encoded_name(package.name()),
         );
         (url, registry_url)
     }
@@ -370,7 +369,8 @@ impl RegistryClient {
             // that registry's credentials even though the tarball lives on
             // a different origin. Keyed off the home registry URL so the
             // existing prefix lookup resolves the configured token.
-            let home_registry = self.registry_url_for(&package_name);
+            let home = RegistryPackage::configured(&*package_name);
+            let home_registry = self.registry_url_for(&home);
             if self.config.always_auth_for(&home_registry) {
                 return self.authed_for_package(req, &home_registry, &package_name);
             }
@@ -720,6 +720,7 @@ fn package_name_from_tarball_url(url: &str) -> Option<String> {
 mod tests {
     use super::{RegistryClient, package_name_from_tarball_url};
     use crate::config::{AuthConfig, NpmConfig};
+    use crate::{NamedRegistry, RegistryPackage};
 
     #[test]
     fn package_name_from_tarball_url_handles_scoped_paths() {
@@ -895,6 +896,26 @@ mod tests {
             )),
             "always-auth must attach the home registry's token cross-host"
         );
+    }
+
+    #[test]
+    fn a_package_is_asked_from_the_registry_it_names() {
+        let client = RegistryClient::new("https://public.test/");
+        let work = NamedRegistry {
+            alias: "work".into(),
+            url: "https://work.test/npm/".into(),
+        };
+        let configured = RegistryPackage::configured("@acme/tool");
+        let named = RegistryPackage::named("@acme/tool", std::sync::Arc::new(work));
+        for (package, url) in [
+            (
+                configured,
+                "https://public.test/@acme/tool/-/tool-1.0.0.tgz",
+            ),
+            (named, "https://work.test/npm/@acme/tool/-/tool-1.0.0.tgz"),
+        ] {
+            assert_eq!(client.tarball_url(&package, "1.0.0"), url);
+        }
     }
 
     #[test]

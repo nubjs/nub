@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use aube_registry::RegistryPackage;
 use miette::{Context, IntoDiagnostic, miette};
 
 use super::DepFilter;
@@ -194,7 +195,10 @@ pub(crate) fn record_tarball_urls(
     graph.settings.lockfile_include_tarball_url = true;
     for pkg in graph.packages.values_mut() {
         if pkg.local_source.is_none() && pkg.tarball_url.is_none() {
-            pkg.tarball_url = Some(client.tarball_url(pkg.registry_name(), &pkg.version));
+            pkg.tarball_url = Some(client.tarball_url(
+                &RegistryPackage::configured(pkg.registry_name()),
+                &pkg.version,
+            ));
         }
     }
 }

@@ -1,6 +1,7 @@
 use crate::commands::locked_versions::{LockedGate, LockedPolicy};
 use crate::progress::InstallProgress;
 use aube_lockfile::{DriftStatus, LocalSource, LockfileGraph, LockfileKind, UnlinkedMember};
+use aube_registry::RegistryPackage;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -1466,7 +1467,7 @@ async fn for_each_locked_version(
     let mut fetched = futures_util::stream::iter(by_name)
         .map(|(name, keys)| async move {
             let result = client
-                .fetch_packument_cached(&name, packument_cache_dir)
+                .fetch_packument_cached(&RegistryPackage::configured(&name), packument_cache_dir)
                 .await;
             (name, keys, result)
         })
@@ -1759,7 +1760,10 @@ async fn fill_declared_ranges(
     policy.retry_max_timeout_ms = policy.retry_max_timeout_ms.min(1000);
     let config = crate::commands::load_npm_config(project_dir);
     let probe = aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
-        .fetch_packument_cached(first.registry_name(), packument_cache_dir)
+        .fetch_packument_cached(
+            &RegistryPackage::configured(first.registry_name()),
+            packument_cache_dir,
+        )
         .await;
     use aube_registry::Error::{Http, NetworkDenied};
     if !matches!(probe, Err(Http(_) | NetworkDenied(_))) {

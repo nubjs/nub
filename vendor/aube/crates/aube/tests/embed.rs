@@ -1,4 +1,5 @@
 use aube::embed::{AUBE, Host, InstallControl, InstallOptions};
+use aube_registry::RegistryPackage;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
 
@@ -113,7 +114,7 @@ fn seed_cached_registry_package(cache_dir: &std::path::Path, store_dir: &std::pa
     .unwrap();
     let client = aube_registry::client::RegistryClient::new("https://registry.npmjs.org/");
     client.seed_packument_cache(
-        "cached-only",
+        &RegistryPackage::configured("cached-only"),
         &packument_cache_dir,
         &packument,
         None,
@@ -121,7 +122,7 @@ fn seed_cached_registry_package(cache_dir: &std::path::Path, store_dir: &std::pa
         true,
     );
     client.seed_full_packument_cache(
-        "cached-only",
+        &RegistryPackage::configured("cached-only"),
         &full_packument_cache_dir,
         &packument,
         None,
@@ -130,7 +131,10 @@ fn seed_cached_registry_package(cache_dir: &std::path::Path, store_dir: &std::pa
     );
     assert!(
         client
-            .cached_packument_lookup("cached-only", &packument_cache_dir)
+            .cached_packument_lookup(
+                &RegistryPackage::configured("cached-only"),
+                &packument_cache_dir
+            )
             .packument
             .is_some()
     );

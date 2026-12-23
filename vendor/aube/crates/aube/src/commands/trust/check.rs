@@ -1,6 +1,7 @@
 //! Inspect npm publishing evidence for one exact package version.
 
 use crate::commands::{make_client, packument_full_cache_dir, split_name_spec};
+use aube_registry::RegistryPackage;
 use miette::{IntoDiagnostic, WrapErr, miette};
 use serde::Serialize;
 
@@ -81,15 +82,20 @@ pub(super) async fn run(args: CheckArgs) -> miette::Result<()> {
 
     let cwd = crate::dirs::project_root_or_cwd()?;
     let client = make_client(&cwd);
+    let package = RegistryPackage::configured(name);
     let cache = packument_full_cache_dir();
-    let mut fetched = client.fetch_packument_with_time_cached(name, &cache).await;
+    let mut fetched = client
+        .fetch_packument_with_time_cached(&package, &cache)
+        .await;
     // What the cache holds can be older than the version.
     if fetched
         .as_ref()
         .is_ok_and(|it| !it.versions.contains_key(version))
-        && client.distrust_cached(name)
+        && client.distrust_cached(&package)
     {
-        fetched = client.fetch_packument_with_time_cached(name, &cache).await;
+        fetched = client
+            .fetch_packument_with_time_cached(&package, &cache)
+            .await;
     }
     let packument = fetched.map_err(|e| match e {
         aube_registry::Error::NotFound(package) => miette!(

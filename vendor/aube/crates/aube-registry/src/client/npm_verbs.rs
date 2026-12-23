@@ -9,7 +9,7 @@
 
 use super::RegistryClient;
 use super::dist_tags::encoded_name;
-use crate::Error;
+use crate::{Error, RegistryPackage};
 
 /// One package owner / maintainer (npm `-/package/<pkg>/collaborators`
 /// and the packument `maintainers` array use this shape).
@@ -109,14 +109,14 @@ impl RegistryClient {
     /// `maintainers` array when the collaborators endpoint 404s (older /
     /// non-npm registries).
     pub async fn fetch_owners(&self, name: &str) -> Result<Vec<Owner>, Error> {
-        let registry_url = self.registry_url_for(name);
+        let registry_url = self.config_registry_for(name);
         let url = format!(
             "{}/-/package/{}/collaborators",
             registry_url.trim_end_matches('/'),
             encoded_name(name),
         );
         let request = self
-            .authed_get_for_package(&url, &registry_url, name)
+            .authed_get_for_package(&url, registry_url, name)
             .header("Accept", "application/json");
         let resp = self.send_retried(request).await?;
 
@@ -137,7 +137,9 @@ impl RegistryClient {
     }
 
     async fn owners_from_packument(&self, name: &str) -> Result<Vec<Owner>, Error> {
-        let packument = self.fetch_packument_json_fresh(name).await?;
+        let packument = self
+            .fetch_packument_json_fresh(&RegistryPackage::configured(name))
+            .await?;
         let maintainers = packument
             .get("maintainers")
             .and_then(|m| m.as_array())
@@ -160,7 +162,9 @@ impl RegistryClient {
         add: bool,
         otp: Option<&str>,
     ) -> Result<(), Error> {
-        let mut packument = self.fetch_packument_json_fresh(name).await?;
+        let mut packument = self
+            .fetch_packument_json_fresh(&RegistryPackage::configured(name))
+            .await?;
         let obj = packument
             .as_object_mut()
             .ok_or_else(|| Error::RegistryWrite {

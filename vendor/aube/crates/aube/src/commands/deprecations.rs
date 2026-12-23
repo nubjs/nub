@@ -11,7 +11,7 @@
 use super::{make_client_for, packument_cache_dir};
 use crate::deprecations::{DeprecationRecord, classify};
 use aube_lockfile::{LockfileGraph, dep_type_label};
-use aube_registry::Packument;
+use aube_registry::{Packument, RegistryPackage};
 use aube_resolver::is_deprecation_allowed;
 use clx::style;
 use miette::{Context, IntoDiagnostic};
@@ -107,7 +107,9 @@ pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
         let cache_dir = cache_dir.clone();
         let name = name.clone();
         set.spawn(async move {
-            let result = client.fetch_packument_cached(&name, &cache_dir).await;
+            let result = client
+                .fetch_packument_cached(&RegistryPackage::configured(&name), &cache_dir)
+                .await;
             (name, result)
         });
     }

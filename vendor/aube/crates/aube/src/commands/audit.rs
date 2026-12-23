@@ -16,9 +16,9 @@
 
 use super::DepFilter;
 use super::specifier;
-use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
+use aube_registry::{Packument, RegistryPackage};
 use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
 use miette::{Context, IntoDiagnostic, miette};
 use node_semver::Version;
@@ -594,7 +594,10 @@ async fn filter_unfixable(
             out.insert(name.clone(), Value::Array(arr.clone()));
             continue;
         }
-        let packument = match client.fetch_packument_cached(name, &cache_dir).await {
+        let packument = match client
+            .fetch_packument_cached(&RegistryPackage::configured(name), &cache_dir)
+            .await
+        {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(
@@ -671,7 +674,7 @@ async fn write_fix_overrides(
     let mut left = Vec::new();
     for (name, ranges) in vulnerable_ranges_by_name(rows) {
         let packument = client
-            .fetch_packument_cached(&name, &cache_dir)
+            .fetch_packument_cached(&RegistryPackage::configured(&name), &cache_dir)
             .await
             .map_err(|e| miette!("failed to fetch packument for {name}: {e}"))?;
         let installed: Vec<_> = graph
@@ -823,7 +826,10 @@ async fn requests_for(
         // A pnpm lockfile records no ranges of packages.
         if range.is_none() && pkg.local_source.is_none() {
             range = client
-                .fetch_packument_cached(pkg.registry_name(), cache_dir)
+                .fetch_packument_cached(
+                    &RegistryPackage::configured(pkg.registry_name()),
+                    cache_dir,
+                )
                 .await
                 .ok()
                 .and_then(|packument| {

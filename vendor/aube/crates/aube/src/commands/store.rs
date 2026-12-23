@@ -333,7 +333,9 @@ async fn add(specs: Vec<String>) -> miette::Result<()> {
             .and_then(|d| d.get("tarball"))
             .and_then(|t| t.as_str())
             .map(String::from)
-            .unwrap_or_else(|| client.tarball_url(name, &version));
+            .unwrap_or_else(|| {
+                client.tarball_url(&aube_registry::RegistryPackage::configured(name), &version)
+            });
         let integrity = packument
             .get("versions")
             .and_then(|v| v.get(&version))

@@ -4,7 +4,7 @@
 use super::install::settings::resolve_trust_check;
 use super::release_age;
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
-use aube_registry::NetworkMode;
+use aube_registry::{NetworkMode, RegistryPackage};
 use aube_resolver::{
     LockedCheck, LockedFindings, LockedVersion, MinimumReleaseAge, TrustCheck, TrustEvidence,
     TrustRules,
@@ -138,7 +138,7 @@ impl LockedGate {
         };
         let versions = registry_packages(locked)
             .map(|package| LockedVersion {
-                name: package.registry_name().to_string(),
+                package: RegistryPackage::configured(package.registry_name()),
                 version: package.version.clone(),
                 integrity: package.integrity.clone(),
                 tarball_url: package.tarball_url.clone(),

@@ -1,8 +1,8 @@
 use super::{
     RegistryClient, build_http_client, build_http_tarball_client, load_node_extra_ca_certs,
 };
-use crate::NetworkMode;
 use crate::config::{FetchPolicy, NpmConfig};
+use crate::{NetworkMode, RegistryPackage};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -167,8 +167,8 @@ impl RegistryClient {
         self.network_mode
     }
 
-    pub fn uses_default_npm_registry_for(&self, name: &str) -> bool {
-        self.registry_url_for(name).trim_end_matches('/') == "https://registry.npmjs.org"
+    pub fn uses_default_npm_registry_for(&self, package: &RegistryPackage) -> bool {
+        self.registry_url_for(package).trim_end_matches('/') == "https://registry.npmjs.org"
     }
 }
 

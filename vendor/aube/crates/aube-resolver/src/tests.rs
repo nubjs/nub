@@ -1,5 +1,5 @@
 use super::*;
-use aube_registry::{Dist, Packument, VersionMetadata};
+use aube_registry::{Dist, Packument, RegistryPackage, VersionMetadata};
 use aube_util::overrides::Above;
 use miette::Diagnostic;
 
@@ -10917,7 +10917,8 @@ async fn resolve_over_old_metadata(
     let mut manifest = PackageJson::default();
     for name in names {
         let packument = make_packument(name, &["1.0.0"], "1.0.0");
-        client.seed_full_packument_cache(name, cache.path(), &packument, None, None, true);
+        let package = RegistryPackage::configured(*name);
+        client.seed_full_packument_cache(&package, cache.path(), &packument, None, None, true);
         if let Some(fetched_at) = fetched_at {
             let origin = std::fs::read_dir(cache.path()).unwrap().next().unwrap();
             let file = origin.unwrap().path().join(format!("{name}.json"));
