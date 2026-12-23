@@ -62,6 +62,7 @@ pub use dep_selection::DepSelection;
 pub(super) use fetch::fetch_packages;
 use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path};
 pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
+pub use git_prepare::{CheckoutPreparer, GitCheckout, prepare_checkout, set_checkout_preparer};
 pub(crate) use gvs::detect_existing_global_virtual_store;
 use index_remap::{remap_indices_to_contextualized, strip_peer_context_suffix};
 pub(crate) use lifecycle::{

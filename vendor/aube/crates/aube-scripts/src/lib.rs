@@ -121,6 +121,9 @@ pub struct ScriptSettings {
     /// path so install postinstalls and `run` scripts agree. `None`
     /// leaves `npm_config_registry` unset.
     pub registry: Option<String>,
+    /// The settings of the project that go along to a git dependency's checkout,
+    /// as environment for the process that installs it ([`run_part_of_install`]).
+    pub checkout_env: Vec<(String, String)>,
     /// The proxy aube resolved for its own registry traffic, re-exported
     /// to lifecycle scripts as the standard `HTTPS_PROXY` / `HTTP_PROXY`
     /// / `NO_PROXY` env vars (plus `NODE_USE_ENV_PROXY=1`) so a script's
@@ -1951,6 +1954,22 @@ pub async fn run_script(
     }
 
     Ok(())
+}
+
+/// Run a process that does a part of the current install's own work, where a
+/// script would run: it may pass the locks the install holds, its stderr
+/// survives `--silent`, and it ends with the install.
+pub async fn run_part_of_install(
+    mut cmd: tokio::process::Command,
+    name: &str,
+) -> Result<std::process::ExitStatus, Error> {
+    let state = script_settings_state();
+    cmd.stderr(child_stderr()).kill_on_drop(true);
+    cmd.envs(state.settings.checkout_env);
+    if let Some((key, tokens)) = aube_util::tree_lock::env_for_scripts(&state.held_locks) {
+        cmd.env(key, tokens);
+    }
+    run_command_killing_descendants(cmd, name).await
 }
 
 /// Run a lifecycle hook against the root package, if a script for it is

@@ -42,9 +42,9 @@ pub use identity::{
 // Convenience re-exports for the runtime embedder seam (the per-invocation
 // counterpart to `Embedder`).
 pub use engine_context::{
-    AddConvention, CliSupportedArchitectures, EngineContext, OverridesHome, PeerHoisting,
-    PendingNode, PnpmSettings, ScriptShell, WorkspaceMembership, WorkspaceNpmrc, engine_context,
-    set_engine_context, update_engine_context,
+    AddConvention, CheckoutSettings, CliSupportedArchitectures, EngineContext, OverridesHome,
+    PeerHoisting, PendingNode, PnpmSettings, ScriptShell, WorkspaceMembership, WorkspaceNpmrc,
+    engine_context, set_engine_context, update_engine_context,
 };
 mod network;
 pub mod overrides;

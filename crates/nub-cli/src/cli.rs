@@ -1777,6 +1777,11 @@ pub enum DropArg {
     Debugger,
 }
 
+/// The hidden verbs Nub starts itself with, or the engine's shims do.
+fn is_reentry_verb(arg: &str) -> bool {
+    arg == "__node-gyp-bootstrap" || arg == crate::pm_engine::git_checkout::VERB
+}
+
 /// Top-level entry point. Returns the process exit code.
 pub fn run() -> Result<i32> {
     // Reclaim the active PATH shim temp dir exactly once, on return. The shim
@@ -1811,8 +1816,7 @@ pub fn run() -> Result<i32> {
     // verb to the PM engine (`ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL`), runs it as a
     // SCRIPT under `node`, or — under `nubx` — tries to FETCH it from the registry
     // as a package name. Its bootstrap relies on the guards above.
-    if !matches!(argv0, Argv0::Nub) && env::args().nth(1).as_deref() == Some("__node-gyp-bootstrap")
-    {
+    if !matches!(argv0, Argv0::Nub) && env::args().nth(1).is_some_and(|arg| is_reentry_verb(&arg)) {
         return run_nub();
     }
 
@@ -2241,7 +2245,7 @@ fn run_nub() -> Result<i32> {
         if rest.is_empty()
             && !arg.starts_with('-')
             && (SUBCOMMANDS.contains(&arg.as_str())
-                || arg == "__node-gyp-bootstrap"
+                || is_reentry_verb(arg)
                 || crate::pm_engine::lookup_verb(arg).is_some())
         {
             subcommand_found = true;
@@ -2681,6 +2685,9 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
     if subcommand == "__node-gyp-bootstrap" {
         initialize_config_snapshot(false, false)?;
         return crate::pm_engine::run_node_gyp_bootstrap(&rest[1..]);
+    }
+    if subcommand == crate::pm_engine::git_checkout::VERB {
+        return crate::pm_engine::git_checkout::run(&rest[1..]);
     }
 
     // pnpm's value grammar for every switch (`--prod=false`, `-D false`,
@@ -11902,13 +11909,15 @@ fn run_shim_engine_install(route: nub_core::pm::shim::NpmEngineInstall) -> Resul
     // dev dependencies are effectively omitted (`buildOmitList` in npm's
     // config definitions). Per child through the engine's overlay, never the
     // process environment (A19).
-    if route.prod {
-        crate::pm_engine::set_lifecycle_env(vec![("NODE_ENV".into(), "production".into())]);
+    let production = [("NODE_ENV".to_string(), "production".to_string())];
+    crate::pm_engine::RoutedLifecycle {
+        // npm runs the scripts with the `node` on PATH, whatever the project
+        // pins; so does its install on the engine. A pin the machine lacks would
+        // otherwise provision a Node mid-install and compile addons against it.
+        node_from_path: true,
+        env: production.into_iter().filter(|_| route.prod).collect(),
     }
-    // npm runs the scripts with the `node` on PATH, whatever the project pins;
-    // so does its install on the engine. A pin the machine lacks would
-    // otherwise provision a Node mid-install and compile addons against it.
-    crate::pm_engine::set_lifecycle_node_from_path();
+    .apply();
     let (from, to) = match route.verb {
         NpmInstallVerb::Ci => ("npm ci", "nub ci"),
         NpmInstallVerb::Install => ("npm install", "nub install"),

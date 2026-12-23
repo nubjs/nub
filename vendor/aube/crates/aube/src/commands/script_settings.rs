@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use aube_util::CheckoutSettings;
 use miette::{Context, IntoDiagnostic};
 
 use super::FileSources;
@@ -78,6 +79,15 @@ impl LifecycleScripts {
         if self.ignored { Some(true) } else { self.flag }
     }
 
+    /// What [`Self::nested_flag`] was asked of, in the nested run.
+    pub(crate) fn from_nested_flag(flag: Option<bool>) -> Self {
+        Self {
+            ignored: flag == Some(true),
+            flag,
+            in_project_script: false,
+        }
+    }
+
     /// Whether the project's own hooks run: the root's and each member's,
     /// `pnpm:devPreinstall`, the uninstall hooks. The run that holds the
     /// project runs them, so a run inside one of its scripts does not. A
@@ -141,6 +151,8 @@ pub(crate) fn configure_script_settings(
     // above are the only ones this function owns. Default-empty on the context
     // ⇒ behavior-preserving.
     let overlay = aube_util::engine_context();
+    let npm_config = super::load_npm_config(cwd);
+    let checkout_env = checkout_env(overlay.checkout_settings, cwd, &npm_config, ctx);
     aube_scripts::set_script_settings_with_path_order(
         aube_scripts::ScriptSettings {
             node_options,
@@ -171,13 +183,11 @@ pub(crate) fn configure_script_settings(
             node_gyp_project_dir: Some(cwd.to_path_buf()),
             // `npm_config_registry` parity: export the resolved default
             // registry so dependency postinstalls (and `aube run` scripts)
-            // see the same registry aube resolved from `.npmrc` / env.
-            // Defaults to `https://registry.npmjs.org/` when nothing
+            // see the same registry aube resolved from `--registry` / `.npmrc`
+            // / env. Defaults to `https://registry.npmjs.org/` when nothing
             // overrides it.
-            registry: {
-                let r = aube_registry::config::NpmConfig::load(cwd).registry;
-                (!r.is_empty()).then_some(r)
-            },
+            registry: (!npm_config.registry.is_empty()).then_some(npm_config.registry),
+            checkout_env,
             http_proxy,
             https_proxy,
             no_proxy,
@@ -186,6 +196,68 @@ pub(crate) fn configure_script_settings(
             .as_ref()
             .is_some_and(|r| r.bin_dir_precedes_project_bins),
     );
+}
+
+/// What the install of a git dependency's checkout takes from the project at `cwd`,
+/// in the variables npm and pnpm 10 export it in, which outrank the checkout's files.
+/// As there, a scope's registry and credentials stay behind. Of all they export, these
+/// are the settings that change what the checkout's `prepare` finds.
+fn checkout_env(
+    goes_along: CheckoutSettings,
+    cwd: &Path,
+    npm_config: &aube_registry::config::NpmConfig,
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> Vec<(String, String)> {
+    use aube_settings::resolved;
+    if goes_along == CheckoutSettings::None {
+        return Vec::new();
+    }
+    let registry = &npm_config.registry;
+    let registry_is_set = registry != "https://registry.npmjs.org/";
+    let cafile = npm_config.cafile.as_ref();
+    // The checkout's own session supplies the defaults.
+    let set = aube_settings::ResolveCtx {
+        embedder_defaults: &[],
+        ..*ctx
+    };
+    [
+        (
+            "registry",
+            (registry_is_set || goes_along == CheckoutSettings::SetAndRegistry)
+                .then(|| registry.clone()),
+        ),
+        (
+            "cafile",
+            cafile.map(|file| cwd.join(file).to_string_lossy().into_owned()),
+        ),
+        (
+            "minimum_release_age",
+            resolved::minimum_release_age_explicit(&set).map(|minutes| minutes.to_string()),
+        ),
+        (
+            "minimum_release_age_exclude",
+            resolved::minimum_release_age_exclude(&set).map(|names| names.join(",")),
+        ),
+        (
+            "minimum_release_age_strict",
+            resolved::minimum_release_age_strict_explicit(&set).map(|on| on.to_string()),
+        ),
+        (
+            "node_linker",
+            resolved::node_linker_explicit(&set).map(|linker| linker.as_str().to_string()),
+        ),
+        (
+            "resolution_mode",
+            resolved::resolution_mode_explicit(&set).map(|mode| mode.as_str().to_string()),
+        ),
+        (
+            "shamefully_hoist",
+            resolved::shamefully_hoist_explicit(&set).map(|on| on.to_string()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((format!("npm_config_{name}"), value?)))
+    .collect()
 }
 
 /// Load `.npmrc` + workspace settings for `cwd` and push them into the
@@ -212,4 +284,39 @@ pub(crate) fn configure_script_settings_for_cwd(
 fn non_empty_string(value: String) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registry_nobody_set_goes_along_as_from_pnpm_10_alone() {
+        let ctx =
+            aube_settings::ResolveCtx::files_only(&[], aube_settings::values::empty_yaml_map());
+        let along = |goes_along, registry: &str| {
+            let npm_config = aube_registry::config::NpmConfig {
+                registry: registry.to_string(),
+                ..Default::default()
+            };
+            let env = checkout_env(goes_along, Path::new("/app"), &npm_config, &ctx);
+            env.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        };
+        let [nobody, somebody] = ["https://registry.npmjs.org/", "https://npm.example.com/"];
+        for (goes_along, unset, set) in [
+            (CheckoutSettings::None, false, false),
+            (CheckoutSettings::Set, false, true),
+            (CheckoutSettings::SetAndRegistry, true, true),
+        ] {
+            for (registry, expected) in [(nobody, unset), (somebody, set)] {
+                let along = along(goes_along, registry);
+                let expected: &[&str] = if expected {
+                    &["npm_config_registry"]
+                } else {
+                    &[]
+                };
+                assert_eq!(along, expected, "{goes_along:?} {registry}");
+            }
+        }
+    }
 }

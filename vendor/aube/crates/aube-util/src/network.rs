@@ -1,7 +1,9 @@
+use serde::{Deserialize, Serialize};
+
 /// Whether a command may use the network.
 ///
 /// Mirrors pnpm's `--offline` / `--prefer-offline`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkMode {
     /// Normal behavior: honor the packument TTL, revalidate with the
     /// registry when the cache is stale, fetch tarballs over the network.

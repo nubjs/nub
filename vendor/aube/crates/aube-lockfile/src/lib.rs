@@ -16,7 +16,8 @@ pub mod yarn;
 
 pub use detect::{
     DeclarationSource, DeclaredPackageManager, ResolvedLockfileKind, declared_package_manager,
-    declared_version_for, resolve_project_lockfile_kind,
+    declared_version_for, existing_lockfiles, family as lockfile_family,
+    resolve_project_lockfile_kind,
 };
 pub use drift::DriftStatus;
 pub use io::{

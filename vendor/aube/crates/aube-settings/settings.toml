@@ -339,6 +339,7 @@ sources.workspaceYaml = ["minimumReleaseAge"]
 # pnpm-workspace.yaml wins over a stale .npmrc entry.
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "max"
+explicitAccessor = true
 examples = []
 
 [minimumPackageAge]
@@ -400,6 +401,7 @@ sources.npmrc = ["minimumReleaseAgeStrict"]
 sources.workspaceYaml = ["minimumReleaseAgeStrict"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "trueWins"
+explicitAccessor = true
 examples = []
 
 [trustLockfile]
@@ -955,6 +957,7 @@ sources.env = ["npm_config_shamefully_hoist", "NPM_CONFIG_SHAMEFULLY_HOIST", "AU
 sources.npmrc = ["shamefully-hoist", "shamefullyHoist"]
 sources.workspaceYaml = ["shamefullyHoist"]
 layout = true
+explicitAccessor = true
 examples = []
 
 # ========================================= node_modules =========================================
@@ -1003,6 +1006,7 @@ sources.env = ["npm_config_node_linker", "NPM_CONFIG_NODE_LINKER", "AUBE_NODE_LI
 sources.npmrc = ["nodeLinker"]
 sources.workspaceYaml = ["nodeLinker"]
 layout = true
+explicitAccessor = true
 examples = []
 
 [symlink]
@@ -3235,6 +3239,7 @@ sources.cli = ["resolution-mode"]
 sources.env = ["npm_config_resolution_mode", "NPM_CONFIG_RESOLUTION_MODE", "AUBE_RESOLUTION_MODE"]
 sources.npmrc = ["resolution-mode", "resolutionMode"]
 sources.workspaceYaml = ["resolutionMode"]
+explicitAccessor = true
 examples = []
 
 [registrySupportsTimeField]

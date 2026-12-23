@@ -317,10 +317,44 @@ pub(super) fn checkout_build_allowed(
 /// from wedging install in an infinite clone loop.
 const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 
-/// Run a nested `aube install` inside a git-dep checkout so its
-/// devDependencies are linked and its root `prepare` script runs, then
-/// its `prepublish`/`prepack`/`publish` scripts, before the caller
-/// snapshots the tree via `aube pack`.
+/// A git dependency's checkout to install, build and pack, and all that takes
+/// from the install that needs it. Everything else is the checkout's own or the
+/// user's: pnpm runs `pnpm install` there as a process of its own.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GitCheckout {
+    pub dir: std::path::PathBuf,
+    /// Where the prepared checkout's tarball goes.
+    tarball: std::path::PathBuf,
+    /// Outranks the checkout's own `ignoreScripts`
+    /// ([`LifecycleScripts::nested_flag`]).
+    ignore_scripts: Option<bool>,
+    /// How many git dependencies led to this one.
+    depth: u32,
+    /// The requesting project's build approvals, which the checkout's own add
+    /// to.
+    build_policy: Option<aube_scripts::BuildPolicy>,
+    /// `--offline` and `--prefer-offline`, which npm and pnpm 10 hand on.
+    network_mode: aube_registry::NetworkMode,
+}
+
+/// Runs [`prepare_checkout`] for an install that found a [`GitCheckout`].
+pub type CheckoutPreparer =
+    fn(
+        GitCheckout,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = miette::Result<()>> + Send>>;
+
+static CHECKOUT_PREPARER: std::sync::OnceLock<CheckoutPreparer> = std::sync::OnceLock::new();
+
+/// Let the embedder prepare checkouts, for one whose view of a project is kept
+/// per process: preparing one in here would install it under the requesting
+/// project's overrides, config files and defaults. The first call wins.
+pub fn set_checkout_preparer(preparer: CheckoutPreparer) {
+    let _ = CHECKOUT_PREPARER.set(preparer);
+}
+
+/// Link a git dependency's devDependencies in its checkout and run its
+/// `prepare`, then its `prepublish`/`prepack`/`publish` scripts, and return the
+/// tarball `aube pack` would make of it.
 ///
 /// Callers skip this entirely when the outer install ignores scripts; the
 /// answer is forwarded all the same, so a nested install reached some other
@@ -332,7 +366,7 @@ pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
     spec: &str,
     outer: OuterInstall,
-) -> miette::Result<()> {
+) -> miette::Result<tempfile::TempPath> {
     let OuterInstall {
         scripts,
         network_mode,
@@ -352,12 +386,56 @@ pub(super) async fn run_git_dep_prepare(
         ))
         .map_err(|refusal| miette!("{refusal}"))?;
     }
+    settle_lockfiles(clone_dir)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("git dep {spec}: could not remove a second lockfile"))?;
+    let tarball = tempfile::Builder::new()
+        .suffix(".tgz")
+        .tempfile()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("git dep {spec}: no temporary file for its tarball"))?
+        .into_temp_path();
+    let checkout = GitCheckout {
+        dir: clone_dir.to_path_buf(),
+        tarball: tarball.to_path_buf(),
+        ignore_scripts: scripts.nested_flag(),
+        depth: depth + 1,
+        build_policy: build_policy.map(std::sync::Arc::unwrap_or_clone),
+        network_mode,
+    };
+    match CHECKOUT_PREPARER.get() {
+        Some(prepare) => prepare(checkout).await,
+        None => prepare_checkout_on_own_runtime(checkout, spec).await,
+    }
+    .wrap_err_with(|| format!("git dep {spec}: nested install for `prepare` failed"))?;
+    Ok(tarball)
+}
+
+async fn prepare_checkout_on_own_runtime(checkout: GitCheckout, spec: &str) -> miette::Result<()> {
+    // The outer install waits for these scripts too, on another thread.
+    let outer = aube_scripts::CurrentScope::capture();
+    tokio::task::spawn_blocking(move || -> miette::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .into_diagnostic()
+            .wrap_err("failed to build nested git prepare runtime")?
+            .block_on(outer.run(prepare_checkout(checkout)))
+    })
+    .await
+    .into_diagnostic()
+    .wrap_err_with(|| format!("git dep {spec}: nested install task failed"))?
+}
+
+/// Install `checkout` as a root of its own, run what its `prepare` runs, and
+/// pack it. Packing reads the checkout's catalogs, so it belongs here too.
+pub async fn prepare_checkout(checkout: GitCheckout) -> miette::Result<()> {
     let mut opts = InstallOptions::with_mode(super::super::chained_frozen_mode(FrozenMode::Prefer));
-    opts.project_dir = Some(clone_dir.to_path_buf());
-    opts.set_ignore_scripts(scripts.nested_flag());
-    opts.git_prepare_depth = depth + 1;
-    opts.inherited_build_policy = build_policy;
-    opts.network_mode = network_mode;
+    opts.project_dir = Some(checkout.dir.clone());
+    opts.set_ignore_scripts(checkout.ignore_scripts);
+    opts.git_prepare_depth = checkout.depth;
+    opts.inherited_build_policy = checkout.build_policy.map(std::sync::Arc::new);
+    opts.network_mode = checkout.network_mode;
     // Override the chained-call default: this nested install's "root" IS
     // the git dep itself, and running its `prepare` (plus
     // pre/post-install) is the entire point of git-dep preparation.
@@ -370,26 +448,18 @@ pub(super) async fn run_git_dep_prepare(
     // devDependencies is skipped with a warning, not a failed prepare.
     opts.cli_flags
         .push(("strictDepBuilds".to_string(), "false".to_string()));
-    let spec = spec.to_string();
-    let dir = clone_dir.to_path_buf();
-    // The outer install waits for these scripts too, on another thread.
-    let outer = aube_scripts::CurrentScope::capture();
-    tokio::task::spawn_blocking(move || -> miette::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .into_diagnostic()
-            .wrap_err("failed to build nested git prepare runtime")?;
-        runtime.block_on(outer.run(async move {
-            run(opts).await?;
-            // The checkout's own scripts, whatever project's script this run is in.
-            run_prepublish_scripts(scripts.inside_project_script(false), &dir).await
-        }))
-    })
-    .await
-    .into_diagnostic()
-    .wrap_err_with(|| format!("git dep {spec}: nested install task failed"))?
-    .wrap_err_with(|| format!("git dep {spec}: nested install for `prepare` failed"))
+    run(opts).await?;
+    // The checkout's own scripts, whatever project's script this run is in.
+    run_prepublish_scripts(
+        LifecycleScripts::from_nested_flag(checkout.ignore_scripts),
+        &checkout.dir,
+    )
+    .await?;
+    let archive = crate::commands::pack::build_archive(&checkout.dir)
+        .wrap_err("failed to pack the prepared checkout")?;
+    std::fs::write(&checkout.tarball, archive.tarball)
+        .into_diagnostic()
+        .wrap_err("failed to write the prepared checkout's tarball")
 }
 
 /// Whether `path`, relative to the package root, names a file or a
@@ -453,6 +523,30 @@ fn runs_pre_post_hooks(dir: &std::path::Path, manifest: &aube_manifest::PackageJ
         },
         _ => true,
     }
+}
+
+/// Removes the lockfiles of other package managers from a checkout whose own
+/// is unclear, or isn't the one it declares. An install refuses such a project,
+/// and whoever depends on it can't settle it. pnpm 12 goes by what the checkout
+/// declares, then by [`lockfile_package_manager`].
+fn settle_lockfiles(dir: &std::path::Path) -> std::io::Result<()> {
+    use aube_lockfile::{Error, LockfileKind, lockfile_family};
+    let existing = aube_lockfile::existing_lockfiles(dir);
+    let own = existing.iter().any(|(_, kind)| *kind == LockfileKind::Aube);
+    let keeps = match aube_lockfile::resolve_project_lockfile_kind(dir) {
+        Err(Error::DeclarationMismatch { declared, .. }) => declared,
+        Err(Error::AmbiguousLockfiles { .. }) if own => {
+            lockfile_family(LockfileKind::Aube).to_string()
+        }
+        Err(Error::AmbiguousLockfiles { .. }) => lockfile_package_manager(dir).to_string(),
+        _ => return Ok(()),
+    };
+    for (path, kind) in existing {
+        if lockfile_family(kind) != keeps {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// pnpm's `detect_preferred_pm`: the package manager a checkout's lockfile
@@ -585,6 +679,28 @@ mod tests {
         // A 2.0.0 prerelease is Berry, though it sorts below 2.0.0.
         assert_eq!(yarn_spec_is_berry("2.0.0-rc.27"), Some(true));
         assert_eq!(yarn_spec_is_berry("latest"), None);
+    }
+
+    #[test]
+    fn a_checkout_keeps_the_lockfiles_of_one_package_manager() {
+        fn settled<'a>(manifest: &str, lockfiles: &[&'a str]) -> Vec<&'a str> {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), manifest).unwrap();
+            for file in lockfiles {
+                std::fs::write(dir.path().join(file), "").unwrap();
+            }
+            settle_lockfiles(dir.path()).unwrap();
+            let mut lockfiles = lockfiles.to_vec();
+            lockfiles.retain(|file| dir.path().join(file).exists());
+            lockfiles
+        }
+        let both = ["yarn.lock", "package-lock.json"];
+        assert_eq!(settled("{}", &both), ["yarn.lock"]);
+        assert_eq!(settled("{}", &both[1..]), ["package-lock.json"]);
+        let npm = r#"{ "packageManager": "npm@11.0.0" }"#;
+        assert_eq!(settled(npm, &both), both);
+        let pnpm = r#"{ "packageManager": "pnpm@11.0.0" }"#;
+        assert!(settled(pnpm, &both).is_empty());
     }
 
     #[test]

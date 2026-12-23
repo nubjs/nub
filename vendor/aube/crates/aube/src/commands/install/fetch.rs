@@ -679,19 +679,19 @@ async fn build_git_scratch(
     outer: OuterInstall,
     chain: &str,
 ) -> miette::Result<aube_store::PackageIndex> {
-    run_git_dep_prepare(scratch.path(), spec, outer).await?;
-    // Packing, importing and removing the scratch tree are std I/O over the
+    let tarball = run_git_dep_prepare(scratch.path(), spec, outer).await?;
+    // Importing the tarball and removing the scratch tree are std I/O over the
     // whole checkout, so they run on a blocking thread.
     let (store, spec, chain) = (store.clone(), spec.to_string(), chain.to_string());
     tokio::task::spawn_blocking(move || {
-        let archive = crate::commands::pack::build_archive(scratch.path())
-            .wrap_err_with(|| format!("failed to pack prepared git dep {spec}{chain}"))?;
-        store
-            .import_tarball(&archive.tarball)
+        let _scratch = scratch;
+        std::fs::read(&tarball)
+            .map_err(|e| aube_store::Error::Io(tarball.to_path_buf(), e))
+            .and_then(|tarball| store.import_tarball(&tarball))
             .map_err(|e| miette!("failed to import prepared {spec}: {e}{chain}"))
     })
     .await
-    .map_err(|e| miette!("git dep pack task panicked: {e}"))?
+    .map_err(|e| miette!("git dep import task panicked: {e}"))?
 }
 
 /// The warm-classifier index read key for `pkg`: its lockfile SRI when
