@@ -3077,9 +3077,10 @@ function claimServeEntry() {
 //
 // Nothing here holds the loop open to wait for trigger 2. The loader worker's channel
 // stays unreferenced: a loop the entry or a preload keeps alive delivers its message
-// regardless, and a loop that drains reaches trigger 3, which inspects the entry
-// without it. Referencing the port instead held EVERY process whose hooks never saw
-// the entry's URL open for good, a finished plain script included.
+// regardless, and a loop that drains reaches trigger 3, which reads what is left on the
+// channel (`readEntryChannel`) and inspects the entry with or without it. Referencing
+// the port instead held EVERY process whose hooks never saw the entry's URL open for
+// good, a finished plain script included.
 //
 // Declining to serve remains the right side to fail on where none of the three can
 // fire: reordering a user's preloads is a correctness break, and not binding a port
@@ -3090,8 +3091,13 @@ function installServeEntry(beforeMain) {
   // Whichever late trigger fires, the other is withdrawn with it, so the process
   // carries neither once the entry has been inspected.
   const late = () => {
-    process.removeListener("beforeExit", late);
+    process.removeListener("beforeExit", drained);
     return serveEntryIfHandler(entry, true).then(() => closeEntryChannel(entry)).catch(reportServeFault);
+  };
+  const drained = () => {
+    entry.onLoad = null;
+    readEntryChannel(entry);
+    return late();
   };
   const pass = () =>
     serveEntryIfHandler(entry, entry.loadSeen || entry.started || !(entry.mayFollow || entry.loadWatched))
@@ -3107,7 +3113,7 @@ function installServeEntry(beforeMain) {
         // and an unconditional one made every `nub <file>` run carry it.
         entry.onLoad = late;
         if (entry.loadSeen || entry.started) fireEntryLoad(entry);
-        process.once("beforeExit", late);
+        process.once("beforeExit", drained);
       })
       .catch(reportServeFault);
   if (!beforeMain) {
@@ -3223,11 +3229,7 @@ function loaderWorkerOptions() {
   const channel = new MessageChannel();
   // The worker keeps the main-resolve note itself and announces only a load after
   // it (preload-async-hooks.mjs), so its word stands in for `noteEntryResolve` here.
-  channel.port1.on("message", (message) => {
-    entry.mainResolved = true;
-    if (message.resolved === undefined) noteEntryLoad(message.loaded, message.format);
-    else noteEntryStart(entry, message);
-  });
+  channel.port1.on("message", (message) => hearLoaderWorker(entry, message));
   // Never referenced, so an announcement that never comes cannot hold the process
   // open — see the triggers above `installServeEntry`.
   channel.port1.unref();
@@ -3240,6 +3242,27 @@ function loaderWorkerOptions() {
     },
     transferList: [channel.port2],
   };
+}
+
+function hearLoaderWorker(entry, message) {
+  entry.mainResolved = true;
+  if (message.resolved === undefined) noteEntryLoad(message.loaded, message.format);
+  else noteEntryStart(entry, message);
+}
+
+// A short entry can end before Node delivers the worker's announcement of its load,
+// since the port doesn't keep the loop alive. The worker posts it ahead of the load's
+// own answer, so by then it is on the port. Without it the pass would import the
+// entry's plain URL, a second module where a hook had changed that URL.
+function readEntryChannel(entry) {
+  const channel = entry.channel;
+  if (channel === null) return;
+  const { receiveMessageOnPort } = getBuiltin("node:worker_threads");
+  for (;;) {
+    const received = receiveMessageOnPort(channel.port1);
+    if (received === undefined) return;
+    hearLoaderWorker(entry, received.message);
+  }
 }
 
 // The loader worker saw Node's own resolve of the entry come back, in a run no preload
