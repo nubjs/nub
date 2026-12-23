@@ -69,6 +69,7 @@ impl Resolver {
             store: None,
             optional_importer_peers: false,
             peers_suffix_max_length: 1000,
+            patch_hashes: Default::default(),
             dedupe_peer_dependents: true,
             dedupe_peers: false,
             recorded_settings: Default::default(),
@@ -139,6 +140,7 @@ impl Resolver {
                 store: None,
                 optional_importer_peers: false,
                 peers_suffix_max_length: 1000,
+                patch_hashes: Default::default(),
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
                 recorded_settings: Default::default(),
@@ -237,6 +239,13 @@ impl Resolver {
     /// (pnpm's default).
     pub fn with_peers_suffix_max_length(mut self, max_length: usize) -> Self {
         self.peers_suffix_max_length = max_length;
+        self
+    }
+
+    /// The hash of each patch the project declares, by its selector. pnpm's
+    /// `peersSuffixMaxLength` counts them.
+    pub fn with_patch_hashes(mut self, hashes: BTreeMap<String, String>) -> Self {
+        self.patch_hashes = hashes;
         self
     }
 

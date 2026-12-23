@@ -2863,6 +2863,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.declared_pnpm = declared_pnpm;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
+        c.patches_record_path = !pnpm_v11_incumbent;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         c.list_covers_workspace = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
