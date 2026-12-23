@@ -562,6 +562,10 @@ fn tmpdir() -> PathBuf {
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    // macOS's temp dir is a link, `/var` to `/private/var`, and Nub prints and records
+    // real paths. Not on Windows, where a real path starts with `\\?\`.
+    #[cfg(unix)]
+    let dir = dir.canonicalize().unwrap();
     dir
 }
 

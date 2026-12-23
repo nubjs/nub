@@ -1628,7 +1628,7 @@ EOF
 settle() {
   # -u, so that the copy keeps the time the data was generated: later passes find it dated SOURCE_TIME.
   mkdir -p "$HOME/baked/generated"
-  cp --parents -pu runtime/addons/nub-native.node ${data}/*.json ${data}/*.zst "$HOME/baked/generated/"
+  cp --parents -rpu runtime/addons/nub-native.node ${data} "$HOME/baked/generated/"
   find "$HOME/src" "$HOME/.cargo/registry/src" -exec touch -h -d ${SOURCE_TIME} {} +
   find "$CARGO_TARGET_DIR" "${ENGINE_TARGET}" -exec touch -h -d ${BAKED_TIME} {} +
 }
