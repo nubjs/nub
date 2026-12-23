@@ -1181,12 +1181,14 @@ fn declaring_dir(project: &Project) -> PathBuf {
                     || manifest.pointer("/devEngines/packageManager").is_some()
             })
     };
-    match &project.workspace_root {
-        Some(workspace) if *workspace != dir && dir.starts_with(workspace) && !declares() => {
-            workspace.clone()
+    let around = match &project.workspace_root {
+        Some(workspace) if *workspace == dir && !declares() => {
+            crate::incumbent::pnpm_workspace_around(&dir)
         }
-        _ => dir,
-    }
+        Some(workspace) if dir.starts_with(workspace) && !declares() => Some(workspace.clone()),
+        _ => None,
+    };
+    around.unwrap_or(dir)
 }
 
 /// Parse a `packageManager`-style spec (`name@version`). The `version` is

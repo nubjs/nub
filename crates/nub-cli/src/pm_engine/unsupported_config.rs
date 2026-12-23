@@ -457,12 +457,15 @@ pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -
 /// for the commands that start without the engine: its `pnpm-workspace.yaml`,
 /// then, from pnpm 11 on, the user's `config.yaml`. Both are pnpm's, and the
 /// config policy keeps them closed in any other project. A workspace answers for
-/// the scripts of a project below it that it doesn't list, too.
+/// the scripts of a project below it that it doesn't list, too, after the project
+/// itself.
 pub(crate) fn pnpm_yaml_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
     super::ensure_engine_config_policy();
-    aube_manifest::workspace::find_workspace_yaml_root(dir)
-        .or_else(|| aube_manifest::workspace::enclosing_workspace(dir))
-        .and_then(|root| aube_manifest::workspace::load_key(&root, key).ok()?)
+    let own = aube_manifest::workspace::find_workspace_yaml_root(dir);
+    let around = aube_manifest::workspace::enclosing_workspaces(own.as_deref().unwrap_or(dir));
+    own.into_iter()
+        .chain(around)
+        .find_map(|root| aube_manifest::workspace::load_key(&root, key).ok()?)
         .or_else(|| {
             let user = aube::commands::load_global_config_yaml().remove(key)?;
             serde_json::to_value(user).ok()

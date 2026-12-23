@@ -13448,6 +13448,92 @@ fn a_workspaces_safeguards_hold_in_a_project_it_does_not_list() {
     }
 }
 
+/// pnpm 11 and 12 save a build approval, a release-age exception and a catalog in a
+/// `pnpm-workspace.yaml`. The first one that a project gets of its own takes nothing
+/// away from it: the registry is only named in the workspace's `.npmrc` here.
+#[test]
+fn a_workspaces_safeguards_outlast_a_yaml_of_the_projects_own() {
+    let registry = Registry::start(&[Package {
+        spec: "leaf@2.0.0",
+        builds: true,
+        ..Package::default()
+    }]);
+    let age = "minimumReleaseAge: 52560000\nminimumReleaseAgeStrict";
+    for manager in ["pnpm@12.30.1", "pnpm@11.29.1"] {
+        let (root, x) = registry.workspace_around_x(manager);
+        let policy = |more: &str| {
+            root.write(
+                "pnpm-workspace.yaml",
+                &format!("packages: [packages/*]\n{more}"),
+            );
+        };
+        let install = || {
+            let _ = std::fs::remove_dir_all(x.dir.join("node_modules"));
+            let _ = std::fs::remove_file(x.dir.join("pnpm-lock.yaml"));
+            x.run(&["install"])
+        };
+        let own = || std::fs::read_to_string(x.dir.join("pnpm-workspace.yaml")).unwrap();
+        let built = || x.dir.join("node_modules/leaf/built").exists();
+
+        assert!(!install().status.success() && !built(), "{manager}");
+        x.nub(&["approve-builds", "--all"]);
+        assert!(built() && own().contains("leaf: true"), "{manager}");
+        // The workspace's pnpm is still x's: it checks the age of a locked version, and
+        // keeps a setting in the yaml.
+        policy(&format!("{age}: true\n"));
+        let _ = std::fs::remove_dir_all(x.dir.join("node_modules"));
+        let refused = x.nub_fails(&["install", "--frozen-lockfile"]);
+        assert!(refused.contains("leaf"), "{manager}: {refused}");
+        x.nub(&["config", "set", "autoInstallPeers", "false"]);
+        assert!(own().contains("autoInstallPeers"), "{manager}: {}", own());
+        policy(&format!("{age}: false\n"));
+        assert!(install().status.success() && built(), "{manager}");
+        assert!(own().contains("leaf@2.0.0"), "{manager}: {}", own());
+        x.nub(&["add", "--save-catalog", "leaf@2.0.0"]);
+        assert!(own().contains("catalog"), "{manager}: {}", own());
+        assert_eq!(
+            root.read("pnpm-workspace.yaml"),
+            format!("packages: [packages/*]\n{age}: false\n")
+        );
+
+        // Its own exception holds; without it the workspace's policy does.
+        policy(&format!("{age}: true\n"));
+        assert!(install().status.success(), "{manager}");
+        x.write("pnpm-workspace.yaml", "allowBuilds: { leaf: true }\n");
+        x.write(
+            "package.json",
+            r#"{"name": "x", "version": "1.0.0", "dependencies": {"leaf": "2.0.0"}}"#,
+        );
+        let refused = install();
+        let told = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{manager}: {told}");
+        assert!(told.contains("leaf"), "{manager}: {told}");
+    }
+}
+
+/// A `pnpm-workspace.yaml` left behind in an npm workspace still marks its root for a
+/// project below that declares pnpm 10, which belongs to every workspace above it.
+#[test]
+fn ci_installs_the_project_whose_packages_it_removed() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Package::default()
+    };
+    let registry = Registry::start(&[leaf("leaf@1.0.0"), leaf("leaf@2.0.0")]);
+    let (root, x) = registry.workspace_around_x("npm@11.21.3");
+    let lock = |kind, spec| registry.lockfile(kind, &[spec], &[spec]);
+    root.nub(&["install"]);
+    root.write("pnpm-workspace.yaml", "packages: [packages/*]\n");
+    x.write(
+        "package.json",
+        r#"{"name": "x", "packageManager": "pnpm@10.34.4", "dependencies": {"leaf": "2.0.0"}}"#,
+    );
+    x.write("pnpm-lock.yaml", &lock(LockfileKind::Pnpm, "leaf@2.0.0"));
+    x.run(&["ci"]);
+    assert_eq!(root.load("leaf"), "1.0.0");
+}
+
 /// A workspace keeps its registry in a file that outranks every `.npmrc` of its own. It
 /// reaches a project the workspace doesn't list, but not past that project's `.npmrc`.
 #[test]

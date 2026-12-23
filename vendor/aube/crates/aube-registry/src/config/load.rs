@@ -153,8 +153,7 @@ impl NpmConfig {
         // `${VAR}`: the other is committed, as a project's `.npmrc` is.
         let global_yaml = yaml_entries(&load_global_config_yaml()).into_iter();
         tagged.extend(global_yaml.map(|(k, v)| (NpmrcSource::PnpmConfigYaml, k, v)));
-        let workspace_yaml = yaml_entries(&workspace_yaml_at_root(project_dir));
-        let workspace_yaml = nearest_wins(workspace_yaml, project_dir).into_iter();
+        let workspace_yaml = from_workspace_yaml(project_dir, yaml_entries).into_iter();
         tagged.extend(workspace_yaml.map(|(k, v)| (NpmrcSource::WorkspaceYaml, k, v)));
         if aube_util::engine_context().read_yarn_config {
             tagged.extend(
@@ -224,8 +223,7 @@ fn yaml_entries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String, Strin
 /// The registries the workspace yaml gives the project at `project_dir`, under
 /// the `.npmrc` keys that name them: `registry` and `@scope:registry`.
 pub fn workspace_yaml_registries(project_dir: &Path) -> Vec<(String, String)> {
-    let entries = yaml_registries(&workspace_yaml_at_root(project_dir));
-    nearest_wins(entries, project_dir)
+    from_workspace_yaml(project_dir, yaml_registries)
 }
 
 /// pnpm's global `config.yaml`, which has the keys of a `pnpm-workspace.yaml`, with its
@@ -273,9 +271,19 @@ fn expand_yaml(
     settings.collect()
 }
 
-fn workspace_yaml_at_root(project_dir: &Path) -> BTreeMap<String, yaml_serde::Value> {
+/// What `entries` takes from the workspace yaml that answers for `project_dir`, the last
+/// one for a key the strongest. Where a workspace doesn't list the project, its yaml
+/// gives entries too, beneath any of the project's own.
+fn from_workspace_yaml(
+    project_dir: &Path,
+    entries: impl Fn(&BTreeMap<String, yaml_serde::Value>) -> Vec<(String, String)>,
+) -> Vec<(String, String)> {
     let root = aube_manifest::workspace::find_workspace_yaml_root(project_dir);
-    aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(project_dir)).unwrap_or_default()
+    let root = root.as_deref().unwrap_or(project_dir);
+    let [own, inherited] = aube_manifest::workspace::load_raw_by_origin(root).unwrap_or_default();
+    let mut all = beneath_own_npmrc(entries(&inherited), project_dir);
+    all.extend(entries(&own));
+    all
 }
 
 /// The registries a workspace yaml or pnpm's global `config.yaml` names, under the
@@ -306,15 +314,6 @@ pub fn yaml_registries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String
         }
     }
     entries
-}
-
-/// `entries` of the workspace yaml that answers for `project_dir`, which is another
-/// project's where a workspace doesn't list this one.
-fn nearest_wins(entries: Vec<(String, String)>, project_dir: &Path) -> Vec<(String, String)> {
-    match aube_manifest::workspace::find_workspace_yaml_root(project_dir) {
-        Some(_) => entries,
-        None => beneath_own_npmrc(entries, project_dir),
-    }
 }
 
 /// `entries` without what the `.npmrc` of the project at `project_dir` sets itself. They
@@ -936,9 +935,9 @@ fn package_dir_below_root(dir: &Path, root: &Path) -> Option<PathBuf> {
 /// them would ask the public registry for a private name there.
 fn read_project_npmrc_layers(project_dir: &Path, user_rc: Option<&Path>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let enclosing = aube_manifest::workspace::enclosing_workspace(project_dir);
+    let enclosing = aube_manifest::workspace::enclosing_workspaces(project_dir);
     let own = project_npmrc_dirs(project_dir);
-    for dir in enclosing.iter().chain(&own) {
+    for dir in enclosing.iter().rev().chain(&own) {
         let rc = dir.join(".npmrc");
         if !rc.exists() || is_same_npmrc_file(&rc, user_rc) {
             continue;
@@ -953,11 +952,9 @@ fn read_project_npmrc_layers(project_dir: &Path, user_rc: Option<&Path>) -> Vec<
                 let path = anchor.then(|| dir.join(&v).to_string_lossy().into_owned());
                 return Some((k, path.unwrap_or(v)));
             }
-            let v = match enclosing.as_ref() {
-                Some(workspace) if workspace == dir => {
-                    inherited_npmrc_value(Heir::Enclosed, &k, v, dir)?
-                }
-                _ => v,
+            let v = match enclosing.contains(dir) {
+                true => inherited_npmrc_value(Heir::Enclosed, &k, v, dir)?,
+                false => v,
             };
             Some((k, v))
         }));

@@ -60,8 +60,9 @@ Nub installs the project that the declared package manager would, by its release
 
 - From `tools/x/src`, Nub installs `tools/x` for pnpm 11.27.1 and later too. That is the `node_modules` the code there loads from.
 - The workspace's registries, credentials, release age, trust policy, script settings, and build approvals still apply to an unlisted project. Leaving the member list doesn't lift them, and a private name never goes to the public registry because of it.
+- A `pnpm-workspace.yaml` in the project doesn't lift them either, unless it lists projects of its own. pnpm saves build approvals and catalogs in that file. What it sets ranks above the workspace's settings.
 - A Yarn 4 project is refused, as Yarn does.
-- Only package-manager commands follow this rule. A script run in an unlisted project still gets the workspace's commands, `nub.jsonc`, and Node version.
+- Only package-manager commands follow this rule. A script run in an unlisted project still gets the workspace's commands, `nub.jsonc`, and Node version. With a `pnpm-workspace.yaml` in the project, it finds only the project's own commands.
 
 The rule is `WorkspaceRule` in `vendor/aube/crates/aube-manifest/src/workspace.rs`. The settings an unlisted project keeps are listed in `vendor/aube/crates/aube-settings/src/inherit.rs`.
 
@@ -70,3 +71,4 @@ The rule is `WorkspaceRule` in `vendor/aube/crates/aube-manifest/src/workspace.r
 Every revision to this document, with the date and what changed.
 
 - 2026-12-22 — Initial publication.
+- 2026-12-23 — Added what a `pnpm-workspace.yaml` in the unlisted project does to the workspace's settings.

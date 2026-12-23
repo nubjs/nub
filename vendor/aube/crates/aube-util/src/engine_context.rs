@@ -449,6 +449,11 @@ pub struct EngineContext {
     /// Which projects below a workspace root are the workspace's.
     pub workspace_membership: WorkspaceMembership,
 
+    /// Whether a `pnpm-workspace.yaml` marks a workspace's root where its settings are
+    /// not read. An embedder that has picked the project by such a file sets it, so that
+    /// the engine doesn't pick another when the root turns out to be no pnpm project.
+    pub pnpm_yaml_marks_workspaces: bool,
+
     /// The directory the command was invoked from, after `--dir`/`-C`, which
     /// decides the invoking package for [`WorkspaceNpmrc::RootBeneathMember`].
     /// Recorded once by the embedder because filtered and recursive commands
@@ -799,6 +804,7 @@ impl Default for EngineContext {
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             workspace_membership: WorkspaceMembership::EveryProject,
+            pnpm_yaml_marks_workspaces: false,
             invocation_dir: None,
             read_yarn_config: false,
             yarn_is_classic: false,
