@@ -1027,11 +1027,14 @@ mkdir -p runtime/addons
 // They mirror .github/workflows/ci.yml, which scripts/remote-build.test.mts holds them to. The root
 // clippy does NOT cover nub-native or nub-launcher, workspaces of their own, and `--profile fast` is
 // what CI's clippy runs.
-const CLIPPY = [
+const CLIPPY_WORKSPACES = [
   "cargo clippy --all-targets --all-features --profile fast -- -D warnings",
   "(cd crates/nub-native && cargo clippy --all-features --profile fast -- -D warnings)",
-  "(cd crates/nub-launcher && cargo clippy --locked --all-targets -- -D warnings && cargo build --locked && cargo test --locked)",
 ];
+const launcherLeg = (test: string) =>
+  `(cd crates/nub-launcher && cargo clippy --locked --all-targets -- -D warnings && cargo build --locked && ${test})`;
+const LAUNCHER_TESTS = "cargo test --locked";
+const CLIPPY = [...CLIPPY_WORKSPACES, launcherLeg(LAUNCHER_TESTS)];
 const ADDON = "(cd crates/nub-native && cargo build)";
 const LAUNCHER = "(cd crates/nub-launcher && cargo build --locked)";
 const TESTS = "cargo test --no-fail-fast";
@@ -1055,7 +1058,7 @@ const SCRIPTS_RUN = [
   engine("cargo clippy --workspace --lib --tests -- -D warnings"),
 ];
 // In the order the bake compiles them.
-export const WARMED = [...CLIPPY, binary("fast"), binary("dev"), ADDON, unrun(TESTS), unrun(COMPILE_TESTS), LAUNCHER, unrun(COMPILE_INTEGRATION), ...SCRIPTS_RUN];
+export const WARMED = [...CLIPPY_WORKSPACES, launcherLeg(unrun(LAUNCHER_TESTS)), binary("fast"), binary("dev"), ADDON, unrun(TESTS), unrun(COMPILE_TESTS), LAUNCHER, unrun(COMPILE_INTEGRATION), ...SCRIPTS_RUN];
 
 // Which nub an ad hoc script gets as NUB_BIN, read off its text, since on a branch that touches the
 // engine each profile's build is the longest step of a job. A `cargo test` in the script shares the

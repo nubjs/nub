@@ -409,7 +409,9 @@ void test("the bake compiles every cargo command that a job runs", () => {
   const bake = bakeScript("0".repeat(40));
   for (const cmd of WARMED) {
     assert.ok(bake.includes(`\n${cmd}\n`), `the bake script lacks \`${cmd}\``);
-    assert.doesNotMatch(cmd, / -- .*--no-run/, "Cargo doesn't see a flag that comes after `--`");
+    for (const part of cmd.split(" && ").filter((p) => /\bcargo test\b/.test(p))) {
+      assert.match(part.split(" -- ")[0], / --no-run( |\)|$)/, `the bake would run the tests of \`${cmd}\``);
+    }
   }
 });
 
