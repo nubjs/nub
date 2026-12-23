@@ -74,7 +74,7 @@ jobs:
           body=$(printf '%s\n\n%s\n\n%s\n' \
             "The production deploy of nubjs.com failed on \`$short\` (\`$STATE\`)." \
             "$DESCRIPTION" \
-            "A deploy can fail while \`next build\` succeeds, so CI and the pre-push site gate stay green and the live site keeps serving the previous bundle. Closes automatically when a production deploy succeeds again.")
+            "A deploy can fail while \`next build\` succeeds, so CI stays green and the live site keeps serving the previous bundle. Closes automatically when a production deploy succeeds again.")
 
           if [[ -n "$existing" ]]; then
             gh issue comment "$existing" --repo "$REPO" --body "$body"
