@@ -9,7 +9,7 @@
 //! This is a read-only command — no project lock needed. When no package is
 //! passed, the target package name is read from the local manifest.
 
-use crate::commands::{make_client, packument_full_cache_dir, resolve_version, split_name_spec};
+use crate::commands::{fetch_version, make_client, split_name_spec};
 use miette::miette;
 use serde_json::Value;
 
@@ -106,20 +106,7 @@ pub async fn run(args: ViewArgs) -> miette::Result<()> {
 
     // Disk-backed cache with ETag/Last-Modified revalidation so repeated
     // `aube view` calls are cheap (near-instant within the TTL, 304 otherwise).
-    let packument = client
-        .fetch_packument_full_cached(&name, &packument_full_cache_dir())
-        .await
-        .map_err(|e| match e {
-            aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
-            other => miette!("failed to fetch {name}: {other}"),
-        })?;
-
-    let version = resolve_version(&packument, version_spec).ok_or_else(|| {
-        miette!(
-            "no matching version for {name}@{}",
-            version_spec.unwrap_or("latest")
-        )
-    })?;
+    let (packument, version) = fetch_version(&client, &name, version_spec).await?;
 
     let version_meta = packument
         .get("versions")
@@ -363,6 +350,7 @@ fn print_summary(packument: &Value, version_meta: &Value, name: &str, version: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::package_spec::resolve_version;
 
     // Spec splitting is covered by `commands::split_name_spec_tests`; these
     // tests focus on the view-specific logic (version resolution, dotted
