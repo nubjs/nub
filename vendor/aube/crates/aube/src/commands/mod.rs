@@ -132,8 +132,8 @@ pub(crate) fn settings_hoisting_limits_to_linker(
     }
 }
 pub(crate) use catalog_discovery::{
-    CatalogMap, CatalogSource, catalog_entry_source, discover_catalogs, discover_named_registries,
-    load_workspace_catalogs,
+    CatalogMap, CatalogSource, catalog_entry_source, discover_catalogs,
+    discover_catalogs_for_install, discover_named_registries, load_workspace_catalogs,
 };
 pub(crate) use dep_filter::DepFilter;
 pub(crate) use fs_helpers::{
@@ -142,7 +142,7 @@ pub(crate) use fs_helpers::{
 };
 pub(crate) use manifest_io::{
     load_manifest, load_manifest_or_default, read_manifest, update_manifest_json_object,
-    write_manifest_dep_sections, write_manifest_json,
+    write_manifest_dep_sections,
 };
 pub(crate) use package_spec::{
     encode_package_name, policy_version_info, record_age_gated_update, resolve_version,
@@ -172,17 +172,17 @@ pub(crate) use settings_context::{
     set_global_output_flags, set_global_virtual_store_flags, set_registry_override,
     set_skip_auto_install_on_package_manager_mismatch,
     skip_auto_install_on_package_manager_mismatch, store_v1_dir, store_v1_dirs, with_settings_ctx,
-    with_settings_ctx_and_cli, with_user_settings_ctx,
+    with_settings_ctx_and_cli, with_user_settings_ctx, workspace_yaml_settings,
 };
 pub use settings_context::{
-    StoreV1Dirs, load_global_config_yaml, resolved_project_store_dir,
+    StoreV1Dirs, load_global_config_yaml, required_scripts, resolved_project_store_dir,
     resolved_project_store_v1_dirs,
 };
-pub use workspace_helpers::empty_selection_noop;
 pub(crate) use workspace_helpers::{
     NoMatchReport, collect_dep_closure, dep_closure_from, find_workspace_root,
     finish_filtered_workspace, hoisted_workspace_members, load_graph, lockfile_project_dir,
-    member_manifests, no_projects_matched, prepare_resolved_graph_for_lockfile_write,
+    member_manifests, no_projects_matched, plain_ranges, prepare_resolved_graph_for_lockfile_write,
     record_tarball_urls, retarget_cwd, root_hoist_rules, select_projects,
-    select_workspace_packages, workspace_importer_path, write_and_log_lockfile,
+    select_workspace_packages, workspace_importer_path, workspace_linking, write_and_log_lockfile,
 };
+pub use workspace_helpers::{empty_selection_noop, select_workspace};

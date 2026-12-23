@@ -1,8 +1,7 @@
 //! On Windows nub cannot `exec` Node, so nub and the program it runs are separate
 //! processes that have to behave as one: killing nub ends the program, Ctrl+C is
 //! the program's to handle, and what a script leaves running in the background
-//! stays running. The Unix halves of the same contract are `pdeathsig.rs` and
-//! `pdeath_watch.rs`.
+//! stays running. The Unix half of the same contract is `one_process_unix.rs`.
 //!
 //! Ctrl+Break stands in for Ctrl+C throughout. nub treats them alike, and it is
 //! the only one Windows can send to a single process group, so it reaches the nub

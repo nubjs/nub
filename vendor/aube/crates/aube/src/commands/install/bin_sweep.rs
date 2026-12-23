@@ -84,22 +84,29 @@ impl PriorCommands {
     }
 }
 
-/// Remove the commands of `modules_dir` whose package was in the installed tree
-/// and is gone, and count them. For `prune`, which deletes packages and links
+/// The commands of `modules_dir` whose package was in the installed tree and is
+/// gone, by name, each with its file. For `prune`, which deletes packages and links
 /// nothing, so it knows no claims.
-pub(crate) fn remove_dangling_commands(
+pub(crate) fn dangling_commands(
     modules_dir: &Path,
     root_modules_dir: &Path,
     aube_dir: &Path,
-) -> usize {
-    let bin_dir = modules_dir.join(".bin");
+) -> Vec<(String, PathBuf)> {
     let tree = InstalledTree::new([modules_dir, root_modules_dir, aube_dir]);
+    let mut commands = commands_in(&modules_dir.join(".bin"));
+    commands.retain(|(_, path)| {
+        command_target(path).is_some_and(|(target, _)| tree.lost_package_of(&target))
+    });
+    commands
+}
+
+/// Remove `commands` of `modules_dir`, as from [`dangling_commands`], and count them.
+pub(crate) fn remove_commands(modules_dir: &Path, commands: &[(String, PathBuf)]) -> usize {
+    let bin_dir = modules_dir.join(".bin");
     let mut removed = 0;
-    for (name, path) in commands_in(&bin_dir) {
-        if command_target(&path).is_some_and(|(target, _)| tree.lost_package_of(&target)) {
-            aube_linker::remove_bin_shim(&bin_dir, &name);
-            removed += usize::from(path.symlink_metadata().is_err());
-        }
+    for (name, path) in commands {
+        aube_linker::remove_bin_shim(&bin_dir, name);
+        removed += usize::from(path.symlink_metadata().is_err());
     }
     removed
 }
@@ -501,17 +508,12 @@ mod tests {
                 .unwrap();
             }
             let store = modules_dir.join(".store");
-            assert_eq!(
-                remove_dangling_commands(&modules_dir, &modules_dir, &store),
-                0
-            );
+            let dangling = || dangling_commands(&modules_dir, &modules_dir, &store);
+            assert!(dangling().is_empty());
 
             std::fs::remove_dir_all(store.join("one@1.0.0")).unwrap();
 
-            assert_eq!(
-                remove_dangling_commands(&modules_dir, &modules_dir, &store),
-                1
-            );
+            assert_eq!(remove_commands(&modules_dir, &dangling()), 1);
             assert_eq!(
                 project.commands(),
                 ["dep-npm: dist", "dep: dist"],

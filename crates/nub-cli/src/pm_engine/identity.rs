@@ -377,8 +377,8 @@ pub(crate) const NUB: aube_util::Embedder = aube_util::Embedder {
     ],
 };
 
-/// A tool the engine launches ends with nub and gets Ctrl+C to itself, like every
-/// other program nub runs.
+/// A tool the engine launches ends with nub and shares its terminal, like every other
+/// program nub runs.
 fn run_child(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
     use nub_core::node::spawn::{Reach, status_forwarding_signals};
     let reach = Reach::of(cmd);

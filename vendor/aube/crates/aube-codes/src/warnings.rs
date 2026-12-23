@@ -54,6 +54,7 @@ pub const WARN_AUBE_INVALID_SAVE_PREFIX: &str = "WARN_AUBE_INVALID_SAVE_PREFIX";
 pub const WARN_AUBE_CONCURRENCY_ENV_INVALID: &str = "WARN_AUBE_CONCURRENCY_ENV_INVALID";
 pub const WARN_AUBE_MANAGED_CONFIG_ENFORCED: &str = "WARN_AUBE_MANAGED_CONFIG_ENFORCED";
 pub const WARN_AUBE_INVALID_NAMED_REGISTRY_URL: &str = "WARN_AUBE_INVALID_NAMED_REGISTRY_URL";
+pub const WARN_AUBE_CATALOG_IN_YARNRC: &str = "WARN_AUBE_CATALOG_IN_YARNRC";
 
 // ── update / prerelease ─────────────────────────────────────────────
 pub const WARN_AUBE_PRERELEASE_CHECK_SKIPPED: &str = "WARN_AUBE_PRERELEASE_CHECK_SKIPPED";
@@ -105,13 +106,13 @@ pub const WARN_AUBE_UNSUPPORTED_PLATFORM_INSTALL: &str = "WARN_AUBE_UNSUPPORTED_
 #[rustfmt::skip] pub const WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION: &str = "WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION";
 #[rustfmt::skip] pub const WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE: &str = "WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE";
 pub const WARN_AUBE_EXOTIC_SUBDEP_SKIPPED: &str = "WARN_AUBE_EXOTIC_SUBDEP_SKIPPED";
-pub const WARN_AUBE_PEER_DEDUPE_COLLISION: &str = "WARN_AUBE_PEER_DEDUPE_COLLISION";
 #[rustfmt::skip] pub const WARN_AUBE_TRUST_DOWNGRADE_SKIPPED: &str = "WARN_AUBE_TRUST_DOWNGRADE_SKIPPED";
 
 // ── lockfile ────────────────────────────────────────────────────────
 pub const WARN_AUBE_LOCKFILE_MERGE_CONFLICT: &str = "WARN_AUBE_LOCKFILE_MERGE_CONFLICT";
 pub const WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED: &str = "WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED";
 pub const WARN_AUBE_LOCKFILE_CONFLICT_MARKERS: &str = "WARN_AUBE_LOCKFILE_CONFLICT_MARKERS";
+pub const WARN_AUBE_LOCKFILE_IGNORED: &str = "WARN_AUBE_LOCKFILE_IGNORED";
 pub const WARN_AUBE_YARN_BERRY_UNSUPPORTED: &str = "WARN_AUBE_YARN_BERRY_UNSUPPORTED";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE: &str = "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE";
 #[rustfmt::skip] pub const WARN_AUBE_YARN_ONE_VERSION_PER_RANGE: &str = "WARN_AUBE_YARN_ONE_VERSION_PER_RANGE";
@@ -420,6 +421,12 @@ pub const ALL: &[CodeMeta] = &[
         description: "A `namedRegistries` alias mapped to a value that is not a valid http(s) URL. The alias was dropped.",
         exit_code: None,
     },
+    CodeMeta {
+        name: WARN_AUBE_CATALOG_IN_YARNRC,
+        category: category::SETTINGS_CONFIG,
+        description: "A project that isn't Yarn's takes a catalog entry from a `.yarnrc.yml`, because no other file has it.",
+        exit_code: None,
+    },
     // Update / prerelease
     CodeMeta {
         name: WARN_AUBE_PRERELEASE_CHECK_SKIPPED,
@@ -631,12 +638,6 @@ pub const ALL: &[CodeMeta] = &[
         description: "`trustPolicy=no-downgrade` refused the version the range would otherwise resolve to, so an older satisfying version that keeps its trust evidence was installed instead.",
         exit_code: None,
     },
-    CodeMeta {
-        name: WARN_AUBE_PEER_DEDUPE_COLLISION,
-        category: category::RESOLVER,
-        description: "`dedupe-peers=true` would have collapsed a distinct peer-variant; preserved the longer form to avoid dropping it.",
-        exit_code: None,
-    },
     // Lockfile
     CodeMeta {
         name: WARN_AUBE_LOCKFILE_MERGE_CONFLICT,
@@ -653,7 +654,13 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_LOCKFILE_CONFLICT_MARKERS,
         category: category::LOCKFILE,
-        description: "The active lockfile contains Git conflict markers; aube is regenerating it from package.json.",
+        description: "The active lockfile contains Git conflict markers. aube merges its two sides and keeps the versions they lock, or regenerates it from package.json when a side doesn't parse.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_LOCKFILE_IGNORED,
+        category: category::LOCKFILE,
+        description: "The active lockfile can't be read, and `--no-frozen-lockfile`, `--force` or `preferFrozenLockfile: false` asked for a new one, so aube resolved without it.",
         exit_code: None,
     },
     CodeMeta {

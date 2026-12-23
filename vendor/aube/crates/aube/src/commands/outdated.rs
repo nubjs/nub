@@ -16,7 +16,8 @@
 
 use super::package_query::NamePatterns;
 use super::{DepFilter, make_client_for, packument_cache_dir, packument_full_cache_dir};
-use aube_lockfile::{DepType, DirectDep, dep_type_label};
+use aube_linker::PackageNameMatcher;
+use aube_lockfile::{DepType, DirectDep, LockfileKind, dep_type_label};
 use aube_registry::Packument;
 use miette::{Context, IntoDiagnostic};
 use serde::Serialize;
@@ -130,7 +131,7 @@ struct Row {
 /// window is in effect and every pick below stays on today's ungated path.
 pub(super) fn age_gate_for(cwd: &Path) -> Option<aube_resolver::MinimumReleaseAge> {
     let files = super::FileSources::load(cwd);
-    let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+    let raw_workspace = super::workspace_yaml_settings(cwd);
     let ctx = files.ctx(&raw_workspace, aube_settings::values::process_env(), &[]);
     super::install::resolve_minimum_release_age(&ctx, None)
 }
@@ -315,7 +316,7 @@ pub async fn run(
     // returned for the binary's single `std::process::exit` rather than
     // exited in place, keeping the command embed-safe.
     let manifest = super::load_manifest_or_default(&cwd)?;
-    require_matches(&args, declared_names(&manifest, &args))?;
+    require_matches(&args, declared_names(&cwd, &manifest, &args))?;
     let json = args.json;
     match run_project(&cwd, &manifest, args, None, &mut HashMap::new()).await? {
         Some(true) => Ok(Some(1)),
@@ -337,8 +338,10 @@ async fn run_filtered(
         super::no_projects_matched(&root, filter, super::NoMatchReport::Quiet)?;
         return Ok(None);
     }
-    let manifests = matched.iter().map(|pkg| &pkg.manifest);
-    require_matches(&args, manifests.flat_map(|it| declared_names(it, &args)))?;
+    let names = matched
+        .iter()
+        .flat_map(|pkg| declared_names(&pkg.dir, &pkg.manifest, &args));
+    require_matches(&args, names)?;
     let mut graphs = HashMap::new();
     let mut any_drift = false;
     let mut printed_table = false;
@@ -430,6 +433,7 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
             &info.install_dir,
             args.clone_for_fanout(),
             &graph,
+            ".",
             graph.root_deps(),
             gate.as_ref(),
         )
@@ -495,38 +499,51 @@ async fn run_project(
         }
     };
     // The project's own settings over those of its workspace.
-    let (ignored, gate) = super::update::with_update_settings_ctx(dir, |ctx| {
+    let (ignored, gate) = super::with_settings_ctx(dir, |ctx| {
         (
-            super::update::ignored_update_dependencies_from_ctx(ctx, manifest),
+            PackageNameMatcher::new(super::update::ignored_update_dependencies_from_ctx(
+                ctx, manifest,
+            )),
             super::install::resolve_minimum_release_age(ctx, None),
         )
-    })?;
+    });
     let path = super::workspace_importer_path(&root, dir)?;
     let deps = graph.importers.get(&path).map_or(&[][..], Vec::as_slice);
     let deps: Vec<DirectDep> = direct_manifest_deps(deps, manifest)
         .into_iter()
-        .filter(|dep| !ignored.contains(&dep.name))
+        .filter(|dep| !ignored.matches(&dep.name))
         .cloned()
         .collect();
-    run_graph(dir, args, graph, &deps, importer, gate.as_ref())
+    run_graph(dir, args, graph, &path, &deps, importer, gate.as_ref())
         .await
         .map(Some)
 }
 
-/// The dependencies of `manifest` that `--prod` and `--dev` leave.
+/// The dependencies of `manifest`, the project at `dir`, that `--prod` and `--dev`
+/// leave.
 fn declared_names<'a>(
+    dir: &Path,
     manifest: &'a aube_manifest::PackageJson,
     args: &OutdatedArgs,
 ) -> Vec<&'a str> {
     let filter = DepFilter::from_flags(args.prod, args.dev);
+    let root = super::lockfile_project_dir(dir);
+    let bun = aube_lockfile::detect_existing_lockfile_kind(&root) == Some(LockfileKind::Bun);
+    // As in the lockfile's graph, which has these in `required_peers`.
+    let ships = |name: &String| {
+        bun && filter.wants(DepType::Production)
+            && manifest.peer_dependencies.contains_key(name)
+            && !manifest.peer_dependency_is_optional(name)
+    };
     [
         (DepType::Production, &manifest.dependencies),
         (DepType::Dev, &manifest.dev_dependencies),
         (DepType::Optional, &manifest.optional_dependencies),
     ]
     .into_iter()
-    .filter(|(dep_type, _)| filter.keeps(*dep_type))
-    .flat_map(|(_, section)| section.keys().map(String::as_str))
+    .flat_map(|(dep_type, section)| section.keys().map(move |name| (dep_type, name)))
+    .filter(|(dep_type, name)| filter.wants(*dep_type) || ships(name))
+    .map(|(_, name)| name.as_str())
     .collect()
 }
 
@@ -574,12 +591,20 @@ async fn run_graph(
     cwd: &Path,
     args: OutdatedArgs,
     graph: &aube_lockfile::LockfileGraph,
+    importer_path: &str,
     roots: &[DirectDep],
     importer: Option<String>,
     gate: Option<&aube_resolver::MinimumReleaseAge>,
 ) -> miette::Result<bool> {
-    let (mut rows, matched_any) =
-        collect_rows(cwd, args.clone_for_fanout(), graph, roots, gate).await?;
+    let (mut rows, matched_any) = collect_rows(
+        cwd,
+        args.clone_for_fanout(),
+        graph,
+        importer_path,
+        roots,
+        gate,
+    )
+    .await?;
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     let has_drift = has_drift(&rows);
     for row in &mut rows {
@@ -606,6 +631,7 @@ async fn collect_rows(
     cwd: &Path,
     args: OutdatedArgs,
     graph: &aube_lockfile::LockfileGraph,
+    importer_path: &str,
     roots: &[DirectDep],
     gate: Option<&aube_resolver::MinimumReleaseAge>,
 ) -> miette::Result<(Vec<Row>, bool)> {
@@ -613,7 +639,7 @@ async fn collect_rows(
     let patterns = NamePatterns::new(&args.packages);
     let roots: Vec<&DirectDep> = roots
         .iter()
-        .filter(|d| filter.keeps(d.dep_type) && patterns.matches(&d.name))
+        .filter(|d| filter.keeps(graph, importer_path, d) && patterns.matches(&d.name))
         .collect();
 
     if roots.is_empty() {
@@ -622,9 +648,10 @@ async fn collect_rows(
     let roots: Vec<&DirectDep> = roots
         .into_iter()
         .filter(|d| {
-            !d.specifier
-                .as_deref()
-                .is_some_and(aube_util::pkg::is_workspace_spec)
+            !d.specifier.as_deref().is_some_and(|spec| {
+                aube_util::pkg::is_workspace_spec(spec)
+                    || aube_resolver::is_non_registry_specifier(spec)
+            })
         })
         .collect();
     if roots.is_empty() {

@@ -24,19 +24,54 @@ use std::path::Path;
 const DOCUMENT_START: &str = "---\n";
 const DOCUMENT_SEPARATOR: &str = "\n---\n";
 
-/// Split `content` into its env document (between the leading `---\n` and
-/// the next `\n---\n`) and the main document that follows. A file that
-/// does not open with `---\n` carries no env document. Same rule as
-/// pnpm's `extract_env_document` / `extract_main_document`.
+/// Split `content` into its env document and the main document that follows,
+/// by the rule of pnpm's `extract_env_document` / `extract_main_document`: a
+/// file that opens with a `---` line has an env document up to the next one, or
+/// up to its end. With nothing behind it, the first document has to look like
+/// one: pnpm drops a project's that merely opens with `---`, and here it counts.
 pub fn split_env_document(content: &str) -> (Option<&str>, &str) {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let Some(rest) = content.strip_prefix(DOCUMENT_START) else {
+    let is_marker = |line: &str| line.trim_end_matches(['\r', '\n']) == "---";
+    let mut lines = content.split_inclusive('\n');
+    let Some(start) = lines.next().filter(|line| is_marker(line)) else {
         return (None, content);
     };
-    match rest.find(DOCUMENT_SEPARATOR) {
-        Some(at) => (Some(&rest[..at]), &rest[at + DOCUMENT_SEPARATOR.len()..]),
-        None => (Some(rest), ""),
+    let rest = &content[start.len()..];
+    let (mut env, mut main) = (rest, "");
+    let mut at = 0;
+    for line in lines {
+        if is_marker(line) {
+            (env, main) = (&rest[..at], &rest[at + line.len()..]);
+            break;
+        }
+        at += line.len();
     }
+    let env = without_newline(env);
+    // Every env document opens its root importer with this key.
+    let mut root = env.lines().skip_while(|line| *line != "  .:").skip(1);
+    let is_env = |key: &str| key.starts_with("    configDependencies:");
+    if env.is_empty() || is_blank(main) && !root.next().is_some_and(is_env) {
+        return (None, content);
+    }
+    (Some(env), main)
+}
+
+fn without_newline(text: &str) -> &str {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.strip_suffix('\r').unwrap_or(text)
+}
+
+/// Whether the main document of `content` has anything in it. To pnpm a file
+/// without one is no lockfile. It writes such a file when the first install of a
+/// project fails after recording the pnpm it runs.
+pub fn has_main_document(content: &str) -> bool {
+    !is_blank(split_env_document(content).1)
+}
+
+/// Whether there is no document in `text`, or only empty ones.
+fn is_blank(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim);
+    lines.all(|line| line.is_empty() || line.starts_with('#') || matches!(line, "---" | "..."))
 }
 
 /// The env document of a lockfile, read line by line and abandoned at the
@@ -68,13 +103,13 @@ pub fn compose_with_env_document(env: &str, main: &str) -> String {
 /// The env document of the lockfile at `path`, to carry across a rewrite
 /// of its main document. A document Git left conflicted is not copied
 /// forward: the next package-manager sync re-resolves it instead.
-pub(super) fn preserved_env_document(path: &Path) -> Option<String> {
+pub fn preserved_env_document(path: &Path) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
     let env = split_env_document(&content).0?;
     let conflicted = env
         .lines()
         .any(|l| l.starts_with("<<<<<<<") || l.starts_with(">>>>>>>"));
-    (!conflicted).then(|| env.to_string())
+    (!conflicted).then(|| env.replace("\r\n", "\n"))
 }
 
 /// One `configDependencies` / `packageManagerDependencies` entry.
@@ -180,7 +215,8 @@ pub fn render_package_manager_env(
 ) -> Result<String, Error> {
     let path = Path::new("pnpm-lock.yaml");
     let built = super::write::build(path, closure, manifest)?.lockfile;
-    let value = yaml_serde::to_value(&built).map_err(|e| Error::parse(path, e.to_string()))?;
+    let value =
+        aube_manifest::to_yaml_value(&built).map_err(|e| Error::parse(path, e.to_string()))?;
     let section = |key: &str| -> BTreeMap<String, yaml_serde::Value> {
         value
             .get(key)

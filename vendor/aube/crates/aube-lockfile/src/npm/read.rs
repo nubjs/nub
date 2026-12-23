@@ -13,7 +13,15 @@ use super::raw::{
 /// same way the yarn-classic reader recovers importers. The v2/v3 path
 /// ignores it.
 pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<LockfileGraph, Error> {
-    let content = crate::read_lockfile(path)?;
+    parse_str(path, &crate::read_lockfile(path)?, manifest)
+}
+
+/// Parse `content`, which `path` names in errors.
+pub(crate) fn parse_str(
+    path: &Path,
+    content: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<LockfileGraph, Error> {
     let mut raw: RawNpmLockfile = crate::parse_json(path, content)?;
 
     // Pre-npm-7 lockfiles — `package-lock.json` `lockfileVersion 1`
@@ -23,11 +31,8 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     // flat install-path-keyed representation the v2/v3 reader below
     // consumes, then fall through unchanged. This is the whole legacy
     // story: one pre-pass, the battle-tested nested-resolution / hoist /
-    // importer pipeline reused verbatim. Re-reading the file on this
-    // rare path keeps the common v2/v3 path a single allocation-free
-    // parse.
+    // importer pipeline reused verbatim.
     if raw.lockfile_version.unwrap_or(1) < 2 {
-        let content = crate::read_lockfile(path)?;
         let legacy: RawNpmLegacyLockfile = crate::parse_json(path, content)?;
         raw = lift_legacy_to_packages(&legacy, manifest);
     }
@@ -679,7 +684,7 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
 
 /// [`LockfileGraph::unlinked_members`] of the npm lockfile at `path` alone.
 pub fn unlinked_members(path: &Path) -> Result<BTreeSet<UnlinkedMember>, Error> {
-    let mut raw: RawNpmLockfile = crate::parse_json(path, crate::read_lockfile(path)?)?;
+    let mut raw: RawNpmLockfile = crate::parse_json(path, &crate::read_lockfile(path)?)?;
     let patterns = member_patterns(&raw, &Default::default());
     Ok(link_members(&mut raw, |path| {
         aube_workspace::matches_member_patterns(path, &patterns)
@@ -801,7 +806,7 @@ fn file_dependency_targets(
             .chain(&entry.dev_dependencies)
             .chain(&entry.optional_dependencies)
         {
-            if !spec.starts_with("file:") {
+            if !spec.starts_with("file:") && !aube_util::pkg::is_path_spec(spec) {
                 continue;
             }
             if let Some(target) = crate::npm::layout::resolve_nested(dir, name, install_path_info)

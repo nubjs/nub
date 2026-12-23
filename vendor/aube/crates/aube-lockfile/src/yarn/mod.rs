@@ -55,7 +55,9 @@ use crate::{Error, LockfileGraph};
 use std::borrow::Cow;
 use std::path::Path;
 
+pub(crate) use berry::render_berry;
 pub use berry::write_berry;
+pub(crate) use classic::render_classic;
 pub use classic::write_classic;
 
 /// Parse a yarn.lock file into a LockfileGraph, dispatching between
@@ -64,11 +66,19 @@ pub use classic::write_classic;
 /// The manifest is needed to identify direct dependencies (yarn.lock has
 /// no notion of direct vs transitive).
 pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<LockfileGraph, Error> {
-    let content = crate::read_lockfile(path)?;
-    if is_berry(&content) {
-        berry::parse_berry_str(path, &content, manifest)
+    parse_str(path, &crate::read_lockfile(path)?, manifest)
+}
+
+/// Parse `content`, which `path` names in errors.
+pub(crate) fn parse_str(
+    path: &Path,
+    content: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<LockfileGraph, Error> {
+    if is_berry(content) {
+        berry::parse_berry_str(path, content, manifest)
     } else {
-        classic::parse_classic_str(path, &content, manifest)
+        classic::parse_classic_str(path, content, manifest)
     }
 }
 
@@ -291,6 +301,7 @@ fn is_path(range: &str) -> bool {
     ["file:", "link:", "portal:"]
         .iter()
         .any(|protocol| range.starts_with(protocol))
+        || aube_util::pkg::is_path_spec(range)
 }
 
 /// Every package the importers' declared dependencies reach, through any

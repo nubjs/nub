@@ -173,7 +173,7 @@ impl FileSources {
             managed_aube_config: config::load_managed_aube_config_entries(),
             user_npmrc: npmrc.user,
             project_npmrc: npmrc.project,
-            project_config_settings: aube_util::engine_context().project_config_settings,
+            project_config_settings: aube_util::engine_context().project_config_settings.clone(),
             user_aube_config: config::load_user_aube_config_entries(),
             project_aube_config: config::load_project_aube_config_entries(cwd),
             global_config_yaml: load_global_config_yaml(),
@@ -192,13 +192,6 @@ impl FileSources {
             project_aube_config: Vec::new(),
             global_config_yaml: load_global_config_yaml(),
         }
-    }
-
-    pub(crate) fn extend_project_sources(&mut self, cwd: &Path) {
-        let npmrc = aube_registry::config::load_npmrc_entries_split(cwd);
-        self.project_npmrc.extend(npmrc.project);
-        self.project_aube_config
-            .extend(config::load_project_aube_config_entries(cwd));
     }
 
     pub(crate) fn ctx<'a>(
@@ -542,11 +535,10 @@ pub(crate) fn resolved_store_dir_with_ctx(
 /// The store root for the PROJECT, anchored exactly where the install
 /// pipeline anchors it — [`crate::dirs::workspace_or_project_root`],
 /// which walks UP to the workspace root — not the process cwd. An
-/// embedder resolving a store-adjacent tier must use this: a command run
-/// from inside a workspace member sees neither the root `.npmrc` nor the
-/// root `pnpm-workspace.yaml`, so a cwd-anchored resolution silently
-/// returns the default while the engine's own store handle honors the
-/// override (#643).
+/// embedder resolving a store-adjacent tier must use this: a `store-dir` in the
+/// root `.npmrc` counts relative to the root, so a cwd-anchored resolution
+/// from inside a member names another directory than the engine's own store
+/// handle (#643).
 pub fn resolved_project_store_dir() -> Option<std::path::PathBuf> {
     let anchor = crate::dirs::workspace_or_project_root()
         .or_else(|_| crate::dirs::cwd())
@@ -582,6 +574,37 @@ fn home_dir_os() -> Option<std::ffi::OsString> {
     aube_util::env::home_dir().map(|p| p.into_os_string())
 }
 
+/// The workspace yaml's settings for a command in `cwd`. `.npmrc` is layered
+/// from the workspace root down to `cwd`; the yaml sits at the root alone, and
+/// its relative paths count from there.
+pub(crate) fn workspace_yaml_settings(
+    cwd: &std::path::Path,
+) -> std::collections::BTreeMap<String, yaml_serde::Value> {
+    let root = crate::dirs::find_workspace_yaml_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let mut raw = aube_manifest::workspace::load_raw(&root).unwrap_or_default();
+    if root != cwd {
+        for key in [
+            "cacheDir",
+            "globalVirtualStoreDir",
+            "lockfileDir",
+            "storeDir",
+        ] {
+            if let Some(yaml_serde::Value::String(path)) = raw.get_mut(key)
+                && let Some(from_root) = expand_setting_path(path, &root)
+            {
+                *path = from_root.to_string_lossy().into_owned();
+            }
+        }
+    }
+    raw
+}
+
+/// The scripts a recursive run may start only when every selected project of
+/// the workspace at `root` has them.
+pub fn required_scripts(root: &std::path::Path) -> Vec<String> {
+    with_settings_ctx(root, aube_settings::resolved::required_scripts).unwrap_or_default()
+}
+
 /// Build a file-only `ResolveCtx` for `cwd` and call `f` with it.
 /// Handles the temporary ownership of npmrc/workspace/env data so
 /// callers don't need to import `yaml_serde`.
@@ -613,7 +636,7 @@ pub(crate) fn with_settings_ctx_and_cli<T>(
     f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
 ) -> T {
     let files = FileSources::load(cwd);
-    let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+    let raw_workspace = workspace_yaml_settings(cwd);
     // `process_env()` returns a `&'static` borrow of the once-captured
     // env. Avoids cloning ~200-500 String pairs every time a command
     // builds a ResolveCtx (the typical path hits this 5+ times per
@@ -787,22 +810,12 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
     // hook sees then are the ones pnpm stamps into its synthesized
     // empty lockfile. When a lockfile exists its own `settings:` header
     // is authoritative and this is never consulted.
-    let (settings, peers_suffix_max_length) = if existing.is_some() {
+    let settings = if existing.is_some() {
         // Unread on this arm: with a lockfile to project, the synthesized
-        // object these two feed is never built.
-        (aube_lockfile::LockfileSettings::default(), 0)
+        // object it feeds is never built.
+        aube_lockfile::LockfileSettings::default()
     } else {
-        with_settings_ctx(cwd, |ctx| {
-            (
-                aube_lockfile::LockfileSettings {
-                    auto_install_peers: aube_settings::resolved::auto_install_peers(ctx),
-                    exclude_links_from_lockfile:
-                        aube_settings::resolved::exclude_links_from_lockfile(ctx),
-                    ..Default::default()
-                },
-                aube_settings::resolved::peers_suffix_max_length(ctx),
-            )
-        })
+        with_settings_ctx(cwd, super::install::settings::recorded_settings)
     };
     let ctx = crate::pnpmfile::PreResolutionContext::from_existing(
         crate::pnpmfile::PreResolutionInputs {
@@ -812,7 +825,6 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
             manifest,
             importer_ids,
             settings,
-            peers_suffix_max_length,
             registries,
         },
     );
@@ -850,7 +862,10 @@ pub(crate) fn build_resolver(
     ignore_scripts: Option<bool>,
     target_lockfile_kind: aube_lockfile::LockfileKind,
 ) -> miette::Result<aube_resolver::Resolver> {
-    let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
+    let yaml_root = crate::dirs::find_workspace_yaml_root(cwd);
+    let (ws_config, raw_workspace) =
+        aube_manifest::workspace::load_both(yaml_root.as_deref().unwrap_or(cwd))
+            .unwrap_or_default();
     let files = FileSources::load(cwd);
     let env = aube_settings::values::process_env();
     let cli: Vec<_> = super::ignore_scripts_flag(ignore_scripts)
@@ -917,9 +932,7 @@ pub(crate) fn lockfile_kind_for_write(
 /// boilerplate.
 pub(crate) fn resolve_fetch_policy(cwd: &std::path::Path) -> aube_registry::config::FetchPolicy {
     let files = FileSources::load(cwd);
-    let workspace_yaml = aube_manifest::workspace::load_both(cwd)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
+    let workspace_yaml = workspace_yaml_settings(cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&workspace_yaml, env, fetch_cli_overrides());
     aube_registry::config::FetchPolicy::from_ctx(&ctx)

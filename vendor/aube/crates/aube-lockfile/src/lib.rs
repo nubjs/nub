@@ -10,6 +10,7 @@ mod override_blocks;
 mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
+mod projects;
 mod source;
 pub mod yarn;
 
@@ -19,25 +20,26 @@ pub use detect::{
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, PlainRangeLinks, active_lockfile_has_conflict_markers,
-    aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
-    parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
-    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
-    records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies, write_lockfile,
-    write_lockfile_as, write_lockfile_preserving_existing,
+    Error, LockfileKind, ParseOptions, aube_lock_filename, build_canonical_map,
+    detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
+    parse_lockfile_with_kind, parse_lockfile_with_kind_and_options, pnpm_lock_filename,
+    read_lockfile, records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies,
+    write_lockfile, write_lockfile_as, write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
-pub use merge::{MergeReport, merge_branch_lockfiles};
+pub use merge::{MergeReport, merge_branch_lockfiles, merge_conflicted_lockfile};
 pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
+pub use projects::{ProjectFold, locked_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
-    shared_local_dep_path,
+    git_remote_urls, names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
+    resolve_dep_edge, shared_local_dep_path,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
 use aube_util::overrides::OverrideMap;
+use aube_util::pkg::PlainRanges;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -132,7 +134,8 @@ pub struct LockfileGraph {
     pub bun_config_version: Option<u32>,
     /// The `lockfileVersion` of the `bun.lock` this was read from. Bun keeps it, 1 or
     /// 2. Version 2 has the same content and stricter checks: Bun then refuses a
-    /// package that comes from outside the registry without an integrity.
+    /// package that comes from outside the registry without an integrity. Version 3
+    /// adds overrides with a parent or a range.
     pub bun_lockfile_version: Option<u32>,
     /// Top-level `patchedDependencies:` block mirrored by bun 1.1+ and
     /// pnpm 9+. Key: selector (`lodash@4.17.21`); value is the relative
@@ -186,6 +189,10 @@ pub struct LockfileGraph {
     /// workspace entry the typed model doesn't capture so a parse/
     /// write cycle doesn't drop fields the user (or bun) wrote there.
     pub workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// The peers each importer of a Bun project requires in its `package.json`, with
+    /// their ranges. Bun installs them in production too, whichever section gives them
+    /// a version.
+    pub required_peers: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// A workspace member with an entry in an npm lockfile, or a place in an installed
@@ -293,6 +300,20 @@ pub struct LockfileSettings {
     /// pnpm's `exclude-links-from-lockfile` — not yet honored by aube
     /// but round-tripped for lockfile compatibility.
     pub exclude_links_from_lockfile: bool,
+    /// pnpm's `dedupePeers`: peer suffixes name each peer without its own peers.
+    /// pnpm refuses a frozen install when the lockfile and the project disagree.
+    pub dedupe_peers: bool,
+    /// pnpm's `peersSuffixMaxLength`: a longer peer suffix is written as a hash.
+    /// Compared as `dedupe_peers` is.
+    pub peers_suffix_max_length: u64,
+    /// pnpm's `injectWorkspacePackages`: a project gets a copy of another one it
+    /// depends on, with peers of its own, where the two would differ. Compared as
+    /// `dedupe_peers` is. This engine always links the projects, so
+    /// `write_lockfile_with` says when the header keeps the line.
+    pub inject_workspace_packages: bool,
+    /// What pnpm 12 adds under `lockfile.includeResolutionSettings`, all of it or
+    /// nothing. With that on, pnpm refuses a frozen install when one differs.
+    pub resolution: Option<ResolutionSettings>,
     /// pnpm's `lockfile-include-tarball-url` — when true the writer
     /// emits the full registry tarball URL in each package's
     /// `resolution.tarball:` field alongside `integrity:`. Makes the
@@ -308,9 +329,25 @@ impl Default for LockfileSettings {
         Self {
             auto_install_peers: true,
             exclude_links_from_lockfile: false,
+            dedupe_peers: false,
+            peers_suffix_max_length: 1000,
+            inject_workspace_packages: false,
+            resolution: None,
             lockfile_include_tarball_url: false,
         }
     }
+}
+
+/// See [`LockfileSettings::resolution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionSettings {
+    /// Recorded for pnpm alone, which then dedupes on every resolve.
+    pub auto_dedupe: bool,
+    /// Recorded for pnpm alone, as nothing here makes copies of a project.
+    pub dedupe_injected_deps: bool,
+    pub dedupe_peer_dependents: bool,
+    /// `linkWorkspacePackages`.
+    pub plain_ranges: PlainRanges,
 }
 
 /// A direct dependency of a workspace importer.
@@ -443,6 +480,22 @@ fn declarations_in(
         DepType::Dev => &manifest.dev_dependencies,
         DepType::Optional => &manifest.optional_dependencies,
     }
+}
+
+/// What `manifests`, the projects of a Bun workspace, give
+/// [`LockfileGraph::required_peers`].
+pub fn required_peers(
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut required = BTreeMap::new();
+    for (importer, manifest) in manifests {
+        let peers = manifest.non_optional_peer_dependencies();
+        let peers: BTreeMap<_, _> = peers.map(|(n, r)| (n.clone(), r.clone())).collect();
+        if !peers.is_empty() {
+            required.insert(importer.clone(), peers);
+        }
+    }
+    required
 }
 
 /// The dependencies `manifest` declares, each name once, from the section
@@ -965,15 +1018,14 @@ impl LockedPackage {
             .unwrap_or_default()
     }
 
-    /// Repository-wide approval key for a Git-backed package source.
-    ///
-    /// Unlike [`Self::source_approval_key`], this deliberately omits the
-    /// resolved commit. It is only used for an explicit `allowBuilds`
-    /// `git+<repository>` rule, never for package-name approval.
-    pub fn git_repository_approval_key(&self) -> Option<String> {
-        self.local_source
-            .as_ref()?
-            .git_repository_approval_key(self.registry_name())
+    /// The names a build rule can give this package. One from outside the
+    /// registry goes by its own name and by the one the project installs it as.
+    /// An `npm:` alias goes by the registry's name alone, or it could borrow
+    /// another package's approval.
+    pub fn build_rule_names(&self) -> impl Iterator<Item = &str> {
+        let installed_as =
+            (self.local_source.is_some() && self.alias_of.is_some()).then_some(self.name.as_str());
+        std::iter::once(self.registry_name()).chain(installed_as)
     }
 
     /// Declared peer ranges with pnpm's meta-only peers folded in as `*`.
@@ -1152,7 +1204,7 @@ mod locked_package_tests {
         }));
 
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+https://github.com/acme/pkg.git".to_string())
         );
     }
@@ -1167,7 +1219,7 @@ mod locked_package_tests {
             git_hosted: true,
         }));
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+https://github.com/acme/pkg.git".to_string())
         );
 
@@ -1176,7 +1228,10 @@ mod locked_package_tests {
             integrity: String::new(),
             git_hosted: false,
         }));
-        assert_eq!(pkg.git_repository_approval_key(), None);
+        assert_eq!(
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
+            None
+        );
     }
 
     #[test]
@@ -1214,7 +1269,7 @@ mod locked_package_tests {
             (
                 pkg.source_approval_key(),
                 pkg.source_approval_keys(),
-                pkg.git_repository_approval_key(),
+                pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             )
         };
         assert_eq!(keys(git("me:token@")), keys(git("")));
@@ -1232,7 +1287,7 @@ mod locked_package_tests {
         }));
 
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+ssh://git@github.com/acme/pkg.git".to_string())
         );
     }
@@ -1583,6 +1638,18 @@ impl LockfileGraph {
             .collect()
     }
 
+    /// Every package reachable from `roots` (dep paths), themselves included.
+    pub fn reached_from<'a>(
+        &'a self,
+        roots: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = &'a LockedPackage> {
+        let reached = self.transitive_closure(roots);
+        self.packages
+            .iter()
+            .filter(move |(dep_path, _)| reached.contains(*dep_path))
+            .map(|(_, pkg)| pkg)
+    }
+
     /// The graph restricted to what some importer reaches. A lockfile can still
     /// carry an entry nothing requests; Yarn 1 and pnpm install none, and the
     /// install drops it through [`Self::retain_reached`], the same walk.
@@ -1618,12 +1685,41 @@ impl LockfileGraph {
     where
         F: Fn(&DirectDep) -> bool,
     {
+        self.filter_importers(|_, dep| keep(dep))
+    }
+
+    /// [`Self::filter_deps`] by section: what is installed when only the
+    /// sections `wanted` accepts are.
+    pub fn filter_sections(&self, wanted: impl Fn(DepType) -> bool) -> LockfileGraph {
+        self.filter_importers(|importer, dep| self.is_in_sections(importer, dep, &wanted))
+    }
+
+    /// Whether `dep`, a dependency of `importer`, is installed when only the
+    /// sections `wanted` accepts are: its own section, or `dependencies` for a
+    /// peer that a Bun project requires.
+    pub fn is_in_sections(
+        &self,
+        importer: &str,
+        dep: &DirectDep,
+        wanted: impl Fn(DepType) -> bool,
+    ) -> bool {
+        wanted(dep.dep_type)
+            || wanted(DepType::Production)
+                && self
+                    .required_peers
+                    .get(importer)
+                    .is_some_and(|peers| peers.contains_key(&dep.name))
+    }
+
+    /// [`Self::filter_deps`] where `keep` also gets the importer's path.
+    pub fn filter_importers(&self, keep: impl Fn(&str, &DirectDep) -> bool) -> LockfileGraph {
         // Filter each importer's DirectDep list.
         let importers: BTreeMap<String, Vec<DirectDep>> = self
             .importers
             .iter()
             .map(|(path, deps)| {
-                let filtered: Vec<DirectDep> = deps.iter().filter(|d| keep(d)).cloned().collect();
+                let filtered: Vec<DirectDep> =
+                    deps.iter().filter(|dep| keep(path, dep)).cloned().collect();
                 (path.clone(), filtered)
             })
             .collect();
@@ -1670,6 +1766,7 @@ impl LockfileGraph {
             runtimes: self.runtimes.clone(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
+            required_peers: self.required_peers.clone(),
         }
     }
 
@@ -1700,10 +1797,7 @@ impl LockfileGraph {
         let src_deps = self.importers.get(importer_path)?;
         let kept: Vec<DirectDep> = src_deps.iter().filter(|d| keep(d)).cloned().collect();
 
-        // BFS the transitive closure from retained roots, scoped to
-        // just this importer's kept direct deps.
-        let reachable = self.transitive_closure(kept.iter().map(|d| d.dep_path.as_str()));
-        let packages = self.packages_restricted_to(&reachable);
+        let (kept, packages) = self.take_out(kept);
 
         // Per-importer metadata: keep only the retained importer's
         // entry, rekeyed to `.`. The source workspace's other
@@ -1742,6 +1836,12 @@ impl LockfileGraph {
             runtimes: runtimes.into_iter().collect(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
+            required_peers: self
+                .required_peers
+                .get(importer_path)
+                .map(|peers| (".".to_string(), peers.clone()))
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -1755,6 +1855,7 @@ impl LockfileGraph {
         rename(&mut self.runtimes, from, to);
         rename(&mut self.skipped_optional_dependencies, from, to);
         rename(&mut self.workspace_extra_fields, from, to);
+        rename(&mut self.required_peers, from, to);
         rename(&mut self.importers, from, to)
     }
 
@@ -1823,6 +1924,17 @@ impl LockfileGraph {
                 dep.dep_path.clone_from(new);
             }
         }
+    }
+
+    /// The keys of the copies that projects of the workspace have of one another.
+    pub(crate) fn project_copies(&self) -> impl Iterator<Item = &String> {
+        self.packages.iter().filter_map(|(key, pkg)| {
+            let Some(LocalSource::Directory(dir)) = &pkg.local_source else {
+                return None;
+            };
+            let copied = self.importers.contains_key(&*dir.to_string_lossy());
+            copied.then_some(key)
+        })
     }
 
     /// Overlay per-package metadata fields from `prior` onto `self`

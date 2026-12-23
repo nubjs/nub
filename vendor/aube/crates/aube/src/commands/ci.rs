@@ -81,6 +81,7 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         global_pnpmfile: None,
         // `ci` is an install in its own right, not a stage chained after
         // one — it runs the hook itself.
+        picked_versions: Default::default(),
         pre_resolution_hook_already_ran: false,
         root_preinstall_already_ran: false,
         dry_run: false,

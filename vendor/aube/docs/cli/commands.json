@@ -836,6 +836,21 @@
             "global": false
           },
           {
+            "name": "save-prod",
+            "usage": "-P --save-prod",
+            "help": "Add to `dependencies`.",
+            "help_long": "Add to `dependencies`.\n\nThat is where a new package goes anyway. A dependency the project already has stays in its section unless a flag names another one, so this moves one there from `devDependencies` or `optionalDependencies`.",
+            "help_first_line": "Add to `dependencies`.",
+            "short": [
+              "P"
+            ],
+            "long": [
+              "save-prod"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "allow-build",
             "usage": "--allow-build=<PKG>",
             "help": "Pre-approve a dependency's lifecycle scripts as part of the add.",
@@ -1495,7 +1510,7 @@
             "name": "fix",
             "usage": "--fix [FIX]",
             "help": "Fix advisories.",
-            "help_long": "Fix advisories.\n\nBare `--fix` writes package.json overrides for backwards compatibility. `--fix=update` refreshes the lockfile without writing overrides.",
+            "help_long": "Fix advisories.\n\nBare `--fix` writes overrides where the project's package manager reads them; `--fix=update` refreshes the lockfile without writing overrides.",
             "help_first_line": "Fix advisories.",
             "short": [],
             "long": [
@@ -7279,7 +7294,7 @@
             "name": "force",
             "usage": "--force",
             "help": "Force reinstall, ignoring lockfile/state freshness.",
-            "help_long": "Force reinstall, ignoring lockfile/state freshness.\n\nBypasses the `node_modules/.aube-state` freshness check and re-resolves the lockfile even when nothing has drifted. Mirrors pnpm's `install --force`.",
+            "help_long": "Force reinstall, ignoring lockfile/state freshness.\n\nBypasses the `node_modules/.aube-state` freshness check and resolves again even when nothing has drifted, keeping the versions the lockfile has. Mirrors pnpm's `install --force`.",
             "help_first_line": "Force reinstall, ignoring lockfile/state freshness.",
             "short": [],
             "long": [
@@ -15584,9 +15599,9 @@
           {
             "name": "depth",
             "usage": "--depth <DEPTH>",
-            "help": "Dependency traversal depth.",
-            "help_long": "Dependency traversal depth.\n\nParsed for pnpm compatibility but ignored: aube only ever refreshes direct deps (pnpm's `--depth 0` default). Setting the flag emits a one-line warning pointing at `rm aube-lock.yaml && aube install` for the `--depth Infinity` case.",
-            "help_first_line": "Dependency traversal depth.",
+            "help": "How far below the project to update.",
+            "help_long": "How far below the project to update.\n\n`0` updates direct dependencies alone, `1` theirs as well, and so on. The default, `Infinity`, updates the whole tree.",
+            "help_first_line": "How far below the project to update.",
             "short": [],
             "long": [
               "depth"

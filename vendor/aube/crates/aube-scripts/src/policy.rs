@@ -73,6 +73,9 @@ pub struct BuildPolicy {
     /// automaton.
     allowed_wildcards: Vec<String>,
     denied_wildcards: Vec<String>,
+    /// Names, or exact `name@version` keys, that are denied unless a rule
+    /// allows them: pnpm 10's `ignoredBuiltDependencies`.
+    refused: HashSet<String>,
 }
 
 impl BuildPolicy {
@@ -204,9 +207,19 @@ impl BuildPolicy {
                 denied_git_repositories,
                 allowed_wildcards,
                 denied_wildcards,
+                refused: HashSet::new(),
             },
             warnings,
         )
+    }
+
+    /// Refuse the builds of `names` that no rule allows. `pnpm approve-builds`
+    /// records in pnpm 10's `ignoredBuiltDependencies` what the user turned
+    /// down. pnpm runs nothing unapproved, so there the list only ends the
+    /// reminder; here it also has to answer ahead of `defaultTrust`.
+    pub fn refusing(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.refused.extend(names);
+        self
     }
 
     /// Build an allow-all policy with explicit package-pattern denies.
@@ -239,6 +252,7 @@ impl BuildPolicy {
                 denied_git_repositories,
                 allowed_wildcards: Vec::new(),
                 denied_wildcards,
+                refused: HashSet::new(),
             },
             warnings,
         )
@@ -303,14 +317,23 @@ impl BuildPolicy {
         }
         // Build the `name@version` probe key once and answer both the
         // deny and the allow lookups from a single buffer borrow.
-        let (denied_versioned, allowed_versioned) = KEY_BUF.with(|buf| {
+        let (denied_versioned, allowed_versioned, refused_versioned) = KEY_BUF.with(|buf| {
             let mut b = buf.borrow_mut();
             b.clear();
             use std::fmt::Write as _;
             let _ = write!(b, "{name}@{version}");
             let key = b.as_str();
-            (self.denied.contains(key), self.allowed.contains(key))
+            (
+                self.denied.contains(key),
+                self.allowed.contains(key),
+                self.refused.contains(key),
+            )
         });
+        let undecided = if refused_versioned || self.refused.contains(name) {
+            AllowDecision::Deny
+        } else {
+            AllowDecision::Unspecified
+        };
         if denied_versioned {
             return AllowDecision::Deny;
         }
@@ -326,7 +349,7 @@ impl BuildPolicy {
             return if self.allowed_sources.contains(source_key) {
                 AllowDecision::Allow
             } else {
-                AllowDecision::Unspecified
+                undecided
             };
         }
         if self.allowed.contains(name) || allowed_versioned {
@@ -335,7 +358,7 @@ impl BuildPolicy {
         if matches_any_wildcard(name, &self.allowed_wildcards) {
             return AllowDecision::Allow;
         }
-        AllowDecision::Unspecified
+        undecided
     }
 
     /// True when the policy would allow something — any rule at all, or
@@ -373,6 +396,7 @@ impl BuildPolicy {
             &self.denied_git_repositories,
         );
         hash_vec(&mut hasher, b"denied_wildcards", &self.denied_wildcards);
+        hash_set(&mut hasher, b"refused", &self.refused);
         hasher.finalize().to_hex().to_string()
     }
 
@@ -392,6 +416,7 @@ impl BuildPolicy {
             .extend(other.denied_git_repositories.iter().cloned());
         merge_unique(&mut self.allowed_wildcards, &other.allowed_wildcards);
         merge_unique(&mut self.denied_wildcards, &other.denied_wildcards);
+        self.refused.extend(other.refused.iter().cloned());
     }
 }
 
@@ -1053,6 +1078,27 @@ mod tests {
         assert!(errs.is_empty());
         assert_eq!(p.decide("esbuild", "0.19.0"), AllowDecision::Deny);
         assert_eq!(p.decide("esbuild", "0.20.0"), AllowDecision::Allow);
+    }
+
+    #[test]
+    fn a_refused_package_builds_only_where_a_rule_allows_it() {
+        let refused = ["esbuild", "sharp@0.33.0"].map(str::to_string);
+        let decide = |only_built: &[&str], name, version| {
+            let only_built: Vec<String> = only_built.iter().map(|p| p.to_string()).collect();
+            let (policy, _) = BuildPolicy::from_config(&BTreeMap::new(), &only_built, &[], false);
+            policy.refusing(refused.clone()).decide(name, version)
+        };
+        assert_eq!(decide(&[], "esbuild", "0.25.0"), AllowDecision::Deny);
+        assert_eq!(decide(&[], "sharp", "0.33.0"), AllowDecision::Deny);
+        assert_eq!(decide(&[], "sharp", "0.34.0"), AllowDecision::Unspecified);
+        assert_eq!(
+            decide(&["esbuild@0.25.0"], "esbuild", "0.25.0"),
+            AllowDecision::Allow
+        );
+        assert_eq!(
+            decide(&["esbuild@0.25.0"], "esbuild", "0.26.0"),
+            AllowDecision::Deny
+        );
     }
 
     #[test]

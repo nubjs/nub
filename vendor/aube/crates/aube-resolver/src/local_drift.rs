@@ -183,7 +183,7 @@ fn package_drift(
         ..
     } = manifest;
     apply_local_manifest_rules(
-        &pkg.name,
+        pkg.registry_name(),
         &version,
         &mut dependencies,
         &mut optional_dependencies,
