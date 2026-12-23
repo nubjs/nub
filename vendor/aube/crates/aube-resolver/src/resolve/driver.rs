@@ -1894,7 +1894,7 @@ impl<'a> ResolveDriver<'a> {
         // packument that landed with it.
         let trust_check = self.resolver.dependency_policy.trust_check.as_ref();
         if let Some(check) = trust_check
-            && check.is_unanswered(&registry_name, &picked_ref.version, &packument.time)
+            && check.is_unanswered(&registry_name, &picked_ref.version, packument)
             && self.trust_unanswered.insert(registry_name.clone())
         {
             tracing::warn!(
@@ -1939,19 +1939,23 @@ impl<'a> ResolveDriver<'a> {
             // range and is never considered. Refusing is still the outcome
             // when NO satisfying version clears both gates, so neither gate is
             // weakened — only the order of "refuse" and "keep looking" changes.
-            match crate::trust::repick_past_downgrade(
-                packument,
-                task.registry_name(),
-                &task.range,
-                &downgrade.picked_version,
-                pick_lowest,
-                cutoff_for_pkg,
-                exempt_cutoff,
-                strict,
-                check,
-                &self.resolver.vulnerable_ranges,
-                is_age_exempt,
-            ) {
+            // pnpm 10 refuses at once.
+            let another = (check.rules != crate::TrustRules::Pnpm10).then(|| {
+                crate::trust::repick_past_downgrade(
+                    packument,
+                    task.registry_name(),
+                    &task.range,
+                    &downgrade.picked_version,
+                    pick_lowest,
+                    cutoff_for_pkg,
+                    exempt_cutoff,
+                    strict,
+                    check,
+                    &self.resolver.vulnerable_ranges,
+                    is_age_exempt,
+                )
+            });
+            match another.flatten() {
                 Some(meta) => {
                     // Never silent: the user asked for a range and is getting
                     // something other than its head, for a supply-chain reason
@@ -1966,20 +1970,7 @@ impl<'a> ResolveDriver<'a> {
                         "{}@{} -> {}",
                         downgrade.name, downgrade.picked_version, meta.version
                     )) {
-                        tracing::warn!(
-                            code = aube_codes::warnings::WARN_AUBE_TRUST_DOWNGRADE_SKIPPED,
-                            "skipped {}@{} (trustPolicy=no-downgrade): earlier published version \
-                             {} had {} but this version has {}; resolved to {}@{} instead",
-                            downgrade.name,
-                            downgrade.picked_version,
-                            downgrade.prior_version,
-                            downgrade.prior_evidence.label(),
-                            downgrade
-                                .current_evidence
-                                .map_or("no trust evidence", |e| e.label()),
-                            downgrade.name,
-                            meta.version,
-                        );
+                        downgrade.warn_skipped(&meta.version);
                     }
                     picked_ref = meta;
                 }

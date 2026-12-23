@@ -345,7 +345,7 @@ impl Lookup {
 
     fn judge_by(&mut self, trust: &TrustCheck, history: &PackumentTrustHistory, current: bool) {
         self.settle(|one| Some(PublishTime::At(history.time.get(&one.version)?.clone())));
-        if !aube_registry::dates_versions(&history.time) {
+        if !trust.dates(&history.time, history.versions.keys()) {
             self.undated = current;
             return;
         }
@@ -465,6 +465,8 @@ mod tests {
         full: Option<&'static [(&'static str, &'static str)]>,
         /// Whether a trusted publisher has attested to `0.9.0`.
         signed_before: bool,
+        /// Whether the manifest of `1.0.0` is gone.
+        unpublished: bool,
         /// Whether it answers 503 for every other package.
         down: bool,
     }
@@ -485,6 +487,10 @@ mod tests {
                     "_npmUser": { "trustedPublisher": { "id": "github" } },
                     "dist": { "tarball": "https://example.com/pkg.tgz",
                         "attestations": { "provenance": provenance } } });
+            }
+            if answers.unpublished {
+                let versions = packument["versions"].as_object_mut().unwrap();
+                versions.remove("1.0.0");
             }
             let fields = fields.as_object().unwrap().clone();
             packument.as_object_mut().unwrap().extend(fields);
@@ -705,23 +711,46 @@ mod tests {
     #[tokio::test]
     async fn a_version_with_evidence_as_strong_as_before_is_compared_once() {
         const BOTH: Option<&[(&str, &str)]> = Some(&[("0.9.0", OLD), ("1.0.0", YOUNG)]);
-        for (case, full, signed_before, ignore_after, expected, kept) in [
-            ("nothing before it", BOTH, false, None, "passes", true),
-            ("evidence before it", BOTH, true, None, "downgraded", false),
+        // Each manifest that is gone, and `minimumReleaseAgeIgnoreMissingTime: false`.
+        const LAX: (bool, bool) = (false, false);
+        const GONE: (bool, bool) = (true, false);
+        const STRICT: (bool, bool) = (false, true);
+        for (case, full, signed_before, ignore_after, (unpublished, needs_times), expected, kept) in [
+            ("nothing before it", BOTH, false, None, LAX, "passes", true),
+            (
+                "evidence before it",
+                BOTH,
+                true,
+                None,
+                LAX,
+                "downgraded",
+                false,
+            ),
+            (
+                "its manifest gone",
+                BOTH,
+                false,
+                None,
+                GONE,
+                "unjudged",
+                false,
+            ),
             (
                 "evidence before one that is old enough",
                 Some(&[("0.9.0", OLD), ("1.0.0", "2021-01-01T00:00:00.000Z")][..]),
                 true,
                 Some(1440),
+                LAX,
                 "passes",
                 false,
             ),
             (
-                "a version that the registry alone doesn't date",
+                "a registry that doesn't date each version",
                 Some(&[("0.9.0", OLD)][..]),
                 true,
                 None,
-                "unjudged",
+                LAX,
+                "undated",
                 false,
             ),
             (
@@ -729,7 +758,17 @@ mod tests {
                 Some(&[][..]),
                 true,
                 None,
+                LAX,
                 "undated",
+                false,
+            ),
+            (
+                "one that dates nothing and has to",
+                Some(&[][..]),
+                true,
+                None,
+                STRICT,
+                "unjudged",
                 false,
             ),
         ] {
@@ -737,6 +776,7 @@ mod tests {
             let (url, log) = registry(Answers {
                 full,
                 signed_before,
+                unpublished,
                 ..Default::default()
             })
             .await;
@@ -749,8 +789,9 @@ mod tests {
                     rules: crate::TrustRules::Pnpm11,
                     exclude: crate::PackageVersionPolicy::empty(),
                     ignore_after,
+                    needs_times,
                 }),
-                needs_times: false,
+                needs_times,
             });
             for (run, asked) in [("first", true), ("second", !kept)] {
                 let findings = check.clone().run(locked(false)).await;
