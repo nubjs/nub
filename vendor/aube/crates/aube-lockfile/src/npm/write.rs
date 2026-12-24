@@ -997,6 +997,23 @@ pub fn tree(
         .collect()
 }
 
+/// The first of [`LockfileGraph::nested_peers`] that [`write`] puts elsewhere, for a `graph`
+/// that was read from the npm lockfile at `path`. The others have no better place.
+pub fn misplaced_peer<'g>(
+    path: &Path,
+    graph: &'g LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Option<&'g str> {
+    if graph.nested_peers.is_empty() {
+        return None;
+    }
+    let tree = tree(path, graph, manifest);
+    let mut peers = graph.nested_peers.iter();
+    peers
+        .find(|peer| !tree.contains_key(*peer))
+        .map(String::as_str)
+}
+
 /// Packages by what an edge to them names ([`super::canonical_child`]),
 /// ignoring the peer-context suffix, so that lookups from parent deps resolve
 /// to one canonical entry even if the graph has several contextualized

@@ -215,8 +215,9 @@ pub struct InstallState {
     pub workspace_selection_recorded: bool,
     /// The install took a `--frozen-lockfile` that a plain install would update, say
     /// for a range or a local package that changed, a field that earlier versions
-    /// didn't write, or an [unlinked member](aube_lockfile::UnlinkedMember). The next
-    /// one must not warm-skip, so that it does.
+    /// didn't write, an [unlinked member](aube_lockfile::UnlinkedMember), or a
+    /// [nested peer](aube_lockfile::LockfileGraph::nested_peers). The next one must not
+    /// warm-skip, so that it does.
     #[serde(
         default,
         alias = "local_drift_accepted",

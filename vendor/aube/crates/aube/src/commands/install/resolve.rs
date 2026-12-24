@@ -220,7 +220,15 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                             ),
                             DriftStatus::Fresh
                         )
-                        && matches!(misplaced_package_drift(cwd, g), DriftStatus::Fresh)
+                        && matches!(
+                            misplaced_package_drift(
+                                cwd,
+                                &lockfile_dir.join(k.filename()),
+                                manifest,
+                                g
+                            ),
+                            DriftStatus::Fresh
+                        )
                         && config_drift.is_none()
             );
     let locked = lockfile_pre_parse.map(|(graph, _)| graph);
@@ -699,11 +707,22 @@ fn pnpmfile_drift(
 
 /// Drift between the registry a dependency names and the one its locked package
 /// is taken from: see [`aube_resolver::misplaced_packages`]. The lockfile's specifier
-/// reads the same for both. So it does for an [`UnlinkedMember`].
-fn misplaced_package_drift(cwd: &Path, graph: &LockfileGraph) -> DriftStatus {
+/// reads the same for both. So it does for an [`UnlinkedMember`], and for a peer that npm
+/// doesn't find where it is.
+fn misplaced_package_drift(
+    cwd: &Path,
+    lockfile: &Path,
+    manifest: &aube_manifest::PackageJson,
+    graph: &LockfileGraph,
+) -> DriftStatus {
     if let Some(member) = graph.unlinked_members.first() {
         return DriftStatus::Stale {
             reason: format!("{} is not linked to {}", member.name, member.dir),
+        };
+    }
+    if let Some(peer) = aube_lockfile::npm::misplaced_peer(lockfile, graph, manifest) {
+        return DriftStatus::Stale {
+            reason: format!("{peer} is below the package that has it as a peer"),
         };
     }
     match crate::commands::misplaced_packages(cwd, graph).first() {
@@ -1118,8 +1137,10 @@ fn accept_frozen_lockfile(
             kind.filename()
         ));
     }
+    let lockfile = project.lockfile_dir.join(kind.filename());
     behind |= frozen_local_drift(&graph, kind, &project.local, project.install_selection)?
-        || !graph.unlinked_members.is_empty();
+        || !graph.unlinked_members.is_empty()
+        || aube_lockfile::npm::misplaced_peer(&lockfile, &graph, manifest).is_some();
     // Bun installs a lockfile with an older list of the packages the project trusts.
     behind |= super::bun_project_trusts(kind, &graph, manifests)
         && !aube_lockfile::records_trusted_dependencies(&graph, project.lockfile_dir, manifest);
@@ -1327,7 +1348,12 @@ pub(super) fn select_lockfile_result(
                             stale => stale,
                         };
                         let drift = match drift {
-                            DriftStatus::Fresh => misplaced_package_drift(cwd, graph),
+                            DriftStatus::Fresh => misplaced_package_drift(
+                                cwd,
+                                &lockfile_dir.join(kind.filename()),
+                                manifest,
+                                graph,
+                            ),
                             stale => stale,
                         };
                         match drift {

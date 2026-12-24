@@ -7715,6 +7715,112 @@ fn a_member_that_an_npm_lockfile_has_as_a_package_is_linked() {
     }
 }
 
+/// `words` requires another `base` than the root has. `tool` brings both.
+fn registry_with_a_peer_the_root_has_no_place_for() -> Registry {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    Registry::start(&[
+        package("base@1.0.0"),
+        package("base@1.1.0"),
+        package("base@2.0.0"),
+        Package {
+            spec: "words@1.0.0",
+            peers: &["base@^1.0.0"],
+            source: "module.exports = require('base/package.json').version;",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["base@^1.0.0", "words@^1.0.0"],
+            source: "module.exports = require('words');",
+            ..Default::default()
+        },
+    ])
+}
+
+/// npm finds no peer below the package that requires it, so `npm ci` refuses most lockfiles
+/// that have one there. A plain install corrects such a file with the versions it has, and
+/// so does `dedupe`, which ends with one. A frozen install takes the file as it is.
+#[test]
+fn a_plain_install_corrects_a_required_peer_below_its_package() {
+    let registry = registry_with_a_peer_the_root_has_no_place_for();
+    let file = "package-lock.json";
+    let project = registry.project();
+    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+        "dependencies": { "base": "^2.0.0", "tool": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let right = registry.lock_behind(&project, file);
+    let mut older: Value = serde_json::from_str(&right).unwrap();
+    let packages = older["packages"].as_object_mut().unwrap();
+    let words = packages.remove("node_modules/tool/node_modules/words");
+    let base = packages["node_modules/tool/node_modules/base"].clone();
+    packages.insert("node_modules/words".into(), words.expect(&right));
+    packages.insert("node_modules/words/node_modules/base".into(), base);
+    let older = serde_json::to_string_pretty(&older).unwrap() + "\n";
+
+    for corrects in [&["install", "--offline"][..], &["dedupe"]] {
+        // The home that wrote it knows every release. This one has the packages alone.
+        let project = Project {
+            dir: project.dir.clone(),
+            home: registry.root.join(format!("home of {corrects:?}")),
+        };
+        project.write(file, &older);
+        for leaves in [
+            &["install", "--frozen-lockfile"][..],
+            &["dedupe", "--check"],
+        ] {
+            project.nub(leaves);
+            assert_eq!(project.read(file), older, "{leaves:?}");
+        }
+        assert_eq!(project.load("tool"), "1.0.0", "{corrects:?}");
+        project.nub_outside_ci(corrects);
+        assert_eq!(project.read(file), right, "{corrects:?}");
+        assert_eq!(project.load("tool"), "1.0.0", "{corrects:?}");
+
+        // Then there's nothing left to resolve.
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        registry.asked.lock().unwrap().clear();
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(registry.asked(), [""; 0], "{corrects:?}");
+        assert_eq!(project.read(file), right, "{corrects:?}");
+    }
+}
+
+/// A peer that fits nowhere else stays below its package, as `npm install --force` leaves
+/// it. The lockfile is up to date then, or every install would resolve it again.
+#[test]
+fn a_required_peer_without_another_place_leaves_the_lockfile_up_to_date() {
+    let registry = registry_with_a_peer_the_root_has_no_place_for();
+    let file = "package-lock.json";
+    let project = registry.project();
+    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+        "dependencies": { "base": "^2.0.0", "tool": "1.0.0", "words": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let mut lock: Value = serde_json::from_str(&registry.lock_behind(&project, file)).unwrap();
+    let packages = lock["packages"].as_object_mut().unwrap();
+    let base = packages["node_modules/tool/node_modules/base"].clone();
+    packages.insert("node_modules/words/node_modules/base".into(), base);
+    let lock = serde_json::to_string_pretty(&lock).unwrap() + "\n";
+    project.write(file, &lock);
+
+    let resolves = project
+        .command(&["install", "--lockfile-only"])
+        .env("CI", "false")
+        .output();
+    let said = String::from_utf8(resolves.unwrap().stderr).unwrap();
+    assert!(said.contains("resolution step is skipped"), "{said}");
+    for first in [&["install", "--frozen-lockfile"][..], &["install"]] {
+        let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+        project.nub_outside_ci(first);
+        let said = project.nub_outside_ci(&["install"]);
+        assert!(said.contains("Already up to date"), "{first:?}: {said}");
+        assert_eq!(project.read(file), lock, "{first:?}");
+        assert_eq!(project.load("words"), "1.0.0", "{first:?}");
+    }
+}
+
 /// Yarn installs none of a workspace member's own peers, but it links every
 /// workspace and hoists packages to the root, so the member reaches a peer that
 /// a workspace or the lockfile provides. The install links those into the

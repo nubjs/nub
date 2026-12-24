@@ -101,6 +101,8 @@ Nub applies the rule of the package manager a project uses, at the major it decl
 
 A plain install keeps comparing text for every format, because npm and Bun rewrite the recorded ranges there as well. npm records a name in every section that declares it, though it installs only one of them, and `npm install` rewrites all of those, so for npm [[vendor/aube/crates/aube-lockfile/src/drift.rs#LockfileGraph#check_declarations_drift]] compares each one. After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
 
+npm looks for a required peer beside the package that needs it and above, but not in that package's own `node_modules`. `npm ci` refuses most lockfiles that have one there. So a plain install of an npm project takes such a lockfile as out of date and gives the peer another place, with the versions that are locked. A peer that fits nowhere else stays, as `npm install --force` leaves it, and the lockfile counts as up to date. [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockfileGraph]] lists these peers as `nested_peers`.
+
 Which folders are projects is decided in one place, [[vendor/aube/crates/aube-workspace/src/lib.rs#find_workspace_packages]]. A reader that found a folder the install doesn't count would report it as missing from the lockfile.
 
 ## Changelog
@@ -112,3 +114,4 @@ Revision history.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added what becomes of a listed package that the tarball lacks.
+- 2026-12-24 — Added the required peers that `package-lock.json` has below the package that needs them.

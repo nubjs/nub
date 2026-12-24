@@ -35,7 +35,7 @@ pub(crate) use read::parse_str;
 pub use read::{parse, parse_for_projects, unlinked_members};
 pub(crate) use source::local_git_source_from_resolved;
 pub(crate) use write::render;
-pub use write::{tree, write};
+pub use write::{misplaced_peer, tree, write};
 
 #[cfg(test)]
 mod tests;

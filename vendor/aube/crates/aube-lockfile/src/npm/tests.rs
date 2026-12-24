@@ -8338,6 +8338,7 @@ fn the_reader_lists_required_peers_below_their_package() {
 
 /// The lockfile that a rewrite of `packages` leaves, and leaves again, where the root
 /// depends on `needs`, and the workspace project `packages/web`, if there is one, on `web`.
+/// Only one that a rewrite corrects has a [`misplaced_peer`](super::misplaced_peer).
 fn rewritten(
     needs: serde_json::Value,
     web: Option<serde_json::Value>,
@@ -8363,8 +8364,15 @@ fn rewritten(
     std::fs::write(&path, lockfile.to_string()).unwrap();
     let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
 
-    let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    let read = || super::read::parse(&path, &manifest).unwrap();
+    let is_behind = |graph| super::misplaced_peer(&path, graph, &manifest).is_some();
+    let before = read();
+    let was_behind = is_behind(&before);
+    let graph = as_resolved(&before);
     write(&path, &graph, &manifest).unwrap();
+    let after = read();
+    assert_eq!(was_behind, after.nested_peers != before.nested_peers);
+    assert!(!is_behind(&after), "{:?}", after.nested_peers);
     let written = std::fs::read_to_string(&path).unwrap();
     write(&path, &graph, &manifest).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
