@@ -707,14 +707,10 @@ impl<'g> Placement<'g> {
     /// it installs (`ERESOLVE`). The root reaches these, and a project asks for them or for
     /// a package whose peer they are (`isMine`). npm leaves any other as it is.
     pub(super) fn lacking(&self, every_project: bool) -> usize {
-        let is_asked = |loc: &str| {
-            let entries = self.peer_entry_sets(loc);
-            entries.iter().any(|(from, ..)| self.is_top(from))
-        };
         let lacks = |loc: &str| {
             let required = self.required_peers(loc);
             required.into_iter().any(|peer| !self.valid(loc, peer))
-                && (every_project || is_asked(loc))
+                && (every_project || self.is_mine(loc))
         };
         let (mut reached, mut lacking) = (BTreeSet::new(), Queue::default());
         let projects = self.importers.iter().filter(|_| every_project);
@@ -723,6 +719,13 @@ impl<'g> Placement<'g> {
         }
         let packages = lacking.queued.iter().map(|loc| self.placed.get(loc));
         packages.collect::<BTreeSet<_>>().len()
+    }
+
+    /// Whether a project asks for the package at `loc`, or for one whose peer it is
+    /// (`isMine`).
+    fn is_mine(&self, loc: &str) -> bool {
+        let entries = self.peer_entry_sets(loc);
+        entries.iter().any(|(from, ..)| self.is_top(from))
     }
 
     /// Queue each package the directory `from` reaches by package edges that
@@ -912,6 +915,94 @@ impl<'g> Placement<'g> {
         }
         flags.retain(|_, flag| !flag.extraneous);
         flags
+    }
+
+    /// The peers that only a repair names ([`LockedPackage::repaired_peers`]) and that are
+    /// in the tree for nothing else, by the install path of the package that needs them.
+    /// `npm install` takes a package that no entry asks for out of the lockfile, so its
+    /// entry has to list these. One is left out if `npm ci` would refuse the lockfile for
+    /// what it brings. `tops` as in [`Self::flags`].
+    pub(super) fn repairs_alone<'t>(
+        &self,
+        tops: impl IntoIterator<Item = &'t str>,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut alone = BTreeMap::new();
+        if self.repair_ranges.is_empty() {
+            return alone;
+        }
+        let tops: Vec<&str> = std::iter::once("").chain(tops).collect();
+        let asked_for = self.asked_for(&tops, false);
+        let mut from_root: BTreeSet<String> = BTreeSet::new();
+        self.queue_reached(String::new(), &mut from_root, &mut Queue::default(), |_| {
+            false
+        });
+        let is_refused = |loc: &String| {
+            !asked_for.contains(loc) && self.has_peer_out_of_range(loc) && self.is_mine(loc)
+        };
+        let refused: BTreeSet<String> = from_root.into_iter().filter(is_refused).collect();
+        for loc in self.asked_for(&tops, true) {
+            let key = self.placed.get(&loc);
+            let Some(ranges) = key.and_then(|key| self.repair_ranges.get(key)) else {
+                continue;
+            };
+            let is_alone = |peer: &&&str| {
+                let slot = self.resolve(&loc, peer);
+                let slot = slot.filter(|slot| !asked_for.contains(slot) && self.valid(&loc, peer));
+                slot.is_some_and(|slot| self.asked_for(&[&slot], false).is_disjoint(&refused))
+            };
+            let peers = ranges.keys().filter(is_alone);
+            let peers: Vec<String> = peers.map(|peer| peer.to_string()).collect();
+            if !peers.is_empty() {
+                alone.insert(loc, peers);
+            }
+        }
+        alone
+    }
+
+    /// Everything that the packages and directories at `from` lead to, themselves included.
+    /// An optional peer asks for nothing. The peers of repairs count `with_repairs` alone.
+    fn asked_for(&self, from: &[&str], with_repairs: bool) -> BTreeSet<String> {
+        let mut asked_for: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<String> = from.iter().map(|loc| loc.to_string()).collect();
+        while let Some(loc) = stack.pop() {
+            if !asked_for.insert(loc.clone()) {
+                continue;
+            }
+            if let Some(target) = self.links.get(&loc).or_else(|| self.pointers.get(&loc)) {
+                stack.push(target.clone());
+                continue;
+            }
+            let key = self.placed.get(&loc);
+            for edge in self.edges(&loc).iter() {
+                let counts = match key.is_some_and(|key| self.repaired(key, edge.name)) {
+                    true => with_repairs,
+                    false => !(edge.kind.peer && edge.kind.optional),
+                };
+                if counts {
+                    stack.extend(self.resolve(&loc, edge.name));
+                }
+            }
+        }
+        asked_for
+    }
+
+    /// Whether a peer that the manifest of the package at `loc` requires isn't in range
+    /// where the package finds it. The graph can have bound it so ([`Self::valid`]).
+    fn has_peer_out_of_range(&self, loc: &str) -> bool {
+        let key = self.placed.get(loc);
+        let edges = self.edges(loc);
+        let mut required = edges.iter().filter(|edge| {
+            let is_repair = key.is_some_and(|key| self.repaired(key, edge.name));
+            !edge.kind.optional && !is_repair
+        });
+        required.any(|edge| {
+            let found = self.edge_resolves_to(loc, edge.name);
+            let found = found.and_then(|found| self.canonical.get(found.as_ref()));
+            let range = edge.need.range.as_ref();
+            range
+                .zip(found)
+                .is_some_and(|(range, found)| !range.satisfies_str(&found.version))
+        })
     }
 
     /// The packages a directory or package bundles, by install path: those

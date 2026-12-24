@@ -214,6 +214,16 @@ Older Nubs wrote the edge into the lockfile, and a lockfile cannot say whether a
 
 An edge like this moves without changing the package's key, so a store directory an earlier install left is not current just because it exists. The linker brings its dependency links in line with the graph when it reuses the directory.
 
+### A repair that requires a peer
+
+The databases of pnpm and Yarn also name required peers, such as `react` for `reactcss`. Nub installs those in every project, npm's and Bun's included, so they are in the lockfile. npm and Bun have no such database.
+
+Their lockfiles record a package as its manifest declares it, and no entry would ask for `react` then. `npm install` takes such an entry out, and Bun 1.3's frozen install refuses the lockfile. So a package lists a repair's peer where the copy is there for nothing else ([[vendor/aube/crates/aube-lockfile/src/bun/write.rs#repairs_alone]], and `Placement::repairs_alone` for npm). In a project that has `react` anyway, the package is recorded as npm and Bun do it themselves.
+
+There's an exception for npm. `react-draggable` gets `react-dom` this way, in the newest version, and that can want another `react` than the project has. If the root of the project depends on `react-draggable`, `npm ci` stops at such a peer (`ERESOLVE`), unless no entry asks for the package that has it. So the peer isn't listed then, and `npm ci` takes the lockfile.
+
+Bun 1.3 reads one entry of a package and takes it for all of them. So in `bun.lock` each of them lists the peer, though only one copy of the package may need it.
+
 ## Changelog
 
 Revision history.
@@ -236,3 +246,4 @@ Revision history.
 - 2026-12-23 — Added what happens to a peer in the lockfile when what provided it goes.
 - 2026-12-23 — Added which version and which optional peers Bun keeps, and what a conversion does with them.
 - 2026-12-23 — The compatibility database's edges are added to the tree of every install and to no lockfile. The page had them added to the resolved graph, and so written into the lockfile.
+- 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.

@@ -7006,9 +7006,9 @@ fn test_write_copies_every_field_npm_copies_from_a_manifest() {
 
 /// A required peer only a repair names, which no declared edge places, is
 /// placed for its consumer and flagged `peer: true`, as npm flags a peer it
-/// auto-installs, with what it depends on. The consumer stays as its
-/// manifest declares it. Where a declared edge places the peer, the repair
-/// changes nothing.
+/// auto-installs, with what it depends on. The consumer lists it, or npm
+/// takes it out again. But npm would refuse one that brings a peer out of its
+/// range. Where a declared edge places the peer, the repair changes nothing.
 #[test]
 fn test_write_places_a_peer_only_a_repair_requires() {
     let node = |name: &str, version: &str, deps: &[(&str, &str)]| LockedPackage {
@@ -7087,11 +7087,10 @@ fn test_write_places_a_peer_only_a_repair_requires() {
     );
     let out = written(&tree, &roots);
     let packages = &serde_json::from_str::<serde_json::Value>(&out).unwrap()["packages"];
-    assert!(
-        packages["node_modules/consumer"]
-            .get("peerDependencies")
-            .is_none(),
-        "the consumer stays as its manifest declares it:\n{out}"
+    assert_eq!(
+        packages["node_modules/consumer"]["peerDependencies"],
+        serde_json::json!({ "peer": "*" }),
+        "the consumer asks for it:\n{out}"
     );
     for (slot, version) in [
         ("node_modules/peer", "2.0.0"),
@@ -7109,6 +7108,20 @@ fn test_write_places_a_peer_only_a_repair_requires() {
             packages[slot].get("extraneous").is_none(),
             "{slot} is reached:\n{out}"
         );
+    }
+
+    let roots = ["consumer@1.0.0", "host@1.0.0"];
+    for (range, listed) in [("^1.0.0", true), ("^2.0.0", false)] {
+        let mut peer = node("peer", "2.0.0", &[]);
+        peer.peer_dependencies.insert("host".into(), range.into());
+        peer.dependencies.insert("host".into(), "1.0.0".into());
+        let host = node("host", "1.0.0", &[]);
+        let tree = graph(vec![repaired("peer", "2.0.0"), peer, host], &roots);
+        let out = written(&tree, &roots);
+        let packages = &serde_json::from_str::<serde_json::Value>(&out).unwrap()["packages"];
+        let asks = packages["node_modules/consumer"].get("peerDependencies");
+        assert_eq!(asks.is_some(), listed, "host in {range}:\n{out}");
+        assert_eq!(packages["node_modules/peer"]["version"], "2.0.0", "{out}");
     }
 
     let roots = ["consumer@1.0.0", "peer@2.0.0"];

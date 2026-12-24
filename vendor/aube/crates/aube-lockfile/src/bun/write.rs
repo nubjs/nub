@@ -1,6 +1,6 @@
 use super::platform;
 use super::projects::{self, Projects, ROOT};
-use crate::{DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
+use crate::{DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
 use aube_util::path::normalize_dep_path;
 use aube_util::url::without_credentials;
@@ -32,6 +32,60 @@ pub fn write(
 ) -> Result<(), Error> {
     let text = render(path, graph, manifest)?;
     crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Bun)
+}
+
+/// The peers that only a repair names ([`LockedPackage::repaired_peers`]) and that are in
+/// `tree` for nothing else, by the canonical key of the package that needs them. Bun 1.3's
+/// frozen install refuses an entry that no package asks for, so the package has to list
+/// these. Bun reads one entry of a package that has several, so all of them do.
+fn repairs_alone<'g>(
+    tree: &BTreeMap<Vec<String>, String>,
+    canonical: &BTreeMap<String, &'g LockedPackage>,
+    roots: &[DirectDep],
+) -> BTreeSet<(String, &'g str)> {
+    let mut alone = BTreeSet::new();
+    let is_repair = |pkg: &LockedPackage, name: &str| pkg.repaired_peers().any(|it| it.0 == name);
+    let mut packages = canonical.values();
+    if packages.all(|pkg| pkg.repaired_peers().next().is_none()) {
+        return alone;
+    }
+    let found_from = |folder: &[String], name: &str| {
+        (0..=folder.len()).rev().find_map(|depth| {
+            let at = [&folder[..depth], &[name.to_string()]].concat();
+            tree.get_key_value(&at).map(|(at, _)| at)
+        })
+    };
+    let asked_for = |with_repairs: bool| {
+        let mut asked_for: BTreeSet<&Vec<String>> = BTreeSet::new();
+        let top = roots.iter().map(|root| found_from(&[], &root.name));
+        let mut stack: Vec<_> = top.flatten().collect();
+        while let Some(at) = stack.pop() {
+            if !asked_for.insert(at) {
+                continue;
+            }
+            let Some(pkg) = canonical.get(&tree[at]) else {
+                continue;
+            };
+            let names = pkg.dependencies.keys();
+            let names = names.filter(|name| with_repairs || !is_repair(pkg, name));
+            stack.extend(names.filter_map(|name| found_from(at, name)));
+        }
+        asked_for
+    };
+    let without_repairs = asked_for(false);
+    for at in asked_for(true) {
+        let key = &tree[at];
+        let Some(pkg) = canonical.get(key).copied() else {
+            continue;
+        };
+        let peers = pkg.repaired_peers().filter(|(peer, _)| {
+            let provider = found_from(at, peer);
+            pkg.dependencies.contains_key(*peer)
+                && provider.is_some_and(|provider| !without_repairs.contains(provider))
+        });
+        alone.extend(peers.map(|(peer, _)| (key.clone(), peer.as_str())));
+    }
+    alone
 }
 
 /// The text [`write`] puts in the file.
@@ -87,6 +141,7 @@ pub(crate) fn render(
         entries.insert(key.clone(), project);
     }
     let tree = crate::npm::build_hoist_tree(path, &canonical, &all_roots)?;
+    let repairs_alone = repairs_alone(&tree, &canonical, &all_roots);
     let cloned_over_ssh = cloned_over_ssh(graph, &canonical);
 
     // Build the `workspaces[path]` object for each importer.
@@ -236,8 +291,8 @@ pub(crate) fn render(
         // packages that originally declared optionals round-trip
         // through bun's parser with the same classification.
         //
-        // bun copies the manifest, as npm does: neither a peer edge nor a
-        // repair's (`LockedPackage::manifest_peers`) is listed.
+        // bun copies the manifest, as npm does: a peer edge isn't listed here, nor is a
+        // repair's (`LockedPackage::manifest_peers`).
         let mut listed: BTreeMap<&String, (String, bool)> = BTreeMap::new();
         for (dep_name, dep_value) in &pkg.dependencies {
             if !pkg.declares_dependency(dep_name) || pkg.ships(dep_name) {
@@ -284,7 +339,11 @@ pub(crate) fn render(
         // the reported parity bugs, so round-trip through the typed
         // slot. bun lists a peer named only in `peerDependenciesMeta`
         // with `*`.
-        let peers = pkg.manifest_peer_dependencies_with_meta_defaults();
+        let mut peers = pkg.manifest_peer_dependencies_with_meta_defaults();
+        let alone = pkg
+            .repaired_peers()
+            .filter(|(peer, _)| repairs_alone.contains(&(canonical_key.clone(), peer.as_str())));
+        peers.extend(alone.map(|(peer, range)| (peer.clone(), range.clone())));
         if !peers.is_empty() {
             let map: serde_json::Map<String, Value> = peers
                 .into_iter()

@@ -3688,10 +3688,13 @@ fn package_lines(lock: &str, name: &str) -> String {
 /// declare installs: `reactcss@1.2.3` gets `react`, `@parcel/transformer-js`
 /// below `wrapper` gets `@parcel/core`, and `react-draggable@4.4.3` gets
 /// `react` and `react-dom`, which brings its own dependency and peer. A
-/// resolve auto-installs each, as it does for a member's consumer. npm and bun
-/// record the consumer as its manifest declares it, and the target as an
-/// auto-installed peer, so an install from the lockfile and a resolve that
-/// reuses it link the same tree, and one that lacks the target gains it.
+/// resolve auto-installs each, as it does for a member's consumer. The lockfile
+/// of npm and bun has the target as an auto-installed peer, so an install from
+/// the lockfile and a resolve that reuses it link the same tree, and one that
+/// lacks the target gains it. The package with the repair lists the peer there,
+/// or npm would take the entry out, and Bun 1.3 refuse the lockfile. If the
+/// project has the peer itself, the package is recorded as its manifest
+/// declares it.
 #[test]
 fn a_lockfile_records_a_peer_only_a_repair_requires() {
     let package = |spec, dependencies, peers, source| Package {
@@ -3753,28 +3756,56 @@ fn a_lockfile_records_a_peer_only_a_repair_requires() {
         ),
         package("extra@1.0.0", &[], &[], "module.exports = 'extra';"),
     ]);
-    // (consumer, the member depending on it, what it loads, what only its repair brings)
-    let shapes: [(&str, &str, &str, &[&str]); 4] = [
-        ("reactcss", "", "reactcss+react", &["react"]),
+    // (consumer, the member depending on it, what it loads, the package with the repair,
+    // that one's peers, what those bring)
+    type Shape = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let shapes: [Shape; 4] = [
+        (
+            "reactcss",
+            "",
+            "reactcss+react",
+            "reactcss",
+            &["react"],
+            &[],
+        ),
         (
             "wrapper",
             "",
             "transformer+core+nullthrows",
-            &["@parcel/core", "nullthrows"],
+            "@parcel/transformer-js",
+            &["@parcel/core"],
+            &["nullthrows"],
         ),
         (
             "react-draggable",
             "",
             "draggable+react+scheduler",
-            &["react", "react-dom", "scheduler"],
+            "react-draggable",
+            &["react", "react-dom"],
+            &["scheduler"],
         ),
-        ("reactcss", "packages/member", "reactcss+react", &["react"]),
+        (
+            "reactcss",
+            "packages/member",
+            "reactcss+react",
+            "reactcss",
+            &["react"],
+            &[],
+        ),
     ];
     for (manager, lockfile) in [
         ("bun@1.2.0", "bun.lock"),
         ("npm@11.6.2", "package-lock.json"),
     ] {
-        for (consumer, member, loads, targets) in shapes {
+        for (consumer, member, loads, repaired, peers, brought) in shapes {
+            let targets = [peers, brought].concat();
             let project = registry.project();
             let shape = format!(
                 "{consumer} in {} with {lockfile}",
@@ -3814,7 +3845,8 @@ fn a_lockfile_records_a_peer_only_a_repair_requires() {
 
             project.nub(&["install", "--lockfile-only"]);
             let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
-            assert_records_repair_targets(lockfile, &locked, consumer, targets, &shape);
+            assert_records_repair_targets(lockfile, &locked, &targets, &shape);
+            assert_eq!(listed_peers(&locked, repaired), peers, "{shape}:\n{locked}");
             project.nub_shared_store(&["install", "--frozen-lockfile"]);
             assert_eq!(at.load(consumer), loads, "{shape}, frozen:\n{locked}");
 
@@ -3827,6 +3859,8 @@ fn a_lockfile_records_a_peer_only_a_repair_requires() {
                         .iter()
                         .any(|target| key.ends_with(&format!("node_modules/{target}")))
                 });
+                let repaired = &mut packages[&format!("node_modules/{repaired}")];
+                repaired.as_object_mut().unwrap().remove("peerDependencies");
                 project.write(lockfile, &serde_json::to_string_pretty(&lock).unwrap());
             }
             manifest["dependencies"]["extra"] = json!("1.0.0");
@@ -3834,9 +3868,34 @@ fn a_lockfile_records_a_peer_only_a_repair_requires() {
             project.nub_shared_store(&["install"]);
             let relocked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
             assert_eq!(at.load(consumer), loads, "{shape}, reusing:\n{relocked}");
-            assert_records_repair_targets(lockfile, &relocked, consumer, targets, &shape);
+            assert_records_repair_targets(lockfile, &relocked, &targets, &shape);
+            let listed = listed_peers(&relocked, repaired);
+            assert_eq!(listed, peers, "{shape}, reusing:\n{relocked}");
+
+            for peer in peers {
+                manifest["dependencies"][peer] = json!("*");
+            }
+            std::fs::write(importer.join("package.json"), manifest.to_string()).unwrap();
+            std::fs::remove_file(project.dir.join(lockfile)).unwrap();
+            project.nub(&["install", "--lockfile-only"]);
+            let with_peers = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            let listed = listed_peers(&with_peers, repaired);
+            assert!(listed.is_empty(), "{shape}, with its peers:\n{with_peers}");
         }
     }
+}
+
+/// The peers that an npm or bun lockfile lists for the package `name` at the root.
+fn listed_peers(lock: &str, name: &str) -> Vec<String> {
+    let entry = package_lines(lock, name);
+    let entry = entry
+        .split_once(": [")
+        .map_or(entry.clone(), |(_, row)| format!("[{row}"));
+    let entry: Value = serde_json::from_str(&entry).unwrap();
+    let fields = entry.as_array().map_or(&entry, |row| &row[2]);
+    let peers = fields["peerDependencies"].as_object();
+    let peers = peers.into_iter().flat_map(|peers| peers.keys());
+    peers.cloned().collect()
 }
 
 /// The spec a test registry package is published under, by name.
@@ -3849,16 +3908,9 @@ fn registry_spec(name: &str) -> &'static str {
     }
 }
 
-/// `consumer` is recorded as its manifest declares it, and each of `targets`
-/// (a repair's peer, or a package one brings) has its entry; npm's flags the
-/// peers `peer: true`, as it flags a peer it auto-installs.
-fn assert_records_repair_targets(
-    lockfile: &str,
-    locked: &str,
-    consumer: &str,
-    targets: &[&str],
-    shape: &str,
-) {
+/// Each of `targets` (a repair's peer, or a package one brings) has its entry; npm's flags
+/// the peers `peer: true`, as it flags a peer it auto-installs.
+fn assert_records_repair_targets(lockfile: &str, locked: &str, targets: &[&str], shape: &str) {
     if lockfile == "bun.lock" {
         let entry = |name: &str| {
             locked
@@ -3866,10 +3918,6 @@ fn assert_records_repair_targets(
                 .find(|line| line.trim_start().starts_with(&format!("\"{name}\": [")))
                 .unwrap_or_else(|| panic!("{shape}: bun.lock has no {name}:\n{locked}"))
         };
-        assert!(
-            !entry(consumer).contains("peerDependencies"),
-            "{shape}: bun.lock gives {consumer} the repair's peer:\n{locked}"
-        );
         for target in targets {
             entry(target);
         }
@@ -3885,10 +3933,6 @@ fn assert_records_repair_targets(
             .map(|(_, entry)| entry)
             .unwrap_or_else(|| panic!("{shape}: package-lock.json has no {name}:\n{locked}"))
     };
-    assert!(
-        found(consumer).get("peerDependencies").is_none(),
-        "{shape}: package-lock.json gives {consumer} the repair's peer:\n{locked}"
-    );
     for target in targets {
         let entry = found(target);
         assert!(

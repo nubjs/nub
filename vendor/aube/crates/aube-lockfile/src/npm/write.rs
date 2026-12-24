@@ -624,6 +624,7 @@ pub(crate) fn render(
         link_slots,
         flags: tree_flags,
         in_bundle,
+        repairs_alone,
     } = place_tree(
         path,
         graph,
@@ -837,6 +838,12 @@ pub(crate) fn render(
         // prior parse of the same npm lockfile.
         let alias_name = pkg.alias_of.as_deref();
         let resolved = super::source::npm_resolved_field(pkg);
+        let mut metadata = PkgMeta::registry(pkg);
+        let alone = repairs_alone.get(install_path).into_iter().flatten();
+        let alone = alone.filter_map(|peer| pkg.peer_dependencies.get_key_value(peer));
+        metadata
+            .peer_dependencies
+            .extend(alone.map(|(peer, range)| (peer.as_str(), range.as_str())));
 
         packages.insert(
             install_path.clone(),
@@ -854,7 +861,7 @@ pub(crate) fn render(
                 dev_optional,
                 has_shrinkwrap: pkg.has_shrinkwrap,
                 in_bundle: in_bundle.contains(install_path),
-                ..PkgMeta::registry(pkg).into()
+                ..metadata.into()
             },
         );
 
@@ -1109,13 +1116,14 @@ fn file_links<'g>(
 }
 
 /// npm's tree for a graph: each package by install path, as its canonical
-/// key, each link by install path, to its target, and npm's flags and
-/// `inBundle` by install path.
+/// key, each link by install path, to its target, npm's flags and
+/// `inBundle` by install path, and [`super::place::Placement::repairs_alone`].
 struct Tree {
     placed: BTreeMap<String, String>,
     link_slots: BTreeMap<String, String>,
     flags: BTreeMap<String, super::place::Flags>,
     in_bundle: BTreeSet<String>,
+    repairs_alone: BTreeMap<String, Vec<String>>,
 }
 
 /// Where npm puts what `graph` installs, and what it flags each copy.
@@ -1212,7 +1220,9 @@ fn place_tree(
     }
     // The root's workspace edges reach every member as production. A
     // rewrite drops what that leaves extraneous.
-    let flags = placement.flags(members.iter().map(|(path, _)| *path));
+    let tops = members.iter().map(|(path, _)| *path);
+    let flags = placement.flags(tops.clone());
+    let repairs_alone = placement.repairs_alone(tops);
     let in_bundle = placement.in_bundle(|dir| {
         let manifest = if dir.is_empty() {
             Some(manifest)
@@ -1238,6 +1248,7 @@ fn place_tree(
         link_slots,
         flags,
         in_bundle,
+        repairs_alone,
     }
 }
 
