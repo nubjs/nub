@@ -66,6 +66,7 @@ pub mod min_release_age;
 pub mod output;
 pub mod phantom_closure;
 pub mod platform_flags;
+pub(crate) mod pnpm_settings;
 pub mod present;
 pub mod publish_family;
 mod remix_compat;
@@ -88,10 +89,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
 use aube_manifest::workspace::WorkspaceRule;
+use aube_util::home::NpmrcHome;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{
-    AddConvention, CheckoutSettings, PeerHoisting, PnpmSettings, TagStandIn, WorkspaceMembership,
+    AddConvention, Allow, AllowedSources, CheckoutSettings, NamelessMembers, PeerHoisting,
+    PnpmSettings, TagStandIn, WorkspaceMembership,
 };
 
 /// Serializes tests that touch the process-global engine state — the
@@ -1584,9 +1587,12 @@ pub(crate) fn scope_config_to_pin(root: &Path) -> Result<()> {
 
 /// [`apply_config_scope`] for the `pnpm-lock.yaml` that `nub import` writes. pnpm's is
 /// the config it goes with, unless the project is pinned to Nub: the lockfile being
-/// read still makes it a project of the package manager it leaves.
+/// read still makes it a project of the package manager it leaves. The defaults are
+/// those of an install, since an import picks versions too.
 pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
     use nub_core::pm::resolve::{declared_pm_raw, declared_pm_version};
+    let defaults = setting_defaults_for(Some(root), "pnpm", VirtualStoreLocality::Default);
+    aube_settings::set_embedder_defaults(defaults);
     if declared_pm_raw(root).is_some_and(|(name, _)| name == "nub") {
         return scope_config_to_pin(root);
     }
@@ -1595,6 +1601,8 @@ pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = true;
         c.override_selections = selections.unwrap_or(&OverrideSelection::ALL);
+        // An npm project's `min-release-age` says nothing to pnpm.
+        c.npm_release_age = false;
     });
     apply_config_scope_as(config_scope::Role::Pnpm, root, ConfigScopeNoise::Silent)
 }
@@ -1962,6 +1970,24 @@ fn predates_bun_1_4(version: &str) -> bool {
     node_semver::Version::parse(version).is_ok_and(|bun| (bun.major, bun.minor) < (1, 4))
 }
 
+/// The YAML writer the declared pnpm writes `pnpm-lock.yaml` with: pnpm
+/// 10.34.10 left the js-yaml fork for js-yaml 4, 11.29.0 for a writer of its
+/// own, and 12.23.0 changed pnpm 12's port of the fork. A version that is not
+/// exact gets its line's current writer, and no pin the newest.
+fn pnpm_yaml_writer(major: Option<u64>, version: Option<&str>) -> aube_util::PnpmYamlWriter {
+    use aube_util::PnpmYamlWriter::{JsYaml4, JsYamlFork, Pnpm11, Pnpm12};
+    let before = |release| version.is_some_and(|version| predates(version, release));
+    match major {
+        Some(major) if major <= 9 => JsYamlFork,
+        Some(10) if before((10, 34, 10)) => JsYamlFork,
+        Some(10) => JsYaml4,
+        Some(11) if before((11, 29, 0)) => JsYamlFork,
+        Some(11) => Pnpm11,
+        Some(12) if before((12, 23, 0)) => JsYamlFork,
+        _ => Pnpm12,
+    }
+}
+
 /// How the exact pnpm pin `version` selects among overlapping overrides, or
 /// `None` for a range, which pins no one release.
 fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
@@ -1978,6 +2004,25 @@ fn bun_scopes_overrides(dir: &Path) -> bool {
         .and_then(|version| node_semver::Version::parse(version).ok())
         .is_some_and(|version| (version.major, version.minor) < (1, 4));
     !older || aube_lockfile::bun::written_since_1_4(&dir.join("bun.lock"))
+}
+
+/// What `allow-git` and its siblings are in the npm project at `dir` that sets none of
+/// them. npm 12 stopped taking anything from git or a URL. A range that an older npm is
+/// in keeps the older rule.
+fn npm_source_defaults(dir: &Path) -> AllowedSources {
+    let from_12 = aube_semver::Range::parse(">=12.0.0-0").expect("a valid range");
+    let is_12 = nub_core::pm::resolve::declared_pm_version(dir, "npm")
+        .and_then(|version| aube_semver::Range::parse(&version))
+        .is_some_and(|declared| from_12.covers(&declared));
+    if is_12 {
+        AllowedSources {
+            git: Allow::None,
+            remote: Allow::None,
+            ..Default::default()
+        }
+    } else {
+        AllowedSources::default()
+    }
 }
 
 /// The declared incumbent pnpm major, or `None` when the project does not
@@ -2010,6 +2055,7 @@ pub(crate) fn register_incumbent_probe() {
         enclosing_workspace: |dir| {
             workspace_rule(&resolve_config_surface(dir), dir).enclosing_workspace(dir)
         },
+        npmrc_home,
         user_npmrc: || {
             ensure_engine_config_policy();
             aube_registry::config::user_npmrc_path()
@@ -2567,6 +2613,23 @@ pub(crate) fn install_root(cwd: &Path) -> Option<PathBuf> {
     workspace_rule(&resolve_config_surface(cwd), cwd).find_install_root(cwd)
 }
 
+/// The folder of the user's `.npmrc` for a command run from `cwd`, read from the files
+/// alone. The engine has it as `aube_registry::config::npmrc_home`.
+pub(crate) fn npmrc_home(cwd: &Path) -> Option<PathBuf> {
+    NpmrcHome::dir_by(|| {
+        let root = install_root(cwd);
+        npmrc_home_rule(&resolve_config_surface(root.as_deref().unwrap_or(cwd)))
+    })
+}
+
+/// Whose rule finds the user's `.npmrc` for a project of `surface`.
+fn npmrc_home_rule(surface: &ConfigSurface) -> NpmrcHome {
+    match surface {
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => NpmrcHome::Bun,
+        _ => NpmrcHome::Npm,
+    }
+}
+
 /// Which folders below a workspace the package manager of `surface` counts as its
 /// projects. Read from single directories: [`nub_core::pm::resolve`] asks
 /// [`install_root`] where to look for a declaration.
@@ -2938,6 +3001,11 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         _ if pnpm_10_or_older => PeerHoisting::Pnpm10,
         ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => PeerHoisting::Pnpm11,
     };
+    let nameless_members = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => NamelessMembers::NamedByFolder,
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => NamelessMembers::LeftOut,
+        _ => NamelessMembers::Kept,
+    };
     let checkout_settings = match &surface {
         ConfigSurface::NonPnpmCompat { role: "npm", .. } => CheckoutSettings::Set,
         _ if pnpm_10_or_older => CheckoutSettings::SetAndRegistry,
@@ -2951,6 +3019,8 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         version.is_some_and(|version| predates(version, release))
     };
     let frozen_accepts_local_drift = pnpm_10_or_older || pnpm_predates((11, 28, 7));
+    // pnpm 11.19.0 stopped recording a declared empty `bundledDependencies`.
+    let records_empty_bundled_dependencies = pnpm_10_or_older || pnpm_predates((11, 19, 0));
     let takes_deprecated_latest = match &surface {
         ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
             nub_core::pm::resolve::declared_pm_version(dir, "bun")
@@ -2969,14 +3039,10 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         _ if pnpm_10_or_older || pnpm_predates((11, 28, 3)) => TagStandIn::Pnpm10,
         ConfigSurface::PnpmOrFresh => TagStandIn::Pnpm,
     };
-    let pnpm_settings = if pnpm_v11_incumbent {
-        PnpmSettings::Workspace
-    } else if pnpm_predates((10, 5, 0)) {
-        PnpmSettings::Manifest
-    } else if pnpm_predates((10, 5, 1)) {
-        PnpmSettings::ManifestOverrides
-    } else {
-        PnpmSettings::ManifestFirst
+    let pnpm_settings = match pnpm_version.as_deref().and_then(pinned_release) {
+        _ if pnpm_v11_incumbent => PnpmSettings::Workspace,
+        Some(release) => PnpmSettings::of(release),
+        None => PnpmSettings::ManifestFirst,
     };
     let declared_pnpm = pnpm_version.as_deref().and_then(aube_semver::Range::parse);
     // pnpm 9 turned `linkWorkspacePackages` off by default.
@@ -3047,6 +3113,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
             .as_deref()
             .and_then(|cwd| nub_core::pm::resolve::declared_pm_version(cwd, "bun"))
             .is_some_and(|version| predates_bun_1_4(&version));
+    let npmrc_home = npmrc_home_rule(&surface);
     let read_manifest_root_config = matches!(surface, ConfigSurface::NubIdentity(_));
     let pnpmfile_default_enabled = matches!(surface, ConfigSurface::PnpmOrFresh);
     // Honor Bun's `BUN_CONFIG_REGISTRY` / `BUN_CONFIG_TOKEN` only under a Bun
@@ -3058,11 +3125,16 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         ConfigSurface::NonPnpmCompat { .. } => AddConvention::Bun,
         ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => AddConvention::Pnpm,
     };
+    let npm_sources = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", dir } => Some(npm_source_defaults(dir)),
+        _ => None,
+    };
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.pnpm_settings = pnpm_settings;
         c.plain_ranges = plain_ranges;
         c.member_pick = member_pick;
+        c.nameless_members = nameless_members;
         c.checks_locked_versions = pnpm_v11_incumbent;
         c.ci_freezes_preferred_lockfile = pnpm_v11_incumbent;
         c.vendor_variables_mean_ci = read_branded_pnpm_config;
@@ -3083,9 +3155,21 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.
         c.frozen_accepts_local_drift = frozen_accepts_local_drift;
+        // pnpm 12 records only the string ranges of a package's `engines`;
+        // only a declared pnpm 9 to 11 pin selects the verbatim record.
+        c.pnpm_engines_verbatim =
+            read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 11);
+        c.pnpm_records_empty_bundled_dependencies = records_empty_bundled_dependencies;
+        c.pnpm_puts_dependencies_first =
+            read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 9);
+        c.pnpm_yaml_writer = pnpm_yaml_writer(
+            read_branded_pnpm_config.then(declared_pnpm_major).flatten(),
+            pnpm_version.as_deref(),
+        );
         c.override_selections = override_selections;
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
+        c.npmrc_home = npmrc_home;
         c.workspace_membership = rule.membership;
         c.pnpm_yaml_marks_workspaces = rule.pnpm_yaml;
         c.invocation_dir = cwd.clone();
@@ -3121,6 +3205,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         let is_npm = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
         c.replaces_registry_host = is_npm;
         c.npm_release_age = is_npm;
+        c.npm_sources = npm_sources;
         // nub treats packageExtensions as a checksummed, drift-enforced config
         // like pnpm: it stamps `packageExtensionsChecksum` on its own generic
         // lockfile (nub.lock) and re-resolves / frozen-fails on a mismatch.
@@ -3576,7 +3661,7 @@ fn effective_yarn_node_linker(root: &Path, cwd: &Path, berry_default_pnp: bool) 
         return Some(value.trim().to_ascii_lowercase());
     }
 
-    let mut value = dirs_next::home_dir()
+    let mut value = nub_core::home::user_home()
         .as_deref()
         .and_then(yarnrc_node_linker);
     for dir in yarnrc_walk_dirs(root, cwd) {
@@ -3938,7 +4023,7 @@ pub(crate) fn nub_data_dir() -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
-        dirs_next::home_dir(),
+        nub_core::home::account_home(),
         cfg!(windows),
     )
 }
@@ -4088,19 +4173,24 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
 /// Fill in what a lockfile being converted doesn't record and its `target` needs
 /// (a yarn v1 one has no peers or platforms, a yarn 2+ one no integrity, a pnpm
 /// one no archive URLs), from the engine's store and registry, and refuse one
-/// that lacks an entry it needs.
+/// that lacks an entry it needs. `per_project` is for a lockfile in each project.
 fn backfill_imported_graph(
     graph: &mut aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
     target: aube_lockfile::LockfileKind,
     root: &Path,
+    per_project: bool,
 ) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to build the lockfile conversion's tokio runtime")?
         .block_on(aube::commands::install::backfill_imported_graph(
-            graph, kind, target, root,
+            graph,
+            kind,
+            target,
+            root,
+            per_project,
         ))
         .map_err(present::carry)
 }

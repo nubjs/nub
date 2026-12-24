@@ -13,8 +13,9 @@
 //! through `git apply` as well as aube's own applier in `aube-linker`.
 
 use crate::commands::patch::{PatchState, read_state};
+use crate::diagnostic::IntoDiagnostic;
 use crate::patches::{is_safe_patch_rel, read_patched_dependencies, upsert_patched_dependency};
-use miette::{IntoDiagnostic, Result, miette};
+use miette::{Result, miette};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 

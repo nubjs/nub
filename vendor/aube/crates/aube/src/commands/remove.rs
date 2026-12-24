@@ -1,6 +1,7 @@
 use super::install;
 use super::locked_versions::{LockedPolicy, check_locked_versions};
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 

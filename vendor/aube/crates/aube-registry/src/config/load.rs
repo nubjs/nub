@@ -26,7 +26,7 @@ fn reads_pnpm_global_config() -> bool {
 /// `pnpm-workspace.yaml`/`config.yaml`). Matched on the key exactly as pnpm
 /// spells it — note `no-proxy` (hyphen) is allowlisted while npm's `noproxy`
 /// is not.
-fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
+pub fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
     key.starts_with('@')
         || key.starts_with("//")
         || matches!(
@@ -59,11 +59,17 @@ fn apply_npmrc_settings_allowlist(entries: Vec<(String, String)>) -> Vec<(String
     let keep_layout = !ctx.read_layout_from_workspace_yaml;
     entries
         .into_iter()
-        .filter(|(k, _)| {
-            is_pnpm11_npmrc_readable_key(k)
-                || (keep_layout && aube_settings::is_layout_npmrc_key(k))
-        })
+        .filter(|(k, _)| is_read_from_pnpm11_npmrc(k, keep_layout))
         .collect()
+}
+
+/// Whether a pnpm 11 project's `.npmrc` sets `key`: one of pnpm's allowlist, a
+/// setting that no pnpm has, which the allowlist has no say over, or the layout
+/// where `keep_layout` holds.
+pub fn is_read_from_pnpm11_npmrc(key: &str, keep_layout: bool) -> bool {
+    is_pnpm11_npmrc_readable_key(key)
+        || aube_settings::is_not_in_pnpm_npmrc_key(key)
+        || (keep_layout && aube_settings::is_layout_npmrc_key(key))
 }
 
 impl NpmConfig {
@@ -141,7 +147,7 @@ impl NpmConfig {
         env: &[(String, String)],
     ) -> Vec<(NpmrcSource, String, String)> {
         let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
-        let home = home_dir();
+        let home = npmrc_home();
         // `NPM_CONFIG_USERCONFIG` / `npm_config_userconfig` move the
         // user-level `.npmrc` off the default `$HOME/.npmrc`. npm and
         // pnpm both honor this for XDG layouts and CI secret mounts.
@@ -250,7 +256,7 @@ fn source_place(
     env: &[(String, String)],
     tagged: &[(NpmrcSource, String, String)],
 ) -> Place {
-    let home = home_dir();
+    let home = npmrc_home();
     let home = home.as_deref();
     let global_paths =
         || resolve_global_npmrc_paths(|name| Some(env.iter().find(|(k, _)| k == name)?.1.clone()));
@@ -464,7 +470,7 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
         return hit.clone();
     }
     let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
-    let home = home_dir();
+    let home = npmrc_home();
     let user_rc_override =
         userconfig_env_value().and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
     let global_paths = resolve_global_npmrc_paths_from_std_env();
@@ -545,7 +551,7 @@ pub struct SplitNpmrcEntries {
 /// project files that can block or be attacker-controlled.
 pub fn load_user_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
-    let home = home_dir();
+    let home = npmrc_home();
     let user_rc_override =
         userconfig_env_value().and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
     let global_paths = resolve_global_npmrc_paths_from_std_env();
@@ -576,7 +582,7 @@ pub fn load_user_npmrc_settings(project_dir: &Path) -> Vec<(String, String)> {
 /// It deliberately skips user/global npmrc, user auth sidecars, and pnpm's
 /// user/global `auth.ini`.
 pub fn load_project_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
-    let home = home_dir();
+    let home = npmrc_home();
     let mut tagged = load_project_npmrc_entries_tagged(home.as_deref(), project_dir);
     tagged.extend(
         yarnrc::load_project_yarnrc_entries(project_dir)
@@ -630,7 +636,7 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     // `_with_home` helper takes the roots, so that no test picks up the
     // auth tokens in the developer's real pnpm config.
     let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
-    let home = home_dir();
+    let home = npmrc_home();
     // `*_CONFIG_USERCONFIG` relocates the user-level `.npmrc` (XDG
     // layouts, `~/.config/npm/npmrc`, etc.). Read directly rather than
     // collecting `std::env::vars()` — we only need these keys, and
@@ -691,6 +697,7 @@ struct NpmrcCacheKey {
     yarn_env_entries: Vec<(String, String)>,
     bun_env_entries: Vec<(String, String)>,
     pnpm_auth_ini: Option<PathBuf>,
+    npmrc_home: Option<PathBuf>,
 }
 
 fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
@@ -720,6 +727,7 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         yarn_env_entries,
         bun_env_entries,
         pnpm_auth_ini: pnpm_auth_ini(&PnpmConfigRoots::from_env()),
+        npmrc_home: ctx.npmrc_home.dir(),
     }
 }
 
@@ -1294,15 +1302,18 @@ pub(super) fn userconfig_override_from_env(
     }
     None
 }
-pub(super) fn home_dir() -> Option<PathBuf> {
-    aube_util::env::home_dir()
+
+/// The folder of the user's `.npmrc`, by the rule of the project's package manager. `~/`
+/// in that file means it too.
+pub fn npmrc_home() -> Option<PathBuf> {
+    aube_util::engine_context().npmrc_home.dir()
 }
 
 /// The user-level `.npmrc` the engine reads: a `*_CONFIG_USERCONFIG` override,
-/// else `$HOME/.npmrc`. For an embedder that reads the user rc itself (nub's
+/// else the one in [`npmrc_home`]. For an embedder that reads the user rc itself (Nub's
 /// package-manager download) and must agree with the engine on which file it is.
 pub fn user_npmrc_path() -> Option<PathBuf> {
-    resolve_user_rc_path(home_dir().as_deref())
+    resolve_user_rc_path(npmrc_home().as_deref())
 }
 
 /// The registry-client settings the process environment sets, as `.npmrc`

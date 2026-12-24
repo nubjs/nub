@@ -1,4 +1,5 @@
 use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, UnlinkedMember};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,8 @@ pub(crate) fn parse_str(
     content: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
-    build_graph(path, parse_raw(path, content, manifest)?, manifest, None)
+    let raw = parse_raw(path, content, manifest)?;
+    build_graph(path, content, raw, manifest, None)
 }
 
 /// [`parse`], with what each of the workspace's `projects`, and of the `linked`
@@ -37,11 +39,15 @@ pub fn parse_for_projects(
     projects: &[(String, aube_manifest::PackageJson)],
     linked: &[(String, aube_manifest::PackageJson)],
 ) -> Result<LockfileGraph, Error> {
-    let mut raw = parse_raw(path, &crate::read_lockfile(path)?, manifest)?;
+    let content = crate::read_lockfile(path)?;
+    let mut raw = parse_raw(path, &content, manifest)?;
     for (importer, project) in projects.iter().chain(linked) {
         let key = if importer == "." { "" } else { importer };
         if let Some(entry) = raw.packages.get_mut(key) {
             entry.dependencies = project.dependencies.clone();
+            entry
+                .dependencies
+                .retain(|name, _| crate::npm_reads_dependency(project, name));
             entry.dev_dependencies = project.dev_dependencies.clone();
             entry.optional_dependencies = project.optional_dependencies.clone();
             entry.peer_dependencies = project.peer_dependencies.clone();
@@ -57,7 +63,7 @@ pub fn parse_for_projects(
     }
     relink_file_dependencies(&mut raw, projects.iter().chain(linked));
     let members = projects.iter().map(|(importer, _)| importer.as_str());
-    build_graph(path, raw, manifest, Some(&members.collect()))
+    build_graph(path, &content, raw, manifest, Some(&members.collect()))
 }
 
 /// Point each project's link to a `file:` directory at the directory its manifest
@@ -139,9 +145,11 @@ fn parse_raw(
     Ok(raw)
 }
 
-/// `members` are the workspace's importer paths, when the caller knows them.
+/// The graph of `raw`, parsed from `content`. `members` are the workspace's importer paths,
+/// when the caller knows them.
 fn build_graph(
     path: &Path,
+    content: &str,
     mut raw: RawNpmLockfile,
     manifest: &aube_manifest::PackageJson,
     members: Option<&BTreeSet<&str>>,
@@ -164,9 +172,10 @@ fn build_graph(
 
     // npm does not tag remote-tarball package entries separately from
     // registry packages: both use an HTTP(S) `resolved` URL. The declared
-    // dependency specifier is the discriminator. Collect every URL spec so
-    // matching entries retain their non-registry identity instead of later
-    // being sent through packument validation.
+    // dependency specifier is the discriminator, or the override in its place.
+    // Collect every URL spec so matching entries retain their non-registry
+    // identity instead of later being sent through packument validation.
+    let overrides = manifest.overrides_map();
     let remote_tarball_specs: BTreeSet<&str> = raw
         .packages
         .values()
@@ -177,6 +186,7 @@ fn build_graph(
                 .chain(entry.dev_dependencies.values())
                 .chain(entry.optional_dependencies.values())
         })
+        .chain(overrides.values())
         .map(String::as_str)
         .filter(|spec| LocalSource::looks_like_remote_tarball_url(spec))
         .collect();
@@ -216,18 +226,29 @@ fn build_graph(
         .filter_map(|entry| entry.link.then(|| entry.resolved.clone()).flatten())
         .collect();
     let mut pointer_links: Vec<(String, String)> = Vec::new();
-    // Older npm lists what a linked folder outside the project has installed too. One entry
-    // speaks for all copies of a version, so the project's own go first, and among those the
-    // ones with a hash: npm has none for a copy that came in another package's archive.
-    let mut entries: Vec<_> = raw.packages.iter().collect();
-    entries.sort_by_key(|(path, entry)| (!inside_project(path), entry.integrity.is_none()));
+    // One entry speaks for all copies of a version, the first one, so the project's own go
+    // before those older npm lists for a linked folder outside the project, and among them
+    // the ones with a hash first. Last come the copies a tarball ships: the package is the
+    // one the tree holds as itself, with its own `resolved` and edges. What the root or a
+    // member bundles is installed like anything else, `inBundle` though npm marks it.
+    let in_bundle = |at: &str| raw.packages.get(at).is_some_and(|entry| entry.in_bundle);
+    let mut entries: Vec<(&String, &RawNpmPackage, bool)> = Vec::new();
+    for (path, entry) in &raw.packages {
+        let bundler = entry
+            .in_bundle
+            .then(|| super::bundle::shipping_bundler(path, in_bundle));
+        entries.push((path, entry, bundler.flatten().is_some()));
+    }
+    entries.sort_by_key(|(path, entry, shipped)| {
+        (*shipped, !inside_project(path), entry.integrity.is_none())
+    });
 
     // Map each install_path to the locked dep_path it resolves to. We need
     // this for the nested-resolution walk, including local/workspace links
     // whose dep_path isn't just `name@version`.
     let mut install_path_info: BTreeMap<String, InstallPathInfo> = BTreeMap::new();
 
-    for &(install_path, entry) in &entries {
+    for &(install_path, entry, shipped) in &entries {
         if install_path.is_empty() {
             continue; // root project, handled separately
         }
@@ -408,20 +429,30 @@ fn build_graph(
                 peer_dependencies_meta,
                 dep_path,
                 local_source,
-                os: package_entry.os.iter().cloned().collect(),
-                cpu: package_entry.cpu.iter().cloned().collect(),
-                libc: package_entry.libc.iter().cloned().collect(),
+                os: package_entry.os.clone(),
+                cpu: package_entry.cpu.clone(),
+                libc: package_entry.libc.clone(),
                 alias_of,
                 tarball_url,
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
+                declared_optional: package_entry
+                    .optional_dependencies
+                    .keys()
+                    .cloned()
+                    .collect(),
                 engines: package_entry.engines.clone(),
                 bin: package_entry.bin.clone(),
-                license: package_entry.license.as_ref().and_then(|l| l.value.clone()),
-                funding_url: package_entry.funding.as_ref().and_then(|f| f.url.clone()),
+                license: package_entry.license.clone(),
+                funding: package_entry.funding.clone(),
+                npm_only: aube_manifest::NpmOnly::from_manifest(|key| match key {
+                    "acceptDependencies" => package_entry.accept_dependencies.as_ref(),
+                    "workspaces" => package_entry.workspaces.as_ref(),
+                    _ => None,
+                }),
                 has_install_script: package_entry.has_install_script,
                 has_shrinkwrap: package_entry.has_shrinkwrap,
-                in_bundle: package_entry.in_bundle,
+                in_bundle: shipped,
                 deprecated: package_entry.deprecated.clone(),
                 bundled_dependencies: package_entry.bundle_dependencies.clone(),
                 ..Default::default()
@@ -460,9 +491,30 @@ fn build_graph(
         }
     }
 
+    // The tree itself, as [`super::tree`] places it: without the copies a
+    // package's tarball ships, which installing that package puts in place,
+    // and without a copy nothing requires, which npm flags `extraneous` and no
+    // install creates.
+    graph.npm_tree = entries
+        .iter()
+        .filter(|(at, _, shipped)| !shipped && inside_project(at))
+        .filter(|(at, ..)| at.starts_with("node_modules/") || at.contains("/node_modules/"))
+        .filter_map(|&(at, entry, _)| {
+            let node = if entry.link {
+                crate::NpmNode::Link(entry.resolved.clone()?)
+            } else if entry.extraneous {
+                return None;
+            } else {
+                let dep_path = &install_path_info.get(at)?.dep_path;
+                crate::NpmNode::Package(super::canonical_key_from_dep_path(dep_path))
+            };
+            Some((at.clone(), node))
+        })
+        .collect();
+
     let mut resolved_by_dep_path: BTreeMap<String, (ResolvedDepMap, ResolvedDepMap)> =
         BTreeMap::new();
-    for &(install_path, entry) in &entries {
+    for &(install_path, entry, _) in &entries {
         if install_path.is_empty() {
             continue;
         }
@@ -581,6 +633,7 @@ fn build_graph(
             pkg.optional_dependencies = optional_deps;
         }
     }
+    attach_bundles(path, content, &raw, &install_path_info, &mut graph)?;
 
     // Root importer: resolve direct deps from the "" entry. For root, the
     // only possible install path for `bar` is `node_modules/bar`.
@@ -665,11 +718,14 @@ fn build_graph(
     // entry simply isn't created. Sorted by name for deterministic
     // ordering.
     //
-    // Not a link to a `file:` directory that is no member: that one is its
-    // dependent's edge, placed at the root only because npm hoists all it
-    // can. The root sees it when it declares it, which `direct` covers, and
-    // a fresh resolve gives the root no other edge to it. Nor a member's link
-    // back to the root itself, which npm records with an empty target.
+    // Not a link to a `file:` directory that is no member, nor a link to a
+    // member under another name: that one is its dependent's edge, placed at
+    // the root only because npm hoists all it can, and npm leaves it out with
+    // its dependent (a member's dev alias of another member under
+    // `--omit=dev`). The root sees it when it declares it, which `direct`
+    // covers, and a fresh resolve gives the root no other edge to it. Nor a
+    // member's link back to the root itself, which npm records with an empty
+    // target.
     let file_targets = file_dependency_targets(&raw, &link_targets, &install_path_info);
     let already_added: BTreeSet<&str> = direct.iter().map(|d| d.name.as_str()).collect();
     let mut workspace_links: Vec<DirectDep> = Vec::new();
@@ -677,15 +733,19 @@ fn build_graph(
         if !raw_entry.link {
             continue;
         }
-        if raw_entry.resolved.as_ref().is_some_and(|target| {
-            target.is_empty()
-                || (members.is_some() || file_targets.contains(target)) && !is_member(target)
-        }) {
-            continue;
-        }
         let Some(rest) = install_path.strip_prefix("node_modules/") else {
             continue;
         };
+        if raw_entry.resolved.as_ref().is_some_and(|target| {
+            target.is_empty()
+                || if is_member(target) {
+                    !links_a_member(rest)
+                } else {
+                    members.is_some() || file_targets.contains(target)
+                }
+        }) {
+            continue;
+        }
         // Only consider top-level entries: `node_modules/<name>` or
         // `node_modules/@scope/<name>`. A nested `node_modules/`
         // segment means this is a non-hoisted nested link, not a
@@ -715,6 +775,10 @@ fn build_graph(
     direct.extend(workspace_links);
 
     graph.importers.insert(".".to_string(), direct);
+    if let Some(entry) = root.as_recorded {
+        let recorded = super::write::recorded_fields("", entry);
+        graph.recorded_projects.insert(".".to_string(), recorded);
+    }
 
     // Importers: npm records a linked directory twice. `node_modules/<name>`
     // is the link, and the target path (`web`, `packages/app`, `vendor/local`)
@@ -787,6 +851,10 @@ fn build_graph(
             }
         }
         graph.importers.insert(target.clone(), direct);
+        if let Some(entry) = package_entry.as_recorded.clone() {
+            let recorded = super::write::recorded_fields(target, entry);
+            graph.recorded_projects.insert(target.clone(), recorded);
+        }
     }
     Ok(graph)
 }
@@ -803,9 +871,13 @@ pub fn unlinked_members(path: &Path) -> Result<BTreeSet<UnlinkedMember>, Error> 
 /// The patterns of the workspace's members, from the lockfile's own copy of them
 /// where it has one.
 fn member_patterns(raw: &RawNpmLockfile, manifest: &aube_manifest::PackageJson) -> Vec<String> {
-    raw.packages
+    let recorded = raw
+        .packages
         .get("")
         .and_then(|root| root.workspaces.as_ref())
+        .and_then(|declared| aube_manifest::Workspaces::deserialize(declared).ok());
+    recorded
+        .as_ref()
         .or(manifest.workspaces.as_ref())
         .map(|workspaces| workspaces.patterns().to_vec())
         .unwrap_or_default()
@@ -816,7 +888,7 @@ fn member_patterns(raw: &RawNpmLockfile, manifest: &aube_manifest::PackageJson) 
 fn directory_name<'a>(path: &'a str, entry: Option<&'a RawNpmPackage>) -> &'a str {
     entry
         .and_then(|entry| entry.name.as_deref())
-        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+        .unwrap_or_else(|| super::folder_name(path))
 }
 
 /// Turn the entries of [`LockfileGraph::unlinked_members`] into the links npm has
@@ -932,7 +1004,7 @@ fn file_dependency_targets(
 }
 
 /// Whether a project-relative path from the lockfile lies inside the project.
-fn inside_project(path: &str) -> bool {
+pub(super) fn inside_project(path: &str) -> bool {
     !path.starts_with("../") && path != ".." && !Path::new(path).is_absolute()
 }
 
@@ -1272,6 +1344,76 @@ fn looks_outside_project_prefix(path: &str) -> bool {
         || path.starts_with('/')
         || path.starts_with("\\\\")
         || path.as_bytes().get(1) == Some(&b':')
+}
+
+/// Hang each package's bundle, as the lockfile records it, on the package
+/// ([`LockedPackage::bundled_packages`]). The entries are kept whole, so a
+/// lockfile that has some is parsed a second time, those alone as plain JSON.
+fn attach_bundles(
+    path: &Path,
+    content: &str,
+    raw: &RawNpmLockfile,
+    install_path_info: &BTreeMap<String, InstallPathInfo>,
+    graph: &mut LockfileGraph,
+) -> Result<(), Error> {
+    if !raw.packages.values().any(|entry| entry.in_bundle) || raw.lockfile_version.unwrap_or(1) < 2
+    {
+        return Ok(());
+    }
+    let unparsed: UnparsedEntries = serde_json::from_str(content)
+        .map_err(|err| Error::parse_json_err(path, content.to_string(), &err))?;
+    let mut packages = serde_json::Map::new();
+    for (key, entry) in unparsed.packages.0 {
+        let install_path = canonical_install_path(&key);
+        if raw.packages.get(install_path).is_some_and(|e| e.in_bundle) {
+            let entry = crate::parse_json(path, entry.get())?;
+            packages.insert(install_path.to_string(), entry);
+        }
+    }
+    for (bundler, records) in super::bundle::from_lockfile(&packages) {
+        if let Some(info) = install_path_info.get(&bundler)
+            && let Some(pkg) = graph.packages.get_mut(&info.dep_path)
+            && pkg.bundled_packages.is_empty()
+        {
+            pkg.bundled_packages = records;
+        }
+    }
+    Ok(())
+}
+
+/// An npm lockfile's entries as text, in the file's order.
+#[derive(serde::Deserialize)]
+struct UnparsedEntries<'a> {
+    #[serde(borrow, default)]
+    packages: Members<'a>,
+}
+
+#[derive(Default)]
+struct Members<'a>(Vec<(String, &'a serde_json::value::RawValue)>);
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Members<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Members<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of lockfile entries")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 /// Rewrite every `packages` key and every `link.resolved` target to its

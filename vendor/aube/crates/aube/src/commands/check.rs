@@ -16,7 +16,7 @@
 //! Exits with status 1 when at least one broken link is found, so it's
 //! CI-friendly as a post-install gate.
 
-use miette::IntoDiagnostic;
+use crate::diagnostic::IntoDiagnostic;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 

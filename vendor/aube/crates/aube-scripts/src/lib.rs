@@ -27,6 +27,7 @@ pub use content_sniff::{Suspicion, SuspicionKind, sniff_lifecycle};
 pub use default_trust::is_default_trusted;
 pub use policy::{
     AllowDecision, BuildPolicy, BuildPolicyError, normalize_source_key, pattern_matches,
+    split_name_and_versions,
 };
 
 use aube_manifest::PackageJson;

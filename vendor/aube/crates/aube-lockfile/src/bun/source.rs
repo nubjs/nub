@@ -191,7 +191,8 @@ pub(super) fn rebase_tarball(
             .then_some(ws_path),
         None => hoisted_tarball_member(key, path, workspaces),
     };
-    match member {
+    let name = scoped.map_or(key, |(_, name, _)| name);
+    match member.or_else(|| unnamed_tarball_member(name, path, workspaces, project_dir)) {
         Some(ws_path) => local.rebase(Path::new(ws_path), Path::new("")),
         None => local,
     }
@@ -221,6 +222,27 @@ fn hoisted_tarball_member<'a>(
     pick(&|ws| requires_tarball(ws, name, path))
         .or_else(|| pick(&|ws| peers_tarball(ws, name, path)))
         .filter(|ws_path| !ws_path.is_empty())
+}
+
+/// The member whose optional peer keeps an archive that no manifest names any more. Bun
+/// 1.3 reads the path from that member and Bun 1.5 from the root, so the archive decides.
+fn unnamed_tarball_member<'a>(
+    name: &str,
+    path: &Path,
+    workspaces: &'a BTreeMap<String, RawBunWorkspace>,
+    project_dir: &Path,
+) -> Option<&'a str> {
+    if project_dir.join(path).exists() {
+        return None;
+    }
+    let has_it = |ws_path: &str, ws: &RawBunWorkspace| {
+        let mut peers = ws.peers();
+        peers.any(|(peer, _, is_optional)| is_optional && peer == name)
+            && project_dir.join(ws_path).join(path).exists()
+    };
+    let mut members = workspaces.iter();
+    let member = members.find(|(ws_path, ws)| has_it(ws_path, ws));
+    member.map(|(ws_path, _)| ws_path.as_str())
 }
 
 fn requires_tarball(ws: &RawBunWorkspace, name: &str, path: &Path) -> bool {

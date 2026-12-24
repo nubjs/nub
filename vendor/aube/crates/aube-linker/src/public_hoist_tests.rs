@@ -43,20 +43,14 @@ fn negation_excludes_positive_match() {
     assert!(!l.public_hoist_matches("eslint-config-next"));
 }
 
+/// pnpm's matcher: the case counts, a bracket is itself, and ignores alone hoist
+/// everything else.
 #[test]
-fn case_insensitive() {
-    let l = linker_with(&["*ESLINT*"]);
-    assert!(l.public_hoist_matches("eslint"));
-    assert!(l.public_hoist_matches("ESLint"));
-}
-
-#[test]
-fn invalid_patterns_are_silently_dropped() {
-    // `[` opens an unclosed character class — glob::Pattern::new
-    // rejects it; the builder skips the pattern instead of
-    // failing install. The accompanying valid pattern still
-    // matches.
-    let l = linker_with(&["[unterminated", "react"]);
-    assert!(l.public_hoist_matches("react"));
+fn patterns_read_as_pnpm_reads_them() {
+    let l = linker_with(&["*ESLINT*", "[r]eact"]);
     assert!(!l.public_hoist_matches("eslint"));
+    assert!(!l.public_hoist_matches("react"));
+    let l = linker_with(&["!eslint-config-*"]);
+    assert!(l.public_hoist_matches("react"));
+    assert!(!l.public_hoist_matches("eslint-config-next"));
 }

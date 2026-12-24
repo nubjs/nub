@@ -8,12 +8,13 @@ mod spec;
 mod supply_chain;
 
 use super::install;
+use crate::diagnostic::IntoDiagnostic;
 use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
 use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 
 /// Options for embedders that need npm-style `install(dir, { add })`
 /// semantics without routing through clap or process-global cwd state.

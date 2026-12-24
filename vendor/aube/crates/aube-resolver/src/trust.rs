@@ -16,6 +16,8 @@
 //! `time` entries error when the picked version isn't excluded — same as
 //! pnpm.
 
+use crate::UndatedVersions;
+use crate::semver_util::{PublishTimes, tag_stand_in};
 use aube_registry::{Attestations, NpmUser, Packument, VersionMetadata, VersionTrustMetadata};
 use aube_util::path_glob::{Dots, PathGlob};
 use std::collections::BTreeMap;
@@ -66,6 +68,16 @@ pub enum TrustRules {
 }
 
 impl TrustRules {
+    /// The word that a machine remembers a version by which passes. Another pnpm may
+    /// refuse that version.
+    pub(crate) fn kept_as(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "built-in",
+            Self::Pnpm10 => "no-downgrade-10",
+            Self::Pnpm11 => "no-downgrade",
+        }
+    }
+
     fn evidence(
         self,
         approver: Option<&serde_json::Value>,
@@ -121,9 +133,10 @@ pub struct TrustCheck {
     pub exclude: TrustExcludeRules,
     /// Minutes after which a version is no longer checked.
     pub ignore_after: Option<u64>,
-    /// Refuse a version of a registry that keeps no publish times to compare by,
-    /// rather than let it pass.
-    pub needs_times: bool,
+    /// What becomes of a version that the registry doesn't date, which leaves nothing to
+    /// compare it by. The built-in check, which nobody asked for, takes every version of a
+    /// registry that keeps no publish times.
+    pub undated: UndatedVersions,
 }
 
 fn is_approver(v: &serde_json::Value) -> bool {
@@ -286,22 +299,9 @@ impl TrustCheck {
     /// times. pnpm 11 says so where a project has asked for the check.
     pub(crate) fn is_unanswered(&self, name: &str, version: &str, packument: &Packument) -> bool {
         self.rules == TrustRules::Pnpm11
-            && !self.needs_times
-            && !self.dates(&packument.time, packument.versions.keys())
+            && self.undated.pass()
+            && !(self.undated).dates(&packument.time, packument.versions.keys())
             && !self.exclude.excludes(name, version)
-    }
-
-    /// Whether the registry keeps publish times, by what a packument with these
-    /// `versions` says.
-    pub(crate) fn dates<'a>(
-        &self,
-        time: &BTreeMap<String, String>,
-        versions: impl IntoIterator<Item = &'a String>,
-    ) -> bool {
-        match self.rules {
-            TrustRules::Pnpm11 => aube_registry::dates_all_versions(time, versions),
-            TrustRules::BuiltIn | TrustRules::Pnpm10 => aube_registry::dates_versions(time),
-        }
     }
 
     /// `picked` is the evidence of the version, `None` without its manifest.
@@ -332,15 +332,21 @@ impl TrustCheck {
         // which only a project that asked for its policy can want; pnpm 11
         // skips the check too, unless `minimumReleaseAgeIgnoreMissingTime` is
         // off.
-        if !self.dates(time, all.clone().map(|(version, _)| version)) {
-            return if self.needs_times {
-                Err(missing())
-            } else {
+        let versions = all.clone().map(|(version, _)| version);
+        if !self.undated.dates(time, versions) {
+            return if self.rules == TrustRules::BuiltIn || self.undated.pass() {
                 Ok(())
+            } else {
+                Err(missing())
             };
         }
 
-        let picked_time = time.get(picked_version).ok_or_else(missing)?;
+        let Some(picked_time) = time.get(picked_version) else {
+            return match self.undated {
+                UndatedVersions::Passed => Ok(()),
+                UndatedVersions::Refused | UndatedVersions::ByPackage { .. } => Err(missing()),
+            };
+        };
         if let Some(minutes) = self.ignore_after
             && minutes > 0
             && let Some(cutoff) = cutoff_iso8601(minutes)
@@ -378,13 +384,10 @@ impl TrustCheck {
 /// version manually between two attested ones — the age gate walks down to the
 /// manual publish, the trust gate refuses it, and a fully-signed release
 /// sitting one version lower is never considered. This makes the two gates
-/// consistent. It is a deliberate divergence from pnpm's
-/// `failIfTrustDowngraded`, which throws: pnpm implements its own age gate as a
-/// packument FILTER (`filterPkgMetadataByPublishDate`) and its trust gate as a
-/// post-pick throw, so the same asymmetry is baked into upstream.
+/// consistent, for a dist-tag too. pnpm does the same from 11.28 on.
 ///
-/// Bounded at `rejected_version` in the pick's own direction — strictly lower
-/// for a highest-wins pick, strictly higher for `pick_lowest`. Unbounded, a
+/// A range is bounded at `rejected_version` in the pick's own direction — strictly
+/// lower for a highest-wins pick, strictly higher for `pick_lowest`. Unbounded, a
 /// re-pick could climb ABOVE `dist-tags.latest` and hand back a release the
 /// publisher has already moved the tag off, which is the same trap
 /// `pick_version` avoids for a tag that is too new.
@@ -406,34 +409,32 @@ pub(crate) fn repick_past_downgrade<'a>(
     pick_lowest: bool,
     cutoff: Option<&str>,
     exempt_cutoff: Option<&str>,
-    strict: bool,
+    undated: UndatedVersions,
     check: &TrustCheck,
     vulnerable_ranges: &std::collections::BTreeMap<String, Vec<String>>,
     is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
 ) -> Option<&'a VersionMetadata> {
-    // Mirror `pick_version`'s dist-tag handling. A bare tag is not a semver
-    // range, and a `latest` the gate refused widens to everything at or below
-    // the tag so the scan can reach the release under it, much as an age-gated
-    // tag stands for an older version there (#681). `latest` is the shape
-    // `dlx` and an unversioned `add` always take. Restricted to `latest`
-    // pointing at a STABLE release: every other tag resolves to exactly one
-    // version, which has no lower alternative by definition, and a channel
-    // pointer like `next` must not leak a stable release into a prerelease
-    // line.
-    let range = match aube_semver::parse_range(crate::semver_util::normalize_range(range_str)) {
-        Ok(range) => range,
-        Err(_) if range_str == "latest" => {
-            let latest = packument.dist_tags.get("latest")?;
-            if !node_semver::Version::parse(latest)
-                .ok()?
-                .pre_release
-                .is_empty()
-            {
-                return None;
-            }
-            aube_semver::parse_range(&format!("<={latest}")).ok()?
-        }
-        Err(_) => return None,
+    let times = PublishTimes::read(packument, undated);
+    let clears = |raw: &str, version: &node_semver::Version, meta: &VersionMetadata| {
+        let cutoff = match is_age_exempt(raw, Some(version)) {
+            true => exempt_cutoff,
+            false => cutoff,
+        };
+        times.clear(raw, cutoff) && check_no_downgrade(packument, raw, meta, check).is_ok()
+    };
+    let is_vulnerable = |raw: &str| {
+        crate::resolve::vulnerable::is_vulnerable(registry_name, raw, vulnerable_ranges)
+    };
+    let Ok(range) = aube_semver::parse_range(crate::semver_util::normalize_range(range_str)) else {
+        // A tag moves as it does past a version that is too new.
+        let tagged = packument.dist_tags.get(range_str)?;
+        let rule = aube_util::engine_context().tag_stand_in;
+        let stand_in = |admits: &dyn Fn(&str) -> bool| {
+            tag_stand_in(rule, packument, range_str, tagged, |raw, version| {
+                admits(raw) && clears(raw, version, &packument.versions[raw])
+            })
+        };
+        return stand_in(&|raw| !is_vulnerable(raw)).or_else(|| stand_in(&|_| true));
     };
     let rejected = node_semver::Version::parse(rejected_version).ok()?;
 
@@ -454,24 +455,13 @@ pub(crate) fn repick_past_downgrade<'a>(
         if !range.satisfies_node(&version) {
             continue;
         }
-        let effective = if is_age_exempt(ver_str, Some(&version)) {
-            exempt_cutoff
-        } else {
-            cutoff
+        if !clears(ver_str, &version, meta) {
+            continue;
+        }
+        let tier = match is_vulnerable(ver_str) {
+            true => &mut best_vulnerable,
+            false => &mut best,
         };
-        if !crate::semver_util::version_clears_cutoff(packument, ver_str, effective, strict) {
-            continue;
-        }
-        if check_no_downgrade(packument, ver_str, meta, check).is_err() {
-            continue;
-        }
-        let tier =
-            if crate::resolve::vulnerable::is_vulnerable(registry_name, ver_str, vulnerable_ranges)
-            {
-                &mut best_vulnerable
-            } else {
-                &mut best
-            };
         if crate::semver_util::outranks(&version, meta, tier.as_ref(), pick_lowest) {
             *tier = Some((version, meta));
         }
@@ -504,7 +494,7 @@ pub fn pick_past_downgrade<'a>(
         lowest,
         cutoff.as_deref(),
         None,
-        minimum_release_age.is_some_and(|limit| limit.strict),
+        minimum_release_age.map_or_else(UndatedVersions::default, |age| age.undated()),
         check,
         &BTreeMap::new(),
         |version, parsed| {
@@ -931,14 +921,17 @@ mod tests {
                 unpacked_size: None,
                 attestations: None,
             }),
-            os: vec![],
-            cpu: vec![],
-            libc: vec![],
-            engines: BTreeMap::new(),
-            license: None,
-            funding_url: None,
-            bin: BTreeMap::new(),
+            os: Default::default(),
+            cpu: Default::default(),
+            libc: Default::default(),
+            engines: Default::default(),
+            license: Default::default(),
+            funding: Default::default(),
+            npm_only: Default::default(),
+            bin: Default::default(),
+            bin_dir: None,
             has_install_script: false,
+            has_prepare_script: false,
             deprecated: None,
             approver: None,
             npm_user: None,
@@ -1059,7 +1052,10 @@ mod tests {
             for (rules, refused) in rules.into_iter().zip(refused) {
                 let check = TrustCheck {
                     rules,
-                    needs_times: rules == TrustRules::Pnpm10,
+                    undated: match rules {
+                        TrustRules::BuiltIn | TrustRules::Pnpm10 => UndatedVersions::Refused,
+                        TrustRules::Pnpm11 => UndatedVersions::ByPackage { pass: true },
+                    },
                     ..Default::default()
                 };
                 let judged =
@@ -1924,7 +1920,7 @@ mod tests {
             false,
             cutoff,
             None,
-            true,
+            UndatedVersions::Refused,
             &excluding(TrustExcludeRules::empty()),
             &std::collections::BTreeMap::new(),
             |_, _| false,
@@ -1994,28 +1990,46 @@ mod tests {
         }
     }
 
-    /// An unversioned request — `dlx`, a bare `add` — arrives as the literal
-    /// range `latest`, which is not semver. It widens to everything at or below
-    /// the tag. A channel tag names one version and stays un-widened.
+    /// A tag moves to an older version of its major, or to a prerelease below it. Only
+    /// `latest` moves on to a lower major.
     #[test]
-    fn repick_widens_a_refused_latest_but_not_another_tag() {
-        let mut p = packument(
-            "foo",
-            vec![
-                (
-                    "1.1.0",
-                    "2025-02-01T00:00:00.000Z",
-                    with_trusted_publisher(version("foo", "1.1.0")),
-                ),
-                ("1.2.0", "2025-03-01T00:00:00.000Z", version("foo", "1.2.0")),
-            ],
-        );
-        p.dist_tags
-            .insert("latest".to_string(), "1.2.0".to_string());
-        p.dist_tags.insert("next".to_string(), "1.2.0".to_string());
-        let picked = repick(&p, "latest", "1.2.0", None).expect("1.1.0 is under the tag");
-        assert_eq!(picked.version, "1.1.0");
-        assert!(repick(&p, "next", "1.2.0", None).is_none());
+    fn repick_moves_a_refused_tag() {
+        let release = |v: &str, day: u8, is_trusted: bool| {
+            let published = match is_trusted {
+                true => with_trusted_publisher(version("foo", v)),
+                false => version("foo", v),
+            };
+            (
+                v.to_string(),
+                format!("2025-01-{day:02}T00:00:00.000Z"),
+                published,
+            )
+        };
+        let releases = [
+            release("1.0.0", 1, true),
+            release("1.1.0", 2, true),
+            release("1.2.0", 3, false),
+            release("2.0.0-beta.1", 4, true),
+            release("2.0.0-beta.2", 5, false),
+            release("3.0.0", 6, false),
+        ];
+        let versions = releases
+            .iter()
+            .map(|(v, at, meta)| (&**v, &**at, meta.clone()));
+        let mut p = packument("foo", versions.collect());
+        for (tag, named, moved) in [
+            ("next", "1.2.0", Some("1.1.0")),
+            ("next", "2.0.0-beta.2", Some("2.0.0-beta.1")),
+            ("next", "3.0.0", None),
+            ("latest", "1.2.0", Some("1.1.0")),
+            ("latest", "2.0.0-beta.2", Some("2.0.0-beta.1")),
+            ("latest", "3.0.0", Some("1.1.0")),
+        ] {
+            p.dist_tags.insert(tag.to_string(), named.to_string());
+            let picked = repick(&p, tag, named, None);
+            let picked = picked.map(|meta| &*meta.version);
+            assert_eq!(picked, moved, "{tag} at {named}");
+        }
     }
 
     /// The gate is not weakened: when the range admits nothing that clears the
@@ -2080,7 +2094,7 @@ mod tests {
             true,
             None,
             None,
-            true,
+            UndatedVersions::Refused,
             &excluding(TrustExcludeRules::empty()),
             &std::collections::BTreeMap::new(),
             |_, _| false,

@@ -92,8 +92,8 @@ impl<'a> Projects<'a> {
             .filter_map(|(_, member)| member.name.as_deref())
             .collect();
         declared_dependencies(manifest, &IGNORED, precedence, |_| false)
-            .filter(move |(name, ..)| !members.contains(name.as_str()))
-            .map(|(name, spec, _)| (name, spec))
+            .filter(move |dep| !members.contains(dep.name.as_str()))
+            .map(|dep| (dep.name, dep.range))
     }
 }
 

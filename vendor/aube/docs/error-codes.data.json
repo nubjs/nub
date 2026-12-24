@@ -115,6 +115,12 @@
       "exit_code": 22
     },
     {
+      "name": "ERR_AUBE_SOURCE_NOT_ALLOWED",
+      "category": "Resolver",
+      "description": "In an npm project, `allow-git`, `allow-remote`, `allow-file`, or `allow-directory` keeps a dependency out. npm 12 sets the first two to `none`.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_TRUST_DOWNGRADE",
       "category": "Resolver",
       "description": "Picked version dropped trust evidence the prior version had (`trustPolicy=no-downgrade`).",
@@ -933,12 +939,6 @@
       "exit_code": null
     },
     {
-      "name": "WARN_AUBE_INVALID_PEER_PATTERN",
-      "category": "Settings / config validation",
-      "description": "A `peerDependencyRules` pattern was unparseable and skipped.",
-      "exit_code": null
-    },
-    {
       "name": "WARN_AUBE_INVALID_SAVE_PREFIX",
       "category": "Settings / config validation",
       "description": "`save-prefix` was something other than `^`, `~`, or empty. Falling back to `^`.",
@@ -983,7 +983,7 @@
     {
       "name": "WARN_AUBE_WORKSPACE_PACKAGE_MISSING_NAME",
       "category": "Update / prerelease",
-      "description": "A discovered workspace package had no `name` field, so update skipped local workspace version registration for it.",
+      "description": "A workspace package has no `name`: `update` can't match a dependency to it, and in a Bun project nothing is installed for it.",
       "exit_code": null
     },
     {
@@ -1248,6 +1248,12 @@
       "name": "WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED",
       "category": "Lockfile",
       "description": "The project pins pnpm 11 or later (`devEngines.packageManager`, or a v12+ `packageManager` field) but the pinned pnpm could not be resolved, so `pnpm-lock.yaml` does not record it in `packageManagerDependencies`. pnpm's `--frozen-lockfile` refuses such a lockfile; the next install retries.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED",
+      "category": "Lockfile",
+      "description": "A lockfile-only install could not fetch the packages that bundle dependencies, so the npm lockfile it wrote has no `inBundle` entries for what they bundle.",
       "exit_code": null
     },
     {

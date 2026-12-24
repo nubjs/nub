@@ -3,6 +3,35 @@ use aube_registry::{Dist, Packument, VersionMetadata};
 use aube_util::overrides::Above;
 use miette::Diagnostic;
 
+/// With the rule of Nub's own limit for undated versions.
+#[allow(clippy::too_many_arguments)]
+fn pick_version<'a>(
+    packument: &'a Packument,
+    range: &str,
+    locked: Option<&str>,
+    pick_lowest: bool,
+    cutoff: Option<&str>,
+    exempt_cutoff: Option<&str>,
+    strict: bool,
+    is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
+) -> PickResult<'a> {
+    let limit = MinimumReleaseAge {
+        strict,
+        ..Default::default()
+    };
+    semver_util::pick_version(
+        packument,
+        range,
+        locked.as_slice(),
+        pick_lowest,
+        cutoff,
+        exempt_cutoff,
+        strict,
+        limit.undated(),
+        is_age_exempt,
+    )
+}
+
 #[test]
 fn no_match_help_renders_context() {
     let err = Error::NoMatch(Box::new(NoMatchDetails {
@@ -133,7 +162,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
 
     // The undated builder shares the field and the same failure mode.
     let undated_pack = make_packument("real-pkg", &["1.0.0"], "1.0.0");
-    let u = build_release_age_missing_time(&task, &undated_pack);
+    let u = build_release_age_missing_time(&task, &undated_pack, UndatedVersions::Refused);
     assert_eq!(u.name, "foo");
     assert_eq!(
         u.registry_name, "real-pkg",
@@ -389,6 +418,7 @@ fn exclude_remedies_name_the_registry_identity_not_the_alias() {
         importer: ".".into(),
         ancestors: vec![],
         undated: vec!["1.2.3".into()],
+        by_setting: false,
     }));
     let help = undated.help().expect("help set").to_string();
     assert!(
@@ -404,14 +434,18 @@ fn exclude_remedies_name_the_registry_identity_not_the_alias() {
 /// likewise not offered — it installs the newest match with no age evidence.
 #[test]
 fn release_age_missing_time_names_the_registry_as_the_cause() {
-    let err = Error::ReleaseAgeMissingTime(Box::new(UndatedDetails {
-        name: "lodash".into(),
-        registry_name: "lodash".into(),
-        range: "^4".into(),
-        importer: ".".into(),
-        ancestors: vec![],
-        undated: vec!["4.17.21".into(), "4.17.20".into()],
-    }));
+    let refused = |by_setting| {
+        Error::ReleaseAgeMissingTime(Box::new(UndatedDetails {
+            name: "lodash".into(),
+            registry_name: "lodash".into(),
+            range: "^4".into(),
+            importer: ".".into(),
+            ancestors: vec![],
+            undated: vec!["4.17.21".into(), "4.17.20".into()],
+            by_setting,
+        }))
+    };
+    let err = refused(false);
     assert_eq!(
         err.code().expect("code set").to_string(),
         "ERR_AUBE_RELEASE_AGE_MISSING_TIME",
@@ -431,9 +465,12 @@ fn release_age_missing_time_names_the_registry_as_the_cause() {
         !help.contains("minimumReleaseAgeStrict"),
         "loosening strictness picks an undated version, so it is not a remedy: {help}"
     );
-    assert!(help.contains("undated matching versions: 4.17.21, 4.17.20"));
+    assert!(help.contains("undated versions: 4.17.21, 4.17.20"));
     assert!(help.contains("`lodash` to `minimumReleaseAgeExclude`"));
     assert!(help.contains("minimumReleaseAge=0"));
+    let setting = "minimumReleaseAgeIgnoreMissingTime";
+    assert!(!help.contains(setting));
+    assert!(refused(true).help().unwrap().to_string().contains(setting));
 }
 
 /// The mixed case stays an ordinary age gate: a populated `time` map with a
@@ -470,8 +507,20 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         ["4.17.20"]
     );
     assert_eq!(
-        build_release_age_missing_time(&task, &packument).undated,
+        build_release_age_missing_time(&task, &packument, UndatedVersions::Refused).undated,
         ["4.17.21"]
+    );
+
+    // By pnpm 11's rule an undated version refuses the ones the range admits, too.
+    let task = ResolveTask {
+        range: "4.17.20".into(),
+        ..task
+    };
+    let rule = UndatedVersions::ByPackage { pass: false };
+    let refused = build_release_age_missing_time(&task, &packument, rule);
+    assert_eq!(
+        (refused.undated, refused.by_setting),
+        (vec!["4.17.21".to_string()], true)
     );
 }
 
@@ -542,8 +591,8 @@ fn exotic_subdep_help_shows_chain_and_fix() {
     }));
     let help = err.help().expect("help set").to_string();
     assert!(help.contains("chain: some-pkg@1.0.0 > xlsx"));
-    assert!(help.contains("pin `xlsx`"));
-    assert!(help.contains("blockExoticSubdeps=false"));
+    assert!(help.contains("an override for `xlsx`"));
+    assert!(help.contains("config set blockExoticSubdeps false`"));
 }
 
 #[test]
@@ -928,14 +977,17 @@ pub(crate) fn make_version(name: &str, version: &str) -> VersionMetadata {
             unpacked_size: None,
             attestations: None,
         }),
-        os: vec![],
-        cpu: vec![],
-        libc: vec![],
-        engines: BTreeMap::new(),
-        license: None,
-        funding_url: None,
-        bin: BTreeMap::new(),
+        os: Default::default(),
+        cpu: Default::default(),
+        libc: Default::default(),
+        engines: Default::default(),
+        license: Default::default(),
+        funding: Default::default(),
+        npm_only: Default::default(),
+        bin: Default::default(),
+        bin_dir: None,
         has_install_script: false,
+        has_prepare_script: false,
         deprecated: None,
         approver: None,
         npm_user: None,
@@ -2757,7 +2809,7 @@ async fn minimum_release_age_compacts_exact_optional_platform_history() {
     } else {
         "darwin"
     };
-    exact.os = vec![unsupported_os.to_string()];
+    exact.os = vec![unsupported_os.to_string()].into();
     packument.versions.insert("1.0.0".to_string(), exact);
     let full_body = serde_json::to_vec(&packument).unwrap();
 
@@ -3263,6 +3315,463 @@ async fn trust_policy_disables_minimum_release_age_short_circuit() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// npm's lockfile records `license` and the `NpmOnly` keys, which only the
+/// full packument carries. A resolve with no use for `time:` reads the
+/// abbreviated document unless [`Resolver::with_full_metadata`] asks for
+/// the full one, as npm does. The full document has the lifecycle scripts
+/// rather than the abbreviated one's `hasInstallScript` (`esbuild@0.25.12`),
+/// and the flag survives either way.
+#[tokio::test]
+async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut corgi = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    corgi["versions"]["1.0.0"]["hasInstallScript"] = serde_json::json!(true);
+    let corgi_body = serde_json::to_vec(&corgi).unwrap();
+    let mut full = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    let version = full["versions"]["1.0.0"].as_object_mut().unwrap();
+    version.remove("hasInstallScript");
+    let license = serde_json::json!([{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"]);
+    version.insert("license".into(), license.clone());
+    for key in aube_registry::NpmOnly::KEYS {
+        version.insert(key.into(), serde_json::json!([key]));
+    }
+    version.insert(
+        "scripts".into(),
+        serde_json::json!({"postinstall": "node install.js"}),
+    );
+    let full_body = serde_json::to_vec(&full).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let corgi_body = corgi_body.clone();
+            let full_body = full_body.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let body = if request.contains("application/vnd.npm.install-v1+json") {
+                    corgi_body
+                } else {
+                    full_body
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            });
+        }
+    });
+
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert("foo".to_string(), "1.0.0".to_string());
+    let mut metadata = Vec::new();
+    for full_metadata in [false, true] {
+        let base = std::env::temp_dir().join(format!(
+            "aube-resolver-full-metadata-{full_metadata}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
+        let mut resolver = Resolver::new(client)
+            .with_packument_cache(base.join("packuments"))
+            .with_packument_full_cache(base.join("packuments-full"))
+            .with_dependency_policy(crate::DependencyPolicy {
+                trust_check: None,
+                ..crate::DependencyPolicy::default()
+            })
+            .with_full_metadata(full_metadata);
+        let graph = resolver
+            .resolve(&manifest, None)
+            .await
+            .expect("clean resolve");
+        let foo = graph.packages.values().find(|pkg| pkg.name == "foo");
+        let foo = foo.expect("foo resolved");
+        let npm_only: Vec<_> = aube_registry::NpmOnly::KEYS
+            .iter()
+            .map(|key| foo.npm_only.get(key).cloned())
+            .collect();
+        metadata.push((
+            foo.license.declared().cloned(),
+            npm_only,
+            foo.has_install_script,
+        ));
+        let _ = std::fs::remove_dir_all(base);
+    }
+    server.abort();
+    let declared = aube_registry::NpmOnly::KEYS
+        .iter()
+        .map(|key| Some(serde_json::json!([key])))
+        .collect();
+    assert_eq!(
+        metadata,
+        [
+            (None, vec![None; aube_registry::NpmOnly::KEYS.len()], true),
+            (Some(license), declared, true)
+        ],
+        "(license, NpmOnly keys, hasInstallScript) from the abbreviated, then the full packument"
+    );
+}
+
+/// A registry serving `foo@1.0.0` as an abbreviated document (no license, no
+/// `time`) or a full one (`license: MIT`, `time`), with an ETag, answering a
+/// conditional request with 304, and every request with `status` while that
+/// is non-zero. Counts requests.
+async fn serve_both_packument_documents(
+    status: Arc<std::sync::atomic::AtomicU16>,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let corgi_body = serde_json::to_vec(&make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    let mut full = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    full["versions"]["1.0.0"]["license"] = serde_json::json!("MIT");
+    full["time"] = serde_json::json!({"1.0.0": "2020-01-01T00:00:00.000Z"});
+    let full_body = serde_json::to_vec(&full).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let corgi_body = corgi_body.clone();
+                let full_body = full_body.clone();
+                let status = status.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if status != 0 {
+                        let head = format!(
+                            "HTTP/1.1 {status} Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        );
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    if request.contains("if-none-match") {
+                        let head = "HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    let body = if request.contains("application/vnd.npm.install-v1+json") {
+                        corgi_body
+                    } else {
+                        full_body
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"v1\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                });
+            }
+        })
+    };
+    (registry, requests, server)
+}
+
+/// What a resolve reads from `foo`'s packument.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PackumentRead {
+    Abbreviated,
+    /// npm's lockfile records `license`.
+    License,
+    /// `trustPolicy=no-downgrade` reads `time`.
+    Time,
+}
+
+/// The license `foo` resolves with against `registry`, caching under
+/// `cache`, or the resolve's error. The client makes one attempt per request,
+/// so a registry out of reach fails at once rather than after the backoff.
+async fn resolve_foo_license(
+    registry: &str,
+    cache: &std::path::Path,
+    read: PackumentRead,
+    mode: aube_registry::NetworkMode,
+) -> Result<Option<String>, String> {
+    use aube_registry::config::{FetchPolicy, NpmConfig, normalize_registry_url_pub};
+    let client = Arc::new(
+        aube_registry::client::RegistryClient::from_config_with_policy(
+            NpmConfig {
+                registry: normalize_registry_url_pub(registry),
+                ..Default::default()
+            },
+            FetchPolicy {
+                retries: 0,
+                ..Default::default()
+            },
+        )
+        .with_network_mode(mode),
+    );
+    let trust_check = (read == PackumentRead::Time).then(crate::TrustCheck::default);
+    let mut resolver = Resolver::new(client)
+        .with_packument_cache(cache.join("packuments"))
+        .with_packument_full_cache(cache.join("packuments-full"))
+        .with_dependency_policy(crate::DependencyPolicy {
+            trust_check,
+            ..crate::DependencyPolicy::default()
+        })
+        .with_full_metadata(read == PackumentRead::License);
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert("foo".to_string(), "1.0.0".to_string());
+    match resolver.resolve(&manifest, None).await {
+        Ok(graph) => Ok(graph.packages["foo@1.0.0"]
+            .license
+            .summary()
+            .map(str::to_string)),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// A cache-trusting mode answers a packument miss with the other cache
+/// tier's document where that one carries what the resolve reads: the full
+/// document for an abbreviated read under `--prefer-offline` and
+/// `--offline`; the abbreviated one for npm's `license` read only under
+/// `--offline`, leaving the license unknown; nothing for a read of `time`.
+#[tokio::test]
+async fn a_packument_miss_reads_the_other_cache_tier_only_where_it_suffices() {
+    use PackumentRead::{Abbreviated, License, Time};
+    use aube_registry::NetworkMode::{Offline, Online, PreferOffline};
+    use std::sync::atomic::Ordering;
+
+    let (registry, requests, server) = serve_both_packument_documents(Default::default()).await;
+    let resolve = |cache: &tempfile::TempDir, read, mode| {
+        let (registry, cache) = (registry.clone(), cache.path().to_path_buf());
+        async move { resolve_foo_license(&registry, &cache, read, mode).await }
+    };
+
+    let abbreviated_only = tempfile::tempdir().unwrap();
+    let full_only = tempfile::tempdir().unwrap();
+    assert_eq!(
+        resolve(&abbreviated_only, Abbreviated, Online).await,
+        Ok(None)
+    );
+    assert_eq!(
+        resolve(&full_only, License, Online).await,
+        Ok(Some("MIT".to_string()))
+    );
+    let online_requests = requests.load(Ordering::SeqCst);
+
+    let mut answers = Vec::new();
+    for (cache, read, mode) in [
+        (&abbreviated_only, License, Offline),
+        (&full_only, Abbreviated, Offline),
+        (&full_only, Abbreviated, PreferOffline),
+    ] {
+        answers.push((read, mode, resolve(cache, read, mode).await));
+    }
+    assert_eq!(
+        answers,
+        [
+            (License, Offline, Ok(None)),
+            (Abbreviated, Offline, Ok(Some("MIT".to_string()))),
+            (Abbreviated, PreferOffline, Ok(Some("MIT".to_string()))),
+        ],
+        "(read, mode, license) answered by the other tier"
+    );
+    let time = resolve(&abbreviated_only, Time, Offline).await;
+    assert!(
+        time.as_ref().is_err_and(|err| err.contains("offline")),
+        "an offline resolve that needs `time` must not read the abbreviated document: {time:?}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        online_requests,
+        "the cache-trusting resolves asked the registry"
+    );
+    // `--prefer-offline` asks the registry for the license rather than
+    // leaving it unknown.
+    assert_eq!(
+        resolve(&abbreviated_only, License, PreferOffline).await,
+        Ok(Some("MIT".to_string()))
+    );
+    server.abort();
+}
+
+/// A request that gets no answer at all leaves the cache to answer as
+/// `--offline` does: npm's `license` read takes the abbreviated document and
+/// leaves the license unknown, an abbreviated read takes the full one, and a
+/// read of `time` takes neither. A registry that answers, with a 500 too, is
+/// not out of reach.
+#[tokio::test]
+async fn an_unreachable_registry_leaves_the_other_cache_tier_to_answer() {
+    use PackumentRead::{Abbreviated, License, Time};
+    use aube_registry::NetworkMode::{Online, PreferOffline};
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    let status = Arc::new(AtomicU16::new(0));
+    let (registry, _, server) = serve_both_packument_documents(status.clone()).await;
+    let resolve = |cache: &tempfile::TempDir, read, mode| {
+        let (registry, cache) = (registry.clone(), cache.path().to_path_buf());
+        async move { resolve_foo_license(&registry, &cache, read, mode).await }
+    };
+    let abbreviated_only = tempfile::tempdir().unwrap();
+    let full_only = tempfile::tempdir().unwrap();
+    assert_eq!(
+        resolve(&abbreviated_only, Abbreviated, Online).await,
+        Ok(None)
+    );
+    assert_eq!(
+        resolve(&full_only, License, Online).await,
+        Ok(Some("MIT".to_string()))
+    );
+
+    status.store(500, Ordering::SeqCst);
+    let answered = resolve(&abbreviated_only, License, PreferOffline).await;
+    assert!(
+        answered.as_ref().is_err_and(|err| err.contains("500")),
+        "a registry that answers 500 is not out of reach: {answered:?}"
+    );
+
+    server.abort();
+    let _ = server.await;
+    let mut answers = Vec::new();
+    for (cache, read, mode) in [
+        (&abbreviated_only, License, PreferOffline),
+        (&abbreviated_only, License, Online),
+        (&full_only, Abbreviated, Online),
+    ] {
+        answers.push((read, mode, resolve(cache, read, mode).await));
+    }
+    assert_eq!(
+        answers,
+        [
+            (License, PreferOffline, Ok(None)),
+            (License, Online, Ok(None)),
+            (Abbreviated, Online, Ok(Some("MIT".to_string()))),
+        ],
+        "(read, mode, license) with nothing listening on the registry's port"
+    );
+    let time = resolve(&abbreviated_only, Time, Online).await;
+    assert!(
+        time.is_err(),
+        "a resolve that needs `time` must not read the abbreviated document: {time:?}"
+    );
+}
+
+/// An abbreviated-tier entry an older Nub wrote holds that version's parse.
+/// `--offline` reads it only when nothing current is cached, and every other
+/// mode refetches it in full rather than revalidating it.
+#[tokio::test]
+async fn an_entry_an_older_parse_wrote_answers_only_offline_and_last() {
+    use PackumentRead::{Abbreviated, License, Time};
+    use aube_registry::NetworkMode::{Offline, Online, PreferOffline};
+    use std::sync::atomic::Ordering;
+
+    let (registry, requests, server) = serve_both_packument_documents(Default::default()).await;
+    let resolve = |cache: &tempfile::TempDir, read, mode| {
+        let (registry, cache) = (registry.clone(), cache.path().to_path_buf());
+        async move { resolve_foo_license(&registry, &cache, read, mode).await }
+    };
+    // The one abbreviated-tier entry under `cache`, as JSON.
+    let entry = |cache: &tempfile::TempDir| {
+        let mut dirs = vec![cache.path().join("packuments")];
+        while let Some(dir) = dirs.pop() {
+            for item in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = item.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "json") {
+                    return path;
+                }
+            }
+        }
+        panic!("no abbreviated-tier entry cached");
+    };
+    let format = |cache: &tempfile::TempDir| {
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry(cache)).unwrap()).unwrap();
+        json.get("format").cloned()
+    };
+    let write_as_an_older_parse = |cache: &tempfile::TempDir| {
+        let path = entry(cache);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("format");
+        std::fs::write(&path, json.to_string()).unwrap();
+    };
+
+    let older_only = tempfile::tempdir().unwrap();
+    let older_and_full = tempfile::tempdir().unwrap();
+    for cache in [&older_only, &older_and_full] {
+        assert_eq!(resolve(cache, Abbreviated, Online).await, Ok(None));
+        write_as_an_older_parse(cache);
+    }
+    assert_eq!(
+        resolve(&older_and_full, License, Online).await,
+        Ok(Some("MIT".to_string()))
+    );
+    let online_requests = requests.load(Ordering::SeqCst);
+
+    let mut answers = Vec::new();
+    for (cache, read, mode) in [
+        (&older_and_full, Abbreviated, Offline),
+        (&older_only, Abbreviated, Offline),
+        (&older_only, License, Offline),
+    ] {
+        answers.push((read, mode, resolve(cache, read, mode).await));
+    }
+    assert_eq!(
+        answers,
+        [
+            (Abbreviated, Offline, Ok(Some("MIT".to_string()))),
+            (Abbreviated, Offline, Ok(None)),
+            (License, Offline, Ok(None)),
+        ],
+        "(read, mode, license): the full tier answers ahead of the older entry, which answers last"
+    );
+    let time = resolve(&older_only, Time, Offline).await;
+    assert!(
+        time.as_ref().is_err_and(|err| err.contains("offline")),
+        "an offline resolve that needs `time` must not read the older entry: {time:?}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        online_requests,
+        "the offline resolves asked the registry"
+    );
+
+    // The registry answers a conditional request with 304, which would keep
+    // the older parse.
+    for (cache, mode) in [(&older_only, PreferOffline), (&older_and_full, Online)] {
+        let before = requests.load(Ordering::SeqCst);
+        assert_eq!(resolve(cache, Abbreviated, mode).await, Ok(None));
+        assert_eq!(
+            (requests.load(Ordering::SeqCst) - before, format(cache)),
+            (
+                1,
+                Some(serde_json::json!(
+                    aube_registry::client::PACKUMENT_CACHE_FORMAT
+                ))
+            ),
+            "{mode:?}: (requests, rewritten entry's format)"
+        );
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     use aube_registry::Attestations;
@@ -3712,6 +4221,67 @@ fn pick_version_lenient_mode_keeps_undated_versions_eligible() {
     assert_eq!(picked.unwrap().version, "1.1.0");
 }
 
+/// Measured with pnpm 10.34, 11.29 and 12.30, npm 11.20 and 12.2, and Bun 1.4.
+#[test]
+fn each_package_manager_has_its_own_rule_for_an_undated_version() {
+    use UndatedVersions::{ByPackage, Passed, Refused};
+    const OLD: &str = "2019-01-01T00:00:00.000Z";
+    const YOUNG: &str = "2999-01-01T00:00:00.000Z";
+    let times = [("1.0.0", OLD), ("1.1.0", OLD), ("1.2.0", YOUNG)];
+    for (undated, expected) in [
+        // pnpm 10, and Nub's own limit.
+        (Refused, ["1.1.0", "unknown", "1.1.0", "1.1.0"]),
+        // npm and Bun.
+        (Passed, ["1.1.0", "1.2.0", "1.2.0", "1.1.0"]),
+        // pnpm 11 and 12, and with `minimumReleaseAgeIgnoreMissingTime: false`.
+        (
+            ByPackage { pass: true },
+            ["1.1.0", "1.2.0", "1.2.0", "1.2.0"],
+        ),
+        (
+            ByPackage { pass: false },
+            ["1.1.0", "unknown", "unknown", "unknown"],
+        ),
+    ] {
+        let without = [
+            &[][..],
+            &["1.0.0", "1.1.0", "1.2.0"],
+            &["1.2.0"],
+            &["1.0.0"],
+        ];
+        for (left_out, expected) in without.into_iter().zip(expected) {
+            for strict in [true, false] {
+                let mut packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0"], "1.2.0");
+                let dated = times.iter().filter(|(it, _)| !left_out.contains(it));
+                packument.time =
+                    (dated.map(|(it, time)| (it.to_string(), time.to_string()))).collect();
+                let limit = MinimumReleaseAge {
+                    limit: AgeLimit::Minutes(24 * 60),
+                    strict,
+                    undated,
+                    ..Default::default()
+                };
+                let pick =
+                    pick_direct_version(&packument, "foo", "^1.0.0", Some(&limit), None, false);
+                let picked = match &pick {
+                    PickResult::Found(meta) => &meta.version,
+                    PickResult::AgeGated(AgeGateCause::Undeterminable) => "unknown",
+                    other => panic!("{other:?}"),
+                };
+                // A lenient limit of Nub's or pnpm 10's takes them as npm does.
+                let expected = match (undated, left_out) {
+                    (Refused, [_, ..]) if !strict && left_out != ["1.0.0"] => "1.2.0",
+                    _ => expected,
+                };
+                assert_eq!(
+                    picked, expected,
+                    "{undated:?} without {left_out:?}, {strict}"
+                );
+            }
+        }
+    }
+}
+
 /// npm's full `time` map always carries `created`/`modified` bookkeeping keys
 /// beside the version keys. A mirror that serves ONLY those must still read as
 /// "no per-version times" and take the `modified` path, not as a fully-holed
@@ -4150,7 +4720,8 @@ fn apply_peer_contexts_per_range_satisfaction() {
         ..Default::default()
     };
     let hoisted = [(".".to_string(), BTreeSet::from(["react".to_string()]))];
-    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), &PeerContextOptions::default());
+    let options = PeerContextOptions::default();
+    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), &options, None);
 
     // consumer17 should be suffixed with react@17 (satisfies ^17).
     assert!(
@@ -5611,6 +6182,78 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
     }
 }
 
+// A repair's peers resolve like the package's own, as pnpm records them, and the
+// package keeps the peers its manifest declares for the lockfiles that copy it:
+// `debug@2.6.9` publishes none, and the compatibility database gives it
+// `supports-color`.
+#[tokio::test]
+async fn a_repaired_package_keeps_the_peers_its_manifest_declares() {
+    let optional = aube_registry::PeerDepMeta { optional: true };
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
+        package_extensions: vec![crate::PackageExtension {
+            selector: "debug@<4.2.0".to_string(),
+            peer_dependencies_meta: [("supports-color".to_string(), optional.clone())].into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut debug = make_packument("debug", &["2.6.9", "4.3.7"], "4.3.7");
+    debug
+        .versions
+        .get_mut("4.3.7")
+        .unwrap()
+        .peer_dependencies_meta
+        .insert("supports-color".to_string(), optional);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("debug"), debug);
+    let mut newer = make_packument("newer", &["1.0.0"], "1.0.0");
+    newer
+        .versions
+        .get_mut("1.0.0")
+        .unwrap()
+        .dependencies
+        .insert("debug".to_string(), "4.3.7".to_string());
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("newer"), newer);
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .extend([("debug", "2.6.9"), ("newer", "1.0.0")].map(|(n, v)| (n.into(), v.into())));
+
+    let graph = resolver.resolve(&manifest, None).await.expect("resolve");
+
+    let names = |peers: &BTreeMap<String, aube_lockfile::PeerDepMeta>| -> Vec<String> {
+        peers.keys().cloned().collect()
+    };
+    let old = &graph.packages["debug@2.6.9"];
+    assert_eq!(
+        names(&old.peer_dependencies_meta),
+        ["supports-color"],
+        "the repair applies"
+    );
+    assert!(
+        old.manifest_peer_dependencies_meta().is_empty()
+            && old.manifest_peer_dependencies().next().is_none(),
+        "debug@2.6.9's manifest declares no peers: {:?}",
+        old.manifest_peers
+    );
+    let new = &graph.packages["debug@4.3.7"];
+    assert_eq!(
+        names(new.manifest_peer_dependencies_meta()),
+        ["supports-color"]
+    );
+    assert!(
+        new.manifest_peer_dependencies().next().is_none(),
+        "a peer named only in peerDependenciesMeta is not declared: {:?}",
+        new.manifest_peers
+    );
+}
+
 // `workspace:*` and a registry package that happens to depend on the member's
 // exact version name one key. The importer and its peer consumer have to stay on
 // the member, and only the registry package's own dependency on the registry copy.
@@ -6059,6 +6702,8 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         ignored_optional_dependencies: BTreeSet::new(),
         times: BTreeMap::new(),
         skipped_optional_dependencies: BTreeMap::new(),
+        recorded_projects: BTreeMap::new(),
+        npm_tree: BTreeMap::new(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
         bun_lockfile_version: None,
@@ -6140,6 +6785,8 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         ignored_optional_dependencies: BTreeSet::new(),
         times: BTreeMap::new(),
         skipped_optional_dependencies: BTreeMap::new(),
+        recorded_projects: BTreeMap::new(),
+        npm_tree: BTreeMap::new(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
         bun_lockfile_version: None,
@@ -7651,7 +8298,7 @@ async fn skipped_optional_override_keeps_raw_manifest_specifier() {
     } else {
         "darwin"
     };
-    optional.versions.get_mut("7.0.0").unwrap().os = vec![unsupported_os.to_string()];
+    optional.versions.get_mut("7.0.0").unwrap().os = vec![unsupported_os.to_string()].into();
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
@@ -8470,6 +9117,7 @@ fn mra(minutes: u64, strict: bool, exclude: &[&str]) -> MinimumReleaseAge {
         limit: AgeLimit::Minutes(minutes),
         exclude,
         strict,
+        undated: UndatedVersions::Refused,
     }
 }
 
@@ -8556,6 +9204,30 @@ fn pick_gated<'a>(packument: &'a Packument, range: &str, strict: bool) -> PickRe
         strict,
         |_, _| false,
     )
+}
+
+/// As in pnpm, both where the limit leaves something and as its last resort.
+#[test]
+fn a_preferred_version_comes_before_any_other() {
+    let pick = |old: &[&str], fresh: &[&str], preferred: &[&str]| {
+        let packument = make_timed_packument("foo", old, fresh, "1.2.0");
+        let cutoff = Some(GATE_CUTOFF);
+        let rule = UndatedVersions::Refused;
+        let exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        semver_util::pick_version(
+            &packument, "^1.0.0", preferred, false, cutoff, None, false, rule, exempt,
+        )
+        .unwrap()
+        .version
+        .clone()
+    };
+    let (old, fresh) = (&["1.0.0", "1.1.0"], &["1.2.0"]);
+    assert_eq!(pick(old, fresh, &[]), "1.1.0");
+    assert_eq!(pick(old, fresh, &["1.2.0"]), "1.1.0");
+    assert_eq!(pick(old, fresh, &["1.2.0", "1.0.0"]), "1.0.0");
+    let fresh = &["1.0.0", "1.1.0", "1.2.0"];
+    assert_eq!(pick(&[], fresh, &[]), "1.0.0");
+    assert_eq!(pick(&[], fresh, &["2.0.0", "1.1.0"]), "1.1.0");
 }
 
 /// The reported case (#681): `nubx <tool>` synthesizes a `latest` range, and a
@@ -10805,7 +11477,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // seed picked 4.16.6.
     let seed = make_packument("lodash", &["3.10.1", "4.16.6", "4.17.21"], "4.17.21");
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("<4.17.21", "4.16.6"));
     assert!(refetch("4.10.0 - 4.17.20", "4.16.6"));
@@ -10821,7 +11493,13 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // between them may be dropped.
     let seed = make_packument("foo", &["1.2.0", "1.2.5"], "1.2.0");
     let refetch = |range: &str, picked: &str, lowest: bool, locked: Option<&str>| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, lowest, locked)
+        crate::semver_util::sparse_pick_needs_refetch(
+            &seed,
+            picked,
+            range,
+            lowest,
+            locked.as_slice(),
+        )
     };
     assert!(refetch("<1.2.5", "1.2.0", false, None));
     // The floor of a range, and a locked version the seed lacks, are
@@ -10837,7 +11515,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     let mut seed = make_packument("baz", &["1.0.1"], "1.0.1");
     seed.versions.get_mut("1.0.1").unwrap().deprecated = Some("use 2.x".to_string());
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("^1.0.0", "1.0.1"));
     assert!(!refetch("1.0.1", "1.0.1"));
@@ -10852,7 +11530,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
         "7.21.8",
     );
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(!refetch("^7.21.0", "7.21.8"));
     assert!(!refetch("=7.21.4-esm.4", "7.21.4-esm.4"));
@@ -10864,7 +11542,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // dropped, so it refetches.
     let seed = make_packument("qux", &["1.0.0", "1.1.2-beta.3"], "1.0.0");
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("1.0.0 || 1.1.1-beta.2", "1.0.0"));
 }
@@ -11183,6 +11861,10 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
             r#"{"dependencies":{"a":"file:./other"},"devDependencies":{"a":"file:./packages/a"}}"#,
             vec![a(Some("file:./other"))],
         ),
+        (
+            r#"{"dependencies":{"a":"file:./other"},"optionalDependencies":{"a":"file:./packages/a"}}"#,
+            vec![a(Some("file:./packages/a"))],
+        ),
         (r#"{"devDependencies":{"a":"*"}}"#, vec![a(Some("*"))]),
         (
             r#"{"dependencies":{"a":"^2.0.0"}}"#,
@@ -11259,5 +11941,400 @@ fn a_peers_range_is_what_follows_its_scheme() {
         ("next", "*"),
     ] {
         assert_eq!(crate::peer_version_range(declared), range, "{declared}");
+    }
+}
+
+// A resolve that reuses entries from such a lockfile makes the repairs too: the
+// peer the compatibility database gives `redux-thunk@2.3.0` binds to the `redux`
+// the graph holds, and the package keeps the manifest's peers for the writers.
+#[tokio::test]
+async fn a_resolve_reusing_a_lockfile_without_the_repairs_makes_them() {
+    let node = |name: &str, version: &str| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let existing = LockfileGraph {
+        packages: [node("redux-thunk", "2.3.0"), node("redux", "4.2.1")]
+            .into_iter()
+            .map(|pkg| (pkg.dep_path.clone(), pkg))
+            .collect(),
+        ..Default::default()
+    };
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
+        package_extensions: vec![crate::PackageExtension {
+            selector: "redux-thunk@<=2.3.0".to_string(),
+            peer_dependencies: [("redux".to_string(), "^4.0.0".to_string())].into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.extend([
+        ("redux-thunk".to_string(), "2.3.0".to_string()),
+        ("redux".to_string(), "4.2.1".to_string()),
+    ]);
+
+    let graph = resolver
+        .resolve(&manifest, Some(&existing))
+        .await
+        .expect("every package comes from the lockfile");
+
+    let thunk = graph
+        .packages
+        .values()
+        .find(|pkg| pkg.name == "redux-thunk")
+        .unwrap_or_else(|| panic!("no redux-thunk: {:?}", graph.packages.keys()));
+    assert_eq!(
+        thunk.dependencies.get("redux").map(String::as_str),
+        Some("4.2.1"),
+        "the repaired peer binds: {thunk:?}"
+    );
+    assert_eq!(
+        thunk.manifest_peer_dependencies().count(),
+        0,
+        "the manifest's peers stay as the lockfile recorded them: {thunk:?}"
+    );
+}
+
+// The copy a resolve auto-installed for a required peer only a repair names,
+// which npm's and bun's lockfiles record with no edge to it: `reactcss`,
+// reached through `wrapper`, gets `react`, and `@parcel/transformer-js` gets
+// `@parcel/core`.
+fn lockfile_with_repaired_peer_copies() -> (LockfileGraph, Vec<crate::PackageExtension>) {
+    let node = |name: &str, version: &str, deps: &[(&str, &str)]| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        dependencies: deps
+            .iter()
+            .map(|(dep, version)| (dep.to_string(), version.to_string()))
+            .collect(),
+        declared_dependencies: deps
+            .iter()
+            .map(|(dep, version)| (dep.to_string(), version.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let mut graph = LockfileGraph::default();
+    for pkg in [
+        node("wrapper", "1.0.0", &[("reactcss", "1.2.3")]),
+        node("reactcss", "1.2.3", &[]),
+        node("react", "19.0.0", &[]),
+        node("@parcel/transformer-js", "2.4.0", &[]),
+        node("@parcel/core", "2.4.0", &[]),
+    ] {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    graph.importers.insert(
+        ".".to_string(),
+        [("wrapper", "1.0.0"), ("@parcel/transformer-js", "2.4.0")]
+            .map(|(name, version)| DirectDep {
+                name: name.to_string(),
+                dep_path: format!("{name}@{version}"),
+                dep_type: DepType::Production,
+                specifier: Some(version.to_string()),
+            })
+            .into(),
+    );
+    let extension = |selector: &str, peer: &str| crate::PackageExtension {
+        selector: selector.to_string(),
+        peer_dependencies: [(peer.to_string(), "*".to_string())].into(),
+        ..Default::default()
+    };
+    let extensions = vec![
+        extension("reactcss@*", "react"),
+        extension("@parcel/transformer-js@<2.5.0", "@parcel/core"),
+    ];
+    (graph, extensions)
+}
+
+const REPAIRED_PEERS: [(&str, &str, &str); 2] = [
+    ("reactcss", "react", "19.0.0"),
+    ("@parcel/transformer-js", "@parcel/core", "2.4.0"),
+];
+
+// An install from such a lockfile binds each consumer to the recorded copy, a
+// transitive consumer too, so the copy survives the install's platform filter,
+// which keeps what the importers reach.
+#[test]
+fn an_install_from_a_lockfile_binds_a_repaired_peer_for_any_consumer() {
+    let (graph, extensions) = lockfile_with_repaired_peer_copies();
+    let graph = crate::resolve_lockfile_peers(
+        graph,
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        false,
+        &extensions,
+        |graph| {
+            crate::platform::filter_graph(graph, &Default::default());
+        },
+    );
+    for (consumer, peer, version) in REPAIRED_PEERS {
+        let pkg = graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == consumer)
+            .unwrap_or_else(|| panic!("no {consumer}: {:?}", graph.packages.keys()));
+        assert_eq!(
+            pkg.dependencies.get(peer).map(String::as_str),
+            Some(version),
+            "{consumer} binds its repaired peer: {pkg:?}"
+        );
+        assert!(
+            graph.packages.contains_key(&format!("{peer}@{version}")),
+            "{peer} survives the filter: {:?}",
+            graph.packages.keys()
+        );
+    }
+}
+
+// A resolve that reuses its entries installs the peer as a fresh resolve does,
+// taking the recorded copy.
+#[tokio::test]
+async fn a_resolve_reusing_a_lockfile_installs_a_repaired_peer_for_any_consumer() {
+    let (existing, extensions) = lockfile_with_repaired_peer_copies();
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
+        package_extensions: extensions,
+        ..Default::default()
+    });
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.extend([
+        ("wrapper".to_string(), "1.0.0".to_string()),
+        ("@parcel/transformer-js".to_string(), "2.4.0".to_string()),
+    ]);
+
+    let graph = resolver
+        .resolve(&manifest, Some(&existing))
+        .await
+        .expect("every package comes from the lockfile");
+
+    for (consumer, peer, version) in REPAIRED_PEERS {
+        let pkg = graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == consumer)
+            .unwrap_or_else(|| panic!("no {consumer}: {:?}", graph.packages.keys()));
+        assert_eq!(
+            pkg.dependencies.get(peer).map(String::as_str),
+            Some(version),
+            "{consumer} gets its repaired peer: {pkg:?}"
+        );
+    }
+}
+
+// npm's and bun's lockfiles record each package as its manifest declares it, so an
+// install from one makes the repairs a resolve makes: the peer the compatibility
+// database gives `debug@2.6.9`.
+#[test]
+fn an_install_from_a_lockfile_without_the_repairs_makes_them() {
+    let node = |name: &str, version: &str| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let mut graph = LockfileGraph::default();
+    let packages = [node("debug", "2.6.9"), node("supports-color", "1.0.0")];
+    graph.importers.insert(
+        ".".to_string(),
+        packages
+            .iter()
+            .map(|pkg| DirectDep {
+                name: pkg.name.clone(),
+                dep_path: pkg.dep_path.clone(),
+                dep_type: DepType::Production,
+                specifier: Some(pkg.version.clone()),
+            })
+            .collect(),
+    );
+    for pkg in packages {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let extensions = [crate::PackageExtension {
+        selector: "debug@<4.2.0".to_string(),
+        peer_dependencies_meta: [(
+            "supports-color".to_string(),
+            aube_registry::PeerDepMeta { optional: true },
+        )]
+        .into(),
+        ..Default::default()
+    }];
+
+    let graph = crate::resolve_lockfile_peers(
+        graph,
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        false,
+        &extensions,
+        |_| {},
+    );
+
+    let mut packages = graph.packages.values();
+    let debug = packages.find(|pkg| pkg.name == "debug").unwrap();
+    assert_eq!(
+        debug.dependencies.get("supports-color").map(String::as_str),
+        Some("1.0.0"),
+        "the repaired peer binds: {debug:?}"
+    );
+    assert!(
+        debug.manifest_peer_dependencies_meta().is_empty(),
+        "the manifest's peers stay as the lockfile recorded them: {debug:?}"
+    );
+}
+
+// Where nothing above the package provides a repaired peer, an install binds it to the
+// copy the lockfile records, which only the repair reaches. An alias of its name is
+// another package.
+#[test]
+fn a_repaired_peer_binds_to_its_package_before_an_alias_of_its_name() {
+    let node = |name: &str, version: &str, dependencies: &[(&str, &str)]| {
+        let dependencies = dependencies.iter();
+        aube_lockfile::LockedPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            dep_path: format!("{name}@{version}"),
+            dependencies: dependencies
+                .map(|(name, version)| (name.to_string(), version.to_string()))
+                .collect(),
+            declared_dependencies_known: true,
+            ..Default::default()
+        }
+    };
+    let mut alias = node("react", "19.0.0", &[]);
+    alias.alias_of = Some("other".to_string());
+    let above = [
+        node("picker", "1.0.0", &[("reactcss", "1.2.3")]),
+        node("aliased", "1.0.0", &[("react", "19.0.0")]),
+    ];
+    let mut graph = LockfileGraph::default();
+    graph.importers.insert(
+        ".".to_string(),
+        above
+            .iter()
+            .map(|pkg| DirectDep {
+                name: pkg.name.clone(),
+                dep_path: pkg.dep_path.clone(),
+                dep_type: DepType::Production,
+                specifier: Some(pkg.version.clone()),
+            })
+            .collect(),
+    );
+    let below = [
+        node("reactcss", "1.2.3", &[]),
+        node("react", "18.0.0", &[]),
+        alias,
+    ];
+    for pkg in above.into_iter().chain(below) {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let extensions = [crate::PackageExtension {
+        selector: "reactcss@*".to_string(),
+        peer_dependencies: [("react".to_string(), "*".to_string())].into(),
+        ..Default::default()
+    }];
+
+    let graph = crate::resolve_lockfile_peers(
+        graph,
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        false,
+        &extensions,
+        LockfileGraph::retain_reached,
+    );
+
+    let mut packages = graph.packages.values();
+    let reactcss = packages.find(|pkg| pkg.name == "reactcss").unwrap();
+    assert_eq!(
+        reactcss.dependencies.get("react").map(String::as_str),
+        Some("18.0.0"),
+        "{reactcss:?}"
+    );
+}
+
+// A repair can name a peer that the package also depends on itself. npm, Bun and
+// Yarn 1 install the dependency, so the package keeps its own copy on an install from
+// their lockfile and on a resolve that reuses its entries.
+#[tokio::test]
+async fn a_repaired_peer_leaves_the_packages_own_dependency_in_place() {
+    let node = |name: &str, version: &str| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let mut holder = node("holder", "1.0.0");
+    let own = |version: &str| BTreeMap::from([("react".to_string(), version.to_string())]);
+    holder.dependencies = own("18.0.0");
+    holder.declared_dependencies = own("^18.0.0");
+    let mut existing = LockfileGraph::default();
+    for pkg in [holder, node("react", "18.0.0"), node("react", "19.0.0")] {
+        existing.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let direct = [("holder", "1.0.0"), ("react", "19.0.0")];
+    existing.importers.insert(
+        ".".to_string(),
+        direct
+            .map(|(name, version)| DirectDep {
+                name: name.to_string(),
+                dep_path: format!("{name}@{version}"),
+                dep_type: DepType::Production,
+                specifier: Some(version.to_string()),
+            })
+            .into(),
+    );
+    let extensions = vec![crate::PackageExtension {
+        selector: "holder@*".to_string(),
+        peer_dependencies: [("react".to_string(), "*".to_string())].into(),
+        ..Default::default()
+    }];
+
+    let installed = crate::resolve_lockfile_peers(
+        existing.clone(),
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        false,
+        &extensions,
+        |_| {},
+    );
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client)
+        .with_peer_hoisting(PeerHoisting::Npm)
+        .with_dependency_policy(crate::DependencyPolicy {
+            package_extensions: extensions,
+            ..Default::default()
+        });
+    let mut manifest = PackageJson::default();
+    let direct = direct.map(|(name, version)| (name.to_string(), version.to_string()));
+    manifest.dependencies.extend(direct);
+    let reused = resolver
+        .resolve(&manifest, Some(&existing))
+        .await
+        .expect("every package comes from the lockfile");
+
+    for (graph, from) in [(installed, "an install"), (reused, "a resolve")] {
+        let holder = graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == "holder")
+            .unwrap_or_else(|| panic!("{from}: no holder: {:?}", graph.packages.keys()));
+        let linked = graph
+            .edge_target("react", &holder.dependencies["react"])
+            .unwrap_or_else(|| panic!("{from}: the edge leads nowhere: {holder:?}"));
+        assert_eq!(graph.packages[&linked].version, "18.0.0", "{from}");
+        assert!(!holder.declares_peer("react"), "{from}: {holder:?}");
     }
 }

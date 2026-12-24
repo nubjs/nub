@@ -4,6 +4,7 @@ mod seed;
 pub(crate) mod vulnerable;
 
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
+use crate::peer_context::ProjectCopies;
 use crate::semver_util::version_satisfies;
 use crate::{
     Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, catalog,
@@ -32,6 +33,19 @@ impl Resolver {
     /// nothing provides the peer.
     pub(crate) fn restores_dependency(&self, optional: bool) -> bool {
         !self.auto_install_peers || (optional && !self.optional_peer_replaces_dependency())
+    }
+
+    pub(crate) fn peer_options(&self) -> PeerContextOptions {
+        PeerContextOptions {
+            dedupe_peer_dependents: self.dedupe_peer_dependents,
+            dedupe_peers: self.dedupe_peers,
+            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
+            peers_suffix_max_length: self.peers_suffix_max_length,
+            hoisting: self.peer_hoisting,
+            auto_install_peers: self.auto_install_peers,
+            optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
+            parent_replaces_dependency: false,
+        }
     }
 
     /// Resolve all dependencies from a package.json.
@@ -114,22 +128,27 @@ impl Resolver {
         let manifests = hooked_manifests.as_deref().unwrap_or(manifests);
         let respelled = existing.and_then(|it| crate::named_registry::by_address(it, &self.client));
         let existing = respelled.as_ref().or(existing);
+        let others = self.projects_to_copy(manifests).await?;
+        let with_others;
+        let around = if others.is_empty() {
+            manifests
+        } else {
+            with_others = [manifests, &others].concat();
+            &with_others
+        };
+        let workspace = driver::Workspace {
+            manifests: around,
+            locked: existing,
+            packages: workspace_packages,
+        };
         if let Some(locked) = existing
             && self.lockfile_per_project
             && locked.projects_disagree()
         {
-            let workspace = driver::Workspace {
-                manifests,
-                locked: existing,
-                packages: workspace_packages,
-            };
-            return self.resolve_projects_alone(locked, workspace).await;
+            return self
+                .resolve_projects_alone(manifests, locked, workspace)
+                .await;
         }
-        let workspace = driver::Workspace {
-            manifests,
-            locked: existing,
-            packages: workspace_packages,
-        };
         let mut graph = driver::ResolveDriver::new(self, manifests, existing, workspace)
             .run()
             .await?;
@@ -137,6 +156,42 @@ impl Resolver {
             graph.required_peers = aube_lockfile::required_peers(manifests);
         }
         Ok(graph)
+    }
+
+    /// The workspace projects beside `resolved`, where one of those can have a copy of
+    /// them: an update hands over only the projects it changes.
+    async fn projects_to_copy(
+        &mut self,
+        resolved: &[(String, PackageJson)],
+    ) -> Result<Vec<(String, PackageJson)>, Error> {
+        let asks = |manifest: &PackageJson| {
+            let optional = manifest.optional_dependencies.values().map(String::as_str);
+            let mut specs = manifest
+                .all_dependencies()
+                .map(|(_, spec)| spec)
+                .chain(optional);
+            !manifest.dependencies_meta_injected().is_empty()
+                || specs.any(|spec| spec.starts_with("file:"))
+        };
+        let copies = self.injected_projects.is_some_and(|injected| {
+            injected.all || resolved.iter().any(|(_, manifest)| asks(manifest))
+        });
+        if !copies {
+            return Ok(Vec::new());
+        }
+        let mut others: Vec<_> = self
+            .workspace_member_importers
+            .values()
+            .filter(|path| resolved.iter().all(|(known, _)| known != *path))
+            .filter_map(|path| {
+                let manifest = self.project_root.join(path).join("package.json");
+                Some((path.clone(), PackageJson::from_path(&manifest).ok()?))
+            })
+            .collect();
+        if let Some(hook) = self.read_package_hook.as_deref_mut() {
+            apply_read_package_to_importers(hook, &mut others).await?;
+        }
+        Ok(others)
     }
 
     /// `spec`, with `link:` or `file:` in front when it is a bare path.
@@ -152,11 +207,12 @@ impl Resolver {
     /// holds one set for a version, so it would move a project to what another one locked.
     async fn resolve_projects_alone(
         &mut self,
+        projects: &[(String, PackageJson)],
         locked: &LockfileGraph,
         workspace: driver::Workspace<'_>,
     ) -> Result<LockfileGraph, Error> {
         let mut together: Option<ProjectFold> = None;
-        for project in workspace.manifests {
+        for project in projects {
             let own = locked.project(&project.0);
             let project = std::slice::from_ref(project);
             let graph = driver::ResolveDriver::new(self, project, own.as_ref(), workspace)
@@ -337,6 +393,7 @@ impl Resolver {
         skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
         catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
         importer_member_links: &ImporterMemberLinks,
+        copies: Option<&ProjectCopies<'_>>,
         registries_in_keys: bool,
     ) -> Result<LockfileGraph, Error> {
         let registries = self.client.named_registries();
@@ -367,6 +424,8 @@ impl Resolver {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: resolved_times,
             skipped_optional_dependencies,
+            recorded_projects: BTreeMap::new(),
+            npm_tree: BTreeMap::new(),
             catalogs: resolved_catalogs,
             // Resolver output is format-agnostic; the bun writer layer
             // defaults `configVersion` to 1 when emitting a fresh
@@ -396,16 +455,7 @@ impl Resolver {
             canonical.merge_registries();
         }
 
-        let peer_options = PeerContextOptions {
-            dedupe_peer_dependents: self.dedupe_peer_dependents,
-            dedupe_peers: self.dedupe_peers,
-            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
-            peers_suffix_max_length: self.peers_suffix_max_length,
-            hoisting: self.peer_hoisting,
-            auto_install_peers: self.auto_install_peers,
-            optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
-            parent_replaces_dependency: false,
-        };
+        let peer_options = self.peer_options();
 
         // Second pass: temporarily hoist every auto-installed peer to its
         // importer's direct deps so the peer-context pass below resolves
@@ -450,6 +500,7 @@ impl Resolver {
                 hoisted,
                 &auto_installed_peers,
                 &peer_options,
+                copies,
             );
             crate::remove_auto_installed_peers(&mut contextualized, &auto_installed_peers);
             crate::peer_context::restore_own_peers(&mut contextualized, &own_peers);

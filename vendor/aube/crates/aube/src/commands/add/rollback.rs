@@ -1,4 +1,5 @@
-use miette::{Context, IntoDiagnostic};
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 use std::path::{Path, PathBuf};
 
 /// The project files an `add` may rewrite, as they were before it started.

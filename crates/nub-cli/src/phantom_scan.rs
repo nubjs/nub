@@ -80,7 +80,7 @@ pub(crate) fn scan_and_warn(project: &Project) {
     if !tree_installed(&project.root, project.workspace_root.as_deref()) {
         return;
     }
-    if is_unscannable_root(&project.root, dirs_next::home_dir().as_deref()) {
+    if is_unscannable_root(&project.root, nub_core::home::user_home().as_deref()) {
         return;
     }
 

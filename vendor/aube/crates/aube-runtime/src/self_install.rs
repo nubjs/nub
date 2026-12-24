@@ -66,7 +66,7 @@ pub fn self_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(local).join("aube/self"));
     }
     let data_home = aube_util::env::xdg_data_home()
-        .or_else(|| aube_util::env::home_dir().map(|h| h.join(".local/share")))?;
+        .or_else(|| aube_util::home::shell_home().map(|h| h.join(".local/share")))?;
     Some(data_home.join("aube/self"))
 }
 

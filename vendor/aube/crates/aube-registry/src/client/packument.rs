@@ -49,11 +49,9 @@ impl RegistryClient {
         let Some(cached) = read_cached_packument(&cache_path) else {
             return CachedPackumentLookup::default();
         };
-        if self
-            .cache_trust(package)
-            .admits(cached.fetched_at, cached.max_age_secs)
-        {
+        if self.trusts_cached_packument(self.cache_trust(package), &cached) {
             return CachedPackumentLookup {
+                outdated: cached.is_outdated(),
                 packument: Some(cached.packument),
                 stale: false,
                 cached: None,
@@ -62,6 +60,7 @@ impl RegistryClient {
         CachedPackumentLookup {
             packument: None,
             stale: true,
+            outdated: false,
             cached: Some(CachedPackumentLookupEntry::Abbreviated(cached)),
         }
     }
@@ -97,6 +96,7 @@ impl RegistryClient {
             return;
         }
         let cached = CachedPackument {
+            format: PACKUMENT_CACHE_FORMAT,
             etag: etag.map(str::to_owned),
             last_modified: last_modified.map(str::to_owned),
             fetched_at: if fresh { now_secs() } else { 0 },
@@ -123,6 +123,7 @@ impl RegistryClient {
             return;
         };
         let cached = CachedPackument {
+            format: PACKUMENT_CACHE_FORMAT,
             etag: None,
             last_modified: None,
             fetched_at: now_secs(),
@@ -959,7 +960,7 @@ impl RegistryClient {
         // so we skip revalidation and, for --offline, the network entirely.
         let trust = self.cache_trust(package);
         if let Some(c) = cached.as_ref()
-            && trust.admits(c.fetched_at, c.max_age_secs)
+            && self.trusts_cached_packument(trust, c)
         {
             return Ok(cached.unwrap().packument);
         }
@@ -988,7 +989,7 @@ impl RegistryClient {
         // populated it while we waited. Costs one disk read per
         // coalesced caller but saves a full HTTP round-trip.
         let cached = match read_cached_packument(&cache_path) {
-            Some(c) if trust.admits(c.fetched_at, c.max_age_secs) => {
+            Some(c) if self.trusts_cached_packument(trust, &c) => {
                 return Ok(c.packument);
             }
             recheck => recheck.or(cached),
@@ -1063,6 +1064,7 @@ impl RegistryClient {
                     let c = cached.as_ref().unwrap();
                     let revalidated_max_age = parse_cache_control_max_age(&resp).or(c.max_age_secs);
                     let to_cache = CachedPackument {
+                        format: c.format,
                         etag: c.etag.clone(),
                         last_modified: c.last_modified.clone(),
                         fetched_at: now_secs(),
@@ -1088,6 +1090,7 @@ impl RegistryClient {
                     match parse_full_response::<Packument>(resp, &label).await {
                         Ok(packument) => {
                             let to_cache = CachedPackument {
+                                format: PACKUMENT_CACHE_FORMAT,
                                 etag,
                                 last_modified,
                                 fetched_at: now_secs(),

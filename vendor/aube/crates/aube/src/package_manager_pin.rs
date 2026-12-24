@@ -15,8 +15,9 @@
 //! and `crates/env-installer/src/resolve_package_manager_integrities.rs`;
 //! pnpm 11 `pnpm/src/{syncEnvLockfile,switchCliVersion}.ts`.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::pnpm::{EnvDependency, EnvLockfile};
-use miette::{IntoDiagnostic, WrapErr};
+use miette::WrapErr;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;

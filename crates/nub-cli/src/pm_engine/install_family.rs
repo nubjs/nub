@@ -124,9 +124,10 @@ use anyhow::Result;
 use aube::commands::install::{
     DepSelection, FrozenMode, FrozenOverride, InstallArgs, InstallOptions,
 };
+use aube::diagnostic::IntoDiagnostic as _;
 use aube_lockfile::LockfileKind;
 use aube_workspace::selector::EffectiveFilter;
-use miette::{IntoDiagnostic as _, WrapErr as _, miette};
+use miette::{WrapErr as _, miette};
 
 use super::min_release_age::{AgeGateFlags, HiddenAgeGateFlags, ResolveAgeFlags};
 use super::platform_flags::{HiddenPlatformFlags, PlatformFlags};
@@ -1195,7 +1196,7 @@ fn run_import(typed: &str, args: &[String]) -> Result<i32> {
     super::apply_dir(globals.dir.as_deref())?;
     crate::cli::initialize_config_snapshot(false, false)?;
     super::engine_brand_preflight();
-    match import_to_pnpm_lock(verb.force) {
+    match import_to_pnpm_lock(verb.force, &globals.output) {
         Ok(summary) => {
             // import writes no progress UI; the only output is this summary,
             // suppressed under `--silent` to match `pnpm import --silent`.
@@ -1208,7 +1209,7 @@ fn run_import(typed: &str, args: &[String]) -> Result<i32> {
     }
 }
 
-fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
+fn import_to_pnpm_lock(force: bool, output: &super::output::OutputFlags) -> miette::Result<String> {
     let cwd = std::env::current_dir().into_diagnostic()?;
     let root = super::install_root(&cwd).ok_or_else(|| {
         miette!(
@@ -1265,24 +1266,32 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         return Err(miette!("{why}"));
     }
 
-    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root)
-        .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;
-
-    // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
-    // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
-    // contextualized here or nothing downstream ever restores the edges (#453).
     let per_project = destinations.len() > 1;
-    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root, per_project);
+    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root, per_project)
+        .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;
 
     let write = aube::commands::install::write_imported_lockfile;
     let written = write(&root, &graph, &destinations, LockfileKind::Pnpm)?;
+    let replace = aube::commands::imported_versions::replace_refused_versions;
+    super::min_release_age::arm();
+    let refused = super::build_runtime()
+        .map_err(|e| miette!("{e:#}"))?
+        .block_on(replace(&root, &graph, &written))?;
     replaced.discard();
-    let projects = match written {
+    super::min_release_age::persist(&root, true, output);
+    let projects = match written.len() {
         1 => String::new(),
         n => format!(" in {n} projects"),
     };
+    let refused = match refused.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\nReplaced because of minimumReleaseAge or trustPolicy: {}",
+            aube_resolver::listed(refused.into_iter(), ", ")
+        ),
+    };
     Ok(format!(
-        "Imported {} packages from {} to {}{projects}",
+        "Imported {} packages from {} to {}{projects}{refused}",
         graph.packages.len(),
         kind.filename(),
         shown(&targets[0]),
@@ -2082,15 +2091,15 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
 
         // Each name once, from the section yarn installs it from.
         let skipped = graph.skipped_optional_dependencies.get(importer);
-        if let Some((name, spec, _)) =
+        if let Some(dep) =
             aube_lockfile::declared_dependencies(&manifest, &no_ignored, precedence, |_| false)
-                .find(|(name, _, dep_type)| {
-                    !is_satisfied(name, *dep_type)
-                        && !(*dep_type == aube_lockfile::DepType::Optional
-                            && skipped.is_some_and(|deps| deps.contains_key(name.as_str())))
+                .find(|dep| {
+                    !is_satisfied(dep.name, dep.dep_type)
+                        && !(dep.dep_type == aube_lockfile::DepType::Optional
+                            && skipped.is_some_and(|deps| deps.contains_key(dep.name.as_str())))
                 })
         {
-            return Some(format_reason(name, spec));
+            return Some(format_reason(dep.name, dep.range));
         }
     }
     // Yarn 1 fills a missing entry from the registry and the install does too;

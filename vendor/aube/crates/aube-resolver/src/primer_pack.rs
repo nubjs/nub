@@ -64,8 +64,10 @@ macro_rules! metadata_columns {
             libc,
             engines,
             license,
-            funding_url,
+            funding,
+            npm_only,
             bin,
+            bin_dir,
             has_install_script,
             deprecated,
             trusted_publisher
@@ -290,15 +292,6 @@ impl Cell for bool {
     }
     fn from_text(_: Cow<'_, str>) -> Self {
         true
-    }
-}
-
-impl Cell for Vec<String> {
-    fn to_text(&self) -> Option<Cow<'_, str>> {
-        (!self.is_empty()).then(|| self.join("\n").into())
-    }
-    fn from_text(text: Cow<'_, str>) -> Self {
-        text.split('\n').map(str::to_owned).collect()
     }
 }
 
@@ -714,9 +707,10 @@ mod tests {
                     "d": { "@acme/a": "^1.0.0", "@acme/b": "", "react": ">=17 || ^18" },
                     "p": { "react": "*" }, "pm": { "react": { "optional": true }, "vue": { "optional": false } },
                     "o": { "@acme/a": "1.0.0" }, "b": ["react", "@acme/a"],
-                    "os": ["darwin", "!win32"], "cpu": ["x64"], "libc": ["glibc"],
-                    "e": { "node": ">=18" }, "l": "MIT", "f": "https://example.com/1.0.0",
-                    "bin": { "pkg": "cli.js" }, "h": true, "x": "use 1.0.0\ninstead", "u": true,
+                    "os": r#"["darwin","!win32"]"#, "cpu": r#""x64""#, "libc": r#"["glibc",null]"#,
+                    "e": r#"{"node":">=18"}"#, "l": r#""MIT""#, "f": r#""https://example.com/1.0.0""#,
+                    "n": r#"{"workspaces":["packages/*"]}"#, "bin": r#"{"pkg":"cli.js"}"#, "bd": "bin",
+                    "h": true, "x": "use 1.0.0\ninstead", "u": true,
                     "dt": { "t": "https://example.com/pkg.tgz", "i": digest, "a": true },
                 } },
                 { "v": "1.0.1+build.5", "m": { "b": true, "dt": {} } },
@@ -754,7 +748,7 @@ mod tests {
             ("/p/v/1/m/x", "a\0b"),
             ("/p/v/1/m/x", OWN_VERSION),
             ("/p/v/1/m/x", EMPTY),
-            ("/p/v/1/m/os/0", "a\nb"),
+            ("/p/v/1/m/b/0", "a\nb"),
             ("/p/d/latest", "9.9.9"),
         ] {
             let mut json = full();

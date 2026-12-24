@@ -33,6 +33,10 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`before`](#setting-before) | `string` | npm's `before`: install only versions published by this date. |
 | [`minReleaseAge`](#setting-minreleaseage) | `string` | npm's `min-release-age`: delay installation of newly published versions (days). |
 | [`minReleaseAgeExclude`](#setting-minreleaseageexclude) | `list<string>` | npm's `min-release-age-exclude`: packages exempt from the release-age limit. |
+| [`allowDirectory`](#setting-allowdirectory) | `string` | npm's `allow-directory`: whose dependencies on a folder to install (`all`, `root`, or `none`). |
+| [`allowFile`](#setting-allowfile) | `string` | npm's `allow-file`: whose dependencies on an archive on disk to install (`all`, `root`, or `none`). |
+| [`allowGit`](#setting-allowgit) | `string` | npm's `allow-git`: whose git dependencies to install (`all`, `root`, or `none`). |
+| [`allowRemote`](#setting-allowremote) | `string` | npm's `allow-remote`: whose dependencies on a URL to install (`all`, `root`, or `none`). |
 | [`trustLockfile`](#setting-trustlockfile) | `bool` | Install the versions in the lockfile without checking their age or trust evidence. |
 | [`securityScanner`](#setting-securityscanner) | `string` | Bun-compatible security scanner module. |
 | [`advisoryCheck`](#setting-advisorycheck) | `"on" \| "required" \| "off"` | OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs. |
@@ -88,7 +92,8 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`lockfileIncludeTarballUrl`](#setting-lockfileincludetarballurl) | `bool` | Add the full tarball URL to each lockfile entry. |
 | [`excludeLinksFromLockfile`](#setting-excludelinksfromlockfile) | `bool` | Skip local `link:` dependencies when writing the lockfile. |
 | [`gitBranchLockfile`](#setting-gitbranchlockfile) | `bool` | Generate branch-specific lockfile names (`aube-lock.&lt;branch&gt;.yaml`). |
-| [`mergeGitBranchLockfilesBranchPattern`](#setting-mergegitbranchlockfilesbranchpattern) | `list<string>` | Branch-name glob list for auto-merging branch lockfiles. |
+| [`mergeGitBranchLockfiles`](#setting-mergegitbranchlockfiles) | `bool` | Merge the branch lockfiles on every install, or on none. |
+| [`mergeGitBranchLockfilesBranchPattern`](#setting-mergegitbranchlockfilesbranchpattern) | `list<string>` | Branch-name patterns for auto-merging branch lockfiles. |
 | [`sharedWorkspaceLockfile`](#setting-sharedworkspacelockfile) | `bool` | Record every workspace package in a single shared root lockfile instead of one lockfile per package. |
 | [`peersSuffixMaxLength`](#setting-peerssuffixmaxlength) | `int` | Max length of the peer-ID suffix in lockfile dep_paths. |
 | [`gitShallowHosts`](#setting-gitshallowhosts) | `list<string>` | Hosts for which aube performs shallow git clones. |
@@ -107,8 +112,8 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`dedupePeerDependents`](#setting-dedupepeerdependents) | `bool` | Deduplicate packages that have peer dependencies. |
 | [`dedupePeers`](#setting-dedupepeers) | `bool` | Leave the peers of peers out of the peer suffixes in the lockfile. |
 | [`autoDedupe`](#setting-autodedupe) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
-| [`dedupeInjectedDeps`](#setting-dedupeinjecteddeps) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
-| [`injectWorkspacePackages`](#setting-injectworkspacepackages) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
+| [`dedupeInjectedDeps`](#setting-dedupeinjecteddeps) | `bool` | Link a workspace project where a copy of it would load the same packages. |
+| [`injectWorkspacePackages`](#setting-injectworkspacepackages) | `bool` | Copy workspace projects into the projects that depend on them. |
 | [`strictPeerDependencies`](#setting-strictpeerdependencies) | `bool` | Fail if peer dependencies are missing or invalid. |
 | [`resolvePeersFromWorkspaceRoot`](#setting-resolvepeersfromworkspaceroot) | `bool` | Use root workspace dependencies for peer resolution. |
 | [`peerDependencyRules.ignoreMissing`](#setting-peerdependencyrules-ignoremissing) | `list<string>` | Suppress warnings for specific missing peer dependencies. |
@@ -474,9 +479,14 @@ Accept versions from a registry that keeps no publish times.
 - Workspace YAML keys: `minimumReleaseAgeIgnoreMissingTime`
 - Managed policy: `falseWins`
 
-Some registries don't say when a version was published. In a project on pnpm 11
-or later, the check of the lockfile against `minimumReleaseAge` and `trustPolicy`
-passes what comes from one, with a warning. Set to `false` to refuse it.
+Some registries don't say when a version was published, or not for every version.
+In a project on pnpm 11 or later, `minimumReleaseAge` and `trustPolicy` let a
+package from one pass with a warning, whether an install picks it or finds it in
+the lockfile. Set to `false` to refuse it.
+
+npm's `min-release-age` and `before` and the `minimumReleaseAge` in a
+`bunfig.toml` pass such a version too, unless this is `false`. Everywhere else a
+version without a publish time is never picked under a limit.
 
 ### `minimumReleaseAgeStrict` {#setting-minimumreleaseagestrict}
 
@@ -530,6 +540,56 @@ npm's `min-release-age-exclude`: packages exempt from the release-age limit.
 
 Read in an npm project, in addition to `minimumReleaseAgeExclude`. Each
 entry is a name or a glob, in which `*` stops at the `/` of a scope.
+
+### `allowDirectory` {#setting-allowdirectory}
+
+npm's `allow-directory`: whose dependencies on a folder to install (`all`, `root`, or `none`).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_allow_directory`, `pnpm_config_allow_directory`, `NPM_CONFIG_ALLOW_DIRECTORY`, `PNPM_CONFIG_ALLOW_DIRECTORY`
+- .npmrc keys: `allow-directory`, `allowDirectory`
+
+Read in an npm project. `root` takes those of the project and its
+workspace members, and no package's. A folder that the lockfile already has
+is linked either way.
+
+### `allowFile` {#setting-allowfile}
+
+npm's `allow-file`: whose dependencies on an archive on disk to install (`all`, `root`, or `none`).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_allow_file`, `pnpm_config_allow_file`, `NPM_CONFIG_ALLOW_FILE`, `PNPM_CONFIG_ALLOW_FILE`
+- .npmrc keys: `allow-file`, `allowFile`
+
+Read in an npm project. `root` takes those of the project and its
+workspace members, and no package's.
+
+### `allowGit` {#setting-allowgit}
+
+npm's `allow-git`: whose git dependencies to install (`all`, `root`, or `none`).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_allow_git`, `pnpm_config_allow_git`, `NPM_CONFIG_ALLOW_GIT`, `PNPM_CONFIG_ALLOW_GIT`
+- .npmrc keys: `allow-git`, `allowGit`
+
+Read in an npm project, where it is `none` from npm 12 on. `root` takes those
+of the project and its workspace members, and no package's.
+
+### `allowRemote` {#setting-allowremote}
+
+npm's `allow-remote`: whose dependencies on a URL to install (`all`, `root`, or `none`).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_allow_remote`, `pnpm_config_allow_remote`, `NPM_CONFIG_ALLOW_REMOTE`, `PNPM_CONFIG_ALLOW_REMOTE`
+- .npmrc keys: `allow-remote`, `allowRemote`
+
+Read in an npm project, where it is `none` from npm 12 on. `root` takes those
+of the project and its workspace members, and no package's. A package that a
+registry serves from another address isn't one of them.
 
 ### `trustLockfile` {#setting-trustlockfile}
 
@@ -1892,9 +1952,25 @@ See [`mergeGitBranchLockfilesBranchPattern`](#setting-mergegitbranchlockfilesbra
 and the `--merge-git-branch-lockfiles` install flag for folding branch
 lockfiles back into `aube-lock.yaml` automatically or on demand.
 
+### `mergeGitBranchLockfiles` {#setting-mergegitbranchlockfiles}
+
+Merge the branch lockfiles on every install, or on none.
+
+- Type: `bool`
+- Default: `undefined`
+- Environment: `npm_config_merge_git_branch_lockfiles`, `pnpm_config_merge_git_branch_lockfiles`, `NPM_CONFIG_MERGE_GIT_BRANCH_LOCKFILES`, `PNPM_CONFIG_MERGE_GIT_BRANCH_LOCKFILES`, `AUBE_MERGE_GIT_BRANCH_LOCKFILES`
+- .npmrc keys: `merge-git-branch-lockfiles`, `mergeGitBranchLockfiles`
+- Workspace YAML keys: `mergeGitBranchLockfiles`
+
+Complements `gitBranchLockfile`. `true` merges the branch lockfiles of the
+project's lockfile into it on every install and deletes them, whatever the
+branch. `false` merges on no branch, `mergeGitBranchLockfilesBranchPattern`
+included. Unset, the pattern decides. The `--merge-git-branch-lockfiles`
+install flag merges whatever this says.
+
 ### `mergeGitBranchLockfilesBranchPattern` {#setting-mergegitbranchlockfilesbranchpattern}
 
-Branch-name glob list for auto-merging branch lockfiles.
+Branch-name patterns for auto-merging branch lockfiles.
 
 - Type: `list<string>`
 - Default: `null`
@@ -1902,11 +1978,11 @@ Branch-name glob list for auto-merging branch lockfiles.
 - .npmrc keys: `mergeGitBranchLockfilesBranchPattern`, `merge-git-branch-lockfiles-branch-pattern`
 - Workspace YAML keys: `mergeGitBranchLockfilesBranchPattern`
 
-Complements `gitBranchLockfile`. Accepts a list of glob patterns. When
-`aube install` runs on a branch whose name matches any pattern, aube
-discovers every `aube-lock.*.yaml` file in the project directory,
-merges their package graphs into `aube-lock.yaml`, and deletes the
-branch-specific files. Typical usage:
+Complements `gitBranchLockfile`. When `aube install` runs on a branch whose
+name matches, aube merges the branch lockfiles of the project's lockfile
+(`aube-lock.<branch>.yaml`, or `pnpm-lock.<branch>.yaml` in a pnpm project)
+into it and deletes them. An install that is otherwise up to date merges too.
+Typical usage:
 
 ```yaml
 mergeGitBranchLockfilesBranchPattern:
@@ -1915,10 +1991,10 @@ mergeGitBranchLockfilesBranchPattern:
   - "!release/legacy-*"
 ```
 
-`!`-prefixed patterns are negations — a branch that matches any
-positive pattern AND does NOT match any negative pattern triggers the
-merge. The `--merge-git-branch-lockfiles` install flag forces the
-same merge regardless of the pattern list.
+The list reads as pnpm reads it: `*` is any run of characters, `?` one
+character from pnpm 11, and a leading `!` takes names out. A list of `!`
+patterns alone matches every other branch, and a mixed list goes in order.
+`mergeGitBranchLockfiles` set to `true` or `false` decides over the list.
 
 Conflict rule: when two branch lockfiles record the same `dep_path`
 with different `version` or `integrity`, the higher semver version
@@ -2280,20 +2356,22 @@ on request. The value only goes into the lockfile, under
 
 ### `dedupeInjectedDeps` {#setting-dedupeinjecteddeps}
 
-Keep pnpm's record of this setting in the lockfile's header.
+Link a workspace project where a copy of it would load the same packages.
 
 - Type: `bool`
 - Default: `true`
 - Environment: `npm_config_dedupe_injected_deps`, `pnpm_config_dedupe_injected_deps`, `NPM_CONFIG_DEDUPE_INJECTED_DEPS`, `PNPM_CONFIG_DEDUPE_INJECTED_DEPS`, `AUBE_DEDUPE_INJECTED_DEPS`
 - Workspace YAML keys: `dedupeInjectedDeps`
 
-It decides which copies of workspace projects pnpm replaces with links.
-aube makes no copies. The value only goes into the lockfile, under
-`lockfile.includeResolutionSettings`.
+A project asks for a copy of another workspace project with
+`dependenciesMeta.<name>.injected` or `injectWorkspacePackages`. When
+true (the default), it gets a link where everything the copy depends
+on, peers included, comes out as in the project itself. Set to `false`
+to keep every copy.
 
 ### `injectWorkspacePackages` {#setting-injectworkspacepackages}
 
-Keep pnpm's record of this setting in the lockfile's header.
+Copy workspace projects into the projects that depend on them.
 
 - Type: `bool`
 - Default: `false`
@@ -2301,12 +2379,15 @@ Keep pnpm's record of this setting in the lockfile's header.
 - .npmrc keys: `inject-workspace-packages`, `injectWorkspacePackages`
 - Workspace YAML keys: `injectWorkspacePackages`
 
-pnpm gives a project a copy of another workspace project it depends on,
-where the two resolve their peers differently, and records the setting
-in the lockfile's header. aube always links workspace projects. It
-keeps the line when the lockfile holds no such copy, so that pnpm
-accepts the file, and otherwise drops it, so that pnpm adds its copies
-on the next install.
+A copy loads the peers of the project that depends on it. A link loads
+those of the project it leads to. This is
+`dependenciesMeta.<name>.injected` for every dependency on a workspace
+project. `dedupeInjectedDeps` still links the ones that would load the
+same packages either way.
+
+The lockfile records the setting and each copy. npm, Yarn and Bun
+lockfiles have no place for copies, so a project with one of those
+always gets links.
 
 ### `strictPeerDependencies` {#setting-strictpeerdependencies}
 
@@ -2670,10 +2751,11 @@ Grant package-specific privileges inside jailed builds.
 - Workspace YAML keys: `jailBuildPermissions`
 
 Package-pattern map of extra privileges for approved dependency scripts
-that still run inside the build jail. Keys use the same package glob
-forms as `allowBuilds` (`sharp`, `@scope/*`, `*-native`,
-`pkg@1.2.3 || 1.2.4`). Values may grant specific environment variables,
-extra readable paths, extra writable paths, or network access.
+that still run inside the build jail. Keys are package names, exact
+versions (`sharp`, `pkg@1.2.3 || 1.2.4`), or names with `*` for any run
+of characters (`@scope/*`, `*-native`). Values may grant specific
+environment variables, extra readable paths, extra writable paths, or
+network access.
 
 `env` entries are exact variable names inherited from the parent process.
 Use this sparingly: explicit env grants can expose secrets. `write` entries
@@ -2760,13 +2842,15 @@ Explicitly allow or disallow script execution per package.
 
 Per-package review map for dependency lifecycle scripts. Read from
 `package.json`'s `pnpm.allowBuilds` field and workspace yaml's
-`allowBuilds`. Keys are package name patterns (`esbuild`, `@scope/*`,
+`allowBuilds`. Keys name a package as written (`esbuild`,
 `pkg@1.0.0 || 2.0.0`, exact non-registry sources like
 `pkg@https://example.com/pkg.tgz`); values are `true` to allow `preinstall` /
 `install` / `postinstall` scripts for that package or `false` to record
-an intentional skip. Packages not listed are skipped by default, and
-install adds unreviewed build packages to workspace `allowBuilds` as
-`false` for later review.
+an intentional skip. A `false` key may also hold `*` for any run of
+characters, so `@scope/*` skips a whole scope, while a `true` key with
+`*` approves nothing, as in pnpm. Packages not listed are skipped by
+default, and install adds unreviewed build packages to workspace
+`allowBuilds` as `false` for later review.
 
 Examples:
 

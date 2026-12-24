@@ -3,14 +3,15 @@ use super::install;
 use super::locked_versions::{LockedGate, LockedPolicy};
 use super::specifier;
 use super::update_picker;
+use crate::diagnostic::IntoDiagnostic;
 use aube_linker::PackageNameMatcher;
-use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph};
+use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
 use aube_manifest::PackageJson;
 use aube_registry::{NetworkMode, RegistryPackage};
 use aube_settings::resolved::CatalogMode;
+use aube_util::name_match::pattern_matches;
 use aube_util::pkg::catalog_name;
-use aube_workspace::selector::glob_match;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -339,9 +340,16 @@ impl<'a> Update<'a> {
     ) -> miette::Result<Self> {
         let manifest = super::load_manifest_or_default(&root)?;
         let (workspace, _) = aube_manifest::workspace::load_both(&root).unwrap_or_default();
+        let lockfile_kind = super::lockfile_kind_for_write(&root)?;
         let lockfile = match aube_lockfile::parse_lockfile(&root, &manifest) {
             Ok(mut graph) => {
                 super::ignored_builds::complete_approved_commits(&root, &mut graph)?;
+                if matches!(
+                    lockfile_kind,
+                    LockfileKind::Npm | LockfileKind::NpmShrinkwrap
+                ) {
+                    drop_deleted_members(&mut graph, &root);
+                }
                 Some(graph)
             }
             // Written again without them, it would drop the other projects.
@@ -361,7 +369,7 @@ impl<'a> Update<'a> {
             ignored_optional: aube_manifest::effective_ignored_optional_dependencies(
                 &manifest, &workspace,
             ),
-            lockfile_kind: super::lockfile_kind_for_write(&root)?,
+            lockfile_kind,
             manifest,
             root,
         })
@@ -375,9 +383,9 @@ impl<'a> Update<'a> {
         aube_lockfile::declared_dependencies(manifest, &self.ignored_optional, precedence, |_| {
             false
         })
-        .map(|(name, range, section)| {
-            let section = aube_lockfile::range_section(manifest, precedence, name, section);
-            (name.clone(), (range.clone(), section))
+        .map(|dep| {
+            let section = aube_lockfile::range_section(manifest, precedence, dep.name, dep.section);
+            (dep.name.clone(), (dep.range.clone(), section))
         })
         .collect()
     }
@@ -1695,6 +1703,9 @@ pub(super) fn workspace_members(
         let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
             .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
+        let Some(pkg_manifest) = super::named_member(&pkg_dir, pkg_manifest) else {
+            continue;
+        };
         if let Some(name) = pkg_manifest.name {
             let version = pkg_manifest.version.unwrap_or_else(|| "0.0.0".to_string());
             versions.insert(name.clone(), version);
@@ -2539,8 +2550,8 @@ fn expand_patterns(
         args.iter()
             .fold(all.then_some(None), |found, (name, spec)| {
                 match name.strip_prefix('!') {
-                    Some(name) if glob_match(name, candidate) => None,
-                    None if found.is_none() && glob_match(name, candidate) => Some(*spec),
+                    Some(name) if pattern_matches(name, candidate) => None,
+                    None if found.is_none() && pattern_matches(name, candidate) => Some(*spec),
                     _ => found,
                 }
             })
@@ -2560,6 +2571,18 @@ fn expand_patterns(
         }
     }
     expanded
+}
+
+/// Drop the members whose folder is gone, as npm's update does. The writer leaves out such
+/// a member's own entry in any case, and what only it needed would stay.
+fn drop_deleted_members(locked: &mut LockfileGraph, root: &Path) {
+    let folders = locked.file_link_importers();
+    let folders: BTreeSet<String> = folders.into_iter().map(str::to_string).collect();
+    locked.importers.retain(|importer, _| {
+        importer == "."
+            || folders.contains(importer)
+            || root.join(importer).join("package.json").is_file()
+    });
 }
 
 /// The projects with a package whose required dependency `locked` has no entry for.

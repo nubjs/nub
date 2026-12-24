@@ -78,18 +78,20 @@ async fn relock(
             .iter()
             .map(|(path, deps)| ((*path).to_string(), manifest(deps))),
     );
-    // pnpm's lockfile keeps no declarations beside a package's edges.
-    let locked = locked.map(|mut graph| {
-        for pkg in graph.packages.values_mut() {
-            pkg.declared_dependencies.clear();
-            pkg.declared_dependencies_known = false;
-        }
-        graph
-    });
+    let locked = locked.map(as_pnpm_locks);
     resolver
         .resolve_workspace(&manifests, locked.as_ref(), &HashMap::new())
         .await
         .expect("resolve failed")
+}
+
+/// pnpm's lockfile keeps no declarations beside a package's edges.
+fn as_pnpm_locks(mut graph: LockfileGraph) -> LockfileGraph {
+    for pkg in graph.packages.values_mut() {
+        pkg.declared_dependencies.clear();
+        pkg.declared_dependencies_known = false;
+    }
+    graph
 }
 
 fn copies<'g>(graph: &'g LockfileGraph, name: &str) -> Vec<&'g str> {
@@ -571,6 +573,38 @@ async fn a_database_peer_is_what_the_paths_to_its_package_provide() {
         let types = &graph.packages["types@1.0.0"];
         let found = types.dependencies.get("typescript").map(String::as_str);
         assert_eq!(found, *expected, "{projects:?}");
+    }
+}
+
+/// `adapter` has `types` as a peer and `typescript` 5.9.3 as a dependency of its own. That
+/// says nothing about `types`, which comes from the project, declared there or not.
+#[tokio::test]
+async fn a_database_peer_is_not_what_a_consumer_of_its_package_depends_on() {
+    let adapter = ("adapter", "1.0.0");
+    let types = ("types", "1.0.0");
+    let older = ("typescript", "5.8.3");
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
+    let cases: &[Case] = &[
+        (&[adapter, types, older], Some("5.8.3")),
+        (&[adapter, types], None),
+        (&[adapter, older], Some("5.8.3")),
+        (&[adapter], None),
+    ];
+    for (project, expected) in cases {
+        let mut packument = make_packument("adapter", &["1.0.0"], "1.0.0");
+        let meta = packument.versions.get_mut("1.0.0").unwrap();
+        meta.dependencies = [("typescript".into(), "5.9.3".into())].into();
+        meta.peer_dependencies = [("types".into(), "1.0.0".into())].into();
+        let mut resolver = resolver([
+            ("adapter".to_string(), packument),
+            pkg("types", "1.0.0", &[], &[]),
+            typescript(),
+        ]);
+        let graph = members(&mut resolver, &[(".", project)]).await;
+        let graph = linked(graph, &database_entry("types@*", "typescript", "*"));
+        let types = &graph.packages["types@1.0.0"];
+        let found = types.dependencies.get("typescript").map(String::as_str);
+        assert_eq!(found, *expected, "{project:?}");
     }
 }
 
@@ -1558,6 +1592,9 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
     let beside: Deps = &[("beside", "1.0.0")];
     let beside_project: Deps = &[("backend", "1.0.0"), ("beside", "1.0.0")];
     let above: Deps = &[("above", "1.0.0")];
+    let above_and_host: Deps = &[("above", "1.0.0"), ("host", "1.0.0")];
+    let asks_above: Deps = &[("above", "1.0.0"), ("asks", "1.0.0")];
+    let asks_in: Deps = &[("asks", "1.0.0"), ("in", "1.0.0")];
     let another_peer: Deps = &[("host", "1.0.0"), ("needs", "1.0.0")];
     let other: Deps = &[("backend", "2.0.0")];
     use PeerHoisting::{Bun, Npm, Pnpm10, Pnpm11};
@@ -1568,6 +1605,12 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
         (true, true, Pnpm11, beside, None, "own 1.1.0"),
         (true, true, Pnpm11, beside_project, None, "peer 2.0.0"),
         (true, true, Pnpm11, above, None, "peer 2.0.0"),
+        (true, true, Pnpm11, above, Some(above), "peer 2.0.0"),
+        (true, true, Pnpm11, above, Some(host), "own 1.1.0"),
+        (true, true, Pnpm11, host, Some(above), "own 1.1.0"),
+        (true, true, Pnpm11, above_and_host, None, "own 1.1.0"),
+        (true, true, Pnpm11, asks_above, Some(above), "peer 2.0.0"),
+        (true, true, Pnpm11, asks_in, Some(above), "own 1.1.0"),
         (true, true, Pnpm11, host, Some(other), "own 1.1.0"),
         (true, true, Pnpm11, another_peer, None, "own 1.1.0"),
         (true, true, Pnpm10, host, None, "own 1.1.0"),
@@ -1575,6 +1618,7 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
         (true, true, Pnpm10, beside, None, "peer 2.0.0"),
         (true, true, Pnpm10, host, Some(other), "peer 2.0.0"),
         (true, true, Pnpm10, another_peer, None, "peer 2.0.0"),
+        (true, true, Pnpm10, host, Some(above), "peer 2.0.0"),
         (false, true, Pnpm11, host, None, "peer 2.0.0"),
         (false, true, Pnpm10, host, None, "peer 2.0.0"),
         (false, false, Pnpm11, host, None, "own 1.1.0"),
@@ -1604,6 +1648,7 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
             package,
             pkg("beside", "1.0.0", &[], project),
             pkg("in", "1.0.0", &[], host),
+            pkg("asks", "1.0.0", &[("host", "*")], &[]),
             pkg(
                 "above",
                 "1.0.0",
@@ -1696,6 +1741,69 @@ async fn a_peer_that_is_not_installed_goes_with_its_provider() {
                 copies(&graph, "backend").first().copied(),
                 expected,
                 "{rules:?}, optional {optional}, auto-install {auto_install}, {after:?}"
+            );
+        }
+    }
+}
+
+/// Measured with pnpm 10.34 to 12.30. Those before 11.28 and 12.7 install nothing for an
+/// optional peer whose link goes, and Nub the package's own dependency.
+#[tokio::test]
+async fn a_link_to_a_project_goes_with_the_project_that_depended_on_it() {
+    let versions = ["1.0.0", "1.1.0", "3.0.0"];
+    let member = PackageJson {
+        name: Some("backend".to_string()),
+        version: Some("2.0.0".to_string()),
+        ..Default::default()
+    };
+    let members = HashMap::from([("backend".to_string(), "2.0.0".to_string())]);
+    for (optional, own, auto_install, expected) in [
+        (true, &[("backend", "^1.0.0")][..], true, Some("1.1.0")),
+        (true, &[("backend", "^1.0.0")], false, Some("1.1.0")),
+        (true, &[], true, None),
+        (false, &[("backend", "^1.0.0")], true, Some("3.0.0")),
+        (false, &[("backend", "^1.0.0")], false, Some("1.1.0")),
+        (false, &[], true, Some("3.0.0")),
+        (false, &[], false, None),
+    ] {
+        let mut host = pkg("host", "1.0.0", &[("backend", "*")], own);
+        if !optional {
+            let meta = host.1.versions.get_mut("1.0.0").unwrap();
+            meta.peer_dependencies_meta.clear();
+        }
+        let backend = make_packument("backend", &versions, "3.0.0");
+        let other = pkg("other", "1.0.0", &[], &[]);
+        let mut resolver = resolver([host, other, ("backend".to_string(), backend)])
+            .with_plain_ranges(aube_util::pkg::PlainRanges::Registry)
+            .with_auto_install_peers(auto_install);
+        let linked = &[("backend", "workspace:*"), ("host", "1.0.0")][..];
+        let another = &[linked[0], linked[1], ("other", "1.0.0")][..];
+        let without = &[("host", "1.0.0")][..];
+        for (before, after, expected) in [
+            (None, linked, Some("2.0.0")),
+            (Some(linked), another, Some("2.0.0")),
+            (None, without, expected),
+            (Some(linked), without, expected),
+        ] {
+            let mut locked = None;
+            for deps in before.into_iter().chain([after]) {
+                let projects = [
+                    (".".to_string(), PackageJson::default()),
+                    ("packages/a".to_string(), manifest(deps)),
+                    ("packages/backend".to_string(), member.clone()),
+                ];
+                let graph = resolver.resolve_workspace(&projects, locked.as_ref(), &members);
+                locked = Some(as_pnpm_locks(graph.await.expect("resolve failed")));
+            }
+            let graph = locked.unwrap();
+            let host = direct(&graph, "packages/a", "host").unwrap();
+            let edge = graph.packages[host].dependencies.get("backend");
+            let found = edge.map(|edge| graph.edge_target("backend", edge).unwrap());
+            let found = found.map(|key| graph.packages[&key].version.as_str());
+            assert_eq!(
+                found, expected,
+                "optional {optional}, own {own:?}, auto-install {auto_install}, \
+                 {before:?} to {after:?}"
             );
         }
     }

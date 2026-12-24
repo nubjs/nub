@@ -12,6 +12,7 @@ use crate::local_source::{LocalManifest, read_local_manifest};
 use crate::package_ext::{apply_package_extensions_to_deps, package_selector_matches};
 use crate::semver_util::{is_semver_range, strip_alias_prefix, version_satisfies};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use aube_util::name_match::NamePatternSet;
 use aube_util::overrides::OverrideMap;
 use aube_util::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +33,7 @@ pub(crate) fn apply_local_manifest_rules(
     aube_registry::drop_optional_overlap(dependencies, optional_dependencies);
     dependencies.retain(|dep, _| !bundled.contains(dep));
     optional_dependencies
-        .retain(|dep, _| !bundled.contains(dep) && !ignored_optional.contains(dep));
+        .retain(|dep, _| !bundled.contains(dep) && !ignored_optional.matches_name(dep));
 }
 
 /// What [`local_dependency_drift`] needs besides the lockfile graph.
@@ -44,6 +45,9 @@ pub struct LocalDependencyContext<'a> {
     /// lockfile records the replacement; a changed override is drift of its own.
     pub overrides: &'a OverrideMap,
     pub ignored_optional: &'a BTreeSet<String>,
+    /// The workspace's projects by the directory a copy of one is made from. A copy depends
+    /// on what the project's own `package.json` says, wherever it is published from.
+    pub projects: &'a BTreeMap<String, &'a aube_manifest::PackageJson>,
     /// Workspace member names, which a plain range may link instead of resolving.
     pub workspace_packages: &'a BTreeSet<String>,
     /// What a `--frozen-lockfile` install links, when the comparison is for one. It accepts an
@@ -159,8 +163,15 @@ pub fn local_dependency_drift(
         {
             return None;
         }
-        // A missing or unreadable target fails the fetch with its own error.
-        let manifest = read_local_manifest(local, context.project_root).ok()?;
+        let project = match local {
+            LocalSource::Directory(_) => context.projects.get(&local.path_posix()),
+            _ => None,
+        };
+        let manifest = match project {
+            Some(project) => LocalManifest::from_package_json((*project).clone()),
+            // A missing or unreadable target fails the fetch with its own error.
+            None => read_local_manifest(local, context.project_root).ok()?,
+        };
         package_drift(graph, pkg, manifest, &overridden, context)
             .map(|reason| format!("{} ({}): {reason}", pkg.name, local.specifier()))
     })
@@ -173,13 +184,13 @@ fn package_drift(
     overridden: &BTreeSet<String>,
     context: &LocalDependencyContext<'_>,
 ) -> Option<String> {
+    let bundled_dependencies = manifest.bundled_names();
     let LocalManifest {
         version,
         mut dependencies,
         mut optional_dependencies,
         peer_dependencies,
         peer_dependencies_meta,
-        bundled_dependencies,
         ..
     } = manifest;
     apply_local_manifest_rules(
@@ -268,6 +279,7 @@ fn package_drift(
         }
     }
 
+    // npm's lockfile ties a bundled name to the copy the tarball ships.
     pkg.dependencies
         .keys()
         .chain(pkg.optional_dependencies.keys())
@@ -276,12 +288,13 @@ fn package_drift(
                 && !optional_dependencies.contains_key(*name)
                 && !peers.contains(name)
                 && !overridden.contains(*name)
-                && !context.ignored_optional.contains(*name)
+                && !context.ignored_optional.matches_name(name)
                 && !pkg.peer_dependencies.contains_key(*name)
                 && !pkg.peer_dependencies_meta.contains_key(*name)
                 && !extensions
                     .iter()
                     .any(|extension| extension.optional_dependencies.contains_key(*name))
+                && !bundled_dependencies.contains(*name)
         })
         .map(|name| format!("manifest removes {name}"))
 }
@@ -304,7 +317,7 @@ fn is_peer_types(name: &str, peers: &BTreeMap<String, String>) -> bool {
 fn peer_drift(
     pkg: &LockedPackage,
     declared: &BTreeMap<String, String>,
-    meta: &BTreeMap<String, aube_lockfile::PeerDepMeta>,
+    meta: &BTreeMap<String, aube_registry::PeerDepMeta>,
     overridden: &BTreeSet<String>,
     added: impl Fn(&str) -> bool,
 ) -> Option<String> {
@@ -476,6 +489,7 @@ mod tests {
             package_extensions,
             overrides: &overrides,
             ignored_optional: &BTreeSet::new(),
+            projects: &BTreeMap::new(),
             workspace_packages: &workspace.iter().map(ToString::to_string).collect(),
             frozen: None,
         };

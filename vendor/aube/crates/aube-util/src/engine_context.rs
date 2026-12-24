@@ -79,9 +79,10 @@ pub enum AddConvention {
 }
 
 /// What a dist-tag stands for while the version it names is too new (measured on npm
-/// 10.9 to 12.2, pnpm 10.34 to 12.30, Bun 1.4 and Yarn 4.19). A version that is
-/// deprecated is the last choice everywhere, and none is above the one it names. pnpm 10
-/// goes above it, to a release that `latest` was moved back from.
+/// 10.9 to 12.2, pnpm 10.34 to 12.30, Bun 1.4 and Yarn 4.19) or refused by
+/// `trustPolicy`. A version that is deprecated is the last choice everywhere, and none is
+/// above the one it names. pnpm 10 goes above it, to a release that `latest` was moved
+/// back from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TagStandIn {
     /// The highest version of the same major, a prerelease for a prerelease. Then, for a
@@ -102,6 +103,38 @@ pub enum TagStandIn {
     Yarn,
 }
 
+/// Whose dependencies on one kind of source an install takes, as npm's `allow-git` and
+/// its siblings say it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Allow {
+    #[default]
+    All,
+    /// Those the project and its workspace members ask for, and no package's.
+    Root,
+    None,
+}
+
+impl Allow {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Root => "root",
+            Self::None => "none",
+        }
+    }
+}
+
+/// npm's `allow-git`, `allow-remote`, `allow-file`, and `allow-directory`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllowedSources {
+    pub git: Allow,
+    /// An archive at a URL.
+    pub remote: Allow,
+    /// An archive on this disk.
+    pub file: Allow,
+    pub directory: Allow,
+}
+
 /// Which of a project's settings go along to the install of a git dependency's
 /// checkout, which its `prepare` needs (measured on npm 10.9 to 12.2, pnpm 10.34 to
 /// 12.30 and Yarn 1.22).
@@ -114,6 +147,19 @@ pub enum CheckoutSettings {
     Set,
     /// Those, and the default registry where nobody set one: pnpm 10 and earlier.
     SetAndRegistry,
+}
+
+/// What becomes of a workspace member whose `package.json` has no name, or an empty one
+/// (measured on npm 11 and 12, pnpm 10 to 12, and Bun 1.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NamelessMembers {
+    /// It is installed and no sibling can name it: pnpm, which goes by a project's path.
+    #[default]
+    Kept,
+    /// It goes by the name of its folder: npm.
+    NamedByFolder,
+    /// It is no member, and gets none of its dependencies: Bun.
+    LeftOut,
 }
 
 /// Which project `.npmrc` files a command inside a workspace reads. Every
@@ -130,6 +176,27 @@ pub enum WorkspaceNpmrc {
     /// The root `.npmrc` alone; a member `.npmrc` is never read: pnpm 11, npm,
     /// Bun.
     RootOnly,
+}
+
+/// The YAML writer a pnpm release writes `pnpm-lock.yaml` with. They lay a
+/// lockfile out alike and part only on which strings read back as numbers,
+/// and so get quoted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PnpmYamlWriter {
+    /// The `@zkochan/js-yaml` fork of pnpm 9, 10 before 10.34.10 and 11
+    /// before 11.29.0, which pnpm 12 ported before 12.23.0: a number may
+    /// carry `_` separators (`1_000`).
+    JsYamlFork,
+    /// js-yaml 4.3.2, from pnpm 10.34.10: no separators, and a number too
+    /// large for a double (`1e400`) is a string.
+    JsYaml4,
+    /// pnpm 11's own writer, from 11.29.0: no separators, and a sign before a
+    /// leading-dot float (`+.5`).
+    Pnpm11,
+    /// pnpm 12's, from 12.23.0: the fork's separators and pnpm 11's signed
+    /// leading-dot float.
+    #[default]
+    Pnpm12,
 }
 
 /// Whose rules supply a peer that nothing on its package's path provides: which
@@ -282,6 +349,9 @@ pub struct EngineContext {
     /// Whether that member is linked where the registry has a newer version in
     /// the range, unless the project sets `preferWorkspacePackages`.
     pub member_pick: MemberPick,
+
+    /// What becomes of a workspace member without a name.
+    pub nameless_members: NamelessMembers,
 
     /// Whether an install checks the versions its lockfile holds against a
     /// `minimumReleaseAge` that the project or the user set, as pnpm 11 and 12
@@ -445,6 +515,28 @@ pub struct EngineContext {
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
 
+    /// Whether `pnpm-lock.yaml` records a package's `engines` as pnpm 9 to
+    /// 11 do: every entry of the declared value but a `*` one, so a legacy
+    /// array is recorded by index (`{'0': node >= 0.8}`), a string by
+    /// character, and a number or a nested map as declared. pnpm 12 records
+    /// only the string ranges of the object form, which is the default.
+    pub pnpm_engines_verbatim: bool,
+
+    /// Whether `pnpm-lock.yaml` records a declared empty
+    /// `bundledDependencies: []`, as pnpm before 11.19.0 does. Later pnpm
+    /// records only names or `true`, which is the default.
+    pub pnpm_records_empty_bundled_dependencies: bool,
+
+    /// Whether a project in `pnpm-lock.yaml` has `dependencies`,
+    /// `optionalDependencies`, `devDependencies`, and `dependenciesMeta` first and in
+    /// this order, as pnpm 9 writes them. Later pnpm sorts all keys of a project by
+    /// name, which is the default.
+    pub pnpm_puts_dependencies_first: bool,
+
+    /// The writer the declared pnpm writes `pnpm-lock.yaml` with. The newest,
+    /// pnpm 12's, is the default.
+    pub pnpm_yaml_writer: PnpmYamlWriter,
+
     /// The ways the project's package manager may select among the overrides
     /// that match one dependency, which decide the specifier its lockfile
     /// records. Every pnpm's when no version is known, as any may have written
@@ -461,6 +553,9 @@ pub struct EngineContext {
     /// root's; see [`WorkspaceNpmrc`]. Both layers are project-scope, so both
     /// keep the project trust tier.
     pub workspace_npmrc: WorkspaceNpmrc,
+
+    /// Whose rule finds the user's `.npmrc`, where a login is read from and saved to.
+    pub npmrc_home: crate::home::NpmrcHome,
 
     /// Which projects below a workspace root are the workspace's.
     pub workspace_membership: WorkspaceMembership,
@@ -669,6 +764,10 @@ pub struct EngineContext {
     /// to meet the limit, never one the lockfile has.
     pub npm_release_age: bool,
 
+    /// What npm's `allow-git` and its siblings are where nobody sets them. `None` where
+    /// they aren't read, which is every project that isn't npm's.
+    pub npm_sources: Option<AllowedSources>,
+
     /// Replacement `packageExtensions` source. `Some(map)` makes the supplied
     /// map the manifest's *sole* packageExtensions contribution —
     /// `PackageJson::package_extensions` returns it verbatim instead of
@@ -765,6 +864,18 @@ pub enum PnpmSettings {
     Workspace,
 }
 
+impl PnpmSettings {
+    /// Where the pnpm `release` reads them.
+    pub fn of(release: (u64, u64, u64)) -> Self {
+        match release {
+            release if release >= (11, 0, 0) => Self::Workspace,
+            release if release < (10, 5, 0) => Self::Manifest,
+            release if release < (10, 5, 1) => Self::ManifestOverrides,
+            _ => Self::ManifestFirst,
+        }
+    }
+}
+
 /// The field a project's package manager reads overrides from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverridesHome {
@@ -789,6 +900,7 @@ impl Default for EngineContext {
             pnpm_settings: PnpmSettings::ManifestFirst,
             plain_ranges: PlainRanges::Members,
             member_pick: MemberPick::Member,
+            nameless_members: NamelessMembers::Kept,
             checks_locked_versions: false,
             ci_freezes_preferred_lockfile: false,
             vendor_variables_mean_ci: false,
@@ -809,9 +921,14 @@ impl Default for EngineContext {
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,
             frozen_accepts_local_drift: false,
+            pnpm_engines_verbatim: false,
+            pnpm_records_empty_bundled_dependencies: false,
+            pnpm_puts_dependencies_first: false,
+            pnpm_yaml_writer: PnpmYamlWriter::Pnpm12,
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
+            npmrc_home: crate::home::NpmrcHome::Npm,
             workspace_membership: WorkspaceMembership::EveryProject,
             pnpm_yaml_marks_workspaces: false,
             invocation_dir: None,
@@ -837,6 +954,7 @@ impl Default for EngineContext {
             replaces_registry_host: false,
             named_registries: NamedRegistries::default(),
             npm_release_age: false,
+            npm_sources: None,
             embedder_package_extensions: None,
             bundled_package_extensions: None,
             enforce_package_extensions_checksum: false,
@@ -874,6 +992,12 @@ impl EngineContext {
     /// and 12.6 began that, and 12.30 refuses it again.
     pub fn frozen_skips_unresolved_optionals(&self) -> bool {
         self.pnpm_has_change((28, 0), (6, 0)) && !self.pnpm_reaches((12, 30, 0))
+    }
+
+    /// Whether an install holds a lockfile it takes as it is to `blockExoticSubdeps`.
+    /// pnpm 11.29 and 12.23 began that.
+    pub fn checks_locked_subdependencies(&self) -> bool {
+        self.checks_locked_versions && self.pnpm_has_change((29, 0), (23, 0))
     }
 
     /// Whether the project's pnpm has a change that a release of 11 and one of 12 brought,

@@ -1,4 +1,4 @@
-use crate::source::percent_decode;
+use crate::source::{percent_decode, percent_encode};
 use crate::{
     DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     RemoteTarballSource,
@@ -191,8 +191,7 @@ pub(super) fn parse_berry_str(
             .find_map(|spec| spec_locator(spec))
             .and_then(|locator| locator_dir(&locator));
         let local_path = || {
-            let path = strip_hash_fragment(res_body);
-            let path = Path::new(path.split_once("::").map_or(path, |(path, _)| path));
+            let path = Path::new(path_of(res_body));
             rebase_on_workspace(base_dir.as_deref().unwrap_or("."), path)
         };
 
@@ -367,6 +366,14 @@ pub(super) fn parse_berry_str(
             }
         }
 
+        let yarn_archive_url = match res_protocol {
+            "npm" => qualifier(resolution, "__archiveUrl"),
+            // Within the package it patches.
+            "patch" => percent_decode(strip_hash_fragment(res_body))
+                .and_then(|patched| qualifier(&patched, "__archiveUrl")),
+            _ => None,
+        };
+
         // Transitive deps: `name: "protocol:range"`. We store the raw
         // header-style spec (`name@protocol:range`) and rewrite to a
         // dep_path in pass two.
@@ -447,6 +454,7 @@ pub(super) fn parse_berry_str(
                     ),
                     integrity: None,
                     yarn_checksum: block.checksum,
+                    yarn_archive_url,
                     dependencies: raw_deps_specs,
                     optional_dependencies: optional_deps_specs,
                     os,
@@ -738,8 +746,8 @@ pub(super) fn parse_berry_str(
             crate::SectionPrecedence::YarnBerry,
             |_| false,
         );
-        for (name, range, dep_type) in declared {
-            push_direct(name, range, dep_type, owner, &mut out, skipped)?;
+        for dep in declared {
+            push_direct(dep.name, dep.range, dep.dep_type, owner, &mut out, skipped)?;
         }
         Ok(out)
     };
@@ -818,7 +826,7 @@ pub(super) fn parse_berry_str(
             crate::SectionPrecedence::YarnBerry,
             |_| false,
         );
-        for (name, range, _) in declared {
+        for crate::Declaration { name, range, .. } in declared {
             let Some(catalog) = aube_util::pkg::catalog_name(range) else {
                 continue;
             };
@@ -1030,11 +1038,14 @@ pub(super) fn parse_conditions(
 /// (`…::locator=app%40workspace%3Apackages%2Fapp` gives
 /// `app@workspace:packages/app`).
 fn spec_locator(spec: &str) -> Option<String> {
+    qualifier(spec, "locator")
+}
+
+/// What `spec` has for `key` among the `::a=1&b=2` that Yarn puts behind one.
+fn qualifier(spec: &str, key: &str) -> Option<String> {
     let (_, qualifiers) = spec.split_once("::")?;
-    let locator = qualifiers
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("locator="))?;
-    percent_decode(locator)
+    let mut pairs = qualifiers.split('&').filter_map(|it| it.split_once('='));
+    percent_decode(pairs.find(|(name, _)| *name == key)?.1)
 }
 
 /// The first of yarn's ordered `resolutions` that rewrites `name@range` as
@@ -1194,13 +1205,20 @@ pub(super) fn rebase_on_workspace(dir: &str, path: &std::path::Path) -> PathBuf 
     out
 }
 
+/// The path in the body of a `file:`, `link:`, `portal:` or `exec:` resolution. Yarn
+/// puts a `#…` behind it, and for some a `::locator=…` alone: Yarn 3 for an archive.
+fn path_of(body: &str) -> &str {
+    let path = strip_hash_fragment(body);
+    path.split_once("::").map_or(path, |(path, _)| path)
+}
+
 /// Resolve a `file:`-protocol body like `./vendor/foo` or
 /// `./vendor/foo-1.0.0.tgz#hash` to a [`LocalSource`]. The fragment
 /// (`#...`) that berry appends to pin the imported checksum is
 /// stripped — aube's `LocalSource` records the path only, and the
 /// checksum round-trips via `yarn_checksum`.
 pub(super) fn file_protocol_source(body: &str) -> LocalSource {
-    let path = PathBuf::from(strip_hash_fragment(body));
+    let path = PathBuf::from(path_of(body));
     let is_tarball = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1545,7 +1563,13 @@ pub(crate) fn render_berry(
         out.push_str(&pkg.version);
         out.push('\n');
         out.push_str("  resolution: ");
-        out.push_str(&quote_yaml_scalar(&exact_spec));
+        let resolution = match unusual_archive_url(pkg) {
+            Some(url) if !resolved_patched.contains_key(&pkg.spec_key()) => {
+                format!("{exact_spec}::__archiveUrl={}", percent_encode(url))
+            }
+            _ => exact_spec,
+        };
+        out.push_str(&quote_yaml_scalar(&resolution));
         out.push('\n');
 
         // Dependencies / peerDependencies / dependenciesMeta /
@@ -1620,6 +1644,19 @@ pub(crate) fn render_berry(
     }
 
     Ok(out)
+}
+
+/// Where the archive of a registry package is, unless it is where Yarn looks for one
+/// that its lockfile says nothing about.
+fn unusual_archive_url(pkg: &LockedPackage) -> Option<&str> {
+    let unusual = |url: &&String| {
+        pkg.local_source.is_none()
+            && crate::registry_tarball_url_is_not_derivable(pkg.registry_name(), &pkg.version, url)
+    };
+    let known = pkg.yarn_archive_url.as_ref();
+    known
+        .or_else(|| pkg.tarball_url.as_ref().filter(unusual))
+        .map(String::as_str)
 }
 
 /// The canonical header-spec used for a berry block's first

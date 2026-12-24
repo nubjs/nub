@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// rather than copying it. The resolver and the lifecycle pass that builds
 /// linked directories both read this, so a link never misses its build.
 pub(crate) fn links_file_directories(kind: Option<LockfileKind>) -> bool {
-    matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
+    kind.is_some_and(LockfileKind::is_npm)
 }
 
 /// Whether the package manager of `kind` reads a directory given as a bare path
@@ -576,12 +576,12 @@ pub(crate) fn resolve_force_metadata_primer(ctx: &aube_settings::ResolveCtx<'_>)
     aube_settings::resolved::force_metadata_primer(ctx)
 }
 
-pub(crate) fn resolve_dependency_policy(
+/// The `packageExtensions` an install applies, in precedence order: the
+/// project's, then the compatibility databases unless `ignoreCompatibilityDb`.
+pub(crate) fn resolve_package_extensions(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<aube_resolver::DependencyPolicy> {
-    let mut policy = aube_resolver::DependencyPolicy::default();
-
+) -> miette::Result<Vec<aube_resolver::PackageExtension>> {
     validate_package_extension_containers(manifest, ctx)?;
     let package_extensions = effective_package_extensions(manifest, ctx);
     // User/project extensions first, then standalone and embedder-supplied
@@ -619,7 +619,17 @@ pub(crate) fn resolve_dependency_policy(
             ));
         }
     }
-    policy.package_extensions = extensions;
+    Ok(extensions)
+}
+
+pub(crate) fn resolve_dependency_policy(
+    manifest: &aube_manifest::PackageJson,
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<aube_resolver::DependencyPolicy> {
+    let mut policy = aube_resolver::DependencyPolicy {
+        package_extensions: resolve_package_extensions(manifest, ctx)?,
+        ..Default::default()
+    };
 
     let mut allowed_deprecated = manifest.allowed_deprecated_versions();
     merge_string_map_setting(ctx, "allowedDeprecatedVersions", &mut allowed_deprecated);
@@ -627,8 +637,46 @@ pub(crate) fn resolve_dependency_policy(
 
     policy.trust_check = resolve_trust_check(ctx);
     policy.block_exotic_subdeps = aube_settings::resolved::block_exotic_subdeps(ctx);
+    policy.allowed_sources = allowed_sources(ctx)?;
 
     Ok(policy)
+}
+
+/// npm's `allow-git`, `allow-remote`, `allow-file`, and `allow-directory`, or everything
+/// where the project isn't npm's.
+pub(crate) fn allowed_sources(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<aube_util::AllowedSources> {
+    use aube_settings::resolved;
+    use aube_util::{Allow, AllowedSources};
+
+    let Some(unset) = aube_util::engine_context().npm_sources else {
+        return Ok(AllowedSources::default());
+    };
+    // npm skips an empty variable.
+    let env = ctx.env.iter().filter(|(_, value)| !value.is_empty());
+    let env: Vec<_> = env.cloned().collect();
+    let ctx = &aube_settings::ResolveCtx { env: &env, ..*ctx };
+    let read = |key: &str, value: Option<String>, unset: Allow| match value.as_deref() {
+        None => Ok(unset),
+        Some("all") => Ok(Allow::All),
+        Some("root") => Ok(Allow::Root),
+        Some("none") => Ok(Allow::None),
+        Some(other) => Err(miette!(
+            help = "write `all`, `root`, or `none`",
+            "`{key}={other}` isn't a value that npm takes"
+        )),
+    };
+    Ok(AllowedSources {
+        git: read("allow-git", resolved::allow_git(ctx), unset.git)?,
+        remote: read("allow-remote", resolved::allow_remote(ctx), unset.remote)?,
+        file: read("allow-file", resolved::allow_file(ctx), unset.file)?,
+        directory: read(
+            "allow-directory",
+            resolved::allow_directory(ctx),
+            unset.directory,
+        )?,
+    })
 }
 
 /// `trustPolicy` with the settings beside it, `None` for `off`.
@@ -675,6 +723,7 @@ pub(crate) fn resolve_trust_check(
         true if engine.checks_locked_versions => TrustRules::Pnpm11,
         true => TrustRules::Pnpm10,
     };
+    let undated = super::super::release_age::undated_versions(ctx);
     Some(match rules {
         // An explicit user `trustPolicyIgnoreAfter` wins (including `0`, which
         // re-enables the full check); when unset, fall back to the embedder-fixed
@@ -684,14 +733,13 @@ pub(crate) fn resolve_trust_check(
             rules,
             exclude: TrustExcludeRules::with_defaults_and_user_rules(exclude),
             ignore_after: ignore_after.or(aube_util::embedder().trust_policy_ignore_after_default),
-            needs_times: false,
+            undated,
         },
         TrustRules::Pnpm10 | TrustRules::Pnpm11 => TrustCheck {
             rules,
             exclude,
             ignore_after,
-            needs_times: rules == TrustRules::Pnpm10
-                || !resolved::minimum_release_age_ignore_missing_time(ctx),
+            undated,
         },
     })
 }
@@ -804,6 +852,8 @@ pub(crate) fn optional_filter(
                 crate::engines::effective_node_version(node_version.as_deref())
             })
             .flatten(),
+        // The install itself reports a value that npm doesn't take.
+        sources: allowed_sources(ctx).unwrap_or_default(),
     }
 }
 
@@ -1487,6 +1537,13 @@ pub(crate) fn configure_resolver(
     if cache_full_packuments {
         resolver = resolver.with_packument_full_cache(cache_dir.join("packuments-full-v1"));
     }
+    // A lockfile that doesn't name the peers of a package has no place for the copies.
+    let injected_projects = target_lockfile_kind
+        .is_none_or(aube_lockfile::LockfileKind::records_peer_contexts)
+        .then(|| aube_resolver::InjectedProjects {
+            all: aube_settings::resolved::inject_workspace_packages(settings_ctx),
+            dedupe: aube_settings::resolved::dedupe_injected_deps(settings_ctx),
+        });
     let mut resolver = resolver
         .with_auto_install_peers(auto_install_peers)
         .with_optional_importer_peers(
@@ -1499,6 +1556,7 @@ pub(crate) fn configure_resolver(
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)
         .with_recorded_settings(recorded_settings(settings_ctx))
+        .with_injected_projects(injected_projects)
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
         .with_lockfile_per_project(resolve_lockfile_per_project(settings_ctx))
         .with_registry_supports_time_field(registry_supports_time_field)
@@ -1522,6 +1580,7 @@ pub(crate) fn configure_resolver(
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
         .with_linked_paths(links_bare_directories(target_lockfile_kind))
+        .with_full_metadata(target_lockfile_kind.is_some_and(LockfileKind::is_npm))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),
@@ -1618,8 +1677,8 @@ pub(super) fn check_unmet_peers(
 /// pnpm's tolerance for config typos.
 #[derive(Debug, Default)]
 pub(crate) struct PeerDependencyRules {
-    ignore_missing: Vec<glob::Pattern>,
-    allow_any: Vec<glob::Pattern>,
+    ignore_missing: aube_util::name_match::NameMatcher,
+    allow_any: aube_util::name_match::NameMatcher,
     /// Keys are pnpm selectors: either a bare peer name (`react`) or a
     /// scoped `parent>peer` pair (`styled-components>react`). Values are
     /// additional semver ranges; a peer resolving inside *either* the
@@ -1653,8 +1712,8 @@ impl PeerDependencyRules {
         );
 
         Self {
-            ignore_missing: compile_peer_patterns("ignoreMissing", &ignore_missing_raw),
-            allow_any: compile_peer_patterns("allowAny", &allow_any_raw),
+            ignore_missing: aube_util::name_match::NameMatcher::for_project(&ignore_missing_raw),
+            allow_any: aube_util::name_match::NameMatcher::for_project(&allow_any_raw),
             allowed_versions,
         }
     }
@@ -1662,10 +1721,10 @@ impl PeerDependencyRules {
     /// True when an `UnmetPeer` should be suppressed from warn/error
     /// output because one of the three rules covers it.
     pub(crate) fn silences(&self, u: &aube_resolver::UnmetPeer) -> bool {
-        if u.found.is_none() && self.ignore_missing.iter().any(|p| p.matches(&u.peer_name)) {
+        if u.found.is_none() && self.ignore_missing.matches(&u.peer_name) {
             return true;
         }
-        if self.allow_any.iter().any(|p| p.matches(&u.peer_name)) {
+        if self.allow_any.matches(&u.peer_name) {
             return true;
         }
         if let Some(found) = u.found.as_deref()
@@ -1697,21 +1756,6 @@ fn matches_range(range: &str, found: &node_semver::Version) -> bool {
         Ok(r) => r.satisfies_node(found),
         Err(_) => false,
     }
-}
-
-fn compile_peer_patterns(field: &str, raw: &[String]) -> Vec<glob::Pattern> {
-    raw.iter()
-        .filter_map(|p| match glob::Pattern::new(p) {
-            Ok(pat) => Some(pat),
-            Err(err) => {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_INVALID_PEER_PATTERN,
-                    "ignoring invalid peerDependencyRules.{field} pattern {p:?}: {err}"
-                );
-                None
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -2019,19 +2063,22 @@ mod peer_dependency_rules_tests {
         allowed_versions: &[(&str, &str)],
     ) -> PeerDependencyRules {
         PeerDependencyRules {
-            ignore_missing: ignore_missing
-                .iter()
-                .map(|p| glob::Pattern::new(p).unwrap())
-                .collect(),
-            allow_any: allow_any
-                .iter()
-                .map(|p| glob::Pattern::new(p).unwrap())
-                .collect(),
+            ignore_missing: aube_util::name_match::NameMatcher::new(ignore_missing, true),
+            allow_any: aube_util::name_match::NameMatcher::new(allow_any, true),
             allowed_versions: allowed_versions
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
         }
+    }
+
+    /// pnpm's matcher: ignores alone take every other peer.
+    #[test]
+    fn a_list_of_ignores_alone_silences_every_other_peer() {
+        let r = rules(&["!other"], &["!other"], &[]);
+        assert!(r.silences(&unmet("parent", "react", "^18.0.0", None)));
+        assert!(r.silences(&unmet("parent", "react", "^18.0.0", Some("17.0.2"))));
+        assert!(!r.silences(&unmet("parent", "other", "^1.0.0", Some("2.0.0"))));
     }
 
     #[test]

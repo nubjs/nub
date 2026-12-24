@@ -15,8 +15,9 @@ use super::sweep::{linked_entries, sweep_orphaned_aube_entries};
 use super::workspace::importer_project_dir;
 use super::{InstallPhaseTimings, delta, gvs, unreviewed_builds};
 use crate::commands::inject;
+use crate::diagnostic::IntoDiagnostic;
 use crate::state;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct FinalizePhaseInput<'a> {
@@ -33,6 +34,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) manifests: &'a [(String, aube_manifest::PackageJson)],
     /// What the install read from each `package.json`, by importer path.
     pub(super) manifest_reads: &'a BTreeMap<String, state::ManifestRead>,
+    /// See [`super::workspace::WorkspaceInstallPlan::left_out`].
+    pub(super) left_out: &'a [String],
     pub(super) manifest: &'a aube_manifest::PackageJson,
     pub(super) lifecycle_manifests: &'a [(String, aube_manifest::PackageJson)],
     /// The importers that run their own lifecycle hooks
@@ -267,6 +270,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         has_workspace,
         manifests,
         manifest_reads,
+        left_out,
         manifest,
         lifecycle_manifests,
         project_hook_importers,
@@ -301,7 +305,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         workspace_selection,
         lockfile_behind,
         locked_versions_checked,
-        mut injected_copies,
+        injected_copies,
         optional_engines,
         advisory_vetting_owed,
         dep_selection,
@@ -597,10 +601,25 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             }
             Ok(())
         };
+        let copies = inject::ProjectCopies {
+            root_dir: cwd,
+            graph: graph_for_link,
+            aube_dir,
+            virtual_store_dir_max_length,
+            placements: placements_ref,
+        };
         for (importer_path, importer_manifest) in projects {
             relink_built()?;
             let project_dir = importer_project_dir(cwd, importer_path);
             let hooks = project_stages.hooks(include_dev, importer_path == ".");
+            // Other projects can have a copy of this one, which lacks what the
+            // hooks build. Their own hooks come next and may load it.
+            let runs = |hook: &aube_scripts::LifecycleHook| {
+                importer_manifest.scripts.contains_key(hook.script_name())
+            };
+            let copied = (has_workspace && hooks.iter().any(runs))
+                .then(|| copies.of(Some(importer_path)))
+                .transpose()?;
             for &hook in hooks {
                 if hook == aube_scripts::LifecycleHook::PreInstall
                     && importer_path == "."
@@ -619,25 +638,8 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 )
                 .await?;
             }
-            // Other projects can have a copy of this one, which lacks what the
-            // hooks just built. Their own hooks come next and may load it.
-            let ran = |hook: &aube_scripts::LifecycleHook| {
-                importer_manifest.scripts.contains_key(hook.script_name())
-            };
-            if has_workspace
-                && matches!(node_linker, aube_linker::NodeLinker::Isolated)
-                && hooks.iter().any(ran)
-            {
-                injected_copies.extend(inject::apply_injected(
-                    cwd,
-                    modules_dir_name,
-                    aube_dir,
-                    virtual_store_dir_max_length,
-                    graph_for_link,
-                    manifests,
-                    ws_dirs,
-                    Some(importer_path),
-                )?);
+            if let Some(copied) = copied {
+                copies.fill_again(importer_path, &copied)?;
             }
         }
         relink_built()?;
@@ -735,13 +737,15 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         // What the install resolved from, not what the files hold now: an edit
         // made while it ran was not installed. An npm `file:` directory's
         // manifest feeds the lockfile as a member's does, so an edit to it
-        // must miss the warm path too.
+        // must miss the warm path too. A member that is left out was read as well, and the
+        // next install would take it for a new one.
         let package_jsons = state::package_json_reads(
             cwd,
             manifests
                 .iter()
                 .map(|(rel, _)| rel.as_str())
-                .chain(graph.file_link_importers()),
+                .chain(graph.file_link_importers())
+                .chain(left_out.iter().map(String::as_str)),
             manifest_reads,
         );
         // One parse for every prior-install field this block consumes.

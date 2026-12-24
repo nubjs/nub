@@ -106,6 +106,51 @@ pub struct MinimumReleaseAge {
     /// resolver falls back to the lowest satisfying version, ignoring
     /// the cutoff for that pick only.
     pub strict: bool,
+    /// See [`Self::undated`].
+    pub undated: UndatedVersions,
+}
+
+/// What a limit does with a version whose publish time the registry doesn't give.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UndatedVersions {
+    /// No limit admits it: a version of unknown age could be a minute old. pnpm 10 has
+    /// the same rule.
+    #[default]
+    Refused,
+    /// It passes, as in npm and Bun.
+    Passed,
+    /// The rule of pnpm 11: some registries date only what they published themselves, and
+    /// one that leaves out a single version of a package counts as one without times. All
+    /// versions of the package pass then, or none does.
+    ByPackage { pass: bool },
+}
+
+impl UndatedVersions {
+    pub(crate) fn pass(self) -> bool {
+        match self {
+            Self::Refused => false,
+            Self::Passed => true,
+            Self::ByPackage { pass } => pass,
+        }
+    }
+
+    /// Whether a setting refuses what the project's package manager takes.
+    pub(crate) fn is_off(self) -> bool {
+        self == Self::ByPackage { pass: false }
+    }
+
+    /// Whether the registry keeps publish times, by what a packument with these
+    /// `versions` says.
+    pub(crate) fn dates<'a>(
+        self,
+        time: &BTreeMap<String, String>,
+        versions: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        match self {
+            Self::ByPackage { .. } => aube_registry::dates_all_versions(time, versions),
+            Self::Refused | Self::Passed => aube_registry::dates_versions(time),
+        }
+    }
 }
 
 impl Default for MinimumReleaseAge {
@@ -117,6 +162,7 @@ impl Default for MinimumReleaseAge {
             limit: AgeLimit::Minutes(0),
             exclude: crate::trust::PackageVersionPolicy::empty(),
             strict: false,
+            undated: UndatedVersions::default(),
         }
     }
 }
@@ -128,6 +174,7 @@ pub struct DependencyPolicy {
     /// `trustPolicy: no-downgrade`, or `None` for `off`.
     pub trust_check: Option<crate::trust::TrustCheck>,
     pub block_exotic_subdeps: bool,
+    pub allowed_sources: aube_util::AllowedSources,
 }
 
 impl Default for DependencyPolicy {
@@ -139,6 +186,7 @@ impl Default for DependencyPolicy {
             // that builds a `Resolver` without the settings.
             trust_check: Some(crate::trust::TrustCheck::default()),
             block_exotic_subdeps: true,
+            allowed_sources: aube_util::AllowedSources::default(),
         }
     }
 }
@@ -166,6 +214,24 @@ impl MinimumReleaseAge {
     /// raw strings doubles as an instant compare.
     pub fn cutoff(&self) -> Option<String> {
         self.limit.latest().map(format_instant)
+    }
+
+    /// What the limit does with versions that the registry doesn't date. A lenient one
+    /// falls back rather than fail, so it takes them.
+    pub fn undated(&self) -> UndatedVersions {
+        match self.undated {
+            UndatedVersions::Refused => self.undated_in_primer(),
+            undated => undated,
+        }
+    }
+
+    /// The same for the bundled metadata, whose gaps say nothing about the registry.
+    pub(crate) fn undated_in_primer(&self) -> UndatedVersions {
+        if self.strict {
+            UndatedVersions::Refused
+        } else {
+            UndatedVersions::Passed
+        }
     }
 
     /// Whether `exclude` lets `name@version` past the limit. `parsed` saves parsing
@@ -281,7 +347,7 @@ pub struct ResolvedPackage {
     pub os: aube_lockfile::PlatformList,
     pub cpu: aube_lockfile::PlatformList,
     pub libc: aube_lockfile::PlatformList,
-    pub engines: BTreeMap<String, String>,
+    pub engines: aube_manifest::Engines,
     /// Deprecation message from the registry, carried forward so the
     /// install command can render user-facing warnings without a
     /// second packument fetch. Only populated on the fresh-resolve
@@ -323,6 +389,18 @@ impl ResolvedPackage {
     pub fn named_registry(&self) -> Option<&str> {
         aube_lockfile::registry_in_key(&self.name, &self.dep_path)
     }
+}
+
+/// Whose dependencies on workspace projects are copies: pnpm's `injected` ones. A linked
+/// project loads the peers it has itself. A copy is a package, `ui@file:ui`, and binds
+/// its peers where it is installed.
+#[derive(Debug, Clone, Copy)]
+pub struct InjectedProjects {
+    /// `injectWorkspacePackages`: everybody's. Otherwise those that `dependenciesMeta`
+    /// marks as `injected`.
+    pub all: bool,
+    /// `dedupeInjectedDeps`: link the project after all where a copy would be the same.
+    pub dedupe: bool,
 }
 
 /// Which version-picking strategy the resolver uses for a workspace.

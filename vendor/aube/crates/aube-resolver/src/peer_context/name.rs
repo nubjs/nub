@@ -7,6 +7,7 @@
 //! the name its own subtree gave it.
 
 use super::bind::{Bound, Edge, Peer, Target, on_cycle};
+use super::copies::{self, ProjectCopies};
 use super::{
     PeerContextOptions, canonical_tail, effective_peer_suffix, join_peer_segments,
     link_path_to_peer_version,
@@ -20,7 +21,7 @@ use std::rc::Rc;
 
 /// What a segment of a copy's suffix names.
 #[derive(Clone, PartialEq, Eq)]
-enum Provider {
+pub(super) enum Provider {
     Copy(usize),
     /// Written as it is, with nothing nested: a `link:` package's path, the manifest
     /// version of a `portal:` one, which pnpm lacks, or the tail of an edge whose
@@ -28,7 +29,7 @@ enum Provider {
     Version(Rc<str>),
 }
 
-type Segments = BTreeMap<Peer, Provider>;
+pub(super) type Segments = BTreeMap<Peer, Provider>;
 
 /// The importers and packages of a graph with its peers bound.
 pub(super) type Contextualized = (
@@ -40,6 +41,7 @@ pub(super) fn contextualize(
     mut bound: Bound<'_>,
     graph: &LockfileGraph,
     options: &PeerContextOptions,
+    copies: Option<&ProjectCopies<'_>>,
 ) -> Contextualized {
     let (segments, mixed) = segments(&bound);
     let named: Vec<Vec<usize>> = segments.iter().map(named_copies).collect();
@@ -76,11 +78,19 @@ pub(super) fn contextualize(
     }
     let stands_for: Vec<usize> = keys.iter().map(|key| standing[&**key]).collect();
     redirect(&mut bound, |node| stands_for[node]);
+    let linked = copies
+        .map(|copies| copies.same_as_linked(&bound, &graph.importers, &keys, &widened))
+        .unwrap_or_default();
+    for &(importer, at) in &linked {
+        bound.importers[importer][at] = Target::Absent("");
+    }
     if options.dedupe_peer_dependents {
         let copies = (0..keys.len()).filter(|node| stands_for[*node] == *node);
         merge_dependents(&mut bound, copies, &keys, &widened);
     }
-    emit(&bound, &graph.importers, &keys)
+    let (mut importers, mut packages) = emit(&bound, &graph.importers, &keys);
+    copies::link(&linked, &mut importers, &mut packages, graph);
+    (importers, packages)
 }
 
 /// How far below a project each copy first appears.
@@ -514,7 +524,7 @@ fn size(bound: &Bound, segments: &[Segments], node: usize) -> usize {
 /// recursion lets a package whose dependency carries a peer absorb the copy whose
 /// dependency does not, while a dependency bound to another version of a peer keeps
 /// the two apart. A pair reached twice counts as fitting, which ends a cycle.
-fn fits(bound: &Bound, segments: &[Segments], smaller: usize, larger: usize) -> bool {
+pub(super) fn fits(bound: &Bound, segments: &[Segments], smaller: usize, larger: usize) -> bool {
     let mut seen: FxHashSet<(usize, usize)> = FxHashSet::default();
     let mut pending = vec![(smaller, larger)];
     while let Some((smaller, larger)) = pending.pop() {

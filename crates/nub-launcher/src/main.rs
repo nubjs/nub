@@ -1820,7 +1820,7 @@ fn version_manager_dirs() -> Vec<NodeDir> {
             .filter(|p| p.is_absolute())
     };
     #[cfg(not(windows))]
-    let home = dirs_next::home_dir();
+    let home = nub_core::home::user_home();
     #[cfg(not(windows))]
     let under_home = |rel: &'static str| home.as_ref().map(|h| h.join(rel));
 

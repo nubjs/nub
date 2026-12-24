@@ -352,7 +352,7 @@ mod tests {
             ..Default::default()
         };
         pkg.dependencies.insert("tslib".into(), "2.6.2".into());
-        pkg.engines.insert("node".into(), ">=12".into());
+        pkg.engines.insert("node", ">=12");
         graph.packages.insert("is-obj@3.0.0".into(), pkg);
         graph.packages.insert(
             "tslib@2.6.2".into(),

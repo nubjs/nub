@@ -549,7 +549,7 @@ pub(crate) fn expand_setting_path(raw: &str, cwd: &std::path::Path) -> Option<st
 }
 
 fn home_dir_os() -> Option<std::ffi::OsString> {
-    aube_util::env::home_dir().map(|p| p.into_os_string())
+    aube_util::home::shell_home().map(|p| p.into_os_string())
 }
 
 /// The workspace yaml's settings for a command in `cwd`. `.npmrc` is layered

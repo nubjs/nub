@@ -1,5 +1,6 @@
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -583,16 +584,18 @@ pub(crate) fn project_published_from(dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The directories that projects link to and that have no `package.json`: as a
-/// rule another project's output, before its build. Only that build says for sure
-/// which bins they have.
+/// The directories that projects link to, or have a copy of, and that have no
+/// `package.json`: as a rule another project's output, before its build. Only that
+/// build says for sure which bins they have.
 pub(crate) fn unbuilt_links(
     root_dir: &Path,
     graph: &aube_lockfile::LockfileGraph,
 ) -> BTreeSet<PathBuf> {
     let links = graph.importers.values().flatten().filter_map(|dep| {
         match graph.packages.get(&dep.dep_path)?.local_source.as_ref()? {
-            aube_lockfile::LocalSource::Link(dir) => Some(dir),
+            aube_lockfile::LocalSource::Link(dir) | aube_lockfile::LocalSource::Directory(dir) => {
+                Some(dir)
+            }
             _ => None,
         }
     });
@@ -1198,9 +1201,10 @@ pub(super) fn declared_bins(
 /// The `(shim name, target path)` pairs a package.json `bin` field declares,
 /// resolving relative targets against `pkg_dir`.
 ///
-/// String-form `bin: "./x.js"` uses the basename of `pkg_name` as the
-/// shim name (scope `@a/b` → `b`); the entry is silently skipped when
-/// `pkg_name` is `None`. A dep's `pkg_name` is the name its own manifest
+/// The names come from [`aube_manifest::Bin::commands`], the view the
+/// lockfile writers read. String-form `bin: "./x.js"` uses the basename of
+/// `pkg_name` as the shim name (scope `@a/b` → `b`); the entry is silently
+/// skipped when `pkg_name` is `None`. A dep's `pkg_name` is the name its own manifest
 /// declares rather than the alias it was installed under, as in npm, pnpm
 /// and bun: `"mk": "npm:mkdirp"` provides `mkdirp`. Object-form
 /// `bin: { foo: "./f" }` uses each key as-is. Entries whose name or target
@@ -1212,32 +1216,18 @@ fn bin_entries(
     pkg_name: Option<&str>,
     bin: &serde_json::Value,
 ) -> Vec<(String, std::path::PathBuf)> {
-    let mut entries = Vec::new();
-    match bin {
-        serde_json::Value::String(bin_path) => {
-            let Some(name) = pkg_name else {
-                return entries;
-            };
-            let bin_name = name.split('/').next_back().unwrap_or(name);
-            if aube_linker::validate_bin_name(bin_name).is_ok()
-                && aube_linker::validate_bin_target(bin_path).is_ok()
-            {
-                entries.push((bin_name.to_string(), pkg_dir.join(bin_path)));
-            }
-        }
-        serde_json::Value::Object(bins) => {
-            for (bin_name, path) in bins {
-                if let Some(path_str) = path.as_str()
-                    && aube_linker::validate_bin_name(bin_name).is_ok()
-                    && aube_linker::validate_bin_target(path_str).is_ok()
-                {
-                    entries.push((bin_name.clone(), pkg_dir.join(path_str)));
-                }
-            }
-        }
-        _ => {}
+    let bin = aube_manifest::Bin::from_declared(bin.clone());
+    if matches!(bin, aube_manifest::Bin::Path(_)) && pkg_name.is_none() {
+        return Vec::new();
     }
-    entries
+    bin.commands(pkg_name.unwrap_or_default())
+        .into_iter()
+        .filter(|(name, path)| {
+            aube_linker::validate_bin_name(name).is_ok()
+                && aube_linker::validate_bin_target(path).is_ok()
+        })
+        .map(|(name, path)| (name, pkg_dir.join(path)))
+        .collect()
 }
 
 /// Fallback bin-linking for a package that declares no top-level

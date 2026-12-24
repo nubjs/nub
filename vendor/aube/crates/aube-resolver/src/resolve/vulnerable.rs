@@ -1,3 +1,5 @@
+use crate::UndatedVersions;
+use crate::semver_util::{AgeVerdict, PublishTimes};
 use aube_registry::Packument;
 use std::collections::BTreeMap;
 
@@ -27,6 +29,7 @@ pub(super) fn prefer_non_vulnerable_pick<'a>(
     pick_lowest: bool,
     cutoff: Option<&str>,
     exempt_cutoff: Option<&str>,
+    undated: UndatedVersions,
     vulnerable_ranges: &BTreeMap<String, Vec<String>>,
     is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
 ) -> &'a aube_registry::VersionMetadata {
@@ -40,15 +43,13 @@ pub(super) fn prefer_non_vulnerable_pick<'a>(
     // waves a version past the minimumReleaseAge gate here too (still
     // subject to `exempt_cutoff`, the time-based wall), otherwise the
     // re-pick could discard the exempt safe version and keep the
-    // vulnerable one.
-    let passes_cutoff = |ver: &str, parsed: Option<&node_semver::Version>| -> bool {
-        let effective = if is_age_exempt(ver, parsed) {
-            exempt_cutoff
-        } else {
-            cutoff
-        };
-        crate::semver_util::version_clears_cutoff(packument, ver, effective, true)
+    // vulnerable one. An undated version that would pass alone still ranks
+    // below one that is known to be old enough.
+    let undated = match undated {
+        UndatedVersions::Passed => UndatedVersions::Refused,
+        undated => undated,
     };
+    let times = PublishTimes::read(packument, undated);
 
     // Two tiers, because this function is a PREFERENCE, not a gate: its only
     // caller already holds a version it knows to be vulnerable, and whatever
@@ -77,13 +78,16 @@ pub(super) fn prefer_non_vulnerable_pick<'a>(
         {
             continue;
         }
-        let tier = if passes_cutoff(ver_str, Some(&version)) {
-            &mut best
-        } else if packument.time.contains_key(ver_str) {
-            // Dated and too new — excluded outright.
-            continue;
+        let effective = if is_age_exempt(ver_str, Some(&version)) {
+            exempt_cutoff
         } else {
-            &mut best_undated
+            cutoff
+        };
+        let tier = match times.verdict(ver_str, effective) {
+            AgeVerdict::Clears => &mut best,
+            // Dated and too new — excluded outright.
+            AgeVerdict::TooNew => continue,
+            AgeVerdict::Undeterminable => &mut best_undated,
         };
         // Rank within a tier, never across one: `outranks` decides
         // deprecation-then-direction, the tier decides age.
@@ -131,6 +135,7 @@ mod tests {
             false,
             Some(CUTOFF),
             None,
+            UndatedVersions::Refused,
             &vuln,
             |_, _| false,
         );
@@ -154,6 +159,7 @@ mod tests {
             false,
             Some(CUTOFF),
             None,
+            UndatedVersions::Refused,
             &vuln,
             |_, _| false,
         );

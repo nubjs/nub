@@ -16,11 +16,12 @@
 
 use super::DepFilter;
 use super::specifier;
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
 use aube_registry::{Packument, RegistryPackage};
 use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use node_semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
@@ -1520,14 +1521,17 @@ mod tests {
                     optional_dependencies: BTreeMap::new(),
                     bundled_dependencies: None,
                     dist: None,
-                    os: Vec::new(),
-                    cpu: Vec::new(),
-                    libc: Vec::new(),
-                    engines: BTreeMap::new(),
-                    license: None,
-                    funding_url: None,
-                    bin: BTreeMap::new(),
+                    os: Default::default(),
+                    cpu: Default::default(),
+                    libc: Default::default(),
+                    engines: Default::default(),
+                    license: Default::default(),
+                    funding: Default::default(),
+                    npm_only: Default::default(),
+                    bin: Default::default(),
+                    bin_dir: None,
                     has_install_script: false,
+                    has_prepare_script: false,
                     deprecated: None,
                     approver: None,
                     npm_user: None,

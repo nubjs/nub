@@ -1226,6 +1226,27 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The inverse of [`percent_decode`], as JavaScript's `querystring.escape`.
+pub(crate) fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => out.push(byte.into()),
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => out.push(byte.into()),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Whether the archive of `name` at `version` is somewhere else than where every
+/// registry has one by default, below its own address.
+pub fn registry_tarball_url_is_not_derivable(name: &str, version: &str, url: &str) -> bool {
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    !path.ends_with(&format!("/-/{basename}-{version}.tgz"))
+}
+
 /// `source` narrowed to the directory `spec` declares inside the repository.
 /// yarn.lock v1 has no field for that directory, and older Nub versions left it
 /// out of bun.lock, so the entry alone names the repository root. Both files
@@ -1439,16 +1460,6 @@ pub fn names_git_subpath(lockfile: &str) -> bool {
             .unwrap_or_default();
         let fragment = parse_git_fragment(fragment);
         fragment.subpath.is_some() || fragment.workspace.is_some()
-    })
-}
-
-/// Whether the `lockfile` text holds a git package, which is at a commit or at the
-/// first digits of one.
-pub fn names_git_commit(lockfile: &str) -> bool {
-    lockfile.match_indices('#').any(|(at, _)| {
-        let fragment = &lockfile[at + 1..];
-        let commit = fragment.strip_prefix("commit=").unwrap_or(fragment);
-        commit.bytes().take_while(u8::is_ascii_hexdigit).count() >= 7
     })
 }
 

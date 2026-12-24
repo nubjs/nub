@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 use super::DepFilter;
 
@@ -111,6 +112,28 @@ pub(crate) type MemberManifests = (
     HashMap<String, String>,
 );
 
+/// The `manifest` of the workspace member in `dir` as the project's package manager takes
+/// it, which is about one without a name: see [`aube_util::NamelessMembers`]. `None`
+/// where that one is no member.
+pub(crate) fn named_member(
+    dir: &Path,
+    mut manifest: aube_manifest::PackageJson,
+) -> Option<aube_manifest::PackageJson> {
+    use aube_util::NamelessMembers;
+    if manifest.name.as_ref().is_some_and(|name| !name.is_empty()) {
+        return Some(manifest);
+    }
+    match aube_util::engine_context().nameless_members {
+        NamelessMembers::Kept => {}
+        NamelessMembers::NamedByFolder => {
+            let dir = dir.to_string_lossy().replace('\\', "/");
+            manifest.name = Some(aube_lockfile::npm::folder_name(&dir).to_string());
+        }
+        NamelessMembers::LeftOut => return None,
+    }
+    Some(manifest)
+}
+
 /// Each workspace member's manifest under its importer key, the `/`-separated
 /// form the lockfile records on every platform, and each member's version.
 pub(crate) fn member_manifests(
@@ -120,15 +143,21 @@ pub(crate) fn member_manifests(
     let mut manifests = Vec::new();
     let mut versions = HashMap::new();
     for pkg_dir in workspace_packages {
-        let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
+        let mut pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
             .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
+        // `packages: ["."]` names the root, which the caller has already.
+        let importer = workspace_importer_path(cwd, pkg_dir)?;
+        if importer != "." {
+            match named_member(pkg_dir, pkg_manifest) {
+                Some(named) => pkg_manifest = named,
+                None => continue,
+            }
+        }
         if let Some(name) = &pkg_manifest.name {
             let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
             versions.insert(name.clone(), version.to_string());
         }
-        // `packages: ["."]` names the root, which the caller has already.
-        let importer = workspace_importer_path(cwd, pkg_dir)?;
         if importer != "." {
             manifests.push((importer, pkg_manifest));
         }
@@ -399,9 +428,8 @@ pub(crate) fn hoisted_workspace_members(workspace_root: &Path) -> Vec<String> {
         .unwrap_or_default()
         .iter()
         .filter_map(|dir| {
-            aube_manifest::PackageJson::from_path(&dir.join("package.json"))
-                .ok()?
-                .name
+            let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"));
+            named_member(dir, manifest.ok()?)?.name
         })
         .filter(|name| aube_linker::hoists_workspace_member(name, shamefully_hoist, &public_hoist))
         .collect()

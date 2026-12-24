@@ -767,15 +767,26 @@ impl OverrideSelection {
         range: &str,
         above: Above<'_>,
     ) -> (Option<&'a str>, Blocks) {
+        let (rule, below) = self.enter_rule(rules, name, spec, range, above);
+        (rule.and_then(|rule| rule.replacement.as_deref()), below)
+    }
+
+    /// [`Self::enter`], with the rule in place of what it gives.
+    pub fn enter_rule<'a>(
+        self,
+        rules: &'a [OverrideRule],
+        name: &str,
+        spec: &str,
+        range: &str,
+        above: Above<'_>,
+    ) -> (Option<&'a OverrideRule>, Blocks) {
         let declared = if self.catalog_ranges { range } else { spec };
         let (rule, below) = self.decide(rules, name, above, |rule| self.claims(rule, declared));
         let directory = crate::pkg::is_link_spec(spec)
             || crate::pkg::is_file_spec(spec)
             || crate::pkg::is_workspace_spec(spec);
-        let value = rule
-            .filter(|rule| !directory || !rule.raw_key.is_empty())
-            .and_then(|rule| rule.replacement.as_deref());
-        (value, below)
+        let rule = rule.filter(|rule| !directory || !rule.raw_key.is_empty());
+        (rule, below)
     }
 
     /// The blocks in force below a package of which a lockfile holds only the

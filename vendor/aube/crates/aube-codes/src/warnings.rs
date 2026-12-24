@@ -50,7 +50,6 @@ pub const WARN_AUBE_OVERRIDE_MISSING_DEP: &str = "WARN_AUBE_OVERRIDE_MISSING_DEP
 pub const WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED: &str =
     "WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED";
 pub const WARN_AUBE_UNUSED_PATCH: &str = "WARN_AUBE_UNUSED_PATCH";
-pub const WARN_AUBE_INVALID_PEER_PATTERN: &str = "WARN_AUBE_INVALID_PEER_PATTERN";
 pub const WARN_AUBE_INVALID_SAVE_PREFIX: &str = "WARN_AUBE_INVALID_SAVE_PREFIX";
 pub const WARN_AUBE_CONCURRENCY_ENV_INVALID: &str = "WARN_AUBE_CONCURRENCY_ENV_INVALID";
 pub const WARN_AUBE_MANAGED_CONFIG_ENFORCED: &str = "WARN_AUBE_MANAGED_CONFIG_ENFORCED";
@@ -126,6 +125,7 @@ pub const WARN_AUBE_LOCKFILE_LEGACY_INCOMPLETE_GRAPH: &str =
     "WARN_AUBE_LOCKFILE_LEGACY_INCOMPLETE_GRAPH";
 pub const WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED: &str =
     "WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED";
+pub const WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED: &str = "WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED";
 
 // ── global installs ─────────────────────────────────────────────────
 pub const WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION: &str = "WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION";
@@ -402,12 +402,6 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: None,
     },
     CodeMeta {
-        name: WARN_AUBE_INVALID_PEER_PATTERN,
-        category: category::SETTINGS_CONFIG,
-        description: "A `peerDependencyRules` pattern was unparseable and skipped.",
-        exit_code: None,
-    },
-    CodeMeta {
         name: WARN_AUBE_INVALID_SAVE_PREFIX,
         category: category::SETTINGS_CONFIG,
         description: "`save-prefix` was something other than `^`, `~`, or empty. Falling back to `^`.",
@@ -453,7 +447,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_WORKSPACE_PACKAGE_MISSING_NAME,
         category: category::UPDATE_PRERELEASE,
-        description: "A discovered workspace package had no `name` field, so update skipped local workspace version registration for it.",
+        description: "A workspace package has no `name`: `update` can't match a dependency to it, and in a Bun project nothing is installed for it.",
         exit_code: None,
     },
     // Audit / npmrc
@@ -725,6 +719,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED,
         category: category::LOCKFILE,
         description: "The project pins pnpm 11 or later (`devEngines.packageManager`, or a v12+ `packageManager` field) but the pinned pnpm could not be resolved, so `pnpm-lock.yaml` does not record it in `packageManagerDependencies`. pnpm's `--frozen-lockfile` refuses such a lockfile; the next install retries.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED,
+        category: category::LOCKFILE,
+        description: "A lockfile-only install could not fetch the packages that bundle dependencies, so the npm lockfile it wrote has no `inBundle` entries for what they bundle.",
         exit_code: None,
     },
     // Global installs

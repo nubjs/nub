@@ -27,7 +27,8 @@
 
 use super::lockfile_dir::write_lockfile_dir_remapped;
 use super::workspace::write_per_project_lockfiles_with;
-use miette::{Context, IntoDiagnostic};
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 

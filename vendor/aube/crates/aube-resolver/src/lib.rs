@@ -1,3 +1,5 @@
+mod allowed_sources;
+mod asked;
 mod builder;
 mod catalog;
 mod conversion;
@@ -7,6 +9,7 @@ mod git_workspace;
 mod local_drift;
 mod local_source;
 mod locked_commits;
+mod locked_subdeps;
 mod locked_versions;
 mod named_registry;
 mod npm_links;
@@ -28,6 +31,8 @@ mod trust;
 mod types;
 mod workspace_spec;
 
+pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse_new_source};
+pub use asked::unasked_dependency;
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
@@ -36,10 +41,14 @@ pub use error::{
 pub use git_workspace::{GitWorkspaceDetails, refuse_locked_git_workspace_names};
 pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
-    LocalManifest, fetch_bun_archive, fetch_tarball_package_json, is_non_registry_specifier,
-    read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+    LocalManifest, fetch_bun_archive, fetch_git_package_name, fetch_tarball_package_json,
+    is_non_registry_specifier, read_local_manifest, read_tarball_package_json,
+    resolve_exec_script_path,
 };
-pub use locked_versions::{LockedCheck, LockedFindings, LockedVersion};
+pub use locked_subdeps::refuse_locked_exotic_subdeps;
+pub use locked_versions::{
+    LISTED, LockedCheck, LockedFindings, LockedVersion, listed, warn_undated,
+};
 pub use named_registry::misplaced_packages;
 pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
 pub use package_ext::{is_deprecation_allowed, unapplied_extension};
@@ -65,8 +74,8 @@ pub use trust::{
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
-    AgeLimit, DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, Picks, ReadPackageHook,
-    ResolutionMode, ResolvedPackage,
+    AgeLimit, DependencyPolicy, InjectedProjects, MinimumReleaseAge, PackageExtension, Pick, Picks,
+    ReadPackageHook, ResolutionMode, ResolvedPackage, UndatedVersions,
 };
 
 pub const YARN_EXEC_WRAPPER: &str = r#"
@@ -103,7 +112,7 @@ use package_ext::{
 #[cfg(test)]
 use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix};
 #[cfg(test)]
-use semver_util::{pick_version, strip_alias_prefix, version_satisfies};
+use semver_util::{strip_alias_prefix, version_satisfies};
 #[cfg(test)]
 use types::format_iso8601_utc;
 
@@ -314,6 +323,8 @@ pub struct Resolver {
     dedupe_peers: bool,
     /// See [`Self::with_recorded_settings`].
     recorded_settings: aube_lockfile::LockfileSettings,
+    /// See [`Self::with_injected_projects`].
+    injected_projects: Option<InjectedProjects>,
     /// See [`PeerContextOptions::hoisting`]. Under [`PeerHoisting::Pnpm10`], a
     /// lockfile package that may hold a peer named only in `peerDependenciesMeta`
     /// also goes back to its packument, since a lockfile records one like a
@@ -341,6 +352,8 @@ pub struct Resolver {
     /// active, since the abbreviated path is already the only one
     /// running.
     registry_supports_time_field: bool,
+    /// See [`Resolver::with_full_metadata`].
+    full_metadata: bool,
     /// Use the bundled metadata primer even when the configured
     /// registry is not npmjs.org. Intended for npm-compatible mirrors
     /// and controlled benchmarks; tarball URLs are rewritten to the

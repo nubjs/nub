@@ -25,6 +25,12 @@ Bun goes by `libc` for optional dependencies alone, and only from 1.5.0's lockfi
 
 An `engines.node` that doesn't fit never keeps Bun or Yarn 2 from installing a required package.
 
+## An optional package in pnpm's lockfile
+
+pnpm marks in the `snapshots` of its lockfile what only optional dependencies need, with `optional: true`. pnpm 10 leaves a package for another machine out only if it has that mark, and installs it otherwise. pnpm 12 leaves it out either way.
+
+npm, Yarn and Bun lockfiles reach pnpm's format through [[vendor/aube/crates/aube/src/commands/install/resolve.rs#backfill_imported_graph]]. It ends with the passes that a resolve ends with, so a converted lockfile has the same `snapshots` as one that pnpm writes for the project.
+
 ## How Nub answers
 
 In a Bun or Yarn project Nub leaves out what the project's package manager does. In every other project it installs the package, as pnpm does, also where npm and Yarn 1 would refuse.
@@ -39,4 +45,5 @@ In a Bun or Yarn project Nub leaves out what the project's package manager does.
 
 Revision history.
 
+- 2026-12-23 — Added the mark on optional packages in pnpm's lockfile, measured on pnpm 10.34 and 12.30.
 - 2026-12-23 — Initial publication.

@@ -1,7 +1,7 @@
 use crate::{
-    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, Picks, ReadPackageHook,
-    ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked, locked_commits,
-    override_rule,
+    DependencyPolicy, InjectedProjects, LinkedManifestReader, MinimumReleaseAge, Picks,
+    ReadPackageHook, ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked,
+    locked_commits, override_rule,
 };
 use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
@@ -79,10 +79,12 @@ impl Resolver {
             dedupe_peer_dependents: true,
             dedupe_peers: false,
             recorded_settings: Default::default(),
+            injected_projects: None,
             peer_hoisting: aube_util::engine_context().peer_hoisting,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
             registry_supports_time_field: false,
+            full_metadata: false,
             force_metadata_primer: false,
             packument_network_concurrency: None,
         }
@@ -154,10 +156,12 @@ impl Resolver {
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
                 recorded_settings: Default::default(),
+                injected_projects: None,
                 peer_hoisting: aube_util::engine_context().peer_hoisting,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
                 registry_supports_time_field: false,
+                full_metadata: false,
                 force_metadata_primer: false,
                 packument_network_concurrency: None,
             },
@@ -295,6 +299,13 @@ impl Resolver {
         self
     }
 
+    /// Give projects copies of the workspace projects they depend on, as pnpm does for
+    /// its `injected` dependencies. By default every such dependency is a link.
+    pub fn with_injected_projects(mut self, value: Option<InjectedProjects>) -> Self {
+        self.injected_projects = value;
+        self
+    }
+
     /// Whose rules a resolve hoists missing peers by. Defaults to the engine
     /// context's, which an embedder mirroring another package manager sets.
     pub fn with_peer_hoisting(mut self, value: PeerHoisting) -> Self {
@@ -327,6 +338,15 @@ impl Resolver {
     /// npmjs.org.
     pub fn with_registry_supports_time_field(mut self, value: bool) -> Self {
         self.registry_supports_time_field = value;
+        self
+    }
+
+    /// Resolve from full packuments even when no `time:` data is needed,
+    /// as npm does (Arborist's `fullMetadata: true`): npm's lockfile
+    /// records each package's `license`, which the abbreviated document
+    /// leaves out.
+    pub fn with_full_metadata(mut self, value: bool) -> Self {
+        self.full_metadata = value;
         self
     }
 
@@ -536,12 +556,12 @@ impl Resolver {
         self
     }
 
-    /// The preferred version for `task`, weighed as pnpm's resolver does: each
+    /// The versions to prefer for `task`, weighed as pnpm's resolver does: each
     /// manifest specifier other than its range itself adds a million to every version
-    /// it admits, a version the lockfile holds adds one, and the heaviest wins, the
-    /// higher on a tie. Without manifest preferences that is the highest version the
+    /// it admits, a version the lockfile holds adds one, and the heaviest comes first,
+    /// the higher on a tie. Without manifest preferences those are the versions the
     /// lockfile holds. A plain specifier says nothing of a named registry's versions.
-    pub(crate) fn preferred_version(&self, task: &crate::ResolveTask) -> Option<String> {
+    pub(crate) fn preferred_versions(&self, task: &crate::ResolveTask) -> Vec<String> {
         use crate::semver_util::version_satisfies;
         let (name, range) = (task.registry_name(), task.range.as_str());
         let locked = self.preferred_versions.get(name).into_iter().flatten();
@@ -552,10 +572,7 @@ impl Resolver {
             .filter(|_| !task.names_registry)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let named = specifiers
-            .iter()
-            .map(String::as_str)
-            .filter(|spec| node_semver::Version::parse(spec).is_ok());
+        let named = specifiers.iter().map(String::as_str);
         let weight = |version: &str| {
             let admitting = specifiers
                 .iter()
@@ -563,23 +580,17 @@ impl Resolver {
                 .count() as u64;
             admitting * 1_000_000 + u64::from(locked.contains(&version))
         };
-        locked
-            .iter()
-            .copied()
-            .chain(named)
-            .filter(|version| version_satisfies(version, range))
-            .max_by(|a, b| {
-                weight(a).cmp(&weight(b)).then_with(|| {
-                    match (
-                        node_semver::Version::parse(a),
-                        node_semver::Version::parse(b),
-                    ) {
-                        (Ok(a), Ok(b)) => a.cmp(&b),
-                        _ => a.cmp(b),
-                    }
-                })
-            })
-            .map(str::to_string)
+        let versions = locked.iter().copied().chain(named);
+        let mut versions: Vec<_> = versions
+            .filter_map(|version| Some((version, node_semver::Version::parse(version).ok()?)))
+            .filter(|(version, _)| version_satisfies(version, range))
+            .collect();
+        versions.sort_by_cached_key(|(version, parsed)| {
+            std::cmp::Reverse((weight(version), parsed.clone()))
+        });
+        versions.dedup();
+        let versions = versions.into_iter();
+        versions.map(|(version, _)| version.to_string()).collect()
     }
 
     /// Keep the git dependencies of `graph` at their commits, in a resolve without an

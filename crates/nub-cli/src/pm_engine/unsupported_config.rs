@@ -409,9 +409,10 @@ fn npmrc_project_paths(root: &Path) -> Vec<PathBuf> {
 }
 
 fn npmrc_paths_inner(root: &Path, include_global: bool) -> Vec<PathBuf> {
+    let global = super::npmrc_home(root).map(|home| home.join(".npmrc"));
     let mut paths = Vec::new();
-    if include_global && let Some(home) = dirs_next::home_dir() {
-        paths.push(home.join(".npmrc"));
+    if include_global {
+        paths.extend(global.clone());
     }
     // Walk-up: ancestors first (less specific) so the project's own .npmrc wins.
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -427,9 +428,8 @@ fn npmrc_paths_inner(root: &Path, include_global: bool) -> Vec<PathBuf> {
     // Defensive: if the project walk-up reaches the home dir, that surfaces the
     // user `~/.npmrc` even in project-scoped mode (e.g. a package.json directly
     // in $HOME). The FATAL scan must not see the global file, so drop it.
-    if !include_global && let Some(home) = dirs_next::home_dir() {
-        let global = home.join(".npmrc");
-        paths.retain(|p| p != &global);
+    if !include_global {
+        paths.retain(|p| Some(p) != global.as_ref());
     }
     paths
 }
@@ -642,9 +642,8 @@ mod tests {
     /// Serializes the tests here that mutate the process-global `$HOME`. This lib
     /// test binary runs MULTI-THREADED (nothing pins `--test-threads=1`), so the
     /// set→use→restore window must be held under a lock or it races sibling
-    /// tests — every `scan_unsupported_config` call reads
-    /// `dirs_next::home_dir()`. Poison-recovering, matching the crate's other
-    /// process-global seams (`env_lock`, `CWD_LOCK`).
+    /// tests — every `scan_unsupported_config` call reads it. Poison-recovering,
+    /// matching the crate's other process-global seams (`env_lock`, `CWD_LOCK`).
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// [`npm_omit_include`]'s read for `project`, with an empty temp dir as the
@@ -918,9 +917,8 @@ mod tests {
     /// personal global setting may not abort every install. The project's own
     /// `.npmrc` setting MUST still be fatal.
     ///
-    /// `dirs_next::home_dir()` reads `$HOME`; point it at a temp dir holding a
-    /// global `.npmrc`, and put the project under a SEPARATE temp dir so the
-    /// project walk-up never reaches the fake home.
+    /// Point `$HOME` at a temp dir holding a global `.npmrc`, and put the project
+    /// under a SEPARATE temp dir so the project walk-up never reaches the fake home.
     #[test]
     fn global_npmrc_legacy_peer_deps_does_not_trip_fatal() {
         // Held for the whole set→use→restore window: the lib binary is

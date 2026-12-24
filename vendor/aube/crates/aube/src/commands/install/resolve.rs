@@ -1,9 +1,11 @@
 use crate::commands::locked_versions::{LockedGate, LockedPolicy};
 use crate::progress::InstallProgress;
-use aube_lockfile::{DriftStatus, LocalSource, LockfileGraph, LockfileKind, UnlinkedMember};
+use aube_lockfile::{
+    DriftStatus, EditedLockfile, LocalSource, LockfileGraph, LockfileKind, UnlinkedMember,
+};
 use aube_registry::RegistryPackage;
 use miette::{Context, miette};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use super::frozen::FrozenMode;
@@ -175,54 +177,30 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         package_extensions: &dependency_policy.package_extensions,
         read_manifest: &read_manifest,
     };
-    // Recorded config (patches, packageExtensions, pnpmfile) that changed
-    // re-resolves like any other drift: pnpm's lockfile-config mismatch.
-    let config_drift = match lockfile_pre_parse {
-        Some((g, k)) => lockfile_config_drift(
-            cwd,
-            g,
-            *k,
+    let asks = !vetted
+        && !force_resolve
+        && !(revalidate_release_policy && matches!(mode, FrozenMode::Prefer));
+    let verdict = match lockfile_pre_parse.filter(|_| asks) {
+        Some((graph, kind)) => lockfile_verdict(
+            lockfile_dir,
+            graph,
+            *kind,
+            &local_project,
             &LockfileConfig {
                 package_extensions: project_extensions.as_ref(),
                 pnpmfile_checksum,
                 settings: &super::settings::recorded_settings(settings_ctx),
                 projects: local_project.projects(),
+                member_lockfiles: !shared_workspace_lockfile && has_workspace,
+                plain_ranges: crate::commands::plain_ranges(settings_ctx),
                 frozen: false,
             },
+            workspace_catalogs,
+            is_workspace_project,
         )?,
-        None => None,
+        None if vetted => Verdict::Current(None),
+        None => Verdict::Stale("it is resolved again".to_string()),
     };
-    let fresh = vetted
-        || !(force_resolve || revalidate_release_policy && matches!(mode, FrozenMode::Prefer))
-            && matches!(
-                lockfile_pre_parse,
-                Some((g, k))
-                    if matches!(
-                        g.check_drift_workspace_for_kind(
-                            local_project.projects(),
-                            &ws_config.overrides,
-                            &ws_config.ignored_optional_dependencies,
-                            workspace_catalogs,
-                            is_workspace_project,
-                            *k,
-                        ),
-                        DriftStatus::Fresh,
-                    )
-                        && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
-                        && matches!(g.check_required_entries(*k), DriftStatus::Fresh)
-                        && matches!(
-                            local_package_drift(
-                                g,
-                                *k,
-                                &local_project,
-                                &aube_resolver::LocalArchives::read(g, cwd),
-                                None
-                            ),
-                            DriftStatus::Fresh
-                        )
-                        && matches!(misplaced_package_drift(cwd, g), DriftStatus::Fresh)
-                        && config_drift.is_none()
-            );
     let locked = lockfile_pre_parse.map(|(graph, _)| graph);
     let mut locked_gate = LockedGate::start(
         locked_policy,
@@ -232,17 +210,26 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         locked,
         |_| None,
     );
-    if fresh {
+    if let Verdict::Current(edited) = verdict {
+        if let Some(graph) = locked {
+            refuse_exotic_subdeps(graph, manifests, dependency_policy, settings_ctx)?;
+        }
         locked_gate.pass(None).await?;
         tracing::debug!("--lockfile-only: lockfile already up to date");
         if let Some(p) = prog_ref {
             p.finish(true, crate::progress::TtyFinishBehavior::Preserve);
         }
         if !write_lockfile {
+            let lockfile = match edited {
+                Some(_) => "lockfile is out of date with package.json, but no package changes",
+                None => "lockfile is up to date",
+            };
             super::control::output(
                 super::InstallOutputLevel::Info,
                 None,
-                "Dry run: lockfile is up to date; fetch/link steps were not run and node_modules were not modified",
+                format!(
+                    "Dry run: {lockfile}; fetch/link steps were not run and node_modules were not modified"
+                ),
             );
             return Ok(());
         }
@@ -257,6 +244,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                 graph,
                 manifests,
                 manifest,
+                edited.as_ref(),
                 network_mode,
             )
             .await?;
@@ -361,6 +349,15 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     let lo_write_kind = write_kind;
     if matches!(lo_write_kind, LockfileKind::Pnpm) {
         graph.patched_dependencies = crate::patches::read_patched_dependencies(cwd)?;
+    }
+    if lo_write_kind.is_npm() && write_lockfile {
+        super::bundles::fetch_and_record_bundled_packages(
+            &mut graph,
+            cwd,
+            settings_ctx,
+            client.clone(),
+        )
+        .await;
     }
     // Same runtime-pin recording as the main install path.
     crate::runtime::refresh_lockfile_pin(
@@ -497,6 +494,7 @@ pub(super) struct SelectLockfileInput<'a> {
     /// and a root-only workspace install leave something out, and so does the
     /// platform.
     pub install_selection: &'a InstallSelection<'a>,
+    pub allowed_sources: aube_util::AllowedSources,
     /// Whether a frozen install needs a lockfile: it does under `--frozen-lockfile`
     /// or `ci`, and not where frozen is only the default in CI.
     pub strict_no_lockfile: bool,
@@ -560,6 +558,10 @@ struct LockfileConfig<'a> {
     pnpmfile_checksum: &'a crate::pnpmfile::LockfileChecksum,
     settings: &'a aube_lockfile::LockfileSettings,
     projects: aube_lockfile::Projects<'a>,
+    /// See [`SelectLockfileInput::member_lockfiles`].
+    member_lockfiles: bool,
+    /// Which projects a plain range links.
+    plain_ranges: aube_util::pkg::PlainRanges,
     /// A frozen install goes on installing a lockfile from before this tool
     /// recorded what [`peers_drift`] compares, and the projects' own fields.
     frozen: bool,
@@ -569,6 +571,8 @@ struct LockfileConfig<'a> {
 struct ConfigDrift {
     what: &'static str,
     reason: String,
+    /// All that changed is what the lockfile copies from the projects' `package.json`.
+    only_fields: bool,
 }
 
 /// pnpm's `getOutdatedLockfileSetting` for the settings nub records: the patch
@@ -593,6 +597,7 @@ fn lockfile_config_drift(
         return Ok(Some(ConfigDrift {
             what: "patch configuration",
             reason,
+            only_fields: false,
         }));
     }
     if let Some(reason) = config
@@ -602,27 +607,43 @@ fn lockfile_config_drift(
         return Ok(Some(ConfigDrift {
             what: "packageExtensions configuration",
             reason,
+            only_fields: false,
         }));
     }
     if let Some(reason) = stale(pnpmfile_drift(graph, kind, config.pnpmfile_checksum)) {
         return Ok(Some(ConfigDrift {
             what: "pnpmfile",
             reason,
+            only_fields: false,
         }));
     }
     let (projects, frozen) = (config.projects, config.frozen);
-    if kind == LockfileKind::Pnpm
-        && let Some(reason) = stale(graph.check_project_fields_drift(projects, frozen))
-    {
+    // A project that declares nothing gets no lockfile of its own, and Nub writes no
+    // `yarn.lock`.
+    let lists_all =
+        !config.member_lockfiles && !matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry);
+    let unlisted = (!frozen && lists_all).then(|| graph.unlisted_project(projects.manifests));
+    if let Some(importer) = unlisted.flatten() {
         return Ok(Some(ConfigDrift {
             what: "package.json",
-            reason,
+            reason: format!("{importer} is in the workspace but not in the lockfile"),
+            only_fields: false,
         }));
     }
     let peers = (!frozen).then(|| peers_drift(graph, kind, config.settings, projects.manifests));
-    Ok(peers.flatten().map(|reason| ConfigDrift {
-        what: "peer settings",
+    if let Some(reason) = peers.flatten() {
+        return Ok(Some(ConfigDrift {
+            what: "peer settings",
+            reason,
+            only_fields: false,
+        }));
+    }
+    // The last one, as an install can write these without a resolve.
+    let fields = stale(graph.check_projects_drift(kind, projects, frozen));
+    Ok(fields.map(|reason| ConfigDrift {
+        what: "package.json",
         reason,
+        only_fields: true,
     }))
 }
 
@@ -644,14 +665,13 @@ fn peers_drift(
             settings.exclude_links_from_lockfile,
             settings.dedupe_peers,
             settings.peers_suffix_max_length,
+            settings.inject_workspace_packages,
         )
     };
-    // A setting switched on asks for copies, which this engine can't add.
-    let dropped = graph.settings.inject_workspace_packages && !settings.inject_workspace_packages;
     // Lines the project no longer asks for say nothing false.
     let resolution =
         settings.resolution.is_some() && graph.settings.resolution != settings.resolution;
-    if dropped || resolution || recorded(&graph.settings) != recorded(settings) {
+    if resolution || recorded(&graph.settings) != recorded(settings) {
         return Some("the settings in the lockfile's header changed".to_string());
     }
     // A removal, a hook or a link that isn't written can each account for a
@@ -708,6 +728,22 @@ fn misplaced_package_drift(cwd: &Path, graph: &LockfileGraph) -> DriftStatus {
         },
         None => DriftStatus::Fresh,
     }
+}
+
+/// Refuse a lockfile that an install takes as it is for what `blockExoticSubdeps` keeps a
+/// resolve from writing, where the project's pnpm does.
+pub(super) fn refuse_exotic_subdeps(
+    graph: &LockfileGraph,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    policy: &aube_resolver::DependencyPolicy,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<()> {
+    if policy.block_exotic_subdeps && aube_util::engine_context().checks_locked_subdependencies() {
+        let trusted = aube_settings::resolved::trust_lockfile(settings_ctx);
+        let extensions = &policy.package_extensions;
+        aube_resolver::refuse_locked_exotic_subdeps(graph, manifests, extensions, trusted)?;
+    }
+    Ok(())
 }
 
 /// Name the workspace members that this install links and that a registry's package
@@ -776,7 +812,8 @@ impl<'a> LocalDriftProject<'a> {
 /// `nub.lock`), because a re-resolve can answer drift there, and for
 /// `package-lock.json`, where npm links a `file:` directory and records its
 /// sections under its path, so each directory inside the project is compared
-/// as an importer of its own. A rebuilt tarball is caught for these and for
+/// as an importer of its own, and an install that may rewrite it compares every
+/// declaration the projects make. A rebuilt tarball is caught for these and for
 /// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
 /// when only a manifest changes. The exception is the peers of the workspace's
 /// own projects, which bun records anew in a plain install and takes from their
@@ -800,7 +837,7 @@ fn local_package_drift(
         package_extensions,
         ..
     } = *project;
-    let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
+    let npm = kind.is_npm();
     let yarn = matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry);
     if (frozen.is_some() || !yarn)
         && let Some(reason) = archives.drift(frozen)
@@ -820,13 +857,6 @@ fn local_package_drift(
         let reason = format!("{} is recorded at an absolute path", local.specifier());
         return DriftStatus::Stale { reason };
     }
-    if kind == LockfileKind::Bun
-        && frozen.is_none()
-        && !aube_lockfile::bun::records_peers(graph, manifests)
-    {
-        let reason = "peerDependencies changed".to_string();
-        return DriftStatus::Stale { reason };
-    }
     if yarn || kind == LockfileKind::Bun || frozen.is_some() && frozen_accepts_local_drift(kind) {
         return DriftStatus::Fresh;
     }
@@ -842,6 +872,17 @@ fn local_package_drift(
     {
         return stale;
     }
+    if npm
+        && frozen.is_none()
+        && let Some(reason) = aube_resolver::unasked_dependency(
+            graph,
+            project.projects(),
+            &ws_config.overrides,
+            aube_util::engine_context().override_selections[0],
+        )
+    {
+        return DriftStatus::Stale { reason };
+    }
     let mut overrides = manifest.overrides_map();
     overrides.extend(ws_config.overrides.clone());
     overrides.extend(graph.overrides.clone());
@@ -852,11 +893,17 @@ fn local_package_drift(
         .iter()
         .filter_map(|(_, member)| member.name.clone())
         .collect();
+    let mut projects = BTreeMap::new();
+    for (importer, project) in manifests {
+        projects.insert(aube_lockfile::pnpm::linked_dir(importer, project), project);
+        projects.insert(importer.clone(), project);
+    }
     let context = aube_resolver::LocalDependencyContext {
         project_root: cwd,
         package_extensions,
         overrides: &overrides,
         ignored_optional: &ignored_optional,
+        projects: &projects,
         workspace_packages: &workspace_packages,
         frozen,
     };
@@ -952,6 +999,8 @@ pub(super) struct SelectedLockfile {
     /// wherever the project's package manager does, a declaration that moved
     /// without moving a package included.
     pub behind: bool,
+    /// What a plain install writes of it, though it resolves nothing.
+    pub edited: Option<EditedLockfile>,
 }
 
 /// What [`accept_frozen_lockfile`] compares the lockfile with.
@@ -963,6 +1012,7 @@ struct FrozenProject<'a> {
     is_workspace_project: bool,
     plain_ranges: aube_util::pkg::PlainRanges,
     install_selection: &'a InstallSelection<'a>,
+    allowed_sources: aube_util::AllowedSources,
     local: LocalDriftProject<'a>,
 }
 
@@ -989,12 +1039,17 @@ fn accept_frozen_lockfile(
     let mut behind = project.is_workspace_project
         && matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm)
         && graph.retain_projects(manifests);
-    if kind == LockfileKind::Pnpm
-        && aube_util::engine_context().frozen_skips_unresolved_optionals()
-        && graph.skip_unresolved_optionals(manifests)
-    {
-        behind = true;
-    }
+    // A lockfile for npm lacks what `allow-git` and its siblings refused when it was
+    // written, and this install would leave that out as well.
+    let was_skipped = |importer: &str, spec: &str| match kind {
+        LockfileKind::Pnpm => aube_util::engine_context().frozen_skips_unresolved_optionals(),
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+            let dir = cwd.join(importer);
+            aube_resolver::refuse_new_source(&project.allowed_sources, spec, &dir).is_err()
+        }
+        _ => false,
+    };
+    behind |= graph.skip_unresolved_optionals(manifests, was_skipped);
     // The paths a relocated lockfile records don't start here.
     if project.lockfile_importer_key == "." {
         graph.restore_excluded_links(projects, project.plain_ranges);
@@ -1040,7 +1095,7 @@ fn accept_frozen_lockfile(
         project.is_workspace_project,
         kind,
     );
-    let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
+    let npm = kind.is_npm();
     if npm && matches!(drift, DriftStatus::Fresh) {
         drift = graph.check_file_link_drift(
             projects,
@@ -1116,7 +1171,9 @@ fn accept_frozen_lockfile(
     }
     // The recorded config (patches, packageExtensions, the pnpmfile): pnpm
     // rejects a change to it as ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
-    if let Some(ConfigDrift { what, reason }) = lockfile_config_drift(cwd, &graph, kind, config)? {
+    if let Some(ConfigDrift { what, reason, .. }) =
+        lockfile_config_drift(cwd, &graph, kind, config)?
+    {
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
             "lockfile is out of date with the project's {what}: {reason}\n\
@@ -1133,10 +1190,81 @@ fn accept_frozen_lockfile(
         graph,
         kind,
         behind,
+        edited: None,
     })
 }
 
-fn declares_nothing(manifest: &aube_manifest::PackageJson) -> bool {
+/// What an install that may write the lockfile makes of the one the project has.
+enum Verdict {
+    /// It resolves again, for this reason.
+    Stale(String),
+    /// The packages in it stand. What it says of the projects may have to be written.
+    Current(Option<EditedLockfile>),
+}
+
+/// Compare the lockfile in `lockfile_dir`, read into `graph`, with everything that such an
+/// install goes by.
+fn lockfile_verdict(
+    lockfile_dir: &Path,
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    project: &LocalDriftProject<'_>,
+    config: &LockfileConfig<'_>,
+    workspace_catalogs: &crate::commands::CatalogMap,
+    is_workspace_project: bool,
+) -> miette::Result<Verdict> {
+    let stale = |status: DriftStatus| match status {
+        DriftStatus::Stale { reason } => Some(reason),
+        DriftStatus::Fresh => None,
+    };
+    let LocalDriftProject {
+        cwd,
+        manifest,
+        ws_config,
+        ..
+    } = *project;
+    let declared = stale(graph.check_catalogs_drift(workspace_catalogs))
+        .or_else(|| {
+            stale(graph.check_drift_workspace_for_kind(
+                project.projects(),
+                &ws_config.overrides,
+                &ws_config.ignored_optional_dependencies,
+                workspace_catalogs,
+                is_workspace_project,
+                kind,
+            ))
+        })
+        .or_else(|| stale(graph.check_required_entries(kind)));
+    if let Some(reason) = declared {
+        return Ok(Verdict::Stale(reason));
+    }
+    let recorded = lockfile_config_drift(cwd, graph, kind, config)?;
+    let edited = match recorded {
+        None => None,
+        Some(drift) => {
+            // The paths of a lockfile elsewhere don't start at this project.
+            let here = drift.only_fields && !config.member_lockfiles && lockfile_dir == cwd;
+            let edited = here.then(|| {
+                let projects = project.projects();
+                graph.with_projects_now(cwd, kind, manifest, projects, config.plain_ranges)
+            });
+            match edited.flatten() {
+                Some(edited) => Some(edited),
+                None => return Ok(Verdict::Stale(drift.reason)),
+            }
+        }
+    };
+    let archives = aube_resolver::LocalArchives::read(graph, cwd);
+    let local = stale(local_package_drift(graph, kind, project, &archives, None));
+    Ok(
+        match local.or_else(|| stale(misplaced_package_drift(cwd, graph))) {
+            Some(reason) => Verdict::Stale(reason),
+            None => Verdict::Current(edited),
+        },
+    )
+}
+
+pub(super) fn declares_nothing(manifest: &aube_manifest::PackageJson) -> bool {
     manifest.dependencies.is_empty()
         && manifest.dev_dependencies.is_empty()
         && manifest.optional_dependencies.is_empty()
@@ -1167,6 +1295,7 @@ pub(super) fn select_lockfile_result(
         package_extensions,
         member_lockfiles,
         install_selection,
+        allowed_sources,
         strict_no_lockfile,
         read_manifest,
         recorded_settings,
@@ -1184,6 +1313,8 @@ pub(super) fn select_lockfile_result(
         pnpmfile_checksum,
         settings: recorded_settings,
         projects: local_project.projects(),
+        member_lockfiles,
+        plain_ranges: parse_options.plain_ranges,
         frozen: mode == FrozenMode::Frozen,
     };
     if !lockfile_enabled {
@@ -1234,6 +1365,7 @@ pub(super) fn select_lockfile_result(
                         is_workspace_project,
                         plain_ranges: parse_options.plain_ranges,
                         install_selection,
+                        allowed_sources,
                         local: local_project,
                     };
                     accept_frozen_lockfile(graph, kind, &project, &config).map(Ok)
@@ -1250,6 +1382,7 @@ pub(super) fn select_lockfile_result(
                         },
                         kind: write_kind,
                         behind: false,
+                        edited: None,
                     }))
                 }
                 Err(e) => Ok(Err(e)),
@@ -1273,59 +1406,26 @@ pub(super) fn select_lockfile_result(
                     tracing::debug!("Lockfile had Git conflict markers, re-resolving...");
                     Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())))
                 }
-                Some((graph, kind)) => {
-                    if let DriftStatus::Stale { reason } =
-                        graph.check_catalogs_drift(workspace_catalogs)
-                    {
-                        tracing::debug!(
-                            "Lockfile out of date with workspace catalogs ({reason}), re-resolving..."
-                        );
+                Some((graph, kind)) => match lockfile_verdict(
+                    lockfile_dir,
+                    graph,
+                    *kind,
+                    &local_project,
+                    &config,
+                    workspace_catalogs,
+                    is_workspace_project,
+                )? {
+                    Verdict::Current(edited) => Ok(Ok(SelectedLockfile {
+                        graph: graph.clone(),
+                        kind: *kind,
+                        behind: false,
+                        edited,
+                    })),
+                    Verdict::Stale(reason) => {
+                        tracing::debug!("Lockfile out of date ({reason}), re-resolving...");
                         Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())))
-                    } else {
-                        let drift = match graph.check_drift_workspace_for_kind(
-                            local_project.projects(),
-                            &ws_config.overrides,
-                            &ws_config.ignored_optional_dependencies,
-                            workspace_catalogs,
-                            is_workspace_project,
-                            *kind,
-                        ) {
-                            DriftStatus::Fresh => match graph.check_required_entries(*kind) {
-                                DriftStatus::Fresh => {
-                                    match lockfile_config_drift(cwd, graph, *kind, &config)? {
-                                        None => local_package_drift(
-                                            graph,
-                                            *kind,
-                                            &local_project,
-                                            &aube_resolver::LocalArchives::read(graph, cwd),
-                                            None,
-                                        ),
-                                        Some(drift) => DriftStatus::Stale {
-                                            reason: drift.reason,
-                                        },
-                                    }
-                                }
-                                stale => stale,
-                            },
-                            stale => stale,
-                        };
-                        let drift = match drift {
-                            DriftStatus::Fresh => misplaced_package_drift(cwd, graph),
-                            stale => stale,
-                        };
-                        match drift {
-                            DriftStatus::Fresh => Ok(Ok(SelectedLockfile {
-                                graph: graph.clone(),
-                                kind: *kind,
-                                behind: false,
-                            })),
-                            DriftStatus::Stale { reason } => {
-                                tracing::debug!("Lockfile out of date ({reason}), re-resolving...");
-                                Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())))
-                            }
-                        }
                     }
-                }
+                },
                 None => Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf()))),
             }
         }
@@ -1364,11 +1464,17 @@ fn set_package_metadata(
     pkg: &mut aube_lockfile::LockedPackage,
     manifest: &aube_resolver::LocalManifest,
 ) {
-    pkg.os = manifest.os.iter().cloned().collect();
-    pkg.cpu = manifest.cpu.iter().cloned().collect();
-    pkg.libc = manifest.libc.iter().cloned().collect();
+    pkg.os = manifest.os.clone();
+    pkg.cpu = manifest.cpu.clone();
+    pkg.libc = manifest.libc.clone();
     pkg.peer_dependencies = manifest.peer_dependencies.clone();
-    pkg.peer_dependencies_meta = manifest.peer_dependencies_meta.clone();
+    let peers = manifest.peer_dependencies_meta.iter();
+    pkg.peer_dependencies_meta = peers
+        .map(|(name, peer)| {
+            let optional = peer.optional;
+            (name.clone(), aube_lockfile::PeerDepMeta { optional })
+        })
+        .collect();
 }
 
 /// [`set_package_metadata`] from every manifest on disk. Returns the keys of the
@@ -1389,6 +1495,7 @@ fn set_declared_ranges(
     pkg.declared_dependencies = manifest.dependencies.clone();
     pkg.declared_dependencies
         .extend(manifest.optional_dependencies.clone());
+    pkg.declared_optional = manifest.optional_dependencies.keys().cloned().collect();
     pkg.declared_dependencies_known = true;
 }
 
@@ -1436,7 +1543,7 @@ async fn fill_from_registry_manifests(
 ) {
     for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
         if describes_locked_artifact(meta, pkg) {
-            set(pkg, &aube_resolver::LocalManifest::from_registry(meta));
+            set(pkg, meta);
         }
     })
     .await;
@@ -1643,6 +1750,11 @@ pub async fn fill_missing_entries(
 /// migrating a yarn or pnpm lockfile
 /// (`fetch_necessary_package_metadata_after_yarn_or_pnpm_migration`).
 ///
+/// Then it goes through what a resolve ends with. An install takes a pnpm-format
+/// lockfile for resolved and restores neither the copy that a package has of each peer
+/// nor the mark on what only optional dependencies need, without which pnpm 10 installs
+/// that for every platform. `per_project` is for a lockfile in each project.
+///
 /// The overrides it records are those the project's config has for the target, so
 /// that config is in place by now.
 ///
@@ -1655,6 +1767,7 @@ pub async fn backfill_imported_graph(
     kind: LockfileKind,
     target: LockfileKind,
     project_dir: &Path,
+    per_project: bool,
 ) -> miette::Result<()> {
     let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
         .map_err(miette::Report::new)?;
@@ -1666,7 +1779,7 @@ pub async fn backfill_imported_graph(
     if kind == LockfileKind::Bun && target != kind {
         drop_kept_peers(graph, target, project_dir);
     }
-    super::folders::resolve_folders(graph, target, project_dir, &manifest).await?;
+    super::folders::resolve_folders_and_peers(graph, target, project_dir, &manifest).await?;
     let holes = if kind == LockfileKind::Yarn {
         graph.edges_without_entry()
     } else {
@@ -1698,6 +1811,13 @@ pub async fn backfill_imported_graph(
     }
     if target.requires_tarball_url() {
         crate::commands::record_tarball_urls(&client, graph);
+    }
+    if target.records_peer_contexts() {
+        let read = std::mem::take(graph);
+        *graph = aube_resolver::peer_pass_for_import(read, kind, project_dir, per_project);
+    }
+    if !kind.records_peer_contexts() {
+        crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     }
     Ok(())
 }
@@ -1816,7 +1936,8 @@ async fn fill_declared_ranges(
 }
 
 /// The integrity of every registry package without one. pnpm can't read an
-/// entry that has none.
+/// entry that has none. With it comes the address of an archive that is not
+/// where a registry has it by default.
 async fn fill_integrity_from_registry(
     graph: &mut LockfileGraph,
     client: &aube_registry::client::RegistryClient,
@@ -1831,6 +1952,12 @@ async fn fill_integrity_from_registry(
         .map(|(key, _)| key.clone())
         .collect();
     for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
+        let (name, version) = (pkg.registry_name(), &pkg.version);
+        if let (Some(dist), Some(_)) = (&meta.dist, &pkg.yarn_archive_url)
+            && aube_lockfile::registry_tarball_url_is_not_derivable(name, version, &dist.tarball)
+        {
+            pkg.tarball_url = Some(dist.tarball.clone());
+        }
         // A custom archive URL isn't necessarily what the registry serves.
         if let Some(dist) = &meta.dist
             && pkg
@@ -2021,13 +2148,15 @@ fn stored_manifest(
 }
 
 /// The graph an install links, from the one its lockfile was read as:
-/// resolves the peers of a format that records no peer contexts. `filter`
-/// runs between the hoist and the peer-context pass.
+/// resolves the peers of a format that records no peer contexts, with the
+/// repairs `package_extensions` make. `filter` runs between the hoist and the
+/// peer-context pass.
 pub(super) fn resolve_lockfile_graph(
     mut graph: LockfileGraph,
     kind: LockfileKind,
     project_dir: &Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
+    package_extensions: &[aube_resolver::PackageExtension],
     mut filter: impl FnMut(&mut LockfileGraph),
 ) -> LockfileGraph {
     // npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree and rely
@@ -2058,6 +2187,7 @@ pub(super) fn resolve_lockfile_graph(
         project_dir,
         &peer_options,
         super::settings::resolve_lockfile_per_project(settings_ctx),
+        package_extensions,
         filter,
     );
     tracing::debug!(

@@ -3,12 +3,13 @@ use super::request::{Named, Project, Request, place};
 use super::spec::{ParsedPkgSpec, local_path};
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
 use crate::commands::specifier::{self, Asked};
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::RegistryPackage;
 use aube_resolver::{Pick, PickResult, TrustRules, pick_past_downgrade};
 use aube_util::AddConvention;
 use aube_util::pkg::MemberPick;
 use aube_util::pkg::catalog_name;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -246,6 +247,8 @@ pub(super) async fn update_manifest_for_add(
         save_workspace_protocol_setting,
         lowest_direct,
         plain_ranges,
+        allowed_sources,
+        git_shallow_hosts,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         // `--save-exact` (CLI) OR a resolved `.npmrc`/env `save-exact=true`
@@ -305,9 +308,12 @@ pub(super) async fn update_manifest_for_add(
             aube_settings::resolved::save_workspace_protocol(ctx),
             lowest_direct,
             crate::commands::plain_ranges(ctx),
+            crate::commands::install::allowed_sources(ctx),
+            aube_settings::resolved::git_shallow_hosts(ctx),
         )
     });
     let minimum_release_age = minimum_release_age?;
+    let allowed_sources = allowed_sources?;
     let save_types = opts.save_types.unwrap_or(save_types);
     let mut catalogs = opts.catalogs(cwd)?;
     let manifest_path = cwd.join("package.json");
@@ -340,7 +346,20 @@ pub(super) async fn update_manifest_for_add(
         })
         .collect::<miette::Result<Vec<_>>>()?;
     for Request { spec, .. } in &mut parsed {
-        let Some(source) = spec.local_spec.as_deref().filter(|_| spec.alias.is_none()) else {
+        if let Some(source) = spec.git_spec.as_ref().or(spec.local_spec.as_ref()) {
+            aube_resolver::refuse_new_source(&allowed_sources, source, cwd)?;
+        }
+        if spec.alias.is_some() {
+            continue;
+        }
+        if let Some(source) = &spec.git_spec {
+            // A nameless one goes by its repository's.
+            let name = aube_resolver::fetch_git_package_name(source, &git_shallow_hosts, &client);
+            if let Some(name) = name.await.map_err(miette::Report::new)? {
+                spec.name = name;
+            }
+        }
+        let Some(source) = spec.local_spec.as_deref() else {
             continue;
         };
         if aube_lockfile::LocalSource::looks_like_remote_tarball_url(source) {
@@ -744,12 +763,12 @@ pub(super) async fn update_manifest_for_add(
             // failure the same way. `spec.name` is the registry's name, an alias being in
             // `spec.alias`, so it is the one to exclude.
             PickResult::AgeGated(cause) => {
-                let limit = minimum_release_age.as_ref().map(|age| age.limit);
+                let age = minimum_release_age.clone().unwrap_or_default();
                 return Err(miette::Report::new(aube_resolver::Error::age_gated(
                     &spec.name,
                     &spec.range,
                     cause,
-                    limit.unwrap_or(aube_resolver::AgeLimit::Minutes(0)),
+                    &age,
                 )));
             }
             PickResult::NoMatch => {
@@ -1150,9 +1169,12 @@ async fn fetch_to_pick(
     // offline add falling back to a corgi-cached packument
     // resolves only what the document's `modified` timestamp
     // proves mature, and otherwise reports the age gate instead
-    // of silently installing. Intended: an offline fallback must
-    // not be a way around the gate. But it does mean this
-    // fallback can now fail where it previously succeeded.
+    // of silently installing. Where the project's package manager
+    // takes undated versions, the pick passes here and the resolve
+    // after it, which reads the full cache alone, refuses.
+    // Intended: an offline fallback must not be a way around the
+    // gate. But it does mean this fallback can now fail where it
+    // previously succeeded.
     match primary {
         Ok(packument) => Ok(packument),
         Err(primary_err) if client.network_mode() == aube_registry::NetworkMode::Offline => {

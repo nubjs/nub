@@ -2768,12 +2768,12 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             // `--workspace <name>` is npm's member selection; it desugars to a
             // name filter and composes with any `--filter`/`-F` selectors.
             filter.extend(workspace);
-            // `--include-workspace-root` / `--resume-from` imply a workspace run
-            // even without `-r`/`--filter` (they only mean anything across the
-            // member set); promote to recursive so run_script routes correctly.
-            // `--parallel` and `--sequential` are promoted there, once it knows
-            // whether there is a workspace to reach across.
-            let recursive = recursive || include_workspace_root || resume_from.is_some();
+            // `--resume-from` implies a workspace run even without `-r`/`--filter`
+            // (it only means anything across the member set); promote to recursive
+            // so run_script routes correctly. `--parallel` and `--sequential` are
+            // promoted there, once it knows whether there is a workspace to reach
+            // across. `--include-workspace-root` starts none, as in pnpm and npm.
+            let recursive = recursive || resume_from.is_some();
             let ws_opts = WorkspaceOpts {
                 recursive,
                 filter,
@@ -2831,10 +2831,10 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             }
             // `--workspace <name>` desugars to a name filter, exactly as on `run`.
             filter.extend(workspace);
-            // `--include-workspace-root`/`--parallel` imply a workspace run even
-            // without `-r`/`--filter` (they only mean anything across the member
-            // set); promote to recursive so run_exec_target routes correctly.
-            let recursive = recursive || parallel || include_workspace_root;
+            // `--parallel` implies a workspace run even without `-r`/`--filter`
+            // (it only means anything across the member set); promote to recursive
+            // so run_exec_target routes correctly.
+            let recursive = recursive || parallel;
             // Exec scope is exactly `-r`/`--filter`/`--parallel`; the script-only
             // WorkspaceOpts fields ride at inert defaults. `bail: false` is the one
             // load-bearing choice: `nub exec -r tsc` runs the bin in EVERY selected
@@ -2917,9 +2917,8 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             age_gate.apply();
             platform.apply();
             filter.extend(workspace);
-            let recursive = recursive || parallel || include_workspace_root;
-            let workspace_run =
-                recursive || !filter.is_empty() || !filter_prod.is_empty() || parallel;
+            let recursive = recursive || parallel;
+            let workspace_run = recursive || !filter.is_empty() || !filter_prod.is_empty();
 
             // `--ignore-existing` was removed from npm v9+; accept it for muscle
             // memory but warn that it does nothing (matches real npx, which prints
@@ -10976,6 +10975,7 @@ fn switch_pm(
     cwd: &Path,
     before: &mut crate::pm_engine::use_align::FilesBefore,
 ) -> Result<i32> {
+    use crate::pm_engine::pnpm_settings::{SettingsBefore, SettingsMove};
     use crate::pm_engine::use_align::Alignment;
     use nub_core::pm::resolve;
 
@@ -11032,6 +11032,9 @@ fn switch_pm(
         true => crate::pm_engine::use_nub::WorkspaceMove::plan(&root, name)?,
         false => None,
     };
+    // Read by the rules of the package manager the project has now.
+    let settings = (name == "pnpm").then(|| SettingsBefore::read(&root));
+    let settings = settings.transpose()?;
 
     let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
         // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
@@ -11061,7 +11064,7 @@ fn switch_pm(
     // one, before the lockfile is converted: the overrides and the projects a lockfile
     // records come from there.
     let records_config = alignment.records_config();
-    if records_config {
+    if records_config || name == "pnpm" {
         crate::pm_engine::engine_brand_preflight();
     }
     if let Some(workspace) = &workspace {
@@ -11090,6 +11093,11 @@ fn switch_pm(
             for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
                 println!("  {line}");
             }
+            let mut moved = SettingsMove::read(&root, &version)?;
+            moved.settle(&root, settings.expect("read for pnpm"));
+            for line in moved.write(&root)? {
+                println!("  {line}");
+            }
         }
         _ => {}
     }
@@ -11108,6 +11116,12 @@ fn switch_pm(
     };
     if let Some(home) = catalogs_home {
         crate::pm_engine::use_nub::remove_yarnrc_catalogs(&root, home)?;
+    }
+    if name != "pnpm"
+        && let Some(line) =
+            crate::pm_engine::pnpm_settings::unread_npmrc_line(&root, name, &version)?
+    {
+        println!("  {line}");
     }
 
     if name == "pnpm" {
@@ -11382,7 +11396,7 @@ fn run_pm_shim_install(args: &[String]) -> Result<i32> {
     // with its PATH block, or the profile ends up carrying two blocks and the
     // stale dir — still holding the pre-upgrade binary — keeps shadowing
     // npm/pnpm/yarn from earlier in PATH.
-    let migrated = dirs_next::home_dir()
+    let migrated = nub_core::home::account_home()
         .map(|home| shim::migrate_legacy_shim_dir(&home, shim::SHIMS_LEAF_PUBLIC))
         .transpose()?
         .flatten();
@@ -11604,7 +11618,7 @@ fn run_node_shim_install(args: &[String]) -> Result<i32> {
 
     // Same migration as the PM shims: clear the pre-move `~/.nub/node-shim` and
     // its PATH block, or a stale `node` keeps shadowing from earlier in PATH.
-    let migrated = dirs_next::home_dir()
+    let migrated = nub_core::home::account_home()
         .map(|home| nub_core::pm::shim::migrate_legacy_shim_dir(&home, shim::NODE_SHIM_LEAF_PUBLIC))
         .transpose()?
         .flatten();

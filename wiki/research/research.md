@@ -80,12 +80,16 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[frozen-lockfile-checks]] — what each package manager's frozen install refuses, and how Nub follows it
 - [[pnpm-peer-copies]] — what keeps pnpm's count of a package's copies low, and how the compatibility database stays out of it
 - [[pnpm-named-registries]] — where pnpm keeps the registry a package comes from, and what tells two packages of one name apart
+- [[pnpm-settings-files]] — which file each pnpm reads a project's settings from, and where a switch to pnpm puts them
 - [[package-aliases]] — which package a dependency or a peer gets where another one is installed under its name
 - [[foreign-packages]] — what each package manager does with a required package that is made for another machine
+- [[release-age-limits]] — which version each package manager installs under a release age limit when the registry has no publish times
+- [[npm-allowed-sources]] — which dependencies from git, a URL, or this disk npm installs, by release, and how Nub follows it
 - [[publishing]] — the registry, dist-tag and `package.json` that npm and pnpm publish with, and which of them Nub follows
 - [[npm-config-user-agent]] — what the user-agent string carries, and the scaffolder gap it opens
 - [[nub-field-write-vs-detection]] — whether a version range in the manifest survives five package-manager detectors
 - [[package-json-byte-order-mark]] — what each package manager does with a manifest that starts with a byte order mark
+- [[windows-home-folder]] — which of `HOME`, `USERPROFILE` and the account's folder each package manager takes
 
 ## Environment files
 

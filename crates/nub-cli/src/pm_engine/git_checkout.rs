@@ -22,7 +22,8 @@ use std::sync::OnceLock;
 
 use anyhow::{Result, anyhow};
 use aube::commands::install::GitCheckout;
-use miette::{IntoDiagnostic, WrapErr};
+use aube::diagnostic::IntoDiagnostic;
+use miette::WrapErr;
 
 /// The hidden verb the process is started with. The request is on its stdin, so
 /// no approval key, which may be a URL with credentials, is on a command line.
