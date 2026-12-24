@@ -7601,6 +7601,59 @@ fn an_npm_lockfile_links_a_member_that_is_a_peer() {
     }
 }
 
+/// A package that depends on the name of a member gets the registry's, which its place in
+/// the lockfile must not give to the projects that link the member.
+#[test]
+fn an_npm_lockfile_keeps_a_link_beside_the_registrys_copy() {
+    let package = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("lib@1.5.0", &[], "module.exports = 'registry'"),
+        package(
+            "plugin@1.0.0",
+            &["lib@^1.0.0"],
+            "module.exports = require('lib')",
+        ),
+        package("other@1.0.0", &[], ""),
+        // The copy with the member's version, and with a peer that its key names.
+        Package {
+            peers: &["other@1.0.0"],
+            ..package("lib@1.0.5", &[], "module.exports = 'registry'")
+        },
+        package(
+            "plugin@2.0.0",
+            &["lib@1.0.5"],
+            "module.exports = require('lib')",
+        ),
+    ]);
+    let install = &["install"][..];
+    let add = &["add", "-W", "other@1.0.0"][..];
+    for (plugin, args) in [
+        ("1.0.0", install),
+        ("1.0.0", add),
+        ("2.0.0", install),
+        ("2.0.0", add),
+    ] {
+        let sections = json!({ "dependencies": { "lib": "^1.0.0", "plugin": plugin } });
+        let project = npm_workspace_with_a_member_as_peer(&registry, &sections);
+        let app = Project {
+            dir: project.dir.join("packages/app"),
+            home: project.home.clone(),
+        };
+        project.nub(args);
+        assert_eq!(app.load("lib"), "member", "{plugin}, {args:?}");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        std::fs::remove_dir_all(app.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(app.load("lib"), "member", "{plugin}, {args:?}");
+        assert_eq!(app.load("plugin"), "registry", "{plugin}, {args:?}");
+    }
+}
+
 /// Nub 0.11.5 to 0.11.7 wrote such a member as a package without an address, and
 /// installed the registry's from that. The member is linked instead: by a frozen
 /// install, which leaves the lockfile, by a plain one, which corrects it, and by the
