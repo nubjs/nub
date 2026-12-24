@@ -8157,6 +8157,46 @@ fn test_rewrite_starts_from_the_tree_the_lockfile_records() {
     }
 }
 
+/// npm links every member at the root, and `npm ci` refuses a lockfile without
+/// that link. `packages/mn` is new since npm wrote the first file
+/// (`npm-native-rewrite-member-new.before.json`), and the second has its link
+/// below `api` (`npm-native-rewrite-member-nested.before.json`, edited by
+/// hand). npm 11 and 12 rewrote both the same.
+#[test]
+fn test_rewrite_links_every_member_at_the_root() {
+    let projects = [
+        (
+            ".",
+            r#"{"name":"app","version":"1.0.0","workspaces":["packages/*"]}"#,
+        ),
+        (
+            "packages/api",
+            r#"{"name":"api","version":"1.0.0","dependencies":{"mn":"^2.0.0"}}"#,
+        ),
+        ("packages/mn", r#"{"name":"mn","version":"2.0.0"}"#),
+        (
+            "packages/web",
+            r#"{"name":"web","version":"1.0.0","dependencies":{"mo":"1.0.0","mp":"1.0.0"}}"#,
+        ),
+    ];
+    for before in ["member-new", "member-nested"] {
+        let (_tmp, path, manifest) =
+            file_link_project("npm-native-rewrite-member-link.json", &projects);
+        let want = std::fs::read_to_string(&path).unwrap();
+        let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+        let before = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("npm-native-rewrite-{before}.before.json"));
+        std::fs::copy(&before, &path).unwrap();
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written == want,
+            "{before:?}: the rewrite drifted from npm's.\n\n--- expected ---\n{want}\n--- got ---\n{written}"
+        );
+    }
+}
+
 /// Dropping the root's `hopt`, which then only `ho`'s optional peer edge
 /// reaches, prunes it from the tree the file records once the flags are
 /// set: the `hdeep` it depends on stays `optional` and `peer` and is not

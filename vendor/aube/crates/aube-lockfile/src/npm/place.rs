@@ -51,6 +51,7 @@
 //! ([`Placement::behind`]). Arborist also replaces a package with a newer
 //! version every dependent's range admits, which needs the ranges the graph
 //! does not keep, so a package a dependent needs at its version stays.
+//! A workspace member's link always goes to the root's slot of its name.
 //!
 //! The tree then gives each package its flags (`calc-dep-flags.js`) and its
 //! bundler (`Node.getBundler`). A package nothing reaches but through an
@@ -487,6 +488,10 @@ impl<'g> Placement<'g> {
             repair_ranges,
             repairs: false,
         };
+        // The root's slots of these names are for the links, whatever the file has there.
+        for slot in placement.pinned.clone() {
+            placement.drop_node(&slot);
+        }
         placement.package_edges = canonical
             .iter()
             .map(|(key, pkg)| (key.as_str(), placement.edges_of(key, pkg)))
@@ -537,6 +542,13 @@ impl<'g> Placement<'g> {
         let mut queue = Queue::default();
         queue.push(String::new());
         for slot in std::mem::take(&mut self.root_links) {
+            // A project's own link to the same directory is redundant then.
+            let name = holder(&slot).map(|it| it.1);
+            let is_nested = |it: &&String| **it != slot && holder(it).map(|it| it.1) == name;
+            let nested: Vec<String> = self.links.keys().filter(is_nested).cloned().collect();
+            for link in nested {
+                self.dedupe(&link);
+            }
             self.queue_invalidated(&slot, "", &mut queue);
         }
         let rebound = self.rebound();
