@@ -8165,6 +8165,45 @@ fn test_rewrite_starts_from_the_tree_the_lockfile_records() {
     }
 }
 
+/// `sz` is new in the project of `npm-native-rewrite-peer-set`, and there is no room for the
+/// peer it requires beside what the file has. npm stops there too if a project asks for `sz`
+/// or for a package that has it as a peer.
+#[test]
+fn test_rewrite_makes_room_for_the_peer_of_a_new_package() {
+    use serde_json::json;
+    for asked in ["sz", "sy"] {
+        let needs = json!({ "sa": "1.0.0", asked: "1.0.0" });
+        let app = json!({ "name": "app", "version": "1.0.0", "dependencies": needs });
+        let (_tmp, path, manifest) = file_link_project(
+            "npm-native-rewrite-peer-set.json",
+            &[(".", app.to_string().as_str())],
+        );
+        let written = || std::fs::read_to_string(&path).unwrap();
+        let mut after: serde_json::Value = serde_json::from_str(&written()).unwrap();
+        after["packages"][""]["dependencies"] = needs;
+        if asked == "sy" {
+            let peer = json!({ "peerDependencies": { "sz": "1.0.0" } });
+            after["packages"]["node_modules/sy"] = registry_entry("1.0.0", peer);
+        }
+        std::fs::write(&path, after.to_string()).unwrap();
+        let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+
+        let before = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/npm-native-rewrite-peer-set.before.json");
+        let before = std::fs::read_to_string(before).unwrap();
+        let mut before: serde_json::Value = serde_json::from_str(&before).unwrap();
+        let packages = before["packages"].as_object_mut().unwrap();
+        packages.retain(|at, _| !at.starts_with("node_modules/sz"));
+        std::fs::write(&path, before.to_string()).unwrap();
+        write(&path, &graph, &manifest).unwrap();
+        let sw = [
+            "node_modules/sa/node_modules/sw 2.0.0",
+            "node_modules/sw 1.0.0",
+        ];
+        assert_eq!(copies_of("sw", &written()), sw, "{asked}");
+    }
+}
+
 /// npm links every member at the root, and `npm ci` refuses a lockfile without
 /// that link. `packages/mn` is new since npm wrote the first file
 /// (`npm-native-rewrite-member-new.before.json`), and the second has its link
@@ -8203,6 +8242,272 @@ fn test_rewrite_links_every_member_at_the_root() {
             "{before:?}: the rewrite drifted from npm's.\n\n--- expected ---\n{want}\n--- got ---\n{written}"
         );
     }
+}
+
+/// A lockfile entry of `version` with `sections`, as npm writes a registry package's.
+fn registry_entry(version: &str, sections: serde_json::Value) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "version": version,
+        "resolved": format!("https://registry.example.com/{version}.tgz"),
+        "integrity": "sha512-AA==",
+    });
+    let sections = sections.as_object().unwrap().clone();
+    entry.as_object_mut().unwrap().extend(sections);
+    entry
+}
+
+/// npm looks for a required peer beside its package and above, not below. The reader lists
+/// the ones that a lockfile has below.
+#[test]
+fn the_reader_lists_required_peers_below_their_package() {
+    use serde_json::json;
+    let requires = json!({ "peerDependencies": { "base": "^1.0.0" } });
+    let also = |section: &str, value: serde_json::Value| {
+        let mut sections = requires.clone();
+        sections[section] = value;
+        sections
+    };
+    let copy = json!({});
+    for (package, sections, copy, nested) in [
+        ("node_modules/words", requires.clone(), &copy, true),
+        (
+            "node_modules/tool/node_modules/words",
+            requires.clone(),
+            &copy,
+            true,
+        ),
+        (
+            "packages/web/node_modules/words",
+            requires.clone(),
+            &copy,
+            true,
+        ),
+        // A project's peers go in its own `node_modules`.
+        ("packages/web", requires.clone(), &copy, false),
+        (
+            "node_modules/words",
+            also(
+                "peerDependenciesMeta",
+                json!({ "base": { "optional": true } }),
+            ),
+            &copy,
+            false,
+        ),
+        // A dependency goes wherever there is room for it.
+        (
+            "node_modules/words",
+            also("dependencies", json!({ "base": "^1.0.0" })),
+            &copy,
+            false,
+        ),
+        (
+            "node_modules/words",
+            also("optionalDependencies", json!({ "base": "^1.0.0" })),
+            &copy,
+            false,
+        ),
+        // The writer can't place a peer by its tag.
+        (
+            "node_modules/words",
+            json!({ "peerDependencies": { "base": "next" } }),
+            &copy,
+            false,
+        ),
+        // The package's archive ships it.
+        (
+            "node_modules/words",
+            also("bundleDependencies", json!(["base"])),
+            &json!({ "inBundle": true }),
+            false,
+        ),
+        ("node_modules/words", json!({}), &copy, false),
+    ] {
+        let below = format!("{package}/node_modules/base");
+        let mut packages = json!({ "": { "name": "app", "workspaces": ["packages/*"] } });
+        packages[package] = registry_entry("1.0.0", sections.clone());
+        packages[&below] = registry_entry("1.0.0", copy.clone());
+        let lockfile = json!({ "lockfileVersion": 3, "packages": packages });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package-lock.json");
+        std::fs::write(&path, lockfile.to_string()).unwrap();
+        let listed: Vec<String> = parse(&path).unwrap().nested_peers.into_iter().collect();
+        let want = nested.then_some(below).into_iter().collect::<Vec<_>>();
+        assert_eq!(listed, want, "{package} {sections}");
+    }
+}
+
+/// The lockfile that a rewrite of `packages` leaves, and leaves again, where the root
+/// depends on `needs`, and the workspace project `packages/web`, if there is one, on `web`.
+fn rewritten(
+    needs: serde_json::Value,
+    web: Option<serde_json::Value>,
+    mut packages: serde_json::Value,
+) -> String {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let mut root = json!({ "name": "app", "version": "1.0.0", "dependencies": needs });
+    if let Some(web) = web {
+        root["workspaces"] = json!(["packages/web"]);
+        let web = json!({ "name": "web", "version": "1.0.0", "dependencies": web });
+        let dir = tmp.path().join("packages/web");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), web.to_string()).unwrap();
+        packages["packages/web"] = web;
+        packages["node_modules/web"] = json!({ "resolved": "packages/web", "link": true });
+    }
+    let manifest = tmp.path().join("package.json");
+    std::fs::write(&manifest, root.to_string()).unwrap();
+    packages[""] = root;
+    let lockfile = json!({ "name": "app", "lockfileVersion": 3, "packages": packages });
+    std::fs::write(&path, lockfile.to_string()).unwrap();
+    let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
+
+    let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    written
+}
+
+/// `words` can't be at the root, since the peer it requires is `base` 1 and the root has
+/// `base` 2. So a rewrite of a file that has it there, with a `base` 1 of its own, puts it
+/// beside the `base` 1 of `tool`, which brings it. What no tree has room for stays, and so
+/// does what a package ships.
+#[test]
+fn test_rewrite_finds_a_place_for_a_required_peer_below_its_package() {
+    use serde_json::json;
+    let stale = json!({ "peerDependencies": { "base": "^0.1.0" } });
+    let kit = json!({
+        "peerDependencies": { "base": "^2.0.0" },
+        "bundleDependencies": ["base"],
+    });
+    let shipped = json!({ "version": "2.0.0", "inBundle": true });
+    for keeps in [
+        None,
+        Some(("stale", stale, registry_entry("0.1.0", json!({})))),
+        Some(("kit", kit, shipped)),
+    ] {
+        let mut needs = json!({ "base": "^2.0.0", "tool": "1.0.0" });
+        let mut packages = json!({
+            "node_modules/base": registry_entry("2.0.0", json!({})),
+            "node_modules/tool": registry_entry(
+                "1.0.0",
+                json!({ "dependencies": { "base": "^1.0.0", "words": "^1.0.0" } }),
+            ),
+            "node_modules/tool/node_modules/base": registry_entry("1.0.0", json!({})),
+            "node_modules/words": registry_entry(
+                "1.0.0",
+                json!({ "peerDependencies": { "base": "^1.0.0" } }),
+            ),
+            "node_modules/words/node_modules/base": registry_entry("1.0.0", json!({})),
+        });
+        let mut want = vec![
+            "node_modules/base 2.0.0".to_string(),
+            "node_modules/tool/node_modules/base 1.0.0".to_string(),
+        ];
+        if let Some((name, sections, own)) = keeps {
+            let below = format!("node_modules/{name}/node_modules/base");
+            want.insert(1, format!("{below} {}", own["version"].as_str().unwrap()));
+            needs[name] = json!("1.0.0");
+            packages[format!("node_modules/{name}")] = registry_entry("1.0.0", sections);
+            packages[below] = own;
+        }
+        let case = needs.to_string();
+        let written = rewritten(needs, None, packages);
+        assert_eq!(copies_of("base", &written), want, "{case}");
+        let words = "node_modules/tool/node_modules/words 1.0.0";
+        assert_eq!(copies_of("words", &written), [words], "{case}");
+    }
+}
+
+/// The same where only a workspace project depends on `tool`, and nothing that the root
+/// depends on lacks a peer.
+#[test]
+fn test_rewrite_finds_a_place_for_a_required_peer_that_a_project_brings() {
+    use serde_json::json;
+    let packages = json!({
+        "node_modules/base": registry_entry("3.0.0", json!({})),
+        "node_modules/tool": registry_entry(
+            "1.0.0",
+            json!({ "dependencies": { "base": "^1.0.0", "words": "^1.0.0" } }),
+        ),
+        "node_modules/tool/node_modules/base": registry_entry("1.0.0", json!({})),
+        "node_modules/words": registry_entry(
+            "1.0.0",
+            json!({ "peerDependencies": { "base": "^1.0.0" } }),
+        ),
+        "node_modules/words/node_modules/base": registry_entry("1.0.0", json!({})),
+        "packages/web/node_modules/base": registry_entry("2.0.0", json!({})),
+    });
+    let web = json!({ "base": "^2.0.0", "tool": "1.0.0" });
+    let written = rewritten(json!({ "base": "^3.0.0" }), Some(web), packages);
+    let base = [
+        "node_modules/base 3.0.0",
+        "node_modules/tool/node_modules/base 1.0.0",
+        "packages/web/node_modules/base 2.0.0",
+    ];
+    assert_eq!(copies_of("base", &written), base);
+    let words = "node_modules/tool/node_modules/words 1.0.0";
+    assert_eq!(copies_of("words", &written), [words]);
+}
+
+/// npm itself writes a copy below the package that has it as a peer if a neighbor there needs
+/// it too. It leaves that if no project asks for the package itself, or only a workspace
+/// project does.
+#[test]
+fn test_rewrite_leaves_a_required_peer_that_a_neighbor_below_the_package_needs() {
+    use serde_json::json;
+    let kit = json!({
+        "dependencies": { "words": "^2.0.0" },
+        "peerDependencies": { "base": "^3.0.0" },
+    });
+    let mut packages = json!({
+        "node_modules/base": registry_entry("2.0.0", json!({})),
+        "node_modules/kit": registry_entry("1.0.0", kit),
+        "node_modules/kit/node_modules/base": registry_entry("3.0.0", json!({})),
+        "node_modules/kit/node_modules/words": registry_entry(
+            "2.0.0",
+            json!({ "dependencies": { "base": "^3.0.0" } }),
+        ),
+        "node_modules/words": registry_entry("1.0.0", json!({})),
+    });
+    let needs = json!({ "base": "^2.0.0", "words": "^1.0.0" });
+    let from_web = rewritten(needs, Some(json!({ "kit": "^1.0.0" })), packages.clone());
+    let tool = json!({ "dependencies": { "kit": "^1.0.0" } });
+    packages["node_modules/tool"] = registry_entry("1.0.0", tool);
+    let needs = json!({ "base": "^2.0.0", "tool": "1.0.0", "words": "^1.0.0" });
+    let from_tool = rewritten(needs, None, packages);
+    for written in [from_web, from_tool] {
+        let base = [
+            "node_modules/base 2.0.0",
+            "node_modules/kit/node_modules/base 3.0.0",
+        ];
+        assert_eq!(copies_of("base", &written), base);
+        assert_eq!(copies_of("kit", &written), ["node_modules/kit 1.0.0"]);
+    }
+}
+
+/// Where the peer above fits, the copy below goes, though it's newer, and the other
+/// packages stay where the file has them.
+#[test]
+fn test_rewrite_drops_a_required_peer_below_its_package_for_one_above() {
+    use serde_json::json;
+    let needs = json!({ "base": "2.0.0", "tool": "1.0.0", "words": "1.0.0" });
+    let peer = json!({ "peerDependencies": { "base": "^2.0.0" } });
+    let leaf = json!({ "dependencies": { "leaf": "^1.0.0" } });
+    let packages = json!({
+        "node_modules/base": registry_entry("2.0.0", json!({})),
+        "node_modules/tool": registry_entry("1.0.0", leaf),
+        "node_modules/tool/node_modules/leaf": registry_entry("1.0.0", json!({})),
+        "node_modules/words": registry_entry("1.0.0", peer),
+        "node_modules/words/node_modules/base": registry_entry("2.1.0", json!({})),
+    });
+    let written = rewritten(needs, None, packages);
+    assert_eq!(copies_of("base", &written), ["node_modules/base 2.0.0"]);
+    let leaf = "node_modules/tool/node_modules/leaf 1.0.0";
+    assert_eq!(copies_of("leaf", &written), [leaf]);
 }
 
 /// Dropping the root's `hopt`, which then only `ho`'s optional peer edge

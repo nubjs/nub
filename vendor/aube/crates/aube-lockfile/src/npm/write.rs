@@ -1176,11 +1176,21 @@ fn place_tree(
     let seeded = !seed.is_empty();
     let mut placement = place(seed);
     // Where the file has the other packages can keep a peer from the one that needs it, though
-    // there is a tree with room for all of them.
-    if seeded && placement.lacks_a_peer() {
-        let anew = place(super::place::Seed::default());
-        if !anew.lacks_a_peer() {
-            placement = anew;
+    // there is a tree with room for all of them. npm leaves that alone for most packages
+    // ([`Placement::lacking`]). But if a peer could only stay below its package, all of them
+    // count, and room for more of them is enough.
+    if seeded {
+        let nested = placement.has_given_back_peers();
+        let lacking = placement.lacking(nested);
+        if lacking > 0 {
+            let anew = place(super::place::Seed {
+                nested_peers: placement.had_nested_peers().clone(),
+                ..Default::default()
+            });
+            let left = anew.lacking(nested);
+            if left == 0 || nested && left < lacking {
+                placement = anew;
+            }
         }
     }
     // The root's workspace edges reach every member as production. A

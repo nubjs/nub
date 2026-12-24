@@ -800,6 +800,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         workspace_extra_fields,
         // Read as if it had been right, `b` has to be written.
         unlinked_members: _,
+        // A resolve has none, so `b` is written if it has some that need not stay.
+        nested_peers,
         // The file keeps its form until something else changes in it.
         registries_in_keys: _,
         // Only the file has it: `changed_text` compares it.
@@ -865,7 +867,9 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && *patched_dependencies == b.patched_dependencies
                 && ranges(a) == ranges(b)
         }
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => b.unlinked_members.is_empty(),
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+            b.unlinked_members.is_empty() && *nested_peers == b.nested_peers
+        }
         LockfileKind::Yarn | LockfileKind::YarnBerry => true,
     }
 }

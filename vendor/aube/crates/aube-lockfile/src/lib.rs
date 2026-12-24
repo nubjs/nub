@@ -80,6 +80,10 @@ pub struct LockfileGraph {
     /// The workspace members that the npm lockfile this was read from has as
     /// registry packages. The graph links them.
     pub unlinked_members: BTreeSet<UnlinkedMember>,
+    /// The required peers that the npm lockfile this was read from has in their package's
+    /// own `node_modules`, by install path. npm finds no peer there, so `npm ci` refuses
+    /// most such lockfiles. A write puts each one elsewhere if there is a place.
+    pub nested_peers: BTreeSet<String>,
     /// Per-graph settings that round-trip through the lockfile header
     /// (pnpm v9's `settings:` block). Don't affect graph structure;
     /// stamped into the YAML when writing and read back when parsing,
@@ -2452,6 +2456,7 @@ impl LockfileGraph {
             packages,
             registries_in_keys: self.registries_in_keys,
             unlinked_members: self.unlinked_members.clone(),
+            nested_peers: self.nested_peers.clone(),
             // Preserve the source graph's settings — filter is a
             // structural operation, not a resolution-mode reset.
             // Writing the filtered graph (e.g. from `aube prune`) must
@@ -2558,6 +2563,7 @@ impl LockfileGraph {
             packages,
             registries_in_keys: self.registries_in_keys,
             unlinked_members: self.unlinked_members.clone(),
+            nested_peers: self.nested_peers.clone(),
             settings: self.settings.clone(),
             overrides: self.overrides.clone(),
             // The deployed subset inherits the source workspace's

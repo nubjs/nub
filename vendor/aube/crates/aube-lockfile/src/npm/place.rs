@@ -42,7 +42,10 @@
 //! goes deeper; a newer one also replaces a package nothing else resolving
 //! to needs. What only a linked directory reaches stays as the file has it,
 //! an edge npm left unmet included, but for the packages the graph has since
-//! bound otherwise ([`Placement::rebound`]). After each placement a nested
+//! bound otherwise ([`Placement::rebound`]). A required peer inside its
+//! dependent, where npm finds none, goes first
+//! ([`Placement::take_out_nested_peers`]), and comes back where no other copy
+//! fits ([`Placement::give_back_peers`]). After each placement a nested
 //! copy of the name is dropped where the same package sits above it or what
 //! resolves to it could do without it (`pruneDedupable`). Where a copy that
 //! has to stay hides the one a dependency could take from above, Arborist
@@ -174,6 +177,9 @@ pub(super) struct Seed {
     pub(super) pointers: BTreeMap<String, String>,
     /// The install paths of packages the graph no longer holds.
     pub(super) dropped: BTreeSet<String>,
+    /// The packages with a required peer in their own `node_modules`, as canonical key and
+    /// peer.
+    pub(super) nested_peers: BTreeSet<(String, String)>,
 }
 
 impl Seed {
@@ -337,8 +343,13 @@ pub(super) struct Placement<'g> {
     root_links: Vec<String>,
     /// Whether placement starts from an existing file's tree.
     seeded: bool,
-    /// Where that tree has a package the graph no longer holds.
+    /// Where that tree has a package that the graph no longer holds, or a peer below the
+    /// package that requires it.
     dropped: BTreeSet<String>,
+    /// The packages that have such a peer in the file, and how many have it back, once
+    /// those that found no other copy do.
+    nested_peers: BTreeSet<(String, String)>,
+    given_back: Option<usize>,
     /// The peer set being placed, by name: the package an edge placement
     /// starts from and the peers it brings, Arborist's virtual root.
     peer_set: BTreeMap<&'g str, Cow<'g, str>>,
@@ -486,6 +497,8 @@ impl<'g> Placement<'g> {
             root_links,
             seeded,
             dropped: seed.dropped,
+            nested_peers: seed.nested_peers,
+            given_back: None,
             peer_set: BTreeMap::new(),
             evicted: BTreeMap::new(),
             behind: Vec::new(),
@@ -523,7 +536,26 @@ impl<'g> Placement<'g> {
         for loc in locations {
             placement.index(&loc);
         }
+        placement.take_out_nested_peers();
         placement
+    }
+
+    /// Take the required peers out of the packages that require them, where npm finds none
+    /// ([`Self::edge_resolves_to`]), so that what found one there is asked again. One that
+    /// another package takes as well stays, as npm writes such lockfiles itself.
+    fn take_out_nested_peers(&mut self) {
+        let nested = self.nested_peers().filter_map(|slot| {
+            let (above, name) = holder(slot)?;
+            let peer = (self.placed.get(above)?.to_string(), name.to_string());
+            let is_shared = self.takers(slot).iter().any(|taker| taker != above);
+            (!is_shared).then(|| (slot.clone(), peer))
+        });
+        for (slot, peer) in nested.collect::<Vec<_>>() {
+            self.nested_peers.insert(peer);
+            self.drop_node(&slot);
+            self.links.remove(&slot);
+            self.dropped.insert(slot);
+        }
     }
 
     /// The packages, and the link records with what each resolves to, by
@@ -617,7 +649,9 @@ impl<'g> Placement<'g> {
                 for copy in std::mem::take(&mut self.hidden) {
                     self.dedupe(&copy);
                 }
-                if self.repairs || !self.start_repairs(&mut queue) {
+                if self.given_back.is_none() {
+                    self.give_back_peers(&mut queue);
+                } else if self.repairs || !self.start_repairs(&mut queue) {
                     break;
                 }
                 continue;
@@ -628,17 +662,67 @@ impl<'g> Placement<'g> {
         }
     }
 
-    /// Whether a package that the root reaches does not get a peer it requires. npm
-    /// refuses such a lockfile, and stops at it when it installs (`ERESOLVE`).
-    pub(super) fn lacks_a_peer(&self) -> bool {
-        let lacks = |loc: &str| {
-            let edges = self.edges(loc);
-            let mut required = edges.iter().filter(|it| it.kind.peer && !it.kind.optional);
-            required.any(|edge| !self.valid(loc, edge.name))
+    /// Put back each peer that the file has below its package where the package finds no
+    /// other copy in its range. `npm install --force` leaves it there as well.
+    fn give_back_peers(&mut self, queue: &mut Queue) {
+        self.given_back = Some(0);
+        if self.nested_peers.is_empty() {
+            return;
+        }
+        let mut without: Vec<(String, &'g str)> = Vec::new();
+        for (loc, (key, _)) in &self.placed.keys {
+            for peer in self.required_peers(loc) {
+                let package = (key.to_string(), peer.to_string());
+                let is_without = || {
+                    // The file's own can have stayed below this copy of the package.
+                    !self.valid(loc, peer) && self.held(&slot(loc, peer)).is_none()
+                };
+                if self.nested_peers.contains(&package) && is_without() {
+                    without.push((loc.clone(), peer));
+                }
+            }
+        }
+        for (loc, name) in without {
+            if self.present(&loc)
+                && let Some(need) = self.need(&loc, name)
+            {
+                self.put(&loc, name, &need, &loc, queue);
+                self.given_back = self.given_back.map(|peers| peers + 1);
+            }
+        }
+    }
+
+    /// Whether a package has its peer below it because it found no other copy.
+    pub(super) fn has_given_back_peers(&self) -> bool {
+        self.given_back.is_some_and(|peers| peers > 0)
+    }
+
+    /// The packages that the file has a required peer below, and the peer.
+    pub(super) fn had_nested_peers(&self) -> &BTreeSet<(String, String)> {
+        &self.nested_peers
+    }
+
+    /// How many packages do not get a peer that they require: with `every_project` of all
+    /// that a project needs, else of those for which npm refuses a lockfile and stops when
+    /// it installs (`ERESOLVE`). The root reaches these, and a project asks for them or for
+    /// a package whose peer they are (`isMine`). npm leaves any other as it is.
+    pub(super) fn lacking(&self, every_project: bool) -> usize {
+        let is_asked = |loc: &str| {
+            let entries = self.peer_entry_sets(loc);
+            entries.iter().any(|(from, ..)| self.is_top(from))
         };
-        let mut lacking = Queue::default();
-        self.queue_reached(String::new(), &mut BTreeSet::new(), &mut lacking, lacks);
-        lacking.pop().is_some()
+        let lacks = |loc: &str| {
+            let required = self.required_peers(loc);
+            required.into_iter().any(|peer| !self.valid(loc, peer))
+                && (every_project || is_asked(loc))
+        };
+        let (mut reached, mut lacking) = (BTreeSet::new(), Queue::default());
+        let projects = self.importers.iter().filter(|_| every_project);
+        for from in std::iter::once(&"").chain(projects) {
+            self.queue_reached(from.to_string(), &mut reached, &mut lacking, lacks);
+        }
+        let packages = lacking.queued.iter().map(|loc| self.placed.get(loc));
+        packages.collect::<BTreeSet<_>>().len()
     }
 
     /// Queue each package the directory `from` reaches by package edges that
@@ -1065,6 +1149,25 @@ impl<'g> Placement<'g> {
             .get(loc)
             .and_then(|key| self.peer_ranges.get(key))
             .is_some_and(|ranges| ranges.contains_key(name))
+    }
+
+    /// The install paths of the peers in the `node_modules` of a package that requires them.
+    fn nested_peers(&self) -> impl Iterator<Item = &String> {
+        let slots = self.placed.keys.keys();
+        let slots = slots.chain(self.links.keys());
+        let slots = slots.chain(self.pointers.keys());
+        slots.filter(|slot| {
+            holder(slot).is_some_and(|(above, name)| {
+                self.peer_edge(above, name) && self.required_peers(above).contains(&name)
+            })
+        })
+    }
+
+    /// The peers that the package at `loc` requires.
+    fn required_peers(&self, loc: &str) -> Vec<&'g str> {
+        let edges = self.edges(loc);
+        let required = edges.iter().filter(|it| it.kind.peer && !it.kind.optional);
+        required.map(|edge| edge.name).collect()
     }
 
     /// What `loc`'s edge named `name` takes from where it resolves. A peer

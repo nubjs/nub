@@ -170,6 +170,7 @@ fn build_graph(
         importers: BTreeMap::new(),
         packages: BTreeMap::new(),
         unlinked_members: link_members(&mut raw, is_member),
+        nested_peers: nested_peers(&raw),
         ..Default::default()
     };
 
@@ -967,6 +968,30 @@ fn link_members(
         linked.insert(member);
     }
     linked
+}
+
+/// [`LockfileGraph::nested_peers`] of `raw`. A copy that the package's own archive ships
+/// isn't one, and neither is a dependency that the package lists as a peer too.
+fn nested_peers(raw: &RawNpmLockfile) -> BTreeSet<String> {
+    let requires = |package: &RawNpmPackage, peer: &str| {
+        let optional = package.peer_dependencies_meta.get(peer);
+        !package.dependencies.contains_key(peer)
+            && !package.optional_dependencies.contains_key(peer)
+            && !optional.is_some_and(|meta| meta.optional)
+            && (package.peer_dependencies.get(peer))
+                // The writer can't place a peer by another kind of range.
+                .is_some_and(|range| aube_semver::Range::parse_loose(range).is_some())
+    };
+    let is_nested = |path: &str| {
+        let above = crate::npm::layout::split_last_node_modules(path);
+        above.is_some_and(|(above, name)| {
+            crate::npm::layout::package_name_from_install_path(above).is_some()
+                && (raw.packages.get(above)).is_some_and(|package| requires(package, name))
+        })
+    };
+    let entries = raw.packages.iter().filter(|(_, entry)| !entry.in_bundle);
+    let nested = entries.filter(|(path, _)| is_nested(path));
+    nested.map(|(path, _)| path.clone()).collect()
 }
 
 /// The dependencies `entry` declares, by section: npm writes each one an
