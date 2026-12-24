@@ -298,18 +298,20 @@ impl OptionalFilter {
 /// against, and whether the Node met it. A Node that answers one of them
 /// differently installs another tree.
 pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTreeMap<String, bool> {
-    // A bundled dependency ships inside its parent's tarball with its whole
-    // closure, so it is never fetched or linked on its own. npm's lockfile
+    // What a tarball ships for its package is there with its whole closure,
+    // so it is never fetched or linked on its own. npm's lockfile
     // lists that closure with live edges all the same, and following them
     // would install a second copy, or fail offline for want of one. Cutting
     // the edge at the parent that bundles it leaves another package's own
     // dependency on the same name alone. (A v1 lockfile has no
     // `bundleDependencies`; the npm reader rebuilds it from the nested
-    // `bundled: true` entries.)
+    // `bundled: true` entries.) A listed name that the tarball lacks keeps its
+    // edge, as in npm: the package loads the copy that is installed for others.
     for pkg in graph.packages.values_mut() {
-        for name in &pkg.bundled_dependencies {
-            pkg.dependencies.remove(name);
-            pkg.optional_dependencies.remove(name);
+        let shipped: Vec<String> = pkg.shipped().cloned().collect();
+        for name in shipped {
+            pkg.dependencies.remove(&name);
+            pkg.optional_dependencies.remove(&name);
         }
     }
 

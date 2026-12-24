@@ -179,9 +179,7 @@ pub(crate) fn build_hoist_tree(
         }
         let mut child_entries: Vec<(String, String)> = Vec::new();
         for (child_name, child_value) in &pkg.dependencies {
-            // The copy its tarball ships meets a bundled dependency, so
-            // nothing is placed for it here.
-            if pkg.bundled_dependencies.contains(child_name) || pkg.bun_bundles(child_name) {
+            if pkg.ships(child_name) {
                 continue;
             }
             if let Some(child_key) = canonical_child(canonical, child_name, child_value) {

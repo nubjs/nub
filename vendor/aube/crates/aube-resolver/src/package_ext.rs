@@ -178,7 +178,7 @@ pub(crate) fn database_peers_by_package(
                 if *peer != pkg.name
                     && !pkg.dependencies.contains_key(peer)
                     && !pkg.peer_dependencies.contains_key(peer)
-                    && !pkg.bundled_dependencies.contains(peer)
+                    && !pkg.lists_as_bundled(peer)
                 {
                     peers.entry(peer.clone()).or_insert_with(|| range.clone());
                 }

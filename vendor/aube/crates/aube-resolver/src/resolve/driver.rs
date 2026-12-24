@@ -4333,10 +4333,10 @@ impl<'a> ResolveDriver<'a> {
         locked_pkg
             .dependencies
             .iter()
-            // A package ships what it bundles, that child's whole closure
-            // included, and npm's lockfile still lists it. Walking the edge would
-            // fetch the closure separately, and fail offline.
-            .filter(|(name, _)| !locked_pkg.bundled_dependencies.contains(*name))
+            // What a tarball ships is there with its whole closure, and npm's lockfile
+            // still lists it. Walking the edge would fetch the closure separately, and
+            // fail offline.
+            .filter(|(name, _)| !locked_pkg.shipped().any(|it| it == *name))
             .filter(|(name, _)| unlocked.get(*name).is_none_or(Option::is_some))
             .map(|(name, edge)| {
                 if let Some(Some(range)) = unlocked.get(name) {

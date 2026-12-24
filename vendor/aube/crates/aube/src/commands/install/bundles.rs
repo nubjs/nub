@@ -10,30 +10,29 @@ use aube_store::PackageIndex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The packages that bundle something and have no record of it yet.
-fn unread_bundlers(graph: &LockfileGraph) -> impl Iterator<Item = (&String, &LockedPackage)> {
-    graph.packages.iter().filter(|(_, pkg)| {
-        !pkg.bundled_dependencies.is_empty()
-            && pkg.bundled().is_empty()
-            // A directory's bundle is whatever sits in its node_modules,
-            // which it installs itself.
-            && !matches!(
-                pkg.local_source,
-                Some(LocalSource::Directory(_) | LocalSource::Link(_) | LocalSource::Portal(_))
-            )
-    })
+/// Whether `pkg` lists something as bundled and has no record of a bundle yet.
+fn is_unread_bundler(pkg: &LockedPackage) -> bool {
+    !pkg.bundled_dependencies.is_empty()
+        && pkg.bundled().is_empty()
+        // A directory's bundle is whatever sits in its node_modules,
+        // which it installs itself.
+        && !matches!(
+            pkg.local_source,
+            Some(LocalSource::Directory(_) | LocalSource::Link(_) | LocalSource::Portal(_))
+        )
 }
 
 /// Read each bundler's bundle from the package index this run fetched or
-/// reused for it. A bundler this run did not fetch, such as an optional
-/// dependency for another platform, keeps no record, as npm records none
+/// reused for it. The record of a bundler this run did not fetch, such as an
+/// optional dependency for another platform, is empty, as npm records nothing
 /// for a package it does not extract.
 pub(super) fn record_bundled_packages(
     graph: &mut LockfileGraph,
     indices: &BTreeMap<String, PackageIndex>,
 ) {
     let mut read: BTreeMap<(String, Option<String>), Vec<BundledPackage>> = BTreeMap::new();
-    for (dep_path, pkg) in unread_bundlers(graph) {
+    let unread = graph.packages.iter();
+    for (dep_path, pkg) in unread.filter(|(_, pkg)| is_unread_bundler(pkg)) {
         let key = (pkg.spec_key(), pkg.integrity.clone());
         if let Some(index) = indices.get(dep_path)
             && !read.contains_key(&key)
@@ -41,12 +40,10 @@ pub(super) fn record_bundled_packages(
             read.insert(key, bundle_in(pkg, index));
         }
     }
-    for pkg in graph.packages.values_mut() {
-        if pkg.bundled().is_empty()
-            && let Some(bundle) = read.get(&(pkg.spec_key(), pkg.integrity.clone()))
-        {
-            pkg.bundled_packages = Some(bundle.clone());
-        }
+    let unread = graph.packages.values_mut();
+    for pkg in unread.filter(|pkg| is_unread_bundler(pkg)) {
+        let bundle = read.get(&(pkg.spec_key(), pkg.integrity.clone()));
+        pkg.bundled_packages = Some(bundle.cloned().unwrap_or_default());
     }
 }
 
@@ -59,7 +56,8 @@ pub(super) async fn fetch_and_record_bundled_packages(
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     client: Arc<aube_registry::client::RegistryClient>,
 ) {
-    let bundlers: BTreeMap<String, LockedPackage> = unread_bundlers(graph)
+    let bundlers: BTreeMap<String, LockedPackage> = (graph.packages.iter())
+        .filter(|(_, pkg)| is_unread_bundler(pkg))
         .map(|(dep_path, pkg)| (dep_path.clone(), pkg.clone()))
         .collect();
     if bundlers.is_empty() {

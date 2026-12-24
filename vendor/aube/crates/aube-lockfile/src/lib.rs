@@ -888,11 +888,11 @@ pub struct LockedPackage {
     pub os: PlatformList,
     pub cpu: PlatformList,
     pub libc: PlatformList,
-    /// Names declared in the package's own `bundledDependencies`. These
-    /// ship inside the parent tarball's `node_modules/`, so the resolver
-    /// neither fetches nor recurses into them, and the linker avoids
-    /// creating sibling symlinks that would shadow the bundled tree.
-    /// An empty Vec means "no bundled deps"; `None` is kept as a
+    /// Names listed in the package's own `bundledDependencies`. The
+    /// tarball should ship these inside its `node_modules/`, so a fresh
+    /// resolve neither fetches nor recurses into them, but it can lack
+    /// them: [`Self::lists_as_bundled`] and [`Self::ships`] tell the two
+    /// apart. An empty Vec means "no bundled deps"; `None` is kept as a
     /// distinct value only inside the resolver and collapsed to empty
     /// here because the lockfile round-trip doesn't need to preserve
     /// the "unset" vs "empty list" distinction.
@@ -1318,15 +1318,30 @@ impl LockedPackage {
         !self.declared_dependencies_known || self.declared_dependencies.contains_key(name)
     }
 
-    /// Whether this package has a copy of `name` in its tarball. The copy stays as it was
-    /// published, so no override of the project says anything about it.
+    /// Whether the manifest lists `name` as bundled, whether the tarball has it or not
+    /// ([`Self::ships`]). npm never installs anything for such a dependency: it finds
+    /// what the tarball has, or else what is installed for others.
+    pub fn lists_as_bundled(&self, name: &str) -> bool {
+        self.bundled_dependencies.iter().any(|it| it == name)
+    }
+
+    /// The listed names of which the tarball has a copy, so nothing else is installed for
+    /// them. npm marks the copies in its lockfile, since a tarball can lack one. pnpm's has
+    /// the names alone, and each counts.
     ///
-    /// npm and Bun mark the copy in the lockfile. A name that the manifest lists isn't
-    /// enough there, since the tarball can lack it. pnpm's lockfile has the names alone.
+    /// `bun.lock` has no list, and Bun marks every listed name there, whether the tarball
+    /// has it or not. So nothing is known of one, and [`Self::ships`] says what is marked.
+    pub fn shipped(&self) -> impl Iterator<Item = &String> {
+        let marked = self.bundled_packages.as_ref();
+        let listed = self.bundled_dependencies.iter();
+        listed.filter(move |name| marked.is_none_or(|it| it.iter().any(|it| it.path == **name)))
+    }
+
+    /// Whether the lockfile has `name` as a copy in this package's tarball
+    /// ([`Self::shipped`], or Bun's mark). The copy stays as it was published, so no
+    /// override of the project says anything about it.
     pub fn ships(&self, name: &str) -> bool {
-        let is_marked = |marked: &Vec<BundledPackage>| marked.iter().any(|it| it.path == name);
-        let is_listed = self.bundled_dependencies.iter().any(|it| it == name);
-        is_listed && self.bundled_packages.as_ref().is_none_or(is_marked) || self.bun_bundles(name)
+        self.shipped().any(|it| it == name) || self.bun_bundles(name)
     }
 
     /// The [`Self::bundled_packages`] that are known.
@@ -2729,7 +2744,15 @@ impl LockfileGraph {
         // the same prior entry.
         let prior_index = build_canonical_map(prior);
         for pkg in self.packages.values_mut() {
-            let prior_pkg = prior_index.get(&pkg.source_key());
+            // `bun.lock` has no version for a local package. An archive has a hash, which says
+            // whether it's still the same. A folder has none, and can have changed.
+            let archive = || {
+                let key = npm::canonical_key_from_dep_path(&pkg.dep_path);
+                let prior = prior.packages.get(&key);
+                prior.filter(|prior| prior.integrity.is_some() && pkg.integrity.is_some())
+            };
+            let prior_pkg = prior_index.get(&pkg.source_key()).copied();
+            let prior_pkg = prior_pkg.or_else(archive);
             let Some(prior_pkg) = prior_pkg.filter(|prior| pkg.is_same_package(prior)) else {
                 continue;
             };

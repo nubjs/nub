@@ -4345,6 +4345,189 @@ fn what_a_bundler_depends_on_itself_is_locked_anew_in_a_bun_lockfile() {
     }
 }
 
+/// A tarball can lack what its package lists as bundled. npm installs nothing for that, and
+/// the package loads the copy that something else brings. So the copy stays when what brings
+/// it is left out, also after the lockfile is written anew or for Bun.
+#[test]
+fn a_package_loads_what_it_lists_as_bundled_and_lacks_from_the_lockfile() {
+    let package = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            manifest: r#"{ "bundleDependencies": ["leaf"] }"#,
+            ..package(
+                "lacks@1.0.0",
+                &["leaf@^1.0.0"],
+                "module.exports = require('leaf');",
+            )
+        },
+        package("brings@1.0.0", &["leaf@1.0.0"], ""),
+        package("leaf@1.0.0", &[], "module.exports = 'leaf 1';"),
+        package("other@1.0.0", &[], ""),
+        package("third@1.0.0", &[], ""),
+        Package {
+            runs: true,
+            ..package("bun@1.3.14", &[], "")
+        },
+    ]);
+    for (project_of_it, section, leaves_it_out) in [
+        ("app", "devDependencies", &["--prod"][..]),
+        ("app", "optionalDependencies", &["--no-optional"]),
+        ("lib", "dependencies", &["--filter", "app"]),
+    ] {
+        let project = registry.project();
+        let mut manifests = json!({
+            "app": { "name": "app", "version": "1.0.0", "dependencies": { "lacks": "1.0.0" } },
+            "lib": { "name": "lib", "version": "1.0.0" },
+        });
+        manifests[project_of_it][section]["brings"] = json!("1.0.0");
+        for (name, manifest) in manifests.as_object().unwrap() {
+            project.write(
+                &format!("packages/{name}/package.json"),
+                &manifest.to_string(),
+            );
+        }
+        project.write(
+            "packages/app/index.js",
+            "module.exports = require('lacks');",
+        );
+        project.write(
+            "package.json",
+            r#"{ "name": "root", "private": true, "workspaces": ["packages/*"],
+                "packageManager": "npm@11.21.3" }"#,
+        );
+        let check = |step: &str| {
+            for linker in ["isolated", "hoisted"] {
+                let install = ["install", "--frozen-lockfile", "--node-linker", linker];
+                project.nub(&[&install, leaves_it_out].concat());
+                let loaded = project.load("./packages/app");
+                assert_eq!(
+                    loaded, "leaf 1",
+                    "{section} of {project_of_it}, {step}, {linker}"
+                );
+                for dir in ["", "packages/app/", "packages/lib/"] {
+                    let modules = project.dir.join(format!("{dir}node_modules"));
+                    let _ = std::fs::remove_dir_all(modules);
+                }
+            }
+        };
+        let flags = |step: &str| {
+            let lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+            let flags = |name: &str| {
+                let entry = &lock["packages"][format!("node_modules/{name}")];
+                assert_eq!(entry["version"], "1.0.0", "{lock}");
+                ["dev", "optional", "devOptional"].map(|flag| entry[flag] == true)
+            };
+            let of_it = ["devDependencies", "optionalDependencies", ""].map(|it| it == section);
+            assert_eq!(flags("brings"), of_it, "{section}, {step}: {lock}");
+            assert_eq!(flags("leaf"), [false; 3], "{section}, {step}: {lock}");
+        };
+
+        project.nub(&["install", "--lockfile-only"]);
+        flags("locked");
+        check("locked");
+        project.nub(&["add", "other", "--filter", "app"]);
+        assert_eq!(project.load("./packages/app"), "leaf 1", "{section}, added");
+        flags("rewritten");
+        check("rewritten");
+
+        project.nub(&["pm", "use", "bun@1.3.14"]);
+        let lock = project.read("bun.lock");
+        assert!(
+            lock.contains(r#"{ "dependencies": { "leaf": "^1.0.0" } }"#),
+            "{lock}"
+        );
+        check("converted for Bun");
+        // Bun has an entry for what a package lists, whether its tarball ships that or not.
+        let leaf = lock
+            .lines()
+            .find(|line| line.starts_with(r#"    "leaf": "#))
+            .unwrap();
+        let marked = leaf.replace(r#""leaf": "#, r#""lacks/leaf": "#);
+        let marked = marked.replace("{}", r#"{ "bundled": true }"#);
+        project.write(
+            "bun.lock",
+            &lock.replace(leaf, &format!("{leaf}\n\n{marked}")),
+        );
+        check("locked by Bun");
+        project.nub(&["add", "third", "--filter", "app"]);
+        assert_eq!(project.load("./packages/app"), "leaf 1", "{section}, added");
+        assert!(
+            project.read("bun.lock").contains(&marked),
+            "{}",
+            project.read("bun.lock")
+        );
+        check("locked by Bun, rewritten");
+    }
+
+    // Nothing is locked for it where nothing brings it.
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+            "dependencies": { "lacks": "1.0.0" } }"#,
+    );
+    project.nub(&["install"]);
+    project.nub(&["add", "other"]);
+    let lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+    let paths: Vec<&String> = lock["packages"].as_object().unwrap().keys().collect();
+    assert_eq!(paths, ["", "node_modules/lacks", "node_modules/other"]);
+}
+
+/// A package for another platform isn't unpacked, so its bundle is unknown. npm then counts
+/// the copy that something else brings as the package's own. One whose lockfile it writes
+/// without an install is unpacked, and has its copy.
+#[test]
+fn a_bundler_for_another_platform_needs_the_copy_of_another() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "native@1.0.0",
+            dependencies: &["leaf@^1.0.0"],
+            bundled: &["leaf@1.0.0"],
+            os: &["aix"],
+            ..Default::default()
+        },
+        Package {
+            spec: "brings@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for (args, flag, other) in [
+        (&["install"][..], "devOptional", "dev"),
+        (&["install", "--lockfile-only"], "dev", "devOptional"),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            r#"{ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+                "optionalDependencies": { "native": "1.0.0" },
+                "devDependencies": { "brings": "1.0.0" } }"#,
+        );
+        project.nub(args);
+        for step in ["written", "rewritten"] {
+            let written = project.read("package-lock.json");
+            let lock: Value = serde_json::from_str(&written).unwrap();
+            let leaf = &lock["packages"]["node_modules/leaf"];
+            let flags = (leaf[flag].as_bool(), leaf[other].as_bool());
+            assert_eq!(flags, (Some(true), None), "{args:?}, {step}: {written}");
+            project.nub(&["add", "other"]);
+        }
+    }
+}
+
 /// npm marks what a tarball ships. One can lack what its package lists as bundled, which
 /// then has the project's copy. npm also marks what a package depends on itself, without
 /// listing it, if what it ships needs that too. An override applies to both.

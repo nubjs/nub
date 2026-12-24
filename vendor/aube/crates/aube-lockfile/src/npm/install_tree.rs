@@ -126,8 +126,7 @@ fn walk<'g, 'a>(
                 }
                 pkg.dependencies
                     .iter()
-                    // A bundled dependency ships in the package's tarball.
-                    .filter(|(name, _)| !pkg.bundled_dependencies.contains(name))
+                    .filter(|(name, _)| !pkg.ships(name))
                     .map(|(name, tail)| {
                         let packages = &walk.packages;
                         let child =

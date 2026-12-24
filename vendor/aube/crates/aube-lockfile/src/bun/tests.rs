@@ -1173,15 +1173,74 @@ fn what_a_tarball_ships_stays_below_its_package() {
     let mut unshipped = graph.clone();
     let bundler = unshipped.packages.get_mut("bundler@1.0.0").unwrap();
     bundler.dependencies.insert("y".into(), "1.0.0".into());
+    let declared = &mut bundler.declared_dependencies;
+    declared.insert("y".into(), "^1.0.0".into());
     bundler.bundled_dependencies.push("y".into());
     bundler.bundled_packages = Some(Vec::new());
+    let mut with_y = unrecorded.to_vec();
+    with_y[0].1 = r#"{ "dependencies": { "y": "^1.0.0", "z": "^1.0.0" } }"#;
+    with_y.insert(4, ("bundler/y 1.0.0", "{}"));
+    with_y.push(("bundler/z/y 2.0.0", "{}"));
     assert_eq!(
         written(&unshipped, manifest.clone()),
-        lock(&unrecorded),
-        "a listed name that no entry has gets no copy"
+        lock(&with_y),
+        "what the tarball lacks is listed and placed like any other"
     );
     graph.overlay_metadata_from(&read(&bun_s));
     assert_eq!(written(&graph, manifest), bun_s, "over Bun's lockfile");
+}
+
+/// A resolve reads a local archive again, and with it the version, which `bun.lock` lacks.
+#[test]
+fn a_rewrite_keeps_what_bun_has_below_an_archive() {
+    let sri = fake_sri('a');
+    let lock = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "archive": "./archive.tgz",
+      }},
+    }},
+  }},
+  "packages": {{
+    "archive": ["archive@./archive.tgz", {{ "dependencies": {{ "y": "^1.0.0" }}, "bin": {{ "it": "it.js" }} }}, "{sri}"],
+
+    "archive/y": ["y@1.0.0", "", {{ "bundled": true }}, "{sri}"],
+  }}
+}}
+"#
+    );
+    let manifest = json!({ "name": "root", "dependencies": { "archive": "./archive.tgz" } });
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &lock).unwrap();
+    let locked = parse(file.path()).unwrap();
+
+    let rewritten = |integrity: Option<String>| {
+        let mut graph = locked.clone();
+        graph.packages.retain(|_, pkg| pkg.name == "archive");
+        let archive = graph.packages.values_mut().next().unwrap();
+        archive.version = "1.2.3".into();
+        archive.version_unrecorded = false;
+        archive.integrity = integrity;
+        archive.dependencies.clear();
+        archive.extra_meta.clear();
+        archive.bin.clear();
+        archive.bundled_dependencies = vec!["y".into()];
+        archive.bun_bundled.clear();
+        graph.overlay_metadata_from(&locked);
+        written(&graph, manifest.clone())
+    };
+    assert_eq!(rewritten(Some(sri.clone())), lock);
+    for integrity in [Some(fake_sri('b')), None] {
+        let changed = rewritten(integrity);
+        for gone in ["archive/y", "it.js"] {
+            assert!(!changed.contains(gone), "{gone}: {changed}");
+        }
+    }
 }
 
 /// `configVersion` must echo back whatever was parsed, not a

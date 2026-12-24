@@ -7509,6 +7509,51 @@ fn test_write_keeps_a_bundled_copy_s_slot_from_placement() {
     assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
 }
 
+/// npm places nothing for what a package lists as bundled, even if the tarball lacks it: `y`
+/// leaves the root to the one `d` needs. Nothing else goes there either, so `c@1` has the `x@2`
+/// it needs in its own `node_modules`, though `b` would take that one.
+#[test]
+fn test_write_places_nothing_for_what_a_tarball_lacks() {
+    let root = [
+        ("b", "1.0.0"),
+        ("c", "2.0.0"),
+        ("d", "1.0.0"),
+        ("x", "3.0.0"),
+    ];
+    let mut graph = registry_graph(
+        &[
+            ("b", "1.0.0", &[("c", "1.0.0")]),
+            ("c", "1.0.0", &[("x", "2.0.0")]),
+            ("c", "2.0.0", &[]),
+            ("d", "1.0.0", &[("y", "2.0.0")]),
+            ("x", "2.0.0", &[]),
+            ("x", "3.0.0", &[]),
+            ("y", "2.0.0", &[]),
+        ],
+        &root,
+    );
+    let bundler = graph.packages.get_mut("b@1.0.0").unwrap();
+    bundler.bundled_packages = Some(Vec::new());
+    for (name, range) in [("x", "*"), ("y", "^1.0.0")] {
+        bundler.bundled_dependencies.push(name.to_string());
+        let declared = &mut bundler.declared_dependencies;
+        declared.insert(name.to_string(), range.to_string());
+    }
+    let (_, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/b 1.0.0",
+            "node_modules/b/node_modules/c 1.0.0",
+            "node_modules/b/node_modules/c/node_modules/x 2.0.0",
+            "node_modules/c 2.0.0",
+            "node_modules/d 1.0.0",
+            "node_modules/x 3.0.0",
+            "node_modules/y 2.0.0",
+        ]
+    );
+}
+
 /// A bundled dependency its bundler declares optional stays in
 /// `optionalDependencies`, and it and what only it reaches in the bundle are
 /// `optional`, as npm 11 writes them. One a required bundled dependency also

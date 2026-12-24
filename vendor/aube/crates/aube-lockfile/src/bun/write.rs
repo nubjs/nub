@@ -240,7 +240,7 @@ pub(crate) fn render(
         // repair's (`LockedPackage::manifest_peers`) is listed.
         let mut listed: BTreeMap<&String, (String, bool)> = BTreeMap::new();
         for (dep_name, dep_value) in &pkg.dependencies {
-            if !pkg.declares_dependency(dep_name) || pkg.bundled_dependencies.contains(dep_name) {
+            if !pkg.declares_dependency(dep_name) || pkg.ships(dep_name) {
                 continue;
             }
             let Some(key) = crate::npm::canonical_child(&entries, dep_name, dep_value) else {

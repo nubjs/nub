@@ -91,6 +91,10 @@ struct Edge<'g> {
     name: &'g str,
     need: Need<'g>,
     kind: Kind,
+    /// Whether the package lists the dependency as bundled and its tarball lacks it.
+    /// Arborist places nothing for such an edge (`#problemEdges`), but what it finds
+    /// counts as needed, like for any other.
+    unshipped: bool,
 }
 
 /// An edge's type, as `calc-dep-flags.js` reads it: a devDependency, an
@@ -384,6 +388,7 @@ impl<'g> Placement<'g> {
                             name: &dep.name,
                             need: Need { want, range: None },
                             kind: kind(path, dep),
+                            unshipped: false,
                         })
                     })
                     .collect();
@@ -546,7 +551,7 @@ impl<'g> Placement<'g> {
                 if directory {
                     seen.insert(loc.clone());
                 }
-                for &Edge { name, .. } in self.edges(&loc).iter() {
+                for &Edge { name, .. } in self.edges(&loc).iter().filter(|it| !it.unshipped) {
                     // Placing an edge can take out the node itself.
                     let Some(need) = self.need(&loc, name) else {
                         continue;
@@ -642,7 +647,7 @@ impl<'g> Placement<'g> {
     fn rebound(&self) -> BTreeSet<String> {
         let moved = |loc: &str, key: &str, edge: &Edge| {
             let found = self.edge_resolves_to(loc, edge.name);
-            if edge.need.accepts(self.canonical, found.as_deref()) {
+            if edge.unshipped || edge.need.accepts(self.canonical, found.as_deref()) {
                 return false;
             }
             let slot = self.resolve(loc, edge.name);
@@ -670,7 +675,7 @@ impl<'g> Placement<'g> {
     fn unmet(&self, loc: &str) -> bool {
         self.edges(loc).iter().any(|edge| {
             let held = self.edge_resolves_to(loc, edge.name);
-            !edge.need.accepts(self.canonical, held.as_deref())
+            !edge.unshipped && !edge.need.accepts(self.canonical, held.as_deref())
         })
     }
 
@@ -890,10 +895,9 @@ impl<'g> Placement<'g> {
 
     /// The edges of the package `key` that placement follows, by name. It
     /// follows none npm does not link
-    /// ([`crate::LockedPackage::manifest_links`]), and none to a bundled
-    /// dependency, which ships inside its bundler's tarball: that holds its
-    /// slot under the bundler, as `bundled` says, and the writer puts the
-    /// copies the tarball ships there.
+    /// ([`crate::LockedPackage::manifest_links`]), and none to a copy that
+    /// the package's own tarball ships: that holds its slot under the
+    /// bundler, as [`Self::bundled`] says, and the writer puts it there.
     fn edges_of(&self, key: &str, pkg: &'g LockedPackage) -> Rc<[Edge<'g>]> {
         let ranges = self.peer_ranges.get(key);
         let mut edges: Vec<Edge> = pkg
@@ -901,9 +905,7 @@ impl<'g> Placement<'g> {
             .iter()
             .filter_map(|(name, value)| {
                 let repaired = self.repaired(key, name);
-                if pkg.bundled_dependencies.contains(name)
-                    || !(pkg.manifest_links(name) || repaired)
-                {
+                if pkg.lists_as_bundled(name) || !(pkg.manifest_links(name) || repaired) {
                     return None;
                 }
                 let want = super::canonical_child(self.canonical, name, value)?;
@@ -929,9 +931,29 @@ impl<'g> Placement<'g> {
                         optional,
                         peer,
                     },
+                    unshipped: false,
                 })
             })
             .collect();
+        // A fresh resolve has no edge for what a package lists as bundled, so these come
+        // from what it declares.
+        let listed = pkg.bundled_dependencies.iter();
+        edges.extend(listed.filter(|name| !pkg.ships(name)).filter_map(|name| {
+            let range = pkg.declared_dependencies.get(name)?;
+            Some(Edge {
+                name,
+                need: Need {
+                    want: Cow::Owned(format!("{name}@")),
+                    range: aube_semver::Range::parse_loose(range).map(Rc::new),
+                },
+                kind: Kind {
+                    dev: false,
+                    optional: pkg.declared_optional.contains(name),
+                    peer: false,
+                },
+                unshipped: true,
+            })
+        }));
         edges.sort_by(|a, b| locale_compare(a.name, b.name));
         edges.into()
     }
@@ -966,7 +988,7 @@ impl<'g> Placement<'g> {
 
     /// What a bundler's tarball holds at `slot`, which nothing else can take.
     fn bundled(&self, slot: &str) -> Option<String> {
-        let (pkg, name) = self.bundler(slot)?;
+        let (pkg, name) = self.bundler(slot).filter(|(pkg, name)| pkg.ships(name))?;
         let shipped = pkg.dependencies.get(name);
         Some(
             shipped
@@ -975,7 +997,9 @@ impl<'g> Placement<'g> {
         )
     }
 
-    /// The package whose tarball holds `slot`, and the name it holds there.
+    /// The package that lists what belongs at `slot` as bundled, and the name of that.
+    /// Nothing else goes there, even where the tarball lacks it: npm takes a copy that
+    /// its lockfile has there for the tarball's, and doesn't install it.
     fn bundler<'s>(&self, slot: &'s str) -> Option<(&'g LockedPackage, &'s str)> {
         let (bundler, name) = split_last_node_modules(slot)?;
         if !self.bundled_names.contains(name) {
@@ -996,7 +1020,7 @@ impl<'g> Placement<'g> {
             copies.is_some_and(|copies| copies.contains(path))
                 || self.links.contains_key(path)
                 || self.pointers.contains_key(path)
-                || bundled && self.bundler(path).is_some()
+                || bundled && self.bundled(path).is_some()
         })
     }
 
@@ -1083,6 +1107,9 @@ impl<'g> Placement<'g> {
                 Verdict::Conflict
             };
         }
+        if self.bundler(&slot).is_some() {
+            return Verdict::Conflict;
+        }
         if target == entry {
             return Verdict::Ok;
         }
@@ -1128,7 +1155,7 @@ impl<'g> Placement<'g> {
         let edges = self.package_edges.get(key).into_iter();
         let mut peers: Vec<Edge> = edges
             .flat_map(|edges| edges.iter())
-            .filter(|edge| edge.need.range.is_some())
+            .filter(|edge| edge.need.range.is_some() && !edge.unshipped)
             .cloned()
             .collect();
         if peers.len() > 1
