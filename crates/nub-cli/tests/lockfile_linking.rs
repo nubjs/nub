@@ -9676,10 +9676,14 @@ fn an_install_in_ci_writes_the_lockfile_it_would_elsewhere() {
             let mut manifest = manifest.as_object().unwrap().clone();
             manifest.insert("trustedDependencies".into(), json!(["leaf"]));
             project.write("package.json", &json!(manifest).to_string());
-            let out = project.command(&["install"]).env("CI", ci).output();
-            let stderr = String::from_utf8_lossy(&out.unwrap().stderr).into_owned();
-            let text = std::fs::read_to_string(project.dir.join(file));
-            text.unwrap_or_else(|_| panic!("{file}, CI={ci}: not written:\n{stderr}"))
+            let out = project
+                .command(&["install"])
+                .env("CI", ci)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{file}, CI={ci}:\n{stderr}");
+            project.read(file)
         });
         assert_eq!(written[0], written[1], "{file}");
         assert!(written[0].contains(recorded), "{file}:\n{}", written[0]);
