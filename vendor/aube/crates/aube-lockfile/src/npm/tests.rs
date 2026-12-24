@@ -8117,9 +8117,13 @@ fn test_write_flags_and_bundles_each_copy_as_npm_does() {
 /// the rewrite puts it beside its dependent (`npm-native-rewrite-peer-local`).
 /// A peer whose slot beside its dependent holds another version replaces it
 /// there, the deepest place it can go, and what took that version nests it
-/// (`npm-native-rewrite-peer-deepest`). The `.before.json` of those two was
-/// edited by hand from npm's own; npm 11 wrote each other one for the first
-/// manifest, then rewrote each for the second.
+/// (`npm-native-rewrite-peer-deepest`). The version there may belong to a peer
+/// set that can't go deeper, since `sr`, which brings it, has one of the set as
+/// a peer of its own. npm stops at such a file (`ERESOLVE`), and gets a tree
+/// with room for both without it (`npm-native-rewrite-peer-set`). The
+/// `.before.json` of those three was edited by hand from npm's own; npm 11
+/// wrote each other one for the first manifest, then rewrote each for the
+/// second.
 #[test]
 fn test_rewrite_starts_from_the_tree_the_lockfile_records() {
     let app = |deps: &str| format!(r#"{{"name":"app","version":"1.0.0","dependencies":{deps}}}"#);
@@ -8137,6 +8141,10 @@ fn test_rewrite_starts_from_the_tree_the_lockfile_records() {
         (
             "npm-native-rewrite-peer-deepest",
             app(r#"{"zx":"1.0.0","zz":"1.0.0"}"#),
+        ),
+        (
+            "npm-native-rewrite-peer-set",
+            app(r#"{"sa":"1.0.0","sz":"1.0.0"}"#),
         ),
     ] {
         let (_tmp, path, manifest) =

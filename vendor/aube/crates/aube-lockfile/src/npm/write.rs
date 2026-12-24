@@ -1166,9 +1166,23 @@ fn place_tree(
         optional: dep.dep_type == DepType::Optional,
         peer: synthesized_peer(graph, manifest, member_manifests, importer, dep),
     };
-    let mut placement =
-        super::place::Placement::new(graph, canonical, seed, root_held, &link_dirs, kind);
-    placement.run();
+    let place = |seed| {
+        let held = root_held.clone();
+        let mut placement =
+            super::place::Placement::new(graph, canonical, seed, held, &link_dirs, kind);
+        placement.run();
+        placement
+    };
+    let seeded = !seed.is_empty();
+    let mut placement = place(seed);
+    // Where the file has the other packages can keep a peer from the one that needs it, though
+    // there is a tree with room for all of them.
+    if seeded && placement.lacks_a_peer() {
+        let anew = place(super::place::Seed::default());
+        if !anew.lacks_a_peer() {
+            placement = anew;
+        }
+    }
     // The root's workspace edges reach every member as production. A
     // rewrite drops what that leaves extraneous.
     let flags = placement.flags(members.iter().map(|(path, _)| *path));

@@ -176,6 +176,12 @@ pub(super) struct Seed {
     pub(super) dropped: BTreeSet<String>,
 }
 
+impl Seed {
+    pub(super) fn is_empty(&self) -> bool {
+        self.placed.is_empty() && self.links.is_empty() && self.pointers.is_empty()
+    }
+}
+
 /// What an edge takes at the slot it resolves to: `want`, which placement
 /// puts there when nothing it takes resolves, and for a peer also any copy
 /// of the name its range admits.
@@ -445,7 +451,7 @@ impl<'g> Placement<'g> {
             })
             .filter(|(_, ranges)| !ranges.is_empty())
             .collect();
-        let seeded = !(seed.placed.is_empty() && seed.links.is_empty() && seed.pointers.is_empty());
+        let seeded = !seed.is_empty();
         let pinned = held.keys().cloned().collect();
         let root_links = held
             .iter()
@@ -620,6 +626,19 @@ impl<'g> Placement<'g> {
                 queue.push(target);
             }
         }
+    }
+
+    /// Whether a package that the root reaches does not get a peer it requires. npm
+    /// refuses such a lockfile, and stops at it when it installs (`ERESOLVE`).
+    pub(super) fn lacks_a_peer(&self) -> bool {
+        let lacks = |loc: &str| {
+            let edges = self.edges(loc);
+            let mut required = edges.iter().filter(|it| it.kind.peer && !it.kind.optional);
+            required.any(|edge| !self.valid(loc, edge.name))
+        };
+        let mut lacking = Queue::default();
+        self.queue_reached(String::new(), &mut BTreeSet::new(), &mut lacking, lacks);
+        lacking.pop().is_some()
     }
 
     /// Queue each package the directory `from` reaches by package edges that
