@@ -9652,6 +9652,40 @@ fn a_git_dependency_is_prepared_with_the_settings_its_projects_manager_hands_on(
     }
 }
 
+/// Whatever the package manager records from `package.json`, CI's first install does too.
+#[test]
+fn an_install_in_ci_writes_the_lockfile_it_would_elsewhere() {
+    let registry = Registry::start(&["leaf@1.0.0", "pnpm@12.16.1"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    for (file, manager, recorded) in [
+        ("nub.lock", "", "leaf"),
+        ("package-lock.json", "npm@11.0.0", "leaf"),
+        (
+            "pnpm-lock.yaml",
+            "pnpm@12.16.1",
+            "packageManagerDependencies",
+        ),
+        ("bun.lock", "bun@1.3.0", "trustedDependencies"),
+    ] {
+        let written = ["true", "false"].map(|ci| {
+            let project = registry.project();
+            project.depend(manager, &["leaf"]);
+            let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+            let mut manifest = manifest.as_object().unwrap().clone();
+            manifest.insert("trustedDependencies".into(), json!(["leaf"]));
+            project.write("package.json", &json!(manifest).to_string());
+            let out = project.command(&["install"]).env("CI", ci).output();
+            let stderr = String::from_utf8_lossy(&out.unwrap().stderr).into_owned();
+            let text = std::fs::read_to_string(project.dir.join(file));
+            text.unwrap_or_else(|_| panic!("{file}, CI={ci}: not written:\n{stderr}"))
+        });
+        assert_eq!(written[0], written[1], "{file}");
+        assert!(written[0].contains(recorded), "{file}:\n{}", written[0]);
+    }
+}
+
 /// pnpm clones the address its lockfile records. pnpm 11 records one that works:
 /// SSH's where only SSH reaches the repository or the project asks for it, HTTPS's
 /// otherwise. pnpm 12 always records HTTPS's. Either ends in `.git` however the
