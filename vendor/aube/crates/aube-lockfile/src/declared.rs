@@ -403,6 +403,91 @@ mod tests {
         read(kind, lock, projects, &[]).2
     }
 
+    /// `host` ships `leaf` 7.8.6, and that copy is what loads, whatever an override says.
+    /// Each format records it in its own way, and each check has to see it.
+    #[test]
+    fn an_override_does_not_reach_what_a_package_ships() {
+        let npm = || {
+            r#"{
+              "name": "root", "lockfileVersion": 3, "requires": true,
+              "packages": {
+                "": { "name": "root", "dependencies": { "host": "^1.0.0" } },
+                "node_modules/host": {
+                  "version": "1.2.0", "integrity": "sha512-host==",
+                  "bundleDependencies": ["leaf"], "dependencies": { "leaf": "^7.0.0" }
+                },
+                "node_modules/host/node_modules/leaf": { "version": "7.8.6", "inBundle": true }
+              }
+            }"#
+            .to_string()
+        };
+        let bun = |meta: &str, value: &str| {
+            format!(
+                r#"{{
+                  "lockfileVersion": 1,
+                  "workspaces": {{ "": {{ "name": "root", "dependencies": {{ "host": "^1.0.0" }} }} }},
+                  "overrides": {{ "leaf": "{value}" }},
+                  "packages": {{
+                    "host": ["host@1.2.0", "", {{ "dependencies": {{ "leaf": "^7.0.0" }} }}, "sha512-host=="],
+                    "host/leaf": ["leaf@7.8.6", "", {meta}, "sha512-leaf=="],
+                  }}
+                }}"#
+            )
+        };
+        let pnpm = |value: &str| {
+            format!(
+                "lockfileVersion: '9.0'\n\n\
+                 settings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\n\
+                 overrides:\n  leaf: {value}\n\n\
+                 importers:\n\n  .:\n    dependencies:\n      host:\n        \
+                 specifier: ^1.0.0\n        version: 1.2.0\n\n\
+                 packages:\n\n  host@1.2.0:\n    resolution: {{integrity: sha512-host==}}\n    \
+                 bundledDependencies:\n      - leaf\n\n\
+                 snapshots:\n\n  host@1.2.0: {{}}\n"
+            )
+        };
+        const URL: &str = "https://acme.test/leaf.tgz";
+        let refused = |kind: LockfileKind, lock: &str, field: &str, value: &str| {
+            let root = json!({
+                "name": "root", "dependencies": { "host": "^1.0.0" }, field: { "leaf": value },
+            });
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(kind.filename()), lock).unwrap();
+            let manifest: PackageJson = serde_json::from_value(root.clone()).unwrap();
+            let graph = crate::parse_lockfile(dir.path(), &manifest).unwrap();
+            let projects = [(".".to_string(), manifest)];
+            let (none, catalogs) = Default::default();
+            let projects = Projects::unlinked(&projects);
+            let drift =
+                graph.check_drift_workspace_for_kind(projects, &none, &[], &catalogs, true, kind);
+            let drift = match drift {
+                DriftStatus::Fresh => None,
+                DriftStatus::Stale { reason } => Some(reason),
+            };
+            // pnpm goes by the text of what the projects declare alone.
+            let declared = match kind {
+                LockfileKind::Pnpm => None,
+                kind => refusal(kind, lock, &[(".", root)]),
+            };
+            [drift, declared]
+        };
+        for value in [URL, "8.0.0"] {
+            for field in ["overrides", "resolutions"] {
+                for (kind, lock) in [
+                    (LockfileKind::Npm, npm()),
+                    (LockfileKind::Bun, bun(r#"{ "bundled": true }"#, value)),
+                    (LockfileKind::Pnpm, pnpm(value)),
+                ] {
+                    let got = refused(kind, &lock, field, value);
+                    assert_eq!(got, [None, None], "{kind:?}, {field}: {value}");
+                }
+            }
+        }
+        let installed = refused(LockfileKind::Bun, &bun("{}", URL), "overrides", URL);
+        let reason = format!("host: leaf comes from {URL}, lockfile has leaf@7.8.6");
+        assert_eq!(installed, [Some(reason.clone()), Some(reason)]);
+    }
+
     /// Nub used to lock one version of a package for every project of a Bun workspace.
     #[test]
     fn a_version_no_range_ever_asked_for_is_refused() {

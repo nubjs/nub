@@ -1613,11 +1613,8 @@ impl LockfileGraph {
         };
         let locked_version = |dep_path: &str| {
             let locked = self.packages.get(dep_path)?;
-            // A plain override leaves an alias alone, and none reaches a package that
-            // ships inside its parent.
-            let from_registry = locked.local_source.is_none()
-                && locked.alias_of.is_none()
-                && !locked.extra_meta.contains_key("bundled");
+            // A plain override leaves an alias alone.
+            let from_registry = locked.local_source.is_none() && locked.alias_of.is_none();
             from_registry.then_some(&locked.version)
         };
         let projects = manifests.iter().find_map(|(path, manifest)| {
@@ -1650,6 +1647,9 @@ impl LockfileGraph {
         projects.or_else(|| {
             self.packages.values().find_map(|pkg| {
                 pkg.dependencies.iter().find_map(|(name, tail)| {
+                    if pkg.ships(name) {
+                        return None;
+                    }
                     let spec = pkg.declared_dependencies.get(name);
                     let spec = spec.or_else(|| pkg.peer_dependencies.get(name))?;
                     let url = url_of((pkg.registry_name(), &pkg.version), name, spec)?;
@@ -1880,9 +1880,7 @@ fn locks_its_dependencies(pkg: &crate::LockedPackage) -> bool {
 /// provided from outside, a bundled dependency ships inside, and a local path
 /// names a folder.
 fn locks_edge(pkg: &crate::LockedPackage, name: &str, tail: &str) -> bool {
-    !pkg.peer_dependencies.contains_key(name)
-        && !pkg.bundled_dependencies.iter().any(|b| b == name)
-        && !is_local_source_spec(tail)
+    !pkg.peer_dependencies.contains_key(name) && !pkg.ships(name) && !is_local_source_spec(tail)
 }
 
 fn is_local_source_spec(spec: &str) -> bool {
@@ -4942,11 +4940,7 @@ mod unasked_version_tests {
             alias_of: Some("other".to_string()),
             ..leaf.clone()
         };
-        let bundled = LockedPackage {
-            extra_meta: BTreeMap::from([("bundled".to_string(), true.into())]),
-            ..leaf.clone()
-        };
-        for other in [from_url, alias, bundled] {
+        for other in [from_url, alias] {
             let status = check(true, "^7.0.0", &[("leaf", URL)], &other);
             assert_eq!(status, DriftStatus::Fresh, "{other:?}");
         }

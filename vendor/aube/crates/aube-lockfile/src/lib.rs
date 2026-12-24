@@ -958,9 +958,10 @@ pub struct LockedPackage {
     /// the repository. For a GitHub archive it is the root folder, which has the
     /// owner's and the repository's present names, however the specifier spells them.
     pub bun_git_tag: Option<String>,
-    /// What this package's tarball ships, as `bun.lock` records it. Only a `bun.lock`
-    /// says so, and only its writer uses this. It decides nothing about an install: a
-    /// Nub before this field marked other copies of such a package too.
+    /// What this package's tarball ships, as `bun.lock` records it. The writer puts it
+    /// back, and what goes over dependencies by name passes it by ([`Self::ships`]). It
+    /// takes nothing out of an install: a Nub before this field marked other copies of
+    /// such a package too.
     pub bun_bundled: Vec<BunBundled>,
     /// Set on a package keyed by its source whose own version the lockfile
     /// leaves out. [`Self::version`] is then a stand-in, a reader's or Yarn's:
@@ -1314,6 +1315,13 @@ impl LockedPackage {
     /// every edge counts.
     pub fn declares_dependency(&self, name: &str) -> bool {
         !self.declared_dependencies_known || self.declared_dependencies.contains_key(name)
+    }
+
+    /// Whether this package has a copy of `name` in its tarball: npm and pnpm record what
+    /// it bundles, and `bun.lock` the entries. The copy stays as it was published, so no
+    /// override of the project says anything about it.
+    pub fn ships(&self, name: &str) -> bool {
+        self.bundled_dependencies.iter().any(|it| it == name) || self.bun_bundles(name)
     }
 
     /// Whether `bun.lock` has an entry for a copy of `name` right in this package's

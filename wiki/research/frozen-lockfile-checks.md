@@ -97,6 +97,7 @@ Nub applies the rule of the package manager a project uses, at the major it decl
 - **`pnpm-lock.yaml` and `nub.lock`** are compared as text, project by project. A project that left the workspace doesn't count. [[vendor/aube/crates/aube-util/src/engine_context.rs#PnpmSettings]] carries where each of pnpm's majors reads its settings.
 - **`yarn.lock`** is read with the catalogs and `packageExtensions` of `.yarnrc.yml`, because Yarn 4 records the ranges that result from them. Every range must then have an entry. The file says nothing about the extensions themselves, so an install that finds everything up to date also compares every `.yarnrc.yml` with what the last install read.
 - **A `file:` archive** the install links has to match the checksum the lockfile holds for it, in every format but Yarn 4's, which keeps six digits of it. One that `--prod`, `--filter`, or the platform leaves out isn't compared.
+- **A copy that a package ships in its tarball** stays as it was published, so no format compares it with an override. npm and pnpm record the names a package bundles, `bun.lock` records the copies, and [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockedPackage#ships]] answers for all three.
 
 A plain install keeps comparing text for every format, because npm and Bun rewrite the recorded ranges there as well. npm records a name in every section that declares it, though it installs only one of them, and `npm install` rewrites all of those, so for npm [[vendor/aube/crates/aube-lockfile/src/drift.rs#LockfileGraph#check_declarations_drift]] compares each one. After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
 
@@ -108,3 +109,4 @@ Revision history.
 
 - 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
+- 2026-12-23 — Added what a package ships in its tarball.

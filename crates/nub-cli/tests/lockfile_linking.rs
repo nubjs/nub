@@ -4188,6 +4188,74 @@ fn a_fresh_package_lock_records_a_bundle_as_its_bundler_declares_it() {
     }
 }
 
+/// No override reaches the copy that a package ships in its tarball. An install after one
+/// was added keeps that copy, and the lockfile it writes installs frozen.
+#[test]
+fn an_override_added_beside_a_bundle_installs_frozen() {
+    const DIRECT: &[&str] = &["host@1.0.0", "other@1.0.0"];
+    let requires = |spec| Package {
+        spec,
+        dependencies: &["leaf@1.0.0"],
+        source: "module.exports = require('leaf');",
+        ..Default::default()
+    };
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = 'from the registry';",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            bundled: &["leaf@1.0.0"],
+            ..requires("host@1.0.0")
+        },
+        requires("other@1.0.0"),
+        leaf("leaf@1.0.0"),
+        leaf("leaf@2.0.0"),
+    ]);
+    let url = |spec: &str| {
+        let (name, version) = split(spec);
+        format!("{}{}", registry.url, archive_path(name, version))
+    };
+    let entry = |spec: &str, meta: Value| json!([spec, url(spec), meta, registry.integrity[spec]]);
+    let edge = json!({ "dependencies": { "leaf": "1.0.0" } });
+    // As Bun writes it. Nub has no entry for a bundle in a new `bun.lock`.
+    let bun = json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": "app", "dependencies": ranges(DIRECT) } },
+        "packages": {
+            "host": entry("host@1.0.0", edge.clone()),
+            "leaf": entry("leaf@1.0.0", json!({})),
+            "other": entry("other@1.0.0", edge),
+            "host/leaf": entry("leaf@1.0.0", json!({ "bundled": true })),
+        },
+    });
+    for (manager, field) in [
+        ("npm@11.6.2", "overrides"),
+        ("bun@1.3.14", "overrides"),
+        ("pnpm@10.0.0", "resolutions"),
+    ] {
+        for value in [url("leaf@2.0.0"), "2.0.0".to_string()] {
+            let project = registry.project();
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": ranges(DIRECT),
+            });
+            project.write("package.json", &manifest.to_string());
+            if manager.starts_with("bun") {
+                project.write("bun.lock", &bun.to_string());
+            }
+            project.nub(&["install"]);
+            manifest[field] = json!({ "leaf": value });
+            project.write("package.json", &manifest.to_string());
+            project.nub_outside_ci(&["install"]);
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(project.load("host"), "leaf", "{manager}, {field}: {value}");
+        }
+    }
+}
+
 /// Bun also reads a workspace's catalogs at the top level of its `package.json`.
 /// No other package manager does.
 #[test]
