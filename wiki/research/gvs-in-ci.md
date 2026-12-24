@@ -4,13 +4,13 @@
 
 Nub auto-disables the global virtual store (GVS) when `CI` is set, forcing a project-local store + hidden hoist tree instead of symlinking into `~/.cache/nub/pm/virtual-store`. Reconsider: CI caches are often persisted, so GVS-into-a-warm-store could speed CI up (PRO); against that, the multi-stage-Docker `COPY --from` dangling-symlink problem and dev/prod code-path divergence (CON). Also evaluate whether Dockerfiles or the Docker build context can be detected to disable conditionally.
 
-**Verdict: KEEP the CI auto-disable, unchanged.** It is the ecosystem norm (pnpm 11 does the identical thing for the identical reason, stated in its own source comment), the speedup it forgoes is conditional on store persistence that the default CI runner does not provide, the explicit opt-in for users who DO have persistent stores already exists and is respected (`enableGlobalVirtualStore=true` wins over the CI gate — the same escape pnpm names), and every "smarter signal" alternative — Dockerfile-presence, container/build detection (empirically probed), store-warmth gating, relocatable-GVS — is either dead, fragile, or worse than both stable defaults. No code change recommended; two optional refinements at the bottom.
+**Verdict: KEEP the CI auto-disable, unchanged.** It is the ecosystem norm (pnpm 11 does the identical thing for the identical reason, stated in its own source comment), the speedup it forgoes is conditional on store persistence that the default CI runner does not provide, the explicit opt-in for users who DO have persistent stores already exists and is respected (`enableGlobalVirtualStore=true` wins over the CI gate — the same escape pnpm names), and every "smarter signal" alternative — Dockerfile-presence, container/build detection (empirically probed), store-warmth gating, relocatable-GVS — is either dead, fragile, or worse than both stable defaults. No code change recommended; one optional refinement at the bottom.
 
 ## 1. Current behavior (grounded)
 
 Two independent mechanisms force the store project-local; both are DEFAULTS an explicit user setting overrides:
 
-- **Env-based (`CI` set):** `planned_global_virtual_store = explicit_setting ?? !CI-present` — [`vendor/aube/crates/aube/src/commands/install/gvs.rs:54-60`](../../vendor/aube/crates/aube/src/commands/install/gvs.rs) (checks the env snapshot captured by `aube_settings::values::capture_env()`, `install/args.rs:466`); the linker constructor mirrors it (`Linker::new` → `new_with_gvs(.., !aube_util::env::is_ci())`, [`aube-linker/src/builder.rs:14`](../../vendor/aube/crates/aube-linker/src/builder.rs), `is_ci()` = `var_os("CI").is_some()`, `aube-util/src/env.rs:192-194`). Presence-based: `CI=false` and `CI=""` also count (see §6).
+- **Env-based (`CI` set):** `planned_global_virtual_store = explicit_setting ?? !is_ci()` — [`vendor/aube/crates/aube/src/commands/install/gvs.rs:54-60`](../../vendor/aube/crates/aube/src/commands/install/gvs.rs); the linker constructor mirrors it (`Linker::new` → `new_with_gvs(.., !aube_util::env::is_ci())`, [`aube-linker/src/builder.rs:14`](../../vendor/aube/crates/aube-linker/src/builder.rs), `aube-util/src/env.rs`). Both ask `is_ci()`: `CI` is set, and to neither nothing nor `false`. A pnpm project adds the variables its pnpm knows (see §6).
 - **Verb-based (`nub ci`):** `engine_session_ci` threads `VirtualStoreLocality::ProjectLocal` → `nub_setting_defaults` pushes the embedder-tier default `enableGlobalVirtualStore=false` (`crates/nub-cli/src/pm_engine/mod.rs:645-652`, `:2224-2226`; test `ci_forces_project_local_store_but_keeps_isolation`, `mod.rs:2869`). This is #241/PR #261: `nub ci` is the frozen deploy-oriented install whose output is COPY-relocated, so it is self-contained regardless of env.
 
 **What actually changes** (the `Materialization` enum, `gvs.rs:78-137`): GVS-on = `Symlink` — `node_modules/.nub/<dep>` are absolute symlinks into the machine-global `~/.cache/nub/pm/virtual-store/`, no hidden hoist tree (a shared store must never carry one — unrepresentable by construction). GVS-off = `Disk { hidden_tree: true }` — `.nub/<dep>` are real project-local directories reflinked/hardlinked from the CAS, plus the pnpm-parity hidden hoist tree `node_modules/.nub/node_modules/`. **The isolated layout — and its phantom-dep protection — is identical in both modes**; only the store's location moves. The CAS (content blobs) is a separate tier and stays machine-global in both modes.
@@ -85,7 +85,7 @@ Real but modest, and its sharp direction is benign:
 - The behavioral edge: GVS-on (local dev) has NO hidden hoist tree, so a phantom `require` that would be rescued by the pnpm-parity fallback fails; GVS-off (CI) builds the tree, so it may pass. I.e. **dev is stricter than CI** — a phantom-dep bug surfaces on the developer's machine first, the benign direction. The reverse (passes locally, breaks only in CI) has no known instance on this axis.
 - The genuinely sharp edge is mode FLIPPING on one checkout (`PendingModeReset` wipes node_modules): e.g. running `act` or a devcontainer that sets `CI` against your normal dev checkout. Rare, self-healing, and an argument for STABLE deterministic signals — i.e. for keeping `CI` + explicit config, against every heuristic in §5.
 
-Micro-divergence worth noting: aube keys on `CI` **presence** (`CI=false`/`CI=""` count as CI), pnpm on ci-info's `isCI` (excludes `CI=false`, adds vendor-specific detection for CIs that don't set `CI`, e.g. TeamCity/Jenkins defaults). Cosmetic in practice; see refinement (ii).
+Nub reads `CI` by the rule of ci-info, which pnpm asks: an empty value and `false` are not CI. ci-info also knows the variables of services that don't set `CI`, such as `TF_BUILD` on Azure Pipelines and `TEAMCITY_VERSION`. In a pnpm project they count too, unless `CI` is `false`, and the list is the one that the project's pnpm ships. pnpm 10 and 11 decide the frozen lockfile and the global virtual store by one answer, and so does Nub. In every other project `CI` alone counts.
 
 ## 7. Recommendation
 
@@ -94,9 +94,8 @@ Micro-divergence worth noting: aube keys on `CI` **presence** (`CI=false`/`CI=""
 - *Narrow the signal:* both detection ideas fail — Dockerfile-presence is precision-broken and layout-destabilizing; container-detection is empirically dead under BuildKit (the default builder). `CI` + explicit override IS the narrow signal, and it is char-for-char pnpm's design.
 - *Relocatable-GVS:* structurally impossible for the COPY case; "bundle the store" degenerates to materialization, which already exists as `nub ci`.
 
-Optional refinements (small, non-blocking):
-1. **Docs:** `install/virtual-store.mdx` documents the auto-disable but not the opt-back-in; add one sentence: persistent/self-hosted runners with a warm `~/.cache/nub` can set `enableGlobalVirtualStore=true` to reclaim symlink-speed installs (mirror pnpm's Nix/persistent-CI carve-out).
-2. **Signal hygiene:** align `is_ci()`/the env-snapshot check with ci-info semantics — at minimum treat `CI=false` as not-CI. Low priority; pnpm-parity currently differs on this micro-edge.
+Optional refinement (small, non-blocking):
+- **Docs:** `install/virtual-store.mdx` documents the auto-disable but not the opt-back-in; add one sentence: persistent/self-hosted runners with a warm `~/.cache/nub` can set `enableGlobalVirtualStore=true` to reclaim symlink-speed installs (mirror pnpm's Nix/persistent-CI carve-out).
 
 ## Changelog
 
@@ -105,3 +104,5 @@ Every revision to this document, with the date and what changed.
 - 2026-07-07 — Initial write-up. Includes the BuildKit `/.dockerenv` probe (absent under BuildKit, present under the deprecated legacy builder), which retired container auto-detection.
 - 2026-08-28 — Removed references to earlier internal notes.
 - 2026-11-03 — The mode-flip wipe now runs just before linking instead of before resolution; renamed the reference from `reset_on_mode_change` to `PendingModeReset`.
+- 2026-12-23 — An empty `CI` and `CI=false` no longer count as CI, as in ci-info. One function answers it for the store, the frozen default, and the output of a recursive run.
+- 2026-12-23 — In a pnpm project the variables of services that don't set `CI` count as well.

@@ -1,0 +1,12 @@
+{
+  "name": "conversion-aliases",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Packages installed under another name: one that the project gives, and the three that @isaacs/cliui, which glob needs through jackspeak too, gives other majors of its own dependencies.",
+  "dependencies": {
+    "@isaacs/cliui": "^8.0.0",
+    "glob": "^10.0.0",
+    "semver": "^7.0.0",
+    "semver-6": "npm:semver@^6.0.0"
+  }
+}

@@ -6,8 +6,9 @@
 
 #![cfg(unix)]
 
+mod scratch;
+
 use std::path::Path;
-use std::process::Command;
 
 const LIB: &str = "export function a(x) {\n  if (x > 0) return \"pos\";\n  return \"neg\";\n}\nexport function b() {\n  return \"b\";\n}\n";
 const RUN: &str = "import { a } from \"./lib.mjs\";\nconsole.log(a(1));\n";
@@ -51,7 +52,7 @@ fn lib_coverage(cov: &Path) -> String {
 
 #[test]
 fn coverage_children_count_like_the_host_node_after_a_warm_run() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let dir = temp.path().join("project");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("lib.mjs"), LIB).unwrap();
@@ -65,29 +66,24 @@ fn coverage_children_count_like_the_host_node_after_a_warm_run() {
     )
     .unwrap();
     let cov = temp.path().join("cov");
-    let run = |program: &str, args: &[&str]| {
-        let output = Command::new(program)
+    let run = |program: &Path, args: &[&str]| {
+        let output = scratch::command(program)
             .args(args)
             .current_dir(&dir)
             .env("COV_DIR", &cov)
-            .env("XDG_CACHE_HOME", temp.path().join("cache"))
-            .env("XDG_CONFIG_HOME", temp.path().join("config"))
-            .env_remove("NODE_OPTIONS")
-            .env_remove("NODE_COMPILE_CACHE")
-            .env_remove("NODE_DISABLE_COMPILE_CACHE")
-            .env_remove("NODE_V8_COVERAGE")
             .output()
             .unwrap();
         assert!(
             output.status.success(),
-            "{program} {args:?}: {}",
+            "{} {args:?}: {}",
+            program.display(),
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    let nub = env!("CARGO_BIN_EXE_nub");
+    let nub = &scratch::nub_binary();
 
-    run("node", &["spawn.mjs"]);
+    run(Path::new("node"), &["spawn.mjs"]);
     let expected = lib_coverage(&cov);
 
     // Fills Nub's default compile cache with both modules.

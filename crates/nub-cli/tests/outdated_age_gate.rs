@@ -17,26 +17,23 @@
 //! Offline by construction: an in-process registry on an ephemeral port, and a
 //! handcrafted lockfile so nothing installs.
 
+mod scratch;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 /// A unique temp project dir under the system temp root (never under $HOME, so
 /// manifest/lockfile walk-ups can't escape into stray ancestors).
 fn tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::AtomicU64;
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-outdated-age-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -85,11 +82,9 @@ fn project(tag: &str, registry_url: &str, specifier: &str) -> PathBuf {
 }
 
 fn run_outdated(dir: &Path) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("outdated")
         .current_dir(dir)
-        .env("XDG_DATA_HOME", tmpdir("xdg-data"))
-        .env("XDG_CACHE_HOME", tmpdir("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     (

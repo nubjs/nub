@@ -24,12 +24,9 @@
 //! the broken band; newer legs exercise the no-op path). When no usable Node is
 //! found they skip — a local + CI signal, not a hard build-time dependency.
 
-use std::path::PathBuf;
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::PathBuf;
 
 fn fixture_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -40,7 +37,7 @@ fn fixture_dir() -> PathBuf {
 /// The fix targets the whole 22.15+ fast tier; the major number is enough to
 /// label which behavior band the run is in (`< 26` broken, `>= 26` no-op).
 fn path_node_major() -> Option<u32> {
-    let out = Command::new("node").arg("--version").output().ok()?;
+    let out = scratch::command("node").arg("--version").output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -54,7 +51,7 @@ fn path_node_major() -> Option<u32> {
 /// `(stdout, stderr, exit_code)`.
 fn run_nub(file: &str, extra_env: &[(&str, &str)]) -> (String, String, i32) {
     let dir = fixture_dir();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.arg(dir.join(file)).current_dir(&dir);
     for (k, v) in extra_env {
         cmd.env(k, v);

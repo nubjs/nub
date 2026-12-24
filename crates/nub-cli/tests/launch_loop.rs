@@ -14,8 +14,10 @@
 
 #![cfg(unix)]
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 const WRAPPER_CAP: usize = 200;
 
@@ -23,21 +25,17 @@ const WRAPPER_CAP: usize = 200;
 /// nub-core.
 const MAX_DEPTH: usize = 64;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
 fn tmp(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-launch-loop-{tag}-{}-{nanos:x}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    dir
 }
 
 /// A real Node binary from the inherited PATH, never one of nub's own shims.
@@ -91,7 +89,7 @@ impl Fixture {
         let nub_as_node = root.join("nub-as-node");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&nub_as_node).unwrap();
-        std::os::unix::fs::symlink(nub_binary(), nub_as_node.join("node")).unwrap();
+        std::os::unix::fs::symlink(scratch::nub_binary(), nub_as_node.join("node")).unwrap();
         let log = root.join("calls.log");
         let run = format!("'{}' \"$@\"", nub_as_node.join("node").display());
         let body = match hop {
@@ -138,22 +136,19 @@ impl Fixture {
         )
         .unwrap();
         let host_guard = [
-            "TMPDIR",
             "GITHUB_ACTIONS",
             "__NUB_DISPOSABLE_HOST",
             "__NUB_HOST_GUARD",
         ]
         .into_iter()
         .filter_map(|name| Some((name, std::env::var_os(name)?)));
-        Command::new(nub_binary())
+        scratch::nub()
             .args(args)
             .current_dir(&self.root)
             .env_clear()
+            .envs(scratch::user_env())
             .envs(host_guard)
             .env("PATH", path)
-            // A fresh version cache, so every probe through the wrapper runs.
-            .env("XDG_CACHE_HOME", self.root.join("cache"))
-            .env("HOME", self.root.join("home"))
             .output()
             .expect("spawn nub")
     }
@@ -264,15 +259,11 @@ fn launching_a_real_node_clears_the_count() {
     .unwrap();
     // One level below the bound: every nested nub past the first would refuse if the
     // count survived the Node above it.
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["level.js", "0"])
         .current_dir(&root)
         .env("PATH", path)
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("__NUB_NESTING", (MAX_DEPTH - 1).to_string())
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_EXECUTABLE")
         .output()
         .expect("spawn nub");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -326,14 +317,10 @@ fn a_real_node_that_re_execs_itself_through_nubs_node_stays_on_that_node() {
         PathBuf::from("/bin"),
     ])
     .unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("reexec.js")
         .current_dir(&root)
         .env("PATH", path)
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_EXECUTABLE")
         .env_remove("__NUB_NESTING")
         .output()
         .expect("spawn nub");
@@ -355,7 +342,7 @@ fn a_real_node_that_re_execs_itself_through_nubs_node_stays_on_that_node() {
 
 #[test]
 fn nub_refuses_to_start_one_level_past_the_bound() {
-    let at_bound = Command::new(nub_binary())
+    let at_bound = scratch::nub()
         .arg("--version")
         .env("__NUB_NESTING", MAX_DEPTH.to_string())
         .output()
@@ -367,7 +354,7 @@ fn nub_refuses_to_start_one_level_past_the_bound() {
         stderr(&at_bound)
     );
 
-    let below = Command::new(nub_binary())
+    let below = scratch::nub()
         .arg("--version")
         .env("__NUB_NESTING", (MAX_DEPTH - 1).to_string())
         .output()
@@ -380,12 +367,10 @@ fn an_explicit_node_executable_that_starts_nub_is_refused_by_name() {
     let fx = Fixture::new("override", Hop::Spawn);
     std::fs::write(fx.root.join("run.js"), "console.log('ran')").unwrap();
     std::fs::write(fx.root.join("package.json"), PLAIN).unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("run.js")
         .current_dir(&fx.root)
         .env("NODE_EXECUTABLE", fx.bin.join("node"))
-        .env("XDG_CACHE_HOME", fx.root.join("cache"))
-        .env_remove("NODE_COMPAT")
         .env_remove("__NUB_NESTING")
         .output()
         .unwrap();

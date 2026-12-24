@@ -1,14 +1,17 @@
 //! The publish-time view of a `package.json`, shared by `pack` and `publish`.
 //!
-//! A workspace member's manifest carries specifiers only the workspace can
-//! resolve (`workspace:`, `catalog:`) and fields meant for local development
+//! A manifest carries specifiers that not every installer can resolve
+//! (`workspace:`, `catalog:`, `jsr:`) and fields meant for local development
 //! that `publishConfig` replaces at publish time. A tarball or packument that
 //! ships them verbatim is uninstallable from a registry, so both commands
 //! rewrite the manifest first. This mirrors pnpm's `createExportableManifest`
-//! (`@pnpm/exportable-manifest`): catalog first, then workspace, then the
-//! `publishConfig` field overrides.
+//! (`@pnpm/exportable-manifest`): catalog first, then workspace, then JSR, then
+//! the `publishConfig` field overrides.
 
-use miette::{Context, IntoDiagnostic, miette};
+use aube_manifest::PackageJson;
+use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
+use aube_util::url::redact_url;
+use miette::{Context, miette};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +47,17 @@ const PUBLISH_CONFIG_OVERRIDES: &[&str] = &[
     "typesVersions",
 ];
 
+/// The scripts that run while a package is packed or published, and in none of
+/// its installs from a registry: pnpm's `PREPUBLISH_SCRIPTS`.
+const PUBLISH_SCRIPTS: [&str; 6] = [
+    "prepublishOnly",
+    "prepack",
+    "prepare",
+    "postpack",
+    "publish",
+    "postpublish",
+];
+
 /// Rewrite `manifest_json` (the parsed `package.json` of `project_dir`) into
 /// the manifest that gets published. Returns whether anything changed, so a
 /// caller can keep the original bytes when nothing did.
@@ -52,11 +66,159 @@ pub(crate) fn export_manifest(
     manifest_json: &mut serde_json::Value,
 ) -> miette::Result<bool> {
     // Catalog before workspace: a catalog entry may itself be a
-    // `workspace:` spec, which the second pass then resolves.
+    // `workspace:` or `jsr:` spec, which the later passes then resolve.
     let catalogs = super::pack::rewrite_catalog_dependencies(project_dir, manifest_json)?;
     let workspace = rewrite_workspace_dependencies(project_dir, manifest_json)?;
+    let jsr = rewrite_jsr_dependencies(project_dir, manifest_json)?;
+    let own = drop_own_fields(project_dir, manifest_json);
     let publish_config = apply_publish_config_overrides(manifest_json);
-    Ok(catalogs || workspace || publish_config)
+    Ok(catalogs || workspace || jsr || own || publish_config)
+}
+
+/// In a pnpm project, take out what serves only the project's own checkout. npm
+/// publishes these fields as written, and so does Nub everywhere else.
+fn drop_own_fields(project_dir: &Path, manifest_json: &mut serde_json::Value) -> bool {
+    let Some(root) = manifest_json.as_object_mut() else {
+        return false;
+    };
+    if !aube_util::engine_context().read_branded_pnpm_config {
+        return false;
+    }
+    let mut changed = root.shift_remove("pnpm").is_some();
+    if super::with_settings_ctx(
+        project_dir,
+        aube_settings::resolved::skip_manifest_obfuscation,
+    ) {
+        return changed;
+    }
+    changed |= root.shift_remove("packageManager").is_some();
+    if let Some(scripts) = root.get_mut("scripts").and_then(|v| v.as_object_mut()) {
+        let before = scripts.len();
+        scripts.retain(|name, _| !PUBLISH_SCRIPTS.contains(&name.as_str()));
+        changed |= scripts.len() != before;
+    }
+    changed
+}
+
+/// Rewrite every `jsr:` specifier into the alias of the npm package that JSR
+/// serves it as, which any installer can read.
+fn rewrite_jsr_dependencies(
+    project_dir: &Path,
+    manifest_json: &mut serde_json::Value,
+) -> miette::Result<bool> {
+    let mut changed = false;
+    for field in DEP_FIELDS {
+        let Some(deps) = manifest_json
+            .get_mut(field)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        for (key, value) in deps.iter_mut() {
+            let Some(spec) = value.as_str() else {
+                continue;
+            };
+            let parsed = aube_registry::jsr::parse_jsr_spec(key, spec).map_err(|reason| {
+                miette!(
+                    "{} declares `{key}` in `{field}`, which cannot be published: {reason}",
+                    project_dir.join("package.json").display(),
+                )
+            })?;
+            let Some(jsr) = parsed else {
+                continue;
+            };
+            let range = jsr.range.map(|range| format!("@{range}"));
+            let exported = format!("npm:{}{}", jsr.npm_name, range.unwrap_or_default());
+            *value = serde_json::Value::String(exported);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// The name `manifest` is published under.
+pub(crate) fn published_name(manifest: &PackageJson) -> miette::Result<String> {
+    let manifest_name = manifest
+        .name
+        .as_deref()
+        .ok_or_else(|| miette!("package.json has no `name`"))?;
+    Ok(manifest
+        .extra
+        .get("publishConfig")
+        .and_then(|value| value.as_object())
+        .and_then(|config| config.get("name"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(manifest_name)
+        .to_string())
+}
+
+/// Where a package is published to.
+pub(crate) struct PublishRegistry {
+    pub(crate) url: String,
+    /// What sets the registry of the package's scope, where that decided.
+    pub(crate) scope_set_in: Option<&'static str>,
+}
+
+/// The registry that `name` is published to. `manifest` is its `package.json`,
+/// where that is at hand.
+///
+/// A registry that is set for the scope, in `publishConfig` or in the
+/// configuration, comes before `--registry`, as in npm, pnpm 10, 11 and 12: a
+/// private package must not reach another registry because of an option meant for
+/// the rest of a workspace. An option that repeats `publishConfig.registry` changes
+/// nothing.
+pub(crate) fn publish_registry(
+    manifest: Option<&PackageJson>,
+    name: &str,
+    typed: Option<&str>,
+    config: &NpmConfig,
+) -> PublishRegistry {
+    let publish_config = manifest.and_then(|manifest| manifest.extra.get("publishConfig"));
+    let named = |key: &str| {
+        publish_config?
+            .get(key)?
+            .as_str()
+            .filter(|url| !url.is_empty())
+    };
+    let scope = name.split_once('/').map(|(scope, _)| scope);
+    let scope = scope.filter(|scope| scope.starts_with('@'));
+    let own = scope.and_then(|scope| named(&format!("{scope}:registry")));
+    // The route that installs of `jsr:` packages take is no place to publish to.
+    let configured = scope
+        .and_then(|scope| config.scoped_registry(scope))
+        .filter(|url| *url != aube_registry::jsr::JSR_DEFAULT_REGISTRY);
+    let general = named("registry").map(normalize_registry_url_pub);
+    let typed = typed.filter(|url| general != Some(normalize_registry_url_pub(url)));
+    let (url, scope_set_in) = match (own, typed, configured) {
+        (Some(own), ..) => (own, Some("`publishConfig`")),
+        (None, Some(_), Some(configured)) => (configured, Some("the configuration")),
+        (None, Some(typed), None) => (typed, None),
+        (None, None, _) => {
+            let url = general.as_deref();
+            (url.unwrap_or_else(|| config.registry_for(name)), None)
+        }
+    };
+    PublishRegistry {
+        url: normalize_registry_url_pub(url),
+        scope_set_in,
+    }
+}
+
+/// Stops where `registry` is no address, as npm and pnpm do. A variable that is empty
+/// or missing in `registry=${VAR}` must not send a package anywhere else.
+pub(crate) fn ensure_registry_address(registry: &str) -> miette::Result<()> {
+    let is_address = |url: reqwest::Url| matches!(url.scheme(), "http" | "https");
+    if reqwest::Url::parse(registry).is_ok_and(is_address) {
+        return Ok(());
+    }
+    let what = match registry {
+        "/" => "the `registry` setting is empty".to_string(),
+        other => format!("`{}` is not the address of a registry", redact_url(other)),
+    };
+    Err(miette!(
+        help = "set `registry` to the address of a registry, or pass `--registry <url>`",
+        "{what}"
+    ))
 }
 
 fn apply_publish_config_overrides(manifest_json: &mut serde_json::Value) -> bool {
@@ -159,7 +321,7 @@ impl WorkspaceMembers {
             });
         };
         let member_dirs = aube_workspace::find_workspace_packages(&root)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
         let mut versions: HashMap<String, Option<String>> = HashMap::new();
         for dir in std::iter::once(root.clone()).chain(member_dirs) {
@@ -167,8 +329,7 @@ impl WorkspaceMembers {
             if !manifest_path.is_file() {
                 continue;
             }
-            let manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-                .map_err(miette::Report::new)?;
+            let manifest = PackageJson::from_path(&manifest_path).map_err(miette::Report::new)?;
             let Some(name) = manifest.name else {
                 continue;
             };
@@ -288,8 +449,7 @@ fn read_path_member(dir: &Path) -> Result<(String, String), String> {
     if !manifest_path.is_file() {
         return Err(format!("no package.json at {}", dir.display()));
     }
-    let manifest =
-        aube_manifest::PackageJson::from_path(&manifest_path).map_err(|e| e.to_string())?;
+    let manifest = PackageJson::from_path(&manifest_path).map_err(|e| e.to_string())?;
     let name = manifest
         .name
         .ok_or_else(|| format!("{} has no `name` field", manifest_path.display()))?;
@@ -407,6 +567,47 @@ mod tests {
     }
 
     #[test]
+    fn a_registry_named_for_the_scope_comes_before_every_other() {
+        let own = "https://own.example.com/npm/";
+        let (typed, general) = ("https://typed.example.com/", "https://general.example.com/");
+        let configured = "https://configured.example.com/";
+        let mut config = NpmConfig {
+            registry: "https://default.example.com/".to_string(),
+            ..NpmConfig::default()
+        };
+        let scope = ("@private".to_string(), configured.to_string());
+        config.scoped_registries.extend([scope]);
+        let registry = |name: &str, publish_config: serde_json::Value, typed: Option<&str>| {
+            let manifest = serde_json::json!({ "name": name, "publishConfig": publish_config });
+            let manifest = PackageJson::from_slice(manifest.to_string().as_bytes()).unwrap();
+            publish_registry(Some(&manifest), name, typed, &config).url
+        };
+        let both = || serde_json::json!({ "@acme:registry": own, "registry": general });
+        assert_eq!(registry("@acme/ui", both(), None), own);
+        assert_eq!(registry("@acme/ui", both(), Some(typed)), own);
+        let unslashed = serde_json::json!({ "@acme:registry": own.trim_end_matches('/') });
+        assert_eq!(registry("@acme/ui", unslashed, None), own);
+        // Another scope, and no scope.
+        for name in ["@other/ui", "ui", "acme/ui"] {
+            assert_eq!(registry(name, both(), Some(typed)), typed, "{name}");
+            assert_eq!(registry(name, both(), None), general, "{name}");
+        }
+        let none = || serde_json::json!({ "access": "public" });
+        assert_eq!(registry("@acme/ui", none(), None), config.registry);
+        // A scope that the configuration has a registry for.
+        assert_eq!(registry("@private/ui", none(), None), configured);
+        assert_eq!(registry("@private/ui", none(), Some(typed)), configured);
+        assert_eq!(registry("@private/ui", both(), Some(typed)), configured);
+        assert_eq!(registry("@private/ui", both(), None), general);
+        // The option repeats `publishConfig.registry`.
+        assert_eq!(registry("@private/ui", both(), Some(general)), general);
+        let unslashed = general.trim_end_matches('/');
+        assert_eq!(registry("@private/ui", both(), Some(unslashed)), general);
+        let key = serde_json::json!({ "@private:registry": own });
+        assert_eq!(registry("@private/ui", key, Some(typed)), own);
+    }
+
+    #[test]
     fn workspace_spec_naming_a_non_member_is_an_error() {
         let tmp = workspace();
         let consumer = tmp.path().join("packages/consumer");
@@ -420,6 +621,46 @@ mod tests {
             message.contains("`missing: workspace:*`")
                 && message.contains("not a package in the workspace"),
             "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn jsr_specs_become_aliases_of_their_npm_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("pnpm-workspace.yaml"),
+            "catalog:\n  '@std/path': jsr:^1.1.0\n",
+        );
+        let out = export(
+            root,
+            serde_json::json!({
+                "name": "app",
+                "dependencies": {"@std/fs": "jsr:^1.0.0", "@std/path": "catalog:", "left": "1"},
+                "devDependencies": {"yaml": "jsr:@std/yaml"},
+                "optionalDependencies": {"toml": "jsr:@std/toml@next"},
+                "peerDependencies": {"@std/fs": "jsr:1"},
+            }),
+        );
+        assert_eq!(
+            out.unwrap(),
+            serde_json::json!({
+                "name": "app",
+                "dependencies": {
+                    "@std/fs": "npm:@jsr/std__fs@^1.0.0",
+                    "@std/path": "npm:@jsr/std__path@^1.1.0",
+                    "left": "1",
+                },
+                "devDependencies": {"yaml": "npm:@jsr/std__yaml"},
+                "optionalDependencies": {"toml": "npm:@jsr/std__toml@next"},
+                "peerDependencies": {"@std/fs": "npm:@jsr/std__fs@1"},
+            })
+        );
+        let unscoped = serde_json::json!({"name": "app", "dependencies": {"fs": "jsr:^1.0.0"}});
+        let error = export(root, unscoped).unwrap_err().to_string();
+        assert!(
+            error.contains("`fs` in `dependencies`") && error.contains("jsr:@scope/name"),
+            "unexpected error: {error}"
         );
     }
 

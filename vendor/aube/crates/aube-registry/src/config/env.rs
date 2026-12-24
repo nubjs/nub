@@ -142,8 +142,10 @@ pub(super) fn translate_config_env(
         // in npm's config schema) is honored alongside the bare `noproxy`.
         "noproxy" | "no_proxy" => "noproxy",
         "strict_ssl" => "strict-ssl",
+        "cafile" => "cafile",
         "local_address" => "local-address",
         "maxsockets" => "maxsockets",
+        "replace_registry_host" => "replace-registry-host",
         _ => return None,
     };
     Some((npmrc_key.to_string(), value.to_string()))

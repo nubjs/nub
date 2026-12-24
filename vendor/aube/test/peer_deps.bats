@@ -362,7 +362,7 @@ JSON
 	# `react-dom` itself peers on `react`. pnpm writes
 	# `@testing-library/react@14.0.0(react@18.2.0)(react-dom@18.2.0(react@18.2.0))`
 	# — the inner `react-dom@18.2.0(react@18.2.0)` is nested. aube's
-	# peer-context fixed-point loop should produce the same shape.
+	# peer-context pass should produce the same shape.
 	cat >package.json <<'JSON'
 {
   "name": "nested-peer",

@@ -3,8 +3,9 @@
 //! Mirrors pnpm's `failIfTrustDowngraded`
 //! (resolving/npm-resolver/src/trustChecks.ts), verified against pnpm's
 //! own test suite. Three trust-evidence sources, ranked
-//! `StagedPublish (3) > TrustedPublisher (2) > Provenance (1)`. aube
-//! only accepts the structured metadata shapes npm emits after
+//! `StagedPublish (3) > TrustedPublisher (2) > Provenance (1)`. What counts
+//! as each depends on whose policy it is ([`TrustRules`]): in a project that
+//! doesn't set one, aube only accepts the structured metadata shapes npm emits after
 //! server-side checks: `approver` must be present, `_npmUser.trustedPublisher`
 //! must name a publisher id, and `dist.attestations.provenance` must
 //! name an SLSA provenance predicate. This is metadata-shape validation,
@@ -15,7 +16,10 @@
 //! `time` entries error when the picked version isn't excluded — same as
 //! pnpm.
 
-use aube_registry::{Packument, VersionMetadata};
+use aube_registry::{Attestations, NpmUser, Packument, VersionMetadata, VersionTrustMetadata};
+use aube_util::path_glob::{Dots, PathGlob};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Trust-evidence ranks. Higher is stronger. Variants intentionally do
@@ -46,55 +50,80 @@ impl TrustEvidence {
     }
 }
 
+/// Whose reading of a release's evidence a check follows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrustRules {
+    /// For the check that runs unless a project turns it off: evidence counts
+    /// in the shape that npm gives it.
+    #[default]
+    BuiltIn,
+    /// `trustPolicy: no-downgrade` as pnpm 10 applies it: any trusted
+    /// publisher or provenance attestation counts.
+    Pnpm10,
+    /// As pnpm 11 and later apply it: a trusted publisher counts only together
+    /// with a provenance attestation, and a staged publish for more than both.
+    Pnpm11,
+}
+
+impl TrustRules {
+    fn evidence(
+        self,
+        approver: Option<&serde_json::Value>,
+        user: Option<&NpmUser>,
+        attestations: Option<&Attestations>,
+    ) -> Option<TrustEvidence> {
+        let publisher = user.and_then(|user| user.trusted_publisher.as_ref());
+        let provenance = attestations.and_then(|all| all.provenance.as_ref());
+        let (staged, trusted, attested) = match self {
+            Self::BuiltIn => (
+                approver.is_some_and(is_approver),
+                publisher.is_some_and(is_trusted_publisher),
+                provenance.is_some_and(is_provenance),
+            ),
+            Self::Pnpm10 => (false, publisher.is_some(), provenance.is_some()),
+            Self::Pnpm11 => (
+                user.is_some_and(|user| user.approver.is_some()),
+                publisher.is_some() && provenance.is_some(),
+                provenance.is_some(),
+            ),
+        };
+        if staged {
+            Some(TrustEvidence::StagedPublish)
+        } else if trusted {
+            Some(TrustEvidence::TrustedPublisher)
+        } else {
+            attested.then_some(TrustEvidence::Provenance)
+        }
+    }
+
+    fn evidence_for(self, meta: &VersionMetadata) -> Option<TrustEvidence> {
+        let attestations = meta.dist.as_ref().and_then(|d| d.attestations.as_ref());
+        self.evidence(meta.approver.as_ref(), meta.npm_user.as_ref(), attestations)
+    }
+
+    fn compact_evidence_for(self, meta: &VersionTrustMetadata) -> Option<TrustEvidence> {
+        let attestations = meta.dist.as_ref().and_then(|d| d.attestations.as_ref());
+        self.evidence(meta.approver.as_ref(), meta.npm_user.as_ref(), attestations)
+    }
+}
+
 /// Strongest trust evidence carried by a single version's metadata.
 /// `approver` outranks `_npmUser.trustedPublisher`, which outranks
 /// `dist.attestations.provenance`.
 pub fn evidence_for(meta: &VersionMetadata) -> Option<TrustEvidence> {
-    if meta.approver.as_ref().is_some_and(is_approver) {
-        return Some(TrustEvidence::StagedPublish);
-    }
-    if meta
-        .npm_user
-        .as_ref()
-        .and_then(|u| u.trusted_publisher.as_ref())
-        .is_some_and(is_trusted_publisher)
-    {
-        return Some(TrustEvidence::TrustedPublisher);
-    }
-    if meta
-        .dist
-        .as_ref()
-        .and_then(|d| d.attestations.as_ref())
-        .and_then(|a| a.provenance.as_ref())
-        .is_some_and(is_provenance)
-    {
-        return Some(TrustEvidence::Provenance);
-    }
-    None
+    TrustRules::BuiltIn.evidence_for(meta)
 }
 
-fn compact_evidence_for(meta: &aube_registry::VersionTrustMetadata) -> Option<TrustEvidence> {
-    if meta.approver.as_ref().is_some_and(is_approver) {
-        return Some(TrustEvidence::StagedPublish);
-    }
-    if meta
-        .npm_user
-        .as_ref()
-        .and_then(|user| user.trusted_publisher.as_ref())
-        .is_some_and(is_trusted_publisher)
-    {
-        return Some(TrustEvidence::TrustedPublisher);
-    }
-    if meta
-        .dist
-        .as_ref()
-        .and_then(|dist| dist.attestations.as_ref())
-        .and_then(|attestations| attestations.provenance.as_ref())
-        .is_some_and(is_provenance)
-    {
-        return Some(TrustEvidence::Provenance);
-    }
-    None
+/// `trustPolicy: no-downgrade` with the settings beside it.
+#[derive(Debug, Clone, Default)]
+pub struct TrustCheck {
+    pub rules: TrustRules,
+    pub exclude: TrustExcludeRules,
+    /// Minutes after which a version is no longer checked.
+    pub ignore_after: Option<u64>,
+    /// Refuse a version of a registry that keeps no publish times to compare by,
+    /// rather than let it pass.
+    pub needs_times: bool,
 }
 
 fn is_approver(v: &serde_json::Value) -> bool {
@@ -134,6 +163,7 @@ fn is_provenance(v: &serde_json::Value) -> bool {
 #[derive(Debug)]
 pub enum TrustCheckError {
     Downgrade(TrustDowngradeDetails),
+    /// The registry doesn't date the version, or no longer has its manifest.
     MissingTime(MissingTimeDetails),
 }
 
@@ -144,6 +174,24 @@ pub struct TrustDowngradeDetails {
     pub current_evidence: Option<TrustEvidence>,
     pub prior_evidence: TrustEvidence,
     pub prior_version: String,
+}
+
+impl TrustDowngradeDetails {
+    /// Says that `version` takes the place of the refused one.
+    pub(crate) fn warn_skipped(&self, version: &str) {
+        let evidence = self.current_evidence;
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_TRUST_DOWNGRADE_SKIPPED,
+            "skipped {}@{} (trustPolicy=no-downgrade): earlier published version {} had {} but \
+             this version has {}; resolved to {}@{version} instead",
+            self.name,
+            self.picked_version,
+            self.prior_version,
+            self.prior_evidence.label(),
+            evidence.map_or("no trust evidence", TrustEvidence::label),
+            self.name,
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -170,62 +218,47 @@ pub fn strongest_prior_evidence(
     packument: &Packument,
     picked_version: &str,
 ) -> Option<PriorTrustEvidence> {
-    let picked_time = packument.time.get(picked_version)?;
-    let exclude_prereleases = node_semver::Version::parse(picked_version)
-        .map(|v| v.pre_release.is_empty())
-        .unwrap_or(false);
+    let all = packument.versions.iter();
+    let evidence = all.map(|(version, meta)| (version, evidence_for(meta)));
+    strongest_before(&packument.time, picked_version, evidence)
+}
 
+fn strongest_before<'a>(
+    time: &BTreeMap<String, String>,
+    picked_version: &str,
+    all: impl Iterator<Item = (&'a String, Option<TrustEvidence>)>,
+) -> Option<PriorTrustEvidence> {
+    let picked_time = time.get(picked_version)?;
+    let exclude_prereleases = !is_prerelease(picked_version);
     let mut best: Option<PriorTrustEvidence> = None;
-    for (other_ver, other_meta) in &packument.versions {
-        if other_ver == picked_version {
-            continue;
-        }
-        let Some(other_time) = packument.time.get(other_ver) else {
+    for (version, evidence) in all {
+        let Some(evidence) = evidence else {
             continue;
         };
-        if other_time.as_str() >= picked_time.as_str() {
-            continue;
-        }
-        if exclude_prereleases
-            && let Ok(parsed) = node_semver::Version::parse(other_ver)
-            && !parsed.pre_release.is_empty()
+        if best
+            .as_ref()
+            .is_some_and(|best| best.evidence.rank() >= evidence.rank())
+            || version == picked_version
+            || time.get(version).is_none_or(|time| time >= picked_time)
+            || (exclude_prereleases && is_prerelease(version))
         {
             continue;
         }
-        let Some(evidence) = evidence_for(other_meta) else {
-            continue;
-        };
-        match best {
-            None => {
-                best = Some(PriorTrustEvidence {
-                    version: other_ver.clone(),
-                    evidence,
-                });
-            }
-            Some(ref current) if evidence.rank() > current.evidence.rank() => {
-                best = Some(PriorTrustEvidence {
-                    version: other_ver.clone(),
-                    evidence,
-                });
-            }
-            _ => {}
-        }
-        if matches!(
-            best,
-            Some(PriorTrustEvidence {
-                evidence: TrustEvidence::StagedPublish,
-                ..
-            })
-        ) {
-            break;
-        }
+        best = Some(PriorTrustEvidence {
+            version: version.clone(),
+            evidence,
+        });
     }
     best
 }
 
+fn is_prerelease(version: &str) -> bool {
+    node_semver::Version::parse(version).is_ok_and(|version| !version.pre_release.is_empty())
+}
+
 /// Run the trust-downgrade check. Returns `Ok(())` when the picked
 /// version is acceptable (excluded, missing-evidence-everywhere, older
-/// than `ignore_after_minutes`, or carrying evidence at least as strong
+/// than `ignore_after`, or carrying evidence at least as strong
 /// as the strongest prior version's). Errors otherwise.
 ///
 /// Step ordering matters: exclude check runs *before* the time lookup
@@ -236,63 +269,102 @@ pub fn check_no_downgrade(
     packument: &Packument,
     picked_version: &str,
     picked_meta: &VersionMetadata,
-    exclude: &TrustExcludeRules,
-    ignore_after_minutes: Option<u64>,
+    check: &TrustCheck,
 ) -> Result<(), TrustCheckError> {
-    let picked_parsed = node_semver::Version::parse(picked_version).ok();
+    let all = packument.versions.iter();
+    check.judge(
+        &packument.name,
+        &packument.time,
+        picked_version,
+        Some(check.rules.evidence_for(picked_meta)),
+        all.map(|(version, meta)| (version, check.rules.evidence_for(meta))),
+    )
+}
 
-    if let Some(ref pv) = picked_parsed {
-        if exclude.matches(&packument.name, pv) {
+impl TrustCheck {
+    /// Whether the version goes unchecked because its registry keeps no publish
+    /// times. pnpm 11 says so where a project has asked for the check.
+    pub(crate) fn is_unanswered(&self, name: &str, version: &str, packument: &Packument) -> bool {
+        self.rules == TrustRules::Pnpm11
+            && !self.needs_times
+            && !self.dates(&packument.time, packument.versions.keys())
+            && !self.exclude.excludes(name, version)
+    }
+
+    /// Whether the registry keeps publish times, by what a packument with these
+    /// `versions` says.
+    pub(crate) fn dates<'a>(
+        &self,
+        time: &BTreeMap<String, String>,
+        versions: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        match self.rules {
+            TrustRules::Pnpm11 => aube_registry::dates_all_versions(time, versions),
+            TrustRules::BuiltIn | TrustRules::Pnpm10 => aube_registry::dates_versions(time),
+        }
+    }
+
+    /// `picked` is the evidence of the version, `None` without its manifest.
+    fn judge<'a>(
+        &self,
+        name: &str,
+        time: &BTreeMap<String, String>,
+        picked_version: &str,
+        picked: Option<Option<TrustEvidence>>,
+        all: impl Iterator<Item = (&'a String, Option<TrustEvidence>)> + Clone,
+    ) -> Result<(), TrustCheckError> {
+        if self.exclude.excludes(name, picked_version) {
             return Ok(());
         }
-    } else if exclude.matches_name_only(&packument.name) {
-        return Ok(());
+        let missing = || {
+            TrustCheckError::MissingTime(MissingTimeDetails {
+                name: name.to_string(),
+                version: picked_version.to_string(),
+            })
+        };
+
+        // Registry doesn't publish `time` at all — local Verdaccio fixtures,
+        // some private mirrors, ancient registry forks. Without per-version
+        // publish times we can't compare evidence chronologically, so skip
+        // the check rather than fail every install. This degrades the
+        // protection but preserves install behavior against compliant
+        // registries (npmjs.org, JSR, modern Verdaccio). pnpm 10 stops there,
+        // which only a project that asked for its policy can want; pnpm 11
+        // skips the check too, unless `minimumReleaseAgeIgnoreMissingTime` is
+        // off.
+        if !self.dates(time, all.clone().map(|(version, _)| version)) {
+            return if self.needs_times {
+                Err(missing())
+            } else {
+                Ok(())
+            };
+        }
+
+        let picked_time = time.get(picked_version).ok_or_else(missing)?;
+        if let Some(minutes) = self.ignore_after
+            && minutes > 0
+            && let Some(cutoff) = cutoff_iso8601(minutes)
+            && picked_time.as_str() < cutoff.as_str()
+        {
+            return Ok(());
+        }
+        let picked_evidence = picked.ok_or_else(missing)?;
+
+        match strongest_before(time, picked_version, all) {
+            Some(prior)
+                if picked_evidence.map_or(0, TrustEvidence::rank) < prior.evidence.rank() =>
+            {
+                Err(TrustCheckError::Downgrade(TrustDowngradeDetails {
+                    name: name.to_string(),
+                    picked_version: picked_version.to_string(),
+                    current_evidence: picked_evidence,
+                    prior_evidence: prior.evidence,
+                    prior_version: prior.version,
+                }))
+            }
+            _ => Ok(()),
+        }
     }
-
-    // Registry doesn't publish `time` at all — local Verdaccio fixtures,
-    // some private mirrors, ancient registry forks. Without per-version
-    // publish times we can't compare evidence chronologically, so skip
-    // the check rather than fail every install. This degrades the
-    // protection but preserves install behavior against compliant
-    // registries (npmjs.org, JSR, modern Verdaccio). Diverges from
-    // pnpm's strict-throw behavior because trustPolicy is default-on
-    // in aube — strict-throw against the long tail of registries that
-    // omit `time` would make aube unusable on first install.
-    if packument.time.is_empty() {
-        return Ok(());
-    }
-
-    let Some(picked_time) = packument.time.get(picked_version) else {
-        return Err(TrustCheckError::MissingTime(MissingTimeDetails {
-            name: packument.name.clone(),
-            version: picked_version.to_string(),
-        }));
-    };
-
-    if let Some(minutes) = ignore_after_minutes
-        && minutes > 0
-        && let Some(cutoff) = cutoff_iso8601(minutes)
-        && picked_time.as_str() < cutoff.as_str()
-    {
-        return Ok(());
-    }
-
-    let Some(prior) = strongest_prior_evidence(packument, picked_version) else {
-        return Ok(());
-    };
-
-    let current = evidence_for(picked_meta);
-    let current_rank = current.map_or(0, TrustEvidence::rank);
-    if current_rank < prior.evidence.rank() {
-        return Err(TrustCheckError::Downgrade(TrustDowngradeDetails {
-            name: packument.name.clone(),
-            picked_version: picked_version.to_string(),
-            current_evidence: current,
-            prior_evidence: prior.evidence,
-            prior_version: prior.version,
-        }));
-    }
-    Ok(())
 }
 
 /// Find the best version satisfying `range_str` that clears both the age
@@ -315,7 +387,7 @@ pub fn check_no_downgrade(
 /// for a highest-wins pick, strictly higher for `pick_lowest`. Unbounded, a
 /// re-pick could climb ABOVE `dist-tags.latest` and hand back a release the
 /// publisher has already moved the tag off, which is the same trap
-/// `pick_version`'s `<=` fallback avoids for a gated `latest`.
+/// `pick_version` avoids for a tag that is too new.
 ///
 /// Two tiers, mirroring [`crate::resolve::vulnerable::prefer_non_vulnerable_pick`]:
 /// a known-vulnerable version is a worse answer than a clean one, but still a
@@ -335,15 +407,14 @@ pub(crate) fn repick_past_downgrade<'a>(
     cutoff: Option<&str>,
     exempt_cutoff: Option<&str>,
     strict: bool,
-    exclude: &TrustExcludeRules,
-    ignore_after_minutes: Option<u64>,
+    check: &TrustCheck,
     vulnerable_ranges: &std::collections::BTreeMap<String, Vec<String>>,
     is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
 ) -> Option<&'a VersionMetadata> {
     // Mirror `pick_version`'s dist-tag handling. A bare tag is not a semver
     // range, and a `latest` the gate refused widens to everything at or below
-    // the tag so the scan can reach the release under it — the same widening
-    // `pick_version` does for an age-gated `latest` (#681), which is the shape
+    // the tag so the scan can reach the release under it, much as an age-gated
+    // tag stands for an older version there (#681). `latest` is the shape
     // `dlx` and an unversioned `add` always take. Restricted to `latest`
     // pointing at a STABLE release: every other tag resolves to exactly one
     // version, which has no lower alternative by definition, and a channel
@@ -391,7 +462,7 @@ pub(crate) fn repick_past_downgrade<'a>(
         if !crate::semver_util::version_clears_cutoff(packument, ver_str, effective, strict) {
             continue;
         }
-        if check_no_downgrade(packument, ver_str, meta, exclude, ignore_after_minutes).is_err() {
+        if check_no_downgrade(packument, ver_str, meta, check).is_err() {
             continue;
         }
         let tier =
@@ -408,6 +479,42 @@ pub(crate) fn repick_past_downgrade<'a>(
     best.or(best_vulnerable).map(|(_, meta)| meta)
 }
 
+/// The version that a resolve takes for `range` in place of `picked`, which
+/// [`pick_direct_version`](crate::pick_direct_version) gave, if the check refuses
+/// that one. `None` if it doesn't, or if no other version will do either.
+pub fn pick_past_downgrade<'a>(
+    packument: &'a Packument,
+    registry_name: &str,
+    range: &str,
+    picked: &VersionMetadata,
+    minimum_release_age: Option<&crate::MinimumReleaseAge>,
+    lowest: bool,
+    check: &TrustCheck,
+) -> Option<&'a VersionMetadata> {
+    let refused = check_no_downgrade(packument, &picked.version, picked, check).err()?;
+    let TrustCheckError::Downgrade(refused) = refused else {
+        return None;
+    };
+    let cutoff = minimum_release_age.and_then(crate::MinimumReleaseAge::cutoff);
+    let another = repick_past_downgrade(
+        packument,
+        registry_name,
+        range,
+        &refused.picked_version,
+        lowest,
+        cutoff.as_deref(),
+        None,
+        minimum_release_age.is_some_and(|limit| limit.strict),
+        check,
+        &BTreeMap::new(),
+        |version, parsed| {
+            minimum_release_age.is_some_and(|age| age.exempts(registry_name, version, parsed))
+        },
+    )?;
+    refused.warn_skipped(&another.version);
+    Some(another)
+}
+
 /// Trust-policy check using the compact history fetched for an exact
 /// dependency. The selected release remains full [`VersionMetadata`]; only
 /// historical releases use the evidence-only representation.
@@ -415,136 +522,43 @@ pub fn check_no_downgrade_compact(
     packument: &Packument,
     picked_version: &str,
     picked_meta: &VersionMetadata,
-    history: &std::collections::BTreeMap<String, aube_registry::VersionTrustMetadata>,
-    exclude: &TrustExcludeRules,
-    ignore_after_minutes: Option<u64>,
+    history: &BTreeMap<String, VersionTrustMetadata>,
+    check: &TrustCheck,
 ) -> Result<(), TrustCheckError> {
-    check_no_downgrade_over_history(
+    check.judge(
         &packument.name,
         &packument.time,
         picked_version,
-        evidence_for(picked_meta),
-        history,
-        exclude,
-        ignore_after_minutes,
+        Some(check.rules.evidence_for(picked_meta)),
+        compact_evidence(history, check.rules),
     )
 }
 
 /// Trust-policy check over a standalone compact trust history — no full
-/// [`Packument`] or [`VersionMetadata`] in hand. Used by the lockfile
-/// validator, which fetches [`aube_registry::PackumentTrustHistory`]
-/// per name; `history.versions` here *includes* the picked version
-/// (the shared loop skips it when ranking prior evidence).
+/// [`Packument`] or [`VersionMetadata`] in hand. Used for the versions in a
+/// lockfile, by [`crate::LockedCheck`].
 pub fn check_no_downgrade_history(
     name: &str,
     history: &aube_registry::PackumentTrustHistory,
     picked_version: &str,
-    picked_meta: &aube_registry::VersionTrustMetadata,
-    exclude: &TrustExcludeRules,
-    ignore_after_minutes: Option<u64>,
+    check: &TrustCheck,
 ) -> Result<(), TrustCheckError> {
-    check_no_downgrade_over_history(
+    let picked = history.versions.get(picked_version);
+    check.judge(
         name,
         &history.time,
         picked_version,
-        compact_evidence_for(picked_meta),
-        &history.versions,
-        exclude,
-        ignore_after_minutes,
+        picked.map(|meta| check.rules.compact_evidence_for(meta)),
+        compact_evidence(&history.versions, check.rules),
     )
 }
 
-/// Shared core for the compact-history trust checks: rank the strongest
-/// prior evidence in `history` and reject a picked version that weakens
-/// it. `history` may or may not contain `picked_version` itself — the
-/// ranking loop always skips it.
-fn check_no_downgrade_over_history(
-    name: &str,
-    time: &std::collections::BTreeMap<String, String>,
-    picked_version: &str,
-    picked_evidence: Option<TrustEvidence>,
-    history: &std::collections::BTreeMap<String, aube_registry::VersionTrustMetadata>,
-    exclude: &TrustExcludeRules,
-    ignore_after_minutes: Option<u64>,
-) -> Result<(), TrustCheckError> {
-    let picked_parsed = node_semver::Version::parse(picked_version).ok();
-    if let Some(ref version) = picked_parsed {
-        if exclude.matches(name, version) {
-            return Ok(());
-        }
-    } else if exclude.matches_name_only(name) {
-        return Ok(());
-    }
-    if time.is_empty() {
-        return Ok(());
-    }
-    let Some(picked_time) = time.get(picked_version) else {
-        return Err(TrustCheckError::MissingTime(MissingTimeDetails {
-            name: name.to_string(),
-            version: picked_version.to_string(),
-        }));
-    };
-    if let Some(minutes) = ignore_after_minutes
-        && minutes > 0
-        && let Some(cutoff) = cutoff_iso8601(minutes)
-        && picked_time.as_str() < cutoff.as_str()
-    {
-        return Ok(());
-    }
-
-    let exclude_prereleases = picked_parsed
-        .as_ref()
-        .map(|version| version.pre_release.is_empty())
-        .unwrap_or(false);
-    let mut strongest: Option<PriorTrustEvidence> = None;
-    for (version, meta) in history {
-        if version == picked_version {
-            continue;
-        }
-        let Some(published_at) = time.get(version) else {
-            continue;
-        };
-        if published_at >= picked_time {
-            continue;
-        }
-        if exclude_prereleases
-            && let Ok(parsed) = node_semver::Version::parse(version)
-            && !parsed.pre_release.is_empty()
-        {
-            continue;
-        }
-        let Some(evidence) = compact_evidence_for(meta) else {
-            continue;
-        };
-        if strongest
-            .as_ref()
-            .is_none_or(|current| evidence.rank() > current.evidence.rank())
-        {
-            strongest = Some(PriorTrustEvidence {
-                version: version.clone(),
-                evidence,
-            });
-        }
-        if strongest
-            .as_ref()
-            .is_some_and(|prior| prior.evidence == TrustEvidence::StagedPublish)
-        {
-            break;
-        }
-    }
-    let Some(prior) = strongest else {
-        return Ok(());
-    };
-    if picked_evidence.map_or(0, TrustEvidence::rank) < prior.evidence.rank() {
-        return Err(TrustCheckError::Downgrade(TrustDowngradeDetails {
-            name: name.to_string(),
-            picked_version: picked_version.to_string(),
-            current_evidence: picked_evidence,
-            prior_evidence: prior.evidence,
-            prior_version: prior.version,
-        }));
-    }
-    Ok(())
+fn compact_evidence(
+    history: &BTreeMap<String, VersionTrustMetadata>,
+    rules: TrustRules,
+) -> impl Iterator<Item = (&String, Option<TrustEvidence>)> + Clone {
+    let all = history.iter();
+    all.map(move |(version, meta)| (version, rules.compact_evidence_for(meta)))
 }
 
 fn cutoff_iso8601(minutes_ago: u64) -> Option<String> {
@@ -634,6 +648,8 @@ enum NameMatcher {
     Exact(String),
     Glob(GlobMatcher),
     Any,
+    /// As npm matches a name, whose `*` stops at the `/` of a scope.
+    Npm(Arc<[PathGlob]>),
 }
 
 #[derive(Debug, Clone)]
@@ -681,6 +697,16 @@ impl TrustExcludeRules {
             Ok(version) => self.matches(name, &version),
             Err(_) => self.matches_name_only(name),
         }
+    }
+
+    /// Adds the names and globs of npm's `min-release-age-exclude`. npm turns extended
+    /// globs, comments and negation off, so one written with them exempts nothing.
+    pub fn add_npm_patterns<'p>(&mut self, patterns: impl IntoIterator<Item = &'p str>) {
+        let patterns = patterns.into_iter().filter(|it| !it.contains('('));
+        self.rules.extend(patterns.map(|pattern| TrustExcludeRule {
+            name_matcher: NameMatcher::Npm(PathGlob::alternatives(pattern).into()),
+            version_ranges: None,
+        }));
     }
 
     pub fn with_defaults_and_user_rules(user_rules: Self) -> Self {
@@ -843,6 +869,7 @@ impl NameMatcher {
             Self::Any => true,
             Self::Exact(s) => s == input,
             Self::Glob(g) => g.matches(input),
+            Self::Npm(globs) => globs.iter().any(|glob| glob.is_match(input, Dots::Spelled)),
         }
     }
 }
@@ -931,6 +958,7 @@ mod tests {
     fn with_trusted_publisher(mut v: VersionMetadata) -> VersionMetadata {
         v.npm_user = Some(NpmUser {
             trusted_publisher: Some(serde_json::json!({"id": "gh"})),
+            ..Default::default()
         });
         v
     }
@@ -953,6 +981,96 @@ mod tests {
             p.time.insert(ver.to_string(), time.to_string());
         }
         p
+    }
+
+    fn excluding(exclude: TrustExcludeRules) -> TrustCheck {
+        TrustCheck {
+            exclude,
+            ..Default::default()
+        }
+    }
+
+    fn checked_for(minutes: u64) -> TrustCheck {
+        TrustCheck {
+            ignore_after: Some(minutes),
+            ..Default::default()
+        }
+    }
+
+    /// What pnpm 10.34, 11.29 and 12.30 refuse, measured with an exact version
+    /// published after another. Each release is spelled by its evidence: `t` a
+    /// trusted publisher, `T` one without an id, `p` SLSA provenance, `P`
+    /// provenance of another kind, `a` the approver npm names for a staged
+    /// publish, `A` one beside `_npmUser`.
+    #[test]
+    fn a_policy_that_a_project_sets_counts_evidence_as_its_pnpm_does() {
+        let release = |number: &str, evidence: &str| {
+            let mut v = version("foo", number);
+            let has = |letter: char| evidence.contains(letter);
+            let publisher = match (has('t'), has('T')) {
+                (true, _) => Some(serde_json::json!({ "id": "github" })),
+                (_, true) => Some(serde_json::json!({ "oidcConfigId": "x" })),
+                _ => None,
+            };
+            let someone = serde_json::json!({ "name": "someone" });
+            v.approver = has('A').then(|| someone.clone());
+            v.npm_user = Some(NpmUser {
+                trusted_publisher: publisher,
+                approver: has('a').then_some(someone),
+            });
+            let kind = match (has('p'), has('P')) {
+                (true, _) => Some("https://slsa.dev/provenance/v1"),
+                (_, true) => Some("https://example.com/other"),
+                _ => None,
+            };
+            let provenance = kind.map(|kind| serde_json::json!({ "predicateType": kind }));
+            v.dist.as_mut().unwrap().attestations = Some(Attestations { provenance });
+            v
+        };
+        let rules = [TrustRules::BuiltIn, TrustRules::Pnpm10, TrustRules::Pnpm11];
+        for (before, after, refused) in [
+            ("tp", "", [true, true, true]),
+            ("tp", "p", [true, true, true]),
+            ("p", "", [true, true, true]),
+            ("t", "", [true, true, false]),
+            ("tp", "t", [false, false, true]),
+            ("p", "t", [false, false, true]),
+            ("a", "tp", [false, false, true]),
+            ("a", "", [false, false, true]),
+            ("A", "", [true, false, false]),
+            ("P", "", [false, true, true]),
+            ("T", "", [false, true, false]),
+            ("tp", "tp", [false, false, false]),
+            ("t", "tp", [false, false, false]),
+        ] {
+            let dated = packument(
+                "foo",
+                vec![
+                    (
+                        "1.0.0",
+                        "2025-01-01T00:00:00.000Z",
+                        release("1.0.0", before),
+                    ),
+                    ("1.1.0", "2025-02-01T00:00:00.000Z", release("1.1.0", after)),
+                ],
+            );
+            let mut undated = dated.clone();
+            undated.time = BTreeMap::from([("modified".into(), "2025-02-01T00:00:00.000Z".into())]);
+            for (rules, refused) in rules.into_iter().zip(refused) {
+                let check = TrustCheck {
+                    rules,
+                    needs_times: rules == TrustRules::Pnpm10,
+                    ..Default::default()
+                };
+                let judged =
+                    |p: &Packument| check_no_downgrade(p, "1.1.0", &p.versions["1.1.0"], &check);
+                let case = format!("{before:?} then {after:?}, {rules:?}");
+                let downgrade = matches!(judged(&dated), Err(TrustCheckError::Downgrade(_)));
+                assert_eq!(downgrade, refused, "{case}");
+                let stops = matches!(judged(&undated), Err(TrustCheckError::MissingTime(_)));
+                assert_eq!(stops, rules == TrustRules::Pnpm10, "undated, {case}");
+            }
+        }
     }
 
     #[test]
@@ -978,9 +1096,7 @@ mod tests {
     #[test]
     fn evidence_npm_user_without_trusted_publisher_is_none() {
         let mut v = version("foo", "1.0.0");
-        v.npm_user = Some(NpmUser {
-            trusted_publisher: None,
-        });
+        v.npm_user = Some(NpmUser::default());
         assert_eq!(evidence_for(&v), None);
     }
 
@@ -999,6 +1115,7 @@ mod tests {
         ] {
             v.npm_user = Some(NpmUser {
                 trusted_publisher: Some(malformed.clone()),
+                ..Default::default()
             });
             assert_eq!(
                 evidence_for(&v),
@@ -1091,6 +1208,7 @@ mod tests {
                 "id": "github",
                 "oidcConfigId": "oidc:example"
             })),
+            ..Default::default()
         });
         assert_eq!(evidence_for(&v), Some(TrustEvidence::TrustedPublisher));
     }
@@ -1111,7 +1229,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("2.0.0").unwrap();
-        let result = check_no_downgrade(&p, "2.0.0", picked, &TrustExcludeRules::default(), None);
+        let result = check_no_downgrade(&p, "2.0.0", picked, &TrustCheck::default());
         assert!(result.is_ok());
     }
 
@@ -1129,7 +1247,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("1.0.0").unwrap();
-        let result = check_no_downgrade(&p, "1.0.0", picked, &TrustExcludeRules::default(), None);
+        let result = check_no_downgrade(&p, "1.0.0", picked, &TrustCheck::default());
         assert!(
             result.is_ok(),
             "version 1.0.0 was published first; it has nothing prior to compare against"
@@ -1151,7 +1269,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("3.0.0").unwrap();
-        let err = check_no_downgrade(&p, "3.0.0", picked, &TrustExcludeRules::default(), None)
+        let err = check_no_downgrade(&p, "3.0.0", picked, &TrustCheck::default())
             .expect_err("3.0.0 should fail: prior version had provenance, this one has none");
         match err {
             TrustCheckError::Downgrade(d) => {
@@ -1198,15 +1316,8 @@ mod tests {
             .insert("2.0.0".to_string(), "2025-02-01T00:00:00.000Z".to_string());
         let picked = &p.versions["3.0.0"];
 
-        let err = check_no_downgrade_compact(
-            &p,
-            "3.0.0",
-            picked,
-            &history,
-            &TrustExcludeRules::default(),
-            None,
-        )
-        .expect_err("compact prior provenance must still block a downgrade");
+        let err = check_no_downgrade_compact(&p, "3.0.0", picked, &history, &TrustCheck::default())
+            .expect_err("compact prior provenance must still block a downgrade");
         let TrustCheckError::Downgrade(details) = err else {
             panic!("expected Downgrade");
         };
@@ -1243,16 +1354,8 @@ mod tests {
             ]),
         };
 
-        let picked = &history.versions["3.0.0"];
-        let err = check_no_downgrade_history(
-            "foo",
-            &history,
-            "3.0.0",
-            picked,
-            &TrustExcludeRules::default(),
-            None,
-        )
-        .expect_err("prior provenance must block a downgrade");
+        let err = check_no_downgrade_history("foo", &history, "3.0.0", &TrustCheck::default())
+            .expect_err("prior provenance must block a downgrade");
         let TrustCheckError::Downgrade(details) = err else {
             panic!("expected Downgrade");
         };
@@ -1263,16 +1366,8 @@ mod tests {
 
         // Same history, but picking the version that carries the
         // evidence: no prior outranks it, so the check passes.
-        let picked = &history.versions["2.0.0"];
-        check_no_downgrade_history(
-            "foo",
-            &history,
-            "2.0.0",
-            picked,
-            &TrustExcludeRules::default(),
-            None,
-        )
-        .expect("strongest evidence so far must pass");
+        check_no_downgrade_history("foo", &history, "2.0.0", &TrustCheck::default())
+            .expect("strongest evidence so far must pass");
     }
 
     #[test]
@@ -1294,7 +1389,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("3.0.0").unwrap();
-        let err = check_no_downgrade(&p, "3.0.0", picked, &TrustExcludeRules::default(), None)
+        let err = check_no_downgrade(&p, "3.0.0", picked, &TrustCheck::default())
             .expect_err("trustedPublisher → provenance is a downgrade");
         match err {
             TrustCheckError::Downgrade(d) => {
@@ -1324,7 +1419,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("3.0.0").unwrap();
-        let err = check_no_downgrade(&p, "3.0.0", picked, &TrustExcludeRules::default(), None)
+        let err = check_no_downgrade(&p, "3.0.0", picked, &TrustCheck::default())
             .expect_err("staged publish → trusted publisher is a downgrade");
         match err {
             TrustCheckError::Downgrade(d) => {
@@ -1354,7 +1449,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("2.0.0").unwrap();
-        let result = check_no_downgrade(&p, "2.0.0", picked, &TrustExcludeRules::default(), None);
+        let result = check_no_downgrade(&p, "2.0.0", picked, &TrustCheck::default());
         assert!(result.is_ok());
     }
 
@@ -1376,7 +1471,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("3.0.0").unwrap();
-        let result = check_no_downgrade(&p, "3.0.0", picked, &TrustExcludeRules::default(), None);
+        let result = check_no_downgrade(&p, "3.0.0", picked, &TrustCheck::default());
         assert!(result.is_ok());
     }
 
@@ -1395,7 +1490,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("3.0.0").unwrap();
-        let result = check_no_downgrade(&p, "3.0.0", picked, &TrustExcludeRules::default(), None);
+        let result = check_no_downgrade(&p, "3.0.0", picked, &TrustCheck::default());
         assert!(
             result.is_ok(),
             "trusted prerelease shouldn't block a stable that omits attestation"
@@ -1420,7 +1515,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("3.0.0-0").unwrap();
-        let result = check_no_downgrade(&p, "3.0.0-0", picked, &TrustExcludeRules::default(), None);
+        let result = check_no_downgrade(&p, "3.0.0-0", picked, &TrustCheck::default());
         assert!(
             result.is_err(),
             "prerelease pick should compare against prior prereleases"
@@ -1451,7 +1546,7 @@ mod tests {
         let picked = p.versions.get("2.0.0").unwrap();
         // Would normally be a downgrade (2.0.0 lost provenance), but
         // without `time` we can't establish chronology and degrade safely.
-        let result = check_no_downgrade(&p, "2.0.0", picked, &TrustExcludeRules::default(), None);
+        let result = check_no_downgrade(&p, "2.0.0", picked, &TrustCheck::default());
         assert!(result.is_ok(), "empty time map should skip the check");
     }
 
@@ -1471,7 +1566,7 @@ mod tests {
         // Drop the time entry for 2.0.0.
         p.time.remove("2.0.0");
         let picked = p.versions.get("2.0.0").unwrap();
-        let err = check_no_downgrade(&p, "2.0.0", picked, &TrustExcludeRules::default(), None)
+        let err = check_no_downgrade(&p, "2.0.0", picked, &TrustCheck::default())
             .expect_err("missing time should error");
         assert!(matches!(err, TrustCheckError::MissingTime(_)));
     }
@@ -1492,7 +1587,7 @@ mod tests {
         };
         let picked = p.versions.get("1.0.0").unwrap();
         let exclude = TrustExcludeRules::parse(["baz@1.0.0"]).unwrap();
-        let result = check_no_downgrade(&p, "1.0.0", picked, &exclude, None);
+        let result = check_no_downgrade(&p, "1.0.0", picked, &excluding(exclude));
         assert!(result.is_ok(), "excluded version must skip the time lookup");
     }
 
@@ -1511,7 +1606,7 @@ mod tests {
         };
         let picked = p.versions.get("2.0.0").unwrap();
         let exclude = TrustExcludeRules::parse(["qux"]).unwrap();
-        let result = check_no_downgrade(&p, "2.0.0", picked, &exclude, None);
+        let result = check_no_downgrade(&p, "2.0.0", picked, &excluding(exclude));
         assert!(result.is_ok());
     }
 
@@ -1530,7 +1625,7 @@ mod tests {
         );
         let picked = p.versions.get("3.0.0").unwrap();
         let exclude = TrustExcludeRules::parse(["foo@3.0.0"]).unwrap();
-        let result = check_no_downgrade(&p, "3.0.0", picked, &exclude, None);
+        let result = check_no_downgrade(&p, "3.0.0", picked, &excluding(exclude));
         assert!(result.is_ok(), "exclude should bypass the downgrade");
     }
 
@@ -1549,8 +1644,7 @@ mod tests {
         );
         let picked = p.versions.get("3.0.0").unwrap();
         // 1 minute cutoff — both versions are way older, should skip.
-        let result =
-            check_no_downgrade(&p, "3.0.0", picked, &TrustExcludeRules::default(), Some(1));
+        let result = check_no_downgrade(&p, "3.0.0", picked, &checked_for(1));
         assert!(result.is_ok());
     }
 
@@ -1592,13 +1686,7 @@ mod tests {
             ],
         );
         let picked = p.versions.get("2.6.1").unwrap();
-        let result = check_no_downgrade(
-            &p,
-            "2.6.1",
-            picked,
-            &TrustExcludeRules::default(),
-            Some(NUB_IGNORE_AFTER_MIN),
-        );
+        let result = check_no_downgrade(&p, "2.6.1", picked, &checked_for(NUB_IGNORE_AFTER_MIN));
         assert!(
             result.is_ok(),
             "a backport aged past the 14-day window must not trip the downgrade check"
@@ -1627,14 +1715,8 @@ mod tests {
             ],
         );
         let picked = p.versions.get("2.0.1").unwrap();
-        let err = check_no_downgrade(
-            &p,
-            "2.0.1",
-            picked,
-            &TrustExcludeRules::default(),
-            Some(NUB_IGNORE_AFTER_MIN),
-        )
-        .expect_err("a fresh weak-evidence publish inside the window must still fail");
+        let err = check_no_downgrade(&p, "2.0.1", picked, &checked_for(NUB_IGNORE_AFTER_MIN))
+            .expect_err("a fresh weak-evidence publish inside the window must still fail");
         match err {
             TrustCheckError::Downgrade(d) => {
                 assert_eq!(d.prior_evidence, TrustEvidence::TrustedPublisher);
@@ -1843,8 +1925,7 @@ mod tests {
             cutoff,
             None,
             true,
-            &TrustExcludeRules::empty(),
-            None,
+            &excluding(TrustExcludeRules::empty()),
             &std::collections::BTreeMap::new(),
             |_, _| false,
         )
@@ -1880,8 +1961,7 @@ mod tests {
                 &p,
                 "1.20.2",
                 p.versions.get("1.20.2").unwrap(),
-                &TrustExcludeRules::empty(),
-                None
+                &excluding(TrustExcludeRules::empty()),
             )
             .is_err()
         );
@@ -1889,10 +1969,34 @@ mod tests {
         assert_eq!(picked.version, "1.20.1");
     }
 
+    /// Measured on npm 11.20 and 12.2, with a list split at its commas.
+    #[test]
+    fn npms_patterns_exempt_the_names_they_match_in_npm() {
+        for (list, exempt) in [
+            ("tool", &["tool"][..]),
+            ("tool,leaf", &["tool", "leaf"]),
+            ("*", &["tool", "leaf"]),
+            ("@acme/*", &["@acme/lib"]),
+            ("t?ol", &["tool"]),
+            ("!leaf", &[]),
+            ("{tool,x}", &[]),
+            ("+(tool)", &[]),
+            ("tool@1.2.0", &[]),
+        ] {
+            let mut rules = TrustExcludeRules::default();
+            rules.add_npm_patterns(list.split(','));
+            let version = node_semver::Version::parse("1.2.0").unwrap();
+            let names = ["tool", "leaf", "@acme/lib"];
+            let found = names
+                .into_iter()
+                .filter(|name| rules.matches(name, &version));
+            assert_eq!(Vec::from_iter(found), exempt, "{list}");
+        }
+    }
+
     /// An unversioned request — `dlx`, a bare `add` — arrives as the literal
     /// range `latest`, which is not semver. It widens to everything at or below
-    /// the tag, exactly as an age-gated `latest` does. A channel tag names one
-    /// version and stays un-widened.
+    /// the tag. A channel tag names one version and stays un-widened.
     #[test]
     fn repick_widens_a_refused_latest_but_not_another_tag() {
         let mut p = packument(
@@ -1977,8 +2081,7 @@ mod tests {
             None,
             None,
             true,
-            &TrustExcludeRules::empty(),
-            None,
+            &excluding(TrustExcludeRules::empty()),
             &std::collections::BTreeMap::new(),
             |_, _| false,
         )

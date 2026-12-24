@@ -3,7 +3,9 @@ use crate::{LocalSource, LockfileGraph, SectionPrecedence, declared_dependencies
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
-use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, split_name_spec};
+use aube_util::pkg::{
+    NpmSpec, WorkspaceSpec, parse_npm_spec, parse_workspace_spec, split_name_spec,
+};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
@@ -31,7 +33,10 @@ impl LockfileGraph {
             let member = |dep_path: &String| {
                 let package = self.packages.get(dep_path);
                 match package.and_then(|package| package.local_source.as_ref()) {
-                    Some(link @ LocalSource::Link(_)) => paths.get(&link.path_posix()).copied(),
+                    Some(link @ LocalSource::Link(_)) => {
+                        let project = self.project_at(&link.path_posix())?;
+                        paths.get(&project.to_string()).copied()
+                    }
                     _ => members.get(split_name_spec(dep_path).0),
                 }
             };
@@ -187,8 +192,9 @@ pub fn project_blocks(
 }
 
 /// The directories inside the workspace that `projects` link to and that are none of
-/// them, and those that they link to in turn, by path as from [`directory`].
-fn linked_directories(
+/// them, and those that they link to in turn, with their manifests, by path as from
+/// [`directory`]. npm installs what they declare.
+pub fn linked_directories(
     projects: Projects<'_>,
     precedence: SectionPrecedence,
 ) -> Vec<(String, PackageJson)> {
@@ -240,8 +246,11 @@ fn directory(root: &Path, project: &str, spec: &str) -> Option<String> {
 /// The range `spec` declares. An alias goes by its own, whatever it names, as in
 /// npm, and one without a version takes the newest release.
 fn range_of(spec: &str) -> &str {
-    let alias = spec.strip_prefix("npm:").map(split_name_spec);
-    alias.map_or(spec, |(_, range)| range.unwrap_or("latest"))
+    match parse_npm_spec(spec) {
+        Some(NpmSpec::Alias { range, .. }) => range.unwrap_or("latest"),
+        Some(NpmSpec::Range(range)) => range,
+        None => spec,
+    }
 }
 
 /// Whether a dependency on a member's name is the member rather than a release:

@@ -108,8 +108,9 @@ nub_mutation() {
     local edit="$proj/.patch-edit"
     nub_step "$log" "$proj" "$format" install || return $?
     nub_step "$log" "$proj" "$format" patch ms@2.1.3 --edit-dir "$edit" || return $?
-    printf '\nmodule.exports.NUB_PATCHED = true;\n' >>"$edit/user/index.js" || return 1
-    nub_step "$log" "$proj" "$format" patch-commit "$edit/user" || return $?
+    printf '\nmodule.exports.NUB_PATCHED = true;\n' >>"$edit/index.js" || return 1
+    nub_step "$log" "$proj" "$format" patch-commit "$edit" || return $?
+    rm -rf "$edit"
   else
     # shellcheck disable=SC2046
     nub_step "$log" "$proj" "$format" $(fixture_cmd "$fixture")

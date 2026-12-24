@@ -6,24 +6,24 @@ use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct GetArgs {
-    /// The setting key.
+    /// Setting to print.
     ///
     /// Accepts either a pnpm canonical name (e.g. `autoInstallPeers`)
     /// or an `.npmrc` alias (e.g. `auto-install-peers`).
     pub key: String,
 
-    /// Read only the user configuration.
+    /// Read only your user settings.
     #[usage(short = 'g', long, conflicts = "--local")]
     pub global: bool,
 
-    /// Emit the value as JSON.
+    /// Print JSON.
     ///
     /// Matches `pnpm config get --json`: a missing key renders as
     /// `undefined`, a found value is JSON-encoded.
     #[usage(long)]
     pub json: bool,
 
-    /// Read only the project configuration.
+    /// Read only the project's settings.
     #[usage(long, conflicts = "--global")]
     pub local: bool,
 }
@@ -73,25 +73,26 @@ pub fn run(args: GetArgs) -> miette::Result<()> {
             local.or_else(|| setting_default_value(meta)),
             &managed_entries,
         ) {
-            if args.json {
-                println!("{}", serde_json::Value::String(v));
-            } else {
-                println!("{v}");
-            }
+            print(&args, &v);
             return Ok(());
         }
     }
 
     if let Some(v) = find_value(&entries, &aliases) {
-        if args.json {
-            println!("{}", serde_json::Value::String(v));
-        } else {
-            println!("{v}");
-        }
+        print(&args, &v);
         return Ok(());
     }
     println!("undefined");
     Ok(())
+}
+
+fn print(args: &GetArgs, value: &str) {
+    let value = super::printed(&args.key, value);
+    if args.json {
+        println!("{}", serde_json::json!(value));
+    } else {
+        println!("{value}");
+    }
 }
 
 pub(super) fn find_value(entries: &[(String, String)], aliases: &[String]) -> Option<String> {

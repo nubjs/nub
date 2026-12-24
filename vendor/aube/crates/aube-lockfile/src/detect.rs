@@ -118,8 +118,8 @@ pub struct DeclaredPackageManager {
 /// `None` — manifest parse errors are surfaced by the manifest loader,
 /// not duplicated here.
 pub fn declared_package_manager(project_dir: &Path) -> Option<DeclaredPackageManager> {
-    let raw = std::fs::read_to_string(project_dir.join("package.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let json: serde_json::Value =
+        aube_util::package_json::load(project_dir.join("package.json")).ok()?;
     if let Some(spec) = json.get("packageManager").and_then(|v| v.as_str()) {
         // `name@version` (optionally `+sha512.…`); a bare name without
         // a version is tolerated since only the name matters here.
@@ -163,8 +163,8 @@ pub fn declared_package_manager(project_dir: &Path) -> Option<DeclaredPackageMan
 /// pin, still says which version of the lockfile's tool it accepts, whatever
 /// the entries' order.
 pub fn declared_version_for(project_dir: &Path, tool: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(project_dir.join("package.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let json: serde_json::Value =
+        aube_util::package_json::load(project_dir.join("package.json")).ok()?;
     let strip = |v: &str| v.split('+').next().unwrap_or_default().to_string();
     if let Some(spec) = json.get("packageManager").and_then(|v| v.as_str()) {
         let (name, version) = spec.split_once('@').unwrap_or((spec, ""));
@@ -212,7 +212,7 @@ fn declared_lockfile_kind(name: &str) -> Option<LockfileKind> {
 /// The PM family a lockfile kind belongs to, for the ambiguity check.
 /// Kinds owned by the same tool (npm's shrinkwrap + package-lock,
 /// yarn classic + berry) never make a project ambiguous together.
-pub(crate) fn family(kind: LockfileKind) -> &'static str {
+pub fn family(kind: LockfileKind) -> &'static str {
     match kind {
         LockfileKind::Aube => "aube",
         LockfileKind::Pnpm => "pnpm",
@@ -254,11 +254,7 @@ impl ResolvedLockfileKind {
 /// report what's on disk (doctor, freshness hashing) keep using the
 /// raw primitive.
 pub fn resolve_project_lockfile_kind(project_dir: &Path) -> Result<ResolvedLockfileKind, Error> {
-    let existing: Vec<(std::path::PathBuf, LockfileKind)> =
-        lockfile_candidates(project_dir, /*include_aube=*/ true)
-            .into_iter()
-            .filter(|(path, _)| path.exists())
-            .collect();
+    let existing = existing_lockfiles(project_dir);
     // aube's own lockfile always wins — see module docs. An embedder with a
     // strict identity model opts out (Embedder::canonical_lockfile_always_wins
     // = false), letting the canonical kind fall through to the ordinary
@@ -326,6 +322,14 @@ pub fn resolve_project_lockfile_kind(project_dir: &Path) -> Result<ResolvedLockf
             other => other,
         },
     }
+}
+
+/// The lockfiles in `project_dir`, of whichever package manager, by precedence.
+pub fn existing_lockfiles(project_dir: &Path) -> Vec<(std::path::PathBuf, LockfileKind)> {
+    lockfile_candidates(project_dir, /*include_aube=*/ true)
+        .into_iter()
+        .filter(|(path, _)| path.exists())
+        .collect()
 }
 
 /// Today's behavior, minus silent precedence among different tools'

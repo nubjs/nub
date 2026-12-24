@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::env::env_any;
+use super::replace_host::ReplaceRegistryHost;
 use super::token::sanitize_token_helper;
 use super::types::{AuthConfig, NpmConfig, NpmrcSource};
 use super::url::{
@@ -32,6 +33,24 @@ pub fn is_registry_npmrc_key(key: &str) -> bool {
                 | "cert"
                 | "key"
         )
+}
+
+/// What `heir` gets for one of the `.npmrc` entries of the project at `root`, or `None`
+/// for an entry it does not inherit. A relative certificate path is resolved against
+/// `root`, where the project's own install would look for it.
+pub fn inherited_npmrc_value(
+    heir: aube_settings::Heir,
+    key: &str,
+    value: String,
+    root: &std::path::Path,
+) -> Option<String> {
+    let base = aube_settings::npmrc_base_key(key);
+    let inherited = is_registry_npmrc_key(base) || heir.takes_npmrc_key(base);
+    let field = base.rsplit(':').next().unwrap_or(base);
+    inherited.then(|| match field {
+        "cafile" | "caFile" => root.join(&value).to_string_lossy().into_owned(),
+        _ => value,
+    })
 }
 
 impl NpmConfig {
@@ -101,12 +120,22 @@ impl NpmConfig {
 
     /// Get the registry URL for a given package name.
     pub fn registry_for(&self, package_name: &str) -> &str {
-        if let Some(scope) = package_scope(package_name)
-            && let Some(url) = self.scoped_registries.get(&scope.to_lowercase())
-        {
-            return url;
-        }
-        &self.registry
+        package_scope(package_name)
+            .and_then(|scope| self.scoped_registry(scope))
+            .unwrap_or(&self.registry)
+    }
+
+    /// The registries that `packages` come from. The default one always counts, since
+    /// it has most of what a scoped package depends on.
+    pub fn registries_of<'a>(&self, packages: impl IntoIterator<Item = &'a str>) -> BTreeSet<&str> {
+        let own = packages.into_iter().map(|name| self.registry_for(name));
+        own.chain([self.registry.as_str()]).collect()
+    }
+
+    /// The registry that is configured for `scope`, which starts with its `@`.
+    pub fn scoped_registry(&self, scope: &str) -> Option<&str> {
+        let url = self.scoped_registries.get(&scope.to_lowercase())?;
+        Some(url)
     }
 
     /// True when `package_name` resolves through the public
@@ -134,6 +163,21 @@ impl NpmConfig {
     pub fn auth_token_for_package(&self, registry_url: &str, package_name: &str) -> Option<&str> {
         self.registry_config_for_package(registry_url, package_name)
             .and_then(|auth| auth.auth_token.as_deref())
+    }
+
+    /// Whether a request to `registry_url` is sent with a login, or one of `scope` is.
+    pub(super) fn has_login(&self, registry_url: &str, scope: Option<&str>) -> bool {
+        let uri_key = registry_uri_key(registry_url);
+        let in_scope = |owner: &str| scope.is_none_or(|scope| owner.eq_ignore_ascii_case(scope));
+        let mut by_scope = self.scoped_auth_by_uri.iter();
+        by_scope.any(|(prefix, by_scope)| {
+            let mut logins = by_scope.iter();
+            uri_key_matches_prefix(&uri_key, prefix)
+                && logins.any(|(owner, auth)| in_scope(owner) && has_credential_material(auth))
+        }) || scope.is_none()
+            && self
+                .registry_config_for(registry_url)
+                .is_some_and(has_credential_material)
     }
 
     pub fn token_helper_for(&self, registry_url: &str) -> Option<&str> {
@@ -275,6 +319,8 @@ impl NpmConfig {
                 continue;
             }
             if key == "registry" {
+                // An empty one is kept, so that nothing is asked or published
+                // elsewhere because a variable is missing.
                 self.registry = normalize_registry_url(&value);
             } else if key == "_authToken" {
                 let registry = registries.slot(source);
@@ -398,7 +444,7 @@ impl NpmConfig {
                 if !source.is_trusted_for_subprocess_settings() {
                     tracing::warn!(
                         code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_PROXY,
-                        "ignoring {key} from untrusted source {source:?}: committed `.npmrc` cannot set registry proxies"
+                        "ignoring {key} from untrusted source {source:?}: a committed file cannot set registry proxies"
                     );
                 } else {
                     match key.as_str() {
@@ -431,7 +477,7 @@ impl NpmConfig {
                     if !b && !source.is_trusted_for_subprocess_settings() {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_STRICT_SSL_DISABLE,
-                            "ignoring strict-ssl=false: {source:?} source is not trusted (committed `.npmrc` cannot disable TLS validation)"
+                            "ignoring strict-ssl=false: {source:?} source is not trusted (a committed file cannot disable TLS validation)"
                         );
                     } else {
                         self.strict_ssl = b;
@@ -444,6 +490,10 @@ impl NpmConfig {
                         code = aube_codes::warnings::WARN_AUBE_INVALID_LOCAL_ADDRESS,
                         "ignoring invalid local-address {value:?}: {e}"
                     ),
+                }
+            } else if key == "replace-registry-host" {
+                if aube_util::engine_context().replaces_registry_host {
+                    self.replace_registry_host = ReplaceRegistryHost::parse(value.trim());
                 }
             } else if key == "maxsockets" {
                 match value.trim().parse::<usize>() {
@@ -469,8 +519,14 @@ impl NpmConfig {
                 self.ca.push(pem_value(value));
             } else if let Some(scope) = key.strip_suffix(":registry") {
                 if scope.starts_with('@') {
-                    self.scoped_registries
-                        .insert(scope.to_lowercase(), normalize_registry_url(&value));
+                    let scope = scope.to_lowercase();
+                    // An empty one takes back what a file before this one set, as in npm.
+                    if value.trim().is_empty() {
+                        self.scoped_registries.remove(&scope);
+                    } else {
+                        self.scoped_registries
+                            .insert(scope, normalize_registry_url(&value));
+                    }
                 }
             } else if key.starts_with("//") {
                 // URI-specific config: //registry.url/:_authToken=TOKEN
@@ -742,8 +798,10 @@ struct SourceRegistries {
     user: String,
     user_synthetic: String,
     pnpm_auth: String,
+    pnpm_config_yaml: String,
     project: String,
     project_synthetic: String,
+    workspace_yaml: String,
     npmrc_auth_file: String,
     env: String,
 }
@@ -757,8 +815,10 @@ impl Default for SourceRegistries {
             user: default(),
             user_synthetic: default(),
             pnpm_auth: default(),
+            pnpm_config_yaml: default(),
             project: default(),
             project_synthetic: default(),
+            workspace_yaml: default(),
             npmrc_auth_file: default(),
             env: default(),
         }
@@ -773,8 +833,10 @@ impl SourceRegistries {
             NpmrcSource::User => &self.user,
             NpmrcSource::UserSynthetic => &self.user_synthetic,
             NpmrcSource::PnpmAuth => &self.pnpm_auth,
+            NpmrcSource::PnpmConfigYaml => &self.pnpm_config_yaml,
             NpmrcSource::Project => &self.project,
             NpmrcSource::ProjectSynthetic => &self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &self.npmrc_auth_file
             }
@@ -789,8 +851,10 @@ impl SourceRegistries {
             NpmrcSource::User => &mut self.user,
             NpmrcSource::UserSynthetic => &mut self.user_synthetic,
             NpmrcSource::PnpmAuth => &mut self.pnpm_auth,
+            NpmrcSource::PnpmConfigYaml => &mut self.pnpm_config_yaml,
             NpmrcSource::Project => &mut self.project,
             NpmrcSource::ProjectSynthetic => &mut self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &mut self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &mut self.npmrc_auth_file
             }

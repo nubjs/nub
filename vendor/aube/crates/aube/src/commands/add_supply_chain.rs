@@ -51,6 +51,7 @@ use aube_codes::warnings::{
     WARN_AUBE_OSV_BLOOM_REFRESH_FAILED, WARN_AUBE_OSV_MIRROR_REFRESH_FAILED,
     WARN_AUBE_SIMILAR_PACKAGE_NAME,
 };
+use aube_registry::RegistryPackage;
 use aube_registry::osv_bloom_client::OsvBloomClient;
 use aube_registry::osv_mirror::OsvMirror;
 use aube_registry::supply_chain::{
@@ -148,20 +149,22 @@ pub(crate) async fn run_gates(
     // failures: under `Required` it's a hard fail with
     // `ERR_AUBE_ADVISORY_CHECK_FAILED`; otherwise OSV/download probes
     // are skipped while the independent package-age gate still runs.
-    // A sandbox that has declared the network off (Codex sets
-    // `CODEX_SANDBOX_NETWORK_DISABLED=1`) cannot answer a probe; skipping
+    // Neither `--offline` nor a sandbox that has declared the network off (Codex
+    // sets `CODEX_SANDBOX_NETWORK_DISABLED=1`) can answer a probe; skipping
     // saves the failed request and the warning it would print. `Required`
     // still fails, exactly as an unreachable OSV would.
-    let network_off = aube_util::agent_sandbox::network_disabled();
+    let network_mode = reputation_policy.registry_client.network_mode();
+    let network_off = network_mode == aube_registry::NetworkMode::Offline
+        || aube_util::agent_sandbox::network_disabled();
     if network_off && matches!(advisory_check, AdvisoryCheck::Required) {
         return Err(miette!(
             code = ERR_AUBE_ADVISORY_CHECK_FAILED,
-            "the sandbox has network access disabled and `advisoryCheck = required` is set"
+            "the network is off and `advisoryCheck = required` is set"
         ));
     }
     let probe_client = match aube_registry::supply_chain::build_probe_client() {
         Ok(_) if network_off => {
-            tracing::debug!("sandbox network is disabled; skipping OSV and downloads probes");
+            tracing::debug!("the network is off; skipping OSV and downloads probes");
             None
         }
         Ok(client) => Some(client),
@@ -197,7 +200,9 @@ pub(crate) async fn run_gates(
     if !gated_reputation_names.is_empty() {
         let cutoff = (reputation_policy.minimum_package_age_minutes > 0 && !overrides.new_name)
             .then(|| aube_resolver::MinimumReleaseAge {
-                minutes: reputation_policy.minimum_package_age_minutes,
+                limit: aube_resolver::AgeLimit::Minutes(
+                    reputation_policy.minimum_package_age_minutes,
+                ),
                 ..Default::default()
             })
             .and_then(|age| age.cutoff());
@@ -242,6 +247,9 @@ pub(crate) async fn run_gates(
 /// second HTTP request. When the age policy is active, the full packument also
 /// supplies its creation timestamp for the age gate that retains its original
 /// position after the similarity check.
+///
+/// Under `--offline`, a package the cache lacks is left out here: the lookup of
+/// its version reports it.
 async fn package_metadata_gate(
     client: &aube_registry::client::RegistryClient,
     packument_cache: &Path,
@@ -255,14 +263,15 @@ async fn package_metadata_gate(
         // per name, then inspect errors in input order for deterministic output.
         let results = join_all(names.iter().map(|name| async move {
             client
-                .fetch_packument_cached(name, packument_cache)
+                .fetch_packument_cached(&RegistryPackage::configured(name), packument_cache)
                 .await
                 .map(drop)
         }))
         .await;
         for result in results {
-            if let Err(error) = result {
-                return Err(package_lookup_error(error));
+            match result {
+                Ok(()) | Err(aube_registry::Error::Offline(_)) => {}
+                Err(error) => return Err(package_lookup_error(error)),
             }
         }
         return Ok(Vec::new());
@@ -273,9 +282,14 @@ async fn package_metadata_gate(
         // Packuments can be large. Fetch sequentially so a multi-package add
         // never retains several response bodies at once.
         let result = client
-            .fetch_packument_with_time_cached(name, full_packument_cache)
+            .fetch_packument_with_time_cached(
+                &RegistryPackage::configured(name),
+                full_packument_cache,
+            )
             .await;
-        package_created.push((name.clone(), verified_package_created(name, result)?));
+        if !matches!(result, Err(aube_registry::Error::Offline(_))) {
+            package_created.push((name.clone(), verified_package_created(name, result)?));
+        }
     }
     Ok(package_created)
 }
@@ -1697,6 +1711,18 @@ mod tests {
                 "9999-01-01T00:00:00.000Z".to_string()
             )]
         );
+
+        let offline = client.with_network_mode(aube_registry::NetworkMode::Offline);
+        let from_cache = package_metadata_gate(
+            &offline,
+            &packument_cache,
+            &full_packument_cache,
+            &["not-cached".to_string(), "future-package".to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_cache, package_created);
     }
 
     #[tokio::test]
@@ -2573,7 +2599,7 @@ mod tests {
         std::fs::create_dir_all(index.parent().unwrap()).unwrap();
         let synced = |minutes_ago, version| {
             let fetched_at = aube_resolver::MinimumReleaseAge {
-                minutes: minutes_ago,
+                limit: aube_resolver::AgeLimit::Minutes(minutes_ago),
                 ..Default::default()
             }
             .cutoff();

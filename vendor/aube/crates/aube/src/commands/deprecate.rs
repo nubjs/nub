@@ -7,29 +7,30 @@
 //! document back. A blank message un-deprecates, so `aube undeprecate`
 //! is a thin wrapper that calls into here with `Some("")`.
 
-use crate::commands::{make_client, split_name_spec};
+use crate::commands::{make_writing_client, split_name_spec};
+use aube_registry::RegistryPackage;
 use aube_registry::config::NpmConfig;
 use miette::{Context, IntoDiagnostic, miette};
 use serde_json::Value;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct DeprecateArgs {
-    /// Package spec: `name`, `name@version`, or `name@<range>`.
+    /// Package to deprecate, such as `pkg`, `pkg@1.2.3`, or `pkg@<2`.
     ///
     /// Omitting the version deprecates every published version.
     pub package: String,
 
-    /// Deprecation message shown to installers.
+    /// Message shown to people who install it.
     ///
     /// Pass an empty string to clear an existing deprecation (or use
     /// `aube undeprecate`).
     pub message: String,
 
-    /// Don't PUT anything — print which versions would be touched and exit.
+    /// Print the matching versions without changing them.
     #[usage(long)]
     pub dry_run: bool,
 
-    /// One-time password from a 2FA authenticator; sent as `npm-otp`.
+    /// One-time password for two-factor authentication.
     #[usage(long, value_name = "CODE")]
     pub otp: Option<String>,
     #[usage(flatten)]
@@ -80,11 +81,11 @@ pub async fn apply(
             policy,
         )
     } else {
-        make_client(&cwd)
+        make_writing_client(&cwd, Some(name))?
     };
 
     let mut packument = client
-        .fetch_packument_json_fresh(name)
+        .fetch_packument_json_fresh(&RegistryPackage::configured(name))
         .await
         .map_err(|e| match e {
             aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
@@ -150,7 +151,10 @@ pub async fn apply(
 
     // Drop the full-packument cache entry so a subsequent `aube view` in
     // the 5-minute TTL window doesn't serve the pre-deprecation document.
-    client.invalidate_full_packument_cache(name, &crate::commands::packument_full_cache_dir());
+    client.invalidate_full_packument_cache(
+        &RegistryPackage::configured(name),
+        &crate::commands::packument_full_cache_dir(),
+    );
 
     let verb = if message.is_empty() {
         "Undeprecated"

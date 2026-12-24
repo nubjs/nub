@@ -5,7 +5,9 @@
 //! its own identity, so a test sees WHICH copy loaded, how many times, and which hook
 //! answered, rather than only that something did.
 
-use std::path::{Path, PathBuf};
+mod scratch;
+
+use std::path::Path;
 use std::process::{Command, Output};
 
 fn write(path: impl AsRef<Path>, body: &str) {
@@ -96,12 +98,10 @@ fn entry(dir: &Path, imports: &[&str]) {
 }
 
 fn nub(cwd: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_nub")));
+    let mut command = scratch::nub();
     command
         .args(args)
         .current_dir(cwd)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG");
     command
 }
@@ -141,7 +141,7 @@ fn options_reader(root: &Path, name: &str) {
 /// A plain Node user sets the same variable by hand, so the value stays theirs after.
 #[test]
 fn options_reach_only_their_own_register_while_it_loads() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     options_reader(root, "with");
     options_reader(root, "without");
@@ -209,7 +209,7 @@ console.log("child:", child.stdout.trim());
 /// A descendant's entry is the nearer config, so its options replace what it inherited.
 #[test]
 fn a_descendant_takes_options_from_its_own_config() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     options_reader(root, "m");
     let entry = |from: &str| {
@@ -247,7 +247,7 @@ process.stderr.write(spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" 
 /// A config's own entry decides, so a referenced project's options do not reach it.
 #[test]
 fn the_first_entry_for_a_register_decides_its_options() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     options_reader(root, "m");
     write(
@@ -268,7 +268,7 @@ fn the_first_entry_for_a_register_decides_its_options() {
 /// Nub's built-in `.yaml` loader, which would otherwise answer with a parsed object.
 #[test]
 fn a_listed_package_register_answers_with_no_nub_config_and_beats_a_builtin_loader() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let project = dir.path().join("sub");
     mapper(&project, "yaml-mapper", ".yaml", "from-mapper");
     write(
@@ -294,7 +294,7 @@ fn a_listed_package_register_answers_with_no_nub_config_and_beats_a_builtin_load
 /// still look like it worked.
 #[test]
 fn a_mapper_inherited_through_extends_resolves_from_the_declaring_config() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(&root.join("config"), "shared", ".data", "config-copy");
     mapper(&root.join("app"), "shared", ".data", "app-copy");
@@ -314,7 +314,7 @@ fn a_mapper_inherited_through_extends_resolves_from_the_declaring_config() {
 /// `create-vite`'s layout: the config a directory walk finds only has `references`.
 #[test]
 fn a_solution_style_root_loads_the_mappers_of_its_referenced_projects() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "app-mapper", ".view", "from-app-project");
     write(
@@ -339,7 +339,7 @@ fn a_solution_style_root_loads_the_mappers_of_its_referenced_projects() {
 /// last would make it swallow both files if Nub kept declaration order.
 #[test]
 fn the_longest_extension_answers_first_in_either_declaration_order() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "general", ".jsonc", "general");
     mapper(root, "specific", ".schema.jsonc", "specific");
@@ -363,7 +363,7 @@ fn the_longest_extension_answers_first_in_either_declaration_order() {
 /// for `a.schema.jsonc`.
 #[test]
 fn a_suffix_relation_decides_order_whatever_else_a_package_declares() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "general", ".jsonc", "general");
     mapper(root, "specific", ".schema.jsonc", "specific");
@@ -401,7 +401,7 @@ fn a_suffix_relation_decides_order_whatever_else_a_package_declares() {
 /// after `mine.cjs`, the mapper registers later and answers first.
 #[test]
 fn an_explicit_preload_takes_precedence_and_a_duplicate_loads_once() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "m", ".data", "from-mapper");
     write(root.join("tsconfig.json"), &tsconfig(&[("m", ".data")]));
@@ -443,7 +443,7 @@ if (nodeModule.registerHooks) {
 /// fail if the mapper reached the discovering process alone.
 #[test]
 fn a_descendant_that_discovers_a_mapper_passes_it_to_spawned_grandchildren() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "one", ".one", "from-one");
     write(
@@ -475,7 +475,7 @@ for (const bin of [process.execPath, "node"]) {
 /// there, it registers before the new mapper and the mapper wrongly outranks it.
 #[test]
 fn a_descendant_keeps_explicit_preload_above_a_newly_discovered_mapper() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "one", ".data", "from-mapper");
     write(
@@ -516,7 +516,7 @@ fn a_descendant_keeps_explicit_preload_above_a_newly_discovered_mapper() {
 /// again. Passes trivially elsewhere; CI's 22.15 leg is the one that can go red.
 #[test]
 fn a_mapper_chain_does_not_rerun_a_folded_require_in_a_loader_worker() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "m", ".data", "from-mapper");
     write(root.join("tsconfig.json"), &tsconfig(&[("m", ".data")]));
@@ -545,7 +545,7 @@ fn a_mapper_chain_does_not_rerun_a_folded_require_in_a_loader_worker() {
 /// A folded preload's only trace is the chainer, and a descendant `node` writes its own.
 #[test]
 fn a_descendant_keeps_preloads_folded_from_the_ambient_node_options() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root.join("nub.jsonc"), r#"{ "preload": ["./mine.mjs"] }"#);
     write(root.join("mine.mjs"), "\n");
@@ -580,7 +580,7 @@ for (const bin of ["node", process.execPath, "node"]) {
 /// does not get them back, as under plain Node.
 #[test]
 fn a_child_that_clears_or_replaces_node_options_drops_the_ambient_preloads() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root.join("agent.cjs"), "console.log('agent cjs');\n");
     write(root.join("agent.mjs"), "console.log('agent mjs');\n");
@@ -622,7 +622,7 @@ for (const [label, env] of [
 /// and for a mapper, directly and through a script's `node`.
 #[test]
 fn a_project_path_with_a_space_loads_preloads_and_mappers() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path().join("sp ace");
     write(root.join("mine.mjs"), "console.error('mine ran');\n");
     write(root.join("nub.jsonc"), r#"{ "preload": ["./mine.mjs"] }"#);
@@ -649,7 +649,7 @@ fn a_project_path_with_a_space_loads_preloads_and_mappers() {
 /// CI's 22.15 leg is the one that can go red.
 #[test]
 fn a_foreign_import_and_a_register_leave_commonjs_loading() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "m", ".data", "from-mapper");
     write(root.join("tsconfig.json"), &tsconfig(&[("m", ".data")]));
@@ -671,7 +671,7 @@ fn a_foreign_import_and_a_register_leave_commonjs_loading() {
 /// skips one (`version_tiers.rs`).
 #[test]
 fn a_register_that_throws_fails_the_run() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "m", ".data", "from-mapper");
     write(
@@ -700,7 +700,7 @@ fn a_register_that_throws_fails_the_run() {
 /// Node's own. The first test here is the positive control.
 #[test]
 fn compat_mode_loads_no_register() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     mapper(root, "m", ".data", "from-mapper");
     write(
@@ -742,7 +742,7 @@ fn compat_mode_loads_no_register() {
 /// never promised one; the unrelated extension is the control for the hint.
 #[test]
 fn a_mapped_extension_with_no_runtime_is_skipped_until_imported_then_named() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     let stray = root.join("node_modules/stray");
     write(stray.join("package.json"), r#"{ "name": "stray" }"#);
@@ -792,15 +792,8 @@ fn a_mapped_extension_with_no_runtime_is_skipped_until_imported_then_named() {
 /// augmented, and still gets that entry's mappers.
 #[test]
 fn workspace_members_keep_their_own_mappers() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
-    let cache = root.join("cache");
-    let run = |cwd: &Path, args: &[&str]| {
-        nub(cwd, args)
-            .env("XDG_CACHE_HOME", &cache)
-            .output()
-            .unwrap()
-    };
     mapper(root, "one", ".one", "from-one");
     mapper(root, "two", ".two", "from-two");
     write(
@@ -831,21 +824,22 @@ fn workspace_members_keep_their_own_mappers() {
         );
     }
 
-    let chains: Vec<_> = std::fs::read_dir(cache.join("nub/preload-chains/node_modules/.nub"))
-        .unwrap()
-        .map(Result::unwrap)
-        // The compat tier loads its chainer through a launch file.
-        .filter(|entry| !entry.file_name().to_string_lossy().contains(".runtime-"))
-        .map(|entry| {
-            let body = std::fs::read_to_string(entry.path()).unwrap();
-            let imports: Vec<String> = body
-                .lines()
-                .filter(|line| line.contains("import("))
-                .map(str::to_string)
-                .collect();
-            (entry.file_name(), imports)
-        })
-        .collect();
+    let chains: Vec<_> =
+        std::fs::read_dir(scratch::home().join(".cache/nub/preload-chains/node_modules/.nub"))
+            .unwrap()
+            .map(Result::unwrap)
+            // The compat tier loads its chainer through a launch file.
+            .filter(|entry| !entry.file_name().to_string_lossy().contains(".runtime-"))
+            .map(|entry| {
+                let body = std::fs::read_to_string(entry.path()).unwrap();
+                let imports: Vec<String> = body
+                    .lines()
+                    .filter(|line| line.contains("import("))
+                    .map(str::to_string)
+                    .collect();
+                (entry.file_name(), imports)
+            })
+            .collect();
     assert_eq!(
         chains.len(),
         2,

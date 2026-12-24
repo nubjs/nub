@@ -69,7 +69,9 @@
 //!       credential keys default to the user `~/.npmrc` so an unqualified set
 //!       cannot put a token in a commonly tracked project file; explicit
 //!       `--local` still selects the project `.npmrc`.
-//! - `config list`/`get` delegate to the engine unchanged, with one carve-out:
+//! - `config list` is the engine's, which is handed the fields of `nub.jsonc` to
+//!   list beside its own settings, in place of the ones they decide.
+//! - `config get` delegates to the engine unchanged, with one carve-out:
 //!   `config get registry` at the default merged view
 //!   substitutes the engine's effective default
 //!   (`https://registry.npmjs.org/`) when no config file sets one — the
@@ -131,33 +133,33 @@ pub(crate) fn run_verb(
     }
 }
 
-plain_verb_cli!(
-    CatFileCli,
-    "nub cat-file",
-    aube::commands::cat_file::CatFileArgs
-);
-plain_verb_cli!(
-    CatIndexCli,
-    "nub cat-index",
-    aube::commands::cat_index::CatIndexArgs
-);
-plain_verb_cli!(
-    FindHashCli,
-    "nub find-hash",
-    aube::commands::find_hash::FindHashArgs
-);
-plain_verb_cli!(PkgCli, "nub pkg", aube::commands::pkg::PkgArgs);
-plain_verb_cli!(
-    SetScriptCli,
-    "nub set-script",
-    aube::commands::set_script::SetScriptArgs
-);
+plain_verb_cli! {
+    /// Print a file from the store by its hash.
+    CatFileCli, "nub cat-file", aube::commands::cat_file::CatFileArgs
+}
+plain_verb_cli! {
+    /// Print the store's file index for a package version.
+    CatIndexCli, "nub cat-index", aube::commands::cat_index::CatIndexArgs
+}
+plain_verb_cli! {
+    /// List the packages that contain a file with this hash.
+    FindHashCli, "nub find-hash", aube::commands::find_hash::FindHashArgs
+}
+plain_verb_cli! {
+    /// Read and edit `package.json` fields.
+    PkgCli, "nub pkg", aube::commands::pkg::PkgArgs
+}
+plain_verb_cli! {
+    /// Write a script to `package.json`.
+    SetScriptCli, "nub set-script", aube::commands::set_script::SetScriptArgs
+}
 
 // `store` and `cache` carry an engine subcommand enum, and usage refuses to
 // flatten a group that declares subcommands. Each root re-declares the
 // engine's own enum and rebuilds the args struct, so the surface still comes
 // from upstream.
 verb_cli! {
+    /// Manage the package store.
     StoreCli, "nub store", {
         #[usage(subcommand)]
         command: aube::commands::store::StoreCommand,
@@ -173,6 +175,7 @@ impl StoreCli {
 }
 
 verb_cli! {
+    /// Manage the cache of registry metadata.
     CacheCli, "nub cache", {
         #[usage(subcommand)]
         command: aube::commands::cache::CacheCommand,
@@ -284,6 +287,9 @@ fn protect_default_auth_scope(parsed: &mut ConfigArgs) {
 // `path` worked but was invisible while `explain`/`find`/`tui` were listed and
 // errored.
 verb_cli! {
+    /// Read and write settings in `nub.jsonc` and `.npmrc`.
+    ///
+    /// Without a command, this is `nub config list`.
     ConfigCli, "nub config", {
         #[usage(flatten)]
         list: aube::commands::config::ListArgs,
@@ -296,14 +302,18 @@ verb_cli! {
 // and `nub.jsonc`. (Doc comments on the variants ARE the about text.)
 #[derive(Debug, usage_rs::Subcommands)]
 enum NubConfigCommand {
-    /// Print the effective value of a setting key or `nub.jsonc` field
+    /// Print the value of a setting.
     Get(aube::commands::config::GetArgs),
-    /// Write a setting key to `.npmrc`, or a field to `nub.jsonc`. Protected credentials use the user `.npmrc` unless `--local` is explicit
+    /// Write a setting to the project's `nub.jsonc` or `.npmrc`.
+    ///
+    /// Credentials go to your user `.npmrc` unless `--local` is given.
     Set(aube::commands::config::SetArgs),
-    /// Remove a setting key from `.npmrc`, or a field from `nub.jsonc`. Protected credentials use the user `.npmrc` unless `--local` is explicit
+    /// Remove a setting from the project's `nub.jsonc` or `.npmrc`.
+    ///
+    /// Credentials come out of your user `.npmrc` unless `--local` is given.
     #[usage(alias("rm", "remove", "unset"))]
     Delete(aube::commands::config::KeyArgs),
-    /// Print every key/value from nub config and selected `.npmrc` file(s)
+    /// List every setting that has a value.
     #[usage(alias = "ls")]
     List(aube::commands::config::ListArgs),
     /// Explain a known setting, including defaults and supported config sources
@@ -315,9 +325,9 @@ enum NubConfigCommand {
     /// Browse known settings in an interactive terminal UI
     #[usage(hide)]
     Tui,
-    /// Create a commented `nub.jsonc` without changing any defaults
+    /// Create a `nub.jsonc` with every field commented out.
     Init(ConfigInitArgs),
-    /// Print the path of the global `nub.jsonc`
+    /// Print the path of the global `nub.jsonc`.
     Path(ConfigPathArgs),
 }
 
@@ -348,10 +358,10 @@ struct FindStubArgs {
 #[derive(Debug, usage_rs::Args)]
 #[allow(dead_code)] // `local` is the documented default; only `global` is read
 struct ConfigInitArgs {
-    /// Create the user configuration instead of the project configuration
+    /// Create the global `nub.jsonc` instead of the project's.
     #[usage(short = 'g', long, conflicts = "--local")]
     global: bool,
-    /// Create the project file (the default)
+    /// Create the project's `nub.jsonc` (the default).
     #[usage(long, conflicts = "--global")]
     local: bool,
 }
@@ -361,8 +371,8 @@ struct ConfigInitArgs {
 // would be a worse answer than honoring it.
 #[derive(Debug, usage_rs::Args)]
 struct ConfigPathArgs {
-    /// Print the user configuration's path (the only path this prints)
-    #[usage(short = 'g', long)]
+    // The only path this prints, so the flag changes nothing.
+    #[usage(short = 'g', long, hide)]
     global: bool,
 }
 
@@ -758,16 +768,27 @@ fn dispatch_config(parsed: ConfigArgs) -> Result<i32> {
         // `explain`/`find`/`tui` never reach here: nub's own subcommand enum
         // has no variant that maps onto them, so `ConfigCli::route` refuses
         // them by name before the engine args are assembled.
-        // `get` / `list` / `delete` / bare `config` delegate unchanged.
+        // `get` / `delete` delegate unchanged.
         _ => {}
     }
+    let host = match &parsed.command {
+        None | Some(ConfigCommand::List(_)) => {
+            use crate::config_fields::{Scope, listed};
+            aube::commands::config::HostSettings {
+                user: listed(Scope::Global)?,
+                project: listed(Scope::Project)?,
+                decided: super::project_supplied_settings(&std::env::current_dir()?).0,
+            }
+        }
+        _ => Default::default(),
+    };
     // `config` reads/writes `.npmrc`-class settings; it never reads the project
     // lockfile, so identity resolution is lenient (see `engine_session_global`):
     // a multi-lockfile project must not block a `config get`/`set`/`list`.
     let session = super::engine_session_global(None)?;
     match session
         .runtime
-        .block_on(aube::commands::config::run(parsed))
+        .block_on(aube::commands::config::run_with(parsed, host))
     {
         Ok(()) => Ok(0),
         Err(report) => Ok(present::emit_report(&report)),
@@ -894,16 +915,20 @@ mod help_tests {
             assert!(text.contains("--global"), "nub {name}: {text}");
             assert!(!text.contains("--location"), "nub {name}: {text}");
         }
-        for text in [&set_help, &delete_help] {
+        for (text, sentence) in [
+            (
+                &set_help,
+                "Credentials go to your user `.npmrc` unless `--local` is given.",
+            ),
+            (
+                &delete_help,
+                "Credentials come out of your user `.npmrc` unless `--local` is given.",
+            ),
+        ] {
             // usage wraps the about paragraph at the render width, so compare
             // the sentence with its line breaks folded.
             let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(
-                folded.contains(
-                    "Protected credentials use the user `.npmrc` unless `--local` is explicit"
-                ),
-                "{text}"
-            );
+            assert!(folded.contains(sentence), "{text}");
         }
     }
 
@@ -933,6 +958,8 @@ mod help_tests {
         }
     }
 }
+
+pub(crate) use npmrc_first::npmrc_set;
 
 /// The npmrc-first write routing for non-shared keys. See the module doc
 /// for the policy; this module owns the predicate (mirrored from the
@@ -1202,7 +1229,12 @@ mod npmrc_first {
     /// a missing key goes after the other settings. A `[section]` and every
     /// line after it is left alone, since no reader takes a key there. (The engine's `NpmrcEdit` is crate-private
     /// at the pinned API.)
-    fn npmrc_set(path: &Path, sweep: &[String], write_key: &str, value: &str) -> Result<()> {
+    pub(crate) fn npmrc_set(
+        path: &Path,
+        sweep: &[String],
+        write_key: &str,
+        value: &str,
+    ) -> Result<()> {
         // Only a missing file is empty, as in the engine's `NpmrcEdit::load`:
         // reading an unreadable file (UTF-16, say) as empty would replace it.
         let original = match std::fs::read_to_string(path) {

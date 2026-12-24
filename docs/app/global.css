@@ -312,3 +312,51 @@
 #nd-page .dk-callout-head svg {
   transform: none;
 }
+
+/* The CLI reference (`#global-options` is on no other page). In a group's table, the bold rows are
+   its subcommands and the rows under each are that subcommand's options: the first take the header's
+   fill, the second an indent. */
+#nd-page:has(#global-options) .prose tr:has(> td:first-child > strong) > td {
+  background: var(--color-fd-muted);
+}
+#nd-page:has(#global-options) .prose td:first-child > strong > code {
+  font-weight: 600;
+}
+#nd-page:has(#global-options) .prose tr:has(> td:first-child > strong) ~ tr:not(:has(> td:first-child > strong)) > td:first-child {
+  padding-inline-start: 1.5rem;
+}
+
+/* An option's spellings stay on one line, and a command's name is never cut at its hyphen. */
+@media (min-width: 640px) {
+  #nd-page:has(#global-options) .prose td:first-child:has(> code) {
+    white-space: nowrap;
+  }
+}
+#nd-page:has(#global-options) .prose td > a > code {
+  white-space: nowrap;
+}
+
+/* That is often wider than half a phone, which squeezed the description to a word a line and ran it
+   off the edge. There each option stacks on its description instead. */
+@media (max-width: 639px) {
+  #nd-page:has(#global-options) .prose table:has(td:first-child code) {
+    display: block;
+  }
+  #nd-page:has(#global-options) .prose table:has(td:first-child code) > thead {
+    display: none;
+  }
+  #nd-page:has(#global-options) .prose table:has(td:first-child code) :is(tbody, tr, td) {
+    display: block;
+  }
+  #nd-page:has(#global-options) .prose table:has(td:first-child code) td:first-child {
+    border-bottom: none;
+    padding-bottom: 0.25rem;
+  }
+  #nd-page:has(#global-options) .prose table:has(td:first-child code) td:last-child {
+    border-inline-start: none;
+    padding-top: 0;
+  }
+  #nd-page:has(#global-options) .prose tr:has(> td:first-child > strong) ~ tr:not(:has(> td:first-child > strong)) > td:last-child {
+    padding-inline-start: 1.5rem;
+  }
+}

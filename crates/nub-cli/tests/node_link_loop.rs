@@ -6,18 +6,15 @@
 //! run starts nub's recursion count four short of its bound: a regression ends
 //! within a few levels with an error, instead of filling the runner.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
 /// `nub_core::node::nesting::MAX_DEPTH`; the CLI's integration tests do not link
 /// nub-core.
 const MAX_DEPTH: u32 = 64;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn real_node() -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -37,7 +34,7 @@ fn a_hard_link_of_nub_named_node_is_skipped_for_the_next_node_on_path() {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let root = std::env::temp_dir().join(format!(
+    let root = scratch::dir().join(format!(
         "nub-node-link-loop-{}-{nanos:x}",
         std::process::id()
     ));
@@ -46,8 +43,8 @@ fn a_hard_link_of_nub_named_node_is_skipped_for_the_next_node_on_path() {
     let link = bin.join(format!("node{EXE}"));
     // A hard link cannot cross volumes (a CI checkout and its temp dir can sit on
     // different ones); a copy is the same shape to every check nub makes.
-    if std::fs::hard_link(nub_binary(), &link).is_err() {
-        std::fs::copy(nub_binary(), &link).unwrap();
+    if std::fs::hard_link(scratch::nub_binary(), &link).is_err() {
+        std::fs::copy(scratch::nub_binary(), &link).unwrap();
     }
     std::fs::write(root.join("package.json"), r#"{"name":"p","private":true}"#).unwrap();
 
@@ -55,15 +52,11 @@ fn a_hard_link_of_nub_named_node_is_skipped_for_the_next_node_on_path() {
     if let Some(system_root) = std::env::var_os("SystemRoot") {
         path.push(Path::new(&system_root).join("System32"));
     }
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["-p", "process.execPath"])
         .current_dir(&root)
         .env("PATH", std::env::join_paths(path).unwrap())
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("__NUB_NESTING", (MAX_DEPTH - 4).to_string())
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_EXECUTABLE")
         .output()
         .expect("spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);

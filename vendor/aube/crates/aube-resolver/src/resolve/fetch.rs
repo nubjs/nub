@@ -1,6 +1,6 @@
 use crate::{Error, FxHashMap, FxHashSet, Resolver};
 use aube_registry::client::RegistryClient;
-use aube_registry::{Packument, VersionTrustMetadata};
+use aube_registry::{Packument, RegistryPackage, VersionTrustMetadata};
 use aube_util::adaptive::AdaptiveLimit;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -19,7 +19,7 @@ static PACKUMENT_CACHE_IO: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new
 /// Owns the `JoinSet` of running fetch tasks plus the bookkeeping the
 /// resolver needs to dedupe spawns (`active_fetches`) and to know
 /// which packuments came from the bundled primer
-/// (`primer_seeded_names`, so range misses against the primer's
+/// (`primer_seeded`, so range misses against the primer's
 /// capped history can trigger a live refetch before reporting
 /// `ERR_AUBE_NO_MATCHING_VERSION`).
 ///
@@ -31,12 +31,14 @@ pub(super) struct FetchScheduler {
     in_flight: JoinSet<(FetchKey, Result<FetchResult, Error>)>,
     active_fetches: FxHashSet<FetchKey>,
     task_keys: FxHashMap<tokio::task::Id, FetchKey>,
-    primer_seeded_names: FxHashMap<String, PrimerSeed>,
+    primer_seeded: FxHashMap<RegistryPackage, PrimerSeed>,
     sem: Arc<AdaptiveLimit>,
     client: Arc<RegistryClient>,
     cache_dir: Option<PathBuf>,
     full_cache_dir: Option<PathBuf>,
     force_metadata_primer: bool,
+    /// Whether the bundled primer may answer for a package it holds.
+    primer_answers: bool,
     needs_time: bool,
 }
 
@@ -51,16 +53,21 @@ pub(super) struct PrimerSeed {
 }
 
 pub(super) type TrustHistory = std::collections::BTreeMap<String, VersionTrustMetadata>;
-pub(super) type FetchResult = (String, Packument, FetchSource, Option<TrustHistory>);
+pub(super) type FetchResult = (
+    RegistryPackage,
+    Packument,
+    FetchSource,
+    Option<TrustHistory>,
+);
 pub(super) type FetchOutcome =
     Option<Result<(FetchKey, Result<FetchResult, Error>), tokio::task::JoinError>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum FetchKey {
-    Full(String),
-    Exact(String, String),
+    Full(RegistryPackage),
+    Exact(RegistryPackage, String),
     /// The manifest of one version, from the registry's endpoint for it.
-    Manifest(String, String),
+    Manifest(RegistryPackage, String),
 }
 
 /// Where a landed packument came from. `Primer` carries the seed's
@@ -96,12 +103,19 @@ impl FetchScheduler {
             in_flight: JoinSet::new(),
             active_fetches: FxHashSet::default(),
             task_keys: FxHashMap::default(),
-            primer_seeded_names: FxHashMap::default(),
+            primer_seeded: FxHashMap::default(),
             sem,
             client: resolver.client.clone(),
             cache_dir: resolver.packument_cache_dir.clone(),
             full_cache_dir: resolver.packument_full_cache_dir.clone(),
             force_metadata_primer: resolver.force_metadata_primer,
+            // The primer names no approver and drops old releases, and a pick
+            // that passes for lack of them would be refused from the lockfile.
+            primer_answers: primer_covers_cutoff()
+                && !matches!(
+                    &resolver.dependency_policy.trust_check,
+                    Some(check) if check.rules != crate::TrustRules::BuiltIn
+                ),
             needs_time,
         }
     }
@@ -110,22 +124,22 @@ impl FetchScheduler {
         self.in_flight.len()
     }
 
-    /// Whether an exact request for any version of `name` is still running.
+    /// Whether an exact request for any version of `package` is still running.
     /// A successful exact response can supersede a retained full-fetch error
     /// by proving the package is reachable and requiring a fresh full fetch.
-    pub(super) fn has_active_exact_fetch(&self, name: &str) -> bool {
+    pub(super) fn has_active_exact_fetch(&self, package: &RegistryPackage) -> bool {
         self.active_fetches
             .iter()
-            .any(|key| matches!(key, FetchKey::Exact(active_name, _) if active_name == name))
+            .any(|key| matches!(key, FetchKey::Exact(active, _) if active == package))
     }
 
-    fn inputs(&self, name: &str, force_refresh: bool) -> FetchInputs {
+    fn inputs(&self, package: &RegistryPackage, force_refresh: bool) -> FetchInputs {
         FetchInputs {
-            name: name.to_string(),
+            package: package.clone(),
             client: self.client.clone(),
             cache_dir: self.cache_dir.clone(),
             full_cache_dir: self.full_cache_dir.clone(),
-            primer_covers_cutoff: primer_covers_cutoff(),
+            primer_answers: self.primer_answers,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -133,17 +147,17 @@ impl FetchScheduler {
         }
     }
 
-    /// Spawn a full fetch for `name` unless one was already scheduled.
+    /// Spawn a full fetch for `package` unless one was already scheduled.
     ///
     /// The caller is responsible for the resolver-cache gate — passing
-    /// a name that's already in the cache wastes a spawn but is
+    /// one that's already in the cache wastes a spawn but is
     /// otherwise harmless.
-    pub(super) fn ensure_fetch(&mut self, name: &str, force_refresh: bool) {
-        let key = FetchKey::Full(name.to_string());
+    pub(super) fn ensure_fetch(&mut self, package: &RegistryPackage, force_refresh: bool) {
+        let key = FetchKey::Full(package.clone());
         if !self.active_fetches.insert(key.clone()) {
             return;
         }
-        let inputs = self.inputs(name, force_refresh);
+        let inputs = self.inputs(package, force_refresh);
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
             let result = fetch_one_packument(inputs).await;
@@ -152,15 +166,28 @@ impl FetchScheduler {
         self.task_keys.insert(handle.id(), key);
     }
 
+    /// Fetch `package` for a caller that waits for it, past what the resolver's cache and the
+    /// primer hold.
+    pub(super) async fn fetch_again(
+        &self,
+        package: &RegistryPackage,
+    ) -> Result<FetchResult, Error> {
+        fetch_one_packument(FetchInputs {
+            primer_answers: false,
+            ..self.inputs(package, false)
+        })
+        .await
+    }
+
     /// Fetch an exact optional dependency without retaining every historical
     /// version's dependency metadata. The full document is decoded into its
     /// publish-time/trust subset so policy checks keep their semantics.
-    pub(super) fn ensure_exact_optional_fetch(&mut self, name: &str, version: &str) {
-        let key = FetchKey::Exact(name.to_string(), version.to_string());
+    pub(super) fn ensure_exact_optional_fetch(&mut self, package: &RegistryPackage, version: &str) {
+        let key = FetchKey::Exact(package.clone(), version.to_string());
         if !self.active_fetches.insert(key.clone()) {
             return;
         }
-        let inputs = self.inputs(name, false);
+        let inputs = self.inputs(package, false);
         let version = version.to_string();
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
@@ -170,14 +197,14 @@ impl FetchScheduler {
         self.task_keys.insert(handle.id(), key);
     }
 
-    /// Fetch what one version of `name` declares, a few KB where a full document can be
+    /// Fetch what one version of `package` declares, a few KB where a full document can be
     /// tens of MB. The primer answers first: a published manifest never changes.
-    pub(super) fn ensure_manifest_fetch(&mut self, name: &str, version: &str) {
-        let key = FetchKey::Manifest(name.to_string(), version.to_string());
+    pub(super) fn ensure_manifest_fetch(&mut self, package: &RegistryPackage, version: &str) {
+        let key = FetchKey::Manifest(package.clone(), version.to_string());
         if !self.active_fetches.insert(key.clone()) {
             return;
         }
-        let inputs = self.inputs(name, false);
+        let inputs = self.inputs(package, false);
         let version = version.to_string();
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
@@ -205,28 +232,28 @@ impl FetchScheduler {
         }
     }
 
-    pub(super) fn note_primer_seeded(&mut self, name: String, seed: PrimerSeed) {
-        self.primer_seeded_names.insert(name, seed);
+    pub(super) fn note_primer_seeded(&mut self, package: RegistryPackage, seed: PrimerSeed) {
+        self.primer_seeded.insert(package, seed);
     }
 
-    /// Returns true if `name` was marked as primer-seeded, removing it.
-    pub(super) fn take_primer_seeded(&mut self, name: &str) -> bool {
-        self.primer_seeded_names.remove(name).is_some()
+    /// Returns true if `package` was marked as primer-seeded, removing it.
+    pub(super) fn take_primer_seeded(&mut self, package: &RegistryPackage) -> bool {
+        self.primer_seeded.remove(package).is_some()
     }
 
-    /// Non-consuming peek: is `name` currently flagged as primer-seeded?
+    /// Non-consuming peek: is `package` currently flagged as primer-seeded?
     /// The pick-site freshness gate uses this to *classify* a pick
     /// before deciding whether to consume the flag and refetch (frozen
     /// picks are accepted as-is, so they must not eagerly clear it).
-    pub(super) fn is_primer_seeded(&self, name: &str) -> bool {
-        self.primer_seeded_names.contains_key(name)
+    pub(super) fn is_primer_seeded(&self, package: &RegistryPackage) -> bool {
+        self.primer_seeded.contains_key(package)
     }
 
-    /// Non-consuming peek: was `name` seeded from an age-pruned primer
-    /// entry? False for a dense seed and for a name not primer-seeded.
-    pub(super) fn primer_seed_is_sparse(&self, name: &str) -> bool {
-        self.primer_seeded_names
-            .get(name)
+    /// Non-consuming peek: was `package` seeded from an age-pruned primer
+    /// entry? False for a dense seed and for one not primer-seeded.
+    pub(super) fn primer_seed_is_sparse(&self, package: &RegistryPackage) -> bool {
+        self.primer_seeded
+            .get(package)
             .is_some_and(|seed| seed.sparse)
     }
 
@@ -241,14 +268,12 @@ impl FetchScheduler {
 /// the resolver's `JoinSet` without borrowing the outer scope.
 #[derive(Clone)]
 struct FetchInputs {
-    name: String,
+    package: RegistryPackage,
     client: Arc<RegistryClient>,
     cache_dir: Option<PathBuf>,
     full_cache_dir: Option<PathBuf>,
-    /// Precomputed from the resolver's `minimum_release_age` exclude
-    /// list and `published_by` cutoff — if false, the primer is
-    /// bypassed even when it would otherwise be eligible.
-    primer_covers_cutoff: bool,
+    /// See [`FetchScheduler::primer_answers`].
+    primer_answers: bool,
     /// `force_metadata_primer` from the resolver: when true, use the
     /// primer even for non-default registries (and rewrite tarball URLs
     /// to the active registry).
@@ -265,9 +290,10 @@ struct FetchInputs {
 impl FetchInputs {
     /// Whether the bundled primer may answer for this package.
     fn uses_primer(&self) -> bool {
+        let forced = self.force_metadata_primer && self.package.registry().is_none();
         !self.force_refresh
-            && (self.force_metadata_primer || self.client.uses_default_npm_registry_for(&self.name))
-            && self.primer_covers_cutoff
+            && (forced || self.client.uses_default_npm_registry_for(&self.package))
+            && self.primer_answers
     }
 }
 
@@ -281,7 +307,7 @@ impl FetchInputs {
 async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> {
     let use_metadata_primer = inputs.uses_primer();
     let FetchInputs {
-        name,
+        package,
         client,
         cache_dir,
         full_cache_dir,
@@ -291,9 +317,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         force_refresh,
         ..
     } = inputs;
+    let name = package.name();
     let _diag_span =
         aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "packument_fetch")
-            .with_meta_fn(|| format!(r#"{{"name":{}}}"#, aube_util::diag::jstr(&name)));
+            .with_meta_fn(|| format!(r#"{{"name":{}}}"#, aube_util::diag::jstr(name)));
     let _diag_inflight = aube_util::diag::inflight(aube_util::diag::Slot::Pack);
     let cache_lookup_dir = if needs_time {
         full_cache_dir.clone()
@@ -304,22 +331,22 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         let cache_io_permit = Arc::clone(&PACKUMENT_CACHE_IO)
             .acquire_owned()
             .await
-            .map_err(|e| Error::Registry(name.clone(), e.to_string()))?;
+            .map_err(|e| Error::Registry(name.to_string(), e.to_string()))?;
         let lookup_client = Arc::clone(&client);
-        let lookup_name = name.clone();
+        let lookup = package.clone();
         tokio::task::spawn_blocking(move || {
             let _cache_io_permit = cache_io_permit;
             if force_refresh && needs_time {
-                lookup_client.invalidate_full_packument_cache(&lookup_name, &cache_lookup_dir);
+                lookup_client.invalidate_full_packument_cache(&lookup, &cache_lookup_dir);
             }
             if needs_time {
-                lookup_client.cached_full_packument_lookup(&lookup_name, &cache_lookup_dir)
+                lookup_client.cached_full_packument_lookup(&lookup, &cache_lookup_dir)
             } else {
-                lookup_client.cached_packument_lookup(&lookup_name, &cache_lookup_dir)
+                lookup_client.cached_packument_lookup(&lookup, &cache_lookup_dir)
             }
         })
         .await
-        .map_err(|e| Error::Registry(name.clone(), format!("packument cache lookup: {e}")))?
+        .map_err(|e| Error::Registry(name.to_string(), format!("packument cache lookup: {e}")))?
     } else {
         Default::default()
     };
@@ -330,21 +357,21 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
             || {
                 format!(
                     r#"{{"name":{},"versions":{}}}"#,
-                    aube_util::diag::jstr(&name),
+                    aube_util::diag::jstr(name),
                     packument.versions.len()
                 )
             },
         );
-        return Ok((name, packument, FetchSource::Disk, None));
+        return Ok((package, packument, FetchSource::Disk, None));
     }
     if use_metadata_primer
         && !cached.stale
-        && let Some(seed) = crate::primer::get(&name)
+        && let Some(seed) = crate::primer::get(name)
     {
         let mut packument = seed.packument();
         if force_metadata_primer {
             for version in packument.versions.values_mut() {
-                let tarball = client.tarball_url(&version.name, &version.version);
+                let tarball = client.tarball_url(&package, &version.version);
                 version.dist = version.dist.take().map(|mut dist| {
                     dist.tarball = tarball;
                     dist
@@ -372,10 +399,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         // validators until this was fixed.
         if needs_time {
             if let Some(dir) = full_cache_dir.as_ref() {
-                client.seed_full_packument_cache(&name, dir, &packument, None, None, false);
+                client.seed_full_packument_cache(&package, dir, &packument, None, None, false);
             }
         } else if let Some(dir) = cache_dir.as_ref() {
-            client.seed_packument_cache(&name, dir, &packument, None, None, false);
+            client.seed_packument_cache(&package, dir, &packument, None, None, false);
         }
         aube_util::diag::instant_lazy(
             aube_util::diag::Category::Resolver,
@@ -383,13 +410,13 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
             || {
                 format!(
                     r#"{{"name":{},"versions":{}}}"#,
-                    aube_util::diag::jstr(&name),
+                    aube_util::diag::jstr(name),
                     packument.versions.len()
                 )
             },
         );
         return Ok((
-            name,
+            package,
             packument,
             FetchSource::Primer {
                 sparse: seed.sparse,
@@ -407,16 +434,16 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
             aube_util::diag::Category::Resolver,
             "packument_permit_wait",
             permit_wait_ms,
-            || format!(r#"{{"name":{}}}"#, aube_util::diag::jstr(&name)),
+            || format!(r#"{{"name":{}}}"#, aube_util::diag::jstr(name)),
         );
     }
-    aube_util::diag::attribute_wait(aube_util::diag::Slot::Pack, &name, permit_wait_ms);
-    let _holder_guard = aube_util::diag::register_holder(aube_util::diag::Slot::Pack, &name);
+    aube_util::diag::attribute_wait(aube_util::diag::Slot::Pack, name, permit_wait_ms);
+    let _holder_guard = aube_util::diag::register_holder(aube_util::diag::Slot::Pack, name);
     let fetch_outcome = if needs_time {
         match full_cache_dir.as_ref() {
             Some(dir) => {
                 client
-                    .fetch_packument_with_time_cached_after_lookup(&name, dir, cached)
+                    .fetch_packument_with_time_cached_after_lookup(&package, dir, cached)
                     .await
             }
             // No full-packument disk cache (update's dist-tag freshness
@@ -424,14 +451,14 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
             // silently disabled the `minimumReleaseAge` gate, because a
             // version with no publish time bypasses the cutoff at the
             // pick site.
-            None => client.fetch_packument_with_time(&name).await,
+            None => client.fetch_packument_with_time(&package).await,
         }
     } else if let Some(ref dir) = cache_dir {
         client
-            .fetch_packument_cached_after_lookup(&name, dir, cached)
+            .fetch_packument_cached_after_lookup(&package, dir, cached)
             .await
     } else {
-        client.fetch_packument(&name).await
+        client.fetch_packument(&package).await
     };
     let packument = match fetch_outcome {
         Ok(p) => {
@@ -444,7 +471,7 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
             } else {
                 permit.record_cancelled();
             }
-            return Err(Error::Registry(name.clone(), e.to_string()));
+            return Err(Error::Registry(name.to_string(), e.to_string()));
         }
     };
     aube_util::diag::instant_lazy(
@@ -453,33 +480,33 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         || {
             format!(
                 r#"{{"name":{},"versions":{}}}"#,
-                aube_util::diag::jstr(&name),
+                aube_util::diag::jstr(name),
                 packument.versions.len()
             )
         },
     );
-    Ok((name, packument, FetchSource::Network, None))
+    Ok((package, packument, FetchSource::Network, None))
 }
 
 async fn fetch_manifest(inputs: FetchInputs, version: String) -> Result<FetchResult, Error> {
-    let name = inputs.name.clone();
+    let package = inputs.package.clone();
     let seeded = inputs
         .uses_primer()
-        .then(|| crate::primer::get(&name))
+        .then(|| crate::primer::get(package.name()))
         .flatten()
         .and_then(|seed| seed.packument().versions.remove(&version));
     if let Some(manifest) = seeded {
-        return Ok(one_manifest(name, version, manifest));
+        return Ok(one_manifest(package, version, manifest));
     }
     let permit = inputs.sem.acquire().await;
     let fetched = inputs
         .client
-        .fetch_single_version_metadata(&name, &version)
+        .fetch_single_version_metadata(&package, &version)
         .await;
     match fetched {
         Ok(manifest) => {
             permit.record_success();
-            Ok(one_manifest(name, version, manifest))
+            Ok(one_manifest(package, version, manifest))
         }
         Err(e) => {
             if e.is_throttle() {
@@ -490,7 +517,7 @@ async fn fetch_manifest(inputs: FetchInputs, version: String) -> Result<FetchRes
             // What the lockfile records can stand, so with no network nothing waits
             // for the retries of the larger request.
             if e.is_unreachable() {
-                return Err(Error::Registry(name, e.to_string()));
+                return Err(Error::Registry(package.name().to_string(), e.to_string()));
             }
             fetch_exact_optional_packument(inputs, version).await
         }
@@ -498,18 +525,18 @@ async fn fetch_manifest(inputs: FetchInputs, version: String) -> Result<FetchRes
 }
 
 fn one_manifest(
-    name: String,
+    package: RegistryPackage,
     version: String,
     manifest: aube_registry::VersionMetadata,
 ) -> FetchResult {
     let packument = Packument {
-        name: name.clone(),
+        name: package.name().to_string(),
         modified: None,
         versions: [(version, manifest)].into(),
         dist_tags: Default::default(),
         time: Default::default(),
     };
-    (name, packument, FetchSource::Manifest, None)
+    (package, packument, FetchSource::Manifest, None)
 }
 
 async fn fetch_exact_optional_packument(
@@ -517,18 +544,19 @@ async fn fetch_exact_optional_packument(
     version: String,
 ) -> Result<FetchResult, Error> {
     let permit = inputs.sem.acquire().await;
-    let name = inputs.name.clone();
+    let package = inputs.package.clone();
     let fetched = inputs
         .client
-        .fetch_exact_version_packument(&name, &version)
+        .fetch_exact_version_packument(&package, &version)
         .await;
     match fetched {
         Ok(exact) => {
             permit.record_success();
             let mut versions = std::collections::BTreeMap::new();
             versions.insert(version, exact.metadata);
+            let name = package.name().to_string();
             Ok((
-                name.clone(),
+                package,
                 Packument {
                     name,
                     modified: None,
@@ -542,7 +570,8 @@ async fn fetch_exact_optional_packument(
         }
         Err(err) => {
             tracing::debug!(
-                "compact exact metadata fetch failed for optional dep {name}@{version}; falling back to full packument: {err}"
+                "compact exact metadata fetch failed for optional dep {}; falling back to full packument: {err}",
+                package.at(&version)
             );
             permit.record_cancelled();
             let fallback_inputs = inputs.clone();
@@ -557,13 +586,13 @@ async fn fetch_exact_optional_packument(
                     Ok(refreshed)
                 } else {
                     Err(Error::Registry(
-                        name,
+                        package.name().to_string(),
                         format!("version {version} is missing from the full packument"),
                     ))
                 }
             } else {
                 Err(Error::Registry(
-                    name,
+                    package.name().to_string(),
                     format!("version {version} is missing from the full packument"),
                 ))
             }
@@ -614,6 +643,31 @@ mod tests {
         serve_registry_responses(vec![body]).await
     }
 
+    /// It names no approver and leaves old releases out, and pnpm's rules count
+    /// both.
+    #[test]
+    fn the_primer_does_not_answer_for_a_trust_policy_that_a_project_sets() {
+        use crate::{DependencyPolicy, TrustCheck, TrustRules};
+        let client = Arc::new(RegistryClient::new("https://registry.npmjs.org"));
+        for (rules, answers) in [
+            (TrustRules::BuiltIn, true),
+            (TrustRules::Pnpm10, false),
+            (TrustRules::Pnpm11, false),
+        ] {
+            let trust_check = Some(TrustCheck {
+                rules,
+                ..Default::default()
+            });
+            let resolver = Resolver::new(client.clone()).with_dependency_policy(DependencyPolicy {
+                trust_check,
+                ..Default::default()
+            });
+            let scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+            let inputs = scheduler.inputs(&RegistryPackage::configured("react"), false);
+            assert_eq!(inputs.uses_primer(), answers, "{rules:?}");
+        }
+    }
+
     #[tokio::test]
     async fn completed_full_fetch_can_force_refresh_a_fresh_disk_entry() {
         let Some(name) = crate::primer::popular_package_names()
@@ -636,13 +690,20 @@ mod tests {
 
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new(&registry));
-        client.seed_full_packument_cache(name, cache.path(), &stale, None, None, true);
+        client.seed_full_packument_cache(
+            &RegistryPackage::configured(name),
+            cache.path(),
+            &stale,
+            None,
+            None,
+            true,
+        );
         let resolver = Resolver::new(Arc::clone(&client))
             .with_packument_full_cache(cache.path().to_path_buf())
             .with_force_metadata_primer(true);
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
-        scheduler.ensure_fetch(name, false);
+        scheduler.ensure_fetch(&RegistryPackage::configured(name), false);
         let Some(Ok((FetchKey::Full(_), Ok((_, first, _, _))))) = scheduler.join_next().await
         else {
             panic!("cached full fetch did not complete");
@@ -650,7 +711,7 @@ mod tests {
         assert_eq!(first.versions.len(), stale_len);
         assert_eq!(requests.load(Ordering::Relaxed), 0);
 
-        scheduler.ensure_fetch(name, true);
+        scheduler.ensure_fetch(&RegistryPackage::configured(name), true);
         let Some(Ok((FetchKey::Full(_), Ok((_, refreshed, _, _))))) = scheduler.join_next().await
         else {
             panic!("forced full refresh did not restart");
@@ -671,7 +732,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new("https://registry.npmjs.org"));
         client.seed_packument_cache(
-            name,
+            &RegistryPackage::configured(name),
             cache.path(),
             &crate::primer::get(name).unwrap().packument(),
             None,
@@ -683,7 +744,7 @@ mod tests {
         let resolver = Resolver::new(client).with_packument_cache(cache.path().to_path_buf());
         let mut scheduler = FetchScheduler::new(&resolver, limiter, false);
 
-        scheduler.ensure_fetch(name, false);
+        scheduler.ensure_fetch(&RegistryPackage::configured(name), false);
         let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(1), scheduler.join_next())
                 .await
@@ -709,7 +770,7 @@ mod tests {
             .with_force_metadata_primer(true);
         let mut scheduler = FetchScheduler::new(&resolver, limiter, false);
 
-        scheduler.ensure_fetch(name, false);
+        scheduler.ensure_fetch(&RegistryPackage::configured(name), false);
         let outcome =
             tokio::time::timeout(std::time::Duration::from_secs(1), scheduler.join_next())
                 .await
@@ -736,7 +797,7 @@ mod tests {
         let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)));
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
-        scheduler.ensure_exact_optional_fetch("shared", "2.0.0");
+        scheduler.ensure_exact_optional_fetch(&RegistryPackage::configured("shared"), "2.0.0");
         let Some(Ok((FetchKey::Exact(_, version), Err(Error::Registry(_, message))))) =
             scheduler.join_next().await
         else {
@@ -777,11 +838,18 @@ mod tests {
             serve_registry_responses(vec![compact_miss, refreshed]).await;
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new(&registry));
-        client.seed_full_packument_cache("shared", cache.path(), &incomplete, None, None, true);
+        client.seed_full_packument_cache(
+            &RegistryPackage::configured("shared"),
+            cache.path(),
+            &incomplete,
+            None,
+            None,
+            true,
+        );
         let resolver = Resolver::new(client).with_packument_full_cache(cache.path().to_path_buf());
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
-        scheduler.ensure_exact_optional_fetch("shared", "2.0.0");
+        scheduler.ensure_exact_optional_fetch(&RegistryPackage::configured("shared"), "2.0.0");
         let Some(Ok((FetchKey::Exact(_, _), Ok((_, packument, source, _))))) =
             scheduler.join_next().await
         else {
@@ -802,7 +870,7 @@ mod tests {
     async fn join_error_releases_the_active_fetch_key() {
         let resolver = Resolver::new(Arc::new(RegistryClient::new("http://127.0.0.1:0")));
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
-        let key = FetchKey::Full("shared".to_string());
+        let key = FetchKey::Full(RegistryPackage::configured("shared"));
         scheduler.active_fetches.insert(key.clone());
         let handle = scheduler.in_flight.spawn(panic_fetch(key.clone()));
         scheduler.task_keys.insert(handle.id(), key.clone());
@@ -813,14 +881,15 @@ mod tests {
     }
 
     #[test]
-    fn active_exact_fetch_is_reported_by_package_name() {
+    fn active_exact_fetch_is_reported_by_package() {
         let resolver = Resolver::new(Arc::new(RegistryClient::new("http://127.0.0.1:0")));
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+        let shared = RegistryPackage::configured("shared");
         scheduler
             .active_fetches
-            .insert(FetchKey::Exact("shared".to_string(), "1.0.0".to_string()));
+            .insert(FetchKey::Exact(shared.clone(), "1.0.0".to_string()));
 
-        assert!(scheduler.has_active_exact_fetch("shared"));
-        assert!(!scheduler.has_active_exact_fetch("other"));
+        assert!(scheduler.has_active_exact_fetch(&shared));
+        assert!(!scheduler.has_active_exact_fetch(&RegistryPackage::configured("other")));
     }
 }

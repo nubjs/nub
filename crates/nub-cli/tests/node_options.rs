@@ -5,8 +5,9 @@
 //! JavaScript one against those vectors, and the NODE_OPTIONS cases against Node's own
 //! parser, so neither copy nor the cases can drift from Node.
 
+mod scratch;
+
 use std::path::Path;
-use std::process::Command;
 
 /// Runs under the `node` on `PATH`. Node's parser is reachable with
 /// `--expose-internals` from 26.11 on (CI's latest-26 leg); below that only the
@@ -60,11 +61,10 @@ fn the_runtime_reads_node_options_as_node_does() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let grammar = root.join("runtime/node-options.cjs");
     let vectors = root.join("crates/nub-core/src/node/node_options_vectors.json");
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args(["--expose-internals", "--no-warnings", "-e", SCRIPT])
         .arg(&grammar)
         .arg(&vectors)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("node runs");
     assert!(

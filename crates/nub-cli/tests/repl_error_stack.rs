@@ -14,17 +14,15 @@
 //! with at least one `at ` frame — with plain node run on the same input as the
 //! positive control, so the test cannot pass by both sides printing nothing.
 
+mod scratch;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::process::Stdio;
 
 /// An empty directory, so `require("./bar")` is guaranteed to miss.
 fn scratch_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-repl-stack-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-repl-stack");
     std::fs::create_dir_all(&dir).expect("create scratch dir");
     dir
 }
@@ -32,7 +30,7 @@ fn scratch_dir() -> PathBuf {
 /// Drive `<program> -i` with a failing `require`, returning stdout+stderr combined
 /// (the REPL writes the error to stdout; nub's provisioning banner goes to stderr).
 fn repl_require_missing(program: &Path, cwd: &Path) -> String {
-    let mut child = Command::new(program)
+    let mut child = scratch::command(program)
         .arg("-i")
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -76,7 +74,7 @@ fn repl_prints_frames_for_a_failed_require() {
          --- node output ---\n{node}"
     );
 
-    let nub = repl_require_missing(&nub_binary(), &cwd);
+    let nub = repl_require_missing(&scratch::nub_binary(), &cwd);
     assert!(
         nub.contains("Cannot find module"),
         "nub must report the missing module.\n--- nub output ---\n{nub}"

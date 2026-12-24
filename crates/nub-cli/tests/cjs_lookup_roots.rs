@@ -6,6 +6,8 @@
 //! same. Unix-only: the fixture links workspace packages into `node_modules`.
 #![cfg(unix)]
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -19,14 +21,8 @@ fn link(target: &str, at: &Path) {
     std::os::unix::fs::symlink(target, at).unwrap();
 }
 
-fn hermetic(mut command: Command, cwd: &Path, cache: &Path) -> String {
-    let out: Output = command
-        .current_dir(cwd)
-        .env("XDG_CACHE_HOME", cache)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .unwrap();
+fn hermetic(mut command: Command, cwd: &Path) -> String {
+    let out: Output = command.current_dir(cwd).output().unwrap();
     assert!(
         out.status.success(),
         "{command:?} exited {:?}: {}",
@@ -36,14 +32,14 @@ fn hermetic(mut command: Command, cwd: &Path, cache: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn nub(cwd: &Path, cache: &Path, entry: &str) -> String {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+fn nub(cwd: &Path, entry: &str) -> String {
+    let mut command = scratch::nub();
     command.arg(entry);
-    hermetic(command, cwd, cache)
+    hermetic(command, cwd)
 }
 
-fn node(cwd: &Path, cache: &Path, preload: Option<&str>, entry: &str) -> String {
-    let mut command = Command::new("node");
+fn node(cwd: &Path, preload: Option<&str>, entry: &str) -> String {
+    let mut command = scratch::command("node");
     if let Some(preload) = preload {
         let flag = if preload.ends_with(".cjs") {
             "--require"
@@ -54,14 +50,13 @@ fn node(cwd: &Path, cache: &Path, preload: Option<&str>, entry: &str) -> String 
         command.arg(format!("{flag}={}/{preload}", runtime.display()));
     }
     command.arg(entry);
-    hermetic(command, cwd, cache)
+    hermetic(command, cwd)
 }
 
 /// Whether the Node these tests run on has `module.registerHooks`.
 fn has_register_hooks() -> bool {
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args(["-p", "typeof require('node:module').registerHooks"])
-        .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim() == "function"
@@ -73,7 +68,7 @@ fn has_register_hooks() -> bool {
 /// stops with an error: `lib` exports a `./feature` that is missing, and `legacy`
 /// names a missing `main`, while `other` has both.
 fn fixture(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("nub-cjs-roots-{}-{name}", std::process::id()));
+    let root = scratch::dir().join(format!("nub-cjs-roots-{name}"));
     let _ = std::fs::remove_dir_all(&root);
     for pkg in ["lib-a", "lib-b", "lib-c"] {
         write(
@@ -145,10 +140,9 @@ fn bare_subpaths_resolve_from_the_roots_node_searches() {
     }
     let root = fixture("lookups");
     let caller = root.join("caller");
-    let cache = root.join(".cache");
     write(&caller.join("app.cjs"), LOOKUPS);
 
-    let expected = node(&caller, &cache, None, "app.cjs");
+    let expected = node(&caller, None, "app.cjs");
     assert_eq!(
         expected,
         [
@@ -166,10 +160,10 @@ fn bare_subpaths_resolve_from_the_roots_node_searches() {
         .join("\n"),
         "plain node is the reference"
     );
-    assert_eq!(nub(&caller, &cache, "app.cjs"), expected, "nub");
+    assert_eq!(nub(&caller, "app.cjs"), expected, "nub");
     for preload in ["loader-register.mjs", "loader-register.cjs"] {
         assert_eq!(
-            node(&caller, &cache, Some(preload), "app.cjs"),
+            node(&caller, Some(preload), "app.cjs"),
             expected,
             "node with {preload}"
         );
@@ -221,7 +215,7 @@ console.log([
 "#,
     );
     assert_eq!(
-        nub(&caller, &root.join(".cache"), "app.cts"),
+        nub(&caller, "app.cts"),
         "other/x.js other/y.ts other/x.js other/y.ts other/y.ts MODULE_NOT_FOUND \
          sub/chosen.js sub/picked.ts"
     );
@@ -252,7 +246,7 @@ console.log([resolve("alias/feature"), resolve("alias/feature", { paths: [other]
 "#,
     );
     assert_eq!(
-        nub(&caller, &root.join(".cache"), "app.cts"),
+        nub(&caller, "app.cts"),
         "caller/a/feature.ts caller/a/feature.ts caller/a/feature.ts"
     );
 }

@@ -37,6 +37,7 @@ path = "src/main.rs"
 # must not re-diverge its own copies). It pulls the specifier/extraction
 # primitives (nub-phantom-core) and the lean-oxc parser subset transitively, so
 # this crate depends on neither `oxc` nor nub-phantom-core directly.
+nub-package-json = { path = "../nub-package-json" }
 nub-phantom-scan = { path = "../nub-phantom-scan" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

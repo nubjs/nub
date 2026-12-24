@@ -17,6 +17,12 @@ pub mod race;
 pub mod resolve;
 pub mod ticket_cache;
 
+/// What every HTTP client of the engine is built from: the trust roots, and no `Referer`
+/// after a redirect. It would name the address before, which can hold a token.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    with_webpki_root_fallback(reqwest::Client::builder().referer(false))
+}
+
 /// Add Mozilla's baked-in root bundle as extra trust roots while keeping
 /// reqwest's rustls-platform-verifier OS trust store active.
 ///
@@ -33,7 +39,7 @@ pub mod ticket_cache;
 /// `Certificate`/`tls_certs_merge` APIs only exist with a TLS backend, and
 /// this crate leaves that choice to the final binary (the aube binary selects
 /// rustls via aube-registry's defaults).
-pub fn with_webpki_root_fallback(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+fn with_webpki_root_fallback(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     #[cfg(all(feature = "rustls", any(unix, target_os = "windows")))]
     let certs = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()

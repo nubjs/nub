@@ -58,13 +58,9 @@ impl RegistryClient {
             let scope = entity.split_once(':').map_or(entity, |(scope, _)| scope);
             format!("{scope}/access")
         });
-        // Owned `String`, not `&str`: nub's `registry_url_for` returns an owned
-        // value because a pnpm `namedRegistries` route lookup borrows through a
-        // lock guard that cannot outlive the call. Upstream's version returns
-        // `&str`, so every `registry_url` site in this file borrows explicitly.
         let registry_url = scope_package.as_deref().map_or_else(
-            || self.config.registry.clone(),
-            |package| self.registry_url_for(package),
+            || self.config.registry.as_str(),
+            |package| self.config_registry_for(package),
         );
         let url = match entity.split_once(':') {
             Some((scope, team)) => format!(
@@ -88,7 +84,7 @@ impl RegistryClient {
             reqwest::Method::GET,
             &url,
             AccessTarget {
-                registry_url: &registry_url,
+                registry_url,
                 auth_package_name: scope_package.as_deref(),
                 not_found: Some(AccessNotFound::Entity(entity)),
             },
@@ -104,7 +100,7 @@ impl RegistryClient {
         name: &str,
         user: Option<&str>,
     ) -> Result<serde_json::Value, Error> {
-        let registry_url = self.registry_url_for(name);
+        let registry_url = self.config_registry_for(name);
         let mut url = format!(
             "{}/-/package/{}/collaborators?format=cli",
             registry_url.trim_end_matches('/'),
@@ -118,7 +114,7 @@ impl RegistryClient {
             reqwest::Method::GET,
             &url,
             AccessTarget {
-                registry_url: &registry_url,
+                registry_url,
                 auth_package_name: Some(name),
                 not_found: Some(AccessNotFound::Package(name)),
             },
@@ -130,13 +126,13 @@ impl RegistryClient {
 
     /// Get a package's registry access status and MFA policy.
     pub async fn access_get_status(&self, name: &str) -> Result<serde_json::Value, Error> {
-        let registry_url = self.registry_url_for(name);
-        let url = access_package_url(&registry_url, name, "access");
+        let registry_url = self.config_registry_for(name);
+        let url = access_package_url(registry_url, name, "access");
         self.access_request(
             reqwest::Method::GET,
             &url,
             AccessTarget {
-                registry_url: &registry_url,
+                registry_url,
                 auth_package_name: Some(name),
                 not_found: Some(AccessNotFound::Package(name)),
             },
@@ -153,13 +149,13 @@ impl RegistryClient {
         access: &str,
         otp: Option<&str>,
     ) -> Result<(), Error> {
-        let registry_url = self.registry_url_for(name);
-        let url = access_package_url(&registry_url, name, "access");
+        let registry_url = self.config_registry_for(name);
+        let url = access_package_url(registry_url, name, "access");
         self.access_request(
             reqwest::Method::POST,
             &url,
             AccessTarget {
-                registry_url: &registry_url,
+                registry_url,
                 auth_package_name: Some(name),
                 not_found: Some(AccessNotFound::Package(name)),
             },
@@ -177,13 +173,13 @@ impl RegistryClient {
         publish_requires_tfa: bool,
         otp: Option<&str>,
     ) -> Result<(), Error> {
-        let registry_url = self.registry_url_for(name);
-        let url = access_package_url(&registry_url, name, "access");
+        let registry_url = self.config_registry_for(name);
+        let url = access_package_url(registry_url, name, "access");
         self.access_request(
             reqwest::Method::POST,
             &url,
             AccessTarget {
-                registry_url: &registry_url,
+                registry_url,
                 auth_package_name: Some(name),
                 not_found: Some(AccessNotFound::Package(name)),
             },
@@ -242,7 +238,7 @@ impl RegistryClient {
         body: Option<serde_json::Value>,
         otp: Option<&str>,
     ) -> Result<(), Error> {
-        let registry_url = self.registry_url_for(name);
+        let registry_url = self.config_registry_for(name);
         let entity = format!("{scope}:{team}");
         let url = format!(
             "{}/-/team/{}/{}/package",
@@ -254,7 +250,7 @@ impl RegistryClient {
             method,
             &url,
             AccessTarget {
-                registry_url: &registry_url,
+                registry_url,
                 auth_package_name: Some(name),
                 not_found: Some(AccessNotFound::Entity(&entity)),
             },
@@ -286,7 +282,7 @@ impl RegistryClient {
             request = request.header("npm-otp", otp);
         }
 
-        let resp = request.send().await?;
+        let resp = self.send_retried(request).await?;
         match resp.status() {
             reqwest::StatusCode::NOT_FOUND => {
                 if let Some(not_found) = target.not_found {
@@ -339,7 +335,7 @@ fn access_package_url(registry_url: &str, name: &str, suffix: &str) -> String {
     )
 }
 
-fn encode_access_component(value: &str) -> String {
+pub(super) fn encode_access_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {

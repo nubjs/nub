@@ -6,7 +6,9 @@
 //! registry, scoped registries, auth and `ignore-scripts`), and none reads a
 //! member's file when invoked from elsewhere. pnpm 10 and Yarn 1 also layer the
 //! `.npmrc` of the package the command was run from on top; pnpm 11, npm and Bun
-//! do not. The engine's own loader applies the same rule (`aube_util::WorkspaceNpmrc`),
+//! do not. A project that its workspace doesn't list is its own root, with the
+//! workspace's file beneath. The engine's own loader applies the same rules
+//! (`aube_util::WorkspaceNpmrc`, `aube_settings::Heir`),
 //! and both take the per-incumbent model from the CLI's one detector, registered
 //! through [`crate::incumbent`].
 
@@ -52,6 +54,11 @@ fn project_npmrc_paths_from(
     let Some(root) = detect_project(project_root).and_then(|p| p.workspace_root) else {
         return vec![project_root.join(".npmrc")];
     };
+    if let Some(own) = crate::incumbent::install_root(project_root)
+        && within(&own, &root).is_some_and(|(own, root)| own != root)
+    {
+        return vec![root.join(".npmrc"), own.join(".npmrc")];
+    }
     let invoked_from = match model {
         MemberNpmrc::Ignored => None,
         MemberNpmrc::Layered => match invocation_dir.and_then(|dir| within(dir, &root)) {

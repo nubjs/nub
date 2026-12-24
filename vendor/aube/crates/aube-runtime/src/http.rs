@@ -32,7 +32,7 @@ impl Http {
                 std::env::consts::ARCH
             )
         });
-        let client = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
+        let client = aube_util::http::client_builder()
             .user_agent(user_agent)
             // Archives are already compressed; metadata (index.json)
             // benefits from gzip. reqwest handles per-request override

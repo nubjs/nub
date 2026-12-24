@@ -5,7 +5,7 @@
 //! closure as either CycloneDX 1.5 JSON or SPDX 2.3 JSON. Pure read; does not
 //! modify `node_modules/` or take the project lock.
 
-use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
+use aube_lockfile::{LockedPackage, LockfileGraph};
 use miette::{Context, IntoDiagnostic};
 use std::collections::BTreeMap;
 
@@ -67,16 +67,12 @@ pub async fn run(args: SbomArgs) -> miette::Result<()> {
                 "failed to load workspace config: {err}"
             )
         })?;
-        let (os, cpu, libc) =
-            aube_manifest::effective_supported_architectures(&manifest, &workspace);
-        let supported = aube_resolver::SupportedArchitectures {
-            os,
-            cpu,
-            libc,
-            ..Default::default()
-        };
-        let ignored = aube_manifest::effective_ignored_optional_dependencies(&manifest, &workspace);
-        aube_resolver::platform::filter_graph(&mut graph, &supported, &ignored);
+        let kind = aube_lockfile::detect_existing_lockfile_kind(&cwd)
+            .unwrap_or(aube_lockfile::LockfileKind::Aube);
+        let filter = super::with_settings_ctx(&cwd, |ctx| {
+            super::install::settings::optional_filter(&manifest, &workspace, ctx, kind)
+        });
+        aube_resolver::platform::filter_graph(&mut graph, &filter);
     }
 
     let filter = DepFilter::from_flags(args.prod, args.dev);
@@ -106,7 +102,7 @@ pub async fn run(args: SbomArgs) -> miette::Result<()> {
 
     let json = match args.format {
         SbomFormat::Cyclonedx => {
-            let dev_only = collect_dev_only_packages(&graph, graph.importers.values().flatten());
+            let dev_only = collect_dev_only_packages(&graph);
             render_cyclonedx(
                 &manifest,
                 &closure,
@@ -142,7 +138,7 @@ fn render_cyclonedx(
         c.insert("bom-ref".into(), dep_path.clone().into());
         c.insert("name".into(), pkg.name.clone().into());
         c.insert("version".into(), pkg.version.clone().into());
-        c.insert("purl".into(), purl(&pkg.name, &pkg.version).into());
+        c.insert("purl".into(), purl(pkg).into());
         if let Some(license) = installed_metadata
             .get(dep_path)
             .and_then(|metadata| metadata.license.as_deref())
@@ -304,15 +300,15 @@ fn exclude_peer_only_packages<'a>(
     out
 }
 
-fn collect_dev_only_packages<'a>(
-    graph: &LockfileGraph,
-    roots: impl IntoIterator<Item = &'a DirectDep>,
-) -> BTreeMap<String, bool> {
+fn collect_dev_only_packages(graph: &LockfileGraph) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
-    let mut stack: Vec<(String, bool)> = roots
-        .into_iter()
-        .map(|d| (d.dep_path.clone(), matches!(d.dep_type, DepType::Dev)))
-        .collect();
+    let mut stack: Vec<(String, bool)> = Vec::new();
+    for (importer, deps) in &graph.importers {
+        stack.extend(deps.iter().map(|dep| {
+            let ships = DepFilter::ProdOnly.keeps(graph, importer, dep);
+            (dep.dep_path.clone(), !ships)
+        }));
+    }
 
     while let Some((dep_path, dev_only)) = stack.pop() {
         match out.get(&dep_path).copied() {
@@ -406,7 +402,7 @@ fn render_spdx(
             serde_json::json!([{
                 "referenceCategory": "PACKAGE-MANAGER",
                 "referenceType": "purl",
-                "referenceLocator": purl(&pkg.name, &pkg.version),
+                "referenceLocator": purl(pkg),
             }]),
         );
         packages.push(serde_json::Value::Object(p));
@@ -416,7 +412,7 @@ fn render_spdx(
     // SPDXRef-Root actually has outgoing edges — iterating id_map alone only
     // captures inter-package edges and leaves the root orphaned.
     for direct in graph.root_deps() {
-        if !filter.keeps(direct.dep_type) {
+        if !filter.keeps(graph, ".", direct) {
             continue;
         }
         if let Some(dep_id) = id_map.get(&direct.dep_path) {
@@ -488,12 +484,27 @@ fn spdx_declared_license(license: Option<&str>) -> &str {
 }
 
 /// Build a purl for an npm package. Scoped names encode the leading `@` as
-/// `%40` per the purl spec.
-fn purl(name: &str, version: &str) -> String {
-    if let Some(rest) = name.strip_prefix('@') {
-        format!("pkg:npm/%40{rest}@{version}")
-    } else {
-        format!("pkg:npm/{name}@{version}")
+/// `%40` per the purl spec, and `repository_url` tells a package from one of
+/// the project's `namedRegistries` from the public one of that name.
+fn purl(pkg: &LockedPackage) -> String {
+    let (name, version) = (pkg.registry_name(), &pkg.version);
+    let purl = match name.strip_prefix('@') {
+        Some(rest) => format!("pkg:npm/%40{rest}@{version}"),
+        None => format!("pkg:npm/{name}@{version}"),
+    };
+    let context = aube_util::engine_context();
+    let registry = pkg.named_registry();
+    match registry.and_then(|alias| context.named_registries.get(alias)) {
+        Some(registry) => {
+            let url = aube_util::url::without_login(&registry.url);
+            let url = url.split(['?', '#']).next().unwrap_or(&url);
+            let url = url
+                .replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('/', "%2F");
+            format!("{purl}?repository_url={url}")
+        }
+        None => purl,
     }
 }
 
@@ -556,15 +567,23 @@ fn format_unix_utc(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aube_lockfile::{DepType, DirectDep};
 
     #[test]
-    fn purl_plain() {
-        assert_eq!(purl("lodash", "4.17.21"), "pkg:npm/lodash@4.17.21");
-    }
-
-    #[test]
-    fn purl_scoped() {
-        assert_eq!(purl("@babel/core", "7.0.0"), "pkg:npm/%40babel/core@7.0.0");
+    fn a_purl_has_the_name_in_the_registry() {
+        for (name, alias_of, expected) in [
+            ("lodash", None, "pkg:npm/lodash@4.17.21"),
+            ("@babel/core", None, "pkg:npm/%40babel/core@4.17.21"),
+            ("renamed", Some("lodash"), "pkg:npm/lodash@4.17.21"),
+        ] {
+            let pkg = LockedPackage {
+                name: name.to_string(),
+                version: "4.17.21".to_string(),
+                alias_of: alias_of.map(str::to_string),
+                ..Default::default()
+            };
+            assert_eq!(purl(&pkg), expected);
+        }
     }
 
     #[test]
@@ -627,33 +646,46 @@ mod tests {
             },
         );
 
-        let roots = vec![DirectDep {
-            name: "a".into(),
-            dep_path: "a@1.0.0".into(),
-            dep_type: DepType::Dev,
-            specifier: None,
-        }];
-        let dev_only = collect_dev_only_packages(&graph, &roots);
-        assert_eq!(dev_only.get("a@1.0.0"), Some(&true));
-        assert_eq!(dev_only.get("b@1.0.0"), Some(&true));
-
-        let roots = vec![
-            DirectDep {
+        graph.importers.insert(
+            ".".into(),
+            vec![DirectDep {
                 name: "a".into(),
                 dep_path: "a@1.0.0".into(),
                 dep_type: DepType::Dev,
                 specifier: None,
-            },
-            DirectDep {
-                name: "b".into(),
-                dep_path: "b@1.0.0".into(),
-                dep_type: DepType::Production,
-                specifier: None,
-            },
-        ];
-        let runtime = collect_dev_only_packages(&graph, &roots);
+            }],
+        );
+        let dev_only = collect_dev_only_packages(&graph);
+        assert_eq!(dev_only.get("a@1.0.0"), Some(&true));
+        assert_eq!(dev_only.get("b@1.0.0"), Some(&true));
+
+        graph.importers.insert(
+            ".".into(),
+            vec![
+                DirectDep {
+                    name: "a".into(),
+                    dep_path: "a@1.0.0".into(),
+                    dep_type: DepType::Dev,
+                    specifier: None,
+                },
+                DirectDep {
+                    name: "b".into(),
+                    dep_path: "b@1.0.0".into(),
+                    dep_type: DepType::Production,
+                    specifier: None,
+                },
+            ],
+        );
+        let runtime = collect_dev_only_packages(&graph);
         assert_eq!(runtime.get("a@1.0.0"), Some(&false));
         assert_eq!(runtime.get("b@1.0.0"), Some(&false));
+
+        // A dev dependency that the project also requires as a peer ships.
+        graph.importers.get_mut(".").unwrap().truncate(1);
+        let peers = BTreeMap::from([("a".to_string(), "1".to_string())]);
+        graph.required_peers.insert(".".into(), peers);
+        let runtime = collect_dev_only_packages(&graph);
+        assert_eq!(runtime.get("a@1.0.0"), Some(&false));
     }
 
     #[test]
@@ -687,7 +719,7 @@ mod tests {
             }],
         );
 
-        let dev_only = collect_dev_only_packages(&graph, graph.importers.values().flatten());
+        let dev_only = collect_dev_only_packages(&graph);
         assert_eq!(dev_only.get("shared@1.0.0"), Some(&false));
     }
 

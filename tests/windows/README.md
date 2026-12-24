@@ -75,7 +75,7 @@ The script prints a colour-coded console report and writes a `results.json` in t
 | `run-posix-ism` | `FOO=val node` via cmd.exe | major | cmd.exe cannot inline-assign env; expected degradation |
 | `run-script-shell` | `--script-shell <sh>` with `sh.exe` | minor | Git-for-Windows sh.exe path (harness locates sh, passes it explicitly) |
 | `run-install-fixture` | `nub install` for subsequent checks | blocker | PM install on Windows |
-| `run-cmd-bin` | `.cmd` shim via `nub exec` | major | `cmd /C` dispatch for `.cmd`/`.bat` bins |
+| `run-cmd-bin` | `.cmd` shim via `nub exec` | major | starting `.cmd`/`.bat` bins |
 | `nubx-cowsay` | DLX fetch-and-run | major | network + temp extraction on Windows |
 | `pm-native-install` | native dep (esbuild) postinstall | major | lifecycle scripts + binary download |
 | `pm-native-bin` | esbuild binary after install | major | postinstall output is executable |
@@ -95,7 +95,7 @@ The script prints a colour-coded console report and writes a `results.json` in t
 
 ## Known Windows-specific risks (from cli.rs)
 
-- **`.cmd`/`.bat` bin shims** — `launch_bin` in `cli.rs` dispatches via `cmd /C <path>` for `.cmd`/`.bat` extensions; any regression here silently breaks every npm bin on Windows (most bins land as `.cmd` shims). Check `run-cmd-bin`.
+- **`.cmd`/`.bat` bin shims** — `launch_bin` in `cli.rs` starts them by path, and Rust's `Command` runs them through `cmd` with the quoting it expects; any regression here silently breaks every npm bin on Windows (most bins land as `.cmd` shims). Check `run-cmd-bin`.
 - **`.ps1` bin shims** — dispatched via `powershell -NoProfile -ExecutionPolicy Bypass -File <path>`. Execution policy on the VM may block this even with `-Bypass`; if so that is a papercut worth reporting.
 - **`nub run` POSIX-ism scripts** — default shell on Windows is `cmd.exe`, which does not support `FOO=1 node …` inline env syntax. Passing `--script-shell <path-to-sh>` routes the script body through that shell (e.g. a Git-for-Windows / WSL `sh.exe`); the `run-script-shell` check locates an `sh.exe` and hands it over explicitly. Under the default `cmd.exe` the POSIX-ism script fails — the degraded-but-not-crashed posture is what `run-posix-ism` checks.
 - **`nub upgrade` self-owned channel** — upgrades in place on Windows (#481) via the per-file rename dance: the running `nub.exe` is renamed aside to `nub.exe.old` (NTFS allows renaming a mapped image), the new binary renamed into place, and the `nubx.exe` copy refreshed; `.old` leftovers are GC'd at the next upgrade. The artifact is the `nub-win32-*.zip`, extracted with the System32 bsdtar. A rename failure bails all-or-nothing with the install untouched.

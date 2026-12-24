@@ -12,7 +12,7 @@ pub(super) fn dep_path_tail<'a>(dep_path: &'a str, name: &str) -> &'a str {
 }
 
 pub(super) fn peerless_dep_path(name: &str, value: &str) -> String {
-    version_to_dep_path(name, value.split('(').next().unwrap_or(value))
+    version_to_dep_path(name, remove_suffix(value))
 }
 
 /// Split a dep_path tail's peer suffix into outer-level paren segments,
@@ -28,7 +28,7 @@ pub(super) fn peerless_dep_path(name: &str, value: &str) -> String {
 /// crates can't share it without a public surface neither wants to commit
 /// to. Any change to the paren-balancing algorithm (a new peer-suffix
 /// shape, percent-encoded git URLs, …) must be applied to both copies.
-fn outer_paren_segments(s: &str) -> Vec<&str> {
+pub(super) fn outer_paren_segments(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut segments = Vec::new();
     let mut i = 0;
@@ -64,6 +64,28 @@ fn outer_paren_segments(s: &str) -> Vec<&str> {
     segments
 }
 
+/// Split a dep path as pnpm wrote it from its peer suffix, by pnpm's rule: the
+/// balanced `(…)` groups it ends in. Its head can hold parentheses too, in the
+/// name of a directory inside a git repository.
+pub(super) fn split_peer_suffix(dep_path: &str) -> (&str, &str) {
+    let mut start = dep_path.len();
+    let mut depth = 0;
+    for (i, c) in dep_path.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    start = i;
+                }
+            }
+            _ if depth == 0 => break,
+            _ => {}
+        }
+    }
+    dep_path.split_at(start)
+}
+
 /// The peer references in a dep_path's own suffix, parens stripped:
 /// `a@1.0.0(b@2.0.0(c@3.0.0))(d@4.0.0)` yields `b@2.0.0(c@3.0.0)` and
 /// `d@4.0.0`. Each one is the full key of the peer it names.
@@ -83,12 +105,12 @@ pub(super) fn peer_references(dep_path: &str) -> Vec<&str> {
 /// before the first `(` is left untouched — only the parenthesized peer
 /// references are rewritten, and nested suffixes recurse.
 ///
-/// `translate(head)` returns `Some(new_head)` to replace a *flat* peer
-/// reference, or `None` to keep it verbatim. The two boundary passes use
-/// it in opposite directions:
+/// `translate(head)` returns `Some(new_head)` to replace a peer reference's
+/// head, or `None` to keep it verbatim. The two boundary passes use it in
+/// opposite directions:
 ///
 /// * writer: hashed `request@url+<hash>` → spec `request@https://…/tar.gz/<sha>`
-///   (a `graph.packages` lookup yields the target's `local_source.specifier()`).
+///   (a `graph.packages` lookup yields the target's `local_source.pnpm_specifier()`).
 /// * reader: spec → hashed (`shared_local_dep_path` re-derives the dep_path),
 ///   keeping the in-memory graph FS-safe so a round-trip matches a fresh
 ///   resolve byte-for-byte.
@@ -111,7 +133,7 @@ pub(super) fn rewrite_peer_suffix(s: &str, translate: &impl Fn(&str) -> Option<S
     out.push_str(&s[..head_end]);
     for seg in segments {
         out.push('(');
-        out.push_str(&rewrite_peer_reference(&seg[1..seg.len() - 1], translate));
+        out.push_str(&respell_reference(&seg[1..seg.len() - 1], translate));
         out.push(')');
     }
     out
@@ -130,12 +152,13 @@ fn warn_unbalanced_peer_suffix(s: &str) {
     );
 }
 
-/// Rewrite a single peer reference (the contents between one pair of
-/// suffix parens). A flat reference (`request@url+<hash>`) is handed to
-/// `translate`; a reference that carries its own nested suffix
-/// (`request-promise@4.2.6(request@url+<hash>)`) keeps its head and
-/// recurses, so the nested git / tarball peer is still translated.
-fn rewrite_peer_reference(inner: &str, translate: &impl Fn(&str) -> Option<String>) -> String {
+/// Rewrite a key, or a single peer reference (the contents between one pair of
+/// suffix parens): its head (`request@url+<hash>`), and the peers that head
+/// carries itself (`request@url+<hash>(core@1.0.0)`).
+pub(crate) fn respell_reference(
+    inner: &str,
+    translate: &impl Fn(&str) -> Option<String>,
+) -> String {
     let Some(nested_start) = inner.find('(') else {
         return translate(inner).unwrap_or_else(|| inner.to_string());
     };
@@ -145,10 +168,11 @@ fn rewrite_peer_reference(inner: &str, translate: &impl Fn(&str) -> Option<Strin
         return inner.to_string();
     }
     let mut out = String::with_capacity(inner.len());
-    out.push_str(&inner[..nested_start]);
+    let head = &inner[..nested_start];
+    out.push_str(&translate(head).unwrap_or_else(|| head.to_string()));
     for seg in segments {
         out.push('(');
-        out.push_str(&rewrite_peer_reference(&seg[1..seg.len() - 1], translate));
+        out.push_str(&respell_reference(&seg[1..seg.len() - 1], translate));
         out.push(')');
     }
     out
@@ -163,7 +187,8 @@ pub(super) const PATCH_HASH_MARKER: &str = "(patch_hash=";
 /// identity. Aube carries the patch out of band (on
 /// `patched_dependency_hashes`, folded into the graph hash) and never
 /// puts it in a dep_path, so the reader strips it on the way in and the
-/// writer re-derives it on the way out — one owner per direction.
+/// writer re-derives it on the way out ([`with_patch_hash`],
+/// [`mark_patched_peers`]) — one owner per direction.
 pub(super) fn strip_patch_hash_suffix(value: &str) -> String {
     let mut out = value.to_string();
     while let Some(start) = out.find(PATCH_HASH_MARKER) {
@@ -172,6 +197,49 @@ pub(super) fn strip_patch_hash_suffix(value: &str) -> String {
         };
         let end = start + rel_end + 1;
         out.replace_range(start..end, "");
+    }
+    out
+}
+
+/// pnpm's `removeSuffix`: a dep path's identity ends at the first
+/// top-level `(`, whether that opens a `(patch_hash=…)` marker or a
+/// peer-suffix segment.
+pub(super) fn remove_suffix(dep_path: &str) -> &str {
+    dep_path.split('(').next().unwrap_or(dep_path)
+}
+
+/// Stamp pnpm's `(patch_hash=<hash>)` marker onto a dep-path tail or
+/// snapshots key. pnpm places the patch identity immediately after the
+/// version, before any peer-context suffix:
+/// `1.0.0(patch_hash=<sha256>)(react@19.0.0)`.
+pub(super) fn with_patch_hash(value: &str, hash: Option<&str>) -> String {
+    let Some(hash) = hash else {
+        return value.to_string();
+    };
+    let (head, suffix) = value.split_at(remove_suffix(value).len());
+    format!("{head}{PATCH_HASH_MARKER}{hash}){suffix}")
+}
+
+/// Stamp the marker onto every peer reference in `value`'s suffix that
+/// `hash_of` has a hash for, nested ones included: pnpm repeats a peer's whole
+/// dep path there, and pnpm 11 and later refuse a frozen install where a patched
+/// one lacks its hash.
+pub(super) fn mark_patched_peers<'a>(
+    value: &str,
+    hash_of: &impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let (head, suffix) = value.split_at(remove_suffix(value).len());
+    let peers = outer_paren_segments(suffix);
+    if peers.is_empty() {
+        return value.to_string();
+    }
+    let mut out = head.to_string();
+    for peer in peers {
+        let peer = &peer[1..peer.len() - 1];
+        let marked = with_patch_hash(&mark_patched_peers(peer, hash_of), hash_of(peer));
+        out.push('(');
+        out.push_str(&marked);
+        out.push(')');
     }
     out
 }
@@ -209,40 +277,6 @@ pub(super) fn parse_dep_path(dep_path: &str) -> Option<(String, String)> {
         .to_string();
 
     Some((name, version))
-}
-
-/// Return the registry alias from pnpm 11.20's registry-qualified
-/// `<alias>:<semver>` version slot. Reserved protocol prefixes retain
-/// their existing meaning and are not treated as registry aliases.
-pub(super) fn registry_name_from_qualified_version(version: &str) -> Option<&str> {
-    const RESERVED: &[&str] = &[
-        "bitbucket",
-        "catalog",
-        "custom",
-        "file",
-        "git",
-        "github",
-        "gitlab",
-        "http",
-        "https",
-        "jsr",
-        "link",
-        "npm",
-        "runtime",
-        "ssh",
-        "workspace",
-    ];
-
-    let (registry_name, qualified_version) = version.split_once(':')?;
-    let mut chars = registry_name.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        || RESERVED.contains(&registry_name)
-        || node_semver::Version::parse(qualified_version).is_err()
-    {
-        return None;
-    }
-    Some(registry_name)
 }
 
 /// Detect npm-aliased entries inside a snapshot's `dependencies` /

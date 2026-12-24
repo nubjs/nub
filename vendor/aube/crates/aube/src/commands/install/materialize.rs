@@ -4,6 +4,7 @@ use miette::{Context, IntoDiagnostic, miette};
 // Inputs for the GVS-prewarm materializer task. Built once before
 // fetch starts, moved into spawned task.
 pub(super) struct GvsPrewarmInputs {
+    /// From [`super::filter_graph_for_install`], as the link phase's is.
     pub graph: std::sync::Arc<aube_lockfile::LockfileGraph>,
     pub store: std::sync::Arc<aube_store::Store>,
     pub cwd: std::path::PathBuf,
@@ -20,17 +21,6 @@ pub(super) struct GvsPrewarmInputs {
     /// from the probe linker's built-in `<modulesDir>/.aube` fallback
     /// instead materialized a SECOND store next to the configured one.
     pub virtual_store_dir: std::path::PathBuf,
-    /// Host platform + `ignoredOptionalDependencies`, applied to the
-    /// prewarm's graph clone under BOTH layouts via
-    /// [`aube_resolver::platform::filter_graph`], so the prewarm
-    /// materializes the SAME host-only graph the link phase will. See the
-    /// filter call in [`run_gvs_prewarm_materializer`] for the two
-    /// distinct failures a graph mismatch here causes.
-    pub supported_architectures: aube_resolver::SupportedArchitectures,
-    pub ignored_optional_dependencies: std::collections::BTreeSet<String>,
-    /// The names the hidden hoist admits, under the shared store; see
-    /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
-    pub optional_peer_hoist: Option<aube_linker::NamePatterns>,
 }
 
 /// Where this install materializes package trees, decided before the
@@ -115,6 +105,7 @@ impl VirtualStorePlan {
 /// already-linked shortcut and take the verified path instead.
 pub(super) struct VirtualStorePlanInputs<'a> {
     pub cwd: &'a std::path::Path,
+    /// From [`super::filter_graph_for_install`], as the link phase's is.
     pub graph: &'a std::sync::Arc<aube_lockfile::LockfileGraph>,
     pub store: &'a aube_store::Store,
     pub link_strategy: aube_linker::LinkStrategy,
@@ -126,14 +117,6 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     /// See [`super::build_may_key_engine`] — the plan must key exactly as the
     /// link phase will, or link discards these hashes and recomputes.
     pub default_trust_enabled: bool,
-    /// Host platform + `ignoredOptionalDependencies`. The hashes are computed
-    /// over the host-filtered graph so they name the same subdirs the link
-    /// phase will — see the filter call in [`run_gvs_prewarm_materializer`].
-    pub supported_architectures: aube_resolver::SupportedArchitectures,
-    pub ignored_optional_dependencies: std::collections::BTreeSet<String>,
-    /// The names the hidden hoist admits, under the shared store; see
-    /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
-    pub optional_peer_hoist: Option<aube_linker::NamePatterns>,
 }
 
 /// Decide the virtual-store layout and, under the global virtual
@@ -164,9 +147,6 @@ pub(super) async fn plan_virtual_store(
         node_version,
         build_policy,
         default_trust_enabled,
-        supported_architectures,
-        ignored_optional_dependencies,
-        optional_peer_hoist,
     } = inputs;
 
     // Probe linker built exactly the way the prewarm and link phases
@@ -183,22 +163,7 @@ pub(super) async fn plan_virtual_store(
     let virtual_store = store.virtual_store_dir();
 
     let engine = aube_lockfile::graph_hash::engine_name(node_version.as_deref());
-    // Hash the HOST-FILTERED graph, which is what the link phase hashes.
-    // A widened graph recursively re-hashes every ancestor of a
-    // platform-specific optional, so the plan would name subdirs the link
-    // phase never writes — see `run_gvs_prewarm_materializer`.
-    let graph = {
-        let mut host_graph = (**graph).clone();
-        aube_resolver::platform::filter_graph(
-            &mut host_graph,
-            &supported_architectures,
-            &ignored_optional_dependencies,
-        );
-        if let Some(names) = &optional_peer_hoist {
-            host_graph.link_unresolved_optional_peers(&|name| names.matches(name));
-        }
-        std::sync::Arc::new(host_graph)
-    };
+    let graph = graph.clone();
     aube_util::diag::instant(
         aube_util::diag::Category::Materialize,
         "hash_compute_spawn",
@@ -269,29 +234,23 @@ pub(super) fn materialize_channel() -> MaterializeChannel {
     (tx, rx)
 }
 
-/// Spawn the GVS-prewarm consumer with the given inputs and rx.
-/// Centralizes the JoinHandle type + tokio::spawn boilerplate.
+/// Spawn the GVS-prewarm consumer of `rx`, which starts once `cleared` says that
+/// the lockfile's versions have passed their check: nothing is written into the
+/// project before that. If they don't, or while a virtual-store mode reset is
+/// pending, it only drains `rx`. The prewarm would write into the old tree the
+/// reset is about to delete (through its symlinks into the shared store, in the
+/// GVS-on → off direction). The link phase materializes serially instead and
+/// computes the graph hashes itself.
 pub(super) fn spawn_gvs_prewarm(
-    inputs: GvsPrewarmInputs,
-    rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-) -> MaterializeJoinHandle {
-    tokio::spawn(run_gvs_prewarm_materializer(inputs, rx))
-}
-
-/// [`spawn_gvs_prewarm`], or a consumer that only drains `rx` while a
-/// virtual-store mode reset is pending: the prewarm would write into the old
-/// tree the reset is about to delete (through its symlinks into the shared
-/// store, in the GVS-on → off direction). The link phase materializes
-/// serially instead and computes the graph hashes itself.
-pub(super) fn spawn_gvs_prewarm_unless_reset_pending(
     reset_pending: bool,
+    cleared: impl Future<Output = bool> + Send + 'static,
     inputs: GvsPrewarmInputs,
     mut rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
 ) -> MaterializeJoinHandle {
-    if !reset_pending {
-        return spawn_gvs_prewarm(inputs, rx);
-    }
     tokio::spawn(async move {
+        if !reset_pending && cleared.await {
+            return run_gvs_prewarm_materializer(inputs, rx).await;
+        }
         while rx.recv().await.is_some() {}
         Ok((aube_linker::LinkStats::default(), None))
     })
@@ -346,59 +305,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         use_global_virtual_store_override,
         virtual_store_plan,
         virtual_store_dir,
-        supported_architectures,
-        ignored_optional_dependencies,
-        optional_peer_hoist,
     } = inputs;
-
-    // Host-filter the prewarm's graph to exactly what the link phase will
-    // materialize, BEFORE either layout's materializer runs. The resolver
-    // widens the graph with every common platform's optional native dep so the
-    // committed lockfile stays portable; the link phase then runs
-    // `filter_graph` back to host-only. A prewarm left on the WIDENED graph
-    // diverges from link in a different way per layout, which is why the filter
-    // belongs above the split rather than in the GVS arm:
-    //
-    // - Per-project (`.aube/`): the materializer writes one
-    //   `<dep_path>/node_modules/<name>` symlink per optional edge, but only
-    //   the filtered variants are ever materialized — so every dropped variant
-    //   becomes a DANGLING link (25 of esbuild's 26 `@esbuild/*` on a cold
-    //   install). Nothing prunes them later: the link phase's existence-gated
-    //   step 1 accepts the prewarm's directory as already cached. This layout
-    //   is what a set `CI` auto-selects, so it is the shape CI ships.
-    // - GVS: any package whose subtree holds a platform-specific optional (all
-    //   of a native-touching tree — parcel, next, anything pulling
-    //   lmdb/@swc/@parcel/watcher) recursively hashes differently here than at
-    //   link, and the two phases materialize the SAME dep_path at two
-    //   byte-identical global store dirs. The existence-gated link step then
-    //   never rewires over the prewarm cohort, so one consumer resolves the
-    //   prewarm copy and another the link copy of a would-be singleton — for
-    //   parcel that is two `@parcel/core` instances, two module-scoped
-    //   serializer registries, and a `DataCloneError` at worker-farm startup.
-    //
-    // filter_graph is the hash-affecting transform between prewarm-spawn and
-    // link for a public-registry tree: the intervening lockfile-metadata
-    // mutations (pnpm-config checksums, `optional`/transitivePeerDeps stamping)
-    // don't feed the node hash. Nor does `apply_computed_integrities`: the link
-    // phase takes the plan's hashes, in which a package without a checksum goes
-    // by the URL it comes from. A graph with git or URL packages is hashed again
-    // there, checksums included, and gets a second folder for such a package.
-    // So filtering here makes the two phases agree and the link phase's reuse
-    // fast-path re-engages.
-    let graph = {
-        let mut host_graph = (*graph).clone();
-        aube_resolver::platform::filter_graph(
-            &mut host_graph,
-            &supported_architectures,
-            &ignored_optional_dependencies,
-        );
-        if virtual_store_plan.hashes().is_some()
-            && let Some(names) = &optional_peer_hoist
-        {
-            host_graph.link_unresolved_optional_peers(&|name| names.matches(name));
-        }
-        std::sync::Arc::new(host_graph)
-    };
 
     // Same builder state `plan_virtual_store` probed with, so
     // `virtual_store_plan` and this linker agree on the layout.
@@ -441,7 +348,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         if pkg.local_source.is_some() {
             continue;
         }
-        let canonical = pkg.spec_key();
+        let canonical = pkg.source_key();
         if canonical != *dep_path {
             canonical_to_contextualized
                 .entry(canonical)
@@ -449,6 +356,9 @@ pub(super) async fn run_gvs_prewarm_materializer(
                 .insert(dep_path.clone());
         }
     }
+    canonical_to_contextualized.retain(|_, dep_paths| {
+        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
+    });
 
     // Packages whose graph hash folds in a content fingerprint — every
     // globally-shareable source dep (git / remote tarball) plus all of
@@ -635,7 +545,7 @@ async fn run_aube_dir_materializer(
         if pkg.local_source.is_some() {
             continue;
         }
-        let canonical = pkg.spec_key();
+        let canonical = pkg.source_key();
         if canonical != *dep_path {
             canonical_to_contextualized
                 .entry(canonical)
@@ -643,6 +553,9 @@ async fn run_aube_dir_materializer(
                 .insert(dep_path.clone());
         }
     }
+    canonical_to_contextualized.retain(|_, dep_paths| {
+        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
+    });
 
     let linker = std::sync::Arc::new(linker);
     /*

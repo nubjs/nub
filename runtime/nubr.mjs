@@ -58,10 +58,10 @@ const SHELL = effectiveShell();
 
 const USAGE = `nubr — run TypeScript on Node
 
-  nubr <file>              run a file
-  nubr <script> [args...]  run a script from package.json
-  nubr <bin> [args...]     run an installed bin from node_modules/.bin
-  nubr [node flags] <file> run a file under Node flags (--inspect, ...)
+  nubr <file>               run a file
+  nubr <script> [args...]   run a script from package.json
+  nubr <bin> [args...]      run an installed bin from node_modules/.bin
+  nubr [node flags] <file>  run a file under Node flags (--inspect, ...)
 
   -h, --help     show this message
   -v, --version  show the version
@@ -71,7 +71,7 @@ function readManifest(dir) {
   const file = path.join(dir, "package.json");
   if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(file, "utf8"));
+    return JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }

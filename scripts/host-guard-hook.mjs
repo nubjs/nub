@@ -303,6 +303,9 @@ const PM_VALUED =
 const NPM_VALUED = new RegExp(`${PM_VALUED.source}|^-w$`);
 const RUNNERS = new Set(["npx", "pnpx", "bunx", "nubx", "nubx-dev"]);
 const MANAGERS = new Set(["npm", "pnpm", "yarn", "bun", "nub", "nub-dev"]);
+// Every command name the rules act on, for host-guard-patterns.mjs. The rest of
+// them need a path through tests/, or one of these inside another command.
+export const TOOLS = [...MANAGERS, ...RUNNERS, ...DOWNLOADERS, "cargo", "rust-build.sh", "make", "gmake"];
 // Verbs that run a package's code, so a later flag belongs to that package.
 const RUN_VERBS = new Set(["create", "dlx", "exec", "init", "innit", "x"]);
 const INSTALL_VERBS = new Set(
@@ -355,7 +358,7 @@ const downloads = (events) =>
   events.some((event) => typeof event !== "string" && DOWNLOADERS.has(name(unwrap(event.words)[0] ?? "")));
 
 // The Makefile's targets that run Nub's tests, benchmarks included.
-const TEST_TARGET = /^(bench|test|verify)(-|$)/;
+const TEST_TARGET = /^(bench|cli-reference|test|verify)(-|$)/;
 
 const PACKAGES = "installs or runs packages";
 const HARNESS = "runs a script from tests/";

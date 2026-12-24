@@ -94,27 +94,54 @@ A preload the user put in `NODE_OPTIONS`, a monitoring agent for example, rides 
 
 The persistent shim installed by `nub node shim` is the opposite: it runs the resolved Node unaugmented. Version management is its job. A globally augmenting `node` would load environment files and inject globals into every Node process on the machine.
 
-For interactive Unix children, [[crates/nub-core/src/node/spawn.rs#foreground_child]] hands the terminal to the child's process group, then sends `SIGCONT`: a child that reads before the parent runs can already be stopped by `SIGTTIN`. The PTY regression test waits for that stop before handing over the terminal, and checks both the stopped negative control and a successful read. The guard restores the parent's foreground group when the child exits.
-
 ## Process lifetime
 
 Nub stays alive as the parent of the program it runs, so the two processes have to end like one. Each platform needs its own mechanism for that.
 
-[[crates/nub-core/src/node/spawn.rs#guard_child]] covers the parent being killed outright. It is one call on every platform, so no caller can guard one and forget another.
+[[crates/nub-core/src/node/spawn.rs#spawn_tracked]] sets it up. It is one call on every platform, so no caller can cover one and forget another.
 
 | | Signals and Ctrl+C | Parent killed outright |
 |---|---|---|
-| Linux | Nub forwards them to the child's process group | `PR_SET_PDEATHSIG` on the child |
-| macOS | Nub forwards them to the child's process group | A watcher process that ends the group when a pipe closes |
+| Linux and macOS | Nub passes them on to the child's process group | A watcher process in that group, which ends it when its connection to Nub closes |
 | Windows | The console delivers them to both processes, and Nub waits | A job object that ends its processes when Nub's handle closes |
 
 The two Windows columns depend on each other. The job ends the child the moment Nub dies, so Nub must not die of a Ctrl+C the child is still handling. While a child runs, [[crates/nub-core/src/node/windows_child.rs#track]] leaves the event to the child and exits with its status. Nub then starts nothing else, so an interrupted `nub -r run` stops there.
 
-How far the job reaches depends on the child. Node already puts its own children in such a job, so killing it is enough, and a daemon it started `detached` survives as it would under plain Node. A shell takes nothing down with it, so there the job holds everything beneath the shell. On a normal exit Nub releases the job first, and a program the script left in the background keeps running.
+How far the job reaches depends on the child. Node already puts its own children in such a job, so killing it is enough, and a daemon it started `detached` survives as it would under plain Node. A shell takes nothing down with it, so there the job holds everything beneath the shell. On a normal exit Nub releases the job first, and a program the script left in the background keeps running. The Unix watcher stands down then too.
 
 A batch file is the one child Nub does not wait out. After Ctrl+C `cmd` asks whether to terminate the job and holds the terminal, so once the program it ran has gone, Nub ends `cmd` as well.
 
 The same rule holds for the wrappers in front of Nub on Windows. The `nubx.exe` stub holds `nub.exe` in a job of its own, and the npm launcher outlives Ctrl+C without passing it on, because Node's `kill` on Windows ends the target at once.
+
+### The terminal on Linux and macOS
+
+A program gets a process group of its own, so Nub can signal everything it started without touching the rest of a pipeline. The shell only knows Nub's group, so [[crates/nub-core/src/node/unix_child.rs#Job]] makes the two act as one job.
+
+- **Who has the terminal.** When Nub is the whole job, the program gets the terminal as it starts, because git, rsync and wget look for it before they show progress. When something shares Nub's group, such as `less` in `nub x | less`, a parallel `make` or a shell script, the terminal stays with that group until the program reads from it. Ctrl+C then reaches all of them, and Nub passes it on.
+- **Ctrl+Z.** When the program stops, Nub takes the terminal back and stops too. `fg` and `bg` resume Nub, which resumes the program.
+- **Keys while a program has the terminal.** The kernel sends Ctrl+C to that program's group alone. The watcher in the group tells Nub, and Nub passes the key to its other programs and to its own group. One Ctrl+C or Ctrl+Z therefore reaches every package of a `-r` run while one of them is asking a question, and the shell script that started Nub.
+
+The `node` a script runs is Nub as well, and it has nothing left to do once Node ends. It replaces itself with Node, so the script's shell and its program share a group and the terminal as they do without Nub.
+
+A program that handles Ctrl+C or SIGTERM and exits with 0 has succeeded. Its `post` script and the next package run after it, as with npm and pnpm.
+
+With no program running, between two scripts for instance, a signal acts on Nub itself. One that arrives while Nub is starting a program is passed on as soon as the program runs. [[crates/nub-core/src/node/unix_child.rs#spawn]] keeps that order, and the table at the top of its file checks every step against a key and against `kill -9`.
+
+A script that starts something with `&` ends right away, while Nub still reads the output of what it left running. The script counts as gone from then on, so Ctrl+Z works, and a signal with nothing else running ends the run within a second.
+
+If Ctrl+C killed the program, Nub dies of SIGINT too instead of exiting with 130. A shell ends its loop or script only when the command died of the signal.
+
+### The files a program gets on macOS
+
+A program gets the files Nub was started with and none of Nub's own. macOS opens a pipe first and marks it as not inherited second, so a program that another thread starts in between would keep it.
+
+Whatever reads that pipe would then wait until the program ends, and a daemon that a lifecycle script leaves running may never end. [[crates/nub-given-files/src/lib.rs#only]] marks everything else in the new process, just before it becomes the program. `nub run` and the package manager both start programs through it. Linux and Windows have no such gap.
+
+## The shell for scripts on Windows
+
+Windows has no POSIX shell, so Nub ships busybox beside its executable. `nub run` and the package manager run scripts in it, unless `script-shell` names another shell.
+
+The x64 package has two builds. `busybox-unicode.exe` keeps every character, but it needs Windows 10 1903 (build 18362) or later. Elsewhere, and where Nub can't read the version, `busybox.exe` runs, which turns a character outside the system's code page into a `?`. The arm64 package has one file, `busybox.exe`, and it is a Unicode build. [[crates/nub-cli/src/cli.rs#resolve_bundled_busybox]] picks the file for both callers.
 
 ## Turning it off
 

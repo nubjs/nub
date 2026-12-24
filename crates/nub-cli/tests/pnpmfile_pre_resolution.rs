@@ -11,12 +11,9 @@
 //! (`file:`), and the project points its registry at a dead port so an
 //! accidental fetch fails loudly instead of passing quietly.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 /// A pnpm-incumbent project whose one dependency is the local `dep/`
 /// directory, plus a pnpmfile that records the whole `preResolution`
@@ -24,7 +21,7 @@ fn nub_binary() -> PathBuf {
 fn fixture(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-preresolution-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -71,12 +68,10 @@ module.exports = {
 }
 
 fn run(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     (
@@ -215,10 +210,8 @@ fn pre_resolution_runs_on_every_install_with_pnpms_lockfile_shape() {
     );
 }
 
-/// `--frozen-lockfile` and `--no-frozen-lockfile` both withhold the
-/// parsed lockfile from the resolver, for reasons that have nothing to
-/// do with the hook. `wantedLockfile` is the file on disk, so neither
-/// flag may empty it out.
+/// `--frozen-lockfile` resolves nothing and `--no-frozen-lockfile` always
+/// resolves. `wantedLockfile` is the file on disk under both.
 #[test]
 fn frozen_modes_still_hand_the_hook_the_on_disk_lockfile() {
     for flag in ["--frozen-lockfile", "--no-frozen-lockfile"] {
@@ -440,12 +433,10 @@ fn update_with_only_a_global_pnpmfile_writes_the_checksum_its_install_expects() 
     .unwrap();
     let (stdout, stderr, code) = run(&dir, &["install", "--global-pnpmfile", "g.cjs"]);
     assert_eq!(code, 0, "seed install\nstdout: {stdout}\nstderr: {stderr}");
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["update", "--global-pnpmfile", "g.cjs"])
         .current_dir(&dir)
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .env("RUST_LOG", "debug")
         .output()
         .expect("failed to spawn nub");

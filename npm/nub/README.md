@@ -60,4 +60,4 @@ Nub runs on your installed Node, version **18.19.0 or newer**. The fast tier (sy
 
 ## License
 
-MIT — see [LICENSE](./LICENSE). Full docs at https://nubjs.com/docs.
+MIT — see [LICENSE](./LICENSE). The binary also contains [third-party material](https://github.com/nubjs/nub/blob/main/npm/nub/THIRD_PARTY_NOTICES.md) under other licenses. Full docs at https://nubjs.com/docs.

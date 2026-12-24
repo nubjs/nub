@@ -2,8 +2,7 @@
 //! links (argv0 dispatch) and as `nub pm shim`/`unshim`, asserting the ratified
 //! contract (`package-manager-shims` (no such document), 2026-06-09) end to end.
 //!
-//! Hermetic by construction: every child gets an explicit PATH / HOME /
-//! XDG_CACHE_HOME, fall-through targets are fake shell scripts that print their
+//! Hermetic by construction: fall-through targets are fake shell scripts that print their
 //! own `$0` + argv (so the exact exec'd program is asserted, not inferred), the
 //! pinned-PM run is satisfied from a pre-seeded cache (zero network), and the
 //! provisioning failure path runs against a dead-registry `.npmrc`
@@ -11,42 +10,16 @@
 
 #![cfg(unix)] // exec + shell-script fakes; the Windows half is pm_shim_windows.rs.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
-/// Unique temp dir under the system temp root (never under $HOME — the
-/// manifest walk-up must not escape into a stray ancestor package.json).
-///
-/// The name carries a per-process startup-nanos component BESIDES the PID +
-/// counter. PID + counter alone collided with STALE dirs from earlier suite
-/// runs: these dirs are never cleaned (a panicking test must leave its state
-/// inspectable), thousands accumulate in $TMPDIR across a work session, and
-/// macOS recycles PIDs (the observed leftovers already spanned a full wrap of
-/// the ~99k PID space) — so a later run with a recycled PID re-entered a stale
-/// sibling and found last run's links, failing `shim_link`'s hard_link/symlink
-/// with EEXIST. That was the intermittent full-suite flake (seen as
-/// `nub_from_the_shim_dir_defers_to_the_real_nub_on_path` failing); the nanos
-/// component makes names unique across runs, the counter within one.
+/// A new folder in the test's own temp folder (never under $HOME — the manifest
+/// walk-up must not escape into a stray ancestor package.json).
 fn tmp(tag: &str) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    static STARTED_NANOS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    let nanos = STARTED_NANOS.get_or_init(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    });
-    let dir = std::env::temp_dir().join(format!(
-        "nub-pmshim-{tag}-{}-{nanos:x}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch::dir().join(tag);
+    std::fs::create_dir(&dir).unwrap();
     dir
 }
 
@@ -55,8 +28,8 @@ fn tmp(tag: &str) -> PathBuf {
 /// (argv0 detection reads the invoked name either way).
 fn shim_link(dir: &Path, name: &str) -> PathBuf {
     let link = dir.join(name);
-    if std::fs::hard_link(nub_binary(), &link).is_err() {
-        std::os::unix::fs::symlink(nub_binary(), &link).unwrap();
+    if std::fs::hard_link(scratch::nub_binary(), &link).is_err() {
+        std::os::unix::fs::symlink(scratch::nub_binary(), &link).unwrap();
     }
     link
 }
@@ -104,49 +77,36 @@ fn holds_nub_shim(dir: &Path) -> bool {
 
 /// Replace the inherited inputs that can make Nub pick a different Node than the
 /// fixture sets up: PATH becomes [`host_path`] (a test's own `PATH` in `env` still
-/// wins), and an explicit binary, the caller's nvm installs, the caller's Nub
-/// install root and compat mode are dropped.
+/// wins), and the caller's nvm installs are dropped.
 fn strip_node_redirects(cmd: &mut Command) {
     cmd.env("PATH", host_path());
-    for key in [
-        "NODE_EXECUTABLE",
-        "NVM_DIR",
-        "NUB_INSTALL_DIR",
-        "NODE_COMPAT",
-    ] {
-        cmd.env_remove(key);
-    }
+    cmd.env_remove("NVM_DIR");
 }
 
-/// Spawn `program args…` with a fully explicit environment (PATH/HOME/cache
-/// set per test, ambient `npm_config_registry` stripped so a dev-box override
-/// can't re-route dead-registry assertions). Returns (stdout, stderr, code).
+/// `program args…` with `env` on top of the test's own environment. A `HOME` in
+/// `env` is the whole home of another user.
+fn command(program: &Path, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Command {
+    let mut cmd = scratch::command(program);
+    cmd.args(args).current_dir(cwd);
+    if let Some((_, home)) = env.iter().find(|(name, _)| *name == "HOME") {
+        cmd.envs(scratch::home_env(Path::new(home)));
+    }
+    // Unset, as in most shells, so the shims land in `~/.local/share/nub/shims`.
+    cmd.env_remove("XDG_DATA_HOME");
+    strip_node_redirects(&mut cmd);
+    cmd.envs(env.iter().copied());
+    cmd
+}
+
+/// Spawn a [`command`]. Returns (stdout, stderr, code).
 /// Signal-deaths (`code() == None`) retry once: macOS very occasionally kills
 /// a freshly-hardlinked binary on exec (signature-cache transient); a
 /// deterministic failure still fails — it dies twice.
 fn run(program: &Path, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (String, String, i32) {
     let attempt = || {
-        let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(cwd);
-        cmd.env_remove("npm_config_registry");
-        // Strip the PM-nesting markers from the inherited env so a top-level
-        // refusal/fall-through assertion is deterministic even when the suite
-        // itself was launched by a package manager (which would set these). The
-        // nested-re-entry tests set them back EXPLICITLY via `env`.
-        cmd.env_remove("npm_config_user_agent");
-        cmd.env_remove("npm_execpath");
-        // The shim dir honors XDG_DATA_HOME on a fresh install, and every test
-        // here starts from an empty HOME — so a dev box or container exporting
-        // the variable would send the shims to the XDG root and fail the
-        // `~/.local/share/nub/shims` assertions. A test that reads the launching shell's
-        // environment is not hermetic. One that WANTS the XDG path sets it back
-        // explicitly through `env` below.
-        cmd.env_remove("XDG_DATA_HOME");
-        strip_node_redirects(&mut cmd);
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        let out = cmd.output().expect("failed to spawn");
+        let out = command(program, args, cwd, env)
+            .output()
+            .expect("failed to spawn");
         (
             String::from_utf8_lossy(&out.stdout).to_string(),
             String::from_utf8_lossy(&out.stderr).to_string(),
@@ -179,13 +139,7 @@ fn run_with_timeout(
     secs: u64,
 ) -> (String, String, i32) {
     let attempt = || {
-        let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(cwd);
-        cmd.env_remove("npm_config_registry");
-        strip_node_redirects(&mut cmd);
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
+        let mut cmd = command(program, args, cwd, env);
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         let mut child = cmd.spawn().expect("failed to spawn");
@@ -683,7 +637,7 @@ fn pm_shim_and_unshim_round_trip_against_a_temp_home() {
 
     // Install: the six PM hardlinks land, the marked block is appended once.
     // `nub` itself is not shimmed (it's on PATH via ~/.nub/bin).
-    let (stdout, stderr, code) = run(&nub_binary(), &["pm", "shim"], &home, &env);
+    let (stdout, stderr, code) = run(&scratch::nub_binary(), &["pm", "shim"], &home, &env);
     assert_eq!(code, 0, "nub pm shim must succeed; stderr:\n{stderr}");
     let shims = home.join(".local/share/nub/shims");
     for name in ["npm", "npx", "pnpm", "pnpx", "yarn", "yarnpkg"] {
@@ -707,7 +661,7 @@ fn pm_shim_and_unshim_round_trip_against_a_temp_home() {
     );
 
     // Idempotent re-run: no second block, entries already current.
-    let (stdout2, _, code2) = run(&nub_binary(), &["pm", "shim"], &home, &env);
+    let (stdout2, _, code2) = run(&scratch::nub_binary(), &["pm", "shim"], &home, &env);
     assert_eq!(code2, 0);
     assert_eq!(
         std::fs::read_to_string(&zshrc).unwrap(),
@@ -720,7 +674,7 @@ fn pm_shim_and_unshim_round_trip_against_a_temp_home() {
     );
 
     // Unshim: dir gone, profile restored byte-for-byte. Idempotent.
-    let (_, stderr3, code3) = run(&nub_binary(), &["pm", "unshim"], &home, &env);
+    let (_, stderr3, code3) = run(&scratch::nub_binary(), &["pm", "unshim"], &home, &env);
     assert_eq!(code3, 0, "nub pm unshim must succeed; stderr:\n{stderr3}");
     assert!(!shims.exists(), "the shim dir must be removed");
     assert_eq!(
@@ -728,7 +682,7 @@ fn pm_shim_and_unshim_round_trip_against_a_temp_home() {
         original,
         "unshim must strip exactly the block it wrote"
     );
-    let (_, _, code4) = run(&nub_binary(), &["pm", "unshim"], &home, &env);
+    let (_, _, code4) = run(&scratch::nub_binary(), &["pm", "unshim"], &home, &env);
     assert_eq!(code4, 0, "a second unshim is a clean no-op");
 }
 
@@ -741,7 +695,7 @@ fn no_modify_path_is_remembered_until_modify_path_turns_it_back_on() {
     let env = [("HOME", home.to_str().unwrap()), ("SHELL", "/bin/zsh")];
 
     let (stdout, stderr, code) = run(
-        &nub_binary(),
+        &scratch::nub_binary(),
         &["pm", "shim", "--no-modify-path"],
         &home,
         &env,
@@ -762,12 +716,17 @@ fn no_modify_path_is_remembered_until_modify_path_turns_it_back_on() {
     );
 
     // A plain re-run, as after `nub upgrade`, keeps the choice.
-    let (_, stderr, code) = run(&nub_binary(), &["pm", "shim"], &home, &env);
+    let (_, stderr, code) = run(&scratch::nub_binary(), &["pm", "shim"], &home, &env);
     assert_eq!(code, 0, "stderr:\n{stderr}");
     assert_eq!(std::fs::read_to_string(&zshrc).unwrap(), original);
     assert!(!home.join(".zshenv").exists());
 
-    let (_, stderr, code) = run(&nub_binary(), &["pm", "shim", "--modify-path"], &home, &env);
+    let (_, stderr, code) = run(
+        &scratch::nub_binary(),
+        &["pm", "shim", "--modify-path"],
+        &home,
+        &env,
+    );
     assert_eq!(code, 0, "stderr:\n{stderr}");
     assert!(
         std::fs::read_to_string(&zshrc)
@@ -777,7 +736,7 @@ fn no_modify_path_is_remembered_until_modify_path_turns_it_back_on() {
     );
 
     let (_, stderr, code) = run(
-        &nub_binary(),
+        &scratch::nub_binary(),
         &["node", "shim", "--no-modify-path"],
         &home,
         &env,
@@ -864,7 +823,7 @@ fn shims_with_routing(home: &Path, route: bool) -> PathBuf {
     } else {
         &["pm", "shim"]
     };
-    let (stdout, stderr, code) = run(&nub_binary(), args, home, &env);
+    let (stdout, stderr, code) = run(&scratch::nub_binary(), args, home, &env);
     assert_eq!(code, 0, "nub pm shim must succeed; stderr:\n{stderr}");
     assert_eq!(
         stdout.contains("run on nub's engine"),
@@ -1080,7 +1039,7 @@ fn npm_ci_reaches_the_real_npm_unless_routing_is_opted_in() {
 
     let home_env: Vec<(&str, &str)> = vec![("HOME", home.to_str().unwrap()), ("SHELL", "/bin/zsh")];
     let (_, _, code) = run(
-        &nub_binary(),
+        &scratch::nub_binary(),
         &["pm", "shim", "--route-installs"],
         &home,
         &home_env,
@@ -1091,7 +1050,7 @@ fn npm_ci_reaches_the_real_npm_unless_routing_is_opted_in() {
         "the marker lands in the shim dir"
     );
     let (_, _, code) = run(
-        &nub_binary(),
+        &scratch::nub_binary(),
         &["pm", "shim", "--no-route-installs"],
         &home,
         &home_env,
@@ -1265,8 +1224,8 @@ fn shim_nub_never_defers_to_a_foreign_nub_lower_on_path() {
 
     // The official binary the shims track: a real nub hardlink in ~/.nub/bin.
     let official = bin.join("nub");
-    std::fs::hard_link(nub_binary(), &official)
-        .or_else(|_| std::os::unix::fs::symlink(nub_binary(), &official))
+    std::fs::hard_link(scratch::nub_binary(), &official)
+        .or_else(|_| std::os::unix::fs::symlink(scratch::nub_binary(), &official))
         .unwrap();
     // The shim hardlink shares the official inode (post-relink steady state):
     // link it FROM the official so they're the same file.
@@ -1375,11 +1334,12 @@ fn run_bare(
     let mut entries = vec![shim_dir.to_path_buf()];
     entries.extend(rest_of_path.iter().map(|p| p.to_path_buf()));
     let path = std::env::join_paths(entries).unwrap();
-    let mut cmd = Command::new(name); // bare name → PATH lookup
+    let mut cmd = scratch::command(name); // bare name → PATH lookup
     cmd.args(args).current_dir(cwd);
     cmd.env_clear();
+    cmd.envs(scratch::user_env());
+    cmd.envs(scratch::home_env(home));
     cmd.env("PATH", &path);
-    cmd.env("HOME", home);
     let out = cmd.output().expect("PATH-resolved spawn failed");
     (
         String::from_utf8_lossy(&out.stdout).to_string(),
@@ -1405,7 +1365,7 @@ fn installed_shims_intercept_a_bare_pm_via_path_and_never_mint_a_competing_lockf
     let home = tmp("bare-path");
     // Real install: produces the shim dir with the 7 hardlinks + a PATH block.
     let (_, stderr, code) = run(
-        &nub_binary(),
+        &scratch::nub_binary(),
         &["pm", "shim"],
         &home,
         &[("HOME", home.to_str().unwrap()), ("SHELL", "/bin/sh")],

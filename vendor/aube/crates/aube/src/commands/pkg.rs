@@ -23,20 +23,17 @@ use super::property_path;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PkgArgs {
-    /// Subcommand: `get`, `set`, `delete`, or `fix`.
+    /// Operation to run: `get`, `set`, `delete`, or `fix`.
     pub subcommand: String,
 
-    /// Arguments for the subcommand: keys for `get`/`delete`, `key=value`
-    /// pairs for `set`, none for `fix`.
+    /// Fields to read or delete, or `key=value` pairs to set.
     pub args: Vec<String>,
 
-    /// For `set`, parse each value as JSON. For `get` of a single key,
-    /// return its JSON-encoded form instead of the raw string.
+    /// Parse `set` values as JSON, and print `get` values as JSON.
     #[usage(long)]
     pub json: bool,
 
-    /// Operate on the package.json in this directory (default: the
-    /// nearest project root, or the cwd).
+    /// Run as if started in this directory.
     #[usage(short = 'C', long, value_name = "DIR")]
     pub dir: Option<std::path::PathBuf>,
 }
@@ -62,10 +59,8 @@ pub async fn run(args: PkgArgs) -> miette::Result<()> {
 }
 
 fn read_value(manifest_path: &std::path::Path) -> miette::Result<Value> {
-    let content = std::fs::read_to_string(manifest_path)
-        .map_err(|e| miette!("failed to read {}: {e}", manifest_path.display()))?;
-    serde_json::from_str(&content)
-        .map_err(|e| miette!("failed to parse {}: {e}", manifest_path.display()))
+    aube_util::package_json::load(manifest_path)
+        .map_err(|e| miette!("failed to read {}: {e}", manifest_path.display()))
 }
 
 fn pkg_get(manifest_path: &std::path::Path, keys: &[String], json: bool) -> miette::Result<()> {

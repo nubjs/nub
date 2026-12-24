@@ -1,8 +1,10 @@
-use std::process::{Command, Output};
+mod scratch;
+
+use std::process::Output;
 
 fn docs(args: &[&str]) -> Output {
-    let dir = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_nub"))
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
+    scratch::nub()
         .args(["agent", "docs"])
         .args(args)
         .current_dir(dir.path())
@@ -61,7 +63,7 @@ fn explicit_pages_still_print_markdown_and_accept_link_targets() {
 #[test]
 fn help_and_invalid_arguments_keep_their_exit_statuses() {
     for flag in ["--help", "-h"] {
-        assert!(stdout(&[flag]).contains("Usage: nub agent <command>"));
+        assert!(stdout(&[flag]).contains("Usage: nub agent docs"));
     }
     for args in [vec!["--page"], vec!["--page", "/missing"], vec!["--bogus"]] {
         let output = docs(&args);

@@ -6,27 +6,24 @@ use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ListArgs {
-    /// Also list settings that have no value set.
+    /// Also list settings that have no value.
     ///
-    /// Renders one row per setting in `settings.toml`, with the
-    /// default and description shown for unset entries.
-    ///
-    /// Not valid with `--local` or `--global`, since a single-file view cannot
-    /// distinguish "not set anywhere" from "set in the other file".
+    /// Each row shows the setting's default and description. Not valid with
+    /// `--local` or `--global`.
     #[usage(long)]
     pub all: bool,
 
-    /// List only the user configuration.
+    /// List only your user settings.
     #[usage(short = 'g', long, conflicts("--local", "--all"))]
     pub global: bool,
 
-    /// Emit all entries as a JSON object keyed by setting name.
+    /// Print JSON.
     ///
     /// Matches `pnpm config list --json`. Honors the selected scope.
     #[usage(long)]
     pub json: bool,
 
-    /// List only the project configuration.
+    /// List only the project's settings.
     #[usage(long, conflicts("--global", "--all"))]
     pub local: bool,
 }
@@ -56,7 +53,7 @@ impl ListArgs {
     }
 }
 
-pub fn run(args: ListArgs) -> miette::Result<()> {
+pub fn run(args: ListArgs, host: super::HostSettings) -> miette::Result<()> {
     let location = args.effective_location();
     if args.all && !matches!(location, ListLocation::Merged) {
         return Err(miette!("--all cannot be combined with --local or --global"));
@@ -90,6 +87,18 @@ pub fn run(args: ListArgs) -> miette::Result<()> {
         }
     }
 
+    if matches!(location, ListLocation::Merged) {
+        for key in &host.decided {
+            seen.remove(&canonical_list_key(key));
+        }
+    }
+    if !matches!(location, ListLocation::Project) {
+        seen.extend(host.user);
+    }
+    if !matches!(location, ListLocation::User) {
+        seen.extend(host.project);
+    }
+
     let mut defaults: std::collections::HashSet<String> = std::collections::HashSet::new();
     if args.all {
         for meta in settings_meta::all() {
@@ -97,13 +106,17 @@ pub fn run(args: ListArgs) -> miette::Result<()> {
             let Some(primary) = literals.first().cloned() else {
                 continue;
             };
-            if !literals.iter().any(|k| seen.contains_key(k)) {
+            let decided = host.decided.iter().any(|key| key == meta.name);
+            if !decided && !literals.iter().any(|k| seen.contains_key(k)) {
                 seen.insert(primary.clone(), meta.rendered_default().into_owned());
                 defaults.insert(primary);
             }
         }
     }
 
+    for (key, value) in &mut seen {
+        *value = super::printed(key, value).into_owned();
+    }
     if args.json {
         let obj: serde_json::Map<String, serde_json::Value> = seen
             .into_iter()

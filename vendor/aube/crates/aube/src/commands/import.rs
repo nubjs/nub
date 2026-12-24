@@ -1,8 +1,8 @@
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ImportArgs {
-    /// Overwrite an existing aube-lock.yaml
+    /// Overwrite an existing lockfile.
     #[usage(long)]
     pub force: bool,
     /// Skip lifecycle scripts when the follow-up install runs.
@@ -18,14 +18,14 @@ pub struct ImportArgs {
         default_missing = "true"
     )]
     pub ignore_scripts: Option<bool>,
-    /// Write only the converted lockfile and skip linking
-    /// `node_modules` afterwards.
+    /// Write only the converted lockfile and skip linking `node_modules`
+    /// afterwards.
     ///
     /// `aube import` already exits without touching `node_modules`
     /// today, so this flag is a no-op kept for compatibility — CI
     /// scripts that pass `--lockfile-only` keep working without
     /// complaint.
-    #[usage(long)]
+    #[usage(long, hide)]
     pub lockfile_only: bool,
 }
 
@@ -76,12 +76,11 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
     // install treats aube-lock.yaml as an already peer-resolved incumbent, so a
     // suffix-less source (npm / bun) has to be contextualized here or the
     // written lockfile is missing peer edges nothing downstream restores (#453).
-    let graph = aube_resolver::peer_pass_for_import(graph, kind, &cwd, false)
-        .map_err(|e| miette!("peer-context pass failed: {e}"))?;
+    let graph = aube_resolver::peer_pass_for_import(graph, kind, &cwd, false);
 
     let pkg_count = graph.packages.len();
     aube_lockfile::write_lockfile(&cwd, &graph, &manifest)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err_with(|| format!("failed to write {aube_lock_name}"))?;
 
     eprintln!(

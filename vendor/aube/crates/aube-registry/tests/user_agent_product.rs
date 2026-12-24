@@ -7,6 +7,7 @@
 //! not leak into the unit tests that exercise the default `aube/<version>`
 //! identity.
 
+use aube_registry::RegistryPackage;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
 use aube_util::Embedder;
@@ -73,7 +74,7 @@ async fn registered_identity_leads_the_registry_user_agent_header() {
         ..Default::default()
     });
     client
-        .fetch_packument_json_fresh("demo")
+        .fetch_packument_json_fresh(&RegistryPackage::configured("demo"))
         .await
         .expect("mock packument fetch should succeed");
 

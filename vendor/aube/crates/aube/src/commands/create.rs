@@ -13,12 +13,11 @@ use super::dlx::{self, DlxArgs};
 // `params` and the handler intercepts a leading `--help` / `-h` before
 // doing any name mapping.
 pub struct CreateArgs {
-    /// Template package name followed by any args to pass through to
-    /// the scaffold binary.
+    /// Template to use, then its arguments; `vite` runs `create-vite`.
     ///
     /// The first positional is the template; the rest are forwarded
     /// verbatim to `create-<template>`.
-    #[usage(arg, double_dash = "automatic")]
+    #[usage(arg, name = "TEMPLATE", double_dash = "automatic")]
     pub params: Vec<String>,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,

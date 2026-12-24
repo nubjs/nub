@@ -15,7 +15,12 @@
 //! `tracing`. Stable tie-breaking: equal semver keeps the base file
 //! value (or the first branch file in sorted-filename order).
 
-use crate::{DirectDep, LockfileGraph, pnpm};
+use crate::io::parse_one;
+use crate::{
+    DirectDep, Error, LockfileGraph, LockfileKind, ParseOptions, lockfile_to_read, pnpm,
+    read_lockfile,
+};
+use aube_util::named_registry::plain_version;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -52,7 +57,7 @@ pub fn merge_branch_lockfiles(
 
     let base_path = project_dir.join(aube_util::embedder().lockfile_basename);
     let mut merged = if base_path.exists() {
-        pnpm::parse(&base_path)?
+        or_empty(pnpm::parse(&base_path))?
     } else {
         LockfileGraph::default()
     };
@@ -62,7 +67,7 @@ pub fn merge_branch_lockfiles(
     // merge and leaves every file in place.
     let mut parsed: Vec<(PathBuf, LockfileGraph)> = Vec::with_capacity(branch_paths.len());
     for path in &branch_paths {
-        let graph = pnpm::parse(path)?;
+        let graph = or_empty(pnpm::parse(path))?;
         parsed.push((path.clone(), graph));
     }
 
@@ -98,6 +103,59 @@ pub fn merge_branch_lockfiles(
     }
 
     Ok(report)
+}
+
+/// The two sides of a lockfile Git left with conflict markers, merged as
+/// branch lockfiles are, so an install keeps the versions either side locked.
+/// `None` when the file has no such markers, and an error when a side of it
+/// doesn't parse.
+pub fn merge_conflicted_lockfile(
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+    options: ParseOptions,
+) -> Option<Result<(LockfileGraph, LockfileKind), Error>> {
+    let (path, kind) = lockfile_to_read(project_dir)?;
+    let [ours, theirs] = conflict_sides(&read_lockfile(&path).ok()?)?;
+    let parse = |side| or_empty(parse_one(&path, side, kind, manifest, options));
+    Some(parse(ours).and_then(|mut merged| {
+        merge_into(&mut merged, parse(theirs)?, &mut MergeReport::default());
+        Ok((merged, kind))
+    }))
+}
+
+/// A file with nothing about the project in it adds nothing to a merge.
+fn or_empty(parsed: Result<LockfileGraph, Error>) -> Result<LockfileGraph, Error> {
+    match parsed {
+        Err(Error::NotFound(_)) => Ok(LockfileGraph::default()),
+        parsed => parsed,
+    }
+}
+
+/// Our text and theirs, from a file with Git conflict markers. What the diff3
+/// styles put between `|||||||` and `=======`, the common ancestor, is in
+/// neither.
+fn conflict_sides(content: &str) -> Option<[String; 2]> {
+    let mut sides = [String::new(), String::new()];
+    let mut in_sides = [true, true];
+    let mut conflicted = false;
+    for line in content.split_inclusive('\n') {
+        in_sides = match line.get(..7) {
+            Some("<<<<<<<") => {
+                conflicted = true;
+                [true, false]
+            }
+            Some("|||||||") if conflicted => [false, false],
+            Some("=======") if conflicted => [false, true],
+            Some(">>>>>>>") if conflicted => [true, true],
+            _ => {
+                for (side, _) in sides.iter_mut().zip(in_sides).filter(|(_, on)| *on) {
+                    side.push_str(line);
+                }
+                continue;
+            }
+        };
+    }
+    conflicted.then_some(sides)
 }
 
 /// Return whether the current git branch (if any) matches the
@@ -459,6 +517,7 @@ fn existing_version_from_dep_path(dep: &DirectDep) -> &str {
     };
     // Strip peer suffix first (everything from the first `(`), then
     // the hashed marker if present.
+    let after_at = plain_version(after_at);
     let without_peer = after_at.split_once('(').map(|(v, _)| v).unwrap_or(after_at);
     without_peer
         .split_once('_')
@@ -517,6 +576,31 @@ mod tests {
     #[test]
     fn branch_matches_patterns_empty_is_false() {
         assert!(!branch_matches_patterns("main", &[]));
+    }
+
+    #[test]
+    fn conflict_sides_are_each_side_with_what_both_share() {
+        let merge = "a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\nz\n";
+        let diff3 = merge.replace("=======", "||||||| base\nancestor\n=======");
+        for content in [merge.to_string(), diff3, merge.replace('\n', "\r\n")] {
+            let [ours, theirs] = conflict_sides(&content).unwrap();
+            assert_eq!(ours.lines().collect::<Vec<_>>(), ["a", "ours", "z"]);
+            assert_eq!(theirs.lines().collect::<Vec<_>>(), ["a", "theirs", "z"]);
+        }
+        assert!(conflict_sides("a\n=======\nb\n").is_none());
+    }
+
+    #[test]
+    fn a_side_with_nothing_about_the_project_leaves_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = "---\nimporters:\n\n  .:\n    configDependencies: {}\n\n---\n";
+        let project = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  a: {}\n";
+        let conflict = format!("{env}<<<<<<< HEAD\n=======\n{project}>>>>>>> theirs\n");
+        std::fs::write(dir.path().join("pnpm-lock.yaml"), conflict).unwrap();
+        let manifest = aube_manifest::PackageJson::default();
+        let merged = merge_conflicted_lockfile(dir.path(), &manifest, ParseOptions::default());
+        let (graph, _) = merged.unwrap().unwrap();
+        assert!(graph.importers.contains_key("a"), "{:?}", graph.importers);
     }
 
     #[test]

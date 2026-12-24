@@ -31,23 +31,17 @@
 //! A runtime failure (no lockfile, bin-not-found → exit 127) is NOT a parse
 //! reject and does not fail a row; only the clap reject markers do.
 //!
-//! KNOWN-STILL-BROKEN rows (forms pnpm documents but nub rejects today) live in
-//! `#[ignore]`d tests below, each naming its follow-up, so the gap is
-//! documented-not-silently-missing.
+//! A form pnpm documents but nub rejects goes in an `#[ignore]`d test that names
+//! its follow-up, so the gap is documented-not-silently-missing.
 
-use std::path::PathBuf;
-use std::process::Command;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+mod scratch;
 
 /// Spawn `nub <args> --help` in an isolated, network-free-ish env and return
 /// whether clap REJECTED the grammar (its `unexpected argument` /
 /// `unrecognized` markers). A non-reject (parse OK → help printed, or a runtime
 /// error past the parser) returns `false`.
 fn clap_rejected(args: &[&str]) -> (bool, String) {
-    let tmp = std::env::temp_dir().join(format!(
+    let tmp = scratch::dir().join(format!(
         "nub-grammar-{}-{}",
         std::process::id(),
         args.join("_").replace(['/', ' ', '='], "-")
@@ -60,15 +54,10 @@ fn clap_rejected(args: &[&str]) -> (bool, String) {
         r#"{"name":"t","version":"1.0.0"}"#,
     );
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .arg("--help")
         .current_dir(&tmp)
-        // Isolate cache/home so no real global/cache state is touched.
-        .env("HOME", &tmp)
-        .env("XDG_CACHE_HOME", tmp.join("cache"))
-        .env("XDG_DATA_HOME", tmp.join("data"))
-        .env("PNPM_HOME", tmp.join("pnpm"))
         .output()
         .expect("spawn nub");
     let combined = format!(
@@ -208,14 +197,8 @@ fn install_family_grammar_accepts_documented_forms() {
                 &["install", "express", "--no-save-types"],
                 "pnpm --no-save-types",
             ),
-            (
-                &["install", "express", "-p"],
-                "pnpm -p / --save-prod (add default)",
-            ),
-            (
-                &["install", "express", "--save-prod"],
-                "pnpm --save-prod (add default)",
-            ),
+            (&["install", "express", "-p"], "pnpm -p / --save-prod"),
+            (&["install", "express", "--save-prod"], "pnpm --save-prod"),
             (
                 &["install", "express", "-P"],
                 "pnpm -P on an add (save to deps, default)",
@@ -271,7 +254,7 @@ fn leading_global_flags_before_info_verb_reach_engine() {
     // on the crash markers that path emits. Engine dispatch (even when it then
     // bails on a missing lockfile) never emits these.
     fn fell_through_to_file_runner(args: &[&str]) -> (bool, String) {
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = scratch::dir().join(format!(
             "nub-route-{}-{}",
             std::process::id(),
             args.join("_").replace(['/', ' ', '='], "-")
@@ -287,13 +270,9 @@ fn leading_global_flags_before_info_verb_reach_engine() {
             r#"{"name":"a","version":"1.0.0"}"#,
         );
 
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(&tmp)
-            .env("HOME", &tmp)
-            .env("XDG_CACHE_HOME", tmp.join("cache"))
-            .env("XDG_DATA_HOME", tmp.join("data"))
-            .env("PNPM_HOME", tmp.join("pnpm"))
             .output()
             .expect("spawn nub");
         let combined = format!(
@@ -369,11 +348,10 @@ fn an_option_the_command_lacks_is_refused_by_name() {
         &["agent", "docs"],
         &["global", "config", "list"],
     ] {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .arg("--bogus")
             .args(command)
-            .current_dir(std::env::temp_dir())
-            .env("HOME", std::env::temp_dir())
+            .current_dir(scratch::dir())
             .output()
             .expect("spawn nub");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -436,6 +414,8 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "-O"], "pnpm -O / --save-optional"),
             (&["add", "foo", "--save-optional"], "pnpm --save-optional"),
             (&["add", "foo", "--save-peer"], "pnpm --save-peer"),
+            (&["add", "foo", "-P"], "pnpm -P / --save-prod"),
+            (&["add", "foo", "--save-prod"], "pnpm --save-prod"),
             (&["add", "foo", "--save-types"], "pnpm --save-types"),
             (&["add", "foo", "--no-save-types"], "pnpm --no-save-types"),
             (&["add", "foo", "--no-save"], "pnpm --no-save"),
@@ -460,6 +440,11 @@ fn engine_add_grammar_accepts_documented_forms() {
             (
                 &["add", "foo", "--ignore-pnpmfile"],
                 "pnpm add --ignore-pnpmfile",
+            ),
+            (&["add", "foo", "--offline"], "pnpm add --offline"),
+            (
+                &["add", "foo", "--prefer-offline"],
+                "pnpm add --prefer-offline",
             ),
             // Output-verbosity flags (#179), forwarded via EngineGlobals.
             (&["add", "foo", "--silent"], "pnpm --silent"),
@@ -489,6 +474,11 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["remove", "foo", "-g"], "pnpm remove -g"),
             (&["remove", "foo", "-D"], "remove from devDependencies"),
             (&["remove", "foo", "-r"], "pnpm -r remove"),
+            (&["remove", "foo", "--offline"], "pnpm 12 remove --offline"),
+            (
+                &["remove", "foo", "--prefer-offline"],
+                "pnpm 12 remove --prefer-offline",
+            ),
             // update + its aliases / flags.
             (&["update", "foo"], "pnpm update <pkg>"),
             (&["up", "foo"], "pnpm up (alias)"),
@@ -498,6 +488,11 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["update", "-L"], "pnpm -L / --latest"),
             (&["update", "-i"], "pnpm -i (interactive)"),
             (&["update", "-r"], "pnpm -r update"),
+            (&["update", "--offline"], "pnpm update --offline"),
+            (
+                &["update", "--prefer-offline"],
+                "pnpm update --prefer-offline",
+            ),
         ],
     );
 }
@@ -509,6 +504,11 @@ fn engine_misc_verbs_grammar_accepts_documented_forms() {
         &[
             (&["dedupe"], "pnpm dedupe"),
             (&["dedupe", "-r"], "pnpm -r dedupe"),
+            (&["dedupe", "--offline"], "pnpm dedupe --offline"),
+            (
+                &["dedupe", "--prefer-offline"],
+                "pnpm dedupe --prefer-offline",
+            ),
             (&["link", "foo"], "pnpm link <dir>"),
             (&["unlink", "foo"], "pnpm unlink"),
             (&["why", "foo"], "pnpm why <pkg>"),
@@ -549,35 +549,6 @@ fn exec_dlx_grammar_accepts_documented_forms() {
             (
                 &["x", "-p", "cowsay", "cowsay"],
                 "nub x -p (dlx alias, --package short)",
-            ),
-        ],
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// KNOWN-STILL-BROKEN — forms pnpm documents that nub rejects today. Kept
-// (ignored) so the gap is visible, not silently missing. When the named
-// fork-side follow-up lands, drop the `#[ignore]` and the row joins the passing
-// table.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// E (fork-side, `nubjs/aube`): aube's `AddArgs` lacks `-p`/`--save-prod`,
-/// `--offline`, `--prefer-offline` — all DOCUMENTED by `pnpm add --help`. The
-/// fix adds the flags to aube's `AddArgs` (default-preserving) via the nub-fork
-/// workflow, then this test un-ignores. The install→add routing already DROPS a
-/// translated `-p`/`-P`/`--save-prod` (save-to-deps is the add default), so the
-/// gap is only on the bare engine `add` verb, not on `install <pkg> --save-prod`.
-#[test]
-#[ignore = "E: aube AddArgs missing --save-prod/--offline/--prefer-offline (fork-side, nubjs/aube)"]
-fn engine_add_pnpm_only_flags_blocked_on_fork() {
-    assert_all_accepted(
-        "add (fork-blocked)",
-        &[
-            (&["add", "foo", "--save-prod"], "pnpm add -p / --save-prod"),
-            (&["add", "foo", "--offline"], "pnpm add --offline"),
-            (
-                &["add", "foo", "--prefer-offline"],
-                "pnpm add --prefer-offline",
             ),
         ],
     );

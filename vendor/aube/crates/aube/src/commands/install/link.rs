@@ -95,6 +95,7 @@ pub(super) struct LinkPhaseOutput {
     pub(super) current_subtree_hashes: Option<BTreeMap<String, String>>,
     pub(super) patch_hashes: BTreeMap<String, String>,
     pub(super) managed_bin_links: ManagedBinLinks,
+    pub(super) injected_copies: inject::Copies,
 }
 
 /// Hoisted placements that can be left as they are rather than wiped and
@@ -148,6 +149,52 @@ fn reusable_hoisted_placements(
         graph.packages.len()
     );
     aube_linker::ReusableHoisted::new(unchanged, &placements)
+}
+
+/// What an install does with entries of `node_modules` it doesn't place. pnpm
+/// takes out what its last install put there and leaves the rest, such as a
+/// fixture the project has committed. npm and Yarn clear everything, and so does
+/// Bun at times.
+fn unlisted_entries(cwd: &std::path::Path, modules_dir_name: &str) -> aube_linker::Unlisted {
+    let ctx = aube_util::engine_context();
+    if !ctx.read_branded_pnpm_config && !ctx.read_manifest_root_config {
+        return aube_linker::Unlisted::Sweep;
+    }
+    /// What pnpm records about the tree it made.
+    #[derive(Default, serde::Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct ModulesRecord {
+        node_linker: Option<String>,
+        hoisted_locations: Option<std::collections::BTreeMap<String, Vec<std::path::PathBuf>>>,
+    }
+    let modules = cwd.join(modules_dir_name);
+    let pnpm: ModulesRecord = std::fs::read_to_string(modules.join(".modules.yaml"))
+        .ok()
+        .and_then(|text| yaml_serde::from_str(&text).ok())
+        .unwrap_or_default();
+    let placements = crate::state::read_hoisted_placements(cwd, modules_dir_name);
+    // Where a package that another tool hoisted, or Nub before it recorded
+    // where, looks like a directory of the project's own.
+    let hoisted_by_another = [".package-lock.json", ".yarn-integrity", ".yarn-state.yml"]
+        .iter()
+        .any(|record| modules.join(record).exists());
+    let hoisted = pnpm.node_linker.as_deref() == Some("hoisted")
+        || matches!(
+            crate::state::read_state_layout_linker(cwd),
+            Some(crate::state::InstallLayoutMode::Hoisted)
+        );
+    let unrecorded = hoisted && placements.is_none() && pnpm.hoisted_locations.is_none();
+    if hoisted_by_another || unrecorded {
+        return aube_linker::Unlisted::Sweep;
+    }
+    let by_nub = placements.iter().flat_map(|placements| placements.iter());
+    let by_pnpm = pnpm.hoisted_locations.iter().flatten();
+    let placed = by_nub
+        .map(|(_, dir)| dir.to_path_buf())
+        .chain(by_pnpm.flat_map(|(_, dirs)| dirs.iter().map(|dir| cwd.join(dir))))
+        .map(|dir| aube_util::path::normalize_lexical(&dir))
+        .collect();
+    aube_linker::Unlisted::KeepOwn { placed }
 }
 
 pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
@@ -251,7 +298,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             cwd,
             graph_for_link.packages.values(),
         ))
-        .with_disk_materialize(&dm_plan.names);
+        .with_disk_materialize(&dm_plan.names)
+        .with_unlisted(unlisted_entries(cwd, modules_dir_name));
     if shared_store {
         linker = linker
             .with_project_local_dep_paths(gvs::legacy_vite_project_local_closure(graph_for_link));
@@ -373,17 +421,12 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
                 aube_store::index_content_fingerprint(index),
             );
         }
-        // Reuse the prewarm task's `compute_graph_hashes` output when
-        // the link-phase graph matches what the prewarm hashed. The
-        // prewarm host-filters its graph clone with the SAME
-        // `filter_graph` inputs this branch applied (see
-        // `run_gvs_prewarm_materializer` / `prewarm_host_filter_inputs`),
-        // so absent a dep-selection or workspace filter `graph_for_link`
-        // == the prewarm's graph by node count + key set and the cached
-        // hashes are byte-identical to a fresh compute. Falling through
-        // to a fresh compute keeps the contract simple whenever the
-        // graphs diverge (e.g. a dep/workspace filter narrowed this
-        // branch's graph but not the prewarm's).
+        // Reuse the prewarm task's `compute_graph_hashes` output: it hashed
+        // the graph that `filter_graph_for_install` gives this phase too.
+        // What changes a package in between doesn't feed its hash: the
+        // lockfile's metadata does nowhere, and a package without a checksum
+        // goes by the URL it comes from, whatever `apply_computed_integrities`
+        // has added since.
         //
         // The prewarm runs concurrently with fetch and so can't see the
         // not-yet-imported source-dep trees; when any globally-shared
@@ -495,7 +538,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             {
                 tracing::debug!("failed to clean up GVS project registration: {cleanup_error}");
             }
-            return Err(error).into_diagnostic().wrap_err(context);
+            return Err(miette::Report::new(error)).wrap_err(context);
         }
     };
     if linker.uses_global_virtual_store() {
@@ -546,12 +589,13 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // separately so the `phase:link` metric isn't polluted with copy
     // work. Skipped under `virtualStoreOnly` — the workspace member
     // trees that `apply_injected` writes into don't exist.
+    let mut injected_copies = inject::Copies::new();
     if has_workspace
         && matches!(node_linker, aube_linker::NodeLinker::Isolated)
         && !virtual_store_only
     {
         let inject_start = std::time::Instant::now();
-        let injected_count = inject::apply_injected(
+        injected_copies = inject::apply_injected(
             cwd,
             modules_dir_name,
             aube_dir,
@@ -559,11 +603,13 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             graph_for_link,
             manifests,
             ws_dirs,
+            None,
         )?;
-        if injected_count > 0 {
+        if !injected_copies.is_empty() {
             tracing::debug!(
-                "phase:inject {:.1?} ({injected_count} workspace deps injected)",
-                inject_start.elapsed()
+                "phase:inject {:.1?} ({} workspace deps injected)",
+                inject_start.elapsed(),
+                injected_copies.len()
             );
         }
         phase_timings.record("inject", inject_start.elapsed());
@@ -606,5 +652,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         current_subtree_hashes,
         patch_hashes,
         managed_bin_links,
+        injected_copies,
     })
 }

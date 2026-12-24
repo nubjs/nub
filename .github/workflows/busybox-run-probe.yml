@@ -65,7 +65,9 @@ jobs:
         run: cargo build -p nub-cli
       - name: Stage busybox next to nub.exe (production sidecar layout)
         shell: bash
-        run: cp vendor/busybox-w32/busybox64.exe target/debug/busybox.exe
+        run: |
+          cp vendor/busybox-w32/busybox64.exe target/debug/busybox.exe
+          cp vendor/busybox-w32/busybox64u.exe target/debug/busybox-unicode.exe
       - name: Probe integrated `nub run` through busybox
         shell: bash
         run: node tests/busybox-run-probe/run-probe.mjs target/debug/nub.exe "$RUNNER_TEMP/bbrp"

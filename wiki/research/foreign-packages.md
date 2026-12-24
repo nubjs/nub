@@ -1,0 +1,42 @@
+# What happens to a package made for another machine
+
+A package says in `os`, `cpu` and `libc` where it runs. Every package manager leaves out an optional dependency whose `os` or `cpu` doesn't fit. For a required one their answers differ.
+
+Measured on Linux with small packages for AIX, for ARM, for musl and for "not Linux", on npm 11.21, pnpm 12.30, Bun 1.3.14 and 1.5.0, and Yarn 1.22, 3.8, 4.0 and 4.19: as a dependency of the project, of a workspace member, below another package, and as a peer the project requires; fresh, from a frozen lockfile, and after another package is added.
+
+## A required package
+
+Nothing here depends on the section it is in. A peer counts as soon as the package manager installs it, which Yarn doesn't do.
+
+| Package manager | A required package for another `os` or `cpu` | For another `libc` |
+| --- | --- | --- |
+| npm | Refuses the install (`EBADPLATFORM`) | The same |
+| pnpm | Installs it like any other | The same |
+| Yarn 1 | Refuses the install | Installs it, as it doesn't know the field |
+| Yarn 2 and later, in `node_modules` | Leaves it out | The same |
+| Yarn 4 with `nodeLinker: pnpm` | Installs it, and skips its build | The same |
+| Bun | Leaves it out | Installs it |
+
+What only a package that is left out needs goes with it, and so do its commands. The install succeeds, and the lockfile records the package like any other, for the machines where it runs.
+
+Yarn 2 and later go by the `conditions` in their lockfile, which a folder, an archive, a tarball address and a portal have as well. A link has none and is always there.
+
+Bun goes by `libc` for optional dependencies alone, and only from 1.5.0's lockfiles, as 1.3.14 doesn't record it. It has a platform for registry packages only: a folder, an archive or a tarball address is installed whatever its `package.json` says. Its lockfile has no `os` for such a package. It would obey one, though, so writing it there takes a required folder away.
+
+An `engines.node` that doesn't fit never keeps Bun or Yarn 2 from installing a required package.
+
+## How Nub answers
+
+In a Bun or Yarn project Nub leaves out what the project's package manager does. In every other project it installs the package, as pnpm does, also where npm and Yarn 1 would refuse.
+
+- [[vendor/aube/crates/aube-lockfile/src/io.rs#LockfileKind#required_elsewhere]] answers for each kind of lockfile. The match is exhaustive, so a new kind can't take pnpm's answer unnoticed.
+- Yarn 4 with `nodeLinker: pnpm` has the lockfile of the other linker and another answer, so Nub reads that setting for this question. It has no say in the layout of `node_modules`.
+- [[vendor/aube/crates/aube-resolver/src/platform.rs#filter_graph]] trims the finished graph by it. The lockfile is written before that, from the whole graph.
+- An install, `rebuild`, `prune` and `check` all take their filter from [[vendor/aube/crates/aube/src/commands/install/settings.rs#optional_filter]]. `list` and `why` read the lockfile and show the package.
+- The `bun.lock` writer gives `os`, `cpu` and `libc` to registry packages, and to optional ones from elsewhere, so that a frozen install doesn't download each platform's variant.
+
+## Changelog
+
+Revision history.
+
+- 2026-12-23 — Initial publication.

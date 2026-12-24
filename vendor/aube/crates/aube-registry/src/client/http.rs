@@ -113,8 +113,8 @@ pub(super) fn load_node_extra_ca_certs() -> Vec<reqwest::Certificate> {
 /// *open*, so the `MAL-*` gate silently stops running on a host that
 /// is configured correctly and online.
 pub(crate) fn probe_client_builder() -> reqwest::ClientBuilder {
-    let mut builder = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
-        .dns_resolver(aube_util::http::dns::shared());
+    let mut builder =
+        aube_util::http::client_builder().dns_resolver(aube_util::http::dns::shared());
     for cert in load_node_extra_ca_certs() {
         builder = builder.add_root_certificate(cert);
     }
@@ -179,7 +179,7 @@ fn build_http_client_inner(
     // native-tls feature, reqwest's default silently becomes native-tls,
     // which would mismatch the rustls `Identity` built below and the
     // session-ticket wiring in the aube binary.
-    let mut builder = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
+    let mut builder = aube_util::http::client_builder()
         .use_rustls_tls()
         .user_agent(user_agent)
         // Wire-level decompression for packument JSON. Tarball
@@ -296,7 +296,8 @@ fn build_http_client_inner(
             }
             Err(e) => tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_INVALID_HTTPS_PROXY,
-                "ignoring https-proxy {url:?}: {e}"
+                "ignoring https-proxy {:?}: {e}",
+                aube_util::url::proxy_without_login(url)
             ),
         }
     }
@@ -310,7 +311,8 @@ fn build_http_client_inner(
             }
             Err(e) => tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_INVALID_HTTP_PROXY,
-                "ignoring http-proxy {url:?}: {e}"
+                "ignoring http-proxy {:?}: {e}",
+                aube_util::url::proxy_without_login(url)
             ),
         }
     }
@@ -555,10 +557,7 @@ mod tests {
         const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4;
 
         let (_, leaf_chain, leaf_key) = issue_private_chain();
-        let mut config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(leaf_chain, leaf_key)
-            .expect("server tls config");
+        let mut config = server_config(leaf_chain, leaf_key);
         config.alpn_protocols = vec![b"h2".to_vec()];
         let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -598,13 +597,24 @@ mod tests {
         assert_eq!(window, Some(16 * 1024 * 1024));
     }
 
+    fn server_config(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> ServerConfig {
+        let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+        ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .and_then(|builder| builder.with_no_client_auth().with_single_cert(chain, key))
+            .expect("server tls config")
+    }
+
     /// Smallest valid HTTP/1.1 reply. The trust test only cares that the
     /// handshake completed, so the response carries no body.
     const HTTP_OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 
     /// A throwaway CA plus a loopback HTTPS listener whose leaf chains
     /// only to it. Neither the OS trust store nor the webpki bundle
-    /// `with_webpki_root_fallback` merges in issued this chain, so a
+    /// `aube_util::http::client_builder` merges in issued this chain, so a
     /// completed handshake against the listener is proof that the CA
     /// reached the client through `NODE_EXTRA_CA_CERTS`.
     struct PrivateCaServer {
@@ -626,10 +636,7 @@ mod tests {
             let ca_bundle = dir.path().join("private-ca.pem");
             std::fs::write(&ca_bundle, ca_pem).expect("write ca bundle");
 
-            let mut config = ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(leaf_chain, leaf_key)
-                .expect("server tls config");
+            let mut config = server_config(leaf_chain, leaf_key);
             // reqwest offers h2 first; pin h1 so `HTTP_OK` is a valid
             // reply on whatever ALPN negotiates.
             config.alpn_protocols = vec![b"http/1.1".to_vec()];

@@ -147,6 +147,7 @@ void test("jobScript(test) matches CI: whole workspace, real addon staged over t
   // follows it. The claim being pinned is still that the whole workspace runs here,
   // never `-p nub-cli` alone.
   assert.match(s, /\ncargo test --no-fail-fast\n/, "CI runs the whole workspace, not -p nub-cli");
+  assert.match(s, /\nexport CI=true\n(?:(?!cargo test)[^])*\ncargo test --no-fail-fast\n/, "GitHub sets CI, and a bare `nub install` is a frozen one there");
   assert.match(s, /crates\/nub-native && cargo build/);
   assert.match(s, /cp "\$CARGO_TARGET_DIR\/debug\/libnub_native\.so" runtime\/addons\/nub-native\.node/);
   // Anchored to the COMMAND, not the raw text: PREPARE is shared by both jobs and its
@@ -403,10 +404,15 @@ void test("the bake compiles every cargo command that a job runs", () => {
   for (const job of ["clippy", "test", "adhoc"]) {
     const lines = cargoLines(jobScript(job, "fast"));
     assert.ok(lines.length >= 2, `parse broke: found only ${lines.join(", ") || "nothing"} in ${job}`);
-    for (const cmd of lines) assert.ok(WARMED.some((w) => w === cmd || w === `${cmd} --no-run`), `the bake doesn't warm the ${job} job's \`${cmd}\``);
+    for (const cmd of lines) assert.ok(WARMED.some((w) => w.replace(" --no-run", "") === cmd), `the bake doesn't warm the ${job} job's \`${cmd}\``);
   }
   const bake = bakeScript("0".repeat(40));
-  for (const cmd of WARMED) assert.ok(bake.includes(`\n${cmd}\n`), `the bake script lacks \`${cmd}\``);
+  for (const cmd of WARMED) {
+    assert.ok(bake.includes(`\n${cmd}\n`), `the bake script lacks \`${cmd}\``);
+    for (const part of cmd.split(" && ").filter((p) => /\bcargo test\b/.test(p))) {
+      assert.match(part.split(" -- ")[0], / --no-run( |\)|$)/, `the bake would run the tests of \`${cmd}\``);
+    }
+  }
 });
 
 // The settings are the bake's as much as the jobs': the vendored-runtime grant, the umask and the
@@ -581,14 +587,14 @@ void test("a synced file is dated old only when the image compiled the same cont
   copyFileSync(join(home, "sync/vm-manifest.txt"), join(home, "bake.txt"));
   const freshVm = () => copyFileSync(join(home, "bake.txt"), join(home, "baked/manifest.txt"));
   freshVm();
-  put(`baked/generated/${resolver}/data/primer.zst`, "generated");
+  put(`baked/generated/${resolver}/data/primer.json`, "generated");
   put("src/edited.toml", "an edit older than the bake");
   put("src/added.rs", "an untracked file");
   rmSync(join(home, "src/dir/gone.rs"));
   verify();
   assert.deepEqual(
-    Object.fromEntries(["same.rs", "edited.toml", "added.rs", "dir/kept.rs", "dir", `${resolver}/data/primer.zst`].map((f) => [f, dated(f)])),
-    { "same.rs": "source", "edited.toml": "now", "added.rs": "now", "dir/kept.rs": "source", dir: "now", [`${resolver}/data/primer.zst`]: "source" },
+    Object.fromEntries(["same.rs", "edited.toml", "added.rs", "dir/kept.rs", "dir", `${resolver}/data/primer.json`].map((f) => [f, dated(f)])),
+    { "same.rs": "source", "edited.toml": "now", "added.rs": "now", "dir/kept.rs": "source", dir: "now", [`${resolver}/data/primer.json`]: "source" },
   );
   put("src/edited.toml", "edited.toml");
   verify();
@@ -600,7 +606,7 @@ void test("a synced file is dated old only when the image compiled the same cont
   put("src/Cargo.lock", "a dependency moved");
   freshVm();
   verify();
-  assert.equal(dated(`${resolver}/data/primer.zst`), "2026-01-01T00:00:00.000Z");
+  assert.equal(dated(`${resolver}/data/primer.json`), "2026-01-01T00:00:00.000Z");
   rmSync(join(home, "src", resolver, "data"), { recursive: true });
   put(`src/${resolver}/build.rs`, "a new generator");
   freshVm();

@@ -18,27 +18,23 @@
 //! code path, so `pm_publish_store_config`'s per-spawn `assert_brand_clean`
 //! could never have caught it: that harness only ever spawned other commands.
 
+mod scratch;
+
 use std::path::PathBuf;
 use std::process::Command;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
-/// Run a `config` subcommand in a throwaway project with every config root
-/// pinned to the fixture, so no host `.npmrc` can supply a value where a
-/// default is expected — or absorb a write that was supposed to be refused.
+/// Run a `config` subcommand in a throwaway project with a home of its own.
 /// Returns stdout, stderr, the exit code, and the project dir.
 fn spawn(tag: &str, args: &[&str]) -> (String, String, i32, PathBuf) {
     spawn_in(&fixture(tag), args)
 }
 
-/// A fresh throwaway project with a sibling `home` the env pinning points at.
+/// A fresh throwaway project with a sibling `home`.
 /// Unique per call, so rows running in parallel cannot see each other's writes.
 fn fixture(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
+    let root = scratch::dir().join(format!(
         "nub-cfg-defaults-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -56,37 +52,32 @@ fn fixture(tag: &str) -> PathBuf {
 }
 
 /// [`spawn`] against a project fixture that already exists, for the rows that
-/// run two commands against one `.npmrc`. The home roots are derived from the
-/// project path rather than passed, so both entry points pin the same set.
+/// run two commands against one `.npmrc`.
 fn spawn_in(project: &std::path::Path, args: &[&str]) -> (String, String, i32, PathBuf) {
-    let home = project
-        .parent()
-        .expect("fixture project has a root")
-        .join("home");
-    let mut cmd = Command::new(nub_binary());
-    cmd.arg("config")
-        .args(args)
-        .current_dir(project)
-        .env("NUB_SELF_SHIM", "0")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-        .env("XDG_DATA_HOME", home.join("xdg-data"))
-        .env("XDG_CACHE_HOME", home.join("xdg-cache"));
-    for key in [
-        "npm_config_cache_dir",
-        "NPM_CONFIG_CACHE_DIR",
-        "NUB_CACHE_DIR",
-    ] {
-        cmd.env_remove(key);
-    }
-    let out = cmd.output().expect("failed to spawn nub");
+    let out = command(project, args)
+        .output()
+        .expect("failed to spawn nub");
     (
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
         out.status.code().unwrap_or(-1),
         project.to_path_buf(),
     )
+}
+
+/// The command that [`spawn_in`] runs.
+fn command(project: &std::path::Path, args: &[&str]) -> Command {
+    let home = project
+        .parent()
+        .expect("fixture project has a root")
+        .join("home");
+    let mut cmd = scratch::nub();
+    cmd.arg("config")
+        .args(args)
+        .current_dir(project)
+        .envs(scratch::home_env(&home))
+        .env("NUB_SELF_SHIM", "0");
+    cmd
 }
 
 /// [`spawn`] for the write-path rows, which name their own fixture tag off the
@@ -378,16 +369,7 @@ fn config_set_refuses_a_setting_nub_jsonc_already_supplies() {
 #[test]
 fn an_env_overlay_does_not_count_as_a_nub_jsonc_field() {
     let project = fixture("env-overlay");
-    let home = project.parent().unwrap().join("home");
-    let out = Command::new(nub_binary())
-        .args(["config", "set", "verifyDepsBeforeRun", "error"])
-        .current_dir(&project)
-        .env("NUB_SELF_SHIM", "0")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-        .env("XDG_DATA_HOME", home.join("xdg-data"))
-        .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+    let out = command(&project, &["set", "verifyDepsBeforeRun", "error"])
         .env("NUB_VERIFY_DEPS", "error")
         .output()
         .expect("nub config set must run");
@@ -442,4 +424,72 @@ fn an_injected_dependency_changes_what_counts_as_supplied() {
         err.contains("install.linker"),
         "the refusal must name the field that wins: {err}"
     );
+}
+
+/// A proxy's address is shown without the login in it, as pnpm shows it, wherever the
+/// setting is from and whatever it is called.
+#[test]
+fn a_proxys_login_is_never_shown() {
+    const ADDRESS: &str = "http://octocat:hunter2@proxy.example.com:8080/";
+    let yaml = format!("httpsProxy: {ADDRESS}\n");
+    let npmrc = format!("https-proxy={ADDRESS}\n");
+    let sources = [
+        ("project/.npmrc", npmrc.as_str()),
+        ("home/.npmrc", "https-proxy=${PROXY_ADDRESS}\n"),
+        ("project/pnpm-workspace.yaml", &yaml),
+        (
+            "home/.config/pnpm/config.yaml",
+            "httpsProxy: ${PROXY_ADDRESS}\n",
+        ),
+        ("npm_config_https_proxy", ""),
+    ];
+    let reads: [&[&str]; 6] = [
+        &["get", "https-proxy"],
+        &["get", "httpsProxy"],
+        &["get", "proxy"],
+        &["get", "https-proxy", "--json"],
+        &["list"],
+        &["list", "--json"],
+    ];
+    let shows_it = |project: &std::path::Path, args: &[&str], from_env: bool| {
+        let mut command = command(project, args);
+        command.env("PROXY_ADDRESS", ADDRESS);
+        if from_env {
+            command.env("npm_config_https_proxy", ADDRESS);
+        }
+        let out = command.output().expect("failed to spawn nub");
+        let shown = [out.stdout, out.stderr].concat();
+        let shown = String::from_utf8_lossy(&shown).into_owned();
+        assert!(
+            shown.contains("proxy.example.com:8080")
+                && !shown.contains("octocat")
+                && !shown.contains("hunter2"),
+            "nub config {args:?}:\n{shown}"
+        );
+    };
+    let pinned = |manager: &str| {
+        let project = fixture("proxy");
+        let manifest = format!(r#"{{"name":"app","version":"1.0.0"{manager}}}"#);
+        std::fs::write(project.join("package.json"), manifest).unwrap();
+        project
+    };
+    for (source, text) in sources {
+        let project = pinned(r#","packageManager":"pnpm@11.29.1""#);
+        if !text.is_empty() {
+            let file = project.parent().unwrap().join(source);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        for args in reads {
+            shows_it(&project, args, text.is_empty());
+        }
+    }
+    // What `set` says it wrote, to a `.npmrc` and to a `pnpm-workspace.yaml`. A web
+    // address loses its login in every message, and this is none.
+    let address = "octocat:hunter2@proxy.example.com:8080";
+    for manager in ["", r#","packageManager":"pnpm@11.29.1""#] {
+        for key in ["https-proxy", "httpProxy"] {
+            shows_it(&pinned(manager), &["set", key, address], false);
+        }
+    }
 }

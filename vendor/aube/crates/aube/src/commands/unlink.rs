@@ -5,10 +5,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct UnlinkArgs {
-    /// Package name to unlink (omit to unlink all linked dependencies)
+    /// Package to unlink. Defaults to every linked package.
     pub package: Option<String>,
-    /// Operate on the global link registry instead of the current
-    /// project.
+    /// Remove a package from the global link registry, this one by default.
     ///
     /// `aube unlink -g` removes the current package's entry from the
     /// `global-links` directory under the cache directory;
@@ -343,7 +342,7 @@ fn installed_links(project: &Path, root: &Path) -> HashMap<String, PathBuf> {
     // project was left with doesn't say what the install linked.
     let own = || locked(project, ".");
     let shared = || locked(root, &super::workspace_importer_path(root, project).ok()?);
-    let links = match super::install::unshared_lockfile_workspace_root(project) {
+    let links = match super::install::per_project_lockfile_root(root) {
         Some(_) => own(),
         None => shared().or_else(own),
     };

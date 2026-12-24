@@ -1,6 +1,6 @@
 use super::raw::RawBunWorkspace;
 use crate::{Error, GitSource, LocalSource, RemoteTarballSource};
-use aube_util::path::normalize_lexical;
+use aube_util::url::without_credentials;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -56,6 +56,10 @@ pub(super) fn classify_bun_ident(
     let name = alias_name.to_string();
 
     // Non-registry tails.
+    if raw_version == super::projects::ROOT {
+        let root = Some(LocalSource::Link(".".into()));
+        return Ok((name, raw_version.to_string(), root, alias_of));
+    }
     if raw_version.starts_with("workspace:") {
         let rel = raw_version.strip_prefix("workspace:").unwrap_or("");
         // `workspace:*` / `workspace:^` / `workspace:~` are version-
@@ -95,7 +99,7 @@ pub(super) fn classify_bun_ident(
     if is_git && let Some((url, committish, subpath)) = crate::parse_git_spec(spec) {
         return Ok((
             name,
-            raw_version.to_string(),
+            without_credentials(raw_version),
             Some(LocalSource::Git(GitSource {
                 url,
                 committish: committish.clone(),
@@ -114,7 +118,7 @@ pub(super) fn classify_bun_ident(
         // fields drift apart for the same entry.
         return Ok((
             name,
-            raw_version.to_string(),
+            without_credentials(raw_version),
             Some(LocalSource::RemoteTarball(RemoteTarballSource {
                 url: raw_version.to_string(),
                 integrity: integrity.map(str::to_string).unwrap_or_default(),
@@ -153,22 +157,26 @@ pub(super) fn classify_bun_ident(
     Ok((name, raw_version.to_string(), None, alias_of))
 }
 
-/// Rebase a member's tarball onto the project root, where the graph keeps
-/// local paths. bun spells a tarball as the member that declares it does
+/// Rebase a tarball onto the project root, where the graph keeps local paths.
+/// bun spells one as the project that declares it does, absolute or as a member
 /// (`../../vendor/x.tgz`), under that member's scope or, once hoisted, under
 /// the bare name. One no member spells so comes from an override, which is a
 /// path from the root. A `file:` directory needs nothing: bun writes those from
 /// the workspace root (`file:../shared`, `file:apps/sibling`) whichever member
 /// declares them. Measured on bun 1.2, 1.3 and 1.4.
-pub(super) fn rebase_member_tarball(
+pub(super) fn rebase_tarball(
     key: &str,
     local: LocalSource,
     workspaces: &BTreeMap<String, RawBunWorkspace>,
     workspace_scopes: &BTreeMap<String, &str>,
+    project_dir: &Path,
 ) -> LocalSource {
     let LocalSource::Tarball(path) = &local else {
         return local;
     };
+    if path.has_root() {
+        return local.rebase(project_dir, project_dir);
+    }
     let scoped = workspace_scopes
         .iter()
         .filter_map(|(scope, ws_path)| {
@@ -184,7 +192,7 @@ pub(super) fn rebase_member_tarball(
         None => hoisted_tarball_member(key, path, workspaces),
     };
     match member {
-        Some(ws_path) => LocalSource::Tarball(normalize_lexical(&Path::new(ws_path).join(path))),
+        Some(ws_path) => local.rebase(Path::new(ws_path), Path::new("")),
         None => local,
     }
 }
@@ -308,6 +316,20 @@ pub(super) fn resolve_nested_bun(
             base.clear();
         }
     }
+}
+
+/// The entry a project's own dependency resolves to: the one under the
+/// project's scope, else the hoisted one.
+pub(super) fn resolve_project_dep(
+    scope: Option<&str>,
+    dep_name: &str,
+    contains: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let nested = scope.map(|scope| format!("{scope}/{dep_name}"));
+    nested
+        .into_iter()
+        .chain([dep_name.to_string()])
+        .find(|key| contains(key))
 }
 
 /// Split a bun ident like `foo@1.2.3` or `@scope/pkg@1.2.3` into `(name, version)`.

@@ -9,13 +9,11 @@
 //! different path with its own coverage) and the mode bit that makes it
 //! executable.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 /// The `nub-node-shim-*` PATH entries this test process already carries. A
 /// nested launch must end up with exactly these plus its own: the outer run's
@@ -104,8 +102,6 @@ fn watch_first_line(mut command: Command) -> String {
 struct Fixture {
     temp: tempfile::TempDir,
     project: PathBuf,
-    xdg_config: PathBuf,
-    cache: PathBuf,
     node: PathBuf,
     #[cfg(unix)]
     nubx: PathBuf,
@@ -113,7 +109,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
         let project = temp.path().join("project");
         let node = temp
             .path()
@@ -121,15 +117,15 @@ impl Fixture {
         // Nub dispatches on argv0, so this alias reaches its `node` shim; the
         // same mechanism supplies the unix-only `nubx` route below.
         #[cfg(unix)]
-        std::os::unix::fs::symlink(nub_binary(), &node).unwrap();
+        std::os::unix::fs::symlink(scratch::nub_binary(), &node).unwrap();
         #[cfg(windows)]
-        if std::fs::hard_link(nub_binary(), &node).is_err() {
-            std::fs::copy(nub_binary(), &node).unwrap();
+        if std::fs::hard_link(scratch::nub_binary(), &node).is_err() {
+            std::fs::copy(scratch::nub_binary(), &node).unwrap();
         }
         #[cfg(unix)]
         let nubx = {
             let nubx = temp.path().join("nubx");
-            std::os::unix::fs::symlink(nub_binary(), &nubx).unwrap();
+            std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).unwrap();
             nubx
         };
         std::fs::create_dir_all(project.join("node_modules/.bin")).unwrap();
@@ -244,8 +240,6 @@ console.log(JSON.stringify({
         }
 
         Self {
-            xdg_config: temp.path().join("config"),
-            cache: temp.path().join("cache"),
             temp,
             project,
             node,
@@ -255,15 +249,12 @@ console.log(JSON.stringify({
     }
 
     fn command(&self) -> Command {
-        self.command_for(nub_binary())
+        self.command_for(scratch::nub_binary())
     }
 
     fn command_for(&self, binary: impl AsRef<std::ffi::OsStr>) -> Command {
-        let mut command = Command::new(binary);
-        command
-            .current_dir(&self.project)
-            .env("XDG_CONFIG_HOME", &self.xdg_config)
-            .env("XDG_CACHE_HOME", &self.cache);
+        let mut command = scratch::command(binary);
+        command.current_dir(&self.project);
         command
     }
 
@@ -366,7 +357,7 @@ fn tsconfig_custom_conditions_reach_node_through_the_extends_chain() {
 #[test]
 fn a_custom_condition_can_point_at_typescript_source_in_a_linked_workspace_package() {
     let fixture = ConditionFixture::new("repo-source", "./src.ts");
-    let real = fixture.temp.path().join("packages/live-pkg");
+    let real = scratch::dir().join("packages/live-pkg");
     std::fs::create_dir_all(real.parent().unwrap()).unwrap();
     std::fs::rename(&fixture.pkg, &real).unwrap();
     std::os::unix::fs::symlink(&real, &fixture.pkg).unwrap();
@@ -387,7 +378,7 @@ fn a_custom_condition_can_point_at_typescript_source_in_a_linked_workspace_packa
 /// on a condition only the project's own config can supply. Both carry a `default`, so
 /// each package reports which branch answered.
 fn nub_condition_fixture() -> (tempfile::TempDir, PathBuf) {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let project = temp.path().join("project");
     for (name, condition) in [("nub-pkg", "nub"), ("user-pkg", "user-declared")] {
         let pkg = project.join("node_modules").join(name);
@@ -418,17 +409,9 @@ fn nub_condition_fixture() -> (tempfile::TempDir, PathBuf) {
     (temp, project)
 }
 
-fn nub_condition_probe(
-    temp: &tempfile::TempDir,
-    project: &Path,
-    args: &[&str],
-) -> serde_json::Value {
-    let mut command = Command::new(nub_binary());
-    command
-        .current_dir(project)
-        .env("XDG_CONFIG_HOME", temp.path().join("config"))
-        .env("XDG_CACHE_HOME", temp.path().join("cache"))
-        .args(args);
+fn nub_condition_probe(project: &Path, args: &[&str]) -> serde_json::Value {
+    let mut command = scratch::nub();
+    command.current_dir(project).args(args);
     probe_json(&format!("nub {}", args.join(" ")), command)
 }
 
@@ -441,9 +424,9 @@ fn nub_condition_probe(
 /// instead of replacing them.
 #[test]
 fn the_nub_condition_rides_augmented_runs_and_not_compat_mode() {
-    let (temp, project) = nub_condition_fixture();
+    let (_temp, project) = nub_condition_fixture();
 
-    let augmented = nub_condition_probe(&temp, &project, &["main.mjs"]);
+    let augmented = nub_condition_probe(&project, &["main.mjs"]);
     assert_eq!(
         augmented["nub"], "selected",
         "an augmented run must select the `nub` branch: {augmented}"
@@ -453,7 +436,7 @@ fn the_nub_condition_rides_augmented_runs_and_not_compat_mode() {
         "nothing declares `user-declared` yet: {augmented}"
     );
 
-    let compat = nub_condition_probe(&temp, &project, &["--node", "main.mjs"]);
+    let compat = nub_condition_probe(&project, &["--node", "main.mjs"]);
     assert_eq!(
         compat["nub"], "default",
         "compat mode must contribute no conditions of nub's own: {compat}"
@@ -464,7 +447,7 @@ fn the_nub_condition_rides_augmented_runs_and_not_compat_mode() {
         r#"{ "conditions": ["user-declared"] }"#,
     )
     .unwrap();
-    let composed = nub_condition_probe(&temp, &project, &["main.mjs"]);
+    let composed = nub_condition_probe(&project, &["main.mjs"]);
     assert_eq!(
         composed["user"], "selected",
         "a configured condition must still reach the resolver: {composed}"
@@ -478,7 +461,7 @@ fn the_nub_condition_rides_augmented_runs_and_not_compat_mode() {
 /// A project whose `customConditions` live in a base config it `extends`, plus one
 /// dependency whose `exports` map has that condition and a `default`.
 struct ConditionFixture {
-    temp: tempfile::TempDir,
+    _temp: tempfile::TempDir,
     project: PathBuf,
     pkg: PathBuf,
 }
@@ -487,7 +470,7 @@ impl ConditionFixture {
     /// `target` is what the condition resolves to; `default` is always `./dist.js`, and
     /// the caller writes whatever `target` names.
     fn new(condition: &str, target: &str) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
         let project = temp.path().join("project");
         let pkg = project.join("node_modules/live-pkg");
         std::fs::create_dir_all(&pkg).unwrap();
@@ -524,16 +507,16 @@ impl ConditionFixture {
         )
         .unwrap();
 
-        Self { temp, project, pkg }
+        Self {
+            _temp: temp,
+            project,
+            pkg,
+        }
     }
 
     fn run(&self, args: &[&str]) -> String {
-        let mut command = Command::new(nub_binary());
-        command
-            .current_dir(&self.project)
-            .env("XDG_CONFIG_HOME", self.temp.path().join("config"))
-            .env("XDG_CACHE_HOME", self.temp.path().join("cache"))
-            .args(args);
+        let mut command = scratch::nub();
+        command.current_dir(&self.project).args(args);
         let output = probe_output(&format!("nub {}", args.join(" ")), command);
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
@@ -901,7 +884,7 @@ process.exit(child.status ?? 1);
         let mut command = fixture.command();
         command
             .env("NODE_OPTIONS", "--no-warnings")
-            .env("NESTED_NUB", nub_binary())
+            .env("NESTED_NUB", scratch::nub_binary())
             .env("NESTED_PROJECT", &nested)
             .args(["run", "nested-fresh"]);
         if replace_node_options {
@@ -1019,7 +1002,7 @@ console.log(JSON.stringify({ file, nubx }));
 
     let mut command = fixture.command();
     command
-        .env("NESTED_NUB", nub_binary())
+        .env("NESTED_NUB", scratch::nub_binary())
         .env("NESTED_NUBX", &fixture.nubx)
         .env("NESTED_PROJECT", &nested)
         .env("PARENT_BIN", &outer_bin)
@@ -1102,7 +1085,7 @@ process.exit(child.status ?? 1);
         command
             .env("NODE_OPTIONS", "--trace-warnings")
             .env("NODE", "")
-            .env("NESTED_NUB", nub_binary())
+            .env("NESTED_NUB", scratch::nub_binary())
             .env("NESTED_PROJECT", &nested)
             .env("PATH_ADDITION", &path_addition)
             .env("REPLACEMENT_COMPILE_CACHE", &replacement_compile_cache)
@@ -1428,6 +1411,179 @@ fn a_command_line_only_v8_flag_is_refused_by_naming_the_field_that_takes_it() {
     );
 }
 
+/// `nodeOptions` and `scriptShell` in a pnpm project's workspace yaml reach a
+/// member's scripts, above `.npmrc`; in any other project the file isn't read.
+/// What it leaves out pnpm 11 takes from the user's `config.yaml`, and pnpm 10
+/// from `.npmrc`. A shell given as a path starts at the workspace yaml, wherever
+/// the script runs.
+#[cfg(unix)]
+#[test]
+fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
+    let root = temp.path();
+    let member = root.join("packages/app");
+    std::fs::create_dir_all(&member).unwrap();
+    let shell = root.join("shell.sh");
+    std::fs::write(&shell, "#!/bin/sh\nSHELL_USED=custom exec /bin/sh \"$@\"\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let yaml = root.join("pnpm-workspace.yaml");
+    std::fs::write(
+        &yaml,
+        "packages: [packages/*]\nnodeOptions: --max-old-space-size=8192\nscriptShell: ./shell.sh\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".npmrc"), "node-options=--stack-size=1000\n").unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","scripts":{"show":"echo \"[$SHELL_USED] $NODE_OPTIONS\"","postinstall":"echo \"[$SHELL_USED]\" > installed"}}"#,
+    )
+    .unwrap();
+    let show_with = |fields: &str, script_shell: &str| {
+        std::fs::write(
+            root.join("package.json"),
+            format!(r#"{{"name":"root","version":"1.0.0"{fields}}}"#),
+        )
+        .unwrap();
+        let output = scratch::nub()
+            .current_dir(&member)
+            .args(["run", "show"])
+            .env("npm_config_script_shell", script_shell)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let show = |fields: &str| show_with(fields, "");
+
+    // The environment outranks the file, as it does for an install's scripts.
+    let shown = show_with(r#","packageManager":"pnpm@11.29.1""#, "/bin/sh");
+    assert!(shown.starts_with("[]"), "{shown}");
+
+    // The file alone makes it pnpm's, before a pin or a lockfile does.
+    for fields in [r#","packageManager":"pnpm@11.29.1""#, ""] {
+        let shown = show(fields);
+        assert!(shown.starts_with("[custom]"), "{fields}: {shown}");
+        assert!(shown.contains("--max-old-space-size=8192"), "{shown}");
+        assert!(!shown.contains("--stack-size"), "{shown}");
+    }
+
+    show(r#","packageManager":"pnpm@11.29.1""#);
+    let installed = scratch::nub()
+        .current_dir(root)
+        .args(["install", "--no-frozen-lockfile"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let ran = std::fs::read_to_string(member.join("installed")).unwrap();
+    assert_eq!(ran, "[custom]\n", "a member's own install script");
+    // Its lockfile would make every later project pnpm's.
+    std::fs::remove_file(root.join("pnpm-lock.yaml")).unwrap();
+
+    let shown = show(r#","packageManager":"npm@11.0.0","workspaces":["packages/*"]"#);
+    assert!(shown.starts_with("[]"), "{shown}");
+    assert!(!shown.contains("--max-old-space-size"), "{shown}");
+
+    std::fs::write(&yaml, "packages: [packages/*]\n").unwrap();
+    std::fs::write(
+        root.join(".npmrc"),
+        format!(
+            "node-options=--stack-size=1000\nscript-shell={}\n",
+            shell.display()
+        ),
+    )
+    .unwrap();
+    for (pin, read) in [("pnpm@10.34.10", true), ("pnpm@11.29.1", false)] {
+        let shown = show(&format!(r#","packageManager":"{pin}""#));
+        assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
+        assert_eq!(shown.contains("--stack-size=1000"), read, "{pin}: {shown}");
+    }
+
+    std::fs::remove_file(root.join(".npmrc")).unwrap();
+    let config = scratch::home().join(".config/pnpm");
+    std::fs::create_dir_all(&config).unwrap();
+    let user = format!(
+        "nodeOptions: --stack-size=900\nscriptShell: {}\n",
+        shell.display()
+    );
+    std::fs::write(config.join("config.yaml"), user).unwrap();
+    for (pin, read) in [
+        ("pnpm@11.29.1", true),
+        ("pnpm@10.34.10", false),
+        ("npm@11.0.0", false),
+    ] {
+        let shown = show(&format!(r#","packageManager":"{pin}""#));
+        assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
+        assert_eq!(shown.contains("--stack-size=900"), read, "{pin}: {shown}");
+    }
+    std::fs::write(&yaml, "packages: [packages/*]\nscriptShell: /bin/sh\n").unwrap();
+    let shown = show(r#","packageManager":"pnpm@11.29.1""#);
+    assert!(
+        shown.starts_with("[]"),
+        "the project's own file wins: {shown}"
+    );
+}
+
+/// A script gets the registry an install of its own project uses, so a file that
+/// belongs to pnpm counts only where pnpm reads it. `config get` names the same.
+#[test]
+fn a_script_gets_the_registry_its_package_manager_reads() {
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
+    let (config, app) = (
+        scratch::home().join(".config/pnpm"),
+        temp.path().join("app"),
+    );
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(config.join("auth.ini"), "registry=https://auth-ini.test/\n").unwrap();
+    let registry = |manager: &str, yaml: &str| {
+        std::fs::write(
+            app.join("package.json"),
+            format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"{manager}","scripts":{{"show":"node -p process.env.npm_config_registry"}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(app.join("pnpm-workspace.yaml"), yaml).unwrap();
+        [&["run", "show"][..], &["config", "get", "registry"]].map(|args| {
+            let output = scratch::nub()
+                .current_dir(&app)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            stdout.lines().last().unwrap_or_default().to_string()
+        })
+    };
+
+    let (npm, yaml) = ("https://registry.npmjs.org/", "https://yaml.test/");
+    let (one, map) = (
+        "registry: https://yaml.test/\n",
+        "registries:\n  default: https://yaml.test/\n",
+    );
+    for (manager, text, expected) in [
+        ("npm@11.0.0", map, npm),
+        ("bun@1.5.0", map, npm),
+        ("nub@0.11.5", map, npm),
+        ("pnpm@10.34.10", map, yaml),
+        ("pnpm@10.34.10", one, npm),
+        ("pnpm@11.29.1", one, yaml),
+        ("pnpm@11.29.1", "{}\n", "https://auth-ini.test/"),
+    ] {
+        assert_eq!(registry(manager, text), [expected; 2], "{manager}: {text}");
+    }
+}
+
 /// npm/pnpm parity for the `node-options` npmrc field on `nub run`, plus the two
 /// places it is easy to get wrong. npm and pnpm ASSIGN `NODE_OPTIONS` from this
 /// field and destroy the ambient value; nub appends, so its own augmentation
@@ -1436,7 +1592,7 @@ fn a_command_line_only_v8_flag_is_refused_by_naming_the_field_that_takes_it() {
 /// split — pushed whole it would emit the single broken token `"--a --b"`.
 #[test]
 fn npmrc_node_options_reach_nub_run_without_displacing_augmentation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = temp.path();
     std::fs::write(
         root.join("package.json"),
@@ -1450,7 +1606,7 @@ fn npmrc_node_options_reach_nub_run_without_displacing_augmentation() {
     .unwrap();
 
     let show = || -> String {
-        let mut command = Command::new(nub_binary());
+        let mut command = scratch::nub();
         command
             .current_dir(root)
             .args(["run", "show"])
@@ -1527,7 +1683,7 @@ fn preload_entries_collapse_to_one_token_per_flag_name() {
         r#"["./a.mjs", "./b.mjs"]"#,
         r#"["./a.mjs", "./one.cjs", "./b.mjs"]"#,
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
         let root = temp.path();
         std::fs::write(
             root.join("package.json"),
@@ -1546,7 +1702,7 @@ fn preload_entries_collapse_to_one_token_per_flag_name() {
         )
         .unwrap();
 
-        let mut command = Command::new(nub_binary());
+        let mut command = scratch::nub();
         command
             .current_dir(root)
             .args([
@@ -1586,7 +1742,7 @@ fn preload_entries_collapse_to_one_token_per_flag_name() {
 /// error. nub resolves bare entries itself to keep the CWD anchor.
 #[test]
 fn a_bare_preload_entry_resolves_from_the_cwd_like_node_does() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = temp.path();
     std::fs::write(
         root.join("package.json"),
@@ -1613,7 +1769,7 @@ fn a_bare_preload_entry_resolves_from_the_cwd_like_node_does() {
     let member = root.join("member");
     std::fs::write(member.join("app.js"), "console.log(\"entry\");").unwrap();
 
-    let mut command = Command::new(nub_binary());
+    let mut command = scratch::nub();
     command
         .current_dir(&member)
         .arg("app.js")
@@ -1647,7 +1803,7 @@ fn a_bare_preload_entry_resolves_from_the_cwd_like_node_does() {
 /// Both preloads must still RUN, and in the same order as before the fold.
 #[test]
 fn inherited_node_options_preloads_fold_into_the_chainer() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = temp.path();
     std::fs::write(
         root.join("package.json"),
@@ -1673,7 +1829,7 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
     )
     .unwrap();
 
-    let mut command = Command::new(nub_binary());
+    let mut command = scratch::nub();
     command
         .current_dir(root)
         .arg("app.js")
@@ -1724,7 +1880,7 @@ fn preloads_run_where_nub_cannot_write() {
         "a cache below a file",
         "a cache it may not enter",
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
         let root = temp.path().join("project");
         let mut cache = temp.path().join("cache");
         std::fs::create_dir_all(&root).unwrap();
@@ -1769,7 +1925,7 @@ fn preloads_run_where_nub_cannot_write() {
             "const ran: string[] = (globalThis as any).ran;\nconsole.log(ran.sort().join());\n",
         )
         .unwrap();
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .current_dir(&root)
             .arg("app.ts")
             .env("XDG_CACHE_HOME", &cache)
@@ -1800,7 +1956,7 @@ fn preloads_run_where_nub_cannot_write() {
 /// preload` still listed them (#1005).
 #[test]
 fn project_preloads_run_before_the_entry_even_beneath_a_compat_launch() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = temp.path().join("project");
     let bare = root.join("node_modules").join("bare-preload");
     std::fs::create_dir_all(&bare).unwrap();
@@ -1857,21 +2013,16 @@ process.exit(child.status ?? 1);
     let shim_dir = temp.path().join("nub").join("node-shim");
     std::fs::create_dir_all(&shim_dir).unwrap();
     let shim_node = shim_dir.join(format!("node{}", std::env::consts::EXE_SUFFIX));
-    if std::fs::hard_link(nub_binary(), &shim_node).is_err() {
-        std::fs::copy(nub_binary(), &shim_node).unwrap();
+    if std::fs::hard_link(scratch::nub_binary(), &shim_node).is_err() {
+        std::fs::copy(scratch::nub_binary(), &shim_node).unwrap();
     }
 
     let command = |program: &Path| {
-        let mut command = Command::new(program);
-        command
-            .current_dir(&root)
-            .env("XDG_CONFIG_HOME", temp.path().join("config"))
-            .env("XDG_CACHE_HOME", temp.path().join("cache"))
-            .env_remove("NODE_COMPAT")
-            .stdin(Stdio::null());
+        let mut command = scratch::command(program);
+        command.current_dir(&root).stdin(Stdio::null());
         command
     };
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     for entry in ["main.mjs", "main.ts"] {
         let mut direct = command(&nub);
         direct.arg(entry);
@@ -1903,7 +2054,7 @@ process.exit(child.status ?? 1);
 /// assertion below can pass by accident: without the field, discovery has no
 /// binary to reach and `nub node which` fails.
 struct NodeExecutableFixture {
-    temp: tempfile::TempDir,
+    _temp: tempfile::TempDir,
     project: PathBuf,
     /// The `node` the field is pointed at — this box's PATH node, learned by
     /// asking nub for it before the pin exists.
@@ -1912,22 +2063,11 @@ struct NodeExecutableFixture {
 
 impl NodeExecutableFixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
-        // Every path assertion below compares against one nub PRINTED, and nub
-        // anchors to `env::current_dir()`. macOS hands `tempfile` a
-        // `/var/folders/...` that is a symlink to `/private/var/...`, so the raw
-        // spelling never matches there — and no pull-request leg runs macOS.
-        //
-        // Unix only. On Windows `fs::canonicalize` returns a VERBATIM `\\?\C:\...`
-        // path, a spelling nothing else in the process produces, so canonicalizing
-        // there would trade the macOS mismatch for a Windows one. Windows needs no
-        // fixup: it hands back the same path it was given.
-        #[cfg(not(windows))]
-        let project = std::fs::canonicalize(&project).unwrap();
         let fixture = Self {
-            temp,
+            _temp: temp,
             project,
             node: String::new(),
         };
@@ -1951,12 +2091,8 @@ impl NodeExecutableFixture {
     }
 
     fn command_in(&self, cwd: &Path) -> Command {
-        let mut command = Command::new(nub_binary());
-        command
-            .current_dir(cwd)
-            .env("XDG_CONFIG_HOME", self.temp.path().join("config"))
-            .env("XDG_CACHE_HOME", self.temp.path().join("cache"))
-            .env_remove("NODE_EXECUTABLE");
+        let mut command = scratch::nub();
+        command.current_dir(cwd);
         command
     }
 
@@ -1988,6 +2124,32 @@ impl NodeExecutableFixture {
             format!("$(printf %s '{text}')")
         }
     }
+}
+
+/// A tool's folder can have a space in its name, so `cmd` has to get the quotes in the
+/// command as they are written.
+#[cfg(windows)]
+#[test]
+fn node_executable_command_can_quote_a_program_and_an_argument() {
+    let fixture = NodeExecutableFixture::new();
+    let tool = fixture.project.join("my tools").join("which.cmd");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    // `%~1` is the first argument without its quotes.
+    std::fs::write(
+        &tool,
+        format!("@if \"%~1\"==\"a b\" echo {}\r\n", fixture.node),
+    )
+    .unwrap();
+
+    fixture.write_config(&format!("$(\"{}\" \"a b\")", tool.display()));
+    let output = fixture.which();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        fixture.node,
+        "{stderr}"
+    );
 }
 
 /// Both spellings of the field select the binary, and the resolution is reported

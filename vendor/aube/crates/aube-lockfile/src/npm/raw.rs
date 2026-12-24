@@ -41,10 +41,13 @@ pub(super) struct RawNpmLegacyLockfile {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RawNpmLegacyDep {
+    /// A version, or the address of a package that isn't from a registry.
     #[serde(default)]
     pub(super) version: Option<String>,
+    /// The tarball's URL, or `false` where npm 5 took the package out of its
+    /// parent's tarball.
     #[serde(default)]
-    pub(super) resolved: Option<String>,
+    pub(super) resolved: Option<serde_json::Value>,
     /// sha512 (npm 5.1+/6), sha1 (npm 5.0), or ABSENT (npm ≤4 / npm 3).
     /// aube's store verifies sha512, so a missing/sha1 hash is recovered
     /// at install time: a `None` integrity is filled from the streaming
@@ -55,10 +58,13 @@ pub(super) struct RawNpmLegacyDep {
     pub(super) integrity: Option<String>,
     /// v1's single edge list (declared name → range). v1 predates the
     /// per-entry `optionalDependencies` split, so this lumps regular and
-    /// optional deps; it maps onto `RawNpmPackage.dependencies`, which
-    /// the reader uses to seed forward-refs and preserve declared ranges.
+    /// optional deps, which the lift tells apart by `optional`. The reader
+    /// uses it to seed forward-refs and preserve declared ranges.
     #[serde(default)]
     pub(super) requires: BTreeMap<String, String>,
+    /// Every path to the entry has an optional dependency on it.
+    #[serde(default)]
+    pub(super) optional: bool,
     /// npm marks an entry shipped inside a parent tarball's
     /// `bundleDependencies`. Maps to `in_bundle`; fidelity-only.
     #[serde(default)]
@@ -67,11 +73,16 @@ pub(super) struct RawNpmLegacyDep {
     /// path plus `/node_modules/<name>`.
     #[serde(default)]
     pub(super) dependencies: BTreeMap<String, RawNpmLegacyDep>,
-    // `from` (npm-internal spec string), `dev`, and `optional` are
-    // intentionally not captured: `from` is recoverable from name+version,
-    // and the v2/v3 pipeline classifies dev/optional from the root
-    // manifest sections — not from per-entry flags — so capturing them
-    // here would have no place to flow. See `lift_legacy_to_packages`.
+    // `from` (npm-internal spec string) and `dev` are intentionally not
+    // captured: `from` is recoverable from name+version, and only the root
+    // has dev dependencies, whose sections come from its manifest. See
+    // `lift_legacy_to_packages`.
+}
+
+impl RawNpmLegacyDep {
+    pub(super) fn is_bundled(&self) -> bool {
+        self.bundled || self.resolved == Some(serde_json::Value::Bool(false))
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -96,6 +107,13 @@ pub(super) struct RawNpmPackage {
     /// can round-trip `resolved:` faithfully when we write back.
     #[serde(default)]
     pub(super) resolved: Option<String>,
+    /// `resolved` is known to be an archive's own address and not a registry's,
+    /// which only an entry of a `lockfileVersion: 1` file says.
+    #[serde(skip)]
+    pub(super) remote_tarball: bool,
+    /// [`RawNpmLegacyDep::optional`]. Later formats have `optional_dependencies`.
+    #[serde(skip)]
+    pub(super) optional: bool,
     #[serde(default)]
     pub(super) link: bool,
     /// Root importer only. npm mirrors the manifest's `workspaces` here,

@@ -79,6 +79,7 @@ env:
   PNPM_PIN: "10.15.1"
   BUN_PIN: "1.3.14"
   YARN_PIN: "1.22.22"
+  YARN4_PIN: "4.19.0"
 
 jobs:
   # ── Per-PR: tight, fast drop-in round-trip ────────────────────────────────
@@ -227,10 +228,14 @@ jobs:
           echo "bun:  $(bun --version)"
       - name: Build nub
         run: cargo build -p nub-cli
+      - name: Install Yarn 4 beside Yarn 1
+        run: npm install --prefix "$RUNNER_TEMP/yarn4" "@yarnpkg/cli-dist@${YARN4_PIN}" # zizmor: ignore[adhoc-packages] version pinned via the workflow-level env
       - name: Cross-format conversion matrix
         # run.sh reads NPM_PIN/PNPM_PIN/BUN_PIN (inherited from the workflow-level
         # env above) to pin the packageManager declaration nub writes — aligned
         # with the PATH-installed versions.
+        env:
+          YARN4: ${{ runner.temp }}/yarn4/node_modules/.bin/yarn
         run: tests/conversion/run.sh target/debug/nub
 
   # ── Nightly: lockfile MUTATION differential (write-path) ──────────────────

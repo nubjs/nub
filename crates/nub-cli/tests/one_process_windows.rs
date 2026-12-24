@@ -1,14 +1,15 @@
 //! On Windows nub cannot `exec` Node, so nub and the program it runs are separate
 //! processes that have to behave as one: killing nub ends the program, Ctrl+C is
 //! the program's to handle, and what a script leaves running in the background
-//! stays running. The Unix halves of the same contract are `pdeathsig.rs` and
-//! `pdeath_watch.rs`.
+//! stays running. The Unix half of the same contract is `one_process_unix.rs`.
 //!
 //! Ctrl+Break stands in for Ctrl+C throughout. nub treats them alike, and it is
 //! the only one Windows can send to a single process group, so it reaches the nub
 //! under test and not the test runner's own console.
 
 #![cfg(windows)]
+
+mod scratch;
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -73,7 +74,7 @@ fn write(path: PathBuf, contents: &str) {
 }
 
 fn project(name: &str, scripts: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-one-{name}-{}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-one-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     write(
         dir.join("package.json"),
@@ -86,15 +87,11 @@ fn project(name: &str, scripts: &str) -> PathBuf {
 }
 
 fn nub(exe: &Path, dir: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(exe);
+    let mut command = scratch::command(exe);
     command
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_COMPAT")
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         // Open and silent, as a terminal is, so a prompt nobody answers hangs.
         .stdin(Stdio::piped());
     command
@@ -123,8 +120,8 @@ fn launches(dir: &Path) -> Vec<(&'static str, Command)> {
     };
     let bin = dir.join(format!("node_modules/@nubjs/nub-win32-{arch}/bin"));
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_nub"), bin.join("nub.exe")).unwrap();
-    let built = Command::new("rustc")
+    std::fs::copy(scratch::nub_binary(), bin.join("nub.exe")).unwrap();
+    let built = scratch::command("rustc")
         .args(["--edition", "2024", "-o"])
         .arg(bin.join("nubx.exe"))
         .arg(repo().join("crates/nub-alias/src/main.rs"))
@@ -132,7 +129,7 @@ fn launches(dir: &Path) -> Vec<(&'static str, Command)> {
         .expect("run rustc");
     assert!(built.success(), "the nubx.exe stub did not compile");
 
-    let exe = Path::new(env!("CARGO_BIN_EXE_nub"));
+    let exe = &scratch::nub_binary();
     let launcher = npm.join("bin/nub");
     vec![
         ("nub <file>", nub(exe, dir, &["server.js", "file"])),
@@ -273,7 +270,7 @@ fn an_interrupt_stops_a_recursive_run() {
         r#"{"name":"b","version":"1.0.0","dependencies":{"a":"workspace:*"},"scripts":{"go":"node -e \"fs.writeFileSync('ran','')\""}}"#,
     );
     let leader = nub(
-        Path::new(env!("CARGO_BIN_EXE_nub")),
+        &scratch::nub_binary(),
         &dir,
         &[
             "run",
@@ -303,7 +300,7 @@ fn an_interrupt_stops_a_recursive_run() {
 fn a_program_left_in_the_background_outlives_nub() {
     let dir = project("daemon", r#"{"up":"node daemonize.js"}"#);
     write(dir.join("daemonize.js"), DAEMONIZE);
-    let leader = nub(Path::new(env!("CARGO_BIN_EXE_nub")), &dir, &["run", "up"])
+    let leader = nub(&scratch::nub_binary(), &dir, &["run", "up"])
         .spawn()
         .unwrap();
     let daemon = Program::reported_in(dir.join("daemon.pid"));

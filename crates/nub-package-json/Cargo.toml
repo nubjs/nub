@@ -1,0 +1,27 @@
+# The one way Nub reads a `package.json`, shared by nub-core, the vendored engine
+# (through aube-util), the phantom scanner and the nub-native addon, so that a byte
+# order mark can't mean one thing to one of them and another to the next.
+#
+# SELF-CONTAINED MANIFEST (no `*.workspace = true`): a member of the ROOT workspace,
+# but also a path dependency of the nub-native, nub-launcher and nub-phantom
+# workspaces and of vendor/aube's aube-util. The release `cross` builds mount only
+# their own tree, where an inherited field has no workspace root to resolve against.
+[package]
+name = "nub-package-json"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/nubjs/nub"
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

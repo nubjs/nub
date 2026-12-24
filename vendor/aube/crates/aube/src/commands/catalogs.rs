@@ -1,127 +1,15 @@
-//! Catalog-aware helpers shared between `aube add` and `aube install`.
+//! Edits the catalogs where they are written: the workspace yaml or `package.json`.
 //!
-//! Two settings land here:
-//! - `catalogMode` governs how `add` writes the manifest specifier for a
-//!   package that already appears in the default workspace catalog.
-//! - `catalogPrune` trims workspace-yaml catalog entries that
-//!   no importer references, after a successful resolve.
-//!
-//! Both features share the same source of truth (`WorkspaceConfig::catalog`
-//! / `catalogs` maps on disk), so the edit-the-yaml plumbing lives here
-//! rather than in either command module.
+//! `add` and `update` save entries (`catalog_saving` decides which), `update`
+//! raises them, and `catalogPrune` drops those no importer refers to.
 
-use aube_settings::resolved::CatalogMode;
 use miette::WrapErr;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Outcome of matching an `aube add` spec against the default catalog.
-#[derive(Debug)]
-pub(crate) enum CatalogRewrite {
-    /// Write the user's resolved specifier verbatim — either the mode is
-    /// `manual`, the package isn't in the catalog, or `prefer` decided
-    /// the user's range was incompatible.
-    Manual,
-    /// Rewrite the manifest entry to `catalog:` (always the default
-    /// catalog — named catalogs require an explicit opt-in spec).
-    UseDefaultCatalog,
-    /// `strict` mode saw a spec that disagrees with the catalog entry.
-    /// Propagate as a hard error.
-    StrictMismatch {
-        pkg: String,
-        catalog_range: String,
-        user_range: String,
-    },
-}
-
-/// Decide whether an `add` specifier should be rewritten to a
-/// `catalog:` reference. See `CatalogMode` docs in `settings.toml` for
-/// the full semantics; this function only considers the *default*
-/// catalog since named catalogs (`catalog:<name>`) always require an
-/// explicit user opt-in.
-pub(crate) fn decide_add_rewrite(
-    mode: CatalogMode,
-    default_catalog: Option<&BTreeMap<String, String>>,
-    pkg_name: &str,
-    user_range: &str,
-    has_explicit_range: bool,
-    resolved_version: &str,
-    exclude_from_catalog: bool,
-) -> CatalogRewrite {
-    if exclude_from_catalog {
-        return CatalogRewrite::Manual;
-    }
-    let Some(catalog) = default_catalog else {
-        return CatalogRewrite::Manual;
-    };
-    let Some(catalog_range) = catalog.get(pkg_name) else {
-        return CatalogRewrite::Manual;
-    };
-    match mode {
-        CatalogMode::Manual => CatalogRewrite::Manual,
-        CatalogMode::Prefer => {
-            if range_compatible(
-                user_range,
-                has_explicit_range,
-                catalog_range,
-                resolved_version,
-            ) {
-                CatalogRewrite::UseDefaultCatalog
-            } else {
-                CatalogRewrite::Manual
-            }
-        }
-        CatalogMode::Strict => {
-            if !has_explicit_range
-                || range_compatible(
-                    user_range,
-                    has_explicit_range,
-                    catalog_range,
-                    resolved_version,
-                )
-            {
-                CatalogRewrite::UseDefaultCatalog
-            } else {
-                CatalogRewrite::StrictMismatch {
-                    pkg: pkg_name.to_string(),
-                    catalog_range: catalog_range.to_string(),
-                    user_range: user_range.to_string(),
-                }
-            }
-        }
-    }
-}
-
-/// Treat the user's range as compatible with the catalog when it is
-/// either (a) the exact same string — the common case for projects
-/// that already standardized on catalog ranges — or (b) the catalog's
-/// range would also accept the version we just resolved, so swapping
-/// `catalog:` in won't silently install a different version.
-pub(crate) fn range_compatible(
-    user_range: &str,
-    has_explicit_range: bool,
-    catalog_range: &str,
-    resolved_version: &str,
-) -> bool {
-    if !has_explicit_range {
-        return true;
-    }
-    if user_range == catalog_range {
-        return true;
-    }
-    let Ok(catalog_parsed) = aube_semver::parse_range(catalog_range) else {
-        return false;
-    };
-    let Ok(version) = node_semver::Version::parse(resolved_version) else {
-        return false;
-    };
-    catalog_parsed.satisfies_node(&version)
-}
-
-/// Remove catalog entries from the workspace yaml that the freshly
-/// resolved graph didn't reference. Returns the list of `(catalog,
-/// package)` pairs that were dropped so the caller can surface a
-/// one-line summary.
+/// Remove the catalog entries of the workspace yaml that `is_used` turns
+/// down. Returns the list of `(catalog, package)` pairs that were dropped
+/// so the caller can surface a one-line summary.
 ///
 /// Goes through `aube_manifest::workspace::edit_workspace_yaml`, which
 /// no-ops the rewrite when the closure produces no structural change —
@@ -131,16 +19,12 @@ pub(crate) fn range_compatible(
 pub(crate) fn prune_unused_catalog_entries(
     workspace_path: &Path,
     declared: &BTreeMap<String, BTreeMap<String, String>>,
-    used: &BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>>,
+    is_used: impl Fn(&str, &str) -> bool,
 ) -> miette::Result<Vec<(String, String)>> {
     let mut unused: Vec<(String, String)> = Vec::new();
     for (cat_name, entries) in declared {
         for pkg in entries.keys() {
-            let is_used = used
-                .get(cat_name)
-                .map(|u| u.contains_key(pkg))
-                .unwrap_or(false);
-            if !is_used {
+            if !is_used(cat_name, pkg) {
                 unused.push((cat_name.clone(), pkg.clone()));
             }
         }
@@ -206,19 +90,13 @@ pub(crate) fn prune_unused_catalog_entries(
     Ok(unused)
 }
 
-/// One catalog entry queued by `aube add --save-catalog` /
-/// `--save-catalog-name`. The writer applies these in a single
-/// `edit_workspace_yaml` pass so the file is rewritten at most once
-/// per command, preserving comments when nothing structural changed.
+/// One catalog entry that saving a dependency adds or moves.
 #[derive(Debug, Clone)]
-pub(crate) struct CatalogUpsert {
+pub(crate) struct CatalogEdit {
     /// Catalog name; [`catalog_fields`] says which field holds it.
     pub catalog: String,
-    /// Package name (the manifest key that will reference `catalog:` /
-    /// `catalog:<catalog>`).
+    /// The name that refers to it in `package.json`.
     pub package: String,
-    /// Range to record in the catalog. Already includes any save-prefix
-    /// the caller wanted (e.g. `^1.0.0`, `1.2.3`, `~1.0.0`).
     pub range: String,
 }
 
@@ -232,7 +110,7 @@ pub(crate) struct CatalogUpdate {
 
 /// Replace existing catalog entries after update resolution succeeds.
 ///
-/// Unlike [`upsert_catalog_entries`], this never creates a new entry: the
+/// Unlike [`apply_catalog_edits`], this never creates a new entry: the
 /// manifest's `catalog:` reference was resolved from an existing catalog, so
 /// a missing write target means the source changed underneath the update and
 /// should fail instead of silently creating a shadowing entry.
@@ -316,46 +194,32 @@ fn update_manifest_catalog_entries(
     .wrap_err_with(|| format!("failed to write {} after update", manifest_path.display()))
 }
 
-/// Upsert a batch of catalog entries into the workspace yaml. Existing
-/// entries are NEVER overwritten — pnpm's `--save-catalog` treats the
-/// catalog as the source of truth and lets the caller fall back to the
-/// manual specifier when the entry exists. So this function only
-/// inserts; same-key skips fall through silently.
-///
-/// Goes through `edit_workspace_yaml`, which no-ops the rewrite when
-/// the closure produces no structural change. Empty `entries` is a
-/// no-op.
-pub(crate) fn upsert_catalog_entries(
+/// Goes through `edit_workspace_yaml`, which no-ops the rewrite when nothing
+/// changes.
+fn edit_workspace_yaml_catalogs(
     workspace_path: &Path,
-    entries: &[CatalogUpsert],
+    edits: &[CatalogEdit],
 ) -> miette::Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
     aube_manifest::workspace::edit_workspace_yaml(workspace_path, |root| {
-        for entry in entries {
-            let CatalogUpsert {
-                catalog,
-                package,
-                range,
-            } = entry;
-            let map = workspace_yaml_catalog(root, catalog, package, workspace_path)?;
-            map.entry(yaml_serde::Value::String(package.clone()))
-                .or_insert_with(|| yaml_serde::Value::String(range.clone()));
+        for edit in edits {
+            workspace_yaml_catalog(root, &edit.catalog, &edit.package, workspace_path)?.insert(
+                yaml_serde::Value::String(edit.package.clone()),
+                yaml_serde::Value::String(edit.range.clone()),
+            );
         }
         Ok(())
     })
     .map_err(miette::Report::new)
     .wrap_err_with(|| {
         format!(
-            "failed to write {} after --save-catalog",
+            "failed to save to a catalog in {}",
             workspace_path.display()
         )
     })?;
     Ok(())
 }
 
-/// Where `--save-catalog` / `--save-catalog-name` entries are written.
+/// Where the entries of saved dependencies are written.
 /// Identity-selected: an embedder whose active incumbent does not read
 /// the pnpm-named workspace YAML (nub identity, any non-pnpm incumbent)
 /// must not write the catalog there — the next resolve would not read it
@@ -428,60 +292,45 @@ pub(crate) fn resolve_catalog_write_target(cwd: &Path) -> miette::Result<Catalog
     })
 }
 
-/// Apply queued catalog entries to a pre-resolved [`CatalogWriteTarget`].
-pub(crate) fn apply_catalog_upserts(
+pub(crate) fn apply_catalog_edits(
     target: &CatalogWriteTarget,
-    entries: &[CatalogUpsert],
+    edits: &[CatalogEdit],
 ) -> miette::Result<()> {
     match target {
-        CatalogWriteTarget::WorkspaceYaml(path) => upsert_catalog_entries(path, entries),
+        CatalogWriteTarget::WorkspaceYaml(path) => edit_workspace_yaml_catalogs(path, edits),
         CatalogWriteTarget::Manifest { path, top_level } => {
-            upsert_catalog_entries_in_manifest(path, *top_level, entries)
+            edit_manifest_catalogs(path, *top_level, edits)
         }
     }
 }
 
-/// Insert-only upsert of catalog entries into the neutral
-/// `workspaces.catalog(s)` object of a package.json, or its `top_level`
-/// `catalog(s)` (see [`CatalogWriteTarget::Manifest`]), preserving the
+/// Edits the neutral `workspaces.catalog(s)` object of a package.json, or its
+/// `top_level` `catalog(s)` (see [`CatalogWriteTarget::Manifest`]), preserving the
 /// file's top-level key order via [`update_manifest_json_object`]
 /// (indentation is re-normalized, as with every aube manifest edit).
-/// Mirrors [`upsert_catalog_entries`]' never-overwrite semantics.
 /// Normalizes an array-form `workspaces` into the object form (packages
 /// preserved) so it can carry a catalog — the same shape `nub pm use
 /// nub` writes.
-fn upsert_catalog_entries_in_manifest(
+fn edit_manifest_catalogs(
     manifest_path: &Path,
     top_level: bool,
-    entries: &[CatalogUpsert],
+    edits: &[CatalogEdit],
 ) -> miette::Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
     crate::commands::update_manifest_json_object(manifest_path, |obj| {
         let holder = if top_level {
             obj
         } else {
             workspaces_object(obj)?
         };
-        for entry in entries {
-            let CatalogUpsert {
-                catalog,
-                package,
-                range,
-            } = entry;
-            manifest_catalog(holder, catalog, package)?
-                .entry(package.clone())
-                .or_insert_with(|| serde_json::Value::String(range.clone()));
+        for edit in edits {
+            manifest_catalog(holder, &edit.catalog, &edit.package)?.insert(
+                edit.package.clone(),
+                serde_json::Value::String(edit.range.clone()),
+            );
         }
         Ok(())
     })
-    .wrap_err_with(|| {
-        format!(
-            "failed to write {} after --save-catalog",
-            manifest_path.display()
-        )
-    })
+    .wrap_err_with(|| format!("failed to save to a catalog in {}", manifest_path.display()))
 }
 
 /// The `workspaces` of a package.json in the object form, which alone can hold
@@ -604,134 +453,8 @@ fn workspace_yaml_submap<'a>(
 mod tests {
     use super::*;
 
-    fn default_catalog() -> BTreeMap<String, String> {
-        let mut m = BTreeMap::new();
-        m.insert("lodash".into(), "^4.17.0".into());
-        m.insert("react".into(), "^18.2.0".into());
-        m
-    }
-
-    #[test]
-    fn manual_mode_never_rewrites() {
-        let cat = default_catalog();
-        let r = decide_add_rewrite(
-            CatalogMode::Manual,
-            Some(&cat),
-            "lodash",
-            "^4.17.0",
-            true,
-            "4.17.21",
-            false,
-        );
-        assert!(matches!(r, CatalogRewrite::Manual));
-    }
-
-    #[test]
-    fn prefer_rewrites_matching_range() {
-        let cat = default_catalog();
-        let r = decide_add_rewrite(
-            CatalogMode::Prefer,
-            Some(&cat),
-            "lodash",
-            "^4.17.0",
-            true,
-            "4.17.21",
-            false,
-        );
-        assert!(matches!(r, CatalogRewrite::UseDefaultCatalog));
-    }
-
-    #[test]
-    fn prefer_falls_back_on_incompatible_range() {
-        let cat = default_catalog();
-        let r = decide_add_rewrite(
-            CatalogMode::Prefer,
-            Some(&cat),
-            "lodash",
-            "^3.0.0",
-            true,
-            "3.10.0",
-            false,
-        );
-        assert!(matches!(r, CatalogRewrite::Manual));
-    }
-
-    #[test]
-    fn strict_errors_on_conflicting_range() {
-        let cat = default_catalog();
-        let r = decide_add_rewrite(
-            CatalogMode::Strict,
-            Some(&cat),
-            "lodash",
-            "^3.0.0",
-            true,
-            "3.10.0",
-            false,
-        );
-        assert!(matches!(r, CatalogRewrite::StrictMismatch { .. }));
-    }
-
-    #[test]
-    fn prefer_rewrites_when_range_implicit() {
-        // `aube add lodash` with no version: `range_compatible`
-        // short-circuits on `!has_explicit_range`, so `prefer` should
-        // rewrite to `catalog:` the same way `strict` does. Captured so
-        // a future change to `range_compatible` can't silently flip the
-        // bare-add case back to manual mode.
-        let cat = default_catalog();
-        let r = decide_add_rewrite(
-            CatalogMode::Prefer,
-            Some(&cat),
-            "lodash",
-            "latest",
-            false,
-            "4.17.21",
-            false,
-        );
-        assert!(matches!(r, CatalogRewrite::UseDefaultCatalog));
-    }
-
-    #[test]
-    fn strict_rewrites_when_range_implicit() {
-        let cat = default_catalog();
-        let r = decide_add_rewrite(
-            CatalogMode::Strict,
-            Some(&cat),
-            "lodash",
-            "latest",
-            false,
-            "4.17.21",
-            false,
-        );
-        assert!(matches!(r, CatalogRewrite::UseDefaultCatalog));
-    }
-
-    #[test]
-    fn no_catalog_entry_always_manual() {
-        let cat = default_catalog();
-        for mode in [
-            CatalogMode::Manual,
-            CatalogMode::Prefer,
-            CatalogMode::Strict,
-        ] {
-            let r = decide_add_rewrite(mode, Some(&cat), "axios", "^1.0.0", true, "1.6.0", false);
-            assert!(matches!(r, CatalogRewrite::Manual), "mode={mode:?}");
-        }
-    }
-
-    #[test]
-    fn exclude_flag_short_circuits() {
-        let cat = default_catalog();
-        let r = decide_add_rewrite(
-            CatalogMode::Strict,
-            Some(&cat),
-            "lodash",
-            "^4.17.0",
-            true,
-            "4.17.21",
-            true,
-        );
-        assert!(matches!(r, CatalogRewrite::Manual));
+    fn only_is_odd(catalog: &str, name: &str) -> bool {
+        (catalog, name) == ("default", "is-odd")
     }
 
     #[test]
@@ -753,17 +476,7 @@ mod tests {
         evens.insert("is-even".to_string(), "^1.0.0".to_string());
         declared.insert("evens".to_string(), evens);
 
-        let mut used: BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> =
-            BTreeMap::new();
-        used.entry("default".to_string()).or_default().insert(
-            "is-odd".to_string(),
-            aube_lockfile::CatalogEntry {
-                specifier: "^3.0.1".into(),
-                version: "3.0.1".into(),
-            },
-        );
-
-        let dropped = prune_unused_catalog_entries(&path, &declared, &used).unwrap();
+        let dropped = prune_unused_catalog_entries(&path, &declared, only_is_odd).unwrap();
         assert_eq!(
             dropped,
             vec![
@@ -813,17 +526,7 @@ catalog:
         default.insert("is-even".to_string(), "^1.0.0".to_string());
         declared.insert("default".to_string(), default);
 
-        let mut used: BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> =
-            BTreeMap::new();
-        used.entry("default".to_string()).or_default().insert(
-            "is-odd".to_string(),
-            aube_lockfile::CatalogEntry {
-                specifier: "^3.0.1".into(),
-                version: "3.0.1".into(),
-            },
-        );
-
-        prune_unused_catalog_entries(&path, &declared, &used).unwrap();
+        prune_unused_catalog_entries(&path, &declared, only_is_odd).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(
             written.contains("# default catalog for the monorepo"),
@@ -855,23 +558,13 @@ catalog:
         default.insert("is-odd".to_string(), "^3.0.1".to_string());
         declared.insert("default".to_string(), default);
 
-        let mut used: BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> =
-            BTreeMap::new();
-        used.entry("default".to_string()).or_default().insert(
-            "is-odd".to_string(),
-            aube_lockfile::CatalogEntry {
-                specifier: "^3.0.1".into(),
-                version: "3.0.1".into(),
-            },
-        );
-
-        let dropped = prune_unused_catalog_entries(&path, &declared, &used).unwrap();
+        let dropped = prune_unused_catalog_entries(&path, &declared, only_is_odd).unwrap();
         assert!(dropped.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
-    fn upsert(catalog: &str, package: &str, range: &str) -> CatalogUpsert {
-        CatalogUpsert {
+    fn edit(catalog: &str, package: &str, range: &str) -> CatalogEdit {
+        CatalogEdit {
             catalog: catalog.into(),
             package: package.into(),
             range: range.into(),
@@ -888,18 +581,13 @@ catalog:
     // must land in `workspaces.catalog(s)` in package.json (a surface the
     // resolver reads), not a pnpm-named yaml it refuses to read.
     #[test]
-    fn manifest_upsert_adds_default_catalog_preserving_packages() {
+    fn saving_to_a_manifest_adds_default_catalog_preserving_packages() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_pkg(
             dir.path(),
             r#"{"name":"root","workspaces":{"packages":["apps/*"]}}"#,
         );
-        upsert_catalog_entries_in_manifest(
-            &path,
-            false,
-            &[upsert("default", "@types/node", "^26.1.0")],
-        )
-        .unwrap();
+        edit_manifest_catalogs(&path, false, &[edit("default", "@types/node", "^26.1.0")]).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["workspaces"]["packages"], serde_json::json!(["apps/*"]));
@@ -907,15 +595,10 @@ catalog:
     }
 
     #[test]
-    fn manifest_upsert_normalizes_array_workspaces_to_object() {
+    fn saving_to_a_manifest_normalizes_array_workspaces_to_object() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_pkg(dir.path(), r#"{"name":"root","workspaces":["apps/*"]}"#);
-        upsert_catalog_entries_in_manifest(
-            &path,
-            false,
-            &[upsert("default", "left-pad", "^1.3.0")],
-        )
-        .unwrap();
+        edit_manifest_catalogs(&path, false, &[edit("default", "left-pad", "^1.3.0")]).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["workspaces"]["packages"], serde_json::json!(["apps/*"]));
@@ -924,17 +607,17 @@ catalog:
 
     // One under `workspaces` would make bun ignore the top-level catalog.
     #[test]
-    fn manifest_upsert_extends_a_top_level_catalog() {
+    fn saving_to_a_manifest_extends_a_top_level_catalog() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_pkg(
             dir.path(),
             r#"{"workspaces":["apps/*"],"catalog":{"react":"^18.2.0"}}"#,
         );
         let entries = [
-            upsert("default", "left-pad", "^1.3.0"),
-            upsert("types", "@types/node", "^26.1.0"),
+            edit("default", "left-pad", "^1.3.0"),
+            edit("types", "@types/node", "^26.1.0"),
         ];
-        upsert_catalog_entries_in_manifest(&path, true, &entries).unwrap();
+        edit_manifest_catalogs(&path, true, &entries).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
@@ -980,9 +663,9 @@ catalog:
             for source in sources {
                 update_catalog_entries(&source, &update).unwrap();
             }
-            let add = [upsert("default", "b", "^1.0.0")];
-            upsert_catalog_entries_in_manifest(&manifest, false, &add).unwrap();
-            upsert_catalog_entries(&yaml, &add).unwrap();
+            let add = [edit("default", "b", "^1.0.0")];
+            edit_manifest_catalogs(&manifest, false, &add).unwrap();
+            edit_workspace_yaml_catalogs(&yaml, &add).unwrap();
 
             let read = |path: &Path| std::fs::read_to_string(path).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&read(&manifest)).unwrap();
@@ -992,32 +675,24 @@ catalog:
         }
     }
 
-    // Insert-only: an existing entry is never overwritten, mirroring the
-    // yaml writer — a re-run with a different range is a no-op.
     #[test]
-    fn manifest_upsert_is_insert_only() {
+    fn a_manifest_entry_moves_to_the_saved_range() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_pkg(
             dir.path(),
             r#"{"workspaces":{"packages":["a/*"],"catalog":{"react":"^18.2.0"}}}"#,
         );
-        upsert_catalog_entries_in_manifest(&path, false, &[upsert("default", "react", "^19.0.0")])
-            .unwrap();
+        edit_manifest_catalogs(&path, false, &[edit("default", "react", "^19.0.0")]).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["workspaces"]["catalog"]["react"], "^18.2.0");
+        assert_eq!(v["workspaces"]["catalog"]["react"], "^19.0.0");
     }
 
     #[test]
-    fn manifest_upsert_named_catalog_nests_under_catalogs() {
+    fn saving_to_a_manifest_named_catalog_nests_under_catalogs() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_pkg(dir.path(), r#"{"workspaces":{"packages":["a/*"]}}"#);
-        upsert_catalog_entries_in_manifest(
-            &path,
-            false,
-            &[upsert("types", "@types/node", "^26.1.0")],
-        )
-        .unwrap();
+        edit_manifest_catalogs(&path, false, &[edit("types", "@types/node", "^26.1.0")]).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(

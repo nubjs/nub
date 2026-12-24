@@ -1,14 +1,11 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn temp_project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-bun-config-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -26,22 +23,18 @@ fn temp_project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn run_with_xdg_config(dir: &Path, xdg_config: &Path, args: &[&str]) -> (String, String, i32) {
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
         .env_clear()
+        .envs(scratch::user_env())
         .env("PATH", path)
         // The fixture pins a differing `nub@<v>` to exercise nub identity, not the
         // self-shim — opt out so a PM verb doesn't try to provision that nub.
         // (env_clear above drops the ambient value, so set it explicitly.)
         .env("NUB_SELF_SHIM", "0")
-        .env("HOME", &home)
         .env("XDG_CONFIG_HOME", xdg_config)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     (

@@ -62,7 +62,9 @@ the case bodies themselves (the two Windows shim rows fail on Unix, as expected)
 node tests/busybox-run-probe/run-probe.mjs "$(command -v nub)" /tmp/bbrp
 ```
 
-On Windows the workflow builds `nub`, copies `vendor/busybox-w32/busybox64.exe` to
-`busybox.exe` beside it, and runs the probe against that binary. Staging that
-sidecar is a precondition — the probe derives the `relocated` layout's copy from it
-and exits 2 with a setup error if it is missing.
+On Windows the workflow builds `nub`, copies both x64 builds from
+`vendor/busybox-w32/` beside it as `busybox.exe` and `busybox-unicode.exe`, and runs
+the probe against that binary. So the `sidecar` layout runs the Unicode build. The
+`relocated` one gets `busybox.exe` alone, the build an older Windows gets. Staging
+`busybox.exe` is a precondition — the probe derives the `relocated` layout's copy
+from it and exits 2 with a setup error if it is missing.

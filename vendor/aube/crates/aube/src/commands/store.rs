@@ -28,7 +28,7 @@
 //! project manifest, so they deliberately skip the project lock and the
 //! auto-install check.
 
-use crate::commands::{make_client, packument_full_cache_dir, resolve_version, split_name_spec};
+use crate::commands::{fetch_version, make_client, split_name_spec};
 use miette::{IntoDiagnostic, miette};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -43,19 +43,18 @@ pub struct StoreArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum StoreCommand {
-    /// Add one or more packages to the global store without linking them
-    /// into any project.
+    /// Download packages into the store without installing them.
     ///
     /// Each argument is a package spec: `lodash`, `lodash@4.17.21`,
     /// `react@next`, or `express@^4`.
     Add {
-        /// Package specs to fetch into the store.
-        #[usage(arg, required)]
+        /// Packages to download, such as `react@19`.
+        #[usage(arg, required, name = "PACKAGE")]
         packages: Vec<String>,
     },
-    /// Show the store path.
+    /// Print the store's directory.
     Path,
-    /// Remove unreferenced packages from the global store.
+    /// Delete virtual store packages that no project uses, and leftover files.
     ///
     /// Operates on the store printed by `aube store path`; it does not touch
     /// project node_modules directories, manifests, or lockfiles.
@@ -72,7 +71,7 @@ pub enum StoreCommand {
     /// project reachability, so content-store pruning relies on cached package
     /// indexes. Global virtual-store reachability comes from project links.
     Prune(PruneCliArgs),
-    /// Verify the store against cached package indexes.
+    /// Check that no file in the store is missing or damaged.
     ///
     /// Confirms every file referenced by a cached package index is
     /// still present in the store and that its BLAKE3 hash matches.
@@ -86,10 +85,10 @@ static PRUNE_JSON_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PruneCliArgs {
-    /// Do not actually delete anything; report what would be pruned.
+    /// Print what would be deleted without deleting it.
     #[usage(long)]
     dry_run: bool,
-    /// Emit the dry-run plan as one machine-readable JSON document.
+    /// Print the dry run as JSON. Requires `--dry-run`.
     #[usage(long, requires = "--dry-run")]
     json: bool,
 }
@@ -324,20 +323,7 @@ async fn add(specs: Vec<String>) -> miette::Result<()> {
     let mut added = 0usize;
     for spec in &specs {
         let (name, version_spec) = split_name_spec(spec);
-        let packument = client
-            .fetch_packument_full_cached(name, &packument_full_cache_dir())
-            .await
-            .map_err(|e| match e {
-                aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
-                other => miette!("failed to fetch {name}: {other}"),
-            })?;
-
-        let version = resolve_version(&packument, version_spec).ok_or_else(|| {
-            miette!(
-                "no matching version for {name}@{}",
-                version_spec.unwrap_or("latest")
-            )
-        })?;
+        let (packument, version) = fetch_version(&client, name, version_spec).await?;
 
         let tarball_url = packument
             .get("versions")
@@ -346,7 +332,9 @@ async fn add(specs: Vec<String>) -> miette::Result<()> {
             .and_then(|d| d.get("tarball"))
             .and_then(|t| t.as_str())
             .map(String::from)
-            .unwrap_or_else(|| client.tarball_url(name, &version));
+            .unwrap_or_else(|| {
+                client.tarball_url(&aube_registry::RegistryPackage::configured(name), &version)
+            });
         let integrity = packument
             .get("versions")
             .and_then(|v| v.get(&version))
@@ -488,15 +476,12 @@ fn visit_indices_in_dir(
 fn prune(args: PruneArgs) -> miette::Result<()> {
     let json = PRUNE_JSON_REQUESTED.swap(false, Ordering::Relaxed);
     let store = open_store_for_maintenance()?;
-    let maintenance_lock = store
-        .lock_for_maintenance()
-        .into_diagnostic()
-        .map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_STORE_PRUNE_LOCK_FAILED,
-                "failed to lock the store for pruning: {e}"
-            )
-        })?;
+    let maintenance_lock = store.lock_for_maintenance().map_err(|e| {
+        miette!(
+            code = aube_codes::errors::ERR_AUBE_STORE_PRUNE_LOCK_FAILED,
+            "failed to lock the store for pruning: {e}"
+        )
+    })?;
     let _gvs_lock = super::gvs_registry::lock_for_prune(&store.virtual_store_dir(), json)?;
     let gvs_plan = super::gvs_registry::plan_prune(&store.virtual_store_dir())?;
     let current_index_dir = store.index_dir();

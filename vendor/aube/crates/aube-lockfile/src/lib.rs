@@ -1,4 +1,5 @@
 pub mod bun;
+mod declared;
 pub mod dep_path_filename;
 mod detect;
 mod drift;
@@ -10,35 +11,45 @@ mod override_blocks;
 mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
+mod projects;
+mod registries;
 mod source;
 pub mod yarn;
 
 pub use detect::{
     DeclarationSource, DeclaredPackageManager, ResolvedLockfileKind, declared_package_manager,
-    declared_version_for, resolve_project_lockfile_kind,
+    declared_version_for, existing_lockfiles, family as lockfile_family,
+    resolve_project_lockfile_kind,
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, PlainRangeLinks, active_lockfile_has_conflict_markers,
-    aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
-    parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
-    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
-    records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies, write_lockfile,
-    write_lockfile_as, write_lockfile_preserving_existing,
+    Error, LockfileKind, ParseOptions, RequiredElsewhere, aube_lock_filename, build_canonical_map,
+    detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
+    parse_lockfile_for_projects, parse_lockfile_with_kind, parse_lockfile_with_kind_and_options,
+    pnpm_lock_filename, read_lockfile, records_trusted_dependencies, rewrite_lockfile_as,
+    sync_trusted_dependencies, write_lockfile, write_lockfile_as,
+    write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
-pub use merge::{MergeReport, merge_branch_lockfiles};
-pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
+pub use merge::{MergeReport, merge_branch_lockfiles, merge_conflicted_lockfile};
+pub use override_blocks::{
+    Projects, linked_directories, project_blocks, project_ident, without_peers,
+};
+pub use projects::{ProjectFold, locked_key};
+pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registry_in_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
-    shared_local_dep_path,
+    git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,
+    names_git_commit, names_git_subpath, parse_git_spec, parse_hosted_git,
+    parse_hosted_git_tarball, resolve_dep_edge, shared_local_dep_path, with_declared_subpath,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
 use aube_util::overrides::OverrideMap;
+use aube_util::pkg::PlainRanges;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Most npm packages declare zero or one entry in `os`, `cpu`,
@@ -55,6 +66,9 @@ pub struct LockfileGraph {
     pub importers: BTreeMap<String, Vec<DirectDep>>,
     /// All resolved packages.
     pub packages: BTreeMap<String, LockedPackage>,
+    /// The lockfile this was read from says in a key which named registry a package is
+    /// from. See [`Self::names_registries`].
+    pub registries_in_keys: bool,
     /// The workspace members that the npm lockfile this was read from has as
     /// registry packages. The graph links them.
     pub unlinked_members: BTreeSet<UnlinkedMember>,
@@ -132,7 +146,8 @@ pub struct LockfileGraph {
     pub bun_config_version: Option<u32>,
     /// The `lockfileVersion` of the `bun.lock` this was read from. Bun keeps it, 1 or
     /// 2. Version 2 has the same content and stricter checks: Bun then refuses a
-    /// package that comes from outside the registry without an integrity.
+    /// package that comes from outside the registry without an integrity. Version 3
+    /// adds overrides with a parent or a range.
     pub bun_lockfile_version: Option<u32>,
     /// Top-level `patchedDependencies:` block mirrored by bun 1.1+ and
     /// pnpm 9+. Key: selector (`lodash@4.17.21`); value is the relative
@@ -185,7 +200,13 @@ pub struct LockfileGraph {
     /// the root). Stores anything in the
     /// workspace entry the typed model doesn't capture so a parse/
     /// write cycle doesn't drop fields the user (or bun) wrote there.
+    /// Of a pnpm lockfile, a project's `dependenciesMeta`, `linkDirectory`
+    /// and `publishDirectory`.
     pub workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// The peers each importer of a Bun project requires in its `package.json`, with
+    /// their ranges. Bun installs them in production too, whichever section gives them
+    /// a version.
+    pub required_peers: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// A workspace member with an entry in an npm lockfile, or a place in an installed
@@ -293,6 +314,20 @@ pub struct LockfileSettings {
     /// pnpm's `exclude-links-from-lockfile` — not yet honored by aube
     /// but round-tripped for lockfile compatibility.
     pub exclude_links_from_lockfile: bool,
+    /// pnpm's `dedupePeers`: peer suffixes name each peer without its own peers.
+    /// pnpm refuses a frozen install when the lockfile and the project disagree.
+    pub dedupe_peers: bool,
+    /// pnpm's `peersSuffixMaxLength`: a longer peer suffix is written as a hash.
+    /// Compared as `dedupe_peers` is.
+    pub peers_suffix_max_length: u64,
+    /// pnpm's `injectWorkspacePackages`: a project gets a copy of another one it
+    /// depends on, with peers of its own, where the two would differ. Compared as
+    /// `dedupe_peers` is. This engine always links the projects, so
+    /// `write_lockfile_with` says when the header keeps the line.
+    pub inject_workspace_packages: bool,
+    /// What pnpm 12 adds under `lockfile.includeResolutionSettings`, all of it or
+    /// nothing. With that on, pnpm refuses a frozen install when one differs.
+    pub resolution: Option<ResolutionSettings>,
     /// pnpm's `lockfile-include-tarball-url` — when true the writer
     /// emits the full registry tarball URL in each package's
     /// `resolution.tarball:` field alongside `integrity:`. Makes the
@@ -308,9 +343,25 @@ impl Default for LockfileSettings {
         Self {
             auto_install_peers: true,
             exclude_links_from_lockfile: false,
+            dedupe_peers: false,
+            peers_suffix_max_length: 1000,
+            inject_workspace_packages: false,
+            resolution: None,
             lockfile_include_tarball_url: false,
         }
     }
+}
+
+/// See [`LockfileSettings::resolution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionSettings {
+    /// Recorded for pnpm alone, which then dedupes on every resolve.
+    pub auto_dedupe: bool,
+    /// Recorded for pnpm alone, as nothing here makes copies of a project.
+    pub dedupe_injected_deps: bool,
+    pub dedupe_peer_dependents: bool,
+    /// `linkWorkspacePackages`.
+    pub plain_ranges: PlainRanges,
 }
 
 /// A direct dependency of a workspace importer.
@@ -445,6 +496,22 @@ fn declarations_in(
     }
 }
 
+/// What `manifests`, the projects of a Bun workspace, give
+/// [`LockfileGraph::required_peers`].
+pub fn required_peers(
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut required = BTreeMap::new();
+    for (importer, manifest) in manifests {
+        let peers = manifest.non_optional_peer_dependencies();
+        let peers: BTreeMap<_, _> = peers.map(|(n, r)| (n.clone(), r.clone())).collect();
+        if !peers.is_empty() {
+            required.insert(importer.clone(), peers);
+        }
+    }
+    required
+}
+
 /// The dependencies `manifest` declares, each name once, from the section
 /// `precedence` installs it from and under the range of its [`range_section`].
 ///
@@ -548,8 +615,10 @@ pub fn dep_type_label(dt: DepType) -> &'static str {
 /// Shared by the pnpm writer and the resolver's `workspace:` alias
 /// rewrite, which has to synthesize the same importer-relative target
 /// the writer would later render.
+///
+/// An absolute target stays. It has no relative path from another Windows drive.
 pub fn link_from_importer(importer_path: &str, target_posix: &str) -> String {
-    if importer_path == "." {
+    if importer_path == "." || std::path::Path::new(target_posix).has_root() {
         return target_posix.to_string();
     }
     let from: Vec<&str> = importer_path
@@ -788,6 +857,12 @@ pub struct LockedPackage {
     /// the repository. For a GitHub archive it is the root folder, which has the
     /// owner's and the repository's present names, however the specifier spells them.
     pub bun_git_tag: Option<String>,
+    /// Set on a package keyed by its source whose own version the lockfile
+    /// leaves out. [`Self::version`] is then a stand-in, a reader's or Yarn's:
+    /// read it through [`Self::recorded_version`] where the package's own is
+    /// meant. An address there has no credentials, since versions are printed
+    /// and saved: [`Self::local_source`] has the whole one.
+    pub version_unrecorded: bool,
     /// `engines:` from the package's manifest, round-tripped through
     /// the lockfile so pnpm-style writers can emit the same flow-form
     /// `engines: {node: '>=8'}` line pnpm writes. Empty map means
@@ -880,6 +955,18 @@ pub struct LockedPackage {
 }
 
 impl LockedPackage {
+    /// The entry of a package from `source` for which a lockfile records no version.
+    pub fn without_version(name: &str, source: LocalSource) -> Self {
+        Self {
+            name: name.to_string(),
+            version: "0.0.0".to_string(),
+            version_unrecorded: true,
+            dep_path: source.dep_path(name),
+            local_source: Some(source),
+            ..Default::default()
+        }
+    }
+
     /// The package name to use for registry / store operations — the real
     /// name behind an npm-alias when aliased, otherwise just `name`. Used
     /// at every site that derives a tarball URL, a packument URL, or an
@@ -899,18 +986,73 @@ impl LockedPackage {
             && !self.declared_dependencies.contains_key(name)
     }
 
+    /// Whether the package itself depends on `name`, for an edge that may be there for
+    /// one of its peers. A pnpm lockfile records no declarations, but it has an optional
+    /// peer among the optional dependencies. It tells nothing about a required one,
+    /// which then counts as the peer.
+    pub fn is_own_dependency(&self, name: &str) -> bool {
+        if !self.dependencies.contains_key(name) {
+            return false;
+        }
+        if !self.peer_dependencies.contains_key(name)
+            || self.declared_dependencies.contains_key(name)
+        {
+            return true;
+        }
+        let meta = self.peer_dependencies_meta.get(name);
+        !self.declared_dependencies_known
+            && meta.is_some_and(|meta| meta.optional)
+            && !self.optional_dependencies.contains_key(name)
+    }
+
     /// The range that asks for this very package under [`Self::name`]. An alias names its
     /// package, since a tool would look the version up under the alias. A repository says
-    /// it is one, since yarn v1 takes an address without `.git` for an archive.
+    /// it is one: yarn v1 takes an address without `.git` for an archive, and npm a
+    /// `file:` one for a folder and an `ssh:` one for nothing it knows.
     pub fn exact_range(&self) -> String {
         match (&self.local_source, &self.alias_of) {
-            (Some(source @ LocalSource::Git(git)), _) if git.url.starts_with("http") => {
+            (Some(source @ LocalSource::Git(git)), _) if !git.url.starts_with("git") => {
                 format!("git+{}", source.specifier())
             }
             (Some(source), _) => source.specifier(),
             (None, Some(real)) => format!("npm:{real}@{}", self.version),
             (None, None) => self.version.clone(),
         }
+    }
+
+    /// The package's own version, or `None` when `version` stands in for one
+    /// the lockfile doesn't record.
+    pub fn recorded_version(&self) -> Option<&str> {
+        (!self.version_unrecorded).then_some(self.version.as_str())
+    }
+
+    /// What a listing of `importer`'s dependencies prints as the version: the
+    /// recorded one, else where the package comes from (`link:../react`), as pnpm
+    /// prints it, without its credentials. A stand-in that is no version, like Bun's,
+    /// says that itself.
+    pub fn version_label(&self, importer: &str) -> Cow<'_, str> {
+        match &self.local_source {
+            Some(source)
+                if self.version_unrecorded
+                    && node_semver::Version::parse(&self.version).is_ok() =>
+            {
+                Cow::Owned(match source {
+                    LocalSource::Link(_) => {
+                        let target = link_from_importer(importer, &source.pnpm_path());
+                        format!("link:{target}")
+                    }
+                    _ => aube_util::url::without_credentials(&source.pnpm_specifier()),
+                })
+            }
+            _ => Cow::Borrowed(&self.version),
+        }
+    }
+
+    /// The hash `bun.lock` has for a GitHub package: that of the archive Bun installs it
+    /// from ([`HostedGit::bun_archive_url`]). Other lockfiles hash something else.
+    pub fn bun_archive_integrity(&self) -> Option<&str> {
+        let from_bun = self.version.starts_with("github:");
+        self.integrity.as_deref().filter(|_| from_bun)
     }
 
     /// Canonical `"name@version"` key used as a handle in patches,
@@ -945,35 +1087,36 @@ impl LockedPackage {
         None
     }
 
-    /// Exact approval key for non-registry package sources.
+    /// Exact approval key for non-registry package sources, and in a pnpm 12
+    /// project for a package from one of its `namedRegistries`.
     ///
     /// Name-wide build approvals are only trustworthy for packages
-    /// fetched from a registry. Source-backed entries need to be
+    /// fetched from the configured registry. The others need to be
     /// approved by their source identity as pnpm records it in
     /// lockfile keys / `allowBuilds` placeholders.
     pub fn source_approval_key(&self) -> Option<String> {
-        self.source_approval_keys().into_iter().next()
+        match &self.local_source {
+            Some(source) => Some(source.source_approval_key(self.registry_name())),
+            None => (self.named_registry().is_some()
+                && aube_util::engine_context().approves_builds_by_registry())
+            .then(|| self.registry_key()),
+        }
     }
 
-    /// Every exact-source approval key: [`Self::source_approval_key`] first,
-    /// then for a Git clone pnpm's `name@git+…#sha` spelling. Empty for a
-    /// registry package.
-    pub fn source_approval_keys(&self) -> Vec<String> {
-        self.local_source
-            .as_ref()
-            .map(|source| source.source_approval_keys(self.registry_name()))
-            .unwrap_or_default()
+    /// What an install calls this package's build where it reports or records one.
+    pub fn build_key(&self) -> String {
+        self.source_approval_key()
+            .unwrap_or_else(|| self.spec_key())
     }
 
-    /// Repository-wide approval key for a Git-backed package source.
-    ///
-    /// Unlike [`Self::source_approval_key`], this deliberately omits the
-    /// resolved commit. It is only used for an explicit `allowBuilds`
-    /// `git+<repository>` rule, never for package-name approval.
-    pub fn git_repository_approval_key(&self) -> Option<String> {
-        self.local_source
-            .as_ref()?
-            .git_repository_approval_key(self.registry_name())
+    /// The names a build rule can give this package. One from outside the
+    /// registry goes by its own name and by the one the project installs it as.
+    /// An `npm:` alias goes by the registry's name alone, or it could borrow
+    /// another package's approval.
+    pub fn build_rule_names(&self) -> impl Iterator<Item = &str> {
+        let installed_as =
+            (self.local_source.is_some() && self.alias_of.is_some()).then_some(self.name.as_str());
+        std::iter::once(self.registry_name()).chain(installed_as)
     }
 
     /// Declared peer ranges with pnpm's meta-only peers folded in as `*`.
@@ -1022,6 +1165,7 @@ mod locked_package_tests {
             alias_of: None,
             yarn_checksum: None,
             bun_git_tag: None,
+            version_unrecorded: false,
             engines: BTreeMap::new(),
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
@@ -1121,7 +1265,10 @@ mod locked_package_tests {
             pkg.source_approval_key(),
             Some("pkg@file:vendor/pkg".to_string())
         );
-        assert_eq!(pkg.source_approval_keys(), ["pkg@file:vendor/pkg"]);
+        assert_eq!(
+            pkg.source_approval_key().as_deref(),
+            Some("pkg@file:vendor/pkg")
+        );
     }
 
     #[test]
@@ -1141,6 +1288,196 @@ mod locked_package_tests {
     }
 
     #[test]
+    fn a_git_source_is_written_as_pnpm_writes_it() {
+        let commit = "0123456789012345678901234567890123456789";
+        for (url, subpath, written) in [
+            (
+                "https://h.example/o/r.git",
+                None,
+                "git+https://h.example/o/r.git#",
+            ),
+            (
+                "ssh://git@h.example/o/r.git",
+                None,
+                "git+ssh://git@h.example/o/r.git#",
+            ),
+            (
+                "git+ssh://git@h.example/o/r.git",
+                None,
+                "git+ssh://git@h.example/o/r.git#",
+            ),
+            (
+                "git@h.example:o/r.git",
+                None,
+                "git+ssh://git@h.example/o/r.git#",
+            ),
+            ("file:///srv/r.git", None, "git+file:///srv/r.git#"),
+            (
+                "https://h.example/o/r.git",
+                Some("packages/sub"),
+                "git+https://h.example/o/r.git#",
+            ),
+        ] {
+            let source = LocalSource::Git(GitSource {
+                url: url.to_string(),
+                committish: None,
+                resolved: commit.to_string(),
+                integrity: None,
+                subpath: subpath.map(str::to_string),
+            });
+            let path = subpath.map_or(String::new(), |path| format!("&path:/{path}"));
+            assert_eq!(source.pnpm_specifier(), format!("{written}{commit}{path}"));
+            assert_eq!(
+                source.git_repository_approval_key("dep"),
+                Some(format!("dep@{}", written.trim_end_matches('#')))
+            );
+        }
+    }
+
+    /// The folder's manifest has its version. What a reader or Yarn puts in its
+    /// place must not pass for it.
+    #[test]
+    fn no_format_records_a_version_for_a_linked_folder() {
+        for (file, text) in [
+            (
+                "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      linked:\n        \
+                 specifier: link:./linked\n        version: link:linked\n",
+            ),
+            (
+                "package-lock.json",
+                r#"{ "name": "root", "lockfileVersion": 3, "packages": {
+                    "": { "dependencies": { "linked": "file:linked" } },
+                    "linked": {},
+                    "node_modules/linked": { "resolved": "linked", "link": true }
+                } }"#,
+            ),
+            (
+                "yarn.lock",
+                "# yarn lockfile v1\n\n\n\"linked@link:./linked\":\n  version \"0.0.0\"\n  uid \"\"\n",
+            ),
+            (
+                "yarn.lock",
+                "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"linked@portal:./linked\":\n  \
+                 version: 0.0.0-use.local\n  resolution: \"linked@portal:./linked\"\n  \
+                 languageName: node\n  linkType: soft\n",
+            ),
+            (
+                "bun.lock",
+                r#"{ "lockfileVersion": 1,
+                    "workspaces": { "": { "name": "root", "dependencies": { "linked": "link:linked" } } },
+                    "packages": { "linked": ["linked@link:linked", {}] } }"#,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(file), text).unwrap();
+            let graph = parse_lockfile(dir.path(), &aube_manifest::PackageJson::default())
+                .unwrap_or_else(|e| panic!("{text}\n{e}"));
+            let linked = graph.packages.values().find(|pkg| pkg.name == "linked");
+            let linked = linked.unwrap_or_else(|| panic!("no package in {text}"));
+            assert_eq!(linked.recorded_version(), None, "{text}");
+            let listed = linked.version_label(".");
+            assert!(!listed.starts_with("0.0.0"), "listed as {listed}: {text}");
+        }
+    }
+
+    /// A version is printed and saved. Where the lockfile has an address in place of
+    /// one, it is read without the credentials, and written back with them.
+    #[test]
+    fn an_address_in_place_of_a_version_has_no_credentials() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let git = format!("git+https://ci:secret@github.com/acme/dep#{commit}");
+        let tarball = "https://ci:secret@h.example/dep.tgz?X-Amz-Signature=secret";
+        let bun = |address: &str, tag: &str| {
+            format!(
+                r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "dependencies": {{ "dep": "{address}" }} }} }},
+                    "packages": {{ "dep": ["dep@{address}", {{}}{tag}] }} }}"#
+            )
+        };
+        // pnpm's reader gives a direct archive a placeholder, and one below another
+        // package its address.
+        let pnpm = format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      parent:\n        \
+             specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  dep@{tarball}:\n    \
+             resolution: {{integrity: sha512-dep, tarball: {tarball}}}\n\n  parent@1.0.0:\n    \
+             resolution: {{integrity: sha512-parent}}\n\nsnapshots:\n\n  dep@{tarball}: {{}}\n\n  \
+             parent@1.0.0:\n    dependencies:\n      dep: {tarball}\n"
+        );
+        let read_as = "https://h.example/dep.tgz?X-Amz-Signature=***".to_string();
+        for (kind, text, address, version) in [
+            (
+                LockfileKind::Bun,
+                bun(&git, &format!(r#", "{commit}""#)),
+                git.as_str(),
+                format!("git+https://github.com/acme/dep#{commit}"),
+            ),
+            (
+                LockfileKind::Bun,
+                bun(tarball, ""),
+                tarball,
+                read_as.clone(),
+            ),
+            (LockfileKind::Pnpm, pnpm, tarball, read_as),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(kind.filename());
+            std::fs::write(&file, &text).unwrap();
+            let dependencies = match kind {
+                LockfileKind::Pnpm => serde_json::json!({ "parent": "1.0.0" }),
+                _ => serde_json::json!({ "dep": address }),
+            };
+            let manifest: aube_manifest::PackageJson =
+                serde_json::from_value(serde_json::json!({ "dependencies": dependencies }))
+                    .unwrap();
+            let graph = parse_lockfile(dir.path(), &manifest).unwrap();
+            let dep = graph.packages.values().find(|pkg| pkg.name == "dep");
+            let dep = dep.unwrap_or_else(|| panic!("no package in {text}"));
+            assert_eq!(dep.version, version, "{text}");
+            assert_eq!(dep.version_label("."), version, "{text}");
+
+            rewrite_lockfile_as(dir.path(), &graph, &manifest, kind).unwrap();
+            let written = std::fs::read_to_string(&file).unwrap();
+            let key = format!("dep@{address}");
+            assert!(written.contains(&key), "expected {key} in:\n{written}");
+        }
+    }
+
+    #[test]
+    fn a_listing_shows_a_recorded_version_or_the_source() {
+        let git = LocalSource::Git(GitSource {
+            url: "https://ci:secret@h.example/acme/dep".to_string(),
+            committish: None,
+            resolved: "0123456".to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let mut dep = LockedPackage::without_version("dep", git);
+        assert_eq!(
+            dep.version_label("."),
+            "git+https://h.example/acme/dep#0123456"
+        );
+        dep.version = "github:acme/dep#0123456".to_string();
+        assert_eq!(dep.version_label("."), "github:acme/dep#0123456");
+        dep.version = "0.0.0".to_string();
+        dep.version_unrecorded = false;
+        assert_eq!(dep.version_label("."), "0.0.0");
+
+        let tarball = LocalSource::RemoteTarball(RemoteTarballSource {
+            url: "https://h.example/dep.tgz?token=secret&v=1".to_string(),
+            integrity: String::new(),
+            git_hosted: false,
+        });
+        for (source, listed) in [
+            (tarball, "https://h.example/dep.tgz?token=***&v=1"),
+            (LocalSource::Link("dep".into()), "link:../../dep"),
+            (LocalSource::Link("/opt/dep".into()), "link:/opt/dep"),
+        ] {
+            let dep = LockedPackage::without_version("dep", source);
+            assert_eq!(dep.version_label("packages/app"), listed);
+        }
+    }
+
+    #[test]
     fn git_repository_approval_key_omits_resolved_commit() {
         let mut pkg = pkg();
         pkg.local_source = Some(LocalSource::Git(GitSource {
@@ -1152,7 +1489,7 @@ mod locked_package_tests {
         }));
 
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+https://github.com/acme/pkg.git".to_string())
         );
     }
@@ -1167,7 +1504,7 @@ mod locked_package_tests {
             git_hosted: true,
         }));
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+https://github.com/acme/pkg.git".to_string())
         );
 
@@ -1176,25 +1513,101 @@ mod locked_package_tests {
             integrity: String::new(),
             git_hosted: false,
         }));
-        assert_eq!(pkg.git_repository_approval_key(), None);
+        assert_eq!(
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
+            None
+        );
     }
 
     #[test]
-    fn git_clone_is_approvable_under_pnpms_spelling_too() {
-        let source = LocalSource::Git(GitSource {
-            url: "https://github.com/acme/pkg.git".to_string(),
-            committish: None,
-            resolved: "0123456789012345678901234567890123456789".to_string(),
-            integrity: None,
-            subpath: None,
-        });
-        assert_eq!(
-            source.source_approval_keys("pkg"),
-            [
-                "pkg@https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
-                "pkg@git+https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
-            ]
-        );
+    fn a_git_source_has_one_identity_and_nothing_else_has_one() {
+        const COMMIT: &str = "0123456789012345678901234567890123456789";
+        for (source, identity) in [
+            (
+                "git+https://h.example/o/r.git",
+                "git+https://h.example/o/r.git",
+            ),
+            (
+                "https://me:token@h.example/o/r.git",
+                "git+https://h.example/o/r.git",
+            ),
+            ("ssh://git@H.Example/O/r", "git+ssh://git@h.example/O/r"),
+            (
+                "ssh://git@h.example:o/r.git",
+                "git+ssh://git@h.example/o/r.git",
+            ),
+            ("git@h.example:o/r.git", "git+ssh://git@h.example/o/r.git"),
+            ("git@H.example:@O/r", "git+ssh://git@h.example/@O/r"),
+            (
+                "git@h.example:/srv/r.git",
+                "git+ssh://git@h.example/srv/r.git",
+            ),
+            (
+                "ssh://git@h.example/srv/r.git",
+                "git+ssh://git@h.example/srv/r.git",
+            ),
+            (
+                "ssh://git@[2001:DB8::1]:2222/O/r",
+                "git+ssh://git@[2001:db8::1]:2222/O/r",
+            ),
+            (
+                "ssh://git@h.example:2222/o/r",
+                "git+ssh://git@h.example:2222/o/r",
+            ),
+            ("git://h.example/o/r.git", "git+git://h.example/o/r.git"),
+            ("file:///srv/r.git", "git+file:///srv/r.git"),
+            ("o/r", "git+https://github.com/o/r"),
+            ("github:O/r", "git+https://github.com/o/r"),
+            ("gitlab:o/r", "git+https://gitlab.com/o/r"),
+            ("bitbucket:o/r", "git+https://bitbucket.org/o/r"),
+            ("git@gitlab.com:a/b/r.git", "git+https://gitlab.com/a/b/r"),
+            ("git@GitHub.com:O/r", "git+https://github.com/o/r"),
+            ("git+ssh://git@GitHub.com:o/r", "git+https://github.com/o/r"),
+            (
+                "https://me:Token@GitHub.com/o/r",
+                "git+https://github.com/o/r",
+            ),
+        ] {
+            for (pin, pinned) in [
+                (String::new(), String::new()),
+                ("#path:a/b".into(), "#path:/a/b".into()),
+                (format!("#{COMMIT}"), format!("#{COMMIT}")),
+                (
+                    format!("#{COMMIT}&path:/a/b"),
+                    format!("#{COMMIT}&path:/a/b"),
+                ),
+                (
+                    format!("#{COMMIT}&path:a/b"),
+                    format!("#{COMMIT}&path:/a/b"),
+                ),
+            ] {
+                let repository = match identity.strip_suffix(".git") {
+                    Some(bare) if pin.contains(COMMIT) => bare,
+                    _ => identity,
+                };
+                let identity = Some(format!("{repository}{pinned}"));
+                let spelled = format!("{source}{pin}");
+                assert_eq!(git_source_identity(&spelled), identity, "{spelled}");
+                let again = identity.as_deref().and_then(git_source_identity);
+                assert_eq!(again, identity, "{spelled}");
+            }
+        }
+        for other in [
+            "file:dep",
+            "file:../@scope/dep",
+            "file:../a@b:c",
+            "link:../@scope/dep",
+            "portal:packages/dep",
+            "exec:gen.js",
+            "workspace:packages/dep",
+            "https://h.example/dep.tgz",
+            "https://h.example/o/r",
+            "https://github.com/o/r/archive/refs/tags/v1.tar.gz",
+            "url+0123456789abcdef",
+            "1.0.0",
+        ] {
+            assert_eq!(git_source_identity(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -1213,8 +1626,7 @@ mod locked_package_tests {
             pkg.local_source = Some(source);
             (
                 pkg.source_approval_key(),
-                pkg.source_approval_keys(),
-                pkg.git_repository_approval_key(),
+                pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             )
         };
         assert_eq!(keys(git("me:token@")), keys(git("")));
@@ -1232,7 +1644,7 @@ mod locked_package_tests {
         }));
 
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+ssh://git@github.com/acme/pkg.git".to_string())
         );
     }
@@ -1265,6 +1677,28 @@ impl LockfileGraph {
         resolve_dep_edge(name, value, |key| self.packages.contains_key(key))
     }
 
+    /// Whether `pkg` has a copy of its own for its peer `name`, in a graph whose keys name
+    /// what provides each peer, as a pnpm lockfile's do. A key too long to name anything
+    /// counts as naming this peer.
+    pub fn satisfies_own_peer(&self, pkg: &LockedPackage, name: &str) -> bool {
+        let Some(edge) = pkg.dependencies.get(name) else {
+            return false;
+        };
+        // An alias goes by the name of its package, and a folder may by its path alone.
+        let target = self.edge_target(name, edge);
+        let provider = target.map_or(name, |key| self.packages[&key].registry_name());
+        let source = edge.contains(['@', ':']).then(|| without_peers(edge));
+        let names_it = |segment: &str| {
+            let named = segment.strip_prefix(provider);
+            named.is_some_and(|rest| rest.starts_with('@'))
+                || source.is_some_and(|source| segment.starts_with(source))
+                || !segment.contains(['@', '='])
+        };
+        !pkg.optional_dependencies.contains_key(name)
+            && !edge.starts_with("link:")
+            && !pkg.dep_path.split('(').skip(1).any(names_it)
+    }
+
     /// BFS the transitive closure of `roots` through `self.packages`,
     /// returning every reachable dep_path (roots included). Missing
     /// roots are skipped silently — a root without a matching package
@@ -1278,6 +1712,16 @@ impl LockfileGraph {
     fn transitive_closure<'a>(
         &self,
         roots: impl IntoIterator<Item = &'a str>,
+    ) -> std::collections::HashSet<String> {
+        self.closure_along(roots, |_, _| true)
+    }
+
+    /// [`Self::transitive_closure`] along the edges `follow` accepts, given the
+    /// package and the dependency's name.
+    fn closure_along<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a str>,
+        follow: impl Fn(&LockedPackage, &str) -> bool,
     ) -> std::collections::HashSet<String> {
         let mut reachable: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
@@ -1295,6 +1739,9 @@ impl LockfileGraph {
             for (child_name, child_version) in
                 pkg.dependencies.iter().chain(&pkg.optional_dependencies)
             {
+                if !follow(pkg, child_name) {
+                    continue;
+                }
                 // Resolve across reader conventions (yarn full dep_path,
                 // npm/pnpm tail, git/tarball URL); `None` = edge outside the
                 // graph, skip. A raw `name@tail` reconstruction doubled the
@@ -1583,6 +2030,18 @@ impl LockfileGraph {
             .collect()
     }
 
+    /// Every package reachable from `roots` (dep paths), themselves included.
+    pub fn reached_from<'a>(
+        &'a self,
+        roots: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = &'a LockedPackage> {
+        let reached = self.transitive_closure(roots);
+        self.packages
+            .iter()
+            .filter(move |(dep_path, _)| reached.contains(*dep_path))
+            .map(|(_, pkg)| pkg)
+    }
+
     /// The graph restricted to what some importer reaches. A lockfile can still
     /// carry an entry nothing requests; Yarn 1 and pnpm install none, and the
     /// install drops it through [`Self::retain_reached`], the same walk.
@@ -1618,12 +2077,41 @@ impl LockfileGraph {
     where
         F: Fn(&DirectDep) -> bool,
     {
+        self.filter_importers(|_, dep| keep(dep))
+    }
+
+    /// [`Self::filter_deps`] by section: what is installed when only the
+    /// sections `wanted` accepts are.
+    pub fn filter_sections(&self, wanted: impl Fn(DepType) -> bool) -> LockfileGraph {
+        self.filter_importers(|importer, dep| self.is_in_sections(importer, dep, &wanted))
+    }
+
+    /// Whether `dep`, a dependency of `importer`, is installed when only the
+    /// sections `wanted` accepts are: its own section, or `dependencies` for a
+    /// peer that a Bun project requires.
+    pub fn is_in_sections(
+        &self,
+        importer: &str,
+        dep: &DirectDep,
+        wanted: impl Fn(DepType) -> bool,
+    ) -> bool {
+        wanted(dep.dep_type)
+            || wanted(DepType::Production)
+                && self
+                    .required_peers
+                    .get(importer)
+                    .is_some_and(|peers| peers.contains_key(&dep.name))
+    }
+
+    /// [`Self::filter_deps`] where `keep` also gets the importer's path.
+    pub fn filter_importers(&self, keep: impl Fn(&str, &DirectDep) -> bool) -> LockfileGraph {
         // Filter each importer's DirectDep list.
         let importers: BTreeMap<String, Vec<DirectDep>> = self
             .importers
             .iter()
             .map(|(path, deps)| {
-                let filtered: Vec<DirectDep> = deps.iter().filter(|d| keep(d)).cloned().collect();
+                let filtered: Vec<DirectDep> =
+                    deps.iter().filter(|dep| keep(path, dep)).cloned().collect();
                 (path.clone(), filtered)
             })
             .collect();
@@ -1639,6 +2127,7 @@ impl LockfileGraph {
         LockfileGraph {
             importers,
             packages,
+            registries_in_keys: self.registries_in_keys,
             unlinked_members: self.unlinked_members.clone(),
             // Preserve the source graph's settings — filter is a
             // structural operation, not a resolution-mode reset.
@@ -1670,7 +2159,28 @@ impl LockfileGraph {
             runtimes: self.runtimes.clone(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
+            required_peers: self.required_peers.clone(),
         }
+    }
+
+    /// Drop each catalog entry that no importer's specifier asks for any more.
+    /// pnpm records only the others. Bun records every entry the project
+    /// declares, so a `bun.lock` keeps them all.
+    pub fn drop_unasked_catalog_entries(&mut self, kind: LockfileKind) {
+        if kind == LockfileKind::Bun {
+            return;
+        }
+        let direct = self.importers.values().flatten();
+        let skipped = self.skipped_optional_dependencies.values().flatten();
+        let asked: BTreeSet<(&str, &str)> = direct
+            .filter_map(|dep| Some((dep.name.as_str(), dep.specifier.as_deref()?)))
+            .chain(skipped.map(|(name, specifier)| (name.as_str(), specifier.as_str())))
+            .filter_map(|(name, specifier)| Some((aube_util::pkg::catalog_name(specifier)?, name)))
+            .collect();
+        self.catalogs.retain(|catalog, entries| {
+            entries.retain(|name, _| asked.contains(&(catalog.as_str(), name.as_str())));
+            !entries.is_empty()
+        });
     }
 
     /// Produce a new `LockfileGraph` rooted at the importer at
@@ -1700,10 +2210,7 @@ impl LockfileGraph {
         let src_deps = self.importers.get(importer_path)?;
         let kept: Vec<DirectDep> = src_deps.iter().filter(|d| keep(d)).cloned().collect();
 
-        // BFS the transitive closure from retained roots, scoped to
-        // just this importer's kept direct deps.
-        let reachable = self.transitive_closure(kept.iter().map(|d| d.dep_path.as_str()));
-        let packages = self.packages_restricted_to(&reachable);
+        let (kept, packages) = self.take_out(kept);
 
         // Per-importer metadata: keep only the retained importer's
         // entry, rekeyed to `.`. The source workspace's other
@@ -1715,6 +2222,8 @@ impl LockfileGraph {
 
         let own_runtimes = self.runtimes.get(importer_path).cloned();
         let runtimes = own_runtimes.map(|pins| (".".to_string(), pins));
+        let own_fields = self.workspace_extra_fields.get(importer_path).cloned();
+        let extra_fields = own_fields.map(|fields| (".".to_string(), fields));
 
         let mut importers = BTreeMap::new();
         importers.insert(".".to_string(), kept);
@@ -1722,6 +2231,7 @@ impl LockfileGraph {
         Some(LockfileGraph {
             importers,
             packages,
+            registries_in_keys: self.registries_in_keys,
             unlinked_members: self.unlinked_members.clone(),
             settings: self.settings.clone(),
             overrides: self.overrides.clone(),
@@ -1741,8 +2251,50 @@ impl LockfileGraph {
             trusted_dependencies: self.trusted_dependencies.clone(),
             runtimes: runtimes.into_iter().collect(),
             extra_fields: self.extra_fields.clone(),
-            workspace_extra_fields: self.workspace_extra_fields.clone(),
+            workspace_extra_fields: extra_fields.into_iter().collect(),
+            required_peers: self
+                .required_peers
+                .get(importer_path)
+                .map(|peers| (".".to_string(), peers.clone()))
+                .into_iter()
+                .collect(),
         })
+    }
+
+    /// The lockfile's header: everything but the projects and their packages.
+    pub fn header(&self) -> LockfileGraph {
+        LockfileGraph {
+            settings: self.settings.clone(),
+            overrides: self.overrides.clone(),
+            package_extensions_checksum: self.package_extensions_checksum.clone(),
+            pnpmfile_checksum: self.pnpmfile_checksum.clone(),
+            ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
+            patched_dependencies: self.patched_dependencies.clone(),
+            patched_dependency_hashes: self.patched_dependency_hashes.clone(),
+            registries_in_keys: self.registries_in_keys,
+            ..Default::default()
+        }
+    }
+
+    /// Leave in the header only what `other` records too. The rest is one project's
+    /// own, where each has a lockfile to itself.
+    pub fn keep_shared_header(&mut self, other: &LockfileGraph) {
+        fn keep<T: Default + PartialEq>(field: &mut T, other: &T) {
+            if field != other {
+                *field = T::default();
+            }
+        }
+        keep(&mut self.settings, &other.settings);
+        keep(&mut self.overrides, &other.overrides);
+        let checksum = &mut self.package_extensions_checksum;
+        keep(checksum, &other.package_extensions_checksum);
+        keep(&mut self.pnpmfile_checksum, &other.pnpmfile_checksum);
+        let ignored = &mut self.ignored_optional_dependencies;
+        keep(ignored, &other.ignored_optional_dependencies);
+        keep(&mut self.patched_dependencies, &other.patched_dependencies);
+        let hashes = &mut self.patched_dependency_hashes;
+        keep(hashes, &other.patched_dependency_hashes);
+        self.registries_in_keys |= other.registries_in_keys;
     }
 
     /// Move everything recorded for the importer `from` to the key `to`.
@@ -1755,18 +2307,23 @@ impl LockfileGraph {
         rename(&mut self.runtimes, from, to);
         rename(&mut self.skipped_optional_dependencies, from, to);
         rename(&mut self.workspace_extra_fields, from, to);
+        rename(&mut self.required_peers, from, to);
         rename(&mut self.importers, from, to)
     }
 
-    /// Pass the path of every path-based local package (`file:`, `link:`,
-    /// `portal:`, `exec:`) through `rebase`, re-keying it and every importer
-    /// and package edge that points at it.
+    /// Pass the path of every patch and of every path-based local package (`file:`,
+    /// `link:`, `portal:`, `exec:`) through `rebase`, re-keying the package and
+    /// every importer and package edge that points at it.
     ///
     /// The resolver and linker keep those paths relative to the workspace
     /// root, while a per-project lockfile (`sharedWorkspaceLockfile=false`)
     /// records them relative to its own project, as pnpm does. This moves a
     /// graph between the two frames.
     pub fn rebase_local_paths(&mut self, rebase: impl Fn(&std::path::Path) -> std::path::PathBuf) {
+        for patch in self.patched_dependencies.values_mut() {
+            let rebased = rebase(patch.as_ref());
+            *patch = aube_util::path::normalize_dep_path(&rebased.to_string_lossy());
+        }
         let mut renames: BTreeMap<String, String> = BTreeMap::new();
         for (key, pkg) in &mut self.packages {
             let Some(local) = pkg.local_source.as_mut() else {
@@ -1825,6 +2382,16 @@ impl LockfileGraph {
         }
     }
 
+    /// The keys of the copies that projects of the workspace have of one another.
+    pub(crate) fn project_copies(&self) -> impl Iterator<Item = &String> {
+        self.packages.iter().filter_map(|(key, pkg)| {
+            let Some(LocalSource::Directory(dir)) = &pkg.local_source else {
+                return None;
+            };
+            self.project_at(&dir.to_string_lossy()).map(|_| key)
+        })
+    }
+
     /// Overlay per-package metadata fields from `prior` onto `self`
     /// for every `(name, version)` that survives in both graphs.
     /// Carries forward only fields the abbreviated packument (npm
@@ -1844,7 +2411,7 @@ impl LockfileGraph {
         // the same prior entry.
         let prior_index = build_canonical_map(prior);
         for pkg in self.packages.values_mut() {
-            let key = pkg.spec_key();
+            let key = pkg.source_key();
             let Some(prior_pkg) = prior_index.get(&key) else {
                 continue;
             };
@@ -1885,6 +2452,7 @@ impl LockfileGraph {
         }
         self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
         self.bun_lockfile_version = self.bun_lockfile_version.or(prior.bun_lockfile_version);
+        self.registries_in_keys |= prior.registries_in_keys;
         // `patched_dependencies` (+ its hash sidecar) is deliberately
         // NOT carried forward: the patch config in the manifest /
         // workspace yaml is authoritative, and the CLI's

@@ -17,9 +17,12 @@ include = ["src/**/*.rs"]
 # as an identifier token (not a symbol reference) so they don't need
 # this dep at expansion time — but the `tracing::warn!` sites do.
 aube-codes = { workspace = true }
+aube-lockfile = { workspace = true }
 aube-manifest = { workspace = true }
 aube-util = { workspace = true }
+nub-given-files = { workspace = true }
 blake3 = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 miette = { workspace = true }

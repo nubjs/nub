@@ -352,7 +352,7 @@ fn scan_warn(role: Role, root: &Path) -> Vec<IgnoredField> {
     // re-verification is not — surface it as ignored.
     if role == Role::Yarn && yarnrc_top_level_bool_str(root, "enableHardenedMode") == Some(true) {
         out.push(IgnoredField {
-            field: "enableHardenedMode",
+            field: "enableHardenedMode".into(),
             fix: "nub verifies every tarball's checksum by default; the extra \
                   registry-range re-verification is not applied"
                 .to_string(),
@@ -362,7 +362,7 @@ fn scan_warn(role: Role, root: &Path) -> Vec<IgnoredField> {
     // role that isn't pnpm is dropped silently by the scope filter. Surface it.
     if role != Role::Pnpm && manifest_has_pnpm_overrides(root) {
         out.push(IgnoredField {
-            field: "pnpm.overrides",
+            field: "pnpm.overrides".into(),
             fix: "nub mirrors this project's package manager and does not apply another PM's \
                   branded config; move the pins to `overrides` or `resolutions`"
                 .to_string(),
@@ -451,6 +451,25 @@ fn npmrc_value_in(paths: &[PathBuf], key: &str) -> Option<String> {
 /// knobs read from the neutral `.npmrc` surface (the verify-deps policy).
 pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -> Option<String> {
     npmrc_value_in(&npmrc_paths_inner(root, include_global), key)
+}
+
+/// A setting from the YAML files an install of the pnpm project at `dir` reads,
+/// for the commands that start without the engine: its `pnpm-workspace.yaml`,
+/// then, from pnpm 11 on, the user's `config.yaml`. Both are pnpm's, and the
+/// config policy keeps them closed in any other project. A workspace answers for
+/// the scripts of a project below it that it doesn't list, too, after the project
+/// itself.
+pub(crate) fn pnpm_yaml_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
+    super::ensure_engine_config_policy();
+    let own = aube_manifest::workspace::find_workspace_yaml_root(dir);
+    let around = aube_manifest::workspace::enclosing_workspaces(own.as_deref().unwrap_or(dir));
+    own.into_iter()
+        .chain(around)
+        .find_map(|root| aube_manifest::workspace::load_key(&root, key).ok()?)
+        .or_else(|| {
+            let user = aube::commands::load_global_config_yaml().remove(key)?;
+            serde_json::to_value(user).ok()
+        })
 }
 
 fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {
@@ -625,7 +644,7 @@ mod tests {
     /// set→use→restore window must be held under a lock or it races sibling
     /// tests — every `scan_unsupported_config` call reads
     /// `dirs_next::home_dir()`. Poison-recovering, matching the crate's other
-    /// process-global seams (`RELEASE_ENV_LOCK`, `CWD_LOCK`).
+    /// process-global seams (`env_lock`, `CWD_LOCK`).
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// [`npm_omit_include`]'s read for `project`, with an empty temp dir as the

@@ -1,8 +1,9 @@
 use super::{
     RegistryClient, build_http_client, build_http_tarball_client, load_node_extra_ca_certs,
 };
-use crate::NetworkMode;
 use crate::config::{FetchPolicy, NpmConfig};
+use crate::{NetworkMode, RegistryPackage};
+use aube_util::NamedRegistries;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -79,17 +80,22 @@ impl RegistryClient {
             packument_in_flight: Mutex::new(aube_util::collections::FxMap::default()),
             config,
             network_mode: NetworkMode::Online,
+            distrusted: Mutex::default(),
             fetch_policy,
-            named_routes: std::sync::RwLock::new(BTreeMap::new()),
-            named_registries: Vec::new(),
+            named_registries: NamedRegistries::default(),
+            asked_registries: Default::default(),
         }
     }
 
-    /// The URLs of the project's `namedRegistries`, which can share a host with
-    /// the configured registry.
-    pub fn with_named_registries(mut self, urls: impl IntoIterator<Item = String>) -> Self {
-        self.named_registries = urls.into_iter().collect();
+    /// The project's `namedRegistries`. One of them can share a host with the
+    /// configured registry.
+    pub fn with_named_registries(mut self, registries: NamedRegistries) -> Self {
+        self.named_registries = registries;
         self
+    }
+
+    pub fn named_registries(&self) -> &NamedRegistries {
+        &self.named_registries
     }
 
     /// Return (and lazily insert) the per-name mutex from
@@ -120,54 +126,35 @@ impl RegistryClient {
         self
     }
 
-    /// Fire-and-forget HEAD request against the configured registry to
-    /// warm the TLS + TCP + HTTP/2 handshake before the resolver starts
-    /// requesting packuments. Saves one round-trip on cold installs
-    /// (~50-150 ms on a 50 ms-RTT path) by overlapping the handshake
-    /// with manifest parsing.
+    /// Fire-and-forget HEAD request against each registry that `packages`
+    /// come from, to warm the TLS + TCP + HTTP/2 handshake before the
+    /// resolver starts requesting packuments. Saves one round-trip on cold
+    /// installs (~50-150 ms on a 50 ms-RTT path). A registry that is only
+    /// configured hears nothing.
     ///
     /// `AUBE_DISABLE_SPECULATIVE_TLS=1` skips the prewarm. Wrong
     /// registry, network failure, or auth rejection are all silently
     /// dropped: the response is discarded; subsequent real requests
     /// take the standard path.
-    pub fn prewarm_connection(&self) {
+    pub fn prewarm_connection<'a>(&self, packages: impl IntoIterator<Item = &'a str>) {
         if matches!(self.network_mode, NetworkMode::Offline) {
             return;
-        }
-        // HEAD on every distinct registry root the install may touch:
-        // the default registry, every scoped registry from `.npmrc`
-        // (`@org:registry=...`), and every per-uri auth registry that
-        // owns its own pool. Prewarming only the default registry
-        // forces the first scoped/auth-uri packument to pay the full
-        // TLS+TCP+ALPN cost on the cold path.
-        //
-        // `aube_util::http::prewarm` honors `AUBE_DISABLE_SPECULATIVE_TLS=1`.
-        let registry = &self.config.registry;
-        let mut targets: Vec<(reqwest::Client, String)> =
-            vec![(self.http_for(registry).clone(), registry.clone())];
-        // Lowercase + trim trailing `/` so `Registry.NPMjs.org` and
-        // `https://registry.npmjs.org/` collapse to the same prewarm
-        // target. URL hosts are case-insensitive per RFC 3986 §3.2.2.
-        let normalize = |u: &str| u.trim_end_matches('/').to_ascii_lowercase();
-        for url in self.config.scoped_registries.values() {
-            let trimmed = normalize(url);
-            if !targets.iter().any(|(_, u)| normalize(u) == trimmed) {
-                let client = self.http_for(url).clone();
-                targets.push((client, url.clone()));
-            }
         }
         // The HEAD requests below populate the shared DNS cache
         // (`aube_util::http::dns`) as a side effect of connecting, so
         // the prewarm itself is the DNS warm-up; no extra lookup needed.
-        aube_util::http::prewarm::spawn_head(targets);
+        let registries = self.config.registries_of(packages).into_iter();
+        aube_util::http::prewarm::spawn_head(
+            registries.map(|url| (self.http_for(url).clone(), url.to_string())),
+        );
     }
 
     pub fn network_mode(&self) -> NetworkMode {
         self.network_mode
     }
 
-    pub fn uses_default_npm_registry_for(&self, name: &str) -> bool {
-        self.registry_url_for(name).trim_end_matches('/') == "https://registry.npmjs.org"
+    pub fn uses_default_npm_registry_for(&self, package: &RegistryPackage) -> bool {
+        self.registry_url_for(package).trim_end_matches('/') == "https://registry.npmjs.org"
     }
 }
 

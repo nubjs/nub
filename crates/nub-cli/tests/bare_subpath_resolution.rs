@@ -7,15 +7,12 @@
 //! probing that #562 asked for, and the `exports` encapsulation it must not
 //! breach.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn work_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-subpath-{}-{name}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-subpath-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -64,7 +61,7 @@ fn fixture(name: &str) -> PathBuf {
 /// `(major, minor)` of the `node` first on PATH. 22.15 is the fast-tier floor; the
 /// classic `require.extensions` behavior one test below pins exists only under it.
 fn path_node_version() -> Option<(u32, u32)> {
-    let out = Command::new("node").arg("--version").output().ok()?;
+    let out = scratch::command("node").arg("--version").output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -79,13 +76,9 @@ fn on_compat_tier() -> bool {
 }
 
 fn run(dir: &Path, entry: &str) -> (String, String) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg(dir.join(entry).to_str().unwrap())
         .current_dir(dir)
-        .env(
-            "XDG_CACHE_HOME",
-            std::env::temp_dir().join(format!("nub-subpath-cache-{}", std::process::id())),
-        )
         .output()
         .expect("failed to spawn nub");
     (
@@ -293,14 +286,10 @@ module.exports = { who: v };
         r#"console.log("who:" + require("@repro/ws").who);
 "#,
     );
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg(dir.join("entry.cjs").to_str().unwrap())
         .current_dir(&dir)
         .env("NODE_OPTIONS", "--preserve-symlinks")
-        .env(
-            "XDG_CACHE_HOME",
-            std::env::temp_dir().join(format!("nub-subpath-cache-{}", std::process::id())),
-        )
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -501,14 +490,10 @@ const viaSubpath = require("@repro/jslib/state").id;
 console.log("same:" + (viaBare === viaSubpath));
 "#,
     );
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg(dir.join("entry.cjs").to_str().unwrap())
         .current_dir(&dir)
         .env("NODE_OPTIONS", "--preserve-symlinks")
-        .env(
-            "XDG_CACHE_HOME",
-            std::env::temp_dir().join(format!("nub-subpath-cache-{}", std::process::id())),
-        )
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -550,14 +535,10 @@ fn preserve_symlinks_still_loads_a_workspace_ts_subpath() {
 console.log("got:" + x);
 "#,
     );
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg(dir.join("entry.ts").to_str().unwrap())
         .current_dir(&dir)
         .env("NODE_OPTIONS", "--preserve-symlinks")
-        .env(
-            "XDG_CACHE_HOME",
-            std::env::temp_dir().join(format!("nub-subpath-cache-{}", std::process::id())),
-        )
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -599,14 +580,10 @@ export const lang: string = p.lang;
 console.log("lang:" + lang);
 "#,
     );
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg(dir.join("entry.ts").to_str().unwrap())
         .current_dir(&dir)
         .env("NODE_OPTIONS", "--preserve-symlinks")
-        .env(
-            "XDG_CACHE_HOME",
-            std::env::temp_dir().join(format!("nub-subpath-cache-{}", std::process::id())),
-        )
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);

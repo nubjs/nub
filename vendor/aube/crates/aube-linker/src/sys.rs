@@ -867,7 +867,9 @@ fn is_safe_prog(prog: &str) -> bool {
 fn default_launch_for_target(target: &Path, content: &[u8], allow_direct: bool) -> BinLaunch {
     match target.extension().and_then(|e| e.to_str()) {
         Some("js" | "cjs" | "mjs") => BinLaunch::Interpreter("node".to_string()),
-        Some("cmd" | "bat") => BinLaunch::Interpreter("cmd".to_string()),
+        // Not `cmd <file>`: without `/c` that is a prompt, and `/c` misreads a quoted
+        // path followed by a quoted argument.
+        Some("cmd" | "bat") => BinLaunch::Direct,
         Some("ps1") => BinLaunch::Interpreter("pwsh".to_string()),
         Some("sh") => BinLaunch::Interpreter("sh".to_string()),
         Some(ext) if allow_direct && ext.eq_ignore_ascii_case("exe") => BinLaunch::Direct,
@@ -970,7 +972,7 @@ fn generate_cmd_shim(
     let target = shim_path_text(CMD_BASE, rel_target_backslash);
     if matches!(launch, BinLaunch::Direct) {
         let node_path =
-            node_path_value.map_or(String::new(), |val| format!("@SET NODE_PATH={val}\r\n"));
+            node_path_value.map_or(String::new(), |val| format!("@SET \"NODE_PATH={val}\"\r\n"));
         return format!(
             "@SETLOCAL\r\n\
              {node_path}\
@@ -982,7 +984,7 @@ fn generate_cmd_shim(
     };
     let prog = safe_prog(prog);
     let node_path =
-        node_path_value.map_or(String::new(), |val| format!("@SET NODE_PATH={val}\r\n"));
+        node_path_value.map_or(String::new(), |val| format!("@SET \"NODE_PATH={val}\"\r\n"));
     format!(
         "@SETLOCAL\r\n\
          {node_path}\
@@ -1268,10 +1270,7 @@ pub fn resolve_bin_shim(path: &Path) -> io::Result<Option<ResolvedBinShim>> {
             (
                 BinShimStyle::Cmd,
                 target,
-                content
-                    .lines()
-                    .find_map(|line| line.strip_prefix("@SET NODE_PATH="))
-                    .map(|value| value.trim_end_matches('\r')),
+                content.lines().find_map(cmd_node_path),
             )
         })
     };
@@ -1345,6 +1344,17 @@ fn read_shim(path: &Path) -> io::Result<Option<String>> {
     Ok(String::from_utf8(bytes).ok())
 }
 
+/// The value of the line that sets `NODE_PATH` in a `.cmd`. Shims were once
+/// written without the quotes, which cut a path at an `&`.
+fn cmd_node_path(line: &str) -> Option<&str> {
+    let assignment = line.strip_prefix("@SET ")?;
+    assignment
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+        .unwrap_or(assignment)
+        .strip_prefix("NODE_PATH=")
+}
+
 fn parse_cmd_shim_target(content: &str) -> Option<&str> {
     let mut lines = content.lines();
     if lines.next()?.trim_end_matches('\r') != "@SETLOCAL" {
@@ -1352,7 +1362,7 @@ fn parse_cmd_shim_target(content: &str) -> Option<&str> {
     }
 
     let mut line = lines.next()?.trim_end_matches('\r');
-    if line.starts_with("@SET NODE_PATH=") {
+    if cmd_node_path(line).is_some() {
         line = lines.next()?.trim_end_matches('\r');
     }
 
@@ -1632,6 +1642,13 @@ mod tests {
         let target = dir.path().join("native.exe");
         std::fs::write(&target, b"\x7fELF").unwrap();
         assert_eq!(detect_bin_launch(&target), BinLaunch::Direct);
+    }
+
+    #[test]
+    fn a_batch_file_starts_without_an_interpreter() {
+        for target in ["pkg/tool.cmd", "pkg/tool.bat"] {
+            assert_eq!(detect_bin_launch(Path::new(target)), BinLaunch::Direct);
+        }
     }
 
     #[test]
@@ -2634,37 +2651,38 @@ mod tests {
         let bin_dir = dir.path().join("node_modules/.bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let shim = bin_dir.join("tool.cmd");
-        std::fs::write(
-            &shim,
-            "@SETLOCAL\r\n\
-             @SET NODE_PATH=%~dp0..;%~dp0..\\.aube\\node_modules\r\n\
-             @IF EXIST \"%~dp0\\node.exe\" (\r\n\
-             \x20 \"%~dp0\\node.exe\" \"%~dp0\\..\\pkg\\tool.exe\" %*\r\n\
-             ) ELSE (\r\n\
-             \x20 @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
-             \x20 node \"%~dp0\\..\\pkg\\tool.exe\" %*\r\n\
-             )\r\n",
-        )
-        .unwrap();
-
-        let resolved = resolve_bin_shim(&shim).unwrap().unwrap();
-        assert_eq!(
-            resolved.target,
-            dir.path().join("node_modules/pkg/tool.exe")
-        );
-        assert_eq!(
-            resolved.node_path,
-            Some(
-                std::env::join_paths([
-                    dir.path().join("node_modules"),
-                    dir.path()
-                        .join("node_modules")
-                        .join(".aube")
-                        .join("node_modules"),
-                ])
-                .unwrap()
+        let node_path = r"NODE_PATH=%~dp0..;%~dp0..\.aube\node_modules";
+        // As it is written today, and as it was before.
+        for assignment in [format!("\"{node_path}\""), node_path.to_string()] {
+            std::fs::write(
+                &shim,
+                format!(
+                    "@SETLOCAL\r\n\
+                     @SET {assignment}\r\n\
+                     @IF EXIST \"%~dp0\\node.exe\" (\r\n\
+                     \x20 \"%~dp0\\node.exe\" \"%~dp0\\..\\pkg\\tool.exe\" %*\r\n\
+                     ) ELSE (\r\n\
+                     \x20 @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+                     \x20 node \"%~dp0\\..\\pkg\\tool.exe\" %*\r\n\
+                     )\r\n"
+                ),
             )
-        );
+            .unwrap();
+
+            let modules = dir.path().join("node_modules");
+            assert_eq!(
+                resolve_bin_shim(&shim).unwrap(),
+                Some(ResolvedBinShim {
+                    target: modules.join("pkg/tool.exe"),
+                    node_path: std::env::join_paths([
+                        modules.clone(),
+                        modules.join(".aube").join("node_modules"),
+                    ])
+                    .ok(),
+                }),
+                "{assignment}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -2793,7 +2811,7 @@ mod tests {
         .unwrap();
 
         let cmd = std::fs::read_to_string(bin_dir.join("mycli.cmd")).unwrap();
-        assert!(cmd.contains("@SET NODE_PATH=%~dp0.."));
+        assert!(cmd.contains("@SET \"NODE_PATH=%~dp0..\""));
         let ps1 = std::fs::read_to_string(bin_dir.join("mycli.ps1")).unwrap();
         assert!(ps1.contains("$env:NODE_PATH=\"$basedir/..\""));
         let sh = std::fs::read_to_string(bin_dir.join("mycli")).unwrap();
@@ -2832,7 +2850,7 @@ mod tests {
 
         let cmd = std::fs::read_to_string(bin_dir.join("mycli.cmd")).unwrap();
         assert!(
-            cmd.contains("@SET NODE_PATH=%~dp0..;%~dp0..\\.aube\\node_modules"),
+            cmd.contains("@SET \"NODE_PATH=%~dp0..;%~dp0..\\.aube\\node_modules\""),
             "cmd shim should join with `;` and use backslashes:\n{cmd}"
         );
         let ps1 = std::fs::read_to_string(bin_dir.join("mycli.ps1")).unwrap();
@@ -3241,7 +3259,7 @@ mod tests {
         for (file, node_path, launch) in [
             (
                 "tool.cmd",
-                r"@SET NODE_PATH=%~dp0..;Q:\store\node_modules",
+                r#"@SET "NODE_PATH=%~dp0..;Q:\store\node_modules""#,
                 r#"node "Q:\store\pkg\cli.js" %*"#,
             ),
             (

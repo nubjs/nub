@@ -101,7 +101,7 @@ EOF
 	assert_success
 
 	run cat package.json
-	assert_output --partial '"is-odd": "^3.0.0"'
+	assert_output --partial '"is-odd": "^3.0.1"'
 }
 
 @test "aube add -E: pins exact version without a caret" {
@@ -113,7 +113,8 @@ EOF
 }
 EOF
 
-	run aube add -E is-odd@^3.0.0
+	# A range with an operator of its own keeps it, as in pnpm.
+	run aube add -E 'is-odd@>=3.0.0'
 	assert_success
 
 	run cat package.json
@@ -139,23 +140,20 @@ EOF
 	assert_output --regexp '"is-odd": "[0-9]+\.[0-9]+\.[0-9]+"'
 }
 
-@test "aube add -E npm:pkg: preserves bare npm: prefix when pinning exact" {
-	# Regression: the save_exact branch used to only check spec.alias and
-	# silently dropped the `npm:` prefix for bare `npm:pkg@range` specs,
-	# writing `"3.0.1"` instead of `"npm:is-odd@3.0.1"`.
+@test "aube add npm:pkg: saves the package under its own name without the prefix" {
 	cat >package.json <<'EOF'
 {
-  "name": "test-save-exact-npm-bare",
+  "name": "test-save-npm-bare",
   "version": "0.0.0",
   "dependencies": {}
 }
 EOF
 
-	run aube add -E npm:is-odd@^3.0.0
+	run aube add npm:is-odd@^3.0.0
 	assert_success
 
 	run cat package.json
-	assert_output --partial '"is-odd": "npm:is-odd@3.0.1"'
+	assert_output --partial '"is-odd": "^3.0.1"'
 }
 
 @test "aube add jsr: resolves against the @jsr scope and writes jsr:<range>" {
@@ -404,7 +402,7 @@ EOF
 	run cat package.json
 	assert_output --partial '"peerDependencies"'
 	assert_output --partial '"devDependencies"'
-	assert_output --partial '"is-odd": "^3.0.0"'
+	assert_output --partial '"is-odd": "^3.0.1"'
 
 	# Both sections have the entry, and devDependencies drove the install.
 	assert_file_exists node_modules/is-odd/index.js
@@ -559,7 +557,7 @@ EOF
 
 	# Root manifest got the dep, not the nested one.
 	run cat "$root/package.json"
-	assert_output --partial '"is-odd": "^3.0.0"'
+	assert_output --partial '"is-odd": "^3.0.1"'
 
 	run cat package.json
 	refute_output --partial 'is-odd'

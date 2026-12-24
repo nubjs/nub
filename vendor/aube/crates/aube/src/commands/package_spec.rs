@@ -1,3 +1,6 @@
+use aube_registry::RegistryPackage;
+use miette::miette;
+
 #[derive(Debug, Clone)]
 pub(crate) struct PolicyVersion {
     pub(crate) selected: Option<String>,
@@ -100,49 +103,18 @@ pub(crate) fn warn_age_gated_updates(blocked: &std::collections::BTreeMap<String
     );
 }
 
-/// Pick the highest version in the packument satisfying `range_str`, preferring
-/// `dist-tags.latest` when it satisfies the range and a non-deprecated release
-/// over a deprecated one.
-///
-/// Returns the *original packument key* (not a round-tripped `Version`
-/// display string) so string comparisons against the lockfile's
-/// `current` — which also comes from a packument key — stay stable
-/// for versions whose `Display` differs from their original form
-/// (e.g. leading zeros in prerelease identifiers, build metadata
-/// that `Version` drops). Returns `None` for unparseable ranges
-/// (workspace:/file: specs, git URLs, etc.) so callers can fall
-/// back to the locked version.
+/// The version an install picks for `range_str` when nothing is locked and no
+/// release-age window applies. `None` where the registry isn't asked
+/// (`workspace:`, `file:`, a git URL), so callers can fall back to the locked
+/// version.
 pub(crate) fn wanted_version(
     packument: &aube_registry::Packument,
     range_str: &str,
 ) -> Option<String> {
-    let range = aube_semver::parse_range(range_str).ok()?;
-    if let Some(latest) = packument.dist_tags.get("latest")
-        && packument.versions.contains_key(latest)
-        && let Ok(v) = node_semver::Version::parse(latest)
-        && range.satisfies_node(&v)
-    {
-        return Some(latest.clone());
+    match aube_resolver::pick_version_for_add(packument, &packument.name, range_str, None) {
+        aube_resolver::PickResult::Found(meta) => Some(meta.version.clone()),
+        _ => None,
     }
-    let mut best: Option<(&str, node_semver::Version, bool)> = None;
-    for (ver_str, meta) in &packument.versions {
-        let Ok(v) = node_semver::Version::parse(ver_str) else {
-            continue;
-        };
-        if !range.satisfies_node(&v) {
-            continue;
-        }
-        let live = meta.deprecated.is_none();
-        let outranks = match &best {
-            None => true,
-            Some((_, _, best_live)) if live != *best_live => live,
-            Some((_, best_v, _)) => v > *best_v,
-        };
-        if outranks {
-            best = Some((ver_str.as_str(), v, live));
-        }
-    }
-    best.map(|(key, _, _)| key.to_string())
 }
 
 /// Resolve a version spec against a full packument. Returns the concrete
@@ -153,8 +125,6 @@ pub(crate) fn wanted_version(
 /// 2. Spec is a dist-tag → `dist-tags[spec]`
 /// 3. Spec is an exact version in `versions` → that version
 /// 4. Spec is a semver range → highest matching version in `versions`
-///
-/// Shared by `aube view` and `aube store add` so fixes land in one place.
 pub(crate) fn resolve_version(packument: &serde_json::Value, spec: Option<&str>) -> Option<String> {
     let dist_tags = packument.get("dist-tags").and_then(|v| v.as_object());
     let versions = packument.get("versions").and_then(|v| v.as_object())?;
@@ -188,6 +158,33 @@ pub(crate) fn resolve_version(packument: &serde_json::Value, spec: Option<&str>)
         })
         .max_by(|a, b| a.1.cmp(&b.1))
         .map(|(raw, _)| raw)
+}
+
+/// The full packument of `name`, and the version in it that `spec` names, as
+/// [`resolve_version`] reads one.
+pub(crate) async fn fetch_version(
+    client: &aube_registry::client::RegistryClient,
+    name: &str,
+    spec: Option<&str>,
+) -> miette::Result<(serde_json::Value, String)> {
+    let package = RegistryPackage::configured(name);
+    loop {
+        let packument = client
+            .fetch_packument_full_cached(&package, &super::packument_full_cache_dir())
+            .await
+            .map_err(|e| match e {
+                aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
+                other => miette!("failed to fetch {name}: {other}"),
+            })?;
+        if let Some(version) = resolve_version(&packument, spec) {
+            return Ok((packument, version));
+        }
+        // What the cache holds can be older than the version.
+        if !client.distrust_cached(&package) {
+            let spec = spec.unwrap_or("latest");
+            return Err(miette!("no matching version for {name}@{spec}"));
+        }
+    }
 }
 
 /// Split `name[@version]` into the package name and optional version spec.
@@ -302,25 +299,24 @@ mod tests {
     }
 
     #[test]
-    fn wanted_keeps_a_deprecated_latest_dist_tag() {
-        // `is-odd@3.0.1` is both deprecated *and* the `latest` tag. The
-        // resolver installs it (pnpm returns the tag before it ever
-        // looks at deprecation), so the report has to agree — otherwise
-        // `outdated` proposes 3.0.1 → 3.0.0, a downgrade to a version
-        // no install would ever pick.
-        let is_odd = packument(serde_json::json!({
-            "name": "is-odd",
-            "dist-tags": { "latest": "3.0.1" },
-            "versions": {
-                "3.0.0": { "name": "is-odd", "version": "3.0.0" },
-                "3.0.1": {
-                    "name": "is-odd",
-                    "version": "3.0.1",
-                    "deprecated": "please use is-even"
+    fn wanted_passes_a_deprecated_latest_while_the_range_admits_another() {
+        let package = |older: serde_json::Value| {
+            packument(serde_json::json!({
+                "name": "is-odd",
+                "dist-tags": { "latest": "3.0.1" },
+                "versions": {
+                    "3.0.0": older,
+                    "3.0.1": { "name": "is-odd", "version": "3.0.1", "deprecated": "use is-even" },
+                    "3.0.2": { "name": "is-odd", "version": "3.0.2", "deprecated": "use is-even" }
                 }
-            }
-        }));
-        assert_eq!(wanted_version(&is_odd, "^3.0.0").as_deref(), Some("3.0.1"));
+            }))
+        };
+        let live = package(serde_json::json!({ "name": "is-odd", "version": "3.0.0" }));
+        assert_eq!(wanted_version(&live, "^3.0.0").as_deref(), Some("3.0.0"));
+        let gone = package(
+            serde_json::json!({ "name": "is-odd", "version": "3.0.0", "deprecated": "use is-even" }),
+        );
+        assert_eq!(wanted_version(&gone, "^3.0.0").as_deref(), Some("3.0.1"));
     }
 
     #[test]
@@ -350,7 +346,7 @@ mod tests {
             }
         }));
         let minimum_release_age = aube_resolver::MinimumReleaseAge {
-            minutes: 1440,
+            limit: aube_resolver::AgeLimit::Minutes(1440),
             exclude: aube_resolver::PackageVersionPolicy::default(),
             strict: false,
         };

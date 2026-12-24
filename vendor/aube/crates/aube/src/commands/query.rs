@@ -35,7 +35,7 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct QueryArgs {
-    /// Selector expression.
+    /// Selector to match, such as `:deprecated` or `[name=react]`.
     ///
     /// Supports `*`, bare package names, `[name=value]`,
     /// `[version=value]`, `[license=value]`, `[depPath=value]`,
@@ -44,19 +44,19 @@ pub struct QueryArgs {
     /// `:license(value)`, and `:type(value)`.
     pub selector: String,
 
-    /// Only match devDependency roots and their transitive deps.
+    /// Match only `devDependencies` and what they pull in.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
 
-    /// Only match production/optional roots and their transitive deps.
+    /// Skip `devDependencies` and what they pull in.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
 
-    /// Emit a JSON array instead of the default text layout.
+    /// Print JSON.
     #[usage(long, conflicts = "--parseable")]
     pub json: bool,
 
-    /// Emit tab-separated rows: dep_path, name, version, source, flags.
+    /// Print one tab-separated line per package.
     #[usage(long)]
     pub parseable: bool,
 }
@@ -165,7 +165,9 @@ fn collect_entries<'g>(
     filter: super::DepFilter,
     importer_filter: Option<&BTreeSet<String>>,
 ) -> Vec<QueryEntry<'g>> {
+    // By the lockfile's key, which projects that locked other dependencies share.
     let mut entries: BTreeMap<String, QueryEntry<'g>> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     let mut stack = Vec::new();
 
     for (importer, roots) in &graph.importers {
@@ -175,23 +177,26 @@ fn collect_entries<'g>(
             continue;
         }
         for root in roots {
-            if !filter.keeps(root.dep_type) {
+            if !filter.keeps(graph, importer, root) {
                 continue;
             }
             let Some(pkg) = graph.get_package(&root.dep_path) else {
                 continue;
             };
+            let dep_path = aube_lockfile::locked_key(&root.dep_path).to_string();
             let entry = entries
-                .entry(root.dep_path.clone())
+                .entry(dep_path.clone())
                 .or_insert_with(|| QueryEntry {
-                    dep_path: root.dep_path.clone(),
+                    dep_path,
                     pkg,
                     direct_types: BTreeSet::new(),
                     peer: false,
                     transitive: false,
                 });
             entry.direct_types.insert(query_dep_type(root));
-            stack.push(root.dep_path.clone());
+            if seen.insert(root.dep_path.clone()) {
+                stack.push(root.dep_path.clone());
+            }
         }
     }
 
@@ -204,23 +209,23 @@ fn collect_entries<'g>(
                 continue;
             };
             let child = &graph.packages[&child_dep_path];
-            let inserted = !entries.contains_key(&child_dep_path);
+            let dep_path = aube_lockfile::locked_key(&child_dep_path).to_string();
             let entry = entries
-                .entry(child_dep_path.clone())
+                .entry(dep_path.clone())
                 .or_insert_with(|| QueryEntry {
-                    dep_path: child_dep_path.clone(),
+                    dep_path,
                     pkg: child,
                     direct_types: BTreeSet::new(),
                     peer: false,
                     transitive: true,
                 });
-            if parent.peer_dependencies.contains_key(name) {
+            if !parent.is_own_dependency(name) {
                 entry.peer = true;
             }
             if parent.optional_dependencies.contains_key(name) || child.optional {
                 entry.direct_types.insert(QueryDepType::Optional);
             }
-            if inserted {
+            if seen.insert(child_dep_path.clone()) {
                 stack.push(child_dep_path);
             }
         }

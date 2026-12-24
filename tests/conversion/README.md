@@ -4,16 +4,18 @@ This harness proves that `nub pm use <target>` produces a lockfile that the real
 
 ## The conversion matrix
 
-For each ordered pair (source, target) over {npm, pnpm, bun, yarn}:
+For each ordered pair of a source out of {npm, pnpm, bun, yarn, yarn4} and a target out of {npm, pnpm, bun, yarn}, where `yarn` is Yarn 1, except yarn4→yarn:
 
-1. **Generate** — the source PM installs into a clean fixture copy, writing its native lockfile.
+1. **Generate** — the source PM installs into a clean fixture copy, writing its native lockfile. A workspace fixture lists its projects both in `pnpm-workspace.yaml` and in `package.json`; the copy keeps only the list the source PM reads, so a target that finds the projects got the list from the switch.
 2. **Convert** — `nub pm use <target>[@<pin>]` reads the source lockfile and writes the target format.
 3. **Judge** — the target PM frozen-installs from the converted lockfile (the real PM is the honest judge).
-4. **Assert** — every direct dep from `package.json` exists in `node_modules`, and every project loads the version the source PM locked, as does each package it loads for its own dependencies. A fixture's `older/` holds manifests that pin older releases: the source PM installs from those first, so its lockfile holds versions a target that picks afresh would not install.
+4. **Assert** — every direct dep from `package.json` exists in `node_modules`, and every project loads the version the source PM locked, as does each package it loads for its own dependencies. A fixture's `older/` holds manifests that pin older releases: the source PM installs from those first, so its lockfile holds versions a target that picks afresh would not install. Yarn drops them once the ranges are back, so `older-pins.mjs` puts them under the ranges in its lockfile. A leg whose source lockfile doesn't hold them fails, because it would prove nothing.
 
 **yarn-as-target** converts the source lockfile into a classic (v1) yarn.lock and checks that real `yarn install --frozen-lockfile` leaves it alone and installs the versions it lists. The second half matters: Yarn 1 exits 0 over an entry without the archive's URL, and picks that package's version afresh. `yarn→yarn` keeps the existing yarn.lock as-is.
 
 **yarn-as-source→yarn-as-target** exercises the "lockfile kept as-is" path — nub should succeed without converting anything.
+
+**yarn4-as-source** installs with Yarn 4 and `nodeLinker: node-modules`. Its lockfile has `npm:` before every range and every alias, and no archive URLs. Yarn 4 is no target, because a switch writes the Yarn 1 format only, and there is no yarn4→yarn, because Nub refuses to take a project back to Yarn 1.
 
 Same-format pairs (npm→npm etc.) are skipped since no conversion occurs — those are tested by `tests/conformance/`.
 
@@ -146,6 +148,10 @@ KEEP=1 tests/conversion/run.sh                   # keep sandbox for forensics
 SANDBOX_ROOT=/tmp/my-sandbox tests/conversion/run.sh  # fixed sandbox path
 SKIP_YARN=1 tests/conversion/run.sh              # skip yarn legs
 PNPM_PIN=10.15.1 tests/conversion/run.sh         # override pnpm pin
+
+# Yarn 4 has Yarn 1's name on PATH, so it goes elsewhere
+npm install --prefix /tmp/yarn4 @yarnpkg/cli-dist@4.19.0
+YARN4=/tmp/yarn4/node_modules/.bin/yarn tests/conversion/run.sh
 ```
 
 Requirements: network access to the npm registry (real installs — that is the point), `node` on PATH, and each source/target PM on PATH. Missing PMs print a `NOTE:` line and their legs are skipped. The sandbox redirects `HOME` and all `XDG_*` dirs to a fresh temp root so no dev-box config leaks in or out. On failure the sandbox is kept and per-leg logs (`logs/<fixture>--<src>-to-<tgt>.log`) plus staged runs (`runs/<fixture>--<src>-to-<tgt>/`) are available.
@@ -156,9 +162,12 @@ Requirements: network access to the npm registry (real installs — that is the 
 | --- | --- |
 | `simple` | plain registry deps, direct + transitive overlap (`debug`→`ms` and `ms` direct), devDep |
 | `peers` | peer dependencies — `react-dom@18` with a peerDep on `react@18`, exercising peer resolution across formats |
+| `aliases` | packages under another name (`"semver-6": "npm:semver@^6.0.0"`): one that the project declares, and three that `@isaacs/cliui` does, below `glob` too |
 | `empty-root-importer` | a workspace whose root declares nothing |
 | `workspace-versions` | three projects that each want another major of `semver`, two of them another `ms` the root lacks; every project must load its own (`tests/lib/declared-versions.mjs`), at the older release its lockfile holds |
 | `project-lockfiles` | a pnpm workspace with `sharedWorkspaceLockfile: false`, where the root's lockfile lists the root alone; pnpm is the only source (`sources`) |
+| `overrides` | one override in every field a package manager reads it from, deciding a transitive dependency and a project's own; the converted lockfile must record it where the target does |
+| `folders` | a folder of the project as a `file:` dependency, with a major of `is-number` the root doesn't have; npm links it, the others copy it |
 
 The first two are adapted from `tests/conformance/fixtures/` and kept small for fast iteration.
 
@@ -166,4 +175,4 @@ The first two are adapted from `tests/conformance/fixtures/` and kept small for 
 
 - `tests/conformance/` — bidirectional drop-in: real PM writes → nub frozen-reads (Dir A); nub writes → real PM frozen-reads (Dir B). Does not test cross-format conversion.
 - `tests/aube-conformance/` — nub writes → real PM judges, plus the `pm use nub` / `pm use pnpm` round-trip within pnpm format. Does not test npm or bun as conversion source.
-- **This harness** adds the cross-format dimension: every (source, target) combination over {npm, pnpm, bun, yarn}.
+- **This harness** adds the cross-format dimension: every (source, target) combination over {npm, pnpm, bun, yarn}, and Yarn 4 as a source.

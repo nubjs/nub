@@ -10,26 +10,23 @@
 
 #![cfg(unix)]
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const SHIM_CAP: usize = 40;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn tmp(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-foreign-shim-{tag}-{}-{nanos:x}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    dir
 }
 
 /// A real Node binary from the inherited PATH, never one of nub's own shims.
@@ -77,14 +74,10 @@ fn run_nub(root: &Path, path: &[PathBuf], args: &[&str]) -> std::process::Output
     )
     .unwrap();
     std::fs::write(root.join("package.json"), r#"{"name":"p","private":true}"#).unwrap();
-    Command::new(nub_binary())
+    scratch::nub()
         .args(args)
         .current_dir(root)
         .env("PATH", path)
-        // A fresh version cache, so the `--version` probe through each shim runs.
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub")
 }
@@ -249,16 +242,13 @@ fn a_shim_serving_a_different_node_per_project_is_asked_again_in_each() {
         if project == "old" {
             std::fs::write(dir.join("use-old-node"), "").unwrap();
         }
-        Command::new(nub_binary())
+        scratch::nub()
             .args(["-p", "process.version"])
             .current_dir(&dir)
             .env(
                 "PATH",
                 std::env::join_paths([shim_dir.clone(), "/usr/bin".into(), "/bin".into()]).unwrap(),
             )
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env_remove("NODE_COMPAT")
-            .env_remove("NODE_OPTIONS")
             .output()
             .expect("spawn nub")
     };

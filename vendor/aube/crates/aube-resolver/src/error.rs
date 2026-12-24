@@ -1,6 +1,7 @@
-use crate::ResolveTask;
+use crate::git_workspace::GitWorkspaceDetails;
 use crate::semver_util::highest_stable_version;
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
+use crate::{AgeGateCause, AgeLimit, ResolveTask};
 use aube_codes::errors::*;
 use aube_registry::Packument;
 
@@ -9,8 +10,8 @@ pub enum Error {
     #[error("no version of {} matches range `{}`", .0.name, .0.range)]
     NoMatch(Box<NoMatchDetails>),
     #[error(
-        "no version of {} matching {} is older than {} minute(s) (minimumReleaseAgeStrict=true)",
-        .0.name, .0.range, .0.minutes
+        "no version of {} matching {} {}",
+        .0.name, .0.range, .0.limit.unmet()
     )]
     AgeGate(Box<AgeGateDetails>),
     #[error(
@@ -20,6 +21,9 @@ pub enum Error {
     ReleaseAgeMissingTime(Box<UndatedDetails>),
     #[error("registry error for {0}: {1}")]
     Registry(String, String),
+    /// A git dependency's repository no longer has the commit asked of it.
+    #[error("{1}")]
+    GitCommitMissing(String, String),
     #[error(
         "{}: catalog reference `{}` does not resolve — catalog `{}` is not defined (add it to `catalog:` / `catalogs.{}:` in pnpm-workspace.yaml, or under `workspaces.catalog` / `pnpm.catalog` in package.json)",
         .0.name, .0.spec, .0.catalog, .0.catalog
@@ -35,6 +39,11 @@ pub enum Error {
         .0.name, .0.spec, .0.parent
     )]
     BlockedExoticSubdep(Box<ExoticSubdepDetails>),
+    #[error(
+        "`{}` asks for the package `{}` by its name in the repository's workspace, which isn't supported. Ask for its directory in the repository instead: `cwd=<directory>` in place of `workspace={}`, or `path:/<directory>` as pnpm spells it",
+        .0.spec, .0.workspace, .0.workspace
+    )]
+    GitWorkspaceName(Box<GitWorkspaceDetails>),
     #[error(
         "trust downgrade for {}@{} (trustPolicy=no-downgrade): earlier published version {} had {} but this version has {}",
         .0.name, .0.picked_version, .0.prior_version, .0.prior_evidence.label(),
@@ -56,10 +65,17 @@ pub enum Error {
         .0.importer, .0.dep_name, .0.spec, .0.target, .0.range, .0.target, .0.local_version
     )]
     WorkspaceVersionMismatch(Box<WorkspaceVersionMismatchDetails>),
-    #[error(
-        "peer-context fixed-point did not converge after {0} iterations; lockfile would be incomplete"
-    )]
-    PeerContextDivergence(usize),
+    /// A dependency asks a registry that the project doesn't declare.
+    #[error("{0}")]
+    MissingNamedRegistry(aube_registry::Error),
+    /// `error` for a package that is also a project of the workspace, which
+    /// [`PlainRanges::Registry`](aube_util::pkg::PlainRanges) left unlinked.
+    #[error("{error}")]
+    UnlinkedSibling {
+        name: String,
+        range: String,
+        error: Box<Error>,
+    },
 }
 
 /// Context attached to a `WorkspacePkgNotFound` error.
@@ -138,7 +154,7 @@ pub struct AgeGateDetails {
     /// prose keeps `name`.
     pub registry_name: String,
     pub range: String,
-    pub minutes: u64,
+    pub limit: AgeLimit,
     pub importer: String,
     pub ancestors: Vec<(String, String)>,
     /// Version strings that satisfied the range, carried a publish time,
@@ -195,21 +211,54 @@ pub struct ExoticSubdepDetails {
     pub importer: String,
 }
 
+impl Error {
+    /// The refusal of a version that `add` picks for the project, before any resolve.
+    pub fn age_gated(name: &str, range: &str, cause: AgeGateCause, limit: AgeLimit) -> Self {
+        let (name, range) = (name.to_string(), range.to_string());
+        match cause {
+            AgeGateCause::TooNew => Self::AgeGate(Box::new(AgeGateDetails {
+                registry_name: name.clone(),
+                name,
+                range,
+                limit,
+                importer: String::new(),
+                ancestors: Vec::new(),
+                gated: Vec::new(),
+            })),
+            AgeGateCause::Undeterminable => Self::ReleaseAgeMissingTime(Box::new(UndatedDetails {
+                registry_name: name.clone(),
+                name,
+                range,
+                importer: String::new(),
+                ancestors: Vec::new(),
+                undated: Vec::new(),
+            })),
+        }
+    }
+}
+
 impl miette::Diagnostic for Error {
     fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
         Some(Box::new(match self {
             Self::NoMatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::AgeGate(_) => ERR_AUBE_NO_MATURE_MATCHING_VERSION,
             Self::ReleaseAgeMissingTime(_) => ERR_AUBE_RELEASE_AGE_MISSING_TIME,
-            Self::Registry(_, _) => ERR_AUBE_REGISTRY_ERROR,
+            Self::Registry(_, msg) | Self::GitCommitMissing(_, msg) => {
+                match classify_registry_error(msg) {
+                    RegistryErrorKind::Offline => ERR_AUBE_OFFLINE,
+                    _ => ERR_AUBE_REGISTRY_ERROR,
+                }
+            }
             Self::UnknownCatalog(_) => ERR_AUBE_UNKNOWN_CATALOG,
             Self::UnknownCatalogEntry(_) => ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
             Self::BlockedExoticSubdep(_) => ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
+            Self::GitWorkspaceName(_) => ERR_AUBE_GIT_WORKSPACE_NAME,
             Self::TrustDowngrade(_) => ERR_AUBE_TRUST_DOWNGRADE,
             Self::TrustCheckMissingTime(_) => ERR_AUBE_TRUST_MISSING_TIME,
             Self::WorkspacePkgNotFound(_) => ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
             Self::WorkspaceVersionMismatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
-            Self::PeerContextDivergence(_) => ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED,
+            Self::MissingNamedRegistry(_) => ERR_AUBE_MISSING_NAMED_REGISTRY,
+            Self::UnlinkedSibling { error, .. } => return error.code(),
         }))
     }
 
@@ -218,10 +267,13 @@ impl miette::Diagnostic for Error {
             Self::NoMatch(d) => Some(Box::new(format_no_match_help(d))),
             Self::AgeGate(d) => Some(Box::new(format_age_gate_help(d))),
             Self::ReleaseAgeMissingTime(d) => Some(Box::new(format_undated_help(d))),
-            Self::Registry(name, msg) => Some(Box::new(format_registry_help(name, msg))),
+            Self::Registry(name, msg) | Self::GitCommitMissing(name, msg) => {
+                Some(Box::new(format_registry_help(name, msg)))
+            }
             Self::UnknownCatalog(d) => Some(Box::new(format_unknown_catalog_help(d))),
             Self::UnknownCatalogEntry(d) => Some(Box::new(format_unknown_catalog_entry_help(d))),
             Self::BlockedExoticSubdep(d) => Some(Box::new(format_exotic_subdep_help(d))),
+            Self::GitWorkspaceName(d) => Some(Box::new(format_git_workspace_name_help(d))),
             Self::TrustDowngrade(d) => Some(Box::new(format_trust_downgrade_help(d))),
             Self::TrustCheckMissingTime(d) => Some(Box::new(format_trust_missing_time_help(d))),
             Self::WorkspacePkgNotFound(d) => Some(Box::new(format_workspace_pkg_not_found_help(d))),
@@ -233,7 +285,19 @@ impl miette::Diagnostic for Error {
                 target = d.target,
                 range = d.range,
             ))),
-            Self::PeerContextDivergence(_) => None,
+            Self::MissingNamedRegistry(_) => None,
+            Self::UnlinkedSibling { name, range, error } => {
+                let range = if range.is_empty() { "*" } else { range };
+                let mut help = format!(
+                    "`{name}` is a package in this workspace, but pnpm resolves `{range}` from the \
+                     registry. To link it instead, use `workspace:{range}` or set \
+                     `linkWorkspacePackages: true` in `pnpm-workspace.yaml`."
+                );
+                if let Some(more) = error.help() {
+                    help.push_str(&format!("\n{more}"));
+                }
+                Some(Box::new(help))
+            }
         }
     }
 }
@@ -424,14 +488,14 @@ fn satisfying_versions(task: &ResolveTask, packument: &Packument) -> (Vec<String
 pub(crate) fn build_age_gate(
     task: &ResolveTask,
     packument: &Packument,
-    minutes: u64,
+    limit: AgeLimit,
 ) -> AgeGateDetails {
     let (dated, _) = satisfying_versions(task, packument);
     AgeGateDetails {
         name: task.name.clone(),
         registry_name: task.registry_name().to_string(),
         range: task.range.clone(),
-        minutes,
+        limit,
         importer: task.importer.clone(),
         ancestors: task.ancestors.to_vec(),
         gated: dated,
@@ -525,9 +589,24 @@ fn format_age_gate_help(d: &AgeGateDetails) -> String {
     // is silently ignored by the matcher.
     s.push_str(&d.registry_name);
     s.push_str("` to exempt just this package\n");
-    s.push_str("to bypass persistently: shorten `minimumReleaseAge` in .npmrc (`0` turns it off), or add `");
-    s.push_str(&d.registry_name);
-    s.push_str("` to `minimumReleaseAgeExclude`");
+    let (loosen, exclusions) = match d.limit {
+        AgeLimit::Minutes(_) => (
+            "shorten `minimumReleaseAge` in .npmrc (`0` turns it off)",
+            "minimumReleaseAgeExclude",
+        ),
+        AgeLimit::Days(_) => (
+            "lower `min-release-age` in .npmrc (`0` turns it off)",
+            "min-release-age-exclude",
+        ),
+        AgeLimit::Before(_) => (
+            "set `before` in .npmrc to a later date",
+            "min-release-age-exclude",
+        ),
+    };
+    s.push_str(&format!(
+        "to bypass persistently: {loosen}, or add `{}` to `{exclusions}`",
+        d.registry_name
+    ));
     s
 }
 
@@ -595,6 +674,9 @@ pub(crate) fn format_registry_help_for(
         RegistryErrorKind::NetworkDenied => {
             s.push_str(&aube_util::agent_sandbox::network_denied_help_for(sandbox));
             return s;
+        }
+        RegistryErrorKind::Offline => {
+            "`--offline` uses only what earlier installs left in the cache — run the command once without it"
         }
         RegistryErrorKind::Tarball => {
             "tarball download or integrity check failed — try `aube store prune` to clear the cache; if the lockfile references a tarball that moved, delete the lockfile entry for this package and re-resolve"
@@ -676,6 +758,14 @@ fn format_exotic_subdep_help(d: &ExoticSubdepDetails) -> String {
     s
 }
 
+fn format_git_workspace_name_help(d: &GitWorkspaceDetails) -> String {
+    let mut s = String::new();
+    push_importer(&mut s, &d.importer);
+    push_chain(&mut s, &d.ancestors, &d.workspace);
+    s.push_str("a package with `workspace:` dependencies can't be installed from its directory either; depend on a published version of it");
+    s
+}
+
 fn push_importer(s: &mut String, importer: &str) {
     if !importer.is_empty() && importer != "." {
         s.push_str(&format!("importer: {importer}\n"));
@@ -730,6 +820,9 @@ pub(crate) enum RegistryErrorKind {
     /// The registry client's own verdict (`aube_registry::Error::NetworkDenied`):
     /// the socket was refused by policy, so no retry and no credential fixes it.
     NetworkDenied,
+    /// `--offline`, and the cache lacks it. The message names a tarball, a
+    /// packument or a repository that nothing is wrong with.
+    Offline,
     Tarball,
     Fetch,
     Git,
@@ -746,6 +839,9 @@ pub(crate) enum RegistryErrorKind {
 /// message without plumbing a new enum through every call site.
 pub(crate) fn classify_registry_error(msg: &str) -> RegistryErrorKind {
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("offline: ") {
+        return RegistryErrorKind::Offline;
+    }
     // Specific-prefix branches (git, hook, local-spec) must run before
     // the generic `http` / `tarball` substring checks: each of those
     // error payloads can itself embed an https:// URL or a tarball

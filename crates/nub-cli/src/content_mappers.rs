@@ -213,7 +213,7 @@ fn package_dir(from: &Path, package: &str) -> Option<PathBuf> {
 /// stray `register.js` in it is not one.
 fn register_of(resolver: &oxc_resolver::Resolver, dir: &Path) -> Option<String> {
     let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
+        nub_core::package_json::load(dir.join("package.json")).ok()?;
     manifest.get("exports")?;
     let name = manifest.get("name")?.as_str()?;
     let register = resolver.resolve(dir, &format!("{name}/register")).ok()?;

@@ -1,6 +1,8 @@
 use super::install::{FrozenMode, InstallOptions};
 use crate::commands::add::build_flags::parse_allow_build_value;
 use aube_manifest::AllowBuildRaw;
+use aube_registry::config::inherited_npmrc_value;
+use aube_settings::Heir;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,8 +18,7 @@ use std::sync::Arc;
 // `params` is optional and the handler intercepts a leading `--help` /
 // `-h` before treating anything as a command.
 pub struct DlxArgs {
-    /// Command (binary) to run, followed by arguments to pass through to
-    /// it.
+    /// Binary to run, then its arguments.
     ///
     /// The first positional is the command; the rest are forwarded
     /// verbatim to the binary. Without `--package`, a local
@@ -25,22 +26,21 @@ pub struct DlxArgs {
     /// installs into a throwaway project. Under `--shell-mode`/`-c` the
     /// positionals are joined and evaluated by `sh -c` instead of
     /// looked up directly.
-    #[usage(arg, double_dash = "automatic")]
+    #[usage(arg, name = "COMMAND", double_dash = "automatic")]
     pub params: Vec<String>,
-    /// Run the assembled command line through `sh -c`.
+    /// Run the command through `sh -c`.
     ///
     /// `<scratch>/node_modules/.bin` is prepended to `PATH`. Use this
     /// for pipelines, redirects, or env expansion (`aube dlx -p cowsay
     /// -c 'cowsay hello | tr a-z A-Z'`). Mirrors `pnpm dlx --shell-mode`.
     #[usage(short = 'c', long)]
     pub shell_mode: bool,
-    /// Install a specific package (repeatable).
+    /// Fetch this package and run a binary from it.
     ///
     /// Overrides inferring from the command.
     #[usage(short = 'p', long = "package")]
     pub package: Vec<String>,
-    /// Allow named packages to run lifecycle scripts during the
-    /// transient install. Use `--allow-build=<pkg>`.
+    /// Run this package's build scripts.
     ///
     /// Repeatable — pass once per package. The named package's
     /// `preinstall` / `install` / `postinstall` scripts execute during
@@ -58,7 +58,7 @@ pub struct DlxArgs {
     )]
     pub allow_build: Vec<String>,
     #[usage(flatten)]
-    pub lockfile: crate::cli_args::LockfileArgs,
+    pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]
@@ -332,8 +332,8 @@ pub async fn run_in(
     Ok(None)
 }
 
-/// The notice for a `latest` request `minimumReleaseAge` steered to an older
-/// release: one line per package, then a single line carrying the remedies.
+/// The notice for a dist-tag the release-age limit steered to an older
+/// version: one line per package, then a single line carrying the remedies.
 ///
 /// Unlike an install, dlx leaves nothing behind to inspect — the scratch
 /// project is deleted the moment the tool exits, and the exclude auto-persist
@@ -348,7 +348,7 @@ fn age_gate_downgrade_lines(downgrades: &[aube_util::AgeGateDowngrade]) -> Vec<S
         .iter()
         .map(|d| {
             format!(
-                "warn: the latest {} release ({}) is younger than minimumReleaseAge; using {} instead",
+                "warn: {}@{} is too new for the release-age limit; using {} instead",
                 d.name, d.blocked, d.picked
             )
         })
@@ -359,7 +359,7 @@ fn age_gate_downgrade_lines(downgrades: &[aube_util::AgeGateDowngrade]) -> Vec<S
         .collect::<Vec<_>>()
         .join(" ");
     lines.push(format!(
-        "help: to take the newest release anyway: `--minimum-release-age=0`, or `{exempt}`"
+        "help: to take the newest version anyway: `--minimum-release-age=0`, or `{exempt}`"
     ));
     lines
 }
@@ -456,67 +456,6 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
     opts
 }
 
-/// The project settings a scratch install takes, besides the registries and
-/// credentials [`is_registry_npmrc_key`] knows: how to reach a registry, and
-/// what may be installed from one. pnpm 11 draws the same line
-/// (`inheritDlxConfig` in its config reader). The list holds whichever file
-/// the project keeps the setting in.
-///
-/// Every other setting describes the project's own install (its files, layout,
-/// resolution, hooks), so a new setting stays out until it is added here. One
-/// that names a project file does worse than nothing in the scratch project:
-/// installing into the project's `virtualStoreDir` removes every package the
-/// scratch project does not use.
-///
-/// [`is_registry_npmrc_key`]: aube_registry::config::is_registry_npmrc_key
-const INHERITED_SETTINGS: [&str; 37] = [
-    // How to reach a registry.
-    "fetchMinSpeedKiBps",
-    "fetchRetries",
-    "fetchRetryFactor",
-    "fetchRetryMaxtimeout",
-    "fetchRetryMintimeout",
-    "fetchStallTimeout",
-    "fetchTimeout",
-    "fetchWarnTimeoutMs",
-    "httpProxy",
-    "httpsProxy",
-    "localAddress",
-    "maxsockets",
-    "networkConcurrency",
-    "noProxy",
-    "packumentMaxBytes",
-    "registrySupportsTimeField",
-    "strictSsl",
-    "tarballMaxBytes",
-    // What may be installed, and what an installed package may run.
-    "advisoryBloomCheck",
-    "advisoryCheck",
-    "advisoryCheckEveryInstall",
-    "advisoryCheckOnInstall",
-    "blockExoticSubdeps",
-    "ignoreScripts",
-    "jailBuildExclusions",
-    "jailBuilds",
-    "minimumReleaseAge",
-    "minimumReleaseAgeExclude",
-    "minimumReleaseAgeStrict",
-    "paranoid",
-    "securityScanner",
-    "strictStoreIntegrity",
-    "strictStorePkgContentCheck",
-    "trustPolicy",
-    "trustPolicyExclude",
-    "trustPolicyIgnoreAfter",
-    "verifyStoreIntegrity",
-];
-
-fn inherited_settings() -> impl Iterator<Item = &'static aube_settings::SettingMeta> {
-    INHERITED_SETTINGS
-        .into_iter()
-        .filter_map(aube_settings::find)
-}
-
 /// Copy what a scratch install inherits from the project at `root` into
 /// `scratch_dir`. Each file is copied under its own name rather than merged
 /// into one, so the scratch install reads a setting exactly as the project's
@@ -531,21 +470,6 @@ fn write_project_config_into_scratch(
 ) -> miette::Result<()> {
     write_project_npmrc_into_scratch(root, scratch_dir)?;
     write_project_workspace_yaml_into_scratch(root, scratch_dir)
-}
-
-/// The value the scratch project gets for one of the project's `.npmrc`
-/// entries, or `None` for an entry it does not inherit. A relative certificate
-/// path is resolved against the project's `root`, where the project's own
-/// install would look for it.
-fn inherited_value(key: &str, value: String, root: &std::path::Path) -> Option<String> {
-    let base = aube_settings::npmrc_base_key(key);
-    let inherited = aube_registry::config::is_registry_npmrc_key(base)
-        || inherited_settings().any(|setting| setting.npmrc_keys.contains(&base));
-    let field = base.rsplit(':').next().unwrap_or(base);
-    inherited.then(|| match field {
-        "cafile" | "caFile" => root.join(&value).to_string_lossy().into_owned(),
-        _ => value,
-    })
 }
 
 /// The `.npmrc` half of [`write_project_config_into_scratch`], which carries
@@ -563,7 +487,7 @@ fn write_project_npmrc_into_scratch(
     let entries: Vec<(String, String)> = aube_registry::config::load_project_npmrc_entries(root)
         .into_iter()
         .filter_map(|(key, value)| {
-            let value = inherited_value(&key, value, root)?;
+            let value = inherited_npmrc_value(Heir::Scratch, &key, value, root)?;
             Some((key, value))
         })
         .collect();
@@ -602,22 +526,13 @@ fn write_project_workspace_yaml_into_scratch(
     root: &std::path::Path,
     scratch_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    let Some(path) = crate::dirs::find_workspace_yaml_root(root)
-        .and_then(|dir| aube_manifest::workspace::workspace_yaml_existing(&dir))
-    else {
-        return Ok(());
-    };
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Ok(());
-    };
-    let mut config = aube_manifest::workspace::load_raw(dir)
-        .into_diagnostic()
+    let dir = crate::dirs::find_workspace_yaml_root(root).unwrap_or_else(|| root.to_path_buf());
+    let mut config = aube_manifest::workspace::load_raw(&dir)
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     config.retain(|key, _| {
         matches!(key.as_str(), "catalog" | "catalogs")
-            || dir == root
-                && inherited_settings()
-                    .any(|setting| setting.workspace_yaml_keys.contains(&key.as_str()))
+            || dir == root && Heir::Scratch.takes_workspace_yaml_key(key)
     });
     if config.is_empty() {
         return Ok(());
@@ -625,7 +540,8 @@ fn write_project_workspace_yaml_into_scratch(
     let body = yaml_serde::to_string(&config)
         .into_diagnostic()
         .wrap_err("failed to write dlx scratch workspace config")?;
-    aube_util::fs_atomic::atomic_write(&scratch_dir.join(name), body.as_bytes())
+    let path = aube_manifest::workspace::workspace_yaml_target(scratch_dir);
+    aube_util::fs_atomic::atomic_write(&path, body.as_bytes())
         .into_diagnostic()
         .wrap_err("failed to write dlx scratch workspace config")?;
     Ok(())
@@ -789,8 +705,7 @@ fn can_use_local_bin(command: &str) -> bool {
 /// bin-missing error fire.
 fn resolve_bin_from_package(modules_dir: &std::path::Path, pkg_name: &str) -> Option<String> {
     let pkg_json_path = modules_dir.join(pkg_name).join("package.json");
-    let content = std::fs::read_to_string(&pkg_json_path).ok()?;
-    let pkg_json: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let pkg_json: serde_json::Value = aube_util::package_json::load(&pkg_json_path).ok()?;
     let bin = pkg_json.get("bin")?;
     let inferred = pkg_name.rsplit('/').next().unwrap_or(pkg_name);
     match bin {
@@ -966,12 +881,6 @@ mod tests {
 
     #[test]
     fn write_project_npmrc_takes_only_registry_and_trust_settings() {
-        for name in INHERITED_SETTINGS {
-            assert!(
-                aube_settings::meta::find_unfiltered(name).is_some(),
-                "unknown setting {name}"
-            );
-        }
         let user = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1018,12 +927,13 @@ mod tests {
     }
 
     #[test]
-    fn write_project_workspace_yaml_takes_trust_settings_and_catalogs() {
+    fn write_project_workspace_yaml_takes_registries_trust_settings_and_catalogs() {
         let user = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let inherited = "minimumReleaseAge: 4321\n\
              minimumReleaseAgeExclude: ['@acme/*']\n\
              trustPolicy: no-downgrade\n\
+             registries:\n  '@acme': https://npm.acme.test/\n\
              catalog:\n  tool: 1.0.0\n\
              catalogs:\n  next:\n    tool: 2.0.0\n";
         std::fs::write(
@@ -1264,10 +1174,9 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "warn: the latest skills release (1.5.22) is younger than minimumReleaseAge; \
-                 using 1.5.21 instead"
+                "warn: skills@1.5.22 is too new for the release-age limit; using 1.5.21 instead"
                     .to_string(),
-                "help: to take the newest release anyway: `--minimum-release-age=0`, or \
+                "help: to take the newest version anyway: `--minimum-release-age=0`, or \
                  `--minimum-release-age-exclude=skills`"
                     .to_string(),
             ]
@@ -1287,7 +1196,7 @@ mod tests {
         assert_eq!(lines.len(), 3, "two warnings and one help line: {lines:?}");
         assert_eq!(
             lines[2],
-            "help: to take the newest release anyway: `--minimum-release-age=0`, or \
+            "help: to take the newest version anyway: `--minimum-release-age=0`, or \
              `--minimum-release-age-exclude=a --minimum-release-age-exclude=b`"
         );
     }

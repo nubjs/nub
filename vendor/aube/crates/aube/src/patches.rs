@@ -3,9 +3,10 @@
 //!
 //! Patches are stored alongside the project (default `patches/`) and
 //! tracked as `{ "name@version": "patches/name@version.patch" }`.
-//! Sources are merged from Bun's top-level `patchedDependencies`,
-//! `pnpm.patchedDependencies` / `aube.patchedDependencies`, then
-//! workspace-yaml `patchedDependencies`, in that precedence order.
+//! Sources are Bun's top-level `patchedDependencies`, the
+//! `pnpm.patchedDependencies` / `aube.patchedDependencies` of `package.json`,
+//! and the workspace file's. Of the last two, `aube_util::PnpmSettings`
+//! says which one a pnpm project's major reads.
 
 use miette::{Context, IntoDiagnostic, Result, miette};
 use sha2::{Digest, Sha256};
@@ -330,49 +331,30 @@ fn resolve_patch_entries(
 /// `pnpm`/`aube` namespace. Returns the path that was rewritten so
 /// the caller can report it to the user.
 pub fn upsert_patched_dependency(cwd: &Path, key: &str, rel_patch_path: &str) -> Result<PathBuf> {
-    use aube_manifest::workspace::ConfigWriteTarget;
+    use aube_manifest::workspace::{ConfigWriteTarget, extend_manifest_map, extend_pnpm_setting};
+    let entry = [(key, rel_patch_path.into())];
     // Interop routing by the project's lockfile format. bun reads only
-    // the top-level `patchedDependencies`; pnpm reads only
-    // `pnpm.patchedDependencies` (or the workspace yaml, which
-    // `config_write_target` already prefers when present) — an entry
-    // under the `aube` namespace would make the real PM reject the
+    // the top-level `patchedDependencies`, and pnpm only its own settings — an
+    // entry under the `aube` namespace would make the real PM reject the
     // very lockfile we write for it (pnpm:
     // ERR_PNPM_LOCKFILE_CONFIG_MISMATCH) or silently link unpatched
     // content (bun). aube-native projects keep the configured
-    // namespace rule below.
-    //
-    // Brand-boundary exception (the embedder symmetric boundary): when the
-    // engine does NOT consume pnpm-branded config (`read_branded_pnpm_config
-    // == false` — an embedder running as the project's own identity, e.g.
-    // `nub` under a nub-identity project), writing the entry under the
-    // `pnpm` namespace would record it where the engine then *ignores* it:
-    // `pnpm_patched_dependencies()` skips the `pnpm` namespace under that
-    // posture, so the patch never reaches `effective_patch_config` →
-    // never lands in the lockfile → the next `--frozen-lockfile` install
-    // fails with ERR_*_OUTDATED_LOCKFILE (the patch is "declared but
-    // missing"). Land it in the un-branded top-level `patchedDependencies`
-    // instead — the location the engine reads under its own identity.
-    let reads_branded_pnpm = aube_util::engine_context().read_branded_pnpm_config;
+    // namespace rule below, and so does an embedder that reads none of pnpm's
+    // files: an entry there would be declared where the engine ignores it.
     match aube_lockfile::detect_existing_lockfile_kind(cwd) {
         Some(aube_lockfile::LockfileKind::Bun) => {
-            upsert_manifest_patched_dependency(cwd, key, rel_patch_path, None)
-                .wrap_err("failed to write package.json")?;
-            return Ok(cwd.join("package.json"));
+            return extend_manifest_map(cwd, None, "patchedDependencies", entry)
+                .map_err(miette::Report::new)
+                .wrap_err("failed to write package.json");
         }
         Some(aube_lockfile::LockfileKind::Pnpm)
-            if aube_manifest::workspace::workspace_yaml_existing(cwd).is_none() =>
+            if aube_util::engine_context().read_branded_pnpm_config =>
         {
-            // Standalone aube (reads pnpm config): nest under `pnpm` so real
-            // pnpm accepts the lockfile. An embedder that ignores pnpm config:
-            // write the un-branded top-level field it actually reads.
-            let namespace = if reads_branded_pnpm {
-                Some("pnpm")
-            } else {
-                None
-            };
-            upsert_manifest_patched_dependency(cwd, key, rel_patch_path, namespace)
-                .wrap_err("failed to write package.json")?;
-            return Ok(cwd.join("package.json"));
+            let written = extend_pnpm_setting(cwd, "patchedDependencies", entry);
+            return written
+                .map(|(path, _)| path)
+                .map_err(miette::Report::new)
+                .wrap_err("failed to write the patch into pnpm's settings");
         }
         _ => {}
     }
@@ -432,9 +414,13 @@ pub fn effective_patch_config(
 /// stale lockfile-carried entries would resurrect patches the user
 /// just `patch-remove`d. The hash is the sha256 hex of the patch file
 /// contents — exactly what pnpm computes and verifies on a frozen
-/// install.
-pub fn record_patches_on_graph(cwd: &Path, graph: &mut aube_lockfile::LockfileGraph) -> Result<()> {
-    let (paths, hashes) = effective_patch_config(cwd)?;
+/// install. `kind` is the format the graph is written in.
+pub fn record_patches_on_graph(
+    cwd: &Path,
+    graph: &mut aube_lockfile::LockfileGraph,
+    kind: aube_lockfile::LockfileKind,
+) -> Result<()> {
+    let (mut paths, mut hashes) = effective_patch_config(cwd)?;
     // Surface a range CONFLICT (two ranges matching one resolved
     // version) here at resolve time — the earliest, most uniform gate,
     // matching pnpm's "raise during config grouping". Without it the
@@ -443,7 +429,14 @@ pub fn record_patches_on_graph(cwd: &Path, graph: &mut aube_lockfile::LockfileGr
     // invalid range already errored inside `effective_patch_config`.
     aube_lockfile::patch_groups::resolve_patched_by_version(&paths, &graph.packages)
         .map_err(map_patch_resolve_err)?;
-    verify_patches_used(cwd, &paths, graph)?;
+    let unused = verify_patches_used(cwd, &paths, graph, kind)?;
+    // Bun records only the patches that match an installed package.
+    if kind == aube_lockfile::LockfileKind::Bun {
+        for key in &unused {
+            paths.remove(key);
+            hashes.remove(key);
+        }
+    }
     graph.patched_dependencies = paths;
     graph.patched_dependency_hashes = hashes;
     Ok(())
@@ -451,7 +444,8 @@ pub fn record_patches_on_graph(cwd: &Path, graph: &mut aube_lockfile::LockfileGr
 
 /// pnpm's `verifyPatches`: a declared `patchedDependencies` key that
 /// matches no installed package fails the install, unless
-/// `allowUnusedPatches` downgrades it to a warning.
+/// `allowUnusedPatches` downgrades it to a warning. Bun only ever warns.
+/// Returns the keys that matched nothing.
 ///
 /// Runs here, at the resolve gate, because that is where pnpm runs it —
 /// inside the resolution step, which a warm "lockfile is up to date"
@@ -463,7 +457,8 @@ fn verify_patches_used(
     cwd: &Path,
     paths: &BTreeMap<String, String>,
     graph: &aube_lockfile::LockfileGraph,
-) -> Result<()> {
+    kind: aube_lockfile::LockfileKind,
+) -> Result<Vec<String>> {
     let unused = aube_lockfile::patch_groups::unused_patch_keys(
         paths.keys().map(String::as_str),
         &graph.packages,
@@ -471,10 +466,10 @@ fn verify_patches_used(
     // An invalid range is `effective_patch_config`'s error to raise, and
     // it already did; nothing here can add to it.
     .unwrap_or_default();
-    if unused.is_empty() {
-        return Ok(());
+    let keys: Vec<String> = unused.iter().map(|u| u.source_key.to_string()).collect();
+    if keys.is_empty() {
+        return Ok(keys);
     }
-    let keys: Vec<&str> = unused.iter().map(|u| u.source_key).collect();
     // Byte-identical to pnpm's ERR_PNPM_UNUSED_PATCH wording so a user
     // moving between the two reads the same sentence.
     let message = format!("The following patches were not used: {}", keys.join(", "));
@@ -495,12 +490,12 @@ fn verify_patches_used(
              in your dependencies."
                 .to_string()
         });
-    if allow_unused_patches(cwd) {
+    if kind == aube_lockfile::LockfileKind::Bun || allow_unused_patches(cwd) {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_UNUSED_PATCH,
             "{message} {hint}"
         );
-        return Ok(());
+        return Ok(keys);
     }
     Err(miette!(
         code = aube_codes::errors::ERR_AUBE_UNUSED_PATCH,
@@ -510,8 +505,7 @@ fn verify_patches_used(
 }
 
 /// Resolve `allowUnusedPatches` from the two homes pnpm 10 honors it in
-/// — the manifest and the workspace yaml — with the workspace yaml
-/// winning, matching how `patchedDependencies` itself merges. Each
+/// — the manifest and the workspace yaml. Each
 /// reader applies its own brand gating, so a nub-identity project sees
 /// only neutral, un-branded config.
 fn allow_unused_patches(cwd: &Path) -> bool {
@@ -555,59 +549,12 @@ pub fn remove_patched_dependency(cwd: &Path, key: &str) -> Result<Vec<PathBuf>> 
     Ok(rewritten)
 }
 
-/// Add or replace `key` in a `patchedDependencies` map in
-/// `package.json` — top-level when `namespace` is `None` (bun's
-/// location), nested under the named object otherwise (`pnpm` for
-/// pnpm-format projects). Creates the map (and namespace object)
-/// when absent.
-fn upsert_manifest_patched_dependency(
-    cwd: &Path,
-    key: &str,
-    rel_patch_path: &str,
-    namespace: Option<&str>,
-) -> Result<()> {
-    let path = cwd.join("package.json");
-    let raw = std::fs::read_to_string(&path)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
-    let style = aube_manifest::detect_json_style(&raw);
-    let mut value =
-        aube_manifest::parse_json::<serde_json::Value>(&path, raw).map_err(miette::Report::new)?;
-    let mut obj = value
-        .as_object_mut()
-        .ok_or_else(|| miette!("package.json is not an object"))?;
-    if let Some(ns) = namespace {
-        obj = obj
-            .entry(ns)
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-            .as_object_mut()
-            .ok_or_else(|| miette!("package.json `{ns}` is not an object"))?;
-    }
-    let patched = obj
-        .entry("patchedDependencies")
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let patched = patched
-        .as_object_mut()
-        .ok_or_else(|| miette!("package.json `patchedDependencies` is not an object"))?;
-    patched.insert(
-        key.to_string(),
-        serde_json::Value::String(rel_patch_path.to_string()),
-    );
-    let out = aube_manifest::serialize_json_with_style(&value, &style)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to serialize {}: {e}", path.display()))?;
-    std::fs::write(&path, out)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to write {}: {e}", path.display()))?;
-    Ok(())
-}
-
 fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
     let path = cwd.join("package.json");
     if !path.exists() {
         return Ok(false);
     }
-    let raw = std::fs::read_to_string(&path)
+    let raw = aube_util::package_json::read(&path)
         .into_diagnostic()
         .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
     let style = aube_manifest::detect_json_style(&raw);
@@ -803,7 +750,8 @@ mod tests {
 
     /// pnpm's `verifyPatches` contract: a declared key that matches no
     /// installed package fails the install, and `allowUnusedPatches`
-    /// downgrades exactly that failure to a warning.
+    /// downgrades exactly that failure to a warning. Bun warns and leaves the
+    /// patch out of its lockfile.
     #[test]
     fn unused_patch_key_fails_the_install_unless_allowed() {
         let dir = tempfile::tempdir().unwrap();
@@ -831,8 +779,9 @@ mod tests {
             ..Default::default()
         };
 
+        let pnpm = aube_lockfile::LockfileKind::Pnpm;
         manifest("");
-        let err = record_patches_on_graph(dir.path(), &mut graph)
+        let err = record_patches_on_graph(dir.path(), &mut graph, pnpm)
             .expect_err("an unused patch key must fail the install");
         assert_eq!(
             err.code().map(|c| c.to_string()).as_deref(),
@@ -841,8 +790,21 @@ mod tests {
         );
 
         manifest(r#","allowUnusedPatches":true"#);
-        record_patches_on_graph(dir.path(), &mut graph)
+        record_patches_on_graph(dir.path(), &mut graph, pnpm)
             .expect("allowUnusedPatches must downgrade the failure to a warning");
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"patchedDependencies":{
+                "ghost@1.0.0":"patches/ghost.patch","is-number@6.0.0":"patches/ghost.patch"}}"#,
+        )
+        .unwrap();
+        record_patches_on_graph(dir.path(), &mut graph, aube_lockfile::LockfileKind::Bun)
+            .expect("an unused patch is a warning in a Bun project");
+        assert_eq!(
+            graph.patched_dependencies.keys().collect::<Vec<_>>(),
+            ["is-number@6.0.0"]
+        );
     }
 
     #[test]
@@ -917,7 +879,7 @@ mod tests {
     #[test]
     fn bun_patch_writers_preserve_the_manifest_style() {
         // The `bun.lock` is what selects the two writers under test:
-        // `upsert_manifest_patched_dependency` and
+        // `extend_manifest_map` and
         // `remove_bun_patched_dependency`. Without a lockfile the upsert
         // takes the `config_write_target` → `edit_setting_map` path instead,
         // which `edits.rs` already covers.

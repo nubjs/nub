@@ -1,5 +1,6 @@
-use crate::NetworkMode;
 use crate::config::{FetchPolicy, NpmConfig};
+use crate::{NetworkMode, RegistryPackage};
+use aube_util::NamedRegistries;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -13,6 +14,7 @@ mod lifecycle;
 mod npm_verbs;
 mod packument;
 mod parse;
+mod publish_time;
 mod request;
 mod retry_policy;
 mod tarball;
@@ -31,6 +33,7 @@ pub(crate) use http::probe_client_builder;
 use http::*;
 pub use npm_verbs::{Owner, TokenInfo};
 use parse::{parse_full_response, parse_full_response_seed};
+pub use publish_time::{PublishTime, PublishedVersions};
 
 /// Accept header for packument requests. `vnd.npm.install-v1+json` is the
 /// abbreviated (corgi) format npmjs emits for installs; the `application/json`
@@ -95,18 +98,13 @@ pub struct RegistryClient {
         Mutex<aube_util::collections::FxMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     config: NpmConfig,
     network_mode: NetworkMode,
+    /// See [`RegistryClient::distrust_cached`].
+    distrusted: Mutex<BTreeMap<RegistryPackage, u64>>,
     fetch_policy: FetchPolicy,
-    /// pnpm `namedRegistries` routing: package name → the aliased registry
-    /// URL its `<alias>:<spec>` resolved to. Consulted FIRST by
-    /// [`RegistryClient::registry_url_for`] so a named-registry package fetches
-    /// (and caches) against its aliased host instead of the default registry.
-    /// Populated by the resolver's `preprocess_task` as it rewrites each
-    /// `<alias>:` spec. Interior-mutable + request-scoped; empty under any
-    /// non-pnpm posture, which makes `registry_url_for` behave exactly as
-    /// before (falls straight through to `config.registry_for`). `RwLock`
-    /// rather than `Mutex` because the map is read on every fetch but written
-    /// only once per named-registry spec.
-    named_routes: std::sync::RwLock<BTreeMap<String, String>>,
     /// See [`RegistryClient::with_named_registries`].
-    named_registries: Vec<String>,
+    named_registries: NamedRegistries,
+
+    /// The named registry that this run asked for a name. The login of an archive goes by
+    /// it, since [`RegistryClient::authed_tarball_get`] knows only the address.
+    asked_registries: std::sync::RwLock<BTreeMap<String, String>>,
 }

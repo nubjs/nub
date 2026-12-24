@@ -5,6 +5,9 @@
 
 mod agent;
 mod cli;
+#[cfg(test)]
+mod cli_reference;
+mod command_groups;
 // `nub compile` (spike): heavy compile-time deps (rolldown, libsui, zstd) live
 // behind the `compile` feature so the default CLI build and CI cheap-gate matrix
 // don't pay for them. The subcommand parses either way; without the feature its
@@ -36,7 +39,10 @@ use anyhow::Result;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
-    // First: a fresh invocation's ambient environment must be restored before
+    // Ahead of everything that opens a file.
+    nub_core::node::spawn::remember_given_files();
+
+    // Next: a fresh invocation's ambient environment must be restored before
     // config discovery or logging can observe it, and the restore mutates the
     // process environment, which is only sound while nub is single-threaded.
     cli::normalize_invocation_environment()?;
@@ -61,6 +67,6 @@ fn main() -> Result<()> {
     // filter when set. See pm_engine::log.
     pm_engine::log::init();
 
-    let exit_code = cli::run()?;
-    std::process::exit(exit_code);
+    let exit_code = cli::run().or_else(pm_engine::present::emit_error)?;
+    nub_core::node::spawn::exit(exit_code)
 }

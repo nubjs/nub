@@ -1,16 +1,21 @@
 use super::version_from_dep_path;
+use aube_lockfile::LockfileKind;
 use aube_util::overrides::OverrideMap;
-use miette::{Context, IntoDiagnostic, miette};
-use std::collections::BTreeMap;
+use miette::miette;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether an install writing `kind` links a `file:` directory as npm does,
 /// rather than copying it. The resolver and the lifecycle pass that builds
 /// linked directories both read this, so a link never misses its build.
-pub(crate) fn links_file_directories(kind: Option<aube_lockfile::LockfileKind>) -> bool {
-    matches!(
-        kind,
-        Some(aube_lockfile::LockfileKind::Npm | aube_lockfile::LockfileKind::NpmShrinkwrap)
-    )
+pub(crate) fn links_file_directories(kind: Option<LockfileKind>) -> bool {
+    matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
+}
+
+/// Whether the package manager of `kind` reads a directory given as a bare path
+/// as `link:`, as pnpm does, and not as `file:`.
+pub(crate) fn links_bare_directories(kind: Option<LockfileKind>) -> bool {
+    use LockfileKind::{Bun, Npm, NpmShrinkwrap, Yarn, YarnBerry};
+    !matches!(kind, Some(Npm | NpmShrinkwrap | Yarn | YarnBerry | Bun))
 }
 
 /// Curated manifest repairs shipped by Yarn and pnpm for standalone aube.
@@ -92,42 +97,6 @@ fn map_resolution_mode(
             aube_resolver::ResolutionMode::LowestDirect
         }
     }
-}
-
-/// Resolve the effective `minimumReleaseAge` configuration from a
-/// pre-built resolve context. Every lookup goes through the
-/// build-time-generated typed accessors in `aube_settings::resolved`
-/// — `.npmrc` first, then `pnpm-workspace.yaml`. CLI override
-/// (currently always `None`, no flag yet) wins over both.
-pub(crate) fn resolve_minimum_release_age(
-    ctx: &aube_settings::ResolveCtx<'_>,
-    cli_minutes: Option<u64>,
-) -> Option<aube_resolver::MinimumReleaseAge> {
-    let minutes = cli_minutes.unwrap_or_else(|| aube_settings::resolved::minimum_release_age(ctx));
-    if minutes == 0 {
-        return None;
-    }
-    // Parse pattern-by-pattern (bare names, `*` name globs, exact-version
-    // unions) so one malformed entry doesn't silently drop the rest and
-    // weaken the gate. Same engine pnpm uses for both exclude settings.
-    let (exclude, parse_errors) = aube_resolver::PackageVersionPolicy::parse_lossy(
-        aube_settings::resolved::minimum_release_age_exclude(ctx).unwrap_or_default(),
-    );
-    for err in parse_errors {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE,
-            error = %err,
-            "ignoring malformed minimumReleaseAgeExclude entry"
-        );
-    }
-    // `paranoid=true` forces the gate to be hard, not advisory.
-    let strict = aube_settings::resolved::minimum_release_age_strict(ctx)
-        || aube_settings::resolved::paranoid(ctx);
-    Some(aube_resolver::MinimumReleaseAge {
-        minutes,
-        exclude,
-        strict,
-    })
 }
 
 /// Resolve the effective `autoInstallPeers` setting from a
@@ -304,10 +273,16 @@ pub(crate) fn resolve_catalog_prune(ctx: &aube_settings::ResolveCtx<'_>) -> bool
 /// Honor `catalogPrune` (or its deprecated `cleanupUnusedCatalogs` alias) by
 /// pruning declared-but-unreferenced catalog entries from the workspace yaml. No-op when the setting is
 /// off, when there is no workspace yaml file on disk, or when every
-/// declared entry was referenced by an importer.
-pub(super) fn maybe_cleanup_unused_catalogs(
+/// declared entry is referenced.
+///
+/// As in pnpm, a project's dependency or peer and an override's value are
+/// references, and one to the default catalog keeps the package's entry in
+/// every catalog. `used`, what the resolver took from the catalogs, has neither
+/// a peer nor an override, nor a range that an override replaced.
+pub(crate) fn maybe_cleanup_unused_catalogs(
     cwd: &std::path::Path,
     ctx: &aube_settings::ResolveCtx<'_>,
+    manifests: &[(String, aube_manifest::PackageJson)],
     declared: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     used: &std::collections::BTreeMap<
         String,
@@ -323,7 +298,44 @@ pub(super) fn maybe_cleanup_unused_catalogs(
     let Some(ws_path) = aube_manifest::workspace::workspace_yaml_existing(cwd) else {
         return Ok(());
     };
-    let dropped = super::super::catalogs::prune_unused_catalog_entries(&ws_path, declared, used)?;
+    let overrides = manifests
+        .iter()
+        .find(|(importer, _)| importer == ".")
+        .map(|(_, root)| aube_util::overrides::compile(&declared_overrides(ctx, root)))
+        .unwrap_or_default();
+    let referenced: BTreeSet<(&str, &str)> = manifests
+        .iter()
+        .flat_map(|(_, manifest)| {
+            [
+                &manifest.dependencies,
+                &manifest.dev_dependencies,
+                &manifest.optional_dependencies,
+                &manifest.peer_dependencies,
+            ]
+        })
+        .flatten()
+        .map(|(name, spec)| (name.as_str(), spec.as_str()))
+        .chain(
+            overrides
+                .iter()
+                .filter_map(|rule| Some((rule.target.name.as_str(), rule.replacement.as_deref()?))),
+        )
+        .filter_map(|(name, spec)| {
+            let catalog = aube_util::pkg::catalog_name(spec)?;
+            Some((catalog, name))
+        })
+        .collect();
+    let dropped = super::super::catalogs::prune_unused_catalog_entries(
+        &ws_path,
+        declared,
+        |catalog, name| {
+            referenced.contains(&(catalog, name))
+                || referenced.contains(&("default", name))
+                || used
+                    .get(catalog)
+                    .is_some_and(|entries| entries.contains_key(name))
+        },
+    )?;
     if !dropped.is_empty() {
         let filename = ws_path
             .file_name()
@@ -454,8 +466,15 @@ pub(super) fn resolve_side_effects_cache(ctx: &aube_settings::ResolveCtx<'_>) ->
     aube_settings::resolved::side_effects_cache(ctx)
 }
 
-pub(super) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::side_effects_cache_readonly(ctx)
+/// Resolve `sideEffectsCacheReadonly`, which pnpm 12 also spells
+/// `sideEffectsCache: { write: false }`.
+pub(crate) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    let write = ctx
+        .workspace_yaml
+        .get("sideEffectsCache")
+        .and_then(|cache| cache.get("write"))
+        .and_then(yaml_serde::Value::as_bool);
+    write == Some(false) || aube_settings::resolved::side_effects_cache_readonly(ctx)
 }
 
 /// Resolve `strictPeerDependencies` from `.npmrc` / workspace yaml.
@@ -482,11 +501,37 @@ pub(super) fn resolve_dedupe_peer_dependents(ctx: &aube_settings::ResolveCtx<'_>
     aube_settings::resolved::dedupe_peer_dependents(ctx)
 }
 
-/// Resolve `dedupePeers` from `.npmrc` / workspace yaml. When true,
-/// lockfile peer suffixes drop the peer name and emit just the version
-/// — `(18.2.0)` instead of `(react@18.2.0)`.
+/// Resolve `dedupePeers` from `.npmrc` / workspace yaml. When true, a peer
+/// suffix leaves out the peers its peers resolved themselves.
 pub(super) fn resolve_dedupe_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     aube_settings::resolved::dedupe_peers(ctx)
+}
+
+/// The settings a pnpm-format lockfile records, as the project gives them now.
+pub(crate) fn recorded_settings(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> aube_lockfile::LockfileSettings {
+    aube_lockfile::LockfileSettings {
+        auto_install_peers: resolve_auto_install_peers(ctx),
+        exclude_links_from_lockfile: resolve_exclude_links_from_lockfile(ctx),
+        dedupe_peers: resolve_dedupe_peers(ctx),
+        peers_suffix_max_length: aube_settings::resolved::peers_suffix_max_length(ctx),
+        inject_workspace_packages: aube_settings::resolved::inject_workspace_packages(ctx),
+        resolution: recorded_resolution(ctx),
+        ..Default::default()
+    }
+}
+
+fn recorded_resolution(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<aube_lockfile::ResolutionSettings> {
+    use aube_settings::resolved;
+    resolved::lockfile_include_resolution_settings(ctx).then(|| aube_lockfile::ResolutionSettings {
+        auto_dedupe: resolved::auto_dedupe(ctx),
+        dedupe_injected_deps: resolved::dedupe_injected_deps(ctx),
+        dedupe_peer_dependents: resolve_dedupe_peer_dependents(ctx),
+        plain_ranges: crate::commands::plain_ranges(ctx),
+    })
 }
 
 /// Resolve `resolvePeersFromWorkspaceRoot` from `.npmrc` / workspace
@@ -501,6 +546,21 @@ pub(super) fn resolve_peers_from_workspace_root(ctx: &aube_settings::ResolveCtx<
 /// Whether each project has a lockfile of its own.
 pub(super) fn resolve_lockfile_per_project(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     !aube_settings::resolved::shared_workspace_lockfile(ctx)
+}
+
+/// The compatibility database's optional peers for a layout that needs them. Under the
+/// hoisted one a package finds what a package of npm's would, and a link could only place
+/// another copy.
+pub(super) fn resolve_database_peers<'a>(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    linker: aube_linker::NodeLinker,
+    policy: &'a aube_resolver::DependencyPolicy,
+) -> Option<aube_resolver::DatabasePeers<'a>> {
+    (linker == aube_linker::NodeLinker::Isolated).then(|| aube_resolver::DatabasePeers {
+        extensions: &policy.package_extensions,
+        resolve_from_workspace_root: resolve_peers_from_workspace_root(ctx),
+        lockfile_per_project: resolve_lockfile_per_project(ctx),
+    })
 }
 
 /// Resolve `registrySupportsTimeField` from `.npmrc` / workspace
@@ -554,7 +614,9 @@ pub(crate) fn resolve_dependency_policy(
             // Bundled extensions are embedder-supplied data, not user config.
             // A malformed entry should warn and be skipped, not abort the install
             // with an error naming a selector the user never wrote.
-            extensions.extend(parse_bundled_package_extensions(bundled().clone()));
+            extensions.extend(parse_bundled_package_extensions(
+                (bundled.entries)().clone(),
+            ));
         }
     }
     policy.package_extensions = extensions;
@@ -563,24 +625,35 @@ pub(crate) fn resolve_dependency_policy(
     merge_string_map_setting(ctx, "allowedDeprecatedVersions", &mut allowed_deprecated);
     policy.allowed_deprecated_versions = allowed_deprecated;
 
+    policy.trust_check = resolve_trust_check(ctx);
+    policy.block_exotic_subdeps = aube_settings::resolved::block_exotic_subdeps(ctx);
+
+    Ok(policy)
+}
+
+/// `trustPolicy` with the settings beside it, `None` for `off`.
+pub(crate) fn resolve_trust_check(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<aube_resolver::TrustCheck> {
+    use aube_resolver::{TrustCheck, TrustExcludeRules, TrustRules};
+    use aube_settings::resolved;
+
+    let is_on = |ctx: &aube_settings::ResolveCtx<'_>| {
+        matches!(
+            resolved::trust_policy(ctx),
+            resolved::TrustPolicy::NoDowngrade
+        )
+    };
     // `paranoid=true` forces no-downgrade regardless of the explicit
     // `trustPolicy` value — that's the whole point of the bundle switch.
-    let paranoid = aube_settings::resolved::paranoid(ctx);
-    policy.trust_policy = if paranoid {
-        aube_resolver::TrustPolicy::NoDowngrade
-    } else {
-        match aube_settings::resolved::trust_policy(ctx) {
-            aube_settings::resolved::TrustPolicy::NoDowngrade => {
-                aube_resolver::TrustPolicy::NoDowngrade
-            }
-            aube_settings::resolved::TrustPolicy::Off => aube_resolver::TrustPolicy::Off,
-        }
-    };
+    if !is_on(ctx) && !resolved::paranoid(ctx) {
+        return None;
+    }
     // Parse trustPolicyExclude pattern-by-pattern so one malformed entry
     // doesn't drop the rest. Silently dropping every rule on a typo
     // would turn the opt-in into a security regression.
-    let trust_excludes = aube_settings::resolved::trust_policy_exclude(ctx);
-    let (user_rules, parse_errors) = aube_resolver::TrustExcludeRules::parse_lossy(trust_excludes);
+    let (exclude, parse_errors) =
+        TrustExcludeRules::parse_lossy(resolved::trust_policy_exclude(ctx));
     for err in parse_errors {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_INVALID_TRUST_POLICY,
@@ -588,17 +661,39 @@ pub(crate) fn resolve_dependency_policy(
             "ignoring malformed trustPolicyExclude entry"
         );
     }
-    policy.trust_policy_exclude =
-        aube_resolver::TrustExcludeRules::with_defaults_and_user_rules(user_rules);
-    // An explicit user `trustPolicyIgnoreAfter` wins (including `0`, which
-    // re-enables the full check); when unset, fall back to the embedder-fixed
-    // default — `None` for standalone aube (unchanged: check every version), a
-    // finite window for nub (see `Embedder::trust_policy_ignore_after_default`).
-    policy.trust_policy_ignore_after = aube_settings::resolved::trust_policy_ignore_after(ctx)
-        .or(aube_util::embedder().trust_policy_ignore_after_default);
-    policy.block_exotic_subdeps = aube_settings::resolved::block_exotic_subdeps(ctx);
+    let ignore_after = resolved::trust_policy_ignore_after(ctx);
 
-    Ok(policy)
+    // Where a pnpm project or its user sets the policy, it means what that pnpm
+    // makes of it, without the leniency that lets the check run unasked.
+    let set_by_somebody = aube_settings::ResolveCtx {
+        embedder_defaults: &[("trustPolicy".to_string(), "off".to_string())],
+        ..*ctx
+    };
+    let engine = aube_util::engine_context();
+    let rules = match engine.read_branded_pnpm_config && is_on(&set_by_somebody) {
+        false => TrustRules::BuiltIn,
+        true if engine.checks_locked_versions => TrustRules::Pnpm11,
+        true => TrustRules::Pnpm10,
+    };
+    Some(match rules {
+        // An explicit user `trustPolicyIgnoreAfter` wins (including `0`, which
+        // re-enables the full check); when unset, fall back to the embedder-fixed
+        // default — `None` for standalone aube (unchanged: check every version), a
+        // finite window for nub (see `Embedder::trust_policy_ignore_after_default`).
+        TrustRules::BuiltIn => TrustCheck {
+            rules,
+            exclude: TrustExcludeRules::with_defaults_and_user_rules(exclude),
+            ignore_after: ignore_after.or(aube_util::embedder().trust_policy_ignore_after_default),
+            needs_times: false,
+        },
+        TrustRules::Pnpm10 | TrustRules::Pnpm11 => TrustCheck {
+            rules,
+            exclude,
+            ignore_after,
+            needs_times: rules == TrustRules::Pnpm10
+                || !resolved::minimum_release_age_ignore_missing_time(ctx),
+        },
+    })
 }
 
 /// Assemble the effective `packageExtensions` object — the root
@@ -662,7 +757,9 @@ pub(crate) fn effective_supported_architectures(
     extend_field(&mut cpu, "cpu");
     extend_field(&mut libc, "libc");
 
-    let cli = aube_util::engine_context().cli_supported_architectures;
+    let cli = aube_util::engine_context()
+        .cli_supported_architectures
+        .clone();
     if let Some(v) = cli.os {
         os = v;
     }
@@ -673,6 +770,41 @@ pub(crate) fn effective_supported_architectures(
         libc = v;
     }
     (os, cpu, libc)
+}
+
+/// Which dependencies this host leaves out of a project whose lockfile is `kind`.
+/// Everything that trims a graph to what an install links takes its filter from here.
+pub(crate) fn optional_filter(
+    manifest: &aube_manifest::PackageJson,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    ctx: &aube_settings::ResolveCtx<'_>,
+    kind: aube_lockfile::LockfileKind,
+) -> aube_resolver::OptionalFilter {
+    let (os, cpu, libc) = effective_supported_architectures(manifest, ws_config, ctx);
+    aube_resolver::OptionalFilter {
+        supported: aube_resolver::SupportedArchitectures {
+            os,
+            cpu,
+            libc,
+            ..Default::default()
+        },
+        required: match kind {
+            aube_lockfile::LockfileKind::YarnBerry
+                if aube_util::engine_context().yarn_links_as_pnpm =>
+            {
+                aube_lockfile::RequiredElsewhere::Installed
+            }
+            kind => kind.required_elsewhere(),
+        },
+        ignored: aube_manifest::effective_ignored_optional_dependencies(manifest, ws_config),
+        node_version: kind
+            .skips_optional_by_engine()
+            .then(|| {
+                let node_version = aube_settings::resolved::node_version(ctx);
+                crate::engines::effective_node_version(node_version.as_deref())
+            })
+            .flatten(),
+    }
 }
 
 /// Stamp pnpm's `packageExtensionsChecksum` / `pnpmfileChecksum` onto
@@ -763,9 +895,7 @@ pub(crate) async fn finalize_lockfile_graph(
     pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let files = crate::commands::FileSources::load(cwd);
-    let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config for lockfile finalization")?;
+    let raw_workspace = crate::commands::workspace_yaml_settings(cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
@@ -827,6 +957,17 @@ fn merge_string_map_setting(
     if let Some(value) = object_setting_from_env(setting, ctx.env) {
         out.extend(json_string_map(value));
     }
+}
+
+/// The overrides of the project at the workspace root, from every place that sets
+/// them, `$` references as written.
+pub(crate) fn declared_overrides(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    manifest: &aube_manifest::PackageJson,
+) -> OverrideMap {
+    let mut overrides = manifest.overrides_map();
+    merge_string_map_setting(ctx, "overrides", &mut overrides);
+    overrides
 }
 
 fn deprecated_dollar_override_refs(overrides: &OverrideMap) -> Vec<(&str, &str)> {
@@ -1172,11 +1313,6 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) workspace_config: &'a aube_manifest::workspace::WorkspaceConfig,
     pub(crate) workspace_catalogs:
         &'a std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
-    /// Merged `namedRegistries` alias→URL map (builtin `gh:` + global
-    /// `config.yaml` + workspace yaml), from `discover_named_registries`.
-    /// Empty under any non-pnpm posture, which makes the resolver's
-    /// named-registry branch inert.
-    pub(crate) named_registries: &'a std::collections::BTreeMap<String, String>,
     /// CLI-supplied `--minimum-release-age` override in minutes. Only
     /// `aube install` exposes the flag today; every other caller passes
     /// `None` and gets the settings-chain value.
@@ -1210,33 +1346,11 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) cache_full_packuments: bool,
 }
 
-/// The projects this install links to a plain range, for the lockfile's reader.
-/// `linkWorkspacePackages: false` is what makes a range without a row a package that
-/// the lockfile lacks, as in pnpm.
-pub(super) fn plain_range_links(
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> aube_lockfile::PlainRangeLinks {
-    use aube_lockfile::PlainRangeLinks as Links;
-    use aube_settings::resolved::{LinkWorkspacePackages, link_workspace_packages_explicit};
-    match link_workspace_packages_explicit(settings_ctx) {
-        Some(LinkWorkspacePackages::False) => Links::Never,
-        Some(_) => Links::Every,
-        None => Links::Members,
-    }
-}
-
-/// The workspace root for `Resolver::with_unlinked_workspace_root`, from the project
-/// at `cwd` and its `manifest`. pnpm's `linkWorkspacePackages` links the root like any
-/// other project.
-fn unlinked_workspace_root(
+/// The name of the workspace root, from the project at `cwd` and its `manifest`.
+fn workspace_root_name(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> Option<String> {
-    use aube_settings::resolved::{LinkWorkspacePackages, link_workspace_packages};
-    if link_workspace_packages(settings_ctx) != LinkWorkspacePackages::False {
-        return None;
-    }
     match crate::dirs::find_workspace_root(cwd) {
         Some(root) if root != cwd => {
             let manifest = crate::commands::load_manifest_or_default(&root).ok()?;
@@ -1252,12 +1366,11 @@ pub(crate) fn configure_resolver(
     manifest: &aube_manifest::PackageJson,
     inputs: ResolverConfigInputs<'_>,
     read_package_hook: Option<Box<dyn aube_resolver::ReadPackageHook>>,
-) -> aube_resolver::Resolver {
+) -> miette::Result<aube_resolver::Resolver> {
     let ResolverConfigInputs {
         settings_ctx,
         workspace_config,
         workspace_catalogs,
-        named_registries,
         minimum_release_age_override,
         target_lockfile_kind,
         dependency_policy,
@@ -1266,6 +1379,8 @@ pub(crate) fn configure_resolver(
     let auto_install_peers = resolve_auto_install_peers(settings_ctx);
     let exclude_links_from_lockfile = resolve_exclude_links_from_lockfile(settings_ctx);
     let peers_suffix_max_length = resolve_peers_suffix_max_length(settings_ctx);
+    // A patch that can't be read is reported when the graph gets its patches.
+    let (_, patch_hashes) = crate::patches::effective_patch_config(cwd).unwrap_or_default();
     let dedupe_peer_dependents = resolve_dedupe_peer_dependents(settings_ctx);
     let dedupe_peers = resolve_dedupe_peers(settings_ctx);
     let resolve_peers_from_workspace_root_opt = resolve_peers_from_workspace_root(settings_ctx);
@@ -1319,8 +1434,7 @@ pub(crate) fn configure_resolver(
             ..Default::default()
         }
     };
-    let mut effective_overrides = manifest.overrides_map();
-    merge_string_map_setting(settings_ctx, "overrides", &mut effective_overrides);
+    let mut effective_overrides = declared_overrides(settings_ctx, manifest);
     for (key, dep) in deprecated_dollar_override_refs(&effective_overrides) {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED,
@@ -1355,11 +1469,11 @@ pub(crate) fn configure_resolver(
     }
     let resolution_mode = resolve_resolution_mode(settings_ctx);
     let minimum_release_age =
-        resolve_minimum_release_age(settings_ctx, minimum_release_age_override);
+        crate::commands::release_age::resolve(settings_ctx, minimum_release_age_override)?;
     if let Some(ref mra) = minimum_release_age {
         tracing::debug!(
             "minimumReleaseAge: {} min, {} exclude rules, strict={}",
-            mra.minutes,
+            mra.limit.minutes(),
             mra.exclude.len(),
             mra.strict
         );
@@ -1375,10 +1489,16 @@ pub(crate) fn configure_resolver(
     }
     let mut resolver = resolver
         .with_auto_install_peers(auto_install_peers)
+        .with_optional_importer_peers(
+            target_lockfile_kind
+                .is_some_and(aube_lockfile::LockfileKind::records_optional_importer_peers),
+        )
         .with_peers_suffix_max_length(peers_suffix_max_length)
+        .with_patch_hashes(patch_hashes)
         .with_exclude_links_from_lockfile(exclude_links_from_lockfile)
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)
+        .with_recorded_settings(recorded_settings(settings_ctx))
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
         .with_lockfile_per_project(resolve_lockfile_per_project(settings_ctx))
         .with_registry_supports_time_field(registry_supports_time_field)
@@ -1387,16 +1507,21 @@ pub(crate) fn configure_resolver(
         .with_overrides(effective_overrides)
         .with_override_selection(aube_util::engine_context().override_selections[0])
         .with_ignored_optional_dependencies(ignored_optional)
+        .with_plain_ranges(crate::commands::plain_ranges(settings_ctx))
+        .with_member_pick(aube_util::engine_context().member_pick)
+        .with_preferred_members(aube_settings::resolved::prefer_workspace_packages(
+            settings_ctx,
+        ))
         .with_resolution_mode(resolution_mode)
         .with_minimum_release_age(minimum_release_age)
         .with_catalogs(workspace_catalogs.clone())
-        .with_named_registries(named_registries.clone())
         .with_project_root(cwd.to_path_buf())
-        .with_unlinked_workspace_root(unlinked_workspace_root(cwd, manifest, settings_ctx))
+        .with_workspace_root_name(workspace_root_name(cwd, manifest))
         .with_ignore_scripts(crate::commands::LifecycleScripts::resolve(settings_ctx).ignored())
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
+        .with_linked_paths(links_bare_directories(target_lockfile_kind))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),
@@ -1414,7 +1539,7 @@ pub(crate) fn configure_resolver(
     if let Ok(store) = crate::commands::open_store_for_maintenance_with_ctx(cwd, settings_ctx) {
         resolver = resolver.with_store(store);
     }
-    resolver
+    Ok(resolver)
 }
 
 /// Check the resolved graph for declared required peer deps whose
@@ -1427,11 +1552,10 @@ pub(crate) fn configure_resolver(
 /// mismatches by default, matching bun/npm/yarn. Peers that match one
 /// of the `PeerDependencyRules` escape hatches (`ignoreMissing`,
 /// `allowAny`, `allowedVersions`) are filtered out before the check,
-/// same as pnpm. So is a git or tarball package whose version a graph
-/// `from_lockfile` lacks, as one from Nub's own lockfile does.
+/// same as pnpm. So is a git or tarball package whose version the lockfile
+/// lacks, as one from an older Nub does.
 pub(super) fn check_unmet_peers(
     graph: &aube_lockfile::LockfileGraph,
-    from_lockfile: bool,
     rules: &PeerDependencyRules,
 ) -> miette::Result<()> {
     let has_version = |u: &aube_resolver::UnmetPeer| {
@@ -1439,14 +1563,25 @@ pub(super) fn check_unmet_peers(
         from.and_then(|pkg| pkg.dependencies.get(&u.peer_name))
             .and_then(|tail| graph.edge_target(&u.peer_name, tail))
             .and_then(|key| graph.packages.get(&key))
-            .is_none_or(|pkg| {
-                pkg.local_source.is_none()
-                    || pkg.version != "0.0.0" && node_semver::Version::parse(&pkg.version).is_ok()
-            })
+            .is_none_or(|pkg| pkg.recorded_version().is_some())
     };
-    let unmet: Vec<_> = aube_resolver::detect_unmet_peers(graph)
+    // Copies of one package can share a mismatch, and read the same without their peers.
+    let unmet: BTreeSet<String> = aube_resolver::detect_unmet_peers(graph)
         .into_iter()
-        .filter(|u| !rules.silences(u) && (!from_lockfile || has_version(u)))
+        .filter(|u| !rules.silences(u) && has_version(u))
+        .map(|u| {
+            let from_ver = version_from_dep_path(&u.from_dep_path, &u.from_name);
+            match &u.found {
+                Some(found) => format!(
+                    "  {}@{from_ver}: expected peer {}@{}, found {found}",
+                    u.from_name, u.peer_name, u.declared,
+                ),
+                None => format!(
+                    "  {}@{from_ver}: missing required peer {}@{}",
+                    u.from_name, u.peer_name, u.declared,
+                ),
+            }
+        })
         .collect();
     if unmet.is_empty() {
         return Ok(());
@@ -1456,19 +1591,8 @@ pub(super) fn check_unmet_peers(
         None,
         "Issues with peer dependencies found",
     );
-    for u in &unmet {
-        let from_ver = version_from_dep_path(&u.from_dep_path, &u.from_name);
-        let msg = match &u.found {
-            Some(found) => format!(
-                "  {}@{from_ver}: expected peer {}@{}, found {found}",
-                u.from_name, u.peer_name, u.declared,
-            ),
-            None => format!(
-                "  {}@{from_ver}: missing required peer {}@{}",
-                u.from_name, u.peer_name, u.declared,
-            ),
-        };
-        super::control::output(super::InstallOutputLevel::Error, None, msg);
+    for line in &unmet {
+        super::control::output(super::InstallOutputLevel::Error, None, line);
     }
     Err(miette!(
         "{} unmet peer dependenc{} (strict-peer-dependencies is enabled)\n  \
@@ -1964,6 +2088,82 @@ mod peer_dependency_rules_tests {
         // match" rather than panicking or silencing everything.
         let r = rules(&[], &[], &[("react", "not-a-range")]);
         assert!(!r.silences(&unmet("parent", "react", "^18.0.0", Some("19.0.0"))));
+    }
+}
+
+#[cfg(test)]
+mod unmet_peers_from_lockfile_tests {
+    use super::*;
+
+    /// Whether a strict install fails on `ui`, which wants `react@^18.0.0` and
+    /// gets it from `edge`, with `entry` for it under `packages:`.
+    fn is_unmet(edge: &str, entry: Option<&str>, direct: bool) -> bool {
+        let mut yaml = format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      ui:\n        \
+             specifier: ^1.0.0\n        version: 1.0.0(react@{edge})\n"
+        );
+        if direct {
+            yaml += &format!("      react:\n        specifier: {edge}\n        version: {edge}\n");
+        }
+        yaml += "\npackages:\n\n  ui@1.0.0:\n    resolution: {integrity: sha512-ui}\n    \
+                 peerDependencies:\n      react: ^18.0.0\n";
+        if let Some(entry) = entry {
+            yaml += &format!("\n  react@{edge}:\n    {entry}\n");
+        }
+        yaml += &format!(
+            "\nsnapshots:\n\n  ui@1.0.0(react@{edge}):\n    dependencies:\n      react: {edge}\n"
+        );
+        if entry.is_some() {
+            yaml += &format!("\n  react@{edge}: {{}}\n");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pnpm-lock.yaml"), &yaml).unwrap();
+        let manifest = aube_manifest::PackageJson::default();
+        let graph = aube_lockfile::parse_lockfile(dir.path(), &manifest).unwrap();
+        assert_eq!(graph.packages.len(), 2, "{yaml}");
+        check_unmet_peers(&graph, &PeerDependencyRules::default()).is_err()
+    }
+
+    /// A lockfile records no version for a linked or copied folder, and an older
+    /// one none for a git package. The version the reader puts there instead says
+    /// nothing about the peer, so it can't fail an install. A recorded one can.
+    #[test]
+    fn only_a_recorded_version_can_leave_a_peer_unmet() {
+        const COMMIT: &str = "0123456789012345678901234567890123456789";
+        let git = format!("git+ssh://git@h.example/react.git#{COMMIT}");
+        let git_entry = format!(
+            "resolution: {{commit: {COMMIT}, repo: ssh://git@h.example/react.git, type: git}}"
+        );
+        let folder = "resolution: {directory: react, type: directory}".to_string();
+        let archive = "resolution: {integrity: sha512-react, tarball: file:react.tgz}".to_string();
+        let remote = "resolution: {integrity: sha512-react, tarball: https://h.example/react.tgz}"
+            .to_string();
+        let at = |entry: &str, version: &str| Some(format!("{entry}\n    version: {version}"));
+        for (edge, entry, unmet) in [
+            ("link:react", None, false),
+            ("file:react", Some(folder), false),
+            ("file:react.tgz", Some(archive.clone()), false),
+            ("file:react.tgz", at(&archive, "18.2.0"), false),
+            ("file:react.tgz", at(&archive, "17.0.2"), true),
+            ("https://h.example/react.tgz", Some(remote.clone()), false),
+            ("https://h.example/react.tgz", at(&remote, "17.0.2"), true),
+            (git.as_str(), Some(git_entry.clone()), false),
+            (git.as_str(), at(&git_entry, "18.2.0"), false),
+            (git.as_str(), at(&git_entry, "17.0.2"), true),
+            (
+                "17.0.2",
+                Some("resolution: {integrity: sha512-react}".to_string()),
+                true,
+            ),
+        ] {
+            for direct in [true, false] {
+                assert_eq!(
+                    is_unmet(edge, entry.as_deref(), direct),
+                    unmet,
+                    "{edge}, direct: {direct}, {entry:?}"
+                );
+            }
+        }
     }
 }
 

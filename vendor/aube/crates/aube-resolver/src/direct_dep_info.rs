@@ -60,7 +60,10 @@ impl Resolver {
                 if pkg.local_source.is_some() {
                     continue;
                 }
-                let Some(packument) = self.cache.get(pkg.registry_name()) else {
+                let package = self
+                    .client
+                    .package(pkg.registry_name(), pkg.named_registry());
+                let Some(packument) = package.ok().and_then(|it| self.cache.get(&it)) else {
                     continue;
                 };
                 let Some(range) = dep.specifier.as_deref() else {
@@ -114,7 +117,10 @@ impl Resolver {
                 if pkg.local_source.is_some() {
                     continue;
                 }
-                let Some(packument) = self.cache.get(pkg.registry_name()) else {
+                let package = self
+                    .client
+                    .package(pkg.registry_name(), pkg.named_registry());
+                let Some(packument) = package.ok().and_then(|it| self.cache.get(&it)) else {
                     continue;
                 };
                 let deprecated = packument

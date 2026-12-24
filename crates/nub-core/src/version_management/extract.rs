@@ -253,7 +253,7 @@ fn extract_zip_capped(
         let Some(rel) = entry.enclosed_name() else {
             bail!(
                 "zip entry path {:?} escapes the extraction dir in {}",
-                entry.name(),
+                String::from_utf8_lossy(entry.name_raw()),
                 archive.display()
             );
         };
@@ -512,6 +512,43 @@ mod tests {
             err.to_lowercase().contains("cap"),
             "an oversized zip entry must be refused by the cap: {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A unix host unpacks Windows Node archives when cross-compiling, and applies the
+    /// modes they store. Setuid, setgid and sticky must not come through: `unix_mode()`
+    /// drops them since zip 9, and returned them before.
+    #[cfg(unix)]
+    #[test]
+    fn extract_zip_keeps_permissions_but_not_setuid() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nub-zip-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("modes.zip");
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+            writer.start_file("top/node.exe", opts).unwrap();
+            writer.write_all(b"MZ").unwrap();
+            writer.finish().unwrap();
+            // The writer masks to 0o777 itself, so the special bits go in by hand: the
+            // mode is the high half of the central header's external attributes.
+            let mut bytes = std::fs::read(&archive).unwrap();
+            let central = bytes
+                .windows(4)
+                .position(|w| w == b"PK\x01\x02")
+                .expect("central header");
+            bytes[central + 40..central + 42].copy_from_slice(&0o107755u16.to_le_bytes());
+            std::fs::write(&archive, bytes).unwrap();
+        }
+        let top = extract_zip(&archive, &dir.join("extracted")).unwrap();
+        let mode = std::fs::metadata(top.join("node.exe"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o755, "got {mode:o}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

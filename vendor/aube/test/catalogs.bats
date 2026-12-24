@@ -418,7 +418,7 @@ _setup_catalog_workspace() {
 
 	run aube add is-odd@^0.1.0
 	assert_failure
-	assert_output --partial "catalogMode=strict"
+	assert_output --partial "does not match the default catalog"
 }
 
 @test "aube add: catalogMode=strict rewrites when range is implicit" {

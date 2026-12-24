@@ -772,8 +772,7 @@
 				"host": "s3://npm-registry-packages",
 				"tmp": "tmp/is-odd_3.0.1_1527797093116_0.1399721569178909"
 			},
-			"_hasShrinkwrap": false,
-			"deprecated": "please use is-even"
+			"_hasShrinkwrap": false
 		}
 	},
 	"time": {

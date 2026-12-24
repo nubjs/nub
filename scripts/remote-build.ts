@@ -1027,16 +1027,21 @@ mkdir -p runtime/addons
 // They mirror .github/workflows/ci.yml, which scripts/remote-build.test.mts holds them to. The root
 // clippy does NOT cover nub-native or nub-launcher, workspaces of their own, and `--profile fast` is
 // what CI's clippy runs.
-const CLIPPY = [
+const CLIPPY_WORKSPACES = [
   "cargo clippy --all-targets --all-features --profile fast -- -D warnings",
   "(cd crates/nub-native && cargo clippy --all-features --profile fast -- -D warnings)",
-  "(cd crates/nub-launcher && cargo clippy --locked --all-targets -- -D warnings && cargo build --locked && cargo test --locked)",
 ];
+const launcherLeg = (test: string) =>
+  `(cd crates/nub-launcher && cargo clippy --locked --all-targets -- -D warnings && cargo build --locked && ${test})`;
+const LAUNCHER_TESTS = "cargo test --locked";
+const CLIPPY = [...CLIPPY_WORKSPACES, launcherLeg(LAUNCHER_TESTS)];
 const ADDON = "(cd crates/nub-native && cargo build)";
 const LAUNCHER = "(cd crates/nub-launcher && cargo build --locked)";
 const TESTS = "cargo test --no-fail-fast";
-const COMPILE_TESTS = "cargo test -p nub-cli --features compile --bin nub compile::";
+const COMPILE_TESTS = "cargo test -p nub-cli --features compile --bin nub -- compile:: cli_reference::";
 const COMPILE_INTEGRATION = "cargo test -p nub-cli --features compile --test integration";
+// A test command that only compiles. The flag is Cargo's, so it goes before what the tests are given.
+const unrun = (cmd: string) => cmd.replace(/ -- |$/, (rest) => ` --no-run${rest}`);
 const binary = (profile: string) => `cargo build -p nub-cli --profile ${profile}`;
 const binaryPath = (profile: string) => `$CARGO_TARGET_DIR/${profile === "dev" ? "debug" : profile}/nub`;
 // What ad hoc scripts run that no job does. A `-p nub-cli` selection unifies features apart from the
@@ -1053,7 +1058,7 @@ const SCRIPTS_RUN = [
   engine("cargo clippy --workspace --lib --tests -- -D warnings"),
 ];
 // In the order the bake compiles them.
-export const WARMED = [...CLIPPY, binary("fast"), binary("dev"), ADDON, `${TESTS} --no-run`, `${COMPILE_TESTS} --no-run`, LAUNCHER, `${COMPILE_INTEGRATION} --no-run`, ...SCRIPTS_RUN];
+export const WARMED = [...CLIPPY_WORKSPACES, launcherLeg(unrun(LAUNCHER_TESTS)), binary("fast"), binary("dev"), ADDON, unrun(TESTS), unrun(COMPILE_TESTS), LAUNCHER, unrun(COMPILE_INTEGRATION), ...SCRIPTS_RUN];
 
 // Which nub an ad hoc script gets as NUB_BIN, read off its text, since on a branch that touches the
 // engine each profile's build is the longest step of a job. A `cargo test` in the script shares the
@@ -1103,10 +1108,12 @@ tests/brand-lint/check-path-literals.sh`;
     // under `compile/`, and the PR was merged on that green. The registry and
     // the side Nodes are the same story: without them, the cases that need them
     // passed by skipping themselves. scripts/remote-build.test.mts holds this job
-    // to ci.yml's.
+    // to ci.yml's. GitHub sets `CI`, and a bare `nub install` is a frozen one there, so a test
+    // that inherits it can pass here and fail there.
     return `${PREPARE}${ADDON}
 cp "$CARGO_TARGET_DIR/debug/libnub_native.so" runtime/addons/nub-native.node
 unset NUB_ALLOW_INCOMPLETE_RUNTIME
+export CI=true
 (cd tests/registry && npm ci --no-audit --no-fund --loglevel=error)
 source tests/registry/start.bash
 trap stop_registry EXIT
@@ -1626,7 +1633,7 @@ EOF
 settle() {
   # -u, so that the copy keeps the time the data was generated: later passes find it dated SOURCE_TIME.
   mkdir -p "$HOME/baked/generated"
-  cp --parents -pu runtime/addons/nub-native.node ${data}/*.json ${data}/*.zst "$HOME/baked/generated/"
+  cp --parents -rpu runtime/addons/nub-native.node ${data} "$HOME/baked/generated/"
   find "$HOME/src" "$HOME/.cargo/registry/src" -exec touch -h -d ${SOURCE_TIME} {} +
   find "$CARGO_TARGET_DIR" "${ENGINE_TARGET}" -exec touch -h -d ${BAKED_TIME} {} +
 }

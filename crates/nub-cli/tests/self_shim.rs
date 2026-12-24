@@ -6,13 +6,10 @@
 //! spawn path is exercised by the windows-latest leg separately.
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The release-artifact target for this host — the subset of `platform_target()`
 /// the Unix `Test` legs run on. `None` on a platform with no mapping (the test
@@ -27,9 +24,9 @@ fn host_target() -> Option<&'static str> {
     }
 }
 
-fn scratch(tag: &str) -> PathBuf {
+fn tmpdir(tag: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-selfshim-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -58,7 +55,7 @@ fn stage_fake_release(releases: &Path, target: &str, ver: &str) {
     std::fs::create_dir_all(&vdir).unwrap();
     let tarball = format!("nub-{target}.tar.gz");
     assert!(
-        Command::new("tar")
+        scratch::command("tar")
             .arg("-czf")
             .arg(vdir.join(&tarball))
             .arg("-C")
@@ -69,7 +66,7 @@ fn stage_fake_release(releases: &Path, target: &str, ver: &str) {
             .success(),
         "tar the fake release"
     );
-    let sum = Command::new("shasum")
+    let sum = scratch::command("shasum")
         .args(["-a", "256"])
         .arg(&tarball)
         .current_dir(&vdir)
@@ -80,20 +77,15 @@ fn stage_fake_release(releases: &Path, target: &str, ver: &str) {
 }
 
 /// Run `nub <args>` in `project`, self-shim ENABLED, provisioning redirected to
-/// the `file://` release fixture and the store isolated to a fresh cache root.
-fn run(project: &Path, releases: &Path, cache: &Path, args: &[&str]) -> String {
-    let out = Command::new(nub_binary())
+/// the `file://` release fixture.
+fn run(project: &Path, releases: &Path, args: &[&str]) -> String {
+    let out = scratch::nub()
         .args(args)
         .current_dir(project)
         .env(
             "NUB_RELEASE_BASE_URL",
             format!("file://{}", releases.display()),
         )
-        .env("XDG_CACHE_HOME", cache)
-        .env("XDG_DATA_HOME", cache.join("data"))
-        // A dead-port registry so an in-process (non-delegated) install can't
-        // reach the network — any accidental non-delegation fails loud, not slow.
-        .env("XDG_CONFIG_HOME", cache.join("config"))
         .output()
         .expect("spawn nub");
     format!(
@@ -117,16 +109,15 @@ fn differing_exact_pin_provisions_verifies_and_delegates() {
     let Some(target) = host_target() else {
         return; // no release mapping for this host — the shim falls through
     };
-    let root = scratch("delegate");
+    let root = tmpdir("delegate");
     let releases = root.join("releases");
     std::fs::create_dir_all(&releases).unwrap();
     stage_fake_release(&releases, target, "99.99.99");
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     write_manifest(&project, "nub@99.99.99");
-    let cache = root.join("cache");
 
-    let out = run(&project, &releases, &cache, &["install"]);
+    let out = run(&project, &releases, &["install"]);
     assert!(
         out.contains("provisioning pinned nub@99.99.99"),
         "provisions the pinned nub: {out}"
@@ -141,7 +132,7 @@ fn differing_exact_pin_provisions_verifies_and_delegates() {
     );
 
     // Second run is a verified store hit — no re-provision.
-    let out2 = run(&project, &releases, &cache, &["install"]);
+    let out2 = run(&project, &releases, &["install"]);
     assert!(
         out2.contains("FAKE-NUB verb=install"),
         "still delegates: {out2}"
@@ -158,7 +149,7 @@ fn matching_pin_does_not_delegate() {
     let Some(target) = host_target() else {
         return;
     };
-    let root = scratch("match");
+    let root = tmpdir("match");
     let releases = root.join("releases");
     std::fs::create_dir_all(&releases).unwrap();
     // Stage a release AT the running version — if the shim wrongly treated a
@@ -168,9 +159,8 @@ fn matching_pin_does_not_delegate() {
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     write_manifest(&project, &format!("nub@{running}"));
-    let cache = root.join("cache");
 
-    let out = run(&project, &releases, &cache, &["install"]);
+    let out = run(&project, &releases, &["install"]);
     assert!(
         !out.contains("FAKE-NUB") && !out.contains("provisioning pinned nub"),
         "a matching pin runs in-process, never delegates: {out}"
@@ -180,15 +170,14 @@ fn matching_pin_does_not_delegate() {
 
 #[test]
 fn non_exact_pin_notices_and_runs_in_process() {
-    let root = scratch("nonexact");
+    let root = tmpdir("nonexact");
     let releases = root.join("releases");
     std::fs::create_dir_all(&releases).unwrap();
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     write_manifest(&project, "nub@0.2");
-    let cache = root.join("cache");
 
-    let out = run(&project, &releases, &cache, &["install"]);
+    let out = run(&project, &releases, &["install"]);
     assert!(
         out.contains("isn't an exact version"),
         "a range pin prints the not-exact notice: {out}"

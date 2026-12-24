@@ -1,26 +1,22 @@
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
 fn nubx_alias(root: &Path) -> PathBuf {
     let alias = root.join(if cfg!(windows) { "nubx.exe" } else { "nubx" });
     #[cfg(unix)]
-    std::os::unix::fs::symlink(nub_binary(), &alias).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), &alias).unwrap();
     #[cfg(windows)]
-    std::fs::copy(nub_binary(), &alias).unwrap();
+    std::fs::copy(scratch::nub_binary(), &alias).unwrap();
     alias
 }
 
 fn run_nubx(alias: &Path, cwd: &Path, config_home: &Path, args: &[&str]) -> Output {
-    Command::new(alias)
+    scratch::command(alias)
         .args(args)
         .current_dir(cwd)
         .env("XDG_CONFIG_HOME", config_home)
-        .env("XDG_CACHE_HOME", config_home.join("cache"))
-        .env("XDG_DATA_HOME", config_home.join("data"))
         .env_remove("CI")
         .output()
         .unwrap()
@@ -38,7 +34,7 @@ fn write_global(config_home: &Path, body: &str) -> PathBuf {
 
 #[test]
 fn global_typed_and_legacy_consent_feed_the_implicit_nubx_gate() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let alias = nubx_alias(temp.path());
     let cwd = temp.path().join("project");
     let config_home = temp.path().join("config");
@@ -80,7 +76,7 @@ fn global_typed_and_legacy_consent_feed_the_implicit_nubx_gate() {
 
 #[test]
 fn a_project_dlx_block_aborts_the_command_and_names_the_global_file() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let alias = nubx_alias(temp.path());
     let cwd = temp.path().join("project");
     let config_home = temp.path().join("config");

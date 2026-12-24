@@ -20,20 +20,14 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PatchCommitArgs {
-    /// The edit directory printed by `aube patch`.
-    ///
-    /// The matching source snapshot is read from a sibling `source/`
-    /// dir, located via the `.aube_patch_state.json` sidecar.
+    /// Directory that `aube patch` printed.
     #[usage(arg, name = "DIR")]
     pub edit_dir: PathBuf,
 
-    /// Where to write the generated `.patch` file, relative to the
-    /// project root.
+    /// Directory to write a new patch file to, relative to the project root.
     ///
-    /// Defaults to `patches`.
-    ///
-    /// Ignored when the dependency already has a declared patch path;
-    /// the existing path is always reused in that case.
+    /// Ignored when the dependency already has a patch file, which is updated
+    /// in place.
     #[usage(long, value_name = "DIR", default = "patches")]
     pub patches_dir: PathBuf,
 }
@@ -192,8 +186,8 @@ pub async fn run(args: PatchCommitArgs) -> Result<()> {
     // The patch and declaration are now committed. Drop the edit
     // snapshot before relinking so an unrelated install failure cannot
     // lead the user to recommit the same diff.
-    if let Some(parent) = state.user_dir.parent() {
-        let _ = std::fs::remove_dir_all(parent);
+    if state.owns_state_dir {
+        let _ = std::fs::remove_dir_all(&state.state_dir);
     }
 
     // Re-run install so the new patch is applied. We deliberately
@@ -381,6 +375,8 @@ mod tests {
             project: None,
             source_dir: source.clone(),
             user_dir: user.clone(),
+            state_dir: dir.path().to_path_buf(),
+            owns_state_dir: true,
             replaces_patch: true,
         };
         let patch = build_patch(&state).unwrap();

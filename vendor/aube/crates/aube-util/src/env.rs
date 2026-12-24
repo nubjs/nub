@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::engine_context::EngineContext;
 use crate::identity::embedder;
 
 /// Whether a *branded* settings env-var alias (the tool-prefixed form like
@@ -218,9 +219,101 @@ pub fn parse_primer_ttl(value: Option<&str>) -> Option<Option<std::time::Duratio
     Some(Some(Duration::from_secs(secs)))
 }
 
+/// Whether this runs in CI. Where `CI` is set to anything, it decides that alone, and
+/// `false` says no. Otherwise a pnpm project goes by the variables its pnpm looks at. The
+/// `ci-info` package has these rules, which npm, pnpm, and Yarn 4 ask.
 pub fn is_ci() -> bool {
-    std::env::var_os("CI").is_some()
+    let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    match std::env::var_os("CI").filter(|value| !value.is_empty()) {
+        Some(value) => value != "false",
+        None => {
+            let engine = crate::engine_context();
+            engine.vendor_variables_mean_ci && ci_variables(&engine).any(is_set)
+        }
+    }
 }
+
+/// The variables besides `CI` that mean CI to the project's pnpm. Each release ships a
+/// `ci-info` with a list of its own. The lists only grew, but for two services that are
+/// gone. pnpm 12.0 to 12.6 had a shorter one, and 12.7 went back to these.
+fn ci_variables(engine: &EngineContext) -> impl Iterator<Item = &'static str> {
+    let has_4_4 = engine.pnpm_reaches((11, 0, 0));
+    let has_4_5 = engine.pnpm_has_change((28, 12), (20, 0));
+    let lists = [
+        Some(CI_VARIABLES),
+        has_4_4.then_some(CI_VARIABLES_SINCE_4_4),
+        has_4_5.then_some(CI_VARIABLES_SINCE_4_5),
+    ];
+    lists.into_iter().flatten().flatten().copied()
+}
+
+/// `ci-info` 3.9, in pnpm 9 and 10: what several services set, then a name for each
+/// service.
+const CI_VARIABLES: &[&str] = &[
+    "BUILD_ID",
+    "BUILD_NUMBER",
+    "CI_APP_ID",
+    "CI_BUILD_ID",
+    "CI_BUILD_NUMBER",
+    "CI_NAME",
+    "CONTINUOUS_INTEGRATION",
+    "RUN_ID",
+    "AC_APPCIRCLE",
+    "APPCENTER_BUILD_ID",
+    "APPVEYOR",
+    "bamboo_planKey",
+    "BITBUCKET_COMMIT",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "BUILDER_OUTPUT",
+    "BUILDKITE",
+    "CF_BUILD_ID",
+    "CI_XCODE_PROJECT",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CM_BUILD_ID",
+    "CODEBUILD_BUILD_ARN",
+    "DRONE",
+    "DSARI",
+    "EAS_BUILD",
+    "GERRIT_PROJECT",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "GO_PIPELINE_LABEL",
+    "HARNESS_BUILD_ID",
+    "HUDSON_URL",
+    "LAYERCI",
+    "MAGNUM",
+    "NETLIFY",
+    "NEVERCODE",
+    "NOW_BUILDER",
+    "RELEASE_BUILD_ID",
+    "RENDER",
+    "SAILCI",
+    "SCREWDRIVER",
+    "SEMAPHORE",
+    "STRIDER",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "TRAVIS",
+    "VERCEL",
+    "XCS",
+];
+
+/// Added up to `ci-info` 4.4, in pnpm 11.
+const CI_VARIABLES_SINCE_4_4: &[&str] = &[
+    "AGOLA_GIT_REF",
+    "ALPIC_HOST",
+    "CF_PAGES",
+    "EARTHLY_CI",
+    "GITEA_ACTIONS",
+    "PROW_JOB_ID",
+    "VELA",
+    "WORKERS_CI",
+];
+
+/// Added in `ci-info` 4.5, in pnpm 11.28.12 and 12.20.
+const CI_VARIABLES_SINCE_4_5: &[&str] = &["CAPAWESOME_CLOUD", "RWX"];
 
 /// The process environment as text pairs, leaving out any name or value that
 /// is not UTF-8. `std::env::vars` panics on such a pair, and a shell can hold
@@ -280,176 +373,135 @@ fn resolve_against_cwd(path: PathBuf) -> PathBuf {
 /// root, e.g. `C:\Users\me\AppData\Local`). Empty/whitespace values are
 /// treated as unset. pnpm's directory layout uses this as the base for
 /// its config / cache / data / state dirs on Windows when no XDG
-/// override is present; mirror that here so [`pnpm_config_dir`] resolves
+/// override is present; mirror that here so [`PnpmConfigRoots`] resolves
 /// to the same place pnpm itself does.
 pub fn local_app_data() -> Option<PathBuf> {
     non_empty_path_var("LOCALAPPDATA")
 }
 
-/// Resolve pnpm's per-user *config* directory the same way pnpm's
-/// `getConfigDir` does (`@pnpm/config.reader`'s `dirs.ts`):
-///
-/// 1. `$XDG_CONFIG_HOME/pnpm` when `XDG_CONFIG_HOME` is set (every OS);
-/// 2. macOS → `~/Library/Preferences/pnpm`;
-/// 3. non-Windows (Linux/other) → `~/.config/pnpm`;
-/// 4. Windows → `%LOCALAPPDATA%\pnpm\config` when `LOCALAPPDATA` is set,
-///    else `~/.config/pnpm`.
-///
-/// A home directory is required only by the branches that join against it.
-/// pnpm calls `os.homedir()` inside each of those branches rather than up
-/// front, so its XDG and `LOCALAPPDATA` cases resolve on a machine with no
-/// home at all; this mirrors that. Checking home first instead would make
-/// nub miss the user's real global config and `auth.ini` on a Windows box
-/// where neither `HOME` nor `USERPROFILE` is set.
-///
-/// This is the directory that holds pnpm's global `config.yaml` (pnpm
-/// v11) and its global `auth.ini`. The platform branches matter: a flat
-/// `~/.config/pnpm` is correct only on Linux — on a stock macOS or
-/// Windows box pnpm's config lives elsewhere, so reading the flat path
-/// there silently misses the user's real global config.
-///
-/// Returns `None` only when neither an XDG override nor a home directory
-/// can be determined — callers then have no global config dir to read.
-///
-/// Every root this reads is injected — `home`, `xdg_config_home` and
-/// `local_app_data` — so a test can pin a tempdir without mutating
-/// process-wide env, on every platform. Production callers pass
-/// [`home_dir`] / [`xdg_config_home`] / [`local_app_data`]; the
-/// production composition is [`pnpm_config_dir`]. `local_app_data` used
-/// to be read env-direct inside the Windows branch, which silently
-/// discarded an injected `home` there: a fixture built at the returned
-/// path escaped its tempdir into the developer's real user profile and
-/// overwrote their pnpm credentials (nub#605).
-pub fn pnpm_config_dir_with(
-    home: Option<&std::path::Path>,
-    xdg_config_home: Option<&std::path::Path>,
-    local_app_data: Option<&std::path::Path>,
-) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home {
-        return Some(xdg.join("pnpm"));
-    }
-    if cfg!(target_os = "macos") {
-        return Some(home?.join("Library").join("Preferences").join("pnpm"));
-    }
-    if cfg!(windows) {
-        if let Some(local) = local_app_data {
-            return Some(local.join("pnpm").join("config"));
-        }
-        return Some(home?.join(".config").join("pnpm"));
-    }
-    Some(home?.join(".config").join("pnpm"))
+/// What pnpm looks its config directory up by. Tests pin each of them, so that no
+/// developer's environment decides a fixture's place, nor a fixture's file lands in
+/// their real profile (nub#605).
+#[derive(Debug, Clone, Default)]
+pub struct PnpmConfigRoots {
+    /// `$PNPM_CONFIG_HOME`, the directory itself.
+    pub config_home: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+    /// `%LOCALAPPDATA%`, which only Windows looks at.
+    pub local_app_data: Option<PathBuf>,
 }
 
-/// [`pnpm_config_dir_with`] using the process `$HOME` /
-/// `$XDG_CONFIG_HOME` / `%LOCALAPPDATA%` (via [`home_dir`] /
-/// [`xdg_config_home`] / [`local_app_data`]). Production entry point;
-/// tests prefer the `_with` form to stay hermetic.
-pub fn pnpm_config_dir() -> Option<PathBuf> {
-    pnpm_config_dir_with(
-        home_dir().as_deref(),
-        xdg_config_home().as_deref(),
-        local_app_data().as_deref(),
-    )
+impl PnpmConfigRoots {
+    /// The process environment, as the project's pnpm reads it: 12.23.0 brought
+    /// `PNPM_CONFIG_HOME`, and earlier releases pass it over.
+    pub fn from_env() -> Self {
+        let reads_config_home = crate::engine_context().pnpm_reaches((12, 23, 0));
+        Self {
+            config_home: non_empty_path_var("PNPM_CONFIG_HOME").filter(|_| reads_config_home),
+            xdg_config_home: xdg_config_home(),
+            home: home_dir(),
+            local_app_data: local_app_data(),
+        }
+    }
+
+    /// pnpm's per-user *config* directory, the one with its global `config.yaml`
+    /// (pnpm v11) and `auth.ini`, as `default_config_dir` in pnpm 12's
+    /// `config/src/defaults.rs` finds it:
+    ///
+    /// 1. `$PNPM_CONFIG_HOME`;
+    /// 2. `$XDG_CONFIG_HOME/pnpm` (every OS);
+    /// 3. macOS → `~/Library/Preferences/pnpm`;
+    /// 4. Windows → `%LOCALAPPDATA%\pnpm\config`;
+    /// 5. otherwise `~/.config/pnpm`.
+    ///
+    /// Only the branches that join against a home need one: pnpm asks for it there
+    /// and not up front, so a Windows machine with neither `HOME` nor `USERPROFILE`
+    /// has a config directory too. `None` when no root is there at all.
+    pub fn dir(&self) -> Option<PathBuf> {
+        if let Some(config_home) = &self.config_home {
+            return Some(config_home.clone());
+        }
+        if let Some(xdg) = &self.xdg_config_home {
+            return Some(xdg.join("pnpm"));
+        }
+        if cfg!(windows)
+            && let Some(local) = &self.local_app_data
+        {
+            return Some(local.join("pnpm").join("config"));
+        }
+        let home = self.home.as_ref()?;
+        Some(if cfg!(target_os = "macos") {
+            home.join("Library").join("Preferences").join("pnpm")
+        } else {
+            home.join(".config").join("pnpm")
+        })
+    }
 }
 
 #[cfg(test)]
 mod pnpm_config_dir_tests {
     use super::*;
-    use std::path::Path;
 
-    // Every root the resolver consults is a parameter, so these assert the
-    // platform branches exactly and read no environment variable — a
-    // developer who exports `XDG_CONFIG_HOME` or `LOCALAPPDATA` cannot
-    // perturb them.
+    /// Each root alone, and each beside every one it wins over.
     #[test]
-    fn xdg_override_wins_on_every_platform() {
-        let xdg = Path::new("/custom/xdg");
-        assert_eq!(
-            pnpm_config_dir_with(
-                Some(Path::new("/home/tester")),
-                Some(xdg),
-                Some(Path::new("/local/app/data"))
-            ),
-            Some(xdg.join("pnpm")),
-            "an explicit XDG_CONFIG_HOME points the config dir at <xdg>/pnpm regardless of OS"
-        );
-        assert_eq!(
-            pnpm_config_dir_with(None, Some(xdg), None),
-            Some(xdg.join("pnpm")),
-            "pnpm's XDG branch never calls os.homedir(), so it resolves without a home"
-        );
-    }
-
-    #[test]
-    fn resolves_per_os_config_dir_without_xdg() {
-        let home = Path::new("/home/tester");
-        let local = Path::new("/local/app/data");
-        let got = pnpm_config_dir_with(Some(home), None, Some(local)).expect("home given");
-        let expected = if cfg!(target_os = "macos") {
-            home.join("Library").join("Preferences").join("pnpm")
-        } else if cfg!(windows) {
-            local.join("pnpm").join("config")
-        } else {
-            home.join(".config").join("pnpm")
+    fn every_root_moves_the_directory_in_pnpms_order() {
+        let (own, xdg, home) = ("/own", "/xdg", "/home/tester");
+        let local = "/local/app/data";
+        let in_home = match cfg!(target_os = "macos") {
+            true => "/home/tester/Library/Preferences/pnpm",
+            false => "/home/tester/.config/pnpm",
         };
-        assert_eq!(got, expected);
-    }
-
-    // The injected local-app-data root is what the Windows branch uses, so
-    // an injected one must displace whatever `%LOCALAPPDATA%` says. This is
-    // the regression guard for nub#605: the branch used to read the env var
-    // itself, so a tempdir-pinned fixture landed in the real user profile.
-    #[test]
-    #[cfg(windows)]
-    fn windows_branch_uses_the_injected_local_app_data_not_the_env() {
-        let home = Path::new(r"C:\Users\tester");
-        let injected = Path::new(r"C:\fixture\AppData\Local");
-        assert_eq!(
-            pnpm_config_dir_with(Some(home), None, Some(injected)),
-            Some(injected.join("pnpm").join("config"))
-        );
-        assert_ne!(
-            pnpm_config_dir_with(Some(home), None, Some(injected)),
-            local_app_data().map(|l| l.join("pnpm").join("config")),
-            "a real %LOCALAPPDATA% must not win over the injected root"
-        );
-    }
-
-    // Windows with no local-app-data root falls back to the home-joined
-    // `~/.config/pnpm`, matching pnpm's own behavior when the variable is
-    // unset. On the other platforms the argument is inert.
-    #[test]
-    fn falls_back_to_home_config_when_local_app_data_is_absent() {
-        let home = Path::new("/home/tester");
-        let expected = if cfg!(target_os = "macos") {
-            home.join("Library").join("Preferences").join("pnpm")
-        } else {
-            home.join(".config").join("pnpm")
-        };
-        assert_eq!(pnpm_config_dir_with(Some(home), None, None), Some(expected));
-    }
-
-    // pnpm's `getConfigDir` reads `LOCALAPPDATA` and returns before it ever
-    // reaches an `os.homedir()` call, so on Windows that root alone resolves
-    // the config dir — verified against `config/reader/src/dirs.ts` and the
-    // `getConfigDir()` case in its own `dirs.test.ts`. Every other platform
-    // joins against home, so the argument is inert there.
-    #[test]
-    fn local_app_data_alone_resolves_the_config_dir_on_windows() {
-        let local = Path::new("/local/app/data");
-        let expected = cfg!(windows).then(|| local.join("pnpm").join("config"));
-        assert_eq!(pnpm_config_dir_with(None, None, Some(local)), expected);
-    }
-
-    #[test]
-    fn none_when_no_root_can_be_determined() {
-        assert_eq!(pnpm_config_dir_with(None, None, None), None);
+        let in_local = cfg!(windows).then_some("/local/app/data/pnpm/config");
+        for ([config_home, xdg_config_home, home, local_app_data], expected) in [
+            ([own, xdg, home, local], Some("/own")),
+            ([own, "", "", ""], Some("/own")),
+            (["", xdg, home, local], Some("/xdg/pnpm")),
+            (["", xdg, "", ""], Some("/xdg/pnpm")),
+            (["", "", home, local], in_local.or(Some(in_home))),
+            (["", "", home, ""], Some(in_home)),
+            (["", "", "", local], in_local),
+            (["", "", "", ""], None),
+        ] {
+            let root = |path: &str| (!path.is_empty()).then(|| PathBuf::from(path));
+            let roots = PnpmConfigRoots {
+                config_home: root(config_home),
+                xdg_config_home: root(xdg_config_home),
+                home: root(home),
+                local_app_data: root(local_app_data),
+            };
+            assert_eq!(roots.dir(), expected.map(PathBuf::from), "{roots:?}");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pnpm_knows_the_ci_services_that_its_release_lists() {
+        for (declared, gitea, rwx) in [
+            (None, true, true),
+            (Some("9.15.9"), false, false),
+            (Some("10.34.10"), false, false),
+            (Some("^10.2.0"), false, false),
+            (Some("11.0.0"), true, false),
+            (Some("11.28.11"), true, false),
+            (Some("11.28.12"), true, true),
+            (Some("12.19.0"), true, false),
+            (Some("12.20.0"), true, true),
+        ] {
+            let engine = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            let known = |name| ci_variables(&engine).any(|listed| listed == name);
+            assert!(known("TF_BUILD") && known("BUILD_ID"), "{declared:?}");
+            assert_eq!(known("GITEA_ACTIONS"), gitea, "{declared:?}");
+            assert_eq!(known("RWX"), rwx, "{declared:?}");
+        }
+    }
 
     /// nub-core's `cache_dir()` and `runtime/cache-root.cjs` read the same list.
     #[test]

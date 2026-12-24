@@ -3,9 +3,10 @@
 //! Runs after the linker has built the normal isolated tree. For each
 //! importer that declares `dependenciesMeta.<dep>.injected = true` on a
 //! workspace sibling, this step replaces the top-level symlink with a
-//! fresh hard copy of the dep's packed form and gives that copy its
-//! own `node_modules/` populated with sibling symlinks for the dep's
-//! declared deps.
+//! directory of the dep's packed files and gives that copy its own
+//! `node_modules/` populated with sibling symlinks for the dep's
+//! declared deps. The files are hard links, as in pnpm, so a build that
+//! writes to a file in place reaches every copy.
 //!
 //! The injected copy lives at
 //!   `<root>/node_modules/.aube/<name>@<version>+inject_<hash>/node_modules/<name>/`
@@ -24,21 +25,29 @@
 //!
 //! Limitations vs pnpm, intentional for the first cut:
 //!
-//! - We don't re-run the source package's `prepare` / `build` script
-//!   before snapshotting. Users must run their build before `aube
-//!   install` (same caveat pnpm has when `package-manager-strict` is
-//!   off). Lifecycle automation is tracked separately.
+//! - A copy is taken before the projects' own scripts run, and again right
+//!   after those of its source, so it has what `prepare` builds. A file that a
+//!   later `aube run build` adds or replaces waits for the next install, which
+//!   compares the copies before it says that nothing is to do: pnpm's
+//!   `syncInjectedDepsAfterScripts` isn't read.
+//! - In a pnpm project a copy is made of the directory that the source is
+//!   published from. While that isn't built, the link to it stays.
 //! - The injected copy is rebuilt from scratch on every install — no
 //!   content-hash fast path yet. This keeps the implementation simple
 //!   and mirrors pnpm's own "always re-inject" default.
 
-use aube_lockfile::LockfileGraph;
+use crate::state::FileMeta;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use aube_lockfile::{DirectDep, LockfileGraph};
 use aube_manifest::PackageJson;
 use miette::{Context, miette};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// The copies of an install and the directory that each is of, both relative to the
+/// workspace root.
+pub(crate) type Copies = BTreeMap<PathBuf, PathBuf>;
 
 /// Apply `dependenciesMeta.injected` to the already-linked workspace.
 ///
@@ -54,7 +63,9 @@ use std::path::{Path, PathBuf};
 /// `<name>@<ver>+inject_<hash>` filename and the sibling lookups
 /// agree with what the linker wrote.
 ///
-/// Returns the number of injections performed, for the install summary.
+/// `source` limits it to the copies of one project, by importer path.
+///
+/// Returns the copies it made.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_injected(
     root_dir: &Path,
@@ -64,7 +75,8 @@ pub(crate) fn apply_injected(
     graph: &LockfileGraph,
     manifests: &[(String, PackageJson)],
     ws_dirs: &BTreeMap<String, PathBuf>,
-) -> miette::Result<usize> {
+    source: Option<&str>,
+) -> miette::Result<Copies> {
     // Invert ws_dirs so we can look up a workspace dep's own importer
     // path (and therefore its resolved declared deps in the graph) by
     // name. Two workspace packages can't share a name so the inversion
@@ -78,7 +90,25 @@ pub(crate) fn apply_injected(
         })
         .collect();
 
-    let mut count = 0usize;
+    // A name shared with a workspace package doesn't make a dependency that
+    // package: the resolver may have taken the registry's version.
+    let from_registry = |dep: &DirectDep| {
+        graph
+            .get_package(&dep.dep_path)
+            .is_some_and(|package| package.local_source.is_none())
+    };
+
+    // Where a link to a project leads, and what a copy of it holds.
+    let linked = |name: &str, dir: &Path| -> miette::Result<PathBuf> {
+        let Some(importer) = name_to_importer.get(name) else {
+            return Ok(dir.to_path_buf());
+        };
+        let manifest =
+            PackageJson::from_path(&dir.join("package.json")).map_err(miette::Report::new)?;
+        Ok(root_dir.join(aube_lockfile::pnpm::linked_dir(importer, &manifest)))
+    };
+
+    let mut copies = Copies::new();
 
     for (importer_path, manifest) in manifests {
         let injected = manifest.dependencies_meta_injected();
@@ -91,10 +121,25 @@ pub(crate) fn apply_injected(
             // Registry deps flagged `injected` are ignored — pnpm
             // supports that too but it's a rarer use case and doesn't
             // change the link shape we already produce.
-            let Some(src_dir) = ws_dirs.get(dep_name) else {
+            let Some(project_dir) = ws_dirs.get(dep_name) else {
                 continue;
             };
+            if source.is_some() && source != name_to_importer.get(dep_name).map(String::as_str) {
+                continue;
+            }
+            // The project may have the registry's version instead, or go without
+            // under `--prod`.
+            if !graph.importers.get(importer_path).is_some_and(|deps| {
+                deps.iter()
+                    .any(|d| d.name == *dep_name && !from_registry(d))
+            }) {
+                continue;
+            }
 
+            let src_dir = &linked(dep_name, project_dir)?;
+            if src_dir != project_dir && !src_dir.join("package.json").is_file() {
+                continue;
+            }
             let src_manifest = PackageJson::from_path(&src_dir.join("package.json"))
                 .map_err(miette::Report::new)
                 .wrap_err_with(|| {
@@ -140,7 +185,7 @@ pub(crate) fn apply_injected(
                     std::fs::create_dir_all(parent)
                         .map_err(|e| miette!("inject: mkdir {}: {e}", parent.display()))?;
                 }
-                std::fs::copy(abs, &dst).map_err(|e| {
+                link_or_copy(abs, &dst).map_err(|e| {
                     miette!("inject: copy {} -> {}: {e}", abs.display(), dst.display())
                 })?;
             }
@@ -158,13 +203,16 @@ pub(crate) fn apply_injected(
                     if direct.name == *dep_name {
                         continue;
                     }
-                    // Another workspace sibling: point straight at its
-                    // source dir. We don't cascade injection — if the
+                    // Another workspace sibling: point straight at the
+                    // sibling. We don't cascade injection — if the
                     // sibling is also flagged `injected`, the consumer
                     // should list it directly in its own
                     // `dependenciesMeta`.
-                    if let Some(sibling_ws_dir) = ws_dirs.get(&direct.name) {
-                        create_symlink(&entry_nm, &direct.name, sibling_ws_dir)?;
+                    if let Some(sibling_ws_dir) = ws_dirs.get(&direct.name)
+                        && !from_registry(direct)
+                    {
+                        let dir = linked(&direct.name, sibling_ws_dir)?;
+                        create_symlink(&entry_nm, &direct.name, &dir)?;
                         continue;
                     }
 
@@ -201,12 +249,52 @@ pub(crate) fn apply_injected(
             }
             create_symlink_exact(&top_link, &entry_pkg)?;
 
-            count += 1;
+            let from_root = |dir| pathdiff::diff_paths(dir, root_dir);
+            if let (Some(copy), Some(source)) = (from_root(&entry_pkg), from_root(src_dir)) {
+                copies.insert(copy, source);
+            }
             tracing::debug!("injected {dep_name}@{version} into {importer_path} as {entry_name}");
         }
     }
 
-    Ok(count)
+    Ok(copies)
+}
+
+/// The first of `copies` that lacks what its source has built since. A file that was
+/// written in place has reached the copy.
+pub(crate) fn stale_copy<'a>(root_dir: &Path, copies: &'a Copies) -> Option<&'a Path> {
+    let files = |dir: &Path| {
+        let dir = root_dir.join(dir);
+        let manifest = PackageJson::from_path(&dir.join("package.json")).ok()?;
+        super::pack::collect_package_files(&dir, &manifest).ok()
+    };
+    let same = |(copy, source): &(&PathBuf, &PathBuf)| {
+        let (Some(copied), Some(built)) = (files(copy), files(source)) else {
+            return false;
+        };
+        let same_file = |((copy, at), (source, to)): (&(PathBuf, String), &(PathBuf, String))| {
+            at == to && has_same_content(copy, source)
+        };
+        copied.len() == built.len() && copied.iter().zip(&built).all(same_file)
+    };
+    let stale = copies.iter().find(|pair| !same(pair));
+    stale.map(|(copy, _)| copy.as_path())
+}
+
+/// Two names of one file have the same [`FileMeta`], and only others are read.
+fn has_same_content(a: &Path, b: &Path) -> bool {
+    let meta = FileMeta::capture(a);
+    meta.is_some() && meta == FileMeta::capture(b)
+        || std::fs::read(a).is_ok_and(|a| std::fs::read(b).is_ok_and(|b| a == b))
+}
+
+/// Hard-link `src` to `dst`, or copy it where the filesystem can't. A symlink is
+/// copied too: a second name for one would lead somewhere else from there.
+fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.symlink_metadata()?.is_file() && std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst).map(drop)
 }
 
 /// Short, stable hash of `s` for use as a per-consumer `.aube/` suffix.

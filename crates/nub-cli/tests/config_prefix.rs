@@ -9,16 +9,13 @@
 //! shape a wrapper installed from npm actually has.
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 /// A project whose probe reports what reached the child.
 fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(scratch::dir()).expect("tempdir");
     write(
         dir.path(),
         "probe.mjs",
@@ -90,7 +87,7 @@ fn install_local_wrapper(root: &Path, tally: &Path) {
 }
 
 fn which_node_dir() -> PathBuf {
-    let out = Command::new("sh")
+    let out = scratch::command("sh")
         .args(["-c", "command -v node"])
         .output()
         .expect("locate node");
@@ -117,11 +114,10 @@ impl Run {
 /// `PATH` holds Node and the system shell only, so a wrapper resolves through
 /// the project's `.bin` chain or not at all.
 fn run(dir: &Path, args: &[&str]) -> Run {
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(args)
         .current_dir(dir)
         .env("PATH", test_path())
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     Run {
@@ -196,7 +192,7 @@ fn a_string_prefix_wraps_the_file_run_and_keeps_env_files() {
 fn a_script_runs_behind_the_prefix_once() {
     // The outer `nub run` wraps the shell. The nested `nub run` and the `node`
     // inside it re-enter nub in the same project and must not wrap again.
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let dir = project(&[
         ("nub.jsonc", r#"{ "prefix": ["wrap", "--"] }"#),
         (
@@ -237,11 +233,10 @@ fn nub_watch_puts_the_prefix_in_front_of_node() {
     let tally = dir.path().join("tally");
     install_local_wrapper(dir.path(), &tally);
 
-    let mut child = Command::new(nub_binary())
+    let mut child = scratch::nub()
         .args(["watch", "probe.mjs"])
         .current_dir(dir.path())
         .env("PATH", test_path())
-        .env_remove("NODE_OPTIONS")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

@@ -2,13 +2,41 @@ use aube_util::tree_lock::{Attempt, LockToken, TreeLock, shared_lock_path};
 use miette::miette;
 use std::path::{Path, PathBuf};
 
-/// Whether the project-level advisory lock is disabled. Resolves the
-/// `aubeNoLock` setting through the full file-source chain so
-/// `.npmrc`, `~/.config/aube/config.toml`, project
-/// `.config/aube/config.toml`, and `aube-workspace.yaml` entries
-/// participate alongside the canonical `AUBE_NO_LOCK` env var.
-fn aube_no_lock_enabled(cwd: &std::path::Path) -> bool {
-    super::with_settings_ctx(cwd, aube_settings::resolved::aube_no_lock)
+/// Refuse a `modulesDir` outside the project in `cwd`, and one or a
+/// `virtualStoreDir` that is the project or a directory above it. An install,
+/// `ci` or `prune` deletes what it doesn't know in both, so the user's own files
+/// would go. Every command that changes a project takes its lock first, which
+/// makes this the one place that has to ask.
+fn refuse_dirs_that_hold_the_project(
+    cwd: &Path,
+    project_dir: &Path,
+    modules_dir: &Path,
+    virtual_store_dir: &Path,
+) -> miette::Result<()> {
+    use aube_util::path::normalize_lexical;
+    let modules_dir = normalize_lexical(modules_dir);
+    let virtual_store_dir = normalize_lexical(virtual_store_dir);
+    let holds_project = |dir: &Path| {
+        dir.canonicalize()
+            .is_ok_and(|dir| project_dir.starts_with(dir))
+    };
+    let (setting, dir, why) = if holds_project(&modules_dir) {
+        ("modulesDir", modules_dir, "the project is in it")
+    } else if !modules_dir.starts_with(normalize_lexical(cwd)) {
+        ("modulesDir", modules_dir, "it is outside the project")
+    } else if holds_project(&virtual_store_dir) {
+        ("virtualStoreDir", virtual_store_dir, "the project is in it")
+    } else {
+        return Ok(());
+    };
+    Err(miette!(
+        code = aube_codes::errors::ERR_AUBE_UNSAFE_MODULES_DIR,
+        help = format!(
+            "an install deletes files there. Remove `{setting}` to use the default, or set it to a new directory in the project"
+        ),
+        "refusing to use {} as `{setting}`: {why}",
+        dir.display()
+    ))
 }
 
 /// Guard for a project-level advisory lock. Commands bind this to a local
@@ -57,7 +85,15 @@ impl Drop for ProjectLock {
 /// needs nothing: see [`aube_util::tree_lock`].
 pub(crate) fn take_project_lock(cwd: &std::path::Path) -> miette::Result<ProjectLock> {
     let project_dir = canonical_dir(cwd);
-    if aube_no_lock_enabled(cwd) {
+    let (no_lock, modules_dir, virtual_store_dir) = super::with_settings_ctx(cwd, |ctx| {
+        (
+            aube_settings::resolved::aube_no_lock(ctx),
+            cwd.join(aube_settings::resolved::modules_dir(ctx)),
+            super::resolve_virtual_store_dir(ctx, cwd),
+        )
+    });
+    refuse_dirs_that_hold_the_project(cwd, &project_dir, &modules_dir, &virtual_store_dir)?;
+    if no_lock {
         return Ok(ProjectLock {
             project_dir,
             lock: None,

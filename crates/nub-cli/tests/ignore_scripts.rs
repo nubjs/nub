@@ -2,10 +2,13 @@
 //! which runs install-time scripts obeys it, and what the first install after
 //! it is lifted does.
 
+mod scratch;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 const OFF: &str = "ignore-scripts=true\n";
+#[cfg(unix)]
+const PNPM_11: &str = r#"{"name":"other","packageManager":"pnpm@11.28.10"}"#;
 const ALL: [&str; 3] = ["preinstall", "build", "postinstall"];
 const NONE: [&str; 0] = [];
 
@@ -20,7 +23,7 @@ impl Project {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("nub-ignscr-{tag}-{}-{n}", std::process::id()));
+        let dir = scratch::dir().join(format!("nub-ignscr-{tag}-{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         let this = Self(dir);
         let scripts = |hooks: &[(&str, &str)]| -> serde_json::Map<_, _> {
@@ -74,14 +77,11 @@ impl Project {
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> (Vec<String>, String) {
         let log = self.0.join("ran.log");
         std::fs::write(&log, "").unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_nub"))
+        let out = scratch::nub()
             .args(args)
             .current_dir(self.0.join("app"))
             .env("RAN_LOG", &log)
-            .env("HOME", self.0.join("home"))
-            .env("USERPROFILE", self.0.join("home"))
-            .env("XDG_DATA_HOME", self.0.join("data"))
-            .env("XDG_CACHE_HOME", self.0.join("cache"))
+            .envs(scratch::home_env(&self.0.join("home")))
             // Every dependency is local, so a request is a bug: fail it fast.
             .env("npm_config_registry", "http://127.0.0.1:1/")
             .env("npm_config_fetch_retries", "0")
@@ -135,6 +135,65 @@ fn each_configured_source_turns_scripts_off_and_the_flag_outranks_them() {
     );
     let aube = [("AUBE_IGNORE_SCRIPTS", "true")];
     assert_eq!(ran(None, &[], &aube, &[]), ALL, "AUBE_IGNORE_SCRIPTS");
+}
+
+/// A stand-in for the pinned release sits where a provisioned one is kept and
+/// logs its arguments as [`Project`]'s scripts log their names, so what a run
+/// returns is the command line it was handed.
+#[cfg(unix)]
+#[test]
+fn a_pinned_release_that_reads_only_the_flag_is_handed_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let handed = |pin: &str, files: &[(&str, &str)], env: &[(&str, &str)], args: &[&str]| {
+        let manifest = format!(r#"{{"name":"other","packageManager":"nub@{pin}"}}"#);
+        let files = [&[("other/package.json", manifest.as_str())], files].concat();
+        let project = Project::new("pinned", Some(&format!("nub@{pin}")), &files);
+        let bin = format!("home/.cache/nub/self/{pin}/bin/nub");
+        project.write(&bin, "#!/bin/sh\nprintf '%s ' \"$@\" >> \"$RAN_LOG\"\n");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(project.0.join(bin), executable).unwrap();
+        project.run(args, env).0.join(" ")
+    };
+    let user = [("home/.npmrc", OFF)];
+    let env = [("npm_config_ignore_scripts", "true")];
+
+    assert_eq!(handed("0.8.3", &[], &[], &["install"]), "install");
+    let install = "install --ignore-scripts";
+    assert_eq!(handed("0.8.3", &user, &[], &["install"]), install);
+    assert_eq!(handed("0.8.3", &[], &env, &["install"]), install);
+    // The settings are those of the project installed, wherever the line names
+    // it from, and the release applies the directory itself.
+    let other = [("other/.npmrc", OFF)];
+    let below = [("app/.npmrc", OFF), ("app/src/index.js", "")];
+    for (files, line) in [
+        (&other[..], ["--cwd", "../other", "install"]),
+        (&other[..], ["install", "--dir", "../other"]),
+        (&below[..], ["--cwd", "src", "install"]),
+    ] {
+        let expected = format!("{} --ignore-scripts", line.join(" "));
+        assert_eq!(handed("0.8.3", files, &[], &line), expected);
+    }
+    // A global command takes the user's settings, not the project's.
+    let global = ["update", "-g"];
+    let project = [("app/.npmrc", OFF)];
+    assert_eq!(handed("0.11.5", &project, &[], &global), "update -g");
+    let lifted = [user[0], ("app/.npmrc", "ignore-scripts=false\n")];
+    assert_eq!(
+        handed("0.11.5", &lifted, &[], &global),
+        "update -g --ignore-scripts"
+    );
+    // pnpm 11 reads no such key from `.npmrc`, which is its own project's rule.
+    let pnpm = [user[0], ("pnpm/package.json", PNPM_11)];
+    let line = ["update", "-g", "--dir", "../pnpm"];
+    assert_eq!(
+        handed("0.11.5", &pnpm, &[], &line),
+        "update -g --dir ../pnpm --ignore-scripts"
+    );
+    // The command line outranks the setting.
+    let lifted = ["install", "--ignore-scripts=false"];
+    assert_eq!(handed("0.8.3", &user, &[], &lifted), lifted.join(" "));
+    // This one reads the setting.
+    assert_eq!(handed("0.11.6", &user, &[], &["install"]), "install");
 }
 
 /// `LifecycleScripts` makes a new verb answer the question; this is the check
@@ -211,7 +270,7 @@ fn add_git_dependency(
                 &["-c", "user.name=t", "-c", "user.email=t@example.com"],
             ] {
                 let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
-                let status = Command::new("git")
+                let status = scratch::command("git")
                     .args(args)
                     .args(if args[0] == "-c" { &commit[..] } else { &[] })
                     .current_dir(&repo)
@@ -231,7 +290,7 @@ fn add_git_dependency(
         }
         Via::Archive => {
             // Relative paths: GNU tar reads a drive letter's colon as a host.
-            let status = Command::new("tar")
+            let status = scratch::command("tar")
                 .args(["-czf", "prep.tgz", &repo])
                 .current_dir(&app.0)
                 .status()

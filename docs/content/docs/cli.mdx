@@ -1,0 +1,1345 @@
+---
+# Everything below a command's heading, and every table, is generated from the
+# CLI's own definitions. Edit the prose around them, then run `make cli-reference`.
+title: CLI reference
+# Describes the next release. Delete this key in its release commit, and link the page then.
+unpublished: true
+description: Every Nub command, with its arguments, options, and aliases.
+---
+
+Add `--help` to any command to see its options in your terminal:
+
+```bash
+nub --help
+nub add --help
+```
+
+## Commands
+
+Every command, by what it does:
+
+| Group | Commands |
+| --- | --- |
+| [Run code](#run-code) | [`nub <file>`](#nub-file), [`run`](#nub-run), [`watch`](#nub-watch), [`exec`](#nub-exec), [`nubx`](#nubx), [`nubr`](#nubr), [`dlx`](#nub-dlx) |
+| [Start a project](#start-a-project) | [`init`](#nub-init), [`create`](#nub-create) |
+| [Manage dependencies](#manage-dependencies) | [`install`](#nub-install), [`ci`](#nub-ci), [`add`](#nub-add), [`remove`](#nub-remove), [`update`](#nub-update), [`dedupe`](#nub-dedupe), [`import`](#nub-import), [`fetch`](#nub-fetch), [`prune`](#nub-prune), [`link`](#nub-link), [`unlink`](#nub-unlink), [`rebuild`](#nub-rebuild), [`approve-builds`](#nub-approve-builds), [`ignored-builds`](#nub-ignored-builds), [`patch`](#nub-patch), [`patch-commit`](#nub-patch-commit), [`patch-remove`](#nub-patch-remove) |
+| [Inspect dependencies](#inspect-dependencies) | [`list`](#nub-list), [`why`](#nub-why), [`outdated`](#nub-outdated), [`audit`](#nub-audit), [`licenses`](#nub-licenses), [`deprecations`](#nub-deprecations), [`peers`](#nub-peers), [`query`](#nub-query), [`check`](#nub-check), [`bin`](#nub-bin), [`root`](#nub-root), [`view`](#nub-view), [`search`](#nub-search) |
+| [Publish and registry](#publish-and-registry) | [`publish`](#nub-publish), [`pack`](#nub-pack), [`version`](#nub-version), [`dist-tag`](#nub-dist-tag), [`deprecate`](#nub-deprecate), [`undeprecate`](#nub-undeprecate), [`unpublish`](#nub-unpublish), [`login`](#nub-login), [`logout`](#nub-logout), [`whoami`](#nub-whoami), [`owner`](#nub-owner), [`token`](#nub-token) |
+| [Manage the toolchain](#manage-the-toolchain) | [`node`](#nub-node), [`pm`](#nub-pm), [`upgrade`](#nub-upgrade), [`agent`](#nub-agent), [`help`](#nub-help) |
+| [Store and config](#store-and-config) | [`store`](#nub-store), [`cache`](#nub-cache), [`cat-file`](#nub-cat-file), [`cat-index`](#nub-cat-index), [`find-hash`](#nub-find-hash), [`config`](#nub-config), [`pkg`](#nub-pkg), [`set-script`](#nub-set-script) |
+
+## Global options
+
+Put these before the command name, as in `nub --silent run build`:
+
+| Option | Description |
+| --- | --- |
+| `-v`, `-V`, `--version` | Print Nub's version. |
+| `--cwd <dir>` | Run as if started in this directory. |
+| `-s`, `--silent` | Print nothing from Nub except errors. |
+| `--verbose` | Show Node's experimental warnings and the full cause of a failed download. |
+| `--color[=<when>]` | When to color output. A bare `--color` means `always`. One of `auto`, `always`, or `never`. Defaults to `auto`. |
+| `--no-color` | Same as `--color=never`. |
+
+## Run code
+
+A file run also takes any `node` option, such as `--inspect`. For guides, see [Runtime](/docs/runtime), [Script runner](/docs/run), [Bin runner](/docs/nubx), and [Unified runner](/docs/standalone).
+
+### `nub <file>`
+
+Run a JavaScript or TypeScript file, or `-` for standard input.
+
+```bash
+nub [options] <file> [args]...
+```
+
+| Option | Description |
+| --- | --- |
+| `--watch` | Restart the file when a dependency changes, as `nub watch` does. |
+| `--node` | Run on plain Node, without Nub's augmentation. |
+| `--env-file <path>` | Load this file instead of the project's `.env` files. Repeatable. |
+| `--env-file-if-exists <path>` | Like `--env-file`, but skip a file that doesn't exist. Repeatable. |
+| `--no-env-file` | Load no environment files. |
+| `--no-check`, `--no-install` | Skip the check that installed dependencies are up to date. |
+
+### `nub run`
+
+Run a `package.json` script.
+
+```bash
+nub run [options] [script] [args]...
+```
+
+| Option | Description |
+| --- | --- |
+| `[script]` | Script name, or a `/regex/` matching several. Omit it to list the scripts. |
+| `[args]...` | Arguments for the script. |
+| `--node` | Run on plain Node, without Nub's augmentation. |
+| `-r`, `--recursive`, `--workspaces` | Run in every workspace package. |
+| `-F`, `--filter <pattern>` | Select workspace packages by name, path, dependency graph, or git changes. Repeatable. |
+| `--filter-prod <pattern>` | Like `--filter`, but a dependency walk skips `devDependencies`. Repeatable. |
+| `--workspace <name>` | Select one workspace package by name, as npm does. Repeatable. |
+| `-w`, `--workspace-root` | Run in the workspace root package. |
+| `--include-workspace-root` | With `-r`, include the workspace root package. |
+| `--fail-if-no-match` | Fail when the selection matches no package. |
+| `--ignore-scripts` | Skip the script's `pre` and `post` hooks. |
+| `--script-shell <path>` | Shell to run the script with. |
+| `--aggregate-output` | Print each package's output in one block when it finishes (the default in CI). |
+| `--resume-from <pkg>` | Start from this package, skipping the ones ordered before it. |
+| `--workspace-concurrency <n>` | Number of packages to run at once. Defaults to `4`, or the CPU count if lower. |
+| `--parallel` | Run in every package at once, ignoring dependency order. |
+| `--bail` | Stop at the first package that fails (the default). |
+| `--no-bail` | Run every package and report the failures at the end. |
+| `--reverse` | Run dependents before their dependencies. |
+| `--no-sort` | Ignore dependency order. |
+| `--sequential` | Run one package at a time, ignoring dependency order. |
+| `--stream` | Print output as it arrives, each line labeled with its package (the default on a terminal). |
+| `--reporter <mode>` | Output format; `ndjson` prints one JSON event per line. One of `default`, `append-only`, `silent`, or `ndjson`. |
+| `--reporter-hide-prefix` | Leave the package label off each line of streamed output. |
+| `--if-present` | Succeed when the script doesn't exist. |
+| `--no-check`, `--no-install` | Skip the check that installed dependencies are up to date. |
+
+### `nub watch`
+
+Run a file and restart it when a dependency changes.
+
+```bash
+nub watch <file> [args]...
+```
+
+| Option | Description |
+| --- | --- |
+| `<file>` | File to run. |
+| `[args]...` | Arguments for the file. |
+
+### `nub exec`
+
+Run an installed binary from `node_modules/.bin`.
+
+```bash
+nub exec [options] <bin> [args]...
+```
+
+| Option | Description |
+| --- | --- |
+| `<bin>` | Binary to run. |
+| `[args]...` | Arguments for the binary. |
+| `--node` | Run on plain Node, without Nub's augmentation. |
+| `-r`, `--recursive`, `--workspaces` | Run in every workspace package. |
+| `-F`, `--filter <pattern>` | Select workspace packages by name, path, dependency graph, or git changes. Repeatable. |
+| `--filter-prod <pattern>` | Like `--filter`, but a dependency walk skips `devDependencies`. Repeatable. |
+| `--workspace <name>` | Select one workspace package by name, as npm does. Repeatable. |
+| `-w`, `--workspace-root` | Run in the workspace root package. |
+| `--include-workspace-root` | With `-r`, include the workspace root package. |
+| `--fail-if-no-match` | Fail when the selection matches no package. |
+| `--workspace-concurrency <n>` | Number of packages to run at once. Defaults to `4`, or the CPU count if lower. |
+| `--parallel` | Run in every package at once, ignoring dependency order. |
+| `--no-check` | Skip the check that installed dependencies are up to date. |
+
+### `nubx`
+
+Run a package's binary, fetching the package if it isn't installed.
+
+```bash
+nubx [options] <bin> [args]...
+```
+
+| Option | Description |
+| --- | --- |
+| `<bin>` | Binary or package to run. |
+| `[args]...` | Arguments for the binary. |
+| `--node` | Run on plain Node, without Nub's augmentation. |
+| `-r`, `--recursive`, `--workspaces` | Run in every workspace package. |
+| `-F`, `--filter <pattern>` | Select workspace packages by name, path, dependency graph, or git changes. Repeatable. |
+| `--filter-prod <pattern>` | Like `--filter`, but a dependency walk skips `devDependencies`. Repeatable. |
+| `--workspace <name>` | Select one workspace package by name, as npm does. Repeatable. |
+| `-w`, `--workspace-root` | Run in the workspace root package. |
+| `--include-workspace-root` | With `-r`, include the workspace root package. |
+| `--fail-if-no-match` | Fail when the selection matches no package. |
+| `--workspace-concurrency <n>` | Number of packages to run at once. Defaults to `4`, or the CPU count if lower. |
+| `--parallel` | Run in every package at once, ignoring dependency order. |
+| `-p`, `--package <spec>` | Fetch this package and run a binary from it. Repeatable. |
+| `--no-install` | Fail instead of fetching a package that isn't installed. |
+| `--no` | Same as `--no-install`. |
+| `-q`, `--quiet` | Hide fetch progress. |
+| `-y`, `--yes` | Fetch without asking first. Required to fetch in CI. |
+| `--no-check` | Skip the check that installed dependencies are up to date. |
+
+Also takes the [version and platform](#version-and-platform-options) options.
+
+### `nubr`
+
+Run TypeScript on Node.
+
+```bash
+nubr <file>               # run a file
+nubr <script> [args...]   # run a script from package.json
+nubr <bin> [args...]      # run an installed bin from node_modules/.bin
+nubr [node flags] <file>  # run a file under Node flags (--inspect, ...)
+```
+
+### `nub dlx`
+
+Fetch a package and run its binary without installing it.
+
+```bash
+nub dlx [options] [command]...  # alias: x
+```
+
+| Option | Description |
+| --- | --- |
+| `[command]...` | Binary to run, then its arguments. |
+| `-c`, `--shell-mode` | Run the command through `sh -c`. |
+| `-p`, `--package <package>` | Fetch this package and run a binary from it. Repeatable. |
+| `--allow-build=<pkg>` | Run this package's build scripts. Repeatable. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--node` | Run on plain Node, without Nub's augmentation. |
+
+Also takes the [network](#network-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
+
+## Start a project
+
+For the files `nub init` writes, see [Creating a Nub project](/docs/init).
+
+### `nub init`
+
+Create a new TypeScript project.
+
+```bash
+nub init [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `-y`, `--yes` | Accept every default without asking. |
+| `--js` | Use JavaScript, with no `tsconfig.json` or type packages. |
+| `--name <name>` | Project name. Defaults to the directory name. |
+| `--no-git` | Don't create a git repository. |
+| `--no-install` | Don't install dependencies. |
+| `--force` | Overwrite existing files. |
+
+### `nub create`
+
+Create a project from a `create-*` package.
+
+```bash
+nub create [options] [template]...
+```
+
+| Option | Description |
+| --- | --- |
+| `[template]...` | Template to use, then its arguments; `vite` runs `create-vite`. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [network](#network-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
+
+## Manage dependencies
+
+These follow pnpm's commands and options; see [Package manager](/docs/install) for guides. An on/off option also takes a value, so `--prod=false` and `--no-prod` both turn `--prod` off.
+
+### `nub install`
+
+Install the project's dependencies.
+
+```bash
+nub install [options]     # alias: i
+nub install <package>...  # nub add <package>...
+```
+
+| Option | Description |
+| --- | --- |
+| `--frozen-lockfile` | Fail if the lockfile is out of date (the default in CI). |
+| `--no-frozen-lockfile` | Resolve again and update the lockfile, keeping the versions it has. |
+| `--prefer-frozen-lockfile` | Update the lockfile only when it is out of date (the default outside CI). |
+| `--fix-lockfile` | Repair the lockfile, keeping every version that still fits. |
+| `-P`, `--prod`, `--production` | Skip `devDependencies`. |
+| `-D`, `--dev` | Install only `devDependencies`. |
+| `--ignore-scripts` | Skip lifecycle scripts, the project's own included. |
+| `--pnpmfile <path>` | Use this pnpmfile instead of the project's. |
+| `--global-pnpmfile <path>` | Use this pnpmfile before the project's. |
+| `--ignore-pnpmfile` | Use no pnpmfile. |
+| `--no-optional` | Skip `optionalDependencies`. |
+| `--offline` | Use only cached packages, and fail if one is missing. |
+| `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
+| `--lockfile-only` | Update the lockfile and leave `node_modules` alone. |
+| `--force` | Install again even when everything is up to date. |
+| `--node-linker <mode>` | Layout of `node_modules`: `isolated` or `hoisted`. |
+| `--registry <url>` | Registry to use for this command. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [workspace](#workspace-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
+
+### `nub ci`
+
+Delete `node_modules` and install exactly what the lockfile lists.
+
+```bash
+nub ci [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `-P`, `--prod`, `--production` | Skip `devDependencies`. |
+| `-D`, `--dev` | Install only `devDependencies`. |
+| `--ignore-scripts` | Skip lifecycle scripts, the project's own included. |
+| `--no-optional` | Skip `optionalDependencies`. |
+| `--registry <url>` | Registry to use for this command. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [workspace](#workspace-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
+
+### `nub add`
+
+Add packages to the project.
+
+```bash
+nub add [options] [package]...  # alias: a
+```
+
+| Option | Description |
+| --- | --- |
+| `[package]...` | Packages to add, such as `react`, `react@19`, or a tarball's URL. |
+| `-D`, `--save-dev` | Save to `devDependencies`. |
+| `-E`, `--save-exact` | Save the exact version, with no `^`. |
+| `-g`, `--global` | Install globally instead of in the project. |
+| `-O`, `--save-optional` | Save to `optionalDependencies`. |
+| `-P`, `--save-prod` | Save to `dependencies`. |
+| `--allow-build=<pkg>` | Approve this package's build scripts. Repeatable. |
+| `--allow-low-downloads` | Skip the low-downloads, new-name, and similar-name checks for this run. |
+| `--allow-new-name` | Allow a package whose name was first published recently. |
+| `--allow-similar-name` | Allow a package whose name resembles a popular one's. |
+| `--dangerously-allow-all-builds` | Run the build scripts of every dependency. |
+| `--deny-build=<pkg>` | Refuse this package's build scripts. Repeatable. |
+| `--global-pnpmfile <path>` | Use this pnpmfile before the project's. |
+| `--ignore-pnpmfile` | Use no pnpmfile. |
+| `--ignore-scripts` | Skip lifecycle scripts, the project's own included. |
+| `--lockfile-only` | Update `package.json` and the lockfile, and leave `node_modules` alone. |
+| `--no-save` | Install without changing `package.json` or the lockfile. |
+| `--no-save-types` | Don't save the matching `@types/*` package. |
+| `--no-save-workspace-protocol` | Save a version range instead of `workspace:`. |
+| `--pnpmfile <path>` | Use this pnpmfile instead of the project's. |
+| `--save-catalog` | Save the version to the workspace's default catalog. |
+| `--save-catalog-name <name>` | Save the version to this named catalog. |
+| `--save-peer` | Save to `peerDependencies`, and to `devDependencies` too unless the project uses npm. |
+| `--save-types` | Also save the matching `@types/*` package to `devDependencies`. |
+| `--save-workspace-protocol` | Save a workspace package as `workspace:`. |
+| `-w`, `--workspace` | Add to the workspace root package. |
+| `-W`, `--ignore-workspace-root-check` | Allow adding dependencies directly to the workspace root. |
+| `--offline` | Use only cached packages, and fail if one is missing. |
+| `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [workspace](#workspace-options), [network](#network-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
+
+### `nub remove`
+
+Remove packages from the project.
+
+```bash
+nub remove [options] [package]...  # aliases: rm, uninstall, un, uni
+```
+
+| Option | Description |
+| --- | --- |
+| `[package]...` | Packages to remove. |
+| `-D`, `--save-dev` | Remove only from `devDependencies`. |
+| `-g`, `--global` | Remove globally installed packages. |
+| `--ignore-scripts` | Skip the project's lifecycle scripts. |
+| `-w`, `--workspace` | Remove from the workspace root package. |
+| `--offline` | Use only cached packages, and fail if one is missing. |
+| `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [workspace](#workspace-options), [network](#network-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
+
+### `nub update`
+
+Update packages to the newest versions their ranges allow.
+
+```bash
+nub update [options] [package]...  # alias: up
+```
+
+| Option | Description |
+| --- | --- |
+| `[package]...` | Packages to update. Defaults to all of them. |
+| `-D`, `--dev` | Update only `devDependencies`. |
+| `-E`, `--exact`, `--save-exact` | Save exact versions, with no `^`. |
+| `-g`, `--global` | Update globally installed packages. |
+| `-i`, `--interactive` | Choose which packages to update from a list. |
+| `-L`, `--latest` | Update to the newest release, past the `package.json` range. |
+| `-P`, `--prod`, `--production` | Skip `devDependencies`. |
+| `-w`, `--workspace` | Update the workspace root package. |
+| `--depth <depth>` | Levels of the dependency tree to update. Defaults to all of them. |
+| `--global-pnpmfile <path>` | Use this pnpmfile before the project's. |
+| `--ignore-pnpmfile` | Use no pnpmfile. |
+| `--ignore-scripts` | Skip lifecycle scripts, the project's own included. |
+| `--lockfile-only` | Update the lockfile and leave `node_modules` alone. |
+| `--no-optional` | Skip `optionalDependencies`. |
+| `--no-save` | Update the lockfile and leave `package.json` alone. |
+| `--pnpmfile <path>` | Use this pnpmfile instead of the project's. |
+| `--offline` | Use only cached packages, and fail if one is missing. |
+| `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [workspace](#workspace-options), [network](#network-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
+
+### `nub dedupe`
+
+Remove duplicate package versions from the lockfile.
+
+```bash
+nub dedupe [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `--check` | Fail if there are duplicates to remove, and change nothing. |
+| `--offline` | Use only cached packages, and fail if one is missing. |
+| `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [network](#network-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
+
+### `nub import`
+
+Convert another package manager's lockfile to `pnpm-lock.yaml`.
+
+```bash
+nub import [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `--force` | Overwrite an existing lockfile. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--minimum-release-age <duration>` | Only pick versions published at least this long ago, such as `3d`. |
+| `--minimum-release-age-exclude <pkg>` | Exempt a package from the release age check. Repeatable. |
+
+Also takes the [output](#output-options) options.
+
+### `nub fetch`
+
+Download the lockfile's packages into the store without installing them.
+
+```bash
+nub fetch [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `-D`, `--dev` | Download only `devDependencies`. |
+| `-P`, `--prod` | Skip `devDependencies`. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--minimum-release-age <duration>` | Only pick versions published at least this long ago, such as `3d`. |
+| `--minimum-release-age-exclude <pkg>` | Exempt a package from the release age check. Repeatable. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [network](#network-options) and [output](#output-options) options.
+
+### `nub prune`
+
+Remove packages from `node_modules` that the lockfile doesn't list.
+
+```bash
+nub prune [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `-P`, `--prod`, `--production` | Also remove `devDependencies`. |
+| `--no-optional` | Also remove `optionalDependencies`. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [workspace](#workspace-options) and [output](#output-options) options.
+
+### `nub link`
+
+Link a local package into the project, or register it for linking.
+
+```bash
+nub link [options] [package]  # alias: ln
+```
+
+| Option | Description |
+| --- | --- |
+| `[package]` | Directory to link, or the name of a registered package. Omit it to register this one. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [output](#output-options) options.
+
+### `nub unlink`
+
+Remove linked packages.
+
+```bash
+nub unlink [options] [package]  # alias: dislink
+```
+
+| Option | Description |
+| --- | --- |
+| `[package]` | Package to unlink. Defaults to every linked package. |
+| `-g`, `--global` | Remove a package from the global link registry, this one by default. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [workspace](#workspace-options) and [output](#output-options) options.
+
+### `nub rebuild`
+
+Run the approved build scripts of installed packages again.
+
+```bash
+nub rebuild [options] [package]...  # alias: rb
+```
+
+| Option | Description |
+| --- | --- |
+| `[package]...` | Packages to rebuild. Defaults to every approved one. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--minimum-release-age <duration>` | Only pick versions published at least this long ago, such as `3d`. |
+| `--minimum-release-age-exclude <pkg>` | Exempt a package from the release age check. Repeatable. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [workspace](#workspace-options) and [output](#output-options) options.
+
+### `nub approve-builds`
+
+Approve dependencies' build scripts and run them.
+
+```bash
+nub approve-builds [options] [package]...
+```
+
+| Option | Description |
+| --- | --- |
+| `[package]...` | Packages to approve. Omit them to choose from a list. |
+| `--all` | Approve every skipped build without asking. |
+| `-g`, `--global` | Approve builds of globally installed packages. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [version and platform](#version-and-platform-options) and [output](#output-options) options.
+
+### `nub ignored-builds`
+
+List the dependencies whose build scripts were skipped.
+
+```bash
+nub ignored-builds [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `-g`, `--global` | List skipped builds of globally installed packages. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [output](#output-options) options.
+
+### `nub patch`
+
+Extract an installed package into a directory for editing.
+
+```bash
+nub patch [options] <package>
+```
+
+| Option | Description |
+| --- | --- |
+| `<package>` | Installed package to patch, such as `react@19.2.0`. |
+| `--edit-dir <dir>` | Directory to extract into. Defaults to a temporary one. |
+| `--ignore-existing` | Start from the original files, without the package's current patch. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [output](#output-options) options.
+
+### `nub patch-commit`
+
+Save the edits made to a package extracted by `nub patch`.
+
+```bash
+nub patch-commit [options] <dir>
+```
+
+| Option | Description |
+| --- | --- |
+| `<dir>` | Directory that `nub patch` printed. |
+| `--patches-dir <dir>` | Directory to write a new patch file to, relative to the project root. Defaults to `patches`. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [version and platform](#version-and-platform-options) and [output](#output-options) options.
+
+### `nub patch-remove`
+
+Delete saved patches and reinstall the original packages.
+
+```bash
+nub patch-remove [options] [patch]...
+```
+
+| Option | Description |
+| --- | --- |
+| `[patch]...` | Patches to delete, such as `react@19.2.0`. Defaults to every patch. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
+
+Also takes the [version and platform](#version-and-platform-options) and [output](#output-options) options.
+
+## Inspect dependencies
+
+Most of these print JSON with `--json`.
+
+### `nub list`
+
+List the project's dependencies.
+
+```bash
+nub list [options] [packages]...  # alias: ls
+nub la                            # nub list --long
+nub ll                            # nub list --long
+```
+
+| Option | Description |
+| --- | --- |
+| `[packages]...` | Show only these packages, such as `react`, `@babel/*`, or `react@18`. |
+| `-D`, `--dev` | Show only `devDependencies`. |
+| `-g`, `--global` | List globally installed packages. |
+| `-P`, `--prod`, `--production` | Skip `devDependencies`. |
+| `--depth <depth>` | Levels of the dependency tree to show. Defaults to `0`. |
+| `--format <format>` | Output format. One of `default`, `json`, or `parseable`. Defaults to `default`. |
+| `--json` | Same as `--format json`. |
+| `--long` | Also show each package's path. |
+| `--parseable` | Same as `--format parseable`. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [workspace](#workspace-options) options.
+
+### `nub why`
+
+Show why a package is installed.
+
+```bash
+nub why [options] <packages>...  # alias: w
+```
+
+| Option | Description |
+| --- | --- |
+| `<packages>...` | Packages to explain, such as `react`, `@babel/*`, or `react@18`. |
+| `-D`, `--dev` | Follow only `devDependencies`. |
+| `-P`, `--prod`, `--production` | Skip `devDependencies`. |
+| `--json` | Print JSON. |
+| `--long` | Also show each package's path in the store. |
+| `--parseable` | Print one tab-separated line per dependency path. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [workspace](#workspace-options) options.
+
+### `nub outdated`
+
+List dependencies that have a newer version.
+
+```bash
+nub outdated [options] [packages]...
+```
+
+| Option | Description |
+| --- | --- |
+| `[packages]...` | Check only these packages, such as `react` or `@babel/*`. |
+| `-D`, `--dev` | Check only `devDependencies`. |
+| `-g`, `--global` | Check globally installed packages. |
+| `--json` | Print JSON. |
+| `--long` | Also show packages already at the newest version their range allows. |
+| `-P`, `--prod`, `--production` | Skip `devDependencies`. |
+| `-w`, `--workspace-root`, `--workspace` | Check the workspace root package. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [workspace](#workspace-options) and [network](#network-options) options.
+
+### `nub audit`
+
+Check dependencies for known vulnerabilities.
+
+```bash
+nub audit [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `--audit-level <level>` | Lowest severity to report. One of `info`, `low`, `moderate`, `high`, or `critical`. |
+| `-D`, `--dev` | Check only `devDependencies`. |
+| `--fix [how]` | Fix vulnerable packages, with overrides or a lockfile update. One of `update` or `override`. |
+| `--ignore <id>` | Leave out this advisory, by npm or GitHub ID. Repeatable. |
+| `--ignore-registry-errors` | Succeed when the registry returns an error. |
+| `--ignore-unfixable` | Leave out advisories that have no fixed version. |
+| `-i`, `--interactive` | Choose which advisories to fix from a list. |
+| `--json` | Print JSON. |
+| `--no-optional` | Skip `optionalDependencies`. |
+| `-P`, `--prod`, `--production` | Skip `devDependencies`. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [network](#network-options) options.
+
+### `nub licenses`
+
+List the licenses of dependencies.
+
+```bash
+nub licenses [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `-D`, `--dev` | List only `devDependencies`. |
+| `--json` | Print JSON. |
+| `--long` | Also show each package's path. |
+| `-P`, `--prod`, `--production` | Skip `devDependencies`. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+### `nub deprecations`
+
+List deprecated dependencies.
+
+```bash
+nub deprecations [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `--exit-code` | Exit non-zero if any dependencies are deprecated. |
+| `--json` | Print JSON. |
+| `--transitive` | Include dependencies of dependencies. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [network](#network-options) options.
+
+### `nub peers`
+
+Check that every peer dependency is satisfied.
+
+```bash
+nub peers <command>
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub peers check`** | Report missing and mismatched peer dependencies. |
+| `--json` | Print JSON. |
+
+Every subcommand also takes:
+
+| Option | Description |
+| --- | --- |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+### `nub query`
+
+Find packages in the dependency graph with a selector.
+
+```bash
+nub query [options] <selector>
+```
+
+| Option | Description |
+| --- | --- |
+| `<selector>` | Selector to match, such as `:deprecated` or `[name=react]`. |
+| `-D`, `--dev` | Match only `devDependencies` and what they pull in. |
+| `-P`, `--prod`, `--production` | Skip `devDependencies` and what they pull in. |
+| `--json` | Print JSON. |
+| `--parseable` | Print one tab-separated line per package. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [workspace](#workspace-options) options.
+
+### `nub check`
+
+Check that every installed package can resolve its dependencies.
+
+```bash
+nub check [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `--json` | Print JSON. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+### `nub bin`
+
+Print the project's `node_modules/.bin` directory.
+
+```bash
+nub bin [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `-g`, `--global` | Print the global bin directory. |
+| `-w`, `--workspace-root`, `--workspace` | Print the workspace root's directory. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+### `nub root`
+
+Print the project's `node_modules` directory.
+
+```bash
+nub root [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `-g`, `--global` | Print the global package directory. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+### `nub view`
+
+Show a package's registry metadata.
+
+```bash
+nub view [options] [package] [fields]...  # aliases: info, show, v
+```
+
+| Option | Description |
+| --- | --- |
+| `[package]` | Package to show, such as `react` or `react@next`. |
+| `[fields]...` | Fields to print, such as `version` or `dist.tarball`. |
+| `--json` | Print the fields, or the version's full metadata, as JSON. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+Also takes the [network](#network-options) options.
+
+### `nub search`
+
+Search the registry for packages.
+
+```bash
+nub search [options] <query>...
+```
+
+| Option | Description |
+| --- | --- |
+| `<query>...` | Words to search for. |
+| `--json` | Print JSON. |
+| `--search-limit <n>` | Number of results to show. Defaults to `20`. |
+
+Also takes the [network](#network-options) options.
+
+## Publish and registry
+
+The registry and its credentials come from your `.npmrc` files.
+
+### `nub publish`
+
+Publish a package to the registry.
+
+```bash
+nub publish [options] [tarball|folder]
+```
+
+| Option | Description |
+| --- | --- |
+| `[tarball\|folder]` | Tarball or directory to publish. Defaults to the current package. |
+| `--access <level>` | Who can install a scoped package: `public` or `restricted`. |
+| `--dry-run` | Print what would be published without uploading it. |
+| `--force` | Publish over an existing version, if the registry allows it. |
+| `--ignore-scripts` | Skip publish lifecycle scripts. |
+| `--json` | Print JSON. |
+| `--no-git-checks` | Publish even with uncommitted changes or from another branch. |
+| `--otp <code>` | One-time password for two-factor authentication. |
+| `--provenance` | Attach a signed provenance statement. Works only in CI. |
+| `--tag <tag>` | Dist-tag to publish under. Defaults to `latest` unless the project sets one. |
+
+Also takes the [workspace](#workspace-options) and [network](#network-options) options.
+
+### `nub pack`
+
+Create the tarball `nub publish` would upload.
+
+```bash
+nub pack [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `--dry-run` | List what would be packed without writing the tarball. |
+| `--ignore-scripts` | Skip pack lifecycle scripts. |
+| `--json` | Print JSON. |
+| `--pack-destination <dir>` | Directory to write the tarball to. Defaults to the current one. |
+
+### `nub version`
+
+Change the package's version, then commit and tag it.
+
+```bash
+nub version [options] [new-version]
+```
+
+| Option | Description |
+| --- | --- |
+| `[new-version]` | Version bump (such as `minor` or `prerelease`) or an exact version. Omit it to print the current one. |
+| `--allow-same-version` | Succeed when the new version matches the current one. |
+| `--ignore-scripts` | Skip version lifecycle scripts. |
+| `--json` | Print JSON. |
+| `-m`, `--message <msg>` | Commit message, where `%s` is the version. Defaults to `v%s`. |
+| `--no-commit-hooks` | Skip git commit hooks. |
+| `--no-git-tag-version` | Don't commit or tag. |
+| `--preid <id>` | Identifier for a prerelease, such as `rc`. |
+| `--sign-git-tag` | Sign the tag with GPG. |
+
+### `nub dist-tag`
+
+Manage a package's dist-tags.
+
+```bash
+nub dist-tag <command>  # alias: dist-tags
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub dist-tag add <spec> [tag]`** | Point a dist-tag at a version. |
+| `<spec>` | Package and exact version, such as `pkg@1.2.3`. |
+| `[tag]` | Tag to set. Defaults to `latest`. |
+| **`nub dist-tag ls [package]`** | List a package's dist-tags. |
+| `[package]` | Package to list. Defaults to the current one. |
+| **`nub dist-tag rm <package> <tag>`** | Delete a dist-tag. Alias: `remove`. |
+| `<package>` | Package the tag belongs to. |
+| `<tag>` | Tag to delete. |
+
+Every subcommand also takes:
+
+| Option | Description |
+| --- | --- |
+| `--otp <code>` | One-time password for two-factor authentication. |
+
+Also takes the [network](#network-options) options.
+
+### `nub deprecate`
+
+Mark published versions as deprecated.
+
+```bash
+nub deprecate [options] <package> <message>
+```
+
+| Option | Description |
+| --- | --- |
+| `<package>` | Package to deprecate, such as `pkg`, `pkg@1.2.3`, or `pkg@<2`. |
+| `<message>` | Message shown to people who install it. |
+| `--dry-run` | Print the matching versions without changing them. |
+| `--otp <code>` | One-time password for two-factor authentication. |
+
+Also takes the [network](#network-options) options.
+
+### `nub undeprecate`
+
+Remove the deprecation from published versions.
+
+```bash
+nub undeprecate [options] <package>
+```
+
+| Option | Description |
+| --- | --- |
+| `<package>` | Package to restore, such as `pkg`, `pkg@1.2.3`, or `pkg@<2`. |
+| `--dry-run` | Print the matching versions without changing them. |
+| `--otp <code>` | One-time password for two-factor authentication. |
+
+Also takes the [network](#network-options) options.
+
+### `nub unpublish`
+
+Remove a package, or one version of it, from the registry.
+
+```bash
+nub unpublish [options] [spec]
+```
+
+| Option | Description |
+| --- | --- |
+| `[spec]` | Package or version to remove. Defaults to the current package. |
+| `--dry-run` | Print what would be removed without removing it. |
+| `-f`, `--force` | Allow removing every version of the package. |
+| `--otp <code>` | One-time password for two-factor authentication. |
+
+Also takes the [network](#network-options) options.
+
+### `nub login`
+
+Save a registry access token to your `~/.npmrc`.
+
+```bash
+nub login [options]  # alias: adduser
+```
+
+| Option | Description |
+| --- | --- |
+| `--auth-type <type>` | How to sign in: `legacy` asks for a token, and `web` uses the browser. Defaults to `legacy`. |
+| `--scope <scope>` | Use this registry for a scope, such as `@acme`. |
+| `--registry <url>` | Registry to use for this command. |
+
+### `nub logout`
+
+Remove a registry access token from your `~/.npmrc`.
+
+```bash
+nub logout [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `--scope <scope>` | Also remove this scope's registry. |
+| `--registry <url>` | Registry to use for this command. |
+
+### `nub whoami`
+
+Print the registry user you are logged in as.
+
+```bash
+nub whoami [options]
+```
+
+Also takes the [network](#network-options) options.
+
+### `nub owner`
+
+Manage a package's maintainers.
+
+```bash
+nub owner <command>  # alias: owners
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub owner ls <package>`** | List a package's maintainers. Alias: `list`. |
+| `<package>` | Package to list maintainers for. |
+| **`nub owner add <package> <user>`** | Add a maintainer. |
+| `<package>` | Package to change. |
+| `<user>` | npm user to add. |
+| **`nub owner rm <package> <user>`** | Remove a maintainer. Alias: `remove`. |
+| `<package>` | Package to change. |
+| `<user>` | npm user to remove. |
+
+Every subcommand also takes:
+
+| Option | Description |
+| --- | --- |
+| `--otp <code>` | One-time password for two-factor authentication. |
+
+Also takes the [network](#network-options) options.
+
+### `nub token`
+
+Manage your registry access tokens.
+
+```bash
+nub token <command>
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub token list`** | List your tokens. Alias: `ls`. |
+| **`nub token create`** | Create a token. |
+| `-p`, `--password <password>` | Your account password. Read from standard input if omitted. |
+| `--read-only` | Create a token that can install packages, not publish. |
+| `--cidr <cidr>` | Limit the token to this IP range. Repeatable. |
+| **`nub token revoke <key>`** | Delete a token. Alias: `rm`. |
+| `<key>` | The token's key, or the token itself. |
+
+Also takes the [network](#network-options) options.
+
+## Manage the toolchain
+
+For guides, see [Node manager](/docs/node) and [Package meta-manager](/docs/pm).
+
+### `nub node`
+
+Manage Node versions, or print the one the project runs.
+
+```bash
+nub node [command]
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub node which`** | Print the path of the resolved Node binary. |
+| **`nub node install [version]...`** | Download Node versions into Nub's cache. |
+| `[version]...` | Version or alias, such as `26.3.0`, `26`, or `lts`. Defaults to the project's pin. |
+| **`nub node ls`** | List the Node versions in Nub's cache. |
+| **`nub node uninstall <version>`** | Remove a Node version from Nub's cache. |
+| `<version>` | Exact version, such as `26.3.0`. |
+| **`nub node pin <version>`** | Write the project's Node pin. |
+| `<version>` | Version or alias to pin, such as `26.3.0`, `26`, or `lts`. |
+| **`nub node shim`** | Put a `node` on your `PATH` that runs the project's version. |
+| `--modify-path` | Edit your shell config file to add the shim to `PATH` (the default). |
+| `--no-modify-path` | Leave your shell config file alone, now and on later runs. |
+| **`nub node unshim`** | Remove the `node` shim and its `PATH` entry. |
+
+### `nub pm`
+
+Manage the project's package manager.
+
+```bash
+nub pm <command>
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub pm which`** | Print the path of the project's package manager. |
+| **`nub pm use <package-manager>`** | Set the project's package manager and convert its lockfile. |
+| `<package-manager>` | Package manager (`npm`, `pnpm`, `yarn`, `bun`, or `nub`), with an optional version such as `pnpm@11`. |
+| **`nub pm pin [version]`** | Pin the project to an exact Nub version. |
+| `[version]` | Exact version. Defaults to the Nub you are running. |
+| **`nub pm update`** | Move the pin to the newest version in its range, or to the latest without one. Alias: `up`. |
+| **`nub pm cache [clear]`** | List the package managers in Nub's cache. |
+| `[clear]` | Pass `clear` to empty the cache instead. |
+| **`nub pm shim`** | Route `npm`, `pnpm`, and `yarn` through the project's pinned version. |
+| `--route-installs` | Run `npm ci` and `npm install` on Nub's engine, now and on later runs. |
+| `--no-route-installs` | Run `npm ci` and `npm install` on npm (the default). |
+| `--modify-path` | Edit your shell config file to add the shims to `PATH` (the default). |
+| `--no-modify-path` | Leave your shell config file alone, now and on later runs. |
+| **`nub pm unshim`** | Remove the package manager shims and their `PATH` entry. |
+
+### `nub upgrade`
+
+Upgrade Nub itself.
+
+```bash
+nub upgrade [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `--version <version>` | Version to install. Defaults to the latest. |
+| `--dry-run` | Print what would happen without upgrading. |
+
+### `nub agent`
+
+Print Nub's docs and agent skill, with no network.
+
+```bash
+nub agent <command>
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub agent docs`** | List the docs pages bundled with this version of Nub. |
+| `--page <path>` | Print one page's Markdown, such as `/docs/runtime/jsx`. |
+| `--list`, `--toc` | Print only the list of pages. |
+| **`nub agent skill`** | Print Nub's agent skill. |
+
+### `nub help`
+
+Show help for a command.
+
+```bash
+nub help [command]
+```
+
+| Option | Description |
+| --- | --- |
+| `[command]` | Command to show help for. |
+
+## Store and config
+
+For guides, see [Store and layout](/docs/install/virtual-store) and [Config reference](/docs/config).
+
+### `nub store`
+
+Manage the package store.
+
+```bash
+nub store <command>
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub store add <package>...`** | Download packages into the store without installing them. |
+| `<package>...` | Packages to download, such as `react@19`. |
+| **`nub store path`** | Print the store's directory. |
+| **`nub store prune`** | Delete virtual store packages that no project uses, and leftover files. |
+| `--dry-run` | Print what would be deleted without deleting it. |
+| `--json` | Print the dry run as JSON. Requires `--dry-run`. |
+| **`nub store status`** | Check that no file in the store is missing or damaged. |
+
+### `nub cache`
+
+Manage the cache of registry metadata.
+
+```bash
+nub cache <command>
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub cache delete <pattern>...`** | Delete packages' cached metadata. |
+| `<pattern>...` | Package names or globs, such as `react` or `@babel/*`. |
+| **`nub cache list [pattern]...`** | List the packages with cached metadata. |
+| `[pattern]...` | Show only packages matching these names or globs. |
+| **`nub cache list-registries`** | List the registries this project uses. |
+| **`nub cache path`** | Print the cache's directory. |
+| **`nub cache prune`** | Delete old bundled metadata files. |
+| `--age-days <age-days>` | Delete files older than this many days. Defaults to `30`. |
+| `--dry-run` | Print what would be deleted without deleting it. |
+| **`nub cache view <name>`** | Show a package's cached metadata. |
+| `<name>` | Package to show. |
+| `--json` | Print the package's cache files as one JSON object, by path. |
+
+### `nub cat-file`
+
+Print a file from the store by its hash.
+
+```bash
+nub cat-file <hash>
+```
+
+| Option | Description |
+| --- | --- |
+| `<hash>` | Hash of the file in hex, as `nub cat-index` prints it. |
+
+### `nub cat-index`
+
+Print the store's file index for a package version.
+
+```bash
+nub cat-index <package>
+```
+
+| Option | Description |
+| --- | --- |
+| `<package>` | Package and exact version, such as `react@19.2.0`. |
+
+### `nub find-hash`
+
+List the packages that contain a file with this hash.
+
+```bash
+nub find-hash [options] <hash>
+```
+
+| Option | Description |
+| --- | --- |
+| `<hash>` | Hash of the file in hex, as `nub cat-index` prints it. |
+| `--json` | Print JSON. |
+
+### `nub config`
+
+Read and write settings in `nub.jsonc` and `.npmrc`.
+
+```bash
+nub config [command]         # alias: c
+nub config [options]         # nub config list [options]
+nub get <key>                # nub config get <key>
+nub set <key> <value>        # nub config set <key> <value>
+nub global config <command>  # nub config <command> --global
+```
+
+| Command | Description |
+| --- | --- |
+| **`nub config get <key>`** | Print the value of a setting. |
+| `<key>` | Setting to print. |
+| `-g`, `--global` | Read only your user settings. |
+| `--json` | Print JSON. |
+| `--local` | Read only the project's settings. |
+| **`nub config set <key> <value>`** | Write a setting to the project's `nub.jsonc` or `.npmrc`. |
+| `<key>` | Setting to write. |
+| `<value>` | Value to write. |
+| `-g`, `--global` | Change your user settings instead of the project's. |
+| `--local` | Change the project's settings (the default, except for credentials). |
+| **`nub config delete <key>`** | Remove a setting from the project's `nub.jsonc` or `.npmrc`. Aliases: `rm`, `remove`, `unset`. |
+| `<key>` | Setting to remove. |
+| `-g`, `--global` | Change your user settings instead of the project's. |
+| `--local` | Change the project's settings (the default, except for credentials). |
+| **`nub config list`** | List every setting that has a value. Alias: `ls`. |
+| `--all` | Also list settings that have no value. |
+| `-g`, `--global` | List only your user settings. |
+| `--json` | Print JSON. |
+| `--local` | List only the project's settings. |
+| **`nub config init`** | Create a `nub.jsonc` with every field commented out. |
+| `-g`, `--global` | Create the global `nub.jsonc` instead of the project's. |
+| `--local` | Create the project's `nub.jsonc` (the default). |
+| **`nub config path`** | Print the path of the global `nub.jsonc`. |
+
+### `nub pkg`
+
+Read and edit `package.json` fields.
+
+```bash
+nub pkg [options] <subcommand> [args]...
+```
+
+| Option | Description |
+| --- | --- |
+| `<subcommand>` | Operation to run: `get`, `set`, `delete`, or `fix`. |
+| `[args]...` | Fields to read or delete, or `key=value` pairs to set. |
+| `--json` | Parse `set` values as JSON, and print `get` values as JSON. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+### `nub set-script`
+
+Write a script to `package.json`.
+
+```bash
+nub set-script [options] <name> <command>...  # alias: ss
+```
+
+| Option | Description |
+| --- | --- |
+| `<name>` | Name of the script. |
+| `<command>...` | Command the script runs. |
+| `-C`, `--dir <dir>` | Run as if started in this directory. |
+
+## Shared options
+
+Many commands take the same groups of options. Each command above links to the groups it takes.
+
+### Workspace options
+
+Choose which workspace packages a command runs in:
+
+| Option | Description |
+| --- | --- |
+| `-F`, `--filter <pattern>` | Select workspace packages by name, path, dependency graph, or git changes. Repeatable. |
+| `--filter-prod <pattern>` | Like `--filter`, but a dependency walk skips `devDependencies`. Repeatable. |
+| `-r`, `--recursive` | Run in every workspace package. |
+| `--fail-if-no-match` | Fail when the selection matches no package. |
+| `--include-workspace-root` | With `-r`, include the workspace root package. |
+
+### Network options
+
+Tune registry requests for one command:
+
+| Option | Description |
+| --- | --- |
+| `--fetch-retries <n>` | Number of times to retry a failed request. |
+| `--fetch-retry-factor <n>` | Multiply the wait by this much after each retry. |
+| `--fetch-retry-maxtimeout <ms>` | Longest wait between retries, in milliseconds. |
+| `--fetch-retry-mintimeout <ms>` | Shortest wait between retries, in milliseconds. |
+| `--fetch-timeout <ms>` | Time limit for one request, in milliseconds. |
+| `--registry <url>` | Registry to use for this command. |
+
+### Version and platform options
+
+Limit which versions and platform builds are installed:
+
+| Option | Description |
+| --- | --- |
+| `--minimum-release-age <duration>` | Only pick versions published at least this long ago, such as `3d`. |
+| `--minimum-release-age-exclude <pkg>` | Exempt a package from the release age check. Repeatable. |
+| `--os <os>` | Install the optional dependencies built for this operating system. Repeatable. |
+| `--cpu <cpu>` | Install the optional dependencies built for this CPU architecture. Repeatable. |
+| `--libc <libc>` | Install the optional dependencies built for this C library, `glibc` or `musl`. Repeatable. |
+
+### Output options
+
+Choose how much a command prints:
+
+| Option | Description |
+| --- | --- |
+| `--reporter <name>` | Progress display: `default`, `silent`, or `append-only`, which prints plain lines with no live updates. |
+| `-s`, `--silent` | Print nothing except errors, as `--reporter=silent` does. |
+| `--loglevel <level>` | Lowest severity of message to print. One of `silent`, `error`, `warn`, `info`, or `debug`. |

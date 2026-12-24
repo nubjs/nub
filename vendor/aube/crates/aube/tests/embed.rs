@@ -1,4 +1,5 @@
 use aube::embed::{AUBE, Host, InstallControl, InstallOptions};
+use aube_registry::RegistryPackage;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
 
@@ -113,7 +114,7 @@ fn seed_cached_registry_package(cache_dir: &std::path::Path, store_dir: &std::pa
     .unwrap();
     let client = aube_registry::client::RegistryClient::new("https://registry.npmjs.org/");
     client.seed_packument_cache(
-        "cached-only",
+        &RegistryPackage::configured("cached-only"),
         &packument_cache_dir,
         &packument,
         None,
@@ -121,7 +122,7 @@ fn seed_cached_registry_package(cache_dir: &std::path::Path, store_dir: &std::pa
         true,
     );
     client.seed_full_packument_cache(
-        "cached-only",
+        &RegistryPackage::configured("cached-only"),
         &full_packument_cache_dir,
         &packument,
         None,
@@ -130,7 +131,10 @@ fn seed_cached_registry_package(cache_dir: &std::path::Path, store_dir: &std::pa
     );
     assert!(
         client
-            .cached_packument_lookup("cached-only", &packument_cache_dir)
+            .cached_packument_lookup(
+                &RegistryPackage::configured("cached-only"),
+                &packument_cache_dir
+            )
             .packument
             .is_some()
     );
@@ -612,9 +616,12 @@ async fn facade_install_preserves_non_utf8_storage_paths() {
 async fn facade_adds_local_package_to_workspace_member() {
     initialize_test_host();
     let (workspace, app) = workspace_fixture();
+    // A host may name the project by a relative path. There is none to another drive.
+    let here = std::env::current_dir().unwrap();
+    let project = pathdiff::diff_paths(app.canonicalize().unwrap(), here).unwrap_or(app.clone());
 
     aube::embed::add(
-        &app,
+        &project,
         &["library@workspace:*".to_string()],
         aube::embed::AddToProjectOptions {
             save_dev: true,

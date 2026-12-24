@@ -31,6 +31,14 @@ use super::publish_family::Parsed;
 /// an alias of, so that `--reporter` overrides it too.
 static AHEAD: OnceLock<OutputFlags> = OnceLock::new();
 
+/// The options of the command that is running.
+static IN_EFFECT: OnceLock<OutputFlags> = OnceLock::new();
+
+/// [`OutputFlags::words`] of the running command.
+pub fn in_effect() -> Option<String> {
+    IN_EFFECT.get()?.words()
+}
+
 fn ahead() -> OutputFlags {
     AHEAD.get().copied().unwrap_or_default()
 }
@@ -92,8 +100,8 @@ pub enum LogLevel {
 // rustdoc comment here would clobber the flattened command's about-text.)
 #[derive(Debug, Default, Clone, Copy, usage_rs::Args)]
 pub struct OutputFlags {
-    /// Output format: `default`, `append-only`, or `silent`. `nub run` has `ndjson`
-    /// too.
+    /// Progress display: `default`, `silent`, or `append-only`, which prints plain
+    /// lines with no live updates.
     // Refused rather than ignored: whatever asks for JSON would be given text.
     #[usage(
         long,
@@ -105,12 +113,11 @@ pub struct OutputFlags {
     )]
     pub reporter: Option<Reporter>,
 
-    /// Suppress all output except errors (alias for `--reporter=silent`).
+    /// Print nothing except errors, as `--reporter=silent` does.
     #[usage(short = 's', long)]
     pub silent: bool,
 
-    /// Log level: logs at or above this level are shown. One of `debug`,
-    /// `info`, `warn`, `error`, `silent`.
+    /// Lowest severity of message to print.
     #[usage(long, value_name = "LEVEL", value_enum)]
     pub loglevel: Option<LogLevel>,
 }
@@ -170,12 +177,22 @@ impl OutputFlags {
         }
     }
 
+    /// These options as words for a Nub process that does a part of this
+    /// command's work and leaves the progress display to it.
+    fn words(&self) -> Option<String> {
+        Some(match self.engine_level()? {
+            "off" => "--reporter=silent".to_string(),
+            level => format!("--loglevel={level}"),
+        })
+    }
+
     /// Apply the resolved output mode for the rest of this command. Returns a
     /// guard ([`OutputGuard`] is itself `#[must_use]`) that MUST be held across
     /// the engine run — when silent, its `Drop` restores stderr (so a final
     /// error report still prints). Idempotent and cheap when no flag is set (the
     /// common path): it does nothing.
     pub fn apply(&self) -> OutputGuard {
+        let _ = IN_EFFECT.set(*self);
         if self.force_text() {
             clx::progress::set_output(clx::progress::ProgressOutput::Text);
         }

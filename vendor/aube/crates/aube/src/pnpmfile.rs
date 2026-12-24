@@ -328,6 +328,29 @@ impl Pnpmfiles {
         }
         paths
     }
+
+    /// The projects' manifests as `readPackage` leaves them, or `None` when no file
+    /// has that hook. pnpm runs it on each project's own manifest before it compares
+    /// the lockfile, and a resolve writes the lockfile from the result.
+    pub async fn read_projects(
+        &self,
+        cwd: &Path,
+        manifests: &[(String, aube_manifest::PackageJson)],
+    ) -> Result<Option<Vec<(String, aube_manifest::PackageJson)>>> {
+        let Some((mut host, forwarders)) = ReadPackageHostChain::spawn(&self.ordered(), cwd)
+            .await
+            .wrap_err("failed to start pnpmfile readPackage host")?
+        else {
+            return Ok(None);
+        };
+        let mut hooked = manifests.to_vec();
+        aube_resolver::apply_read_package_to_importers(&mut host, &mut hooked)
+            .await
+            .map_err(miette::Report::new)?;
+        drop(host);
+        ReadPackageHostChain::drain_forwarders(forwarders).await;
+        Ok(Some(hooked))
+    }
 }
 
 /// The object at `root[key]`, or an empty one, so the walks below stay
@@ -827,11 +850,6 @@ pub struct PreResolutionInputs<'a> {
     /// Resolved lockfile settings, stamped into that empty lockfile the
     /// way pnpm's `createLockfileObject` does.
     pub settings: aube_lockfile::LockfileSettings,
-    /// Effective `peersSuffixMaxLength`. Part of the synthesized settings
-    /// but not of [`aube_lockfile::LockfileSettings`], because pnpm omits
-    /// it from the file at its 1000 default and so it is not a
-    /// round-tripped lockfile field.
-    pub peers_suffix_max_length: u64,
     pub registries: BTreeMap<String, String>,
 }
 
@@ -855,16 +873,10 @@ impl<'a> PreResolutionContext<'a> {
             manifest,
             importer_ids,
             settings,
-            peers_suffix_max_length,
             registries,
         } = inputs;
-        let empty = || {
-            aube_lockfile::pnpm::hook_view::empty_lockfile_object(
-                importer_ids,
-                &settings,
-                peers_suffix_max_length,
-            )
-        };
+        let empty =
+            || aube_lockfile::pnpm::hook_view::empty_lockfile_object(importer_ids, &settings);
         let lockfile = match existing {
             Some(graph) => {
                 match aube_lockfile::pnpm::hook_view::lockfile_object(lockfile_dir, graph, manifest)

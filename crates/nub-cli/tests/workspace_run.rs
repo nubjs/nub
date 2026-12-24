@@ -15,17 +15,14 @@
 //! they run offline. The remove-seeding test does a real install and is
 //! `#[ignore]`d (network) per the install-engine convention.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmp_workspace(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-ws-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -43,14 +40,9 @@ fn write(path: &Path, contents: &str) {
 }
 
 fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", tmp_workspace("xdg-data"))
-        .env("XDG_CACHE_HOME", tmp_workspace("xdg-cache"))
-        // Either one skips the pre-run freshness gate, whatever the shell has.
-        .env_remove("NODE_COMPAT")
-        .env_remove("npm_lifecycle_event")
         .output()
         .expect("failed to spawn nub");
     (
@@ -268,6 +260,27 @@ fn built_in(dir: &Path, args: &[&str]) -> Vec<String> {
     names
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let identity = ["user.name=t", "user.email=t@t", "commit.gpgsign=false"];
+    let out = scratch::command("git")
+        .args(identity.iter().flat_map(|it| ["-c", it]))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn commit_all(dir: &Path) {
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "init"]);
+}
+
 /// pnpm's `[<since>]` compares against the working tree, so unstaged and
 /// staged edits count, and a `{dir}` part narrows the diff by glob.
 #[test]
@@ -277,35 +290,13 @@ fn a_changed_since_selector_sees_uncommitted_edits_and_globs_its_directory() {
         &root.join("package.json"),
         r#"{"name":"e2e-root","private":true,"workspaces":["packages/*"],"scripts":{"build":"echo BUILD:e2e-root"}}"#,
     );
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&root)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git(&["init", "-q"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-qm", "init"]);
+    commit_all(&root);
     write(&root.join("packages/api/src.txt"), "unstaged");
-    git(&["add", "-N", "packages/api/src.txt"]);
+    git(&root, &["add", "-N", "packages/api/src.txt"]);
     write(&root.join("packages/utils/src.txt"), "staged");
-    git(&["add", "packages/utils/src.txt"]);
+    git(&root, &["add", "packages/utils/src.txt"]);
     write(&root.join("notes.txt"), "root");
-    git(&["add", "notes.txt"]);
+    git(&root, &["add", "notes.txt"]);
 
     assert_eq!(
         built_in(&root, &["run", "--filter", "[HEAD]", "build"]),
@@ -315,6 +306,47 @@ fn a_changed_since_selector_sees_uncommitted_edits_and_globs_its_directory() {
         built_in(&root, &["run", "--filter", "{./packages/*}[HEAD]", "build"]),
         ["api", "utils"]
     );
+}
+
+/// An install settles once which projects a filter selects. Here the root's `preinstall`
+/// takes back the edit that `[HEAD]` found; a lockfile written as it was committed does so
+/// too.
+#[test]
+fn an_install_links_the_projects_that_were_changed_when_it_started() {
+    let root = script_workspace("changed-until");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"e2e-root","private":true,"workspaces":["packages/*"],"scripts":{"preinstall":"node restore.js"}}"#,
+    );
+    write(
+        &root.join("restore.js"),
+        "require('fs').writeFileSync('packages/api/src.txt', 'committed')",
+    );
+    write(
+        &root.join("dep/package.json"),
+        r#"{"name":"dep","version":"1.0.0"}"#,
+    );
+    for project in ["api", "web"] {
+        write(
+            &root.join(format!("packages/{project}/package.json")),
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","dependencies":{{"dep":"file:../../dep"}}}}"#
+            ),
+        );
+    }
+    write(&root.join("packages/api/src.txt"), "committed");
+    commit_all(&root);
+    write(&root.join("packages/api/src.txt"), "edited");
+
+    let (stdout, stderr, code) = run_nub(&root, &["install", "--filter", "[HEAD]"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let read = std::fs::read_to_string(root.join("packages/api/src.txt")).unwrap();
+    assert_eq!(read, "committed", "the hook ran");
+    let linked = |project: &str| {
+        root.join(format!("packages/{project}/node_modules/dep"))
+            .exists()
+    };
+    assert!(linked("api") && !linked("web"));
 }
 
 /// A directory selector resolves against the project the command runs in,
@@ -393,6 +425,129 @@ fn a_stray_pnpm_workspace_yaml_leaves_an_npm_workspace_selection_alone() {
         built_in(&root, &["run", "-r", "build"]),
         ["api", "utils", "web"]
     );
+}
+
+/// A workspace of `(dir, manifest fields)` members, each with a `who` script
+/// that prints its directory's name.
+fn members_workspace(tag: &str, root_fields: &str, members: &[(&str, &str)]) -> PathBuf {
+    let root = tmp_workspace(tag).join("root");
+    write(
+        &root.join("package.json"),
+        &format!(r#"{{"name":"root","version":"1.0.0","private":true{root_fields}}}"#),
+    );
+    for (dir, fields) in members {
+        let name = dir.rsplit('/').next().unwrap();
+        write(
+            &root.join(dir).join("package.json"),
+            &format!(
+                r#"{{"name":"{name}","version":"1.0.0","scripts":{{"who":"echo RAN:{name}"}}{fields}}}"#
+            ),
+        );
+    }
+    root
+}
+
+/// The members `nub run <args> who` ran in, one at a time, in order.
+fn ran(root: &Path, args: &[&str]) -> Vec<String> {
+    let args = [&["run"], args, &["--workspace-concurrency=1", "who"]].concat();
+    let (stdout, stderr, code) = run_nub(root, &args);
+    assert_eq!(code, 0, "{args:?}\n{stdout}{stderr}");
+    stdout
+        .lines()
+        .filter_map(|line| Some(line.split_once("RAN:")?.1.trim().to_string()))
+        .collect()
+}
+
+/// `requiredScripts` guards the recursive run of a script it lists, among the
+/// projects selected. An install doesn't look at it.
+#[test]
+fn a_required_script_must_be_in_every_selected_project() {
+    let root = members_workspace(
+        "required",
+        "",
+        &[("packages/a", ""), ("packages/b", ""), ("packages/c", "")],
+    );
+    write(
+        &root.join("pnpm-workspace.yaml"),
+        "packages: ['packages/*']\nrequiredScripts: [who]\n",
+    );
+    write(
+        &root.join("packages/b/package.json"),
+        r#"{"name":"b","version":"1.0.0","scripts":{"other":"echo RAN:b"}}"#,
+    );
+
+    let (stdout, stderr, code) = run_nub(&root, &["install"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let (stdout, stderr, code) = run_nub(&root, &["run", "-r", "who"]);
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("Missing script \"who\" in packages: b"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("RAN:"), "{stdout}");
+    let (stdout, _, code) = run_nub(&root, &["run", "-r", "other"]);
+    assert_eq!(code, 0, "a script that isn't listed: {stdout}");
+    assert_eq!(ran(&root, &["--filter", "a"]), ["a"]);
+}
+
+#[test]
+fn a_recursive_run_takes_projects_in_dependency_order() {
+    let root = members_workspace(
+        "order",
+        r#","workspaces":["packages/*"]"#,
+        &[
+            // Needs the cycle b <-> c, so it runs after both.
+            ("packages/a", r#","dependencies":{"b":"workspace:*"}"#),
+            ("packages/b", r#","dependencies":{"c":"workspace:*"}"#),
+            (
+                "packages/c",
+                r#","dependencies":{"b":"workspace:*"},"optionalDependencies":{"e":"workspace:*"}"#,
+            ),
+            // Named like a member, and not that member.
+            (
+                "packages/d",
+                r#","dependencies":{"f":"npm:left-pad@1.3.0"}"#,
+            ),
+            // A project may depend on itself.
+            ("packages/e", r#","devDependencies":{"e":"link:."}"#),
+            ("packages/f", r#","peerDependencies":{"e":"*"}"#),
+        ],
+    );
+    assert_eq!(ran(&root, &["-r"]), ["d", "e", "b", "c", "f", "a"]);
+    assert_eq!(
+        ran(&root, &["-r", "--no-sort"]),
+        ["a", "b", "c", "d", "e", "f"]
+    );
+    assert_eq!(ran(&root, &["--filter", "a..."]), ["e", "b", "c", "a"]);
+    assert_eq!(ran(&root, &["--filter", "...f"]), ["f"]);
+    // `a` waits for `e`, which it reaches only through projects not selected.
+    assert_eq!(ran(&root, &["--filter", "a", "--filter", "e"]), ["e", "a"]);
+}
+
+/// `run -r` runs in the members an install links, whatever pattern names them.
+#[test]
+fn a_recursive_run_finds_the_members_an_install_does() {
+    let members = [
+        ("packages/a", ""),
+        ("packages/test", ""),
+        (".config/lint", ""),
+        ("../sibling", ""),
+    ];
+    let npm = members_workspace(
+        "npm-members",
+        r#","workspaces":["packages//*","!**/test/**",".config/*","../sibling"]"#,
+        &members,
+    );
+    assert_eq!(ran(&npm, &["-r"]), ["lint", "a", "sibling"]);
+
+    // pnpm's own file wins over the field, read as the YAML it is.
+    let pnpm = members_workspace("pnpm-members", r#","workspaces":["packages/*"]"#, &members);
+    write(&pnpm.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    write(
+        &pnpm.join("pnpm-workspace.yaml"),
+        "\u{feff}\"packages\" :\n  - packages/@(a|b)\n  - .config/lint # last\n",
+    );
+    assert_eq!(ran(&pnpm, &["-r"]), ["lint", "a"]);
 }
 
 /// Every file under `dir`, with its bytes, not following symlinks: the
@@ -558,7 +713,8 @@ fn a_workspace_with_no_members_yet_selects_among_its_root() {
     );
     assert_tree_unchanged(&root, &before, "the failure runs no hook");
 
-    let (_, stderr, code) = run_nub(&root, &["install", "--filter", "ws-root"]);
+    // `--force`, because an install with nothing to do runs no hook.
+    let (_, stderr, code) = run_nub(&root, &["install", "--force", "--filter", "ws-root"]);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(
         std::fs::read_to_string(&hook_log).unwrap(),

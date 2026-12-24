@@ -6,17 +6,15 @@
 //! cannot produce is not the same as honoring a layout preference, and
 //! `abort_eagerly.rs` covers that the refusal still fires.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
 fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-layout-axis-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -29,21 +27,14 @@ fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     dir
 }
 
-/// Run Nub against a scratch HOME/XDG so the developer's own global config
-/// cannot supply or mask any setting.
 fn run(dir: &Path, args: &[&str]) -> Output {
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    Command::new(nub_binary())
+    scratch::nub()
         .args(args)
         .current_dir(dir)
         .env_clear()
+        .envs(scratch::user_env())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NUB_SELF_SHIM", "0")
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub")
 }
@@ -156,7 +147,7 @@ fn a_pnpm_11_global_config_reports_ignored_layout_but_keeps_resolution() {
         ("pnpm-lock.yaml", PNPM_LOCK),
     ];
     let dir = project("pnpm11-global", &files);
-    let global = dir.join("xdg-config/pnpm");
+    let global = scratch::home().join(".config/pnpm");
     std::fs::create_dir_all(&global).unwrap();
     std::fs::write(
         global.join("config.yaml"),
