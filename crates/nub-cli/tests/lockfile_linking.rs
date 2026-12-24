@@ -6,6 +6,7 @@ mod scratch;
 use aube_lockfile::LockfileKind;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
+use sha1::Sha1;
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -28,6 +29,8 @@ struct Package {
     optional: &'static [&'static str],
     /// The `os` list its manifest declares.
     os: &'static [&'static str],
+    /// The `cpu` list its manifest declares.
+    cpu: &'static [&'static str],
     /// The commands it provides, each of them its `index.js`.
     bin: &'static [&'static str],
     /// The `engines.node` its manifest declares.
@@ -123,6 +126,9 @@ impl Registry {
             }
             if !pkg.os.is_empty() {
                 manifest["os"] = json!(pkg.os);
+            }
+            if !pkg.cpu.is_empty() {
+                manifest["cpu"] = json!(pkg.cpu);
             }
             if !pkg.bin.is_empty() {
                 manifest["bin"] = pkg.bin.iter().map(|name| (*name, "index.js")).collect();
@@ -2259,6 +2265,284 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
             "{lockfile} must not change on a second resolve"
         );
     }
+}
+
+/// The native bindings of `tool`, one for each platform, as esbuild has them. One of
+/// them is this host's wherever the tests run.
+const BINDINGS: [&str; 6] = [
+    "@tool/darwin-arm64@1.0.0",
+    "@tool/darwin-x64@1.0.0",
+    "@tool/linux-arm64@1.0.0",
+    "@tool/linux-x64@1.0.0",
+    "@tool/win32-arm64@1.0.0",
+    "@tool/win32-x64@1.0.0",
+];
+
+fn tool_and_bindings() -> Vec<Package> {
+    let binding = |spec, os: &'static [&'static str], cpu: &'static [&'static str]| Package {
+        spec,
+        os,
+        cpu,
+        ..Default::default()
+    };
+    vec![
+        Package {
+            spec: "tool@1.0.0",
+            optional: &BINDINGS,
+            ..Default::default()
+        },
+        binding(BINDINGS[0], &["darwin"], &["arm64"]),
+        binding(BINDINGS[1], &["darwin"], &["x64"]),
+        binding(BINDINGS[2], &["linux"], &["arm64"]),
+        binding(BINDINGS[3], &["linux"], &["x64"]),
+        binding(BINDINGS[4], &["win32"], &["arm64"]),
+        binding(BINDINGS[5], &["win32"], &["x64"]),
+    ]
+}
+
+/// The one of [`BINDINGS`] that this host takes.
+fn host_binding() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        os => os,
+    };
+    let cpu = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        cpu => cpu,
+    };
+    format!("@tool/{os}-{cpu}@1.0.0")
+}
+
+/// Which of [`BINDINGS`] the project has installed, next to `tool` itself.
+fn installed_bindings(project: &Project) -> Vec<&'static str> {
+    assert!(project.entry("tool@1.0.0").exists(), "tool isn't installed");
+    BINDINGS
+        .into_iter()
+        .filter(|spec| project.entry(&spec.replace('/', "+")).exists())
+        .collect()
+}
+
+/// Which of [`BINDINGS`] an install downloaded.
+fn downloaded_bindings(registry: &Registry) -> Vec<&'static str> {
+    let asked = registry.asked.lock().unwrap();
+    let archive = |spec: &str| format!("/{}", archive_path(split(spec).0, split(spec).1));
+    BINDINGS
+        .into_iter()
+        .filter(|spec| asked.contains(&archive(spec)))
+        .collect()
+}
+
+/// A Yarn 4 lockfile lists a package's platform bindings under `dependencies:`, marks them
+/// in `dependenciesMeta:`, and has each one's platform as `conditions:`. An install links
+/// transitive dependencies by version, and only the host's binding.
+#[test]
+fn a_yarn_berry_lockfile_links_transitive_deps_and_only_the_host_binding() {
+    let mut packages = tool_and_bindings();
+    packages.extend([
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["leaf@^1.0.0"],
+            source: "module.exports = 'parent of ' + require('leaf');",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.1.0",
+            source: "module.exports = 'leaf';",
+            ..Default::default()
+        },
+    ]);
+    let registry = Registry::start(&packages);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{"name":"app","private":true,"packageManager":"yarn@4.9.2","dependencies":{"parent":"1.0.0","tool":"1.0.0"}}"#,
+    );
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    let mut lock = String::from("__metadata:\n  version: 8\n  cacheKey: 10c0\n\n");
+    for pkg in &packages[1..=BINDINGS.len()] {
+        let (name, version) = split(pkg.spec);
+        lock.push_str(&format!(
+            "\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n  conditions: os={} & cpu={}\n  languageName: node\n  linkType: hard\n\n",
+            pkg.os[0], pkg.cpu[0]
+        ));
+    }
+    lock.push_str(
+        r#""app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    parent: "npm:1.0.0"
+    tool: "npm:1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"leaf@npm:^1.0.0":
+  version: 1.1.0
+  resolution: "leaf@npm:1.1.0"
+  languageName: node
+  linkType: hard
+
+"parent@npm:1.0.0":
+  version: 1.0.0
+  resolution: "parent@npm:1.0.0"
+  dependencies:
+    leaf: "npm:^1.0.0"
+  languageName: node
+  linkType: hard
+
+"tool@npm:1.0.0":
+  version: 1.0.0
+  resolution: "tool@npm:1.0.0"
+  dependencies:
+"#,
+    );
+    for spec in BINDINGS {
+        lock.push_str(&format!("    \"{}\": \"npm:1.0.0\"\n", split(spec).0));
+    }
+    lock.push_str("  dependenciesMeta:\n");
+    for spec in BINDINGS {
+        lock.push_str(&format!(
+            "    \"{}\":\n      optional: true\n",
+            split(spec).0
+        ));
+    }
+    lock.push_str("  languageName: node\n  linkType: hard\n");
+    project.write("yarn.lock", &lock);
+
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(installed_bindings(&project), [host_binding()]);
+    assert_eq!(downloaded_bindings(&registry), [host_binding()]);
+    assert_eq!(project.load("parent"), "parent of leaf");
+    let locked = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+    assert_eq!(locked, lock, "a matching install must not change yarn.lock");
+}
+
+/// A Yarn 1 lockfile of `tool` and its bindings. `pin` ends a tarball's address and its
+/// block with whatever tells the tarball by.
+fn yarn_lockfile_of_bindings(pin: impl Fn(&str) -> (String, String)) -> String {
+    let mut lock = String::from("# yarn lockfile v1\n\n");
+    for spec in BINDINGS.into_iter().chain(["tool@1.0.0"]) {
+        let (name, version) = split(spec);
+        let (address, line) = pin(spec);
+        let key = match spec.starts_with('@') {
+            true => format!("\"{spec}\""),
+            false => spec.to_string(),
+        };
+        // The address Yarn writes for a package from its default registry.
+        lock.push_str(&format!(
+            "\n{key}:\n  version \"{version}\"\n  resolved \"https://registry.yarnpkg.com/{}{address}\"\n{line}",
+            archive_path(name, version)
+        ));
+    }
+    lock.push_str("  optionalDependencies:\n");
+    for spec in BINDINGS {
+        let (name, version) = split(spec);
+        lock.push_str(&format!("    \"{name}\" \"{version}\"\n"));
+    }
+    lock
+}
+
+const TOOL_APP: &str =
+    r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"tool":"1.0.0"}}"#;
+
+/// A Yarn 1 lockfile has every platform's binding under `optionalDependencies:` and says
+/// nothing of platforms, so the install has to read those edges, then take only the
+/// host's binding, and none with `--no-optional` (nubjs/nub#1153).
+#[test]
+fn a_yarn_classic_lockfile_installs_only_the_host_binding() {
+    let registry = Registry::start(&tool_and_bindings());
+    let lock = yarn_lockfile_of_bindings(|spec| {
+        let integrity = &registry.integrity[spec];
+        (String::new(), format!("  integrity {integrity}\n"))
+    });
+    // `--no-optional` first, because the two installs share a store.
+    for (args, expected) in [
+        (&["install", "--no-optional"][..], vec![]),
+        (&["install"], vec![host_binding()]),
+    ] {
+        let project = registry.project();
+        project.write("package.json", TOOL_APP);
+        project.write("yarn.lock", &lock);
+        project.nub_outside_ci(args);
+        assert_eq!(installed_bindings(&project), expected, "{args:?}");
+        assert_eq!(downloaded_bindings(&registry), expected, "{args:?}");
+        let locked = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+        assert_eq!(locked, lock, "{args:?} must not change yarn.lock");
+    }
+}
+
+/// An older Yarn 1 lockfile tells a tarball only by the `#<sha1>` on its address. It
+/// installs the same binding, and an offline install finds that one in the store, going
+/// by the stored package over cached registry metadata that disagrees.
+#[test]
+fn an_offline_install_finds_the_host_binding_of_an_old_yarn_lockfile() {
+    let registry = Registry::start(&tool_and_bindings());
+    let lock = yarn_lockfile_of_bindings(|spec| {
+        let tarball = registry.root.join("src").join(spec).join("package.tgz");
+        let sha1 = hex::encode(Sha1::digest(std::fs::read(tarball).unwrap()));
+        (format!("#{sha1}"), String::new())
+    });
+    let project = registry.project();
+    project.write("package.json", TOOL_APP);
+    project.write("yarn.lock", &lock);
+
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(installed_bindings(&project), [host_binding()]);
+
+    let host = host_binding();
+    assert!(
+        retarget_cached_os(&project.home.join(".cache"), split(&host).0) > 0,
+        "the cache must have the metadata of {host}"
+    );
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    let offline = project.nub_outside_ci(&["install", "--offline", "--frozen-lockfile"]);
+    assert!(!offline.contains("SKIPPED_OPTIONAL_OFFLINE"), "{offline}");
+    assert_eq!(installed_bindings(&project), [host_binding()]);
+    let locked = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+    assert_eq!(locked, lock, "an install must not change yarn.lock");
+}
+
+/// Rewrites every cached packument version of `name` under `dir` to claim
+/// `os: ["aix"]`, and returns how many versions that changed.
+fn retarget_cached_os(dir: &Path, name: &str) -> usize {
+    fn walk(value: &mut Value, name: &str) -> usize {
+        match value {
+            Value::Object(map) => {
+                let mut n = 0;
+                if map.get("name").and_then(Value::as_str) == Some(name) && map.contains_key("os") {
+                    map.insert("os".into(), json!(["aix"]));
+                    n += 1;
+                }
+                n + map.values_mut().map(|v| walk(v, name)).sum::<usize>()
+            }
+            Value::Array(items) => items.iter_mut().map(|v| walk(v, name)).sum(),
+            _ => 0,
+        }
+    }
+    let mut changed = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            changed += retarget_cached_os(&path, name);
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut doc) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let n = walk(&mut doc, name);
+        if n > 0 {
+            // A manifest linked out of the store shares the store's inode.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, doc.to_string()).unwrap();
+            changed += n;
+        }
+    }
+    changed
 }
 
 /// Every `bunfig.toml` outranks every `.npmrc` since Bun 1.4. Before, it was the other

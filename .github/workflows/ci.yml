@@ -1315,30 +1315,22 @@ jobs:
       - name: Keep test temp dirs on disk (Linux)
         if: runner.os == 'Linux'
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
-      # Start the offline Verdaccio test registry (pre-seeded storage committed
-      # under tests/registry/storage/) for the suites that install from it.
+      # The offline Verdaccio test registry (pre-seeded storage committed under
+      # tests/registry/storage/) for the suites that install from it, on every OS.
       - name: Start offline Verdaccio test registry
-        if: matrix.part != 'compile' && runner.os == 'Linux' && matrix.node == '24'
+        if: matrix.part != 'compile' && matrix.node == '24'
         shell: bash
         run: |
-          set -euo pipefail
-          cd tests/registry
-          npm ci
-          npm test
-          node_modules/.bin/verdaccio --config config.yaml --listen "127.0.0.1:4874" > /tmp/nub-verdaccio.log 2>&1 &
-          cd "$GITHUB_WORKSPACE"
-          for _ in $(seq 1 50); do
-            if curl --silent --fail http://localhost:4874/is-positive >/dev/null 2>&1; then break; fi
-            sleep 0.2
-          done
-          curl --silent --fail http://localhost:4874/is-positive >/dev/null
+          (cd tests/registry && npm ci && npm test)
+          source tests/registry/start.bash
+          echo "NUB_TEST_REGISTRY=$NUB_TEST_REGISTRY" >> "$GITHUB_ENV"
       # Without a registry the suites that install from one fail, because a skipped
-      # test reports a pass. `none` says this leg has none, and skips them.
+      # test reports a pass. `none` skips them, on the legs that start no registry.
       # --no-fail-fast: a failing test binary must not hide the ones after it.
       - run: cargo test --no-fail-fast
         if: matrix.part != 'compile'
         env:
-          NUB_TEST_REGISTRY: ${{ runner.os == 'Linux' && matrix.node == '24' && 'http://localhost:4874' || 'none' }}
+          NUB_TEST_REGISTRY: ${{ matrix.node != '24' && 'none' || env.NUB_TEST_REGISTRY }}
       - name: Constrained-memory GC acceptance
         if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: python3 tests/gc-tuning/verify.py --nub target/debug/nub

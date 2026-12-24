@@ -37,13 +37,14 @@ function parseSpec(spec: string): { name: string; version: string } {
 }
 
 /**
- * The platforms the suite runs on: CI (linux-x64), the dev Mac (darwin-arm64)
- * and Docker on that Mac (linux-arm64). A version whose `os`/`cpu` rule out all
- * three is never installed by a fixture: the package managers read only its
+ * The platforms whose binaries storage holds. A version whose `os`/`cpu` rule out
+ * all three is never installed by a fixture: the package managers read only its
  * packument, to record a platform-skipped optional dependency. Its tarball is
- * left out of storage, which keeps esbuild's 23 platform binaries out of git.
+ * left out of storage, which keeps esbuild's 23 platform binaries out of git. CI
+ * runs the suite on win32-x64 too, where a test that installs a platform binding
+ * serves a small one itself (`crates/nub-cli/tests/lockfile_linking.rs`).
  */
-const SUITE_HOSTS = [
+const BINARY_HOSTS = [
   { os: 'linux', cpu: 'x64' },
   { os: 'linux', cpu: 'arm64' },
   { os: 'darwin', cpu: 'arm64' },
@@ -57,8 +58,8 @@ function platformAllows(rule: unknown, value: string): boolean {
   return allowed.length === 0 || allowed.includes(value)
 }
 
-export function installsOnSuiteHost(versionMeta: { os?: unknown; cpu?: unknown }): boolean {
-  return SUITE_HOSTS.some(
+export function needsTarball(versionMeta: { os?: unknown; cpu?: unknown }): boolean {
+  return BINARY_HOSTS.some(
     (h) => platformAllows(versionMeta.os, h.os) && platformAllows(versionMeta.cpu, h.cpu),
   )
 }
@@ -240,7 +241,7 @@ async function main(): Promise<void> {
 
     // Download the tarball, unless no suite host would ever install it.
     let tarball: Buffer | undefined
-    if (installsOnSuiteHost(versionMeta)) {
+    if (needsTarball(versionMeta)) {
       const tarballResp = await fetch(tarballUrl)
       if (!tarballResp.ok) {
         stderr.write(`seed: failed to download tarball for ${name}@${version}: ${tarballResp.status}\n`)
