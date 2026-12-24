@@ -44,6 +44,7 @@ on:
       - "tests/conversion/**"
       - "tests/mutation/**"
       - "tests/lib/**"
+      - "tests/registry/**"
       - "crates/**"
       - "vendor/aube/**"
       - "Cargo.lock"
@@ -55,6 +56,7 @@ on:
       - "tests/conversion/**"
       - "tests/mutation/**"
       - "tests/lib/**"
+      - "tests/registry/**"
       - ".github/workflows/lockfile-roundtrip.yml"
   schedule:
     # Nightly full matrix at 07:00 UTC.
