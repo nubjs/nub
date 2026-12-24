@@ -1775,6 +1775,7 @@ async fn run_inner(
     // (lockfile-matched fast path, killswitch disabled, `lockfile=false`,
     // or after the rare catch-up integrity rewrite joined it early).
     let mut lockfile_write_handle: Option<lockfile_write_overlap::LockfileWriteHandle> = None;
+    let mut writes_lockfile = false;
     // An offline install that skipped an optional package for being
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
@@ -3247,6 +3248,7 @@ async fn run_inner(
             let persist_times = settings::resolve_resolution_mode(&settings_ctx)
                 == aube_resolver::ResolutionMode::TimeBased;
             if lockfile_enabled {
+                writes_lockfile = true;
                 if lockfile_include_tarball_url {
                     crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
                 }
@@ -3719,8 +3721,9 @@ async fn run_inner(
     if let Some(handle) = lockfile_write_handle.take() {
         lockfile_write_overlap::join(handle).await?;
     }
+    // CI's frozen mode keeps a lockfile that is there as it is, and writes a missing one.
     if lockfile_enabled
-        && !matches!(mode, FrozenMode::Frozen)
+        && (writes_lockfile || !matches!(mode, FrozenMode::Frozen))
         && (shared_workspace_lockfile || !has_workspace)
     {
         sync_with_manifests(
