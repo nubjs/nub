@@ -13782,6 +13782,7 @@ fn an_override_replaces_an_exotic_dependency() {
         ),
         (&["fetches"], of_one, "registry"),
         (&["links"], of_one, ""),
+        (&["fetches"], "{ other: 1.0.0 }", ""),
     ] {
         let manager = "pnpm@11.29.1";
         let project = registry.workspace(manager, &json!({}), &[("ui", json!({}))]);
@@ -13793,7 +13794,8 @@ fn an_override_replaces_an_exotic_dependency() {
         project.write("pnpm-workspace.yaml", &yaml);
         if gets.is_empty() {
             let stderr = project.nub_fails(&["install"]);
-            assert!(stderr.contains("blockExoticSubdeps"), "{stderr}");
+            let code = "ERR_NUB_BLOCKED_EXOTIC_SUBDEP";
+            assert!(stderr.contains(code), "{packages:?}: {stderr}");
             continue;
         }
         project.nub(&["install"]);
