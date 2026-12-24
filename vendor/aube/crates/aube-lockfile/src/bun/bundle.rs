@@ -20,15 +20,15 @@ pub(super) fn take(
     packages: &BTreeMap<String, Vec<Value>>,
     entries: &mut BTreeMap<String, BunEntry>,
 ) -> BTreeMap<String, Vec<BunBundled>> {
-    let mut marked = Vec::new();
+    let mut marked = BTreeSet::new();
     for (key, entry) in entries.iter_mut() {
         if entry.meta.extra.remove("bundled") == Some(Value::Bool(true)) {
-            marked.push(key.clone());
+            marked.insert(key.clone());
         }
     }
     let mut reached: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for key in marked {
-        let name = bun_key_to_alias_name(&key);
+    for key in &marked {
+        let name = bun_key_to_alias_name(key);
         // Nub used to mark a project's own copy too, which nothing ships.
         let bundler = key.strip_suffix(&name).and_then(|it| it.strip_suffix('/'));
         let Some(bundler) = bundler.filter(|it| lists(entries, it, &name)) else {
@@ -36,9 +36,15 @@ pub(super) fn take(
         };
         let bundle = reached.entry(bundler.to_string()).or_default();
         let below = format!("{bundler}/");
-        let mut queue = vec![key];
+        // What the package depends on itself is installed for it, and the copy that it
+        // ships finds that. The entry stays with the dependency.
+        let is_its_own = |key: &str| {
+            let name = bun_key_to_alias_name(key);
+            !marked.contains(key) && key[below.len()..] == name && lists(entries, bundler, &name)
+        };
+        let mut queue = vec![key.clone()];
         while let Some(key) = queue.pop() {
-            if !key.starts_with(&below) || !bundle.insert(key.clone()) {
+            if !key.starts_with(&below) || is_its_own(&key) || !bundle.insert(key.clone()) {
                 continue;
             }
             let is_entry = |key: &str| entries.contains_key(key);

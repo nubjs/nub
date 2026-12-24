@@ -1103,11 +1103,11 @@ fn what_a_tarball_ships_stays_below_its_package() {
     };
     const LISTS_ALL: &str =
         r#"{ "dependencies": { "@s/in": "^1.0.0", "deep": "^1.0.0", "z": "^1.0.0" } }"#;
-    const NEEDS_Y: &str = r#"{ "dependencies": { "y": "^1.0.0" } }"#;
+    const OF_DEEP: &str = r#"{ "dependencies": { "y": "^1.0.0", "z": "^3.0.0" } }"#;
     const NEEDS_Y_2: &str = r#"{ "dependencies": { "y": "^2.0.0" } }"#;
     let of_bun = [
         ("bundler 1.0.0", LISTS_ALL),
-        ("deep 1.1.0", NEEDS_Y),
+        ("deep 1.1.0", OF_DEEP),
         ("y 2.0.0", "{}"),
         ("z 2.0.0", "{}"),
         (
@@ -1116,11 +1116,13 @@ fn what_a_tarball_ships_stays_below_its_package() {
         ),
         (
             "bundler/deep 1.1.0",
-            r#"{ "dependencies": { "y": "^1.0.0" }, "bundled": true }"#,
+            r#"{ "dependencies": { "y": "^1.0.0", "z": "^3.0.0" }, "bundled": true }"#,
         ),
         ("bundler/y 1.0.0", "{}"),
         ("bundler/z 1.0.0", NEEDS_Y_2),
         ("deep/y 1.0.0", "{}"),
+        ("deep/z 3.0.0", "{}"),
+        ("bundler/deep/z 3.0.0", "{}"),
         ("bundler/z/y 2.0.0", "{}"),
     ];
     let manifest = json!({
@@ -1137,7 +1139,8 @@ fn what_a_tarball_ships_stays_below_its_package() {
     assert_eq!(written(&graph, manifest.clone()), bun_s, "read and written");
 
     let mut marked_elsewhere = of_bun;
-    marked_elsewhere[1].1 = r#"{ "dependencies": { "y": "^1.0.0" }, "bundled": true }"#;
+    marked_elsewhere[1].1 =
+        r#"{ "dependencies": { "y": "^1.0.0", "z": "^3.0.0" }, "bundled": true }"#;
     assert_eq!(
         written(&read(&lock(&marked_elsewhere)), manifest.clone()),
         bun_s,
@@ -1154,16 +1157,28 @@ fn what_a_tarball_ships_stays_below_its_package() {
     graph.packages.remove("@s/in@1.0.0").unwrap();
     let unrecorded = [
         ("bundler 1.0.0", r#"{ "dependencies": { "z": "^1.0.0" } }"#),
-        ("deep 1.1.0", NEEDS_Y),
+        ("deep 1.1.0", OF_DEEP),
         ("y 2.0.0", "{}"),
         ("z 2.0.0", "{}"),
         ("bundler/z 1.0.0", NEEDS_Y_2),
         ("deep/y 1.0.0", "{}"),
+        ("deep/z 3.0.0", "{}"),
     ];
     assert_eq!(
         written(&graph, manifest.clone()),
         lock(&unrecorded),
         "without Bun's entries nothing names what is shipped"
+    );
+    // As npm's lockfile has it where the tarball lacks a package that is listed.
+    let mut unshipped = graph.clone();
+    let bundler = unshipped.packages.get_mut("bundler@1.0.0").unwrap();
+    bundler.dependencies.insert("y".into(), "1.0.0".into());
+    bundler.bundled_dependencies.push("y".into());
+    bundler.bundled_packages = Some(Vec::new());
+    assert_eq!(
+        written(&unshipped, manifest.clone()),
+        lock(&unrecorded),
+        "a listed name that no entry has gets no copy"
     );
     graph.overlay_metadata_from(&read(&bun_s));
     assert_eq!(written(&graph, manifest), bun_s, "over Bun's lockfile");

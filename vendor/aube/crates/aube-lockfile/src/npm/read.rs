@@ -1376,8 +1376,14 @@ fn attach_bundles(
     install_path_info: &BTreeMap<String, InstallPathInfo>,
     graph: &mut LockfileGraph,
 ) -> Result<(), Error> {
-    if !raw.packages.values().any(|entry| entry.in_bundle) || raw.lockfile_version.unwrap_or(1) < 2
-    {
+    // Version 1 has the marks and not the names, which are taken from them.
+    if raw.lockfile_version.unwrap_or(1) < 2 {
+        return Ok(());
+    }
+    for pkg in graph.packages.values_mut() {
+        pkg.bundled_packages = Some(Vec::new());
+    }
+    if !raw.packages.values().any(|entry| entry.in_bundle) {
         return Ok(());
     }
     let unparsed: UnparsedEntries = serde_json::from_str(content)
@@ -1393,9 +1399,9 @@ fn attach_bundles(
     for (bundler, records) in super::bundle::from_lockfile(&packages) {
         if let Some(info) = install_path_info.get(&bundler)
             && let Some(pkg) = graph.packages.get_mut(&info.dep_path)
-            && pkg.bundled_packages.is_empty()
+            && pkg.bundled().is_empty()
         {
-            pkg.bundled_packages = records;
+            pkg.bundled_packages = Some(records);
         }
     }
     Ok(())

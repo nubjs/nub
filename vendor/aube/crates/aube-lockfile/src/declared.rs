@@ -483,9 +483,23 @@ mod tests {
                 }
             }
         }
-        let installed = refused(LockfileKind::Bun, &bun("{}", URL), "overrides", URL);
-        let reason = format!("host: leaf comes from {URL}, lockfile has leaf@7.8.6");
-        assert_eq!(installed, [Some(reason.clone()), Some(reason)]);
+        // Without the mark `leaf` is installed for `host`, and it still is where what `host`
+        // ships needs it too.
+        let installed = bun("{}", URL);
+        let needed_twice = installed
+            .replace(r#"{ "leaf": "^7.0.0" }"#, r#"{ "kit": "^1.0.0", "leaf": "^7.0.0" }"#)
+            .replace(
+                r#""host/leaf""#,
+                r#""host/kit": ["kit@1.0.0", "", {
+                  "peerDependencies": { "leaf": "^7.0.0" }, "optionalPeers": ["leaf"], "bundled": true
+                }, "sha512-kit=="],
+                "host/leaf""#,
+            );
+        for lock in [installed, needed_twice] {
+            let got = refused(LockfileKind::Bun, &lock, "overrides", URL);
+            let reason = format!("host: leaf comes from {URL}, lockfile has leaf@7.8.6");
+            assert_eq!(got, [Some(reason.clone()), Some(reason)], "{lock}");
+        }
     }
 
     /// Nub used to lock one version of a package for every project of a Bun workspace.

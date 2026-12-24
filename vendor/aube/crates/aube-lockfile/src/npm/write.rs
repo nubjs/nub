@@ -863,7 +863,7 @@ pub(crate) fn render(
         // `optionalDependencies`, or optional ones inside the bundle.
         let optional_within = super::bundle::optional_within(pkg);
         let production = reached && !dev && !optional && !dev_optional;
-        for (bundled, optional_within) in pkg.bundled_packages.iter().zip(optional_within) {
+        for (bundled, optional_within) in pkg.bundled().iter().zip(optional_within) {
             let optional = optional || reached && optional_within;
             let production = production && !optional_within;
             let mut entry = bundled.entry.clone();

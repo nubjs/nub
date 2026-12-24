@@ -4184,6 +4184,16 @@ fn a_fresh_package_lock_records_a_bundle_as_its_bundler_declares_it() {
             project.write("package.json", &manifest(&["bundler@1.0.0", "extra@1.0.0"]));
             project.nub(&["install", "--lockfile-only"]);
             check(&project, "a re-resolve from that lock");
+
+            // npm lists none of it for a package that it hasn't unpacked, such as one for
+            // another platform.
+            let mut lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+            let packages = lock["packages"].as_object_mut().unwrap();
+            packages.retain(|path, _| !path.starts_with("node_modules/bundler/"));
+            project.write("package-lock.json", &lock.to_string());
+            project.write("package.json", &manifest(&["bundler@1.0.0"]));
+            project.nub(&["install", "--lockfile-only"]);
+            check(&project, "a re-resolve from a lock without the bundle");
         }
     }
 }
@@ -4253,6 +4263,158 @@ fn an_override_added_beside_a_bundle_installs_frozen() {
             project.nub(&["install", "--frozen-lockfile"]);
             assert_eq!(project.load("host"), "leaf", "{manager}, {field}: {value}");
         }
+    }
+}
+
+/// Bun lists what a package depends on itself beside what its tarball ships, and only the
+/// latter stays as it is when the project changes.
+#[test]
+fn what_a_bundler_depends_on_itself_is_locked_anew_in_a_bun_lockfile() {
+    let exports = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            bundled: &["kit@1.0.0"],
+            ..exports(
+                "host@1.0.0",
+                &["kit@1.0.0", "leaf@1.0.0"],
+                "module.exports = require('leaf');",
+            )
+        },
+        // Finds the `leaf` that is installed for `host`.
+        Package {
+            peers: &["leaf@^1.0.0"],
+            meta_peers: &["leaf"],
+            ..exports("kit@1.0.0", &[], "")
+        },
+        exports("other@1.0.0", &[], ""),
+        exports(
+            "leaf@1.0.0",
+            &["twig@1.0.0"],
+            "module.exports = require('twig');",
+        ),
+        exports("leaf@2.0.0", &[], "module.exports = 'leaf 2';"),
+        exports("leaf@3.0.0", &[], "module.exports = 'leaf 3';"),
+        exports("twig@1.0.0", &[], "module.exports = 'twig';"),
+    ]);
+    let entry = |spec: &str, meta: Value| {
+        let (name, version) = split(spec);
+        let url = format!("{}{}", registry.url, archive_path(name, version));
+        json!([spec, url, meta, registry.integrity[spec]])
+    };
+    let kit = json!({
+        "peerDependencies": { "leaf": "^1.0.0" }, "optionalPeers": ["leaf"], "bundled": true,
+    });
+    let direct = json!({ "host": "1.0.0", "leaf": "2.0.0" });
+    let lock = json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": "app", "dependencies": direct } },
+        "packages": {
+            "host": entry("host@1.0.0", json!({
+                "dependencies": { "kit": "1.0.0", "leaf": "1.0.0" },
+            })),
+            "leaf": entry("leaf@2.0.0", json!({})),
+            "twig": entry("twig@1.0.0", json!({})),
+            "host/kit": entry("kit@1.0.0", kit),
+            "host/leaf": entry("leaf@1.0.0", json!({ "dependencies": { "twig": "1.0.0" } })),
+        },
+    });
+    for (field, name, version, loads) in [
+        ("dependencies", "other", "1.0.0", "twig"),
+        ("overrides", "leaf", "3.0.0", "leaf 3"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "bun@1.3.14",
+            "dependencies": direct,
+        });
+        project.write("bun.lock", &lock.to_string());
+        manifest[field][name] = json!(version);
+        project.write("package.json", &manifest.to_string());
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub_outside_ci(args);
+            assert_eq!(project.load("host"), loads, "{field}, {args:?}");
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        }
+        let lock = project.read("bun.lock");
+        assert!(lock.contains(r#""host/kit": ["kit@1.0.0""#), "{lock}");
+    }
+}
+
+/// npm marks what a tarball ships. One can lack what its package lists as bundled, which
+/// then has the project's copy. npm also marks what a package depends on itself, without
+/// listing it, if what it ships needs that too. An override applies to both.
+#[test]
+fn a_conversion_records_an_override_only_where_a_listed_dependency_is_shipped() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            bundled: &["leaf@1.0.0"],
+            ..package("ships@1.0.0", &["leaf@1.0.0"])
+        },
+        Package {
+            manifest: r#"{ "bundleDependencies": ["leaf"] }"#,
+            ..package("lacks@1.0.0", &["leaf@1.0.0"])
+        },
+        Package {
+            manifest: r#"{ "bundleDependencies": ["kit"] }"#,
+            files: &[
+                (
+                    "node_modules/kit/package.json",
+                    r#"{ "name": "kit", "version": "1.0.0", "peerDependencies": { "leaf": "1.0.0" } }"#,
+                ),
+                ("node_modules/kit/index.js", ""),
+            ],
+            ..package("shares@1.0.0", &["kit@1.0.0", "leaf@1.0.0"])
+        },
+        Package {
+            peers: &["leaf@1.0.0"],
+            ..package("kit@1.0.0", &[])
+        },
+        package("leaf@1.0.0", &[]),
+        package("leaf@2.0.0", &[]),
+    ]);
+    for (name, leaf, is_shipped) in [
+        ("ships", "1.0.0", true),
+        ("lacks", "1.0.0", false),
+        ("shares", "2.0.0", false),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+            "dependencies": { name: "1.0.0", "leaf": leaf },
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install"]);
+        let mut lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+        let copy = format!("/packages/node_modules~1{name}~1node_modules~1leaf");
+        assert_eq!(lock.pointer(&copy).is_some(), name != "lacks", "{lock}");
+        if name == "shares" {
+            // Nub leaves out the mark that npm sets here.
+            lock.pointer_mut(&copy).unwrap()["inBundle"] = json!(true);
+            project.write("package-lock.json", &lock.to_string());
+        }
+
+        let selector = format!("{name}>leaf");
+        manifest["overrides"] = json!({ &selector: "2.0.0" });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["pm", "use", "nub"]);
+        let lock = project.read("nub.lock");
+        assert_eq!(lock.contains(&selector), is_shipped, "{lock}");
+        let frozen = ["install", "--frozen-lockfile"];
+        if !is_shipped {
+            project.nub_fails(&frozen);
+            project.nub_outside_ci(&["install"]);
+        }
+        project.nub(&frozen);
     }
 }
 

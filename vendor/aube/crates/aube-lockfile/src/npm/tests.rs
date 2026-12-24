@@ -4019,7 +4019,7 @@ fn npm_writes_a_bundle_below_its_bundler_as_the_tarball_ships_it() {
         .collect(),
         ..Default::default()
     };
-    request.bundled_packages = read_bundle(&request, &dirs);
+    request.bundled_packages = Some(read_bundle(&request, &dirs));
     let mut graph = LockfileGraph::default();
     graph.packages.insert("request@2.12.0".to_string(), request);
     graph.packages.insert(
@@ -4397,6 +4397,8 @@ fn legacy_v1_reconstructs_parent_bundle_dependencies_from_bundled_children() {
     assert!(host.bundled_dependencies.contains(&"gyp-dep".to_string()));
     // …while the non-bundled `plain` dep is NOT folded in.
     assert!(!host.bundled_dependencies.contains(&"plain".to_string()));
+    // The names stand for the marks they come from.
+    assert!(host.ships("gyp") && !host.ships("plain"));
     // The nested bundled children still carry their own `in_bundle` flag.
     assert!(graph.packages["gyp@1.0.0"].in_bundle);
     assert!(graph.packages["gyp-dep@1.0.0"].in_bundle);
@@ -7484,13 +7486,13 @@ fn test_write_keeps_a_bundled_copy_s_slot_from_placement() {
     );
     let bundler = graph.packages.get_mut("b@1.0.0").unwrap();
     bundler.bundled_dependencies = vec!["x".to_string()];
-    bundler.bundled_packages = vec![crate::BundledPackage {
+    bundler.bundled_packages = Some(vec![crate::BundledPackage {
         path: "x".to_string(),
         entry: serde_json::json!({"version": "1.0.0"})
             .as_object()
             .unwrap()
             .clone(),
-    }];
+    }]);
     graph.packages.get_mut("x@1.0.0").unwrap().in_bundle = true;
     let (written, entries) = fresh_npm_write(&graph, &root);
     assert_eq!(
@@ -7526,7 +7528,7 @@ fn test_write_keeps_a_bundled_optional_dependency_optional() {
         }
     }
     let entry = |json: serde_json::Value| json.as_object().unwrap().clone();
-    bundler.bundled_packages = vec![
+    bundler.bundled_packages = Some(vec![
         crate::BundledPackage {
             path: "opt".to_string(),
             entry: entry(
@@ -7547,7 +7549,7 @@ fn test_write_keeps_a_bundled_optional_dependency_optional() {
             path: "shared".to_string(),
             entry: entry(serde_json::json!({"version": "1.0.0"})),
         },
-    ];
+    ]);
     let (written, _) = fresh_npm_write(&graph, &root);
     let packages = &serde_json::from_str::<serde_json::Value>(&written).unwrap()["packages"];
     let b = &packages["node_modules/b"];

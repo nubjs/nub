@@ -64,7 +64,7 @@ pub fn read_bundle(
 /// reach it, the bundler's own included, which makes it `optional`
 /// whatever its bundler is.
 pub(super) fn optional_within(bundler: &LockedPackage) -> Vec<bool> {
-    let records = &bundler.bundled_packages;
+    let records = bundler.bundled();
     if records.is_empty() {
         return Vec::new();
     }

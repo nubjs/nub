@@ -1065,9 +1065,10 @@ pub struct LockedPackage {
     /// `bundled_dependencies`, as npm's lockfile records it. The resolver
     /// never reaches these packages; the installer reads them from the
     /// tarball and the npm reader from the lockfile, and only npm's writer
-    /// emits them, beneath wherever this package lands. Empty for a package
-    /// that bundles nothing or whose tarball hasn't been read.
-    pub bundled_packages: Vec<BundledPackage>,
+    /// emits them, beneath wherever this package lands. `None` where neither
+    /// has been read. npm records none for a package that it hasn't unpacked
+    /// or whose tarball lacks what the manifest lists.
+    pub bundled_packages: Option<Vec<BundledPackage>>,
     /// npm `deprecated: "<message>"` — the registry's deprecation
     /// message, copied onto the lock so a later install can warn
     /// offline. Verbatim round-trip; `None` elsewhere.
@@ -1317,11 +1318,20 @@ impl LockedPackage {
         !self.declared_dependencies_known || self.declared_dependencies.contains_key(name)
     }
 
-    /// Whether this package has a copy of `name` in its tarball: npm and pnpm record what
-    /// it bundles, and `bun.lock` the entries. The copy stays as it was published, so no
-    /// override of the project says anything about it.
+    /// Whether this package has a copy of `name` in its tarball. The copy stays as it was
+    /// published, so no override of the project says anything about it.
+    ///
+    /// npm and Bun mark the copy in the lockfile. A name that the manifest lists isn't
+    /// enough there, since the tarball can lack it. pnpm's lockfile has the names alone.
     pub fn ships(&self, name: &str) -> bool {
-        self.bundled_dependencies.iter().any(|it| it == name) || self.bun_bundles(name)
+        let is_marked = |marked: &Vec<BundledPackage>| marked.iter().any(|it| it.path == name);
+        let is_listed = self.bundled_dependencies.iter().any(|it| it == name);
+        is_listed && self.bundled_packages.as_ref().is_none_or(is_marked) || self.bun_bundles(name)
+    }
+
+    /// The [`Self::bundled_packages`] that are known.
+    pub fn bundled(&self) -> &[BundledPackage] {
+        self.bundled_packages.as_deref().unwrap_or_default()
     }
 
     /// Whether `bun.lock` has an entry for a copy of `name` right in this package's
@@ -1442,7 +1452,7 @@ mod locked_package_tests {
             has_prepare_script: false,
             has_shrinkwrap: false,
             in_bundle: false,
-            bundled_packages: Vec::new(),
+            bundled_packages: None,
             deprecated: None,
         }
     }
@@ -2765,7 +2775,7 @@ impl LockfileGraph {
             // resolve places doesn't become it.
             if pkg.integrity == prior_pkg.integrity {
                 pkg.in_bundle |= prior_pkg.in_bundle;
-                if pkg.bundled_packages.is_empty() {
+                if pkg.bundled().is_empty() {
                     pkg.bundled_packages = prior_pkg.bundled_packages.clone();
                 }
                 if pkg.bun_bundled.is_empty() {

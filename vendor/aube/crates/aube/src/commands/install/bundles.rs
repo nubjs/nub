@@ -14,7 +14,7 @@ use std::sync::Arc;
 fn unread_bundlers(graph: &LockfileGraph) -> impl Iterator<Item = (&String, &LockedPackage)> {
     graph.packages.iter().filter(|(_, pkg)| {
         !pkg.bundled_dependencies.is_empty()
-            && pkg.bundled_packages.is_empty()
+            && pkg.bundled().is_empty()
             // A directory's bundle is whatever sits in its node_modules,
             // which it installs itself.
             && !matches!(
@@ -42,10 +42,10 @@ pub(super) fn record_bundled_packages(
         }
     }
     for pkg in graph.packages.values_mut() {
-        if pkg.bundled_packages.is_empty()
+        if pkg.bundled().is_empty()
             && let Some(bundle) = read.get(&(pkg.spec_key(), pkg.integrity.clone()))
         {
-            pkg.bundled_packages = bundle.clone();
+            pkg.bundled_packages = Some(bundle.clone());
         }
     }
 }
