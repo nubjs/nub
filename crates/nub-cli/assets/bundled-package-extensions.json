@@ -1,7 +1,7 @@
 {
  "_source": "@nubjs/extensions",
- "_version": "1.0.72",
- "_generated": "2026-12-23",
+ "_version": "1.0.73",
+ "_generated": "2026-12-24",
  "_refresh": "node scripts/sync-package-extensions.mjs",
  "packageExtensions": {
   "@a2ui/web_core@*": {
@@ -1774,8 +1774,13 @@
    }
   },
   "@huggingface/transformers@*": {
-   "dependencies": {
+   "peerDependencies": {
     "onnxruntime-common": "*"
+   },
+   "peerDependenciesMeta": {
+    "onnxruntime-common": {
+     "optional": true
+    }
    }
   },
   "@intlify/utils@*": {
@@ -2719,7 +2724,6 @@
     "browserslist": "*",
     "cypress": "*",
     "karma": "*",
-    "typescript": "*",
     "webpack": "*"
    },
    "peerDependenciesMeta": {
@@ -2739,9 +2743,6 @@
      "optional": true
     },
     "karma": {
-     "optional": true
-    },
-    "typescript": {
      "optional": true
     },
     "webpack": {
@@ -2785,31 +2786,12 @@
     }
    }
   },
-  "@nx/eslint-plugin@*": {
-   "peerDependencies": {
-    "angular-eslint": "*",
-    "eslint-plugin-import-x": "*",
-    "eslint-plugin-jsx-a11y": "*",
-    "eslint-plugin-react": "*",
-    "eslint-plugin-react-hooks": "*"
-   },
-   "peerDependenciesMeta": {
-    "angular-eslint": {
-     "optional": true
-    },
-    "eslint-plugin-import-x": {
-     "optional": true
-    },
-    "eslint-plugin-jsx-a11y": {
-     "optional": true
-    },
-    "eslint-plugin-react": {
-     "optional": true
-    },
-    "eslint-plugin-react-hooks": {
-     "optional": true
-    }
-   },
+  "@nx/eslint-plugin@>19.7.5 <24.1.0": {
+   "dependencies": {
+    "@eslint/js": "*"
+   }
+  },
+  "@nx/eslint-plugin@>19.7.5 <24.2.0": {
    "dependencies": {
     "eslint-plugin-import": "*"
    }
@@ -3001,6 +2983,16 @@
     }
    }
   },
+  "@nx/storybook@*": {
+   "peerDependencies": {
+    "@nx/vitest": "*"
+   },
+   "peerDependenciesMeta": {
+    "@nx/vitest": {
+     "optional": true
+    }
+   }
+  },
   "@nx/vite@*": {
    "peerDependencies": {
     "@nx/eslint": "*"
@@ -3023,14 +3015,10 @@
   },
   "@nx/webpack@*": {
    "peerDependencies": {
-    "swc-loader": "*",
-    "typescript": "*"
+    "swc-loader": "*"
    },
    "peerDependenciesMeta": {
     "swc-loader": {
-     "optional": true
-    },
-    "typescript": {
      "optional": true
     }
    }
@@ -4787,26 +4775,6 @@
     }
    }
   },
-  "@tanstack/router-devtools-core@*": {
-   "peerDependencies": {
-    "@solidjs/web": "*"
-   },
-   "peerDependenciesMeta": {
-    "@solidjs/web": {
-     "optional": true
-    }
-   }
-  },
-  "@tanstack/router-plugin@*": {
-   "peerDependencies": {
-    "@tanstack/virtual-file-routes": "*"
-   },
-   "peerDependenciesMeta": {
-    "@tanstack/virtual-file-routes": {
-     "optional": true
-    }
-   }
-  },
   "@tanstack/router-utils@*": {
    "peerDependencies": {
     "vite": "*"
@@ -5193,28 +5161,6 @@
     }
    }
   },
-  "@vue-macros/common@*": {
-   "peerDependencies": {
-    "@babel/types": "*",
-    "@vitejs/plugin-vue": "*",
-    "rollup": "*",
-    "vite": "*"
-   },
-   "peerDependenciesMeta": {
-    "@babel/types": {
-     "optional": true
-    },
-    "@vitejs/plugin-vue": {
-     "optional": true
-    },
-    "rollup": {
-     "optional": true
-    },
-    "vite": {
-     "optional": true
-    }
-   }
-  },
   "@vue/cli-plugin-typescript@<=5.0.0-alpha.0": {
    "dependencies": {
     "babel-loader": "^8.1.0"
@@ -5570,6 +5516,16 @@
   "@webpack-cli/package-utils@<=1.0.1-alpha.4": {
    "dependencies": {
     "cross-spawn": "^7.0.3"
+   }
+  },
+  "@whiskeysockets/baileys@>6.17.16 <7.1.0": {
+   "dependencies": {
+    "long": "*"
+   }
+  },
+  "@whiskeysockets/baileys@>6.7.18 <6.17.16": {
+   "dependencies": {
+    "long": "*"
    }
   },
   "@workflow/astro@*": {
@@ -6780,6 +6736,11 @@
     "@deepseek-ai/dsh-cmdline": {
      "optional": true
     }
+   }
+  },
+  "echarts-for-react@>2.0.16 <3.1.0": {
+   "dependencies": {
+    "tslib": "*"
    }
   },
   "electron-builder@*": {
@@ -8560,6 +8521,14 @@
     }
    }
   },
+  "nitro@>2.2.28 <3.0.261029-rc": {
+   "dependencies": {
+    "croner": "*",
+    "scule": "*",
+    "ufo": "*",
+    "unctx": "*"
+   }
+  },
   "nitropack@*": {
    "peerDependencies": {
     "@cloudflare/workers-types": "*",
@@ -8687,6 +8656,11 @@
     "prettier": {
      "optional": true
     }
+   }
+  },
+  "object.hasown@<1.1.5": {
+   "dependencies": {
+    "call-bind": "*"
    }
   },
   "ofetch@*": {
@@ -8938,6 +8912,11 @@
     "sugarss": {
      "optional": true
     }
+   }
+  },
+  "postcss-merge-longhand@>9.0.4 <9.2.1": {
+   "dependencies": {
+    "@csstools/css-tokenizer": "*"
    }
   },
   "postcss-normalize-positions@*": {
@@ -9888,6 +9867,11 @@
     "hast": {
      "optional": true
     }
+   }
+  },
+  "string.prototype.codepointat@>0.2.1 <1.0.2": {
+   "dependencies": {
+    "define-properties": "*"
    }
   },
   "stylus-loader@*": {

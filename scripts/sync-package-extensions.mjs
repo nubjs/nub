@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const ASSET = new URL('../crates/nub-cli/assets/bundled-package-extensions.json', import.meta.url);
-const version = process.argv[2] ?? 'latest';
+const version = (process.argv[2] ?? 'latest').replace(/^@nubjs\/extensions@/, '');
 
 // Fetched rather than packed: no package manager runs, and the tarball holds only data.
 const get = async (url) => {
