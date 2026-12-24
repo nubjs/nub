@@ -681,7 +681,7 @@ pub const SHIM_NAMES: [&str; 6] = PM_SHIM_NAMES;
 /// `$XDG_DATA_HOME/nub/shims`, else `%LOCALAPPDATA%\nub\shims` on Windows, else
 /// `~/.local/share/nub/shims` — see [`resolve_shim_dir`] for the one rule.
 pub fn shim_dir() -> Result<PathBuf> {
-    let home = dirs_next::home_dir()
+    let home = crate::home::account_home()
         .context("cannot locate the home directory for the package-manager shims")?;
     Ok(resolve_shim_dir(
         &home,
@@ -730,7 +730,7 @@ pub fn shim_dirs_for_removal(
 
 /// [`shim_dirs_for_removal`] for the PM shims, with the environment read.
 pub fn pm_shim_dirs_for_removal() -> Result<Vec<PathBuf>> {
-    let home = dirs_next::home_dir()
+    let home = crate::home::account_home()
         .context("cannot locate the home directory for the package-manager shims")?;
     Ok(shim_dirs_for_removal(
         &home,
@@ -1292,18 +1292,13 @@ pub fn add_global_bin_path_block(dir: &Path) -> Result<ProfileOutcome> {
     add_path_block_current_shell(&spec.inner, dir)
 }
 
-/// The home whose shell profiles are edited: `$HOME` (`%USERPROFILE%` on
-/// Windows), and nothing else. A process without it (a test runner that
-/// scrubbed its environment, a service) is not standing in anyone's shell, so it
-/// edits no profile. `dirs_next::home_dir` would fall back to the account
-/// database instead, and that is how a test suite run with a scrubbed
-/// environment once appended PATH lines to the real `~/.bashrc` of whoever ran
-/// it.
+/// The home whose shell profiles are edited, which never falls back to the
+/// account: a process with neither variable (a test runner that scrubbed its
+/// environment, a service) is not standing in anyone's shell, so it edits no
+/// profile. A fallback is how a test suite run with a scrubbed environment once
+/// appended PATH lines to the real `~/.bashrc` of whoever ran it.
 pub(crate) fn profile_home() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-    #[cfg(windows)]
-    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()));
-    home.map(PathBuf::from)
+    crate::home::shell_home()
 }
 
 /// Outcome of [`add_path_block`], for the CLI's "what changed" report.
@@ -1936,7 +1931,7 @@ pub fn nub_passthrough_target() -> Option<PathBuf> {
     // copy stops deferring it runs its own stale bytes — the precise failure
     // this passthrough exists to prevent, aimed at the people most likely to be
     // upgrading right now.
-    let home = dirs_next::home_dir();
+    let home = crate::home::account_home();
     let is_a_shim_dir = [
         shim_dir().ok(),
         home.as_ref().map(|h| legacy_shim_dir(h, SHIMS_LEAF)),
@@ -1973,7 +1968,7 @@ fn nub_install_bin_dir() -> Option<PathBuf> {
     let root = std::env::var_os("NUB_INSTALL_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| dirs_next::home_dir().map(|h| h.join(".nub")))?;
+        .or_else(|| crate::home::account_home().map(|h| h.join(".nub")))?;
     Some(root.join("bin"))
 }
 

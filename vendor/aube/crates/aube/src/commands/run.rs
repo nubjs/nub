@@ -1,6 +1,7 @@
 use super::ensure_installed_in;
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::io::IsTerminal;
 use std::path::Path;
 

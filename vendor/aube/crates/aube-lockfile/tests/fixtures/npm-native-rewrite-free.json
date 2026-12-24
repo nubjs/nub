@@ -1,0 +1,50 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "px": "2.0.0",
+        "pz": "1.0.0"
+      }
+    },
+    "node_modules/px": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/px/-/px-2.0.0.tgz",
+      "integrity": "sha512-QvTpmK6XSll5uBETW9wjXiOL32I2LFYppGp8CQ+fVjxKXJMCVSGvS83Sd7u3NlvAz9ZSV3tqxpm4B2yDF43pkw==",
+      "dependencies": {
+        "py": "1.0.0"
+      }
+    },
+    "node_modules/py": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/py/-/py-1.0.0.tgz",
+      "integrity": "sha512-Y2++LycGYMXZI0BfH1zru5e471pka0FT9T63NzaQZRyS3RFw2tz/ujqXFnJx8EB620CbXvMJwHczoNXBXKR2yw=="
+    },
+    "node_modules/pz": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/pz/-/pz-1.0.0.tgz",
+      "integrity": "sha512-hSgIPU99RjpZyRRrafmPgfJ+AK3e1ejK1nhY4m8ezrBJHJyc+qaFiR6+4+UYMhbG/5R996ebfzJKIOXKb3oSaQ==",
+      "dependencies": {
+        "px": "1.0.0"
+      }
+    },
+    "node_modules/pz/node_modules/px": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/px/-/px-1.0.0.tgz",
+      "integrity": "sha512-IZm015XQeQnJLEWiBNDKgv1Jr4fcJomxHjAPuGOenRWgchZWjOniGRAs+3OVsHMUC6mDuK0dRc2DwleETrFZcg==",
+      "dependencies": {
+        "py": "2.0.0"
+      }
+    },
+    "node_modules/pz/node_modules/py": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/py/-/py-2.0.0.tgz",
+      "integrity": "sha512-6xJfJ0cWYgYE80tQXEu5zP/3hfjJFoqfMTFjkUz/duRbKN+H8QISGw8WeyZgoAdKQ8X5zn5zZljid4h9qLDoAw=="
+    }
+  }
+}

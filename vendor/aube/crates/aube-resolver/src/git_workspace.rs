@@ -88,7 +88,7 @@ pub fn refuse_locked_git_workspace_names(
                 let yarn = SectionPrecedence::YarnBerry;
                 declared_dependencies(manifest, &no_ignored, yarn, |_| false)
             })
-            .map(|(name, range, _)| (name, range))
+            .map(|dep| (dep.name, dep.range))
             .collect();
         for dep in dependencies {
             let own = dep.specifier.as_ref();

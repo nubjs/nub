@@ -26,6 +26,8 @@ pub mod version_management;
 pub mod windows_security;
 pub mod workspace;
 
+/// Where a home folder is, one name per question; shared with the vendored engine.
+pub use nub_home as home;
 /// The host guard, re-exported for crates that reach it only through nub-core
 /// (the launcher).
 pub use nub_host_guard as host_guard;

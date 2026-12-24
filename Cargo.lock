@@ -296,7 +296,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "smallvec",
  "sonic-rs",
  "thiserror 2.0.18",
  "tracing",
@@ -310,10 +309,12 @@ dependencies = [
  "aube-codes",
  "aube-settings",
  "aube-util",
+ "indexmap 2.14.0",
  "miette",
  "pathdiff",
  "serde",
  "serde_json",
+ "smallvec",
  "sonic-rs",
  "thiserror 2.0.18",
  "yaml_serde",
@@ -482,9 +483,11 @@ dependencies = [
  "blake3",
  "bytes",
  "foldhash 0.2.0",
+ "icu_normalizer",
  "indexmap 2.14.0",
  "libc",
  "node-semver",
+ "nub-home",
  "nub-host-guard",
  "nub-package-json",
  "reflink-copy",
@@ -2727,7 +2730,6 @@ dependencies = [
  "clx",
  "console",
  "demand",
- "dirs-next",
  "glob-match",
  "hex",
  "jsonc-parser",
@@ -2794,6 +2796,7 @@ dependencies = [
  "libc",
  "liblzma",
  "nub-given-files",
+ "nub-home",
  "nub-host-guard",
  "nub-package-json",
  "num_cpus",
@@ -2833,6 +2836,13 @@ name = "nub-given-files"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "nub-home"
+version = "0.1.0"
+dependencies = [
+ "dirs-next",
 ]
 
 [[package]]

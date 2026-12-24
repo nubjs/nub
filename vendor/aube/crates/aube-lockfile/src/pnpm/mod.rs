@@ -26,6 +26,29 @@ pub use read::{parse, parse_with_options};
 pub(crate) use write::render;
 pub use write::write;
 
+/// Whether the text of a pnpm lockfile has a package that depends on another version of itself,
+/// as `react_ujs@3.3.0` does on `react_ujs@^2.7.1`.
+pub fn has_dependent_on_itself(lockfile: &str) -> bool {
+    let mut package = "";
+    lockfile.lines().any(|line| {
+        let text = line.trim_start_matches(' ');
+        let entry = text.trim_start_matches(['\'', '"']);
+        match line.len() - text.len() {
+            // A key, which older lockfiles begin with a slash: `lib@1.0.0`, `/lib/1.0.0`.
+            2 => {
+                package = entry.trim_start_matches('/');
+                false
+            }
+            6 => {
+                let name = entry.split(['\'', '"', ':']).next().unwrap_or_default();
+                let version = package.strip_prefix(name).filter(|_| !name.is_empty());
+                version.is_some_and(|version| version.starts_with(['@', '/']))
+            }
+            _ => false,
+        }
+    })
+}
+
 /// Benchmark-only shims comparing the byte-cursor subset parser against
 /// the general `yaml_serde` parser on raw `pnpm-lock.yaml` content.
 /// Returns `(packages, snapshots, importers)` counts so the bench's

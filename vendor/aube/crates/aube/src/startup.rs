@@ -1,5 +1,6 @@
 use super::{Cli, Commands, LogLevel, ReporterType};
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::path::PathBuf;
 use tracing_subscriber::prelude::*;
 

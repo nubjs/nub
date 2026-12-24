@@ -3,6 +3,7 @@ mod declared;
 pub mod dep_path_filename;
 mod detect;
 mod drift;
+mod extensions;
 pub mod graph_hash;
 mod io;
 pub mod merge;
@@ -12,6 +13,7 @@ mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
 mod projects;
+mod recorded_projects;
 mod registries;
 mod source;
 pub mod yarn;
@@ -21,7 +23,8 @@ pub use detect::{
     declared_version_for, existing_lockfiles, family as lockfile_family,
     resolve_project_lockfile_kind,
 };
-pub use drift::DriftStatus;
+pub use drift::{DriftStatus, effective_overrides, may_admit};
+pub use extensions::{AppliedExtension, npm_package_extensions_hash};
 pub use io::{
     Error, LockfileKind, ParseOptions, RequiredElsewhere, aube_lock_filename, build_canonical_map,
     detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
@@ -36,27 +39,38 @@ pub use override_blocks::{
     Projects, linked_directories, project_blocks, project_ident, without_peers,
 };
 pub use projects::{ProjectFold, locked_key};
+pub use recorded_projects::{EditedLockfile, project_label};
 pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registry_in_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,
-    names_git_commit, names_git_subpath, parse_git_spec, parse_hosted_git,
-    parse_hosted_git_tarball, resolve_dep_edge, shared_local_dep_path, with_declared_subpath,
+    names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
+    registry_tarball_url_is_not_derivable, resolve_dep_edge, shared_local_dep_path,
+    with_declared_subpath,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
+use aube_util::name_match::NamePatternSet;
 use aube_util::overrides::OverrideMap;
 use aube_util::pkg::PlainRanges;
-use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Most npm packages declare zero or one entry in `os`, `cpu`,
-/// `libc`. Two inline `SmallVec` slots cover empty on construction
-/// (zero heap alloc) and one-entry push (still zero heap) for ~99%
-/// of lockfile entries.
-pub type PlatformList = SmallVec<[String; 2]>;
+/// A package's `os`, `cpu` or `libc`: the string entries a platform check
+/// reads, and the declared value npm's lockfile copies.
+pub type PlatformList = aube_manifest::Platform;
+
+/// What sits at one install path of npm's tree (`npm::tree`): a package, by
+/// its canonical `name@version` key, or a link, by what it points at as
+/// `package-lock.json` records it. That is a directory (`""` for the root)
+/// or, for a link npm makes instead of nesting a package below a copy of
+/// itself, the install path of that copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NpmNode {
+    Package(String),
+    Link(String),
+}
 
 /// Represents a resolved dependency graph from any lockfile format.
 #[derive(Debug, Clone, Default)]
@@ -128,6 +142,23 @@ pub struct LockfileGraph {
     /// (which is *not* drift). Without it, every `--frozen-lockfile`
     /// install on a platform that skipped a fixture would hard-fail.
     pub skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
+    /// What npm's lockfile copies from the `package.json` of each importer, and of a
+    /// member it lists without a link to it, by the project's path: its name, version,
+    /// license, commands, and every declaration it makes. `importers` keeps one row per
+    /// name, the one installed, so a change to a declaration another section replaces
+    /// shows only here, like one to any other field. Only the npm reader fills it.
+    pub recorded_projects: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// npm's tree, by install path (`node_modules/a`,
+    /// `packages/a/node_modules/b/node_modules/c`): which package or link
+    /// each `node_modules` entry holds. `packages` keeps one entry per
+    /// package and `importers` one row per edge, so neither says where a copy
+    /// sits, and Node resolves every import by where things sit. The npm
+    /// reader fills it from the lockfile, and an install that writes one
+    /// from a fresh resolve fills it from the writer's placement
+    /// ([`npm::tree`]); the hoisted linker installs exactly this tree
+    /// ([`npm::install_tree`]), and a filter keeps what it reaches as well
+    /// as what the graph's edges reach. Empty for every other format.
+    pub npm_tree: BTreeMap<String, NpmNode>,
     /// Resolved catalog entries, mirroring pnpm v9's top-level
     /// `catalogs:` block. Outer key is the catalog name (`default` for
     /// the unnamed `catalog:` field in `pnpm-workspace.yaml`); inner key
@@ -136,6 +167,9 @@ pub struct LockfileGraph {
     /// for it. Round-tripped through the lockfile so drift detection
     /// can fire when a catalog spec changes without re-resolving.
     pub catalogs: BTreeMap<String, BTreeMap<String, CatalogEntry>>,
+    /// The header of the `package-lock.json` or `npm-shrinkwrap.json` this was read
+    /// from, or is to be written with.
+    pub npm_header: NpmHeader,
     /// bun's top-level `configVersion` — a second format counter bun
     /// added alongside `lockfileVersion` to track its own config-
     /// schema changes. Only the bun parser/writer ever touches this;
@@ -207,6 +241,21 @@ pub struct LockfileGraph {
     /// their ranges. Bun installs them in production too, whichever section gives them
     /// a version.
     pub required_peers: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// What an npm lockfile says of itself, beside its entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NpmHeader {
+    /// npm keeps the version of the file it finds. From 12 on it raises that to 4 for a
+    /// project with `packageExtensions`.
+    pub lockfile_version: Option<u32>,
+    /// The `name` and `version` above the entries. At version 4 npm leaves them as they
+    /// are, and out of a file it begins.
+    pub name: Option<String>,
+    pub version: Option<String>,
+    /// [`npm_package_extensions_hash`] of the rules the packages were resolved with.
+    /// Without them `None`, like every resolve for another package manager.
+    pub package_extensions_hash: Option<String>,
 }
 
 /// A workspace member with an entry in an npm lockfile, or a place in an installed
@@ -317,6 +366,9 @@ pub struct LockfileSettings {
     /// pnpm's `dedupePeers`: peer suffixes name each peer without its own peers.
     /// pnpm refuses a frozen install when the lockfile and the project disagree.
     pub dedupe_peers: bool,
+    /// pnpm 12's `addMissingPeerTypes`: each package has an optional peer on the types of
+    /// its peers. Compared as `dedupe_peers` is.
+    pub add_missing_peer_types: bool,
     /// pnpm's `peersSuffixMaxLength`: a longer peer suffix is written as a hash.
     /// Compared as `dedupe_peers` is.
     pub peers_suffix_max_length: u64,
@@ -344,6 +396,7 @@ impl Default for LockfileSettings {
             auto_install_peers: true,
             exclude_links_from_lockfile: false,
             dedupe_peers: false,
+            add_missing_peer_types: false,
             peers_suffix_max_length: 1000,
             inject_workspace_packages: false,
             resolution: None,
@@ -512,35 +565,64 @@ pub fn required_peers(
     required
 }
 
+/// One dependency [`declared_dependencies`] installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Declaration<'m> {
+    pub name: &'m String,
+    pub range: &'m String,
+    /// The section that declares it.
+    pub section: DepType,
+    /// The section it is installed as: `section`, but production for npm's
+    /// root link to a workspace member.
+    pub dep_type: DepType,
+}
+
 /// The dependencies `manifest` declares, each name once, from the section
 /// `precedence` installs it from and under the range of its [`range_section`].
 ///
-/// Under npm's precedence a name `is_workspace_member` accepts is the root's
-/// link to that member: Arborist gives the root a `workspace` edge for every
-/// member, and no declaration of the name replaces it, so it is installed in
-/// every mode, `--omit=dev` included. It counts once, as a production
-/// dependency declared in `dependencies`, else `optionalDependencies`, else
+/// npm never reads a `dependencies` entry that `optionalDependencies` also
+/// names ([`npm_reads_dependency`]). Under npm's precedence a name
+/// `is_workspace_member` accepts is the root's link to that member: Arborist
+/// gives the root a `workspace` edge for every member, and no declaration of
+/// the name replaces it, so it is installed in every mode, `--omit=dev`
+/// included. It counts once, as a production dependency, from the section
+/// npm records for it: `optionalDependencies`, else `dependencies`, else
 /// `devDependencies`. Pass `|_| false` for any other importer.
 pub fn declared_dependencies<'m>(
     manifest: &'m aube_manifest::PackageJson,
     ignored_optional_dependencies: &'m BTreeSet<String>,
     precedence: SectionPrecedence,
     is_workspace_member: impl Fn(&str) -> bool + Copy + 'm,
-) -> impl Iterator<Item = (&'m String, &'m String, DepType)> + 'm {
+) -> impl Iterator<Item = Declaration<'m>> + 'm {
     let npm = precedence == SectionPrecedence::Npm;
     let range = move |name: &str, own: &'m String, section: DepType| -> &'m String {
         let section = range_section(manifest, precedence, name, section);
         declarations_in(manifest, section).get(name).unwrap_or(own)
     };
     let member = move |name: &str| npm && is_workspace_member(name);
-    let in_production = move |name: &str| manifest.dependencies.contains_key(name);
+    let in_production = move |name: &str| {
+        if npm {
+            npm_reads_dependency(manifest, name)
+        } else {
+            manifest.dependencies.contains_key(name)
+        }
+    };
     let in_optional = move |name: &str| manifest.optional_dependencies.contains_key(name);
     let in_dev = move |name: &str| npm && manifest.dev_dependencies.contains_key(name);
+    let as_member = move |name: &str, section: DepType| {
+        if member(name) {
+            DepType::Production
+        } else {
+            section
+        }
+    };
     let production = manifest
         .dependencies
         .iter()
         .filter(move |(name, _)| {
-            member(name.as_str()) || (!in_optional(name.as_str()) && !in_dev(name.as_str()))
+            in_production(name.as_str())
+                && (member(name.as_str())
+                    || (!in_optional(name.as_str()) && !in_dev(name.as_str())))
         })
         .map(move |(name, own)| {
             (
@@ -557,20 +639,13 @@ pub fn declared_dependencies<'m>(
                 !in_production(name.as_str()) && !in_optional(name.as_str())
             } else {
                 npm || if in_optional(name.as_str()) {
-                    ignored_optional_dependencies.contains(*name)
+                    ignored_optional_dependencies.matches_name(name)
                 } else {
                     !in_production(name.as_str())
                 }
             }
         })
-        .map(move |(name, own)| {
-            let section = if member(name.as_str()) {
-                DepType::Production
-            } else {
-                DepType::Dev
-            };
-            (name, range(name, own, DepType::Dev), section)
-        });
+        .map(move |(name, own)| (name, range(name, own, DepType::Dev), DepType::Dev));
     let optional = manifest
         .optional_dependencies
         .iter()
@@ -578,18 +653,31 @@ pub fn declared_dependencies<'m>(
             if member(name.as_str()) {
                 !in_production(name.as_str())
             } else {
-                !ignored_optional_dependencies.contains(*name) && !in_dev(name.as_str())
+                !ignored_optional_dependencies.matches_name(name) && !in_dev(name.as_str())
             }
         })
         .map(move |(name, own)| {
-            let section = if member(name.as_str()) {
-                DepType::Production
-            } else {
-                DepType::Optional
-            };
-            (name, range(name, own, DepType::Optional), section)
+            let range = range(name, own, DepType::Optional);
+            (name, range, DepType::Optional)
         });
-    production.chain(dev).chain(optional)
+    production
+        .chain(dev)
+        .chain(optional)
+        .map(move |(name, range, section)| Declaration {
+            name,
+            range,
+            section,
+            dep_type: as_member(name.as_str(), section),
+        })
+}
+
+/// Whether npm reads `manifest`'s `dependencies` entry for `name`. npm's
+/// manifest normalization (`optionalDedupe` in `@npmcli/package-json`)
+/// deletes one that `optionalDependencies` also names before anything reads
+/// the manifest, so nothing installs from it and npm's lockfile never
+/// records it.
+pub(crate) fn npm_reads_dependency(manifest: &aube_manifest::PackageJson, name: &str) -> bool {
+    manifest.dependencies.contains_key(name) && !manifest.optional_dependencies.contains_key(name)
 }
 
 /// Render a `DepType` as the matching `package.json` field name
@@ -740,6 +828,36 @@ pub(crate) fn unsupported_edge(
     }
 }
 
+/// How a package declared `bundledDependencies` beyond the names
+/// [`LockedPackage::bundled_dependencies`] lists. pnpm records the declared
+/// value on the `packages:` entry: `true`, or an empty list (pnpm before
+/// 11.19.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BundledDeclaration {
+    /// The names, or nothing when there are none.
+    #[default]
+    Names,
+    /// `true`: every dependency.
+    All,
+    /// `[]`.
+    Empty,
+}
+
+impl BundledDeclaration {
+    pub fn of(declared: Option<&aube_manifest::BundledDependencies>) -> Self {
+        match declared {
+            Some(
+                aube_manifest::BundledDependencies::All(true)
+                | aube_manifest::BundledDependencies::Every(_),
+            ) => Self::All,
+            Some(aube_manifest::BundledDependencies::List(names)) if names.is_empty() => {
+                Self::Empty
+            }
+            _ => Self::Names,
+        }
+    }
+}
+
 /// A single resolved package in the lockfile.
 ///
 /// The `dependencies` map keys are dep names and values are the dependency's
@@ -774,6 +892,13 @@ pub struct LockedPackage {
     /// hoist one of these to supply it. Empty for a package read back from a
     /// lockfile, which records both kinds alike.
     pub meta_only_peers: BTreeSet<String>,
+    /// The peer sections as the package's own manifest declares them, kept by
+    /// a resolve where its view above differs: a meta-only peer's `*`, or a
+    /// peer a repair added (`packageExtensions`, the compatibility database,
+    /// a `readPackage` hook). npm's lockfile copies the manifest; pnpm's
+    /// records the repaired package. Read through
+    /// [`Self::manifest_peer_dependencies`].
+    pub manifest_peers: Option<Box<ManifestPeers>>,
     /// The dep_path key used in the lockfile. For packages with resolved
     /// peer contexts this includes the suffix, e.g.
     /// `"styled-components@6.1.0(react@18.2.0)"`.
@@ -783,22 +908,24 @@ pub struct LockedPackage {
     /// resolved from an npm registry, where `integrity` is the full
     /// record of where the bits came from.
     pub local_source: Option<LocalSource>,
-    /// `os` / `cpu` / `libc` arrays from the package's manifest. Used
-    /// by the resolver to filter optional deps that can't run on the
-    /// current (or user-overridden) platform. Empty arrays mean no
-    /// constraint.
+    /// `os` / `cpu` / `libc` from the package's manifest. Used by the
+    /// resolver to filter optional deps that can't run on the current
+    /// (or user-overridden) platform. Empty lists mean no constraint.
     pub os: PlatformList,
     pub cpu: PlatformList,
     pub libc: PlatformList,
-    /// Names declared in the package's own `bundledDependencies`. These
-    /// ship inside the parent tarball's `node_modules/`, so the resolver
-    /// neither fetches nor recurses into them, and the linker avoids
-    /// creating sibling symlinks that would shadow the bundled tree.
-    /// An empty Vec means "no bundled deps"; `None` is kept as a
+    /// Names listed in the package's own `bundledDependencies`. The
+    /// tarball should ship these inside its `node_modules/`, so a fresh
+    /// resolve neither fetches nor recurses into them, but it can lack
+    /// them: [`Self::lists_as_bundled`] and [`Self::ships`] tell the two
+    /// apart. An empty Vec means "no bundled deps"; `None` is kept as a
     /// distinct value only inside the resolver and collapsed to empty
     /// here because the lockfile round-trip doesn't need to preserve
     /// the "unset" vs "empty list" distinction.
     pub bundled_dependencies: Vec<String>,
+    /// How the package declared `bundledDependencies`, where
+    /// `bundled_dependencies` cannot say it.
+    pub bundled_dependencies_declared: BundledDeclaration,
     /// Full registry tarball URL for registry-sourced packages. Only
     /// populated when `LockfileSettings::lockfile_include_tarball_url`
     /// is active on this graph; otherwise `None` and the lockfile
@@ -853,21 +980,30 @@ pub struct LockedPackage {
     /// `checksum:` field, which berry tolerates at the default
     /// `checksumBehavior: throw` when the cache is fresh.
     pub yarn_checksum: Option<String>,
+    /// Where Yarn 2 and later found the archive, which their lockfile tells only of a
+    /// package that its registry doesn't keep at the usual address (`__archiveUrl`).
+    /// No install follows it, as nothing beside it says what the archive has to be:
+    /// it is the sign that the registry has to be asked.
+    pub yarn_archive_url: Option<String>,
     /// The third element of a git entry in `bun.lock`, bun's name for its copy of
     /// the repository. For a GitHub archive it is the root folder, which has the
     /// owner's and the repository's present names, however the specifier spells them.
     pub bun_git_tag: Option<String>,
+    /// What this package's tarball ships, as `bun.lock` records it. The writer puts it
+    /// back, and what goes over dependencies by name passes it by ([`Self::ships`]). It
+    /// takes nothing out of an install: a Nub before this field marked other copies of
+    /// such a package too.
+    pub bun_bundled: Vec<BunBundled>,
     /// Set on a package keyed by its source whose own version the lockfile
     /// leaves out. [`Self::version`] is then a stand-in, a reader's or Yarn's:
     /// read it through [`Self::recorded_version`] where the package's own is
     /// meant. An address there has no credentials, since versions are printed
     /// and saved: [`Self::local_source`] has the whole one.
     pub version_unrecorded: bool,
-    /// `engines:` from the package's manifest, round-tripped through
-    /// the lockfile so pnpm-style writers can emit the same flow-form
-    /// `engines: {node: '>=8'}` line pnpm writes. Empty map means
-    /// "no engines declared" — the writer skips the field entirely.
-    pub engines: BTreeMap<String, String>,
+    /// `engines:` from the package's manifest, as declared: npm's lockfile
+    /// copies it verbatim, a legacy array included, and pnpm's writes the
+    /// string ranges of the object form (`engines: {node: '>=8'}`).
+    pub engines: aube_manifest::Engines,
     /// `bin:` map from the package's manifest, normalized to
     /// `name → path`. An empty map means "no bins declared".
     ///
@@ -901,16 +1037,23 @@ pub struct LockedPackage {
     /// that drop a peer-only edge need it to tell a package that declares
     /// no dependencies from one whose declarations were never recorded.
     pub declared_dependencies_known: bool,
-    /// Package's `license` field, collapsed to the simple string
-    /// form. Round-tripped so npm's lockfile keeps its per-entry
-    /// `"license": "MIT"` line; pnpm / yarn / bun don't record
-    /// licenses and leave this `None` on parse.
-    pub license: Option<String>,
-    /// Package's funding URL, extracted from whatever shape the
-    /// manifest's `funding:` field took (string / object / array).
-    /// Round-tripped so npm's lockfile keeps its per-entry
-    /// `"funding": {"url": "…"}` block.
-    pub funding_url: Option<String>,
+    /// The names in [`Self::declared_dependencies`] the package declares
+    /// under `optionalDependencies`. An edge says which section a resolved
+    /// dependency came from; npm needs it too for one no edge reaches, a
+    /// bundled one.
+    pub declared_optional: BTreeSet<String>,
+    /// Package's `license` as npm's lockfile records it (an old
+    /// `{type, url}` object becomes its `type`; a list of licenses is kept
+    /// whole), with [`aube_manifest::License::summary`] for reports. pnpm /
+    /// yarn / bun don't record licenses and leave it unset on parse.
+    pub license: aube_manifest::License,
+    /// Package's `funding:` as npm's lockfile records it (a URL string
+    /// becomes `{url: …}`; an object or an array of sponsors is kept
+    /// whole). Only npm's lockfile carries it.
+    pub funding: aube_manifest::Funding,
+    /// What only npm's lockfile records of the package's manifest
+    /// (`workspaces`, `acceptDependencies`), as declared.
+    pub npm_only: aube_manifest::NpmOnly,
     /// pnpm `snapshots:` `optional: true` flag, marking a package
     /// reachable only through optional edges (typically platform-
     /// specific binaries like `@reflink/reflink-darwin-arm64`). pnpm
@@ -936,25 +1079,77 @@ pub struct LockedPackage {
     /// back on the package-entry meta object, pnpm / yarn / npm
     /// currently ignore them.
     pub extra_meta: BTreeMap<String, serde_json::Value>,
-    /// npm `hasInstallScript: true` — set when the package declares an
-    /// install / preinstall / postinstall script. npm writes it on
-    /// every such entry; round-tripped verbatim so a parse → re-emit
-    /// cycle keeps it. `false` outside the npm parse/write path (other
-    /// formats don't record it).
+    /// The package declares a `preinstall`, `install` or `postinstall`
+    /// script, or its registry says it has one (`hasInstallScript`). npm's
+    /// and bun's lockfiles record it; pnpm's does not.
     pub has_install_script: bool,
+    /// A non-registry package declares a `prepare`-family script, which
+    /// bun's lockfile also records as `hasInstallScript`.
+    pub has_prepare_script: bool,
     /// npm `hasShrinkwrap: true` — set when the package ships its own
     /// `npm-shrinkwrap.json`. Verbatim round-trip; `false` elsewhere.
     pub has_shrinkwrap: bool,
     /// npm `inBundle: true` — set when the package ships inside another
     /// package's tarball. Verbatim round-trip; `false` elsewhere.
     pub in_bundle: bool,
+    /// What this package's tarball ships under `node_modules/` for its
+    /// `bundled_dependencies`, as npm's lockfile records it. The resolver
+    /// never reaches these packages; the installer reads them from the
+    /// tarball and the npm reader from the lockfile, and only npm's writer
+    /// emits them, beneath wherever this package lands. `None` where neither
+    /// has been read. npm records none for a package that it hasn't unpacked
+    /// or whose tarball lacks what the manifest lists.
+    pub bundled_packages: Option<Vec<BundledPackage>>,
     /// npm `deprecated: "<message>"` — the registry's deprecation
     /// message, copied onto the lock so a later install can warn
     /// offline. Verbatim round-trip; `None` elsewhere.
     pub deprecated: Option<String>,
+    /// What the `packageExtensions` of an npm or Bun project added to the package. It is in
+    /// [`Self::declared_dependencies`] and the peers like the rest, as in those lockfiles.
+    pub applied_extension: Option<Box<AppliedExtension>>,
+}
+
+/// A package shipped inside another package's tarball, as npm's lockfile
+/// records it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BundledPackage {
+    /// Where it sits below the bundling package's `node_modules/`:
+    /// `form-data`, or `form-data/node_modules/async` for one nested in
+    /// another.
+    pub path: String,
+    /// npm's entry for it, read from the `package.json` it ships with,
+    /// minus the flags npm derives from the tree (`dev`, `optional`,
+    /// `devOptional`, `peer`, `inBundle`): the writer adds those from where
+    /// the bundling package lands.
+    pub entry: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The entry `bun.lock` has for a package shipped inside another package's tarball.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BunBundled {
+    /// Its name below the package that ships it, after the names of those it is
+    /// nested in.
+    pub path: Vec<String>,
+    /// `name@version`, as [`LockedPackage::spec_key`] spells it.
+    pub package: String,
+    /// The entry as Bun wrote it.
+    pub entry: serde_json::Value,
 }
 
 impl LockedPackage {
+    /// A link to the folder that this package is a copy of, for a dependency called `name`.
+    pub fn linked_as(&self, name: &str) -> LockedPackage {
+        let dir = self.local_source.as_ref().map(LocalSource::path_posix);
+        let local = LocalSource::Link(dir.unwrap_or_default().into());
+        LockedPackage {
+            name: name.to_string(),
+            version: self.version.clone(),
+            dep_path: local.dep_path(name),
+            local_source: Some(local),
+            ..Default::default()
+        }
+    }
+
     /// The entry of a package from `source` for which a lockfile records no version.
     pub fn without_version(name: &str, source: LocalSource) -> Self {
         Self {
@@ -1136,6 +1331,141 @@ impl LockedPackage {
         }
         deps
     }
+
+    /// `peerDependencies` as the package's manifest declares them: the
+    /// record a resolve kept ([`Self::manifest_peers`]), else the section
+    /// less the `*` listed for each of [`Self::meta_only_peers`].
+    pub fn manifest_peer_dependencies(&self) -> impl Iterator<Item = (&String, &String)> {
+        let (peers, meta_only) = match self.manifest_peers.as_deref() {
+            Some(manifest) => (&manifest.peer_dependencies, None),
+            None => (&self.peer_dependencies, Some(&self.meta_only_peers)),
+        };
+        peers
+            .iter()
+            .filter(move |(peer, _)| meta_only.is_none_or(|names| !names.contains(*peer)))
+    }
+
+    /// [`Self::manifest_peer_dependencies`] with a `*` for each peer named only
+    /// in [`Self::manifest_peer_dependencies_meta`].
+    pub fn manifest_peer_dependencies_with_meta_defaults(&self) -> BTreeMap<String, String> {
+        let mut peers: BTreeMap<String, String> = self
+            .manifest_peer_dependencies()
+            .map(|(name, range)| (name.clone(), range.clone()))
+            .collect();
+        for name in self.manifest_peer_dependencies_meta().keys() {
+            peers.entry(name.clone()).or_insert_with(|| "*".to_string());
+        }
+        peers
+    }
+
+    /// Whether the package's manifest declares `name` a dependency, of any
+    /// kind but peer. Without declared ranges (a pnpm lockfile records pins)
+    /// every edge counts.
+    pub fn declares_dependency(&self, name: &str) -> bool {
+        !self.declared_dependencies_known || self.declared_dependencies.contains_key(name)
+    }
+
+    /// Whether the manifest lists `name` as bundled, whether the tarball has it or not
+    /// ([`Self::ships`]). npm never installs anything for such a dependency: it finds
+    /// what the tarball has, or else what is installed for others.
+    pub fn lists_as_bundled(&self, name: &str) -> bool {
+        self.bundled_dependencies.iter().any(|it| it == name)
+    }
+
+    /// The listed names of which the tarball has a copy, so nothing else is installed for
+    /// them. npm marks the copies in its lockfile, since a tarball can lack one. pnpm's has
+    /// the names alone, and each counts.
+    ///
+    /// `bun.lock` has no list, and Bun marks every listed name there, whether the tarball
+    /// has it or not. So nothing is known of one, and [`Self::ships`] says what is marked.
+    pub fn shipped(&self) -> impl Iterator<Item = &String> {
+        let marked = self.bundled_packages.as_ref();
+        let listed = self.bundled_dependencies.iter();
+        listed.filter(move |name| marked.is_none_or(|it| it.iter().any(|it| it.path == **name)))
+    }
+
+    /// Whether the lockfile has `name` as a copy in this package's tarball
+    /// ([`Self::shipped`], or Bun's mark). The copy stays as it was published, so no
+    /// override of the project says anything about it.
+    pub fn ships(&self, name: &str) -> bool {
+        self.shipped().any(|it| it == name) || self.bun_bundles(name)
+    }
+
+    /// The [`Self::bundled_packages`] that are known.
+    pub fn bundled(&self) -> &[BundledPackage] {
+        self.bundled_packages.as_deref().unwrap_or_default()
+    }
+
+    /// Whether `bun.lock` has an entry for a copy of `name` right in this package's
+    /// tarball.
+    pub(crate) fn bun_bundles(&self, name: &str) -> bool {
+        let mut bundled = self.bun_bundled.iter();
+        bundled.any(|it| it.path.len() == 1 && it.path[0] == name)
+    }
+
+    /// Whether a package manager that reads the manifest links `name` from
+    /// this package: a dependency it declares, or a peer it names. The
+    /// resolver links others it never sees: a peer a repair added
+    /// (`debug@2.6.9`'s `supports-color`), and pnpm's `*` for a peer named only
+    /// in `peerDependenciesMeta`.
+    pub fn manifest_links(&self, name: &str) -> bool {
+        self.declares_dependency(name) || self.declares_peer(name)
+    }
+
+    /// The required peers only a repair names (`reactcss`'s `react`): a
+    /// resolve auto-installs each, and a package manager that reads the
+    /// manifest neither installs it nor records an edge to it. So an install
+    /// from a lockfile binds each to the copy the lockfile records, a resolve
+    /// that reuses the entry installs it, and npm's writer places it.
+    pub fn repaired_peers(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.peer_dependencies.iter().filter(|(name, _)| {
+            !self.manifest_links(name)
+                && !self.meta_only_peers.contains(*name)
+                && !self
+                    .peer_dependencies_meta
+                    .get(*name)
+                    .is_some_and(|meta| meta.optional)
+        })
+    }
+
+    /// Whether the package's manifest declares `name` a peer.
+    pub fn declares_peer(&self, name: &str) -> bool {
+        match self.manifest_peers.as_deref() {
+            Some(manifest) => manifest.peer_dependencies.contains_key(name),
+            None => {
+                self.peer_dependencies.contains_key(name) && !self.meta_only_peers.contains(name)
+            }
+        }
+    }
+
+    /// `peerDependenciesMeta` as the package's manifest declares it.
+    pub fn manifest_peer_dependencies_meta(&self) -> &BTreeMap<String, PeerDepMeta> {
+        self.manifest_peers
+            .as_deref()
+            .map_or(&self.peer_dependencies_meta, |manifest| {
+                &manifest.peer_dependencies_meta
+            })
+    }
+}
+
+/// [`LockedPackage::manifest_peers`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestPeers {
+    pub peer_dependencies: BTreeMap<String, String>,
+    pub peer_dependencies_meta: BTreeMap<String, PeerDepMeta>,
+}
+
+impl ManifestPeers {
+    /// The record to keep for a package whose resolved peer sections are
+    /// `peers` and `meta`: `None` when the manifest's are the same.
+    pub fn unless_same(
+        self,
+        peers: &BTreeMap<String, String>,
+        meta: &BTreeMap<String, PeerDepMeta>,
+    ) -> Option<Box<Self>> {
+        (self.peer_dependencies != *peers || self.peer_dependencies_meta != *meta)
+            .then(|| Box::new(self))
+    }
 }
 
 #[cfg(test)]
@@ -1153,32 +1483,41 @@ mod locked_package_tests {
             peer_dependencies: BTreeMap::new(),
             peer_dependencies_meta: BTreeMap::new(),
             meta_only_peers: BTreeSet::new(),
+            manifest_peers: None,
             dep_path: "pkg@1.0.0".to_string(),
             local_source: None,
             os: PlatformList::default(),
             cpu: PlatformList::default(),
             libc: PlatformList::default(),
             bundled_dependencies: Vec::new(),
+            bundled_dependencies_declared: BundledDeclaration::Names,
             tarball_url: None,
             registry_git_hosted: false,
             force_tarball_url: false,
             alias_of: None,
             yarn_checksum: None,
+            yarn_archive_url: None,
             bun_git_tag: None,
+            bun_bundled: Vec::new(),
             version_unrecorded: false,
-            engines: BTreeMap::new(),
+            engines: Default::default(),
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
             declared_dependencies_known: false,
-            license: None,
-            funding_url: None,
+            declared_optional: BTreeSet::new(),
+            license: Default::default(),
+            npm_only: Default::default(),
+            funding: Default::default(),
             optional: false,
             transitive_peer_dependencies: Vec::new(),
             extra_meta: BTreeMap::new(),
             has_install_script: false,
+            has_prepare_script: false,
             has_shrinkwrap: false,
             in_bundle: false,
+            bundled_packages: None,
             deprecated: None,
+            applied_extension: None,
         }
     }
 
@@ -2049,16 +2388,59 @@ impl LockfileGraph {
         self.filter_deps(|_| true)
     }
 
+    /// The keys of the packages in [`Self::reached`].
+    pub fn reached_keys(&self) -> std::collections::HashSet<String> {
+        self.reached_by_rows(&self.importers)
+    }
+
     /// Drop every package no importer reaches, in place.
     pub fn retain_reached(&mut self) {
-        let reached = self.transitive_closure(
-            self.importers
+        let reached = self.reached_keys();
+        self.packages
+            .retain(|dep_path, _| reached.contains(dep_path));
+    }
+
+    /// The packages the importers reach through npm's tree alone, as Node
+    /// follows each edge from where its consumer sits. The graph keeps one
+    /// copy's edges per version, so another copy can reach a version no edge
+    /// of the graph reaches.
+    pub fn only_reached_through_npm_tree(&self) -> BTreeSet<String> {
+        if self.npm_tree.is_empty() {
+            return BTreeSet::new();
+        }
+        let direct = self.importers.values().flatten();
+        let by_edges = self.transitive_closure(direct.map(|dep| dep.dep_path.as_str()));
+        // The walk through the tree is worth making only when a package is left.
+        if self.packages.keys().all(|key| by_edges.contains(key)) {
+            return BTreeSet::new();
+        }
+        npm::reached(&self.importers, &self.packages, &self.npm_tree)
+            .into_iter()
+            .flatten()
+            .filter(|key| !by_edges.contains(key))
+            .collect()
+    }
+
+    /// Every package the `importers` rows reach: by the graph's edges, and
+    /// for a graph that records npm's tree, through that tree as Node
+    /// follows each edge from where its consumer sits. npm can install one
+    /// version at several places, each copy resolving its dependencies from
+    /// where it sits, and the graph keeps one copy's edges; the hoisted
+    /// linker installs npm's tree, the isolated one the graph's edges.
+    fn reached_by_rows(
+        &self,
+        importers: &BTreeMap<String, Vec<DirectDep>>,
+    ) -> std::collections::HashSet<String> {
+        let mut reached = self.transitive_closure(
+            importers
                 .values()
                 .flatten()
                 .map(|dep| dep.dep_path.as_str()),
         );
-        self.packages
-            .retain(|dep_path, _| reached.contains(dep_path));
+        if let Some(through_tree) = npm::reached(importers, &self.packages, &self.npm_tree) {
+            reached.extend(through_tree);
+        }
+        reached
     }
 
     /// Produce a new `LockfileGraph` containing only the direct deps that match
@@ -2116,12 +2498,7 @@ impl LockfileGraph {
             })
             .collect();
 
-        // BFS from every retained root across every importer.
-        let reachable = self.transitive_closure(
-            importers
-                .values()
-                .flat_map(|deps| deps.iter().map(|d| d.dep_path.as_str())),
-        );
+        let reachable = self.reached_by_rows(&importers);
         let packages = self.packages_restricted_to(&reachable);
 
         LockfileGraph {
@@ -2148,6 +2525,9 @@ impl LockfileGraph {
             // per-package publish timestamps carry through unchanged.
             times: self.times.clone(),
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
+            recorded_projects: self.recorded_projects.clone(),
+            npm_tree: self.npm_tree.clone(),
+            npm_header: self.npm_header.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             bun_lockfile_version: self.bun_lockfile_version,
@@ -2243,6 +2623,13 @@ impl LockfileGraph {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: self.times.clone(),
             skipped_optional_dependencies,
+            // The deployed project's manifest is rewritten, and its rows are
+            // filtered, so what is recorded of the source importer describes neither.
+            recorded_projects: BTreeMap::new(),
+            // The deployed project is linked on its own, so the workspace's
+            // tree does not describe it.
+            npm_tree: BTreeMap::new(),
+            npm_header: self.npm_header.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             bun_lockfile_version: self.bun_lockfile_version,
@@ -2308,6 +2695,7 @@ impl LockfileGraph {
         rename(&mut self.skipped_optional_dependencies, from, to);
         rename(&mut self.workspace_extra_fields, from, to);
         rename(&mut self.required_peers, from, to);
+        rename(&mut self.recorded_projects, from, to);
         rename(&mut self.importers, from, to)
     }
 
@@ -2382,44 +2770,89 @@ impl LockfileGraph {
         }
     }
 
-    /// The keys of the copies that projects of the workspace have of one another.
-    pub(crate) fn project_copies(&self) -> impl Iterator<Item = &String> {
-        self.packages.iter().filter_map(|(key, pkg)| {
-            let Some(LocalSource::Directory(dir)) = &pkg.local_source else {
-                return None;
-            };
-            self.project_at(&dir.to_string_lossy()).map(|_| key)
-        })
+    /// Link each workspace project that something here depends on a copy of, for a package
+    /// manager without such copies. A dependency that names the folder itself keeps it.
+    pub fn link_project_copies(&mut self) {
+        let is_copy = |pkg: &LockedPackage| match &pkg.local_source {
+            Some(source @ LocalSource::Directory(_)) => {
+                self.project_at(&source.path_posix()).is_some()
+            }
+            _ => false,
+        };
+        let mut links = BTreeMap::new();
+        let mut link = |name: &str, key: &str| {
+            let copy = self.packages.get(key).filter(|pkg| is_copy(pkg))?;
+            let link = copy.linked_as(name);
+            let key = link.dep_path.clone();
+            links.insert(key.clone(), link);
+            Some(key)
+        };
+        let mut linked = self.clone();
+        for dep in linked.importers.values_mut().flatten() {
+            let specifier = dep.specifier.as_deref().unwrap_or_default();
+            if !specifier.starts_with("file:")
+                && let Some(key) = link(&dep.name, &dep.dep_path)
+            {
+                dep.dep_path = key;
+            }
+        }
+        for pkg in linked.packages.values_mut() {
+            for edges in [&mut pkg.dependencies, &mut pkg.optional_dependencies] {
+                for (name, value) in edges {
+                    let target = self.edge_target(name, value);
+                    if let Some(key) = target.and_then(|key| link(name, &key)) {
+                        *value = key[name.len() + 1..].to_string();
+                    }
+                }
+            }
+        }
+        if !links.is_empty() {
+            linked.packages.extend(links);
+            linked.retain_reached();
+            *self = linked;
+        }
     }
 
     /// Overlay per-package metadata fields from `prior` onto `self`
-    /// for every `(name, version)` that survives in both graphs.
-    /// Carries forward only fields the abbreviated packument (npm
-    /// corgi) doesn't ship — `license`, `funding_url`, and the
-    /// bun-format `configVersion` — so a fresh re-resolve against
-    /// the same spec set doesn't lose them.
+    /// for every package that survives in both graphs.
+    /// Carries forward fields a fresh resolve may not have — `license`,
+    /// `funding` and the `NpmOnly` fields, which the abbreviated packument
+    /// (npm corgi) doesn't ship, and the bun-format `configVersion` — so a
+    /// re-resolve against the same spec set doesn't lose them.
     ///
     /// Keyed by canonical `name@version`, so a peer-context rewrite
-    /// between the old and new graph still lines up. `self`'s own
-    /// values win when set (fresh registry data is authoritative);
-    /// `prior`'s fill in only the `None` / empty slots. Safe to call
-    /// on any pair of graphs — parsing the old lockfile is the
-    /// caller's concern.
+    /// between the old and new graph still lines up. Another package
+    /// under that key ([`LockedPackage::is_same_package`]) gets nothing.
+    /// `self`'s own values win when set (fresh registry data is
+    /// authoritative); `prior`'s fill in only the `None` / empty slots.
+    /// Safe to call on any pair of graphs — parsing the old lockfile is
+    /// the caller's concern.
     pub fn overlay_metadata_from(&mut self, prior: &LockfileGraph) {
         // Build a canonical `name@version → prior pkg` lookup once so
         // repeated peer-context variants in `self.packages` all hit
         // the same prior entry.
         let prior_index = build_canonical_map(prior);
         for pkg in self.packages.values_mut() {
-            let key = pkg.source_key();
-            let Some(prior_pkg) = prior_index.get(&key) else {
+            // `bun.lock` has no version for a local package. An archive has a hash, which says
+            // whether it's still the same. A folder has none, and can have changed.
+            let archive = || {
+                let key = npm::canonical_key_from_dep_path(&pkg.dep_path);
+                let prior = prior.packages.get(&key);
+                prior.filter(|prior| prior.integrity.is_some() && pkg.integrity.is_some())
+            };
+            let prior_pkg = prior_index.get(&pkg.source_key()).copied();
+            let prior_pkg = prior_pkg.or_else(archive);
+            let Some(prior_pkg) = prior_pkg.filter(|prior| pkg.is_same_package(prior)) else {
                 continue;
             };
-            if pkg.license.is_none() && prior_pkg.license.is_some() {
+            if pkg.license.is_unset() && !prior_pkg.license.is_unset() {
                 pkg.license = prior_pkg.license.clone();
             }
-            if pkg.funding_url.is_none() && prior_pkg.funding_url.is_some() {
-                pkg.funding_url = prior_pkg.funding_url.clone();
+            if pkg.funding.is_unset() && !prior_pkg.funding.is_unset() {
+                pkg.funding = prior_pkg.funding.clone();
+            }
+            if pkg.npm_only.is_unset() && !prior_pkg.npm_only.is_unset() {
+                pkg.npm_only = prior_pkg.npm_only.clone();
             }
             // Per-entry extras (`deprecated`, `optionalPeers`,
             // format-specific fields bun/npm/yarn wrote into the
@@ -2440,16 +2873,39 @@ impl LockfileGraph {
             if !pkg.has_shrinkwrap && prior_pkg.has_shrinkwrap {
                 pkg.has_shrinkwrap = true;
             }
-            if !pkg.in_bundle && prior_pkg.in_bundle {
-                pkg.in_bundle = true;
-            }
             if pkg.deprecated.is_none() && prior_pkg.deprecated.is_some() {
                 pkg.deprecated = prior_pkg.deprecated.clone();
             }
-            if pkg.bundled_dependencies.is_empty() && !prior_pkg.bundled_dependencies.is_empty() {
+            if pkg.bundled_dependencies.is_empty()
+                && pkg.bundled_dependencies_declared == BundledDeclaration::Names
+            {
                 pkg.bundled_dependencies = prior_pkg.bundled_dependencies.clone();
+                pkg.bundled_dependencies_declared = prior_pkg.bundled_dependencies_declared;
+            }
+            // What a tarball ships is known for that very tarball. A copy
+            // from one has no hash of its own, so a package that a fresh
+            // resolve places doesn't become it.
+            if pkg.integrity == prior_pkg.integrity {
+                pkg.in_bundle |= prior_pkg.in_bundle;
+                if pkg.bundled().is_empty() {
+                    pkg.bundled_packages = prior_pkg.bundled_packages.clone();
+                }
+                if pkg.bun_bundled.is_empty() {
+                    pkg.bun_bundled = prior_pkg.bun_bundled.clone();
+                }
             }
         }
+        let NpmHeader {
+            lockfile_version,
+            name,
+            version,
+            // Goes with the packages, which are `self`'s.
+            package_extensions_hash: _,
+        } = &prior.npm_header;
+        let header = &mut self.npm_header;
+        header.lockfile_version = header.lockfile_version.or(*lockfile_version);
+        header.name = header.name.take().or_else(|| name.clone());
+        header.version = header.version.take().or_else(|| version.clone());
         self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
         self.bun_lockfile_version = self.bun_lockfile_version.or(prior.bun_lockfile_version);
         self.registries_in_keys |= prior.registries_in_keys;
@@ -2757,7 +3213,7 @@ mod section_precedence_tests {
         precedence: SectionPrecedence,
         ignored: &[&str],
         members: &'static [&'static str],
-    ) -> Vec<(String, DepType)> {
+    ) -> Vec<(String, String, DepType)> {
         let manifest: aube_manifest::PackageJson = serde_json::from_str(
             r#"{
                 "dependencies": {"a": "1", "b": "1", "c": "1", "d": "1"},
@@ -2770,7 +3226,7 @@ mod section_precedence_tests {
         let mut picked: Vec<_> = declared_dependencies(&manifest, &ignored, precedence, |name| {
             members.contains(&name)
         })
-        .map(|(name, _, section)| (name.clone(), section))
+        .map(|dep| (dep.name.clone(), dep.range.clone(), dep.dep_type))
         .collect();
         picked.sort();
         picked
@@ -2792,7 +3248,7 @@ mod section_precedence_tests {
         let rows = |precedence| {
             let mut rows: Vec<String> =
                 declared_dependencies(&manifest, &BTreeSet::new(), precedence, |_| false)
-                    .map(|(name, range, section)| format!("{name} {range} {section:?}"))
+                    .map(|dep| format!("{} {} {:?}", dep.name, dep.range, dep.dep_type))
                     .collect();
             rows.sort();
             rows
@@ -2854,29 +3310,29 @@ mod section_precedence_tests {
     #[test]
     fn each_name_counts_once_from_its_package_manager_s_section() {
         use DepType::{Dev, Optional, Production};
-        let expect = |rows: &[(&str, DepType)]| -> Vec<(String, DepType)> {
+        let expect = |rows: &[(&str, &str, DepType)]| -> Vec<(String, String, DepType)> {
             rows.iter()
-                .map(|(name, t)| (name.to_string(), *t))
+                .map(|(name, range, t)| (name.to_string(), range.to_string(), *t))
                 .collect()
         };
         assert_eq!(
             picked(SectionPrecedence::Pnpm, &[], &[]),
             expect(&[
-                ("a", Production),
-                ("b", Optional),
-                ("c", Optional),
-                ("d", Production),
-                ("e", Optional),
+                ("a", "1", Production),
+                ("b", "3", Optional),
+                ("c", "3", Optional),
+                ("d", "1", Production),
+                ("e", "3", Optional),
             ])
         );
         assert_eq!(
             picked(SectionPrecedence::Npm, &[], &[]),
             expect(&[
-                ("a", Dev),
-                ("b", Optional),
-                ("c", Dev),
-                ("d", Production),
-                ("e", Dev),
+                ("a", "2", Dev),
+                ("b", "3", Optional),
+                ("c", "2", Dev),
+                ("d", "1", Production),
+                ("e", "2", Dev),
             ])
         );
         // pnpm removes an ignored optional dependency from every section but
@@ -2884,26 +3340,28 @@ mod section_precedence_tests {
         assert_eq!(
             picked(SectionPrecedence::Pnpm, &["b", "e"], &[]),
             expect(&[
-                ("a", Production),
-                ("c", Optional),
-                ("d", Production),
-                ("e", Dev)
+                ("a", "1", Production),
+                ("c", "3", Optional),
+                ("d", "1", Production),
+                ("e", "2", Dev)
             ])
         );
-        // npm's root links a member under its name whatever declares it.
+        // npm's root links a member under its name whatever declares it, and
+        // records the declaration it reads: never a `dependencies` entry that
+        // `optionalDependencies` also names.
         assert_eq!(
-            picked(SectionPrecedence::Npm, &[], &["a", "e"]),
+            picked(SectionPrecedence::Npm, &[], &["a", "b", "e"]),
             expect(&[
-                ("a", Production),
-                ("b", Optional),
-                ("c", Dev),
-                ("d", Production),
-                ("e", Production),
+                ("a", "1", Production),
+                ("b", "3", Production),
+                ("c", "2", Dev),
+                ("d", "1", Production),
+                ("e", "3", Production),
             ])
         );
         // pnpm links a member by `workspace:` only.
         assert_eq!(
-            picked(SectionPrecedence::Pnpm, &[], &["a", "e"]),
+            picked(SectionPrecedence::Pnpm, &[], &["a", "b", "e"]),
             picked(SectionPrecedence::Pnpm, &[], &[])
         );
     }

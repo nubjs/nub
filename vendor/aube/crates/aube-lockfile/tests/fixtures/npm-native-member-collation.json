@@ -1,0 +1,239 @@
+{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root",
+      "version": "1.0.0",
+      "workspaces": [
+        "packages/*"
+      ]
+    },
+    "node_modules/m1": {
+      "resolved": "packages/café",
+      "link": true
+    },
+    "node_modules/m10": {
+      "resolved": "packages/a-b",
+      "link": true
+    },
+    "node_modules/m11": {
+      "resolved": "packages/a_b",
+      "link": true
+    },
+    "node_modules/m12": {
+      "resolved": "packages/a.b",
+      "link": true
+    },
+    "node_modules/m13": {
+      "resolved": "packages/a1",
+      "link": true
+    },
+    "node_modules/m14": {
+      "resolved": "packages/A2",
+      "link": true
+    },
+    "node_modules/m15": {
+      "resolved": "packages/æble",
+      "link": true
+    },
+    "node_modules/m16": {
+      "resolved": "packages/øl",
+      "link": true
+    },
+    "node_modules/m17": {
+      "resolved": "packages/αλφα",
+      "link": true
+    },
+    "node_modules/m18": {
+      "resolved": "packages/Ωμέγα",
+      "link": true
+    },
+    "node_modules/m19": {
+      "resolved": "packages/привет",
+      "link": true
+    },
+    "node_modules/m2": {
+      "resolved": "packages/cafe",
+      "link": true
+    },
+    "node_modules/m20": {
+      "resolved": "packages/Ёлка",
+      "link": true
+    },
+    "node_modules/m21": {
+      "resolved": "packages/яблоко",
+      "link": true
+    },
+    "node_modules/m22": {
+      "resolved": "packages/日本",
+      "link": true
+    },
+    "node_modules/m23": {
+      "resolved": "packages/中文",
+      "link": true
+    },
+    "node_modules/m24": {
+      "resolved": "packages/한국어",
+      "link": true
+    },
+    "node_modules/m25": {
+      "resolved": "packages/ひらがな",
+      "link": true
+    },
+    "node_modules/m26": {
+      "resolved": "packages/カタカナ",
+      "link": true
+    },
+    "node_modules/m27": {
+      "resolved": "packages/Ärger",
+      "link": true
+    },
+    "node_modules/m28": {
+      "resolved": "packages/zz",
+      "link": true
+    },
+    "node_modules/m3": {
+      "resolved": "packages/Zoë",
+      "link": true
+    },
+    "node_modules/m4": {
+      "resolved": "packages/zoe",
+      "link": true
+    },
+    "node_modules/m5": {
+      "resolved": "packages/über",
+      "link": true
+    },
+    "node_modules/m6": {
+      "resolved": "packages/Uber",
+      "link": true
+    },
+    "node_modules/m7": {
+      "resolved": "packages/ñandú",
+      "link": true
+    },
+    "node_modules/m8": {
+      "resolved": "packages/straße",
+      "link": true
+    },
+    "node_modules/m9": {
+      "resolved": "packages/a b",
+      "link": true
+    },
+    "packages/a b": {
+      "name": "m9",
+      "version": "1.0.0"
+    },
+    "packages/a_b": {
+      "name": "m11",
+      "version": "1.0.0"
+    },
+    "packages/a-b": {
+      "name": "m10",
+      "version": "1.0.0"
+    },
+    "packages/a.b": {
+      "name": "m12",
+      "version": "1.0.0"
+    },
+    "packages/a1": {
+      "name": "m13",
+      "version": "1.0.0"
+    },
+    "packages/A2": {
+      "name": "m14",
+      "version": "1.0.0"
+    },
+    "packages/æble": {
+      "name": "m15",
+      "version": "1.0.0"
+    },
+    "packages/Ärger": {
+      "name": "m27",
+      "version": "1.0.0"
+    },
+    "packages/cafe": {
+      "name": "m2",
+      "version": "1.0.0"
+    },
+    "packages/café": {
+      "name": "m1",
+      "version": "1.0.0"
+    },
+    "packages/ñandú": {
+      "name": "m7",
+      "version": "1.0.0"
+    },
+    "packages/øl": {
+      "name": "m16",
+      "version": "1.0.0"
+    },
+    "packages/straße": {
+      "name": "m8",
+      "version": "1.0.0"
+    },
+    "packages/Uber": {
+      "name": "m6",
+      "version": "1.0.0"
+    },
+    "packages/über": {
+      "name": "m5",
+      "version": "1.0.0"
+    },
+    "packages/zoe": {
+      "name": "m4",
+      "version": "1.0.0"
+    },
+    "packages/Zoë": {
+      "name": "m3",
+      "version": "1.0.0"
+    },
+    "packages/zz": {
+      "name": "m28",
+      "version": "1.0.0"
+    },
+    "packages/αλφα": {
+      "name": "m17",
+      "version": "1.0.0"
+    },
+    "packages/Ωμέγα": {
+      "name": "m18",
+      "version": "1.0.0"
+    },
+    "packages/Ёлка": {
+      "name": "m20",
+      "version": "1.0.0"
+    },
+    "packages/привет": {
+      "name": "m19",
+      "version": "1.0.0"
+    },
+    "packages/яблоко": {
+      "name": "m21",
+      "version": "1.0.0"
+    },
+    "packages/한국어": {
+      "name": "m24",
+      "version": "1.0.0"
+    },
+    "packages/カタカナ": {
+      "name": "m26",
+      "version": "1.0.0"
+    },
+    "packages/ひらがな": {
+      "name": "m25",
+      "version": "1.0.0"
+    },
+    "packages/中文": {
+      "name": "m23",
+      "version": "1.0.0"
+    },
+    "packages/日本": {
+      "name": "m22",
+      "version": "1.0.0"
+    }
+  }
+}

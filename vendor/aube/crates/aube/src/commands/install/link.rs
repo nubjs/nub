@@ -4,8 +4,9 @@ use super::sweep::invalidate_changed_aube_entries;
 use super::{InstallPhaseTimings, lifecycle::resolve_link_strategy};
 use super::{delta, gvs};
 use crate::commands::inject;
+use crate::diagnostic::IntoDiagnostic;
 use crate::state;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 
 /// Resolve the layout mode. CLI override wins, then `.npmrc` /
@@ -580,34 +581,21 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             .wrap_err("failed to record hoisted package placements")?;
     }
 
-    // Apply `dependenciesMeta.<name>.injected` overrides. Only runs in
-    // workspace + isolated mode: hoisted layouts don't have a
-    // `.aube/<dep_path>/` virtual store for `apply_injected` to
-    // sibling-link against, and hoisted resolution already walks the
-    // consumer's root-level tree so the peer-context guarantee
-    // injection is meant to give is already in place. Timed
-    // separately so the `phase:link` metric isn't polluted with copy
-    // work. Skipped under `virtualStoreOnly` — the workspace member
-    // trees that `apply_injected` writes into don't exist.
+    // Give the copies that projects have of one another the projects' own files.
     let mut injected_copies = inject::Copies::new();
-    if has_workspace
-        && matches!(node_linker, aube_linker::NodeLinker::Isolated)
-        && !virtual_store_only
-    {
+    if has_workspace && !virtual_store_only {
         let inject_start = std::time::Instant::now();
-        injected_copies = inject::apply_injected(
-            cwd,
-            modules_dir_name,
+        let copies = inject::ProjectCopies {
+            root_dir: cwd,
+            graph: graph_for_link,
             aube_dir,
             virtual_store_dir_max_length,
-            graph_for_link,
-            manifests,
-            ws_dirs,
-            None,
-        )?;
+            placements: stats.hoisted_placements.as_ref(),
+        };
+        injected_copies = copies.fill()?;
         if !injected_copies.is_empty() {
             tracing::debug!(
-                "phase:inject {:.1?} ({} workspace deps injected)",
+                "phase:inject {:.1?} ({} copies of workspace projects)",
                 inject_start.elapsed(),
                 injected_copies.len()
             );

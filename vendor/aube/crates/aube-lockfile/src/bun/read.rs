@@ -1,3 +1,4 @@
+use super::bundle;
 use super::jsonc::strip_jsonc;
 use super::projects;
 use super::raw::{BunEntry, RawBunLockfile, RawBunOverride, RawBunWorkspace};
@@ -31,6 +32,20 @@ pub fn written_since_1_4(path: &Path) -> bool {
         let grouped = |row: &RawBunOverride| matches!(row, RawBunOverride::Group(_));
         header.lockfile_version > 1 || header.overrides.values().any(grouped)
     })
+}
+
+/// Whether the lockfile at `path` says what the project's `packageExtensions` did, which
+/// Bun 1.4.4 began.
+pub fn records_extensions(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        package_extensions: Option<serde::de::IgnoredAny>,
+    }
+    let header = crate::read_lockfile(path).ok();
+    let header =
+        header.and_then(|content| serde_json::from_str::<Header>(&strip_jsonc(&content)).ok());
+    header.is_some_and(|header| header.package_extensions.is_some())
 }
 
 /// What the entries of the project at `path` are listed under.
@@ -201,6 +216,7 @@ fn build_graph(
         let entry = BunEntry::from_array(key, value).map_err(|e| Error::parse(path, e))?;
         entries.insert(key.clone(), entry);
     }
+    let mut bundles = bundle::take(&raw.packages, &mut entries);
     // The path of each project but the root, by what its entries are listed under.
     let workspace_scopes: BTreeMap<String, &str> = raw
         .workspaces
@@ -399,6 +415,9 @@ fn build_graph(
         // so the writer can echo the original representation back.
         let bin_map = bin_value_to_map(&name, &entry.meta.bin);
         let mut extra_meta = entry.meta.extra.clone();
+        let has_install_script = extra_meta
+            .remove("hasInstallScript")
+            .is_some_and(|v| v == serde_json::Value::Bool(true));
         if !matches!(&entry.meta.bin, serde_json::Value::Null) {
             extra_meta.insert("bin".to_string(), entry.meta.bin.clone());
         }
@@ -427,6 +446,12 @@ fn build_graph(
             .map(|n| (n.clone(), PeerDepMeta { optional: true }))
             .collect();
 
+        // Bun extends no package but a registry's.
+        let label = format!("{}@{version}", alias_of.as_deref().unwrap_or(&name));
+        let applied_extension = raw.package_extensions.get(label);
+        let applied_extension = applied_extension
+            .filter(|_| local_source.is_none())
+            .and_then(crate::AppliedExtension::from_bun);
         let version_unrecorded = local_source.is_some();
         packages.insert(
             dep_path.clone(),
@@ -450,12 +475,16 @@ fn build_graph(
                 // registry on the next resolve. Empty/default → None.
                 tarball_url: entry.registry_url.clone(),
                 bun_git_tag: entry.git_tag.clone(),
+                bun_bundled: bundles.remove(key).unwrap_or_default(),
                 // `version` is the ident's tail then (`github:owner/repo#<commit>`).
                 version_unrecorded,
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
+                declared_optional: entry.meta.optional_dependencies.keys().cloned().collect(),
                 bin: bin_map,
                 extra_meta,
+                has_install_script,
+                applied_extension: applied_extension.map(Box::new),
                 ..Default::default()
             },
         );

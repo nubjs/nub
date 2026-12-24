@@ -10,8 +10,6 @@
 //! deterministic — two `#[test]`s in this binary could run in parallel and
 //! race the shared context.
 
-use std::collections::BTreeMap;
-
 use aube_manifest::PackageJson;
 use aube_util::overrides::OverrideMap;
 use aube_util::update_engine_context;
@@ -64,7 +62,7 @@ fn embedder_overrides_and_trusted_deps_gates_route_through_engine_context() {
     );
 
     // --- embedder_package_extensions: a scoped map replaces the walk verbatim ---
-    let scoped_pe: BTreeMap<String, serde_json::Value> = [(
+    let scoped_pe: serde_json::Map<String, serde_json::Value> = [(
         "only-ext@*".to_string(),
         serde_json::json!({ "dependencies": { "dep": "1.0.0" } }),
     )]

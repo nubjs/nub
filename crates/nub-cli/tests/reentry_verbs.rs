@@ -65,3 +65,16 @@ fn a_reentry_verb_is_honored_under_every_argv0() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Without an answer the key has no number, and a job that restores an earlier Nub's
+/// builds makes them again every time, with nothing to say why.
+#[test]
+fn setup_node_asks_nub_for_the_number_in_its_cache_key() {
+    let out = scratch::nub().arg("__cache-revision").output().unwrap();
+    let revision = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && revision.trim().parse::<u32>().is_ok(),
+        "{out:?}"
+    );
+    assert!(include_str!("../../../setup-node/action.yml").contains("$(nub __cache-revision "));
+}

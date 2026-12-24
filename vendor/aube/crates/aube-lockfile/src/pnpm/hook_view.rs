@@ -119,6 +119,7 @@ pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSetting
         Value::Number(settings.peers_suffix_max_length.into()),
     );
     for (name, set) in [
+        ("addMissingPeerTypes", settings.add_missing_peer_types),
         ("dedupePeers", settings.dedupe_peers),
         (
             "injectWorkspacePackages",
@@ -352,7 +353,7 @@ mod tests {
             ..Default::default()
         };
         pkg.dependencies.insert("tslib".into(), "2.6.2".into());
-        pkg.engines.insert("node".into(), ">=12".into());
+        pkg.engines.insert("node", ">=12");
         graph.packages.insert("is-obj@3.0.0".into(), pkg);
         graph.packages.insert(
             "tslib@2.6.2".into(),

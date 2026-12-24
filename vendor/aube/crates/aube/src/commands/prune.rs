@@ -16,9 +16,10 @@
 //! `LockfileGraph` given a predicate. We then walk `node_modules/` and delete
 //! anything outside that set.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockedPackage;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 

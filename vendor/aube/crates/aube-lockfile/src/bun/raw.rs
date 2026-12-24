@@ -33,6 +33,10 @@ pub(super) struct RawBunLockfile {
     /// bun 1.2+ named catalogs (`catalogs: { evens: { foo: "^2" } }`).
     #[serde(default)]
     pub(super) catalogs: BTreeMap<String, BTreeMap<String, String>>,
+    /// What the project's `packageExtensions` did, by `name@version`, from Bun 1.4.4 on. See
+    /// [`crate::AppliedExtension`].
+    #[serde(default, rename = "packageExtensions")]
+    pub(super) package_extensions: serde_json::Value,
     /// Unknown top-level fields preserved verbatim so a future bun
     /// bump (or anything hand-authored we don't model) round-trips
     /// without getting silently stripped.
@@ -289,7 +293,9 @@ pub(super) struct RawBunMeta {
     #[serde(default, deserialize_with = "aube_util::string_or_seq")]
     pub(super) libc: Vec<String>,
     /// Unknown per-entry meta fields preserved for round-trip
-    /// (`deprecated`, `hasInstallScript`, anything new bun adds).
+    /// (`deprecated`, anything new bun adds). The reader takes out
+    /// `hasInstallScript`, onto its typed field, and `bundled`
+    /// ([`super::bundle`]).
     #[serde(flatten)]
     pub(super) extra: BTreeMap<String, serde_json::Value>,
 }

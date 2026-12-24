@@ -83,18 +83,36 @@ impl Linker {
         if matches!(self.node_linker, NodeLinker::Hoisted) {
             let mut stats = LinkStats::default();
             let mut placements = HoistedPlacements::default();
-            hoisted::link_hoisted_importer(
-                self,
-                hoisted::HoistedImporterDirs {
-                    root: &project_dir,
-                    importer: &project_dir,
-                },
-                graph.root_deps(),
+            let npm_plan = hoisted::plan_npm_tree(
+                &project_dir,
+                &self.modules_dir_name,
+                self.hoisting_limits,
                 graph,
-                package_indices,
-                &mut stats,
-                &mut placements,
-            )?;
+                &["."],
+            );
+            match npm_plan {
+                Some(plan) => hoisted::materialize_plan(
+                    self,
+                    &project_dir,
+                    &plan,
+                    graph,
+                    package_indices,
+                    &mut stats,
+                    &mut placements,
+                )?,
+                None => hoisted::link_hoisted_importer(
+                    self,
+                    hoisted::HoistedImporterDirs {
+                        root: &project_dir,
+                        importer: &project_dir,
+                    },
+                    graph.root_deps(),
+                    graph,
+                    package_indices,
+                    &mut stats,
+                    &mut placements,
+                )?,
+            }
             // Hoisted mode doesn't use the isolated `.aube/` virtual
             // store, so a hidden hoist tree under `.aube/node_modules/`
             // has no consumer. If a previous isolated install left one
@@ -612,7 +630,27 @@ impl Linker {
             .filter(|(p, _)| is_physical_importer(p))
             .collect();
 
-        if matches!(self.hoisting_limits, crate::HoistingLimits::None) && physical.len() > 1 {
+        // npm's tree, for an npm project.
+        let importers: Vec<&str> = physical.iter().map(|(path, _)| path.as_str()).collect();
+        let npm_plan = hoisted::plan_npm_tree(
+            root_dir,
+            &self.modules_dir_name,
+            self.hoisting_limits,
+            graph,
+            &importers,
+        );
+        if let Some(plan) = &npm_plan {
+            hoisted::materialize_plan(
+                self,
+                root_dir,
+                plan,
+                graph,
+                package_indices,
+                &mut stats,
+                &mut placements,
+            )?;
+        } else if matches!(self.hoisting_limits, crate::HoistingLimits::None) && physical.len() > 1
+        {
             // One shared tree for the whole workspace. `plan_workspace`
             // skips workspace-sibling edges (absent from `graph.packages`)
             // itself, so the raw seeds are safe; the symlink post-pass
@@ -663,10 +701,11 @@ impl Linker {
         }
 
         // Sibling workspace packages resolve through symlinks, independent
-        // of the placement tree. Runs for both dispatch branches. The
-        // materialize sweep above may have removed a prior install's
-        // symlink (it is not a plan child); re-adding it here converges.
-        if self.hoist_workspace_packages {
+        // of the placement tree. Runs for both planned branches; npm's tree
+        // holds its links itself. The materialize sweep above may have
+        // removed a prior install's symlink (it is not a plan child);
+        // re-adding it here converges.
+        if self.hoist_workspace_packages && npm_plan.is_none() {
             for (importer_path, deps) in &physical {
                 let nm = self.checked_modules_dir(&importer_dir(importer_path))?;
                 for dep in *deps {
@@ -1044,6 +1083,8 @@ impl Linker {
                 None
             };
 
+        let shipped =
+            crate::shipped_by_linked_directories(&root_dir, graph, &self.modules_dir_name);
         for (importer_path, deps) in &graph.importers {
             if !is_physical_importer(importer_path) {
                 continue;
@@ -1067,6 +1108,7 @@ impl Linker {
 
             let mut preserve: std::collections::HashSet<&str> =
                 deps.iter().map(|d| d.name.as_str()).collect();
+            preserve.extend(shipped.get(&nm).into_iter().flatten().map(String::as_str));
             if importer_path == "." {
                 preserve.extend(crate::hoisted_to_root(
                     graph,

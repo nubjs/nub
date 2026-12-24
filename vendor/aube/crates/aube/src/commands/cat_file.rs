@@ -8,7 +8,8 @@
 //! This is a read-only introspection command: no lockfile, no node_modules,
 //! no project lock.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use std::io::Write;
 
 use crate::commands::open_store;

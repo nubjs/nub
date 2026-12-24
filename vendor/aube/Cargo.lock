@@ -365,7 +365,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "smallvec",
  "sonic-rs",
  "tempfile",
  "thiserror 2.0.20",
@@ -380,10 +379,12 @@ dependencies = [
  "aube-codes",
  "aube-settings",
  "aube-util",
+ "indexmap 2.14.0",
  "miette",
  "pathdiff",
  "serde",
  "serde_json",
+ "smallvec",
  "sonic-rs",
  "tempfile",
  "thiserror 2.0.20",
@@ -581,9 +582,11 @@ dependencies = [
  "blake3",
  "bytes",
  "foldhash",
+ "icu_normalizer",
  "indexmap 2.14.0",
  "libc",
  "node-semver",
+ "nub-home",
  "nub-host-guard",
  "nub-package-json",
  "reflink-copy",
@@ -1468,6 +1471,27 @@ dependencies = [
  "block-buffer 0.12.2",
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
+]
+
+[[package]]
+name = "dirs-next"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b98cf8ebf19c3d1b223e151f99a4f9f0690dca41414773390fc824184ac833e1"
+dependencies = [
+ "cfg-if",
+ "dirs-sys-next",
+]
+
+[[package]]
+name = "dirs-sys-next"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ebda144c4fe02d1f7ea1a7d9641b6fc6b580adcfa024ae48797ecdeb6825b4d"
+dependencies = [
+ "libc",
+ "redox_users",
+ "winapi",
 ]
 
 [[package]]
@@ -2480,6 +2504,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libredox"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "libyaml-rs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2801,6 +2834,13 @@ name = "nub-given-files"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "nub-home"
+version = "0.1.0"
+dependencies = [
+ "dirs-next",
 ]
 
 [[package]]
@@ -3477,6 +3517,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags 2.13.1",
+]
+
+[[package]]
+name = "redox_users"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba009ff324d1fc1b900bd1fdb31564febe58a8ccc8a6fdbb93b543d33b13ca43"
+dependencies = [
+ "getrandom 0.2.17",
+ "libredox",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

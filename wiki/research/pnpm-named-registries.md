@@ -78,6 +78,14 @@ The packages are merged before peers are resolved, so a peer suffix can't tell t
 
 A version that one registry gave comes before a newer one when another is asked for the same name, because pnpm weighs versions by name alone.
 
+## A switch to another package manager
+
+Only a pnpm project has names for registries. `nub pm use` stops for every other target, a project of Nub's own included, and changes nothing. It could rename the lockfile to `nub.lock`, but the next `nub add` would fail on `work:^1.0.0`.
+
+[[crates/nub-cli/src/pm_engine/use_align.rs#refuse_registry_names]] has the message. The ranges of the projects and of the catalogs count without a lockfile too; an override's and a published package's are read from the lockfile.
+
+A scope isn't affected, even where its registry has a name, because `.npmrc` can send it to the same address.
+
 ## Approving a build
 
 pnpm 12 reads a package's name in `allowBuilds` as the configured registry's package. One from a named registry is approved by its key, `tool@work:1.0.0`.
@@ -96,3 +104,4 @@ A denial by name holds for both in either major. Nub follows the major that the 
 Revision history.
 
 - 2026-12-22 — Initial publication.
+- 2026-12-23 — Added what a switch to another package manager does.

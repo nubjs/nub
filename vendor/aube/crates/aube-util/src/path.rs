@@ -28,7 +28,7 @@ pub fn mark_standalone_root(root: &Path) {
 /// Every such search goes through here. One with its own stopping rule finds
 /// a different project than the rest of the command.
 pub fn project_ancestors(start: &Path) -> impl Iterator<Item = &Path> {
-    ancestors_through(start, crate::env::home_dir())
+    ancestors_through(start, crate::home::user_home())
 }
 
 /// [`project_ancestors`] with no stop at home, for config a package manager
@@ -102,7 +102,7 @@ pub fn lies_under(path: &Path, dir: &Path) -> bool {
 /// `~/` as the home directory. `None` when that is unknown.
 pub fn expand_home(path: &str) -> Option<PathBuf> {
     match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
-        Some(rest) => Some(crate::env::home_dir()?.join(rest)),
+        Some(rest) => Some(crate::home::user_home()?.join(rest)),
         None => Some(PathBuf::from(path)),
     }
 }

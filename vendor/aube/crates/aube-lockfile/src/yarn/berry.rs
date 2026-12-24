@@ -1,4 +1,4 @@
-use crate::source::percent_decode;
+use crate::source::{percent_decode, percent_encode};
 use crate::{
     DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     RemoteTarballSource,
@@ -139,6 +139,11 @@ pub(super) fn parse_berry_str(
     // version) keys every member's dep_path.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let extensions = aube_manifest::yarn_package_extensions(project_dir);
+    let database = database_dependencies();
+    // What the database adds to a package, by dep_path, as raw header specs.
+    let mut database_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let root = extended_project(manifest, &extensions);
+    let manifest = root.as_ref().unwrap_or(manifest);
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     let workspaces = manifest.workspaces.as_ref();
@@ -154,6 +159,7 @@ pub(super) fn parse_berry_str(
                 member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
             );
         }
+        let member_pj = extended_project(&member_pj, &extensions).unwrap_or(member_pj);
         member_manifests.push((member_dir, member_pj));
     }
 
@@ -191,8 +197,7 @@ pub(super) fn parse_berry_str(
             .find_map(|spec| spec_locator(spec))
             .and_then(|locator| locator_dir(&locator));
         let local_path = || {
-            let path = strip_hash_fragment(res_body);
-            let path = Path::new(path.split_once("::").map_or(path, |(path, _)| path));
+            let path = Path::new(path_of(res_body));
             rebase_on_workspace(base_dir.as_deref().unwrap_or("."), path)
         };
 
@@ -367,6 +372,14 @@ pub(super) fn parse_berry_str(
             }
         }
 
+        let yarn_archive_url = match res_protocol {
+            "npm" => qualifier(resolution, "__archiveUrl"),
+            // Within the package it patches.
+            "patch" => percent_decode(strip_hash_fragment(res_body))
+                .and_then(|patched| qualifier(&patched, "__archiveUrl")),
+            _ => None,
+        };
+
         // Transitive deps: `name: "protocol:range"`. We store the raw
         // header-style spec (`name@protocol:range`) and rewrite to a
         // dep_path in pass two.
@@ -386,6 +399,21 @@ pub(super) fn parse_berry_str(
             .into_iter()
             .map(|(name, DepMeta { optional })| (name, crate::PeerDepMeta { optional }))
             .collect();
+        for (range, added) in database.get(res_name).into_iter().flatten() {
+            if !is_in_range(&version, range) {
+                continue;
+            }
+            for (name, range) in *added {
+                if !raw_deps.contains_key(name)
+                    && !optional_deps.contains_key(name)
+                    && let Some(range) = range.as_str()
+                {
+                    let deps = database_deps.entry(dep_path.clone()).or_default();
+                    deps.entry(name.clone())
+                        .or_insert_with(|| format!("{name}@{range}"));
+                }
+            }
+        }
         // Yarn locks each package as it was published and applies the project's
         // `packageExtensions` when it reads the block back. A dependency one adds
         // is locked under its own descriptor, or the lockfile is out of date.
@@ -447,6 +475,7 @@ pub(super) fn parse_berry_str(
                     ),
                     integrity: None,
                     yarn_checksum: block.checksum,
+                    yarn_archive_url,
                     dependencies: raw_deps_specs,
                     optional_dependencies: optional_deps_specs,
                     os,
@@ -598,7 +627,13 @@ pub(super) fn parse_berry_str(
             }
             Ok(out)
         };
-        resolved_deps.insert(dep_path.clone(), resolve(&pkg.dependencies, false)?);
+        let mut deps = resolve(&pkg.dependencies, false)?;
+        // The database comes before the project's own extensions. It differs between
+        // releases of Yarn, so an entry whose dependency isn't locked isn't in this one's.
+        if let Some(added) = database_deps.get(dep_path) {
+            deps.extend(resolve(added, true)?);
+        }
+        resolved_deps.insert(dep_path.clone(), deps);
         resolved_opts.insert(dep_path.clone(), resolve(&pkg.optional_dependencies, true)?);
     }
     // Active optional edges are mirrored into `dependencies`, as the npm,
@@ -738,8 +773,8 @@ pub(super) fn parse_berry_str(
             crate::SectionPrecedence::YarnBerry,
             |_| false,
         );
-        for (name, range, dep_type) in declared {
-            push_direct(name, range, dep_type, owner, &mut out, skipped)?;
+        for dep in declared {
+            push_direct(dep.name, dep.range, dep.dep_type, owner, &mut out, skipped)?;
         }
         Ok(out)
     };
@@ -818,7 +853,7 @@ pub(super) fn parse_berry_str(
             crate::SectionPrecedence::YarnBerry,
             |_| false,
         );
-        for (name, range, _) in declared {
+        for crate::Declaration { name, range, .. } in declared {
             let Some(catalog) = aube_util::pkg::catalog_name(range) else {
                 continue;
             };
@@ -1030,11 +1065,14 @@ pub(super) fn parse_conditions(
 /// (`…::locator=app%40workspace%3Apackages%2Fapp` gives
 /// `app@workspace:packages/app`).
 fn spec_locator(spec: &str) -> Option<String> {
+    qualifier(spec, "locator")
+}
+
+/// What `spec` has for `key` among the `::a=1&b=2` that Yarn puts behind one.
+fn qualifier(spec: &str, key: &str) -> Option<String> {
     let (_, qualifiers) = spec.split_once("::")?;
-    let locator = qualifiers
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("locator="))?;
-    percent_decode(locator)
+    let mut pairs = qualifiers.split('&').filter_map(|it| it.split_once('='));
+    percent_decode(pairs.find(|(name, _)| *name == key)?.1)
 }
 
 /// The first of yarn's ordered `resolutions` that rewrites `name@range` as
@@ -1106,11 +1144,75 @@ pub(super) fn yarn_resolution(
     })
 }
 
+type JsonMap = serde_json::Map<String, serde_json::Value>;
+
+/// The dependencies that the compatibility database adds, with the versions it adds them
+/// to, by package. Yarn applies its own copy when it reads a lockfile, as it applies the
+/// project's `packageExtensions`.
+fn database_dependencies() -> BTreeMap<&'static str, Vec<(&'static str, &'static JsonMap)>> {
+    let mut by_name: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    let database = aube_util::engine_context().bundled_package_extensions;
+    for (selector, extension) in database.iter().flat_map(|it| (it.entries)()) {
+        if let Some(added) = extension.get("dependencies").and_then(|it| it.as_object())
+            && let Some((name, range)) = selector.rsplit_once('@')
+        {
+            by_name.entry(name).or_default().push((range, added));
+        }
+    }
+    by_name
+}
+
+/// A project's manifest with what the `packageExtensions` that select the project add to
+/// it, or `None` when none does. Yarn records none of that in the project's block, and
+/// it takes a missing version to be 0.0.0.
+pub fn extended_project(
+    manifest: &aube_manifest::PackageJson,
+    extensions: &aube_manifest::YarnPackageExtensions,
+) -> Option<aube_manifest::PackageJson> {
+    let name = manifest.name.as_deref()?;
+    let version = manifest.version.as_deref().unwrap_or("0.0.0");
+    let mut extensions = extensions
+        .iter()
+        .filter(|(selector, _)| selects(selector, name, version))
+        .peekable();
+    extensions.peek()?;
+    let mut manifest = manifest.clone();
+    for (_, extension) in extensions {
+        for (section, added) in [
+            (&mut manifest.dependencies, &extension.dependencies),
+            (
+                &mut manifest.peer_dependencies,
+                &extension.peer_dependencies,
+            ),
+        ] {
+            for (name, range) in added {
+                section.entry(name.clone()).or_insert_with(|| range.clone());
+            }
+        }
+        let meta = manifest
+            .extra
+            .entry("peerDependenciesMeta".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        for (name, aube_manifest::YarnPeerMeta { optional }) in &extension.peer_dependencies_meta {
+            if let Some(meta) = meta.as_object_mut() {
+                let added = serde_json::json!({ "optional": optional });
+                meta.entry(name.clone()).or_insert(added);
+            }
+        }
+    }
+    Some(manifest)
+}
+
 /// Whether a `packageExtensions` key, `name@range`, selects a package.
 fn selects(selector: &str, name: &str, version: &str) -> bool {
-    selector.rsplit_once('@').is_some_and(|(selected, range)| {
-        selected == name && (range == "*" || super::version_satisfies(version, range))
-    })
+    selector
+        .rsplit_once('@')
+        .is_some_and(|(selected, range)| selected == name && is_in_range(version, range))
+}
+
+/// Whether `version` is in the `range` of such a key, where `*` has every version.
+fn is_in_range(version: &str, range: &str) -> bool {
+    range == "*" || super::version_satisfies(version, range)
 }
 
 /// The descriptor yarn binds a range to: a bare path (`./child`) is a
@@ -1194,13 +1296,20 @@ pub(super) fn rebase_on_workspace(dir: &str, path: &std::path::Path) -> PathBuf 
     out
 }
 
+/// The path in the body of a `file:`, `link:`, `portal:` or `exec:` resolution. Yarn
+/// puts a `#…` behind it, and for some a `::locator=…` alone: Yarn 3 for an archive.
+fn path_of(body: &str) -> &str {
+    let path = strip_hash_fragment(body);
+    path.split_once("::").map_or(path, |(path, _)| path)
+}
+
 /// Resolve a `file:`-protocol body like `./vendor/foo` or
 /// `./vendor/foo-1.0.0.tgz#hash` to a [`LocalSource`]. The fragment
 /// (`#...`) that berry appends to pin the imported checksum is
 /// stripped — aube's `LocalSource` records the path only, and the
 /// checksum round-trips via `yarn_checksum`.
 pub(super) fn file_protocol_source(body: &str) -> LocalSource {
-    let path = PathBuf::from(strip_hash_fragment(body));
+    let path = PathBuf::from(path_of(body));
     let is_tarball = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1545,7 +1654,13 @@ pub(crate) fn render_berry(
         out.push_str(&pkg.version);
         out.push('\n');
         out.push_str("  resolution: ");
-        out.push_str(&quote_yaml_scalar(&exact_spec));
+        let resolution = match unusual_archive_url(pkg) {
+            Some(url) if !resolved_patched.contains_key(&pkg.spec_key()) => {
+                format!("{exact_spec}::__archiveUrl={}", percent_encode(url))
+            }
+            _ => exact_spec,
+        };
+        out.push_str(&quote_yaml_scalar(&resolution));
         out.push('\n');
 
         // Dependencies / peerDependencies / dependenciesMeta /
@@ -1620,6 +1735,19 @@ pub(crate) fn render_berry(
     }
 
     Ok(out)
+}
+
+/// Where the archive of a registry package is, unless it is where Yarn looks for one
+/// that its lockfile says nothing about.
+fn unusual_archive_url(pkg: &LockedPackage) -> Option<&str> {
+    let unusual = |url: &&String| {
+        pkg.local_source.is_none()
+            && crate::registry_tarball_url_is_not_derivable(pkg.registry_name(), &pkg.version, url)
+    };
+    let known = pkg.yarn_archive_url.as_ref();
+    known
+        .or_else(|| pkg.tarball_url.as_ref().filter(unusual))
+        .map(String::as_str)
 }
 
 /// The canonical header-spec used for a berry block's first

@@ -1,8 +1,9 @@
 use super::add_supply_chain::AdvisoryVerdict;
 use super::locked_versions::{LockedGate, LockedPolicy, runs_scripts_when_fetched};
 use super::{make_client, specifier};
+use crate::diagnostic::IntoDiagnostic;
 use crate::progress::InstallProgress;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
@@ -10,6 +11,7 @@ mod advisory;
 mod args;
 mod bin_linking;
 mod bin_sweep;
+mod bundles;
 pub(crate) mod control;
 mod critical_path;
 mod default_trust;
@@ -42,7 +44,7 @@ mod sweep;
 mod unreviewed_builds;
 mod workspace;
 
-pub(crate) use resolve::check_patch_drift;
+pub(crate) use resolve::{check_patch_drift, lacks_what_projects_ask};
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
 use advisory::resolve_osv_routing_settings;
@@ -79,7 +81,7 @@ pub use workspace::{
     unshared_lockfile_workspace_root, write_imported_lockfile,
 };
 pub(crate) use workspace::{
-    importer_project_dir, link_projects_of_update, link_workspace_projects,
+    importer_project_dir, into_workspace_frame, link_projects_of_update, link_workspace_projects,
     order_lifecycle_manifests, parse_installed_graph, parse_member_lockfile_with_kind,
     parse_project_lockfile, per_project_lockfile_root, project_lockfile_graph,
 };
@@ -114,16 +116,23 @@ fn bun_project_trusts(
 }
 
 /// Record in a lockfile that is up to date otherwise what its package manager takes
-/// from `package.json` on every install: the pinned pnpm, or what a Bun project
-/// trusts.
+/// from `package.json` on every install: the fields it copies (`edited`), the pinned
+/// pnpm, or what a Bun project trusts.
 async fn sync_with_manifests(
     lockfile_dir: &std::path::Path,
     kind: aube_lockfile::LockfileKind,
     graph: &aube_lockfile::LockfileGraph,
     manifests: &[(String, aube_manifest::PackageJson)],
     manifest: &aube_manifest::PackageJson,
+    edited: Option<&aube_lockfile::EditedLockfile>,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<()> {
+    if let Some(edited) = edited {
+        edited
+            .write()
+            .map_err(miette::Report::new)
+            .wrap_err("failed to write lockfile")?;
+    }
     if kind == aube_lockfile::LockfileKind::Pnpm {
         sync_package_manager_pin(lockfile_dir, network_mode).await;
     } else if bun_project_trusts(kind, graph, manifests) {
@@ -163,6 +172,7 @@ use materialize::{
     plan_virtual_store, spawn_gvs_prewarm,
 };
 pub(crate) use settings::PeerDependencyRules;
+pub(crate) use settings::allowed_sources;
 pub(crate) use settings::declared_overrides;
 pub(crate) use settings::maybe_cleanup_unused_catalogs;
 pub(crate) use settings::resolve_catalog_prune;
@@ -556,6 +566,10 @@ impl BuildKeys {
         self.trusted
             .extend(earlier.trusted.into_iter().filter(is_kept));
         self
+    }
+
+    pub(crate) fn names_any(&self) -> bool {
+        !self.packages.is_empty()
     }
 
     /// Whether the package has the path the engine of `node_version` builds it on.
@@ -1075,6 +1089,7 @@ async fn run_inner(
     let manifests = workspace_plan.manifests;
     let mut manifest_reads = workspace_plan.manifest_reads;
     manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
+    let left_out = workspace_plan.left_out;
     let ws_package_versions = workspace_plan.ws_package_versions;
     let ws_dirs = workspace_plan.ws_dirs;
     let lifecycle_manifests = workspace_plan.lifecycle_manifests;
@@ -1344,12 +1359,17 @@ async fn run_inner(
             FrozenMode::Prefer => lockfile_pre_parse.is_some(),
             FrozenMode::No | FrozenMode::Fix => false,
         };
-    let hooked_manifests = match compares_lockfile {
-        true => pnpmfiles.read_projects(&cwd, &manifests).await?,
-        false => None,
-    };
-    let declared_manifests = hooked_manifests.as_deref().unwrap_or(&manifests);
-    if hooked_manifests.is_some()
+    let mut read_package = crate::pnpmfile::ReadPackage::default();
+    let mut rewritten_manifests = None;
+    if compares_lockfile {
+        read_package = pnpmfiles.read_package(&cwd).await?;
+        let hook = read_package.hook.as_mut();
+        rewritten_manifests = aube_resolver::rewrite_projects(&manifests, &dependency_policy, hook)
+            .await
+            .map_err(miette::Report::new)?;
+    }
+    let declared_manifests = rewritten_manifests.as_deref().unwrap_or(&manifests);
+    if rewritten_manifests.is_some()
         && lockfile_importer_key == "."
         && let Some((graph, _)) = &mut lockfile_pre_parse
     {
@@ -1371,6 +1391,7 @@ async fn run_inner(
         revalidate_release_policy,
         project_extensions.as_ref(),
         &pnpmfile_checksum,
+        &settings::recorded_settings(&settings_ctx),
     );
 
     // `--lockfile-only` short-circuit. Resolves (or reuses a fresh
@@ -1394,6 +1415,7 @@ async fn run_inner(
                 manifest: &manifest,
                 parse_options: lockfile_parse_options,
                 manifests: declared_manifests,
+                read_package: read_package.hook.as_mut(),
                 ws_config: &ws_config_shared,
                 workspace_catalogs: &workspace_catalogs,
                 is_workspace_project,
@@ -1403,7 +1425,7 @@ async fn run_inner(
                 revalidate_release_policy,
                 project_extensions: project_extensions.as_ref(),
                 pnpmfile_checksum: &pnpmfile_checksum,
-                package_extensions: &dependency_policy.package_extensions,
+                dependency_policy: &dependency_policy,
                 member_lockfiles,
                 install_selection: &|graph| {
                     let scope = LinkScope {
@@ -1424,12 +1446,15 @@ async fn run_inner(
                         &scope,
                     ))
                 },
+                allowed_sources: optional_filter.sources,
                 strict_no_lockfile: opts.strict_no_lockfile,
                 read_manifest: &|path: &std::path::Path| {
                     aube_manifest::PackageJson::from_path(path).ok()
                 },
                 recorded_settings: &settings::recorded_settings(&settings_ctx),
-            })? {
+            })
+            .await?
+            {
                 Ok(selected) => {
                     super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode)
                         .await?;
@@ -1460,6 +1485,7 @@ async fn run_inner(
             manifest: &manifest,
             manifests: &manifests,
             declared_manifests,
+            read_package: read_package.hook.as_mut(),
             per_project_write_selection: per_project_write_selection.as_ref(),
             ws_config: &ws_config_shared,
             workspace_catalogs: &workspace_catalogs,
@@ -1488,6 +1514,7 @@ async fn run_inner(
             prog_ref,
         })
         .await?;
+        read_package.finish().await;
         return Ok(());
     }
 
@@ -1683,6 +1710,7 @@ async fn run_inner(
         manifest: &manifest,
         parse_options: lockfile_parse_options,
         manifests: declared_manifests,
+        read_package: read_package.hook.as_mut(),
         ws_config: &ws_config_shared,
         workspace_catalogs: &workspace_catalogs,
         is_workspace_project,
@@ -1692,7 +1720,7 @@ async fn run_inner(
         revalidate_release_policy,
         project_extensions: project_extensions.as_ref(),
         pnpmfile_checksum: &pnpmfile_checksum,
-        package_extensions: &dependency_policy.package_extensions,
+        dependency_policy: &dependency_policy,
         member_lockfiles,
         install_selection: &|graph| {
             Ok(selected_for_install(
@@ -1703,12 +1731,17 @@ async fn run_inner(
                 &link_scope,
             ))
         },
+        allowed_sources: optional_filter.sources,
         strict_no_lockfile: opts.strict_no_lockfile,
         read_manifest: &read_for_drift,
         recorded_settings: &settings::recorded_settings(&settings_ctx),
-    })?;
+    })
+    .await?;
+    read_package.finish().await;
+    let mut edited = None;
     if let Ok(selected) = &mut lockfile_result {
         complete_commits(&build_policy, &mut selected.graph);
+        edited = selected.edited.take();
     }
     if mode == FrozenMode::Frozen
         && let Ok(selected) = &lockfile_result
@@ -1716,6 +1749,10 @@ async fn run_inner(
         super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode).await?;
     }
     let selected = lockfile_result.as_ref().ok();
+    if let Some(selected) = selected {
+        let policy = &dependency_policy;
+        resolve::refuse_exotic_subdeps(&selected.graph, &manifests, policy, &settings_ctx)?;
+    }
     resolve::warn_unlinked_members(
         &crate::state::members_installed_as_packages(&cwd),
         selected
@@ -1875,10 +1912,17 @@ async fn run_inner(
                 // one, before any tarball is fetched, is what makes a
                 // cross-platform lockfile installable.
                 let mut resolve_graph = |graph| {
-                    resolve::resolve_lockfile_graph(graph, kind, &cwd, &settings_ctx, |graph| {
-                        optional_engines =
-                            aube_resolver::platform::filter_graph(graph, &optional_filter);
-                    })
+                    resolve::resolve_lockfile_graph(
+                        graph,
+                        kind,
+                        &cwd,
+                        &settings_ctx,
+                        &dependency_policy.package_extensions,
+                        |graph| {
+                            optional_engines =
+                                aube_resolver::platform::filter_graph(graph, &optional_filter);
+                        },
+                    )
                 };
                 if missing.is_empty() {
                     break resolve_graph(graph);
@@ -1977,6 +2021,11 @@ async fn run_inner(
                 false,
             );
             aube_resolver::refuse_locked_git_workspace_names(&lock_install_graph, &cwd)?;
+            aube_resolver::refuse_locked_sources(
+                &lock_install_graph.packages,
+                &lock_install_graph.importers,
+                &optional_filter.sources,
+            )?;
 
             // Lockfile path: the total is known upfront, so seed the overall
             // bar with the package count and enter the fetch phase.
@@ -2954,9 +3003,9 @@ async fn run_inner(
             // / bun's `patchedDependencies` block, without which the
             // real PMs reject or silently unpatch a frozen install.
             crate::patches::record_patches_on_graph(&cwd, &mut graph, write_kind)?;
-            // Overlay per-package metadata the resolver can't recover
-            // from abbreviated (corgi) packuments — `license`,
-            // `funding_url`, bun's `configVersion` — from the
+            // Overlay per-package metadata a re-resolve may not carry —
+            // `license`, which abbreviated (corgi) packuments leave out,
+            // `funding`, bun's `configVersion` — from the
             // existing lockfile when one was on disk. Without this,
             // `aube install --no-frozen-lockfile` drops those fields
             // on every re-resolve even though the resolved versions
@@ -2965,6 +3014,7 @@ async fn run_inner(
             if let Some((prior, _)) = lockfile_pre_parse.as_ref() {
                 graph.overlay_metadata_from(prior);
             }
+            graph.record_project_fields(&manifests, write_kind);
             // A pnpm lockfile's patchedDependencies block describes the
             // resolution that produced that lockfile; it is not authoritative
             // after manifest/workspace drift forced a fresh resolve. Replace
@@ -3250,6 +3300,9 @@ async fn run_inner(
                 if lockfile_include_tarball_url {
                     crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
                 }
+                if write_kind.is_npm() {
+                    bundles::record_bundled_packages(&mut graph, &indices);
+                }
                 // Record/refresh the devEngines runtime pin before the
                 // graph hits disk (pnpm 10.14+ parity).
                 crate::runtime::refresh_lockfile_pin(
@@ -3281,6 +3334,21 @@ async fn run_inner(
                 // snapshot metadata (`optional: true`, `transitivePeerDependencies`)
                 // before the write and before the host-only `filter_graph` below.
                 crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
+                // The hoisted linker installs npm's tree, which a graph read
+                // from the lockfile records and a fresh resolve takes from the
+                // writer's placement. Read before the write below replaces the
+                // file whose tree a rewrite keeps.
+                if write_kind.is_npm()
+                    && matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+                    && lockfile_importer_key == "."
+                    && (shared_workspace_lockfile || !has_workspace)
+                {
+                    graph.npm_tree = aube_lockfile::npm::tree(
+                        &lockfile_dir.join(write_kind.filename()),
+                        &graph,
+                        &manifest,
+                    );
+                }
                 // Strip `time:` on the writer's view (a clone) WITHOUT
                 // mutating the shared `graph` — the `defaultTrust` floor
                 // clones `graph` further down and still needs
@@ -3411,8 +3479,9 @@ async fn run_inner(
                 // Scope to what the streaming skip above can have
                 // deferred: registry tarballs, local sources whose own
                 // manifest fails the host check (a required native
-                // `filter_graph` kept), and the ones whose scripts run as
-                // they are fetched. Every other local source
+                // `filter_graph` kept), the ones whose scripts run as
+                // they are fetched, and the copies of workspace projects,
+                // which a resolve settles last. Every other local source
                 // already ran its `import_local_source` + `inc_reused`
                 // up front; link-only deps legitimately leave no
                 // `indices` entry, so a plain `!indices.contains_key`
@@ -3423,6 +3492,7 @@ async fn run_inner(
                         && !skipped_by_selection(dep_path, pkg)
                         && (pkg.local_source.as_ref().is_none_or(|source| {
                             fetch_defer_scripts && runs_scripts_when_fetched(source)
+                                || matches!(source, aube_lockfile::LocalSource::Directory(_))
                         }) || !optional_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines))
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -3587,8 +3657,11 @@ async fn run_inner(
     //     The lockfile on disk is untouched.
     let graph_for_link =
         filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true);
+    // The hoisted linker takes nothing from the prewarm, and its graph has npm's tree
+    // only since the lockfile was written.
     debug_assert!(
-        prewarmed_graph.is_none_or(|it| links_alike(&it, &graph_for_link)),
+        matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+            || prewarmed_graph.is_none_or(|it| links_alike(&it, &graph_for_link)),
         "the prewarm put another graph into the store than this install links"
     );
 
@@ -3729,6 +3802,7 @@ async fn run_inner(
             &graph,
             &manifests,
             &manifest,
+            edited.as_ref(),
             opts.network_mode,
         )
         .await?;
@@ -3750,6 +3824,7 @@ async fn run_inner(
         ws_dirs: &ws_dirs,
         manifests: &manifests,
         manifest_reads: &manifest_reads,
+        left_out: &left_out,
         manifest: &manifest,
         lifecycle_manifests: &lifecycle_manifests,
         project_hook_importers: &project_hook_importers,

@@ -5,25 +5,16 @@ use aube_lockfile::{LockedPackage, LockfileGraph};
 use miette::miette;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Patterns over package names, taken in order: `*` stands for any characters, `?`
-/// for one, and a leading `!` leaves out what matches. Patterns that all begin with
-/// `!` start from every name.
-pub(super) struct NamePatterns<'a>(&'a [String]);
+/// Patterns over package names, read by pnpm's matcher. No pattern names every package.
+pub(super) struct NamePatterns(aube_util::name_match::NameMatcher);
 
-impl<'a> NamePatterns<'a> {
-    pub(super) fn new(patterns: &'a [String]) -> Self {
-        Self(patterns)
+impl NamePatterns {
+    pub(super) fn new(patterns: &[String]) -> Self {
+        Self(aube_util::name_match::NameMatcher::for_project(patterns))
     }
 
     pub(super) fn matches(&self, name: &str) -> bool {
-        let mut matched = self.0.iter().all(|pattern| pattern.starts_with('!'));
-        for pattern in self.0 {
-            match pattern.strip_prefix('!') {
-                Some(pattern) => matched &= !aube_workspace::selector::glob_match(pattern, name),
-                None => matched |= aube_workspace::selector::glob_match(pattern, name),
-            }
-        }
-        matched
+        self.0.is_empty() || self.0.matches(name)
     }
 }
 
@@ -59,7 +50,7 @@ impl PackageQuery {
     /// Whether this names the package `pkg`, by its own name or the `alias` it is
     /// installed under. A linked folder has no version to compare.
     fn matches(&self, alias: &str, pkg: Option<&LockedPackage>) -> bool {
-        let pattern = NamePatterns(std::slice::from_ref(&self.name));
+        let pattern = NamePatterns::new(std::slice::from_ref(&self.name));
         let named =
             pattern.matches(alias) || pkg.is_some_and(|pkg| pattern.matches(pkg.registry_name()));
         let Some(range) = &self.range else {

@@ -28,10 +28,11 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockfileGraph;
-use aube_registry::VersionMetadata;
+use aube_registry::{HookedManifest, VersionMetadata};
 use aube_resolver::ReadPackageHook;
-use miette::{IntoDiagnostic, Result, WrapErr, miette};
+use miette::{Result, WrapErr, miette};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -219,7 +220,7 @@ impl Pnpmfiles {
                 .map(Path::to_path_buf)
                 .or_else(|| global.map(PathBuf::from)),
             configured,
-            aube_util::env::home_dir().as_deref(),
+            aube_util::home::user_home().as_deref(),
         )
     }
 
@@ -329,27 +330,34 @@ impl Pnpmfiles {
         paths
     }
 
-    /// The projects' manifests as `readPackage` leaves them, or `None` when no file
-    /// has that hook. pnpm runs it on each project's own manifest before it compares
-    /// the lockfile, and a resolve writes the lockfile from the result.
-    pub async fn read_projects(
-        &self,
-        cwd: &Path,
-        manifests: &[(String, aube_manifest::PackageJson)],
-    ) -> Result<Option<Vec<(String, aube_manifest::PackageJson)>>> {
-        let Some((mut host, forwarders)) = ReadPackageHostChain::spawn(&self.ordered(), cwd)
+    /// Start these files' `readPackage`, for one that has it.
+    pub async fn read_package(&self, cwd: &Path) -> Result<ReadPackage> {
+        let started = ReadPackageHostChain::spawn(&self.ordered(), cwd)
             .await
-            .wrap_err("failed to start pnpmfile readPackage host")?
-        else {
-            return Ok(None);
-        };
-        let mut hooked = manifests.to_vec();
-        aube_resolver::apply_read_package_to_importers(&mut host, &mut hooked)
-            .await
-            .map_err(miette::Report::new)?;
-        drop(host);
-        ReadPackageHostChain::drain_forwarders(forwarders).await;
-        Ok(Some(hooked))
+            .wrap_err("failed to start pnpmfile readPackage host")?;
+        Ok(match started {
+            Some((host, forwarders)) => ReadPackage {
+                hook: Some(Box::new(host)),
+                forwarders,
+            },
+            None => ReadPackage::default(),
+        })
+    }
+}
+
+/// The `readPackage` hook an install compares the lockfile under. The lockfile holds what a
+/// resolve made of each manifest, so a manifest on disk goes through the hook first.
+#[derive(Default)]
+pub struct ReadPackage {
+    pub hook: Option<Box<dyn ReadPackageHook>>,
+    forwarders: Vec<ReadPackageForwarder>,
+}
+
+impl ReadPackage {
+    /// Stop it, once what the hook has logged is printed.
+    pub async fn finish(self) {
+        drop(self.hook);
+        ReadPackageHostChain::drain_forwarders(self.forwarders).await;
     }
 }
 
@@ -1097,7 +1105,7 @@ struct ReadPackageResponse {
     #[serde(default)]
     id: Option<u64>,
     #[serde(default)]
-    pkg: Option<VersionMetadata>,
+    pkg: Option<HookedManifest>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -1217,6 +1225,7 @@ impl ReadPackageHost {
             return Err(err);
         }
         resp.pkg
+            .map(|HookedManifest(pkg)| pkg)
             .ok_or_else(|| "readPackage response missing `pkg`".to_string())
     }
 }

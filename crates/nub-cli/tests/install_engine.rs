@@ -1807,6 +1807,206 @@ fn approved_build_that_never_calls_node_gyp_installs_with_no_registry() {
     );
 }
 
+/// `engines` in a dependency says what it supports, not which Node to download for its
+/// scripts. What they build is for the Node of the project.
+#[test]
+fn a_dependency_does_not_choose_the_node_its_scripts_run_on() {
+    let dir = pm_tmpdir("dependency-engines");
+    std::fs::create_dir(dir.join("dep")).unwrap();
+    std::fs::write(
+        dir.join("dep/package.json"),
+        r#"{"name":"dep","version":"1.0.0","engines":{"node":"1.x"},"scripts":{"postinstall":"node -e \"require('fs').writeFileSync('ran','')\""}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"dep":"file:./dep"},"allowScripts":{"dep@file:./dep":true}}"#,
+    )
+    .unwrap();
+
+    let (_, stderr, code) = run_install(&dir, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(dir.join("node_modules/dep/ran").exists(), "{stderr}");
+}
+
+/// A package in the shared store isn't below the project, so its scripts can't find the
+/// project's pin on their own. They used to run on the Node of `PATH`, and the build was
+/// filed under the pinned one.
+#[cfg(unix)]
+#[test]
+fn a_build_in_the_shared_store_runs_on_the_node_that_the_project_pins() {
+    if registry_or_skip().is_none() {
+        return;
+    }
+    let dir = pm_tmpdir("shared-store-node");
+    let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
+    std::fs::write(dir.join(".node-version"), "24.0.0\n").unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"esbuild":"0.21.5"},"allowScripts":{"esbuild":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join(".npmrc"), "enableGlobalVirtualStore=true\n").unwrap();
+    let bin = cache.join("nub/node/24.0.0/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    nub_core::test_support::write_executable(
+        &bin.join("node"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo v24.0.0 || echo \"$@\" > ran\n",
+    );
+
+    let (stderr, code) = run_install_in_store(&dir, &data, &cache, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    let package = dir.join("node_modules/esbuild").canonicalize().unwrap();
+    assert!(
+        package.starts_with(cache.canonicalize().unwrap()),
+        "{package:?} must be in the shared store"
+    );
+    let ran = std::fs::read_to_string(package.join("ran")).unwrap_or_default();
+    assert!(ran.contains("install.js"), "{ran:?}: {stderr}");
+}
+
+/// Builds from before a script ran on the Node they are filed under can be for another
+/// one, so the first install after an upgrade makes them again. Where that fails, as
+/// without a network, the project keeps what it had. A project that builds nothing has
+/// nothing to do.
+#[test]
+fn an_upgrade_builds_the_dependencies_again_once() {
+    let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
+    let project = |tag: &str, allowed: bool| {
+        let dir = pm_tmpdir(tag);
+        std::fs::create_dir(dir.join("dep")).unwrap();
+        std::fs::write(
+            dir.join("dep/package.json"),
+            r#"{"name":"dep","version":"1.0.0","scripts":{"postinstall":"node build.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dep/build.js"),
+            r#"
+const fs = require("fs");
+const root = process.env.INIT_CWD;
+if (fs.existsSync(`${root}/offline`)) process.exit(1);
+fs.appendFileSync(`${root}/builds`, "x");
+fs.copyFileSync(`${root}/builds`, "addon");
+"#,
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "scripts": { "hi": "node -p 40+2" },
+            "dependencies": { "dep": "file:./dep" },
+            "allowScripts": { "dep@file:./dep": allowed },
+        });
+        std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        // Builds are filed under the shell too, unless it is `sh` on macOS and Linux.
+        if cfg!(unix) {
+            std::fs::write(dir.join(".npmrc"), "script-shell=bash\n").unwrap();
+        }
+        dir
+    };
+    let install = |dir: &Path| {
+        let mut nub = scratch::nub();
+        let out = nub
+            .arg("install")
+            .current_dir(dir)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        assert!(out.status.success(), "{text}");
+        text
+    };
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+
+    let builds = project("upgrade-builds", true);
+    let addon = || read(builds.join("node_modules/dep/addon"));
+    install(&builds);
+    assert_eq!(addon(), "x");
+    as_before_the_engines_number(&builds);
+    let cached = paths_in(&cache.join("nub/pm/side-effects-v1"));
+    let [cached] = cached.as_slice() else {
+        panic!("the build is cached: {cached:?}");
+    };
+    for engine in paths_in(cached) {
+        let before = without_number(engine.file_name().unwrap().to_str().unwrap());
+        assert!(before.ends_with(if cfg!(unix) { "-bash" } else { "-sh" }));
+        std::fs::rename(&engine, cached.join(before)).unwrap();
+    }
+
+    std::fs::write(builds.join("offline"), "").unwrap();
+    // The earlier version filed a build under the Node on `PATH` while the pinned one
+    // wasn't there, and no install gets this one.
+    std::fs::write(builds.join(".node-version"), "1.0.0\n").unwrap();
+    for pinned in [true, false, false] {
+        let text = install(&builds);
+        assert!(text.contains("WARN_NUB_EARLIER_BUILD_KEPT"), "{text}");
+        assert_eq!(addon(), "x", "{text}");
+        if pinned {
+            std::fs::remove_file(builds.join(".node-version")).unwrap();
+        }
+    }
+    let (stdout, stderr, code) = run_install(&builds, &["run", "hi"]);
+    assert_eq!((code, stdout.trim()), (0, "42"), "{stderr}");
+    assert!(!stderr.contains("EARLIER_BUILD"), "{stderr}");
+
+    std::fs::remove_file(builds.join("offline")).unwrap();
+    let text = install(&builds);
+    assert_eq!(addon(), "xx", "{text}");
+    let text = install(&builds);
+    assert!(text.contains("Already up to date"), "{text}");
+
+    let builds_nothing = project("upgrade-no-builds", false);
+    install(&builds_nothing);
+    as_before_the_engines_number(&builds_nothing);
+    let text = install(&builds_nothing);
+    assert!(text.contains("Already up to date"), "{text}");
+}
+
+fn paths_in(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+/// `<os>-<arch>-node<major>-2` without the 2. On Windows the script shell follows it.
+fn without_number(engine: &str) -> String {
+    let (before, after) = engine.rsplit_once("-2").expect("a numbered engine");
+    format!("{before}{after}")
+}
+
+/// Turn what an install recorded in `project` into what a version before the number in
+/// the name of a build's engine did.
+fn as_before_the_engines_number(project: &Path) {
+    fn age(json: &mut serde_json::Value) {
+        let Some(fields) = json.as_object_mut() else {
+            return;
+        };
+        for (name, value) in fields {
+            match name.as_str() {
+                "links_revision" => *value = 8.into(),
+                "dep_build_policy_hash" => *value = "blake3:before".into(),
+                "engine" => *value = without_number(value.as_str().unwrap()).into(),
+                _ => age(value),
+            }
+        }
+    }
+    let state = project.join("node_modules/.store/.nub-state");
+    for name in ["state.json", "fresh.json", "build-keys.json"] {
+        let path = state.join(name);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut json = serde_json::from_str(&text).unwrap();
+        age(&mut json);
+        assert_ne!(
+            json,
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        );
+        std::fs::write(path, json.to_string()).unwrap();
+    }
+}
+
 /// nubjs/nub#670: several failed dependency builds are ALL reported, in build
 /// order, and the install exits with the first failing script's own exit code
 /// — the contract npm, pnpm and `nub run` already keep. Pinned through the
@@ -1926,15 +2126,6 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
             || stderr.contains("WARN_NUB_NODE_GYP_BOOTSTRAP_FAILED"),
         "the failed up-front resolve must warn rather than abort the install: {stderr}"
     );
-
-    // Windows aborts node at startup under the build jail (`ncrypto::CSPRNG`
-    // assertion), so the build script cannot run there at all and the install
-    // fails for a reason this test does not own. Asserting success anyway would
-    // pin an unrelated platform defect. Where the jail can run node, the full
-    // contract holds.
-    if stderr.contains("ncrypto::CSPRNG") {
-        return;
-    }
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1944,6 +2135,135 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
         dir.join("node_modules/plainbuild/built-ok").exists(),
         "the approved build script must still have run: {stderr}"
     );
+}
+
+/// A script in the build jail runs Node and an installed tool, for which it needs the
+/// system's variables on Windows, and gets the user's certificates and switches. What can
+/// hold a secret stays out, and so do proxies where the jail closes the network. On
+/// Windows it closes nothing, and the install says so.
+#[test]
+fn a_jailed_build_gets_the_variables_that_programs_need() {
+    let dir = pm_tmpdir("jail-variables");
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"packageManager":"pnpm@10.20.0","dependencies":{"closed":"file:./closed","open":"file:./open"}}"#,
+    );
+    write(
+        "pnpm-workspace.yaml",
+        "packages: []\ndangerouslyAllowAllBuilds: true\njailBuilds: true\njailBuildPermissions:\n  open:\n    network: true\n",
+    );
+    write(".npmrc", "registry=http://127.0.0.1:1/\nfetch-retries=0\n");
+    write(
+        "tool/package.json",
+        r#"{"name":"tool","version":"1.0.0","bin":"tool.js"}"#,
+    );
+    write(
+        "tool/tool.js",
+        "#!/usr/bin/env node\nconsole.log('the tool ran');\n",
+    );
+    for name in ["closed", "open"] {
+        write(
+            &format!("{name}/package.json"),
+            &format!(
+                r#"{{"name":"{name}","version":"1.0.0","dependencies":{{"tool":"file:../tool"}},"scripts":{{"postinstall":"node record.js"}}}}"#
+            ),
+        );
+        write(
+            &format!("{name}/record.js"),
+            "const tool = require('child_process').execSync('tool', { encoding: 'utf8' }).trim();\n\
+             require('fs').writeFileSync('record.json', JSON.stringify({ tool, env: process.env }));\n",
+        );
+    }
+
+    let warning = "WARN_NUB_JAIL_LIMITS_ONLY_VARIABLES";
+    let out = scratch::nub()
+        .arg("install")
+        .current_dir(&dir)
+        .env("SSL_CERT_FILE", "/acme/ca.pem")
+        .env("ACME_SKIP_DOWNLOAD", "1")
+        .env("ACME_LICENSE", "hunter2")
+        .env("HTTPS_PROXY", "http://127.0.0.1:2")
+        .output()
+        .expect("failed to spawn nub");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    for (name, reaches_network) in [("closed", cfg!(windows)), ("open", true)] {
+        let record = std::fs::read(dir.join("node_modules").join(name).join("record.json"))
+            .unwrap_or_else(|error| panic!("{name}'s script left no record: {error}\n{stderr}"));
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["tool"], "the tool ran");
+        let env = |variable: &str| record["env"][variable].as_str();
+        assert_eq!(env("SSL_CERT_FILE"), Some("/acme/ca.pem"), "{name}");
+        assert_eq!(env("ACME_SKIP_DOWNLOAD"), Some("1"), "{name}");
+        assert_eq!(env("ACME_LICENSE"), None, "{name}");
+        let proxy = reaches_network.then_some("http://127.0.0.1:2");
+        assert_eq!(env("HTTPS_PROXY"), proxy, "{name}");
+    }
+    let once = if cfg!(windows) { 1 } else { 0 };
+    assert_eq!(stderr.matches(warning).count(), once, "{stderr}");
+}
+
+/// Nub keeps the Node that a project pins in the user's cache, which a script in the build
+/// jail can't find from its temporary home. node-gyp's cache is empty there too, and it
+/// has no network to fill it.
+#[cfg(unix)]
+#[test]
+fn a_jailed_build_runs_the_node_that_the_project_pins_and_has_its_headers() {
+    let dir = pm_tmpdir("jail-pinned-node");
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(".node-version", "24.0.0\n");
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"packageManager":"pnpm@10.20.0","dependencies":{"dep":"file:./dep"}}"#,
+    );
+    write(
+        "pnpm-workspace.yaml",
+        "packages: []\ndangerouslyAllowAllBuilds: true\njailBuilds: true\n",
+    );
+    write(".npmrc", "registry=http://127.0.0.1:1/\nfetch-retries=0\n");
+    write(
+        "dep/package.json",
+        r#"{"name":"dep","version":"1.0.0","scripts":{"install":"node build.js","postinstall":"node node-gyp.js rebuild"}}"#,
+    );
+    let node = scratch::home().join(".cache/nub/node/24.0.0");
+    std::fs::create_dir_all(node.join("bin")).unwrap();
+    std::fs::create_dir_all(node.join("include/node")).unwrap();
+    std::fs::write(
+        node.join("include/node/node_version.h"),
+        "#define NODE_MAJOR_VERSION 24\n#define NODE_MINOR_VERSION 0\n#define NODE_PATCH_VERSION 0\n",
+    )
+    .unwrap();
+    let gyp_cache = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
+    nub_core::test_support::write_executable(
+        &node.join("bin/node"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo v24.0.0 && exit\necho \"$@\" >> ran\n\
+             cp -RL \"$HOME/{gyp_cache}/node-gyp/24.0.0\" headers 2>/dev/null\nexit 0\n"
+        ),
+    );
+
+    let (_, stderr, code) = run_install(&dir, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    let dep = dir.join("node_modules/dep");
+    let ran = std::fs::read_to_string(dep.join("ran")).unwrap_or_default();
+    assert!(ran.contains("build.js"), "{ran:?}: {stderr}");
+    for file in ["installVersion", "include/node/node_version.h"] {
+        assert!(dep.join("headers").join(file).is_file(), "{file}: {stderr}");
+    }
 }
 
 /// A cold CI install must link only the optional platform variants it actually

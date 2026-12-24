@@ -959,7 +959,7 @@ mod help_tests {
     }
 }
 
-pub(crate) use npmrc_first::npmrc_set;
+pub(crate) use npmrc_first::{npmrc_replace, npmrc_set};
 
 /// The npmrc-first write routing for non-shared keys. See the module doc
 /// for the policy; this module owns the predicate (mirrored from the
@@ -988,8 +988,8 @@ mod npmrc_first {
         /// pnpm-named file is never written for v10/v9 (they read `.npmrc`), nor
         /// for non-pnpm / nub identity (brand boundary).
         ProjectWorkspaceYaml,
-        /// Layout scalar under every incumbent, or another non-shared scalar
-        /// outside pnpm v11 → the project `.npmrc` (the
+        /// Layout scalar or one that no pnpm has under every incumbent, or another
+        /// non-shared scalar outside pnpm v11 → the project `.npmrc` (the
         /// neutral home: every tool reads it, no pnpm-branded file emitted,
         /// never `config.toml`). Covers pnpm v10/v9 (they read scalars from
         /// `.npmrc`), the unknown-pnpm-version default (safest for the dominant
@@ -1056,6 +1056,10 @@ mod npmrc_first {
             Some(meta) if !scalar_to_yaml && meta.npmrc_keys.is_empty() => {
                 SetRoute::Refuse(no_npmrc_home_error(meta))
             }
+            // One that no pnpm has stays out of `pnpm-workspace.yaml`, where pnpm 12 stops on
+            // a setting it doesn't know once the project pins it. Nub reads it from `.npmrc`
+            // under every package manager.
+            Some(meta) if meta.not_in_pnpm => SetRoute::ProjectNpmrc,
             // Known scalar (including canonical dotted names like
             // `peerDependencyRules.allowedVersions`).
             Some(_) => scalar_route,
@@ -1120,13 +1124,8 @@ mod npmrc_first {
         if let Some(err) = no_npmrc_home_refusal(key) {
             return Err(err);
         }
-        let Some(home) = home_dir() else {
-            return Err(anyhow!(
-                "nub config set --global: could not locate the home directory\n\
-                 \x20\x20set HOME (or USERPROFILE on Windows) to point at your user config"
-            ));
-        };
-        let path = home.join(".npmrc");
+        let path = aube::commands::npmrc::user_npmrc_path()
+            .map_err(|err| anyhow!("nub config set --global: {err}"))?;
         let (sweep, write_key) = write_plan(key);
         npmrc_set(&path, &sweep, &write_key, value)?;
         report_set(&write_key, value, &path);
@@ -1152,14 +1151,6 @@ mod npmrc_first {
     /// The same map-refusal error as the project path, by meta.
     pub(super) fn map_setting_error_for(meta: &SettingMeta) -> anyhow::Error {
         map_setting_error(meta.name)
-    }
-
-    /// `~/.npmrc` home, honoring `HOME` (Unix) / `USERPROFILE` (Windows).
-    fn home_dir() -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
     }
 
     /// Mirror of the engine's `is_npm_shared_key` (crate-private at the
@@ -1235,6 +1226,15 @@ mod npmrc_first {
         write_key: &str,
         value: &str,
     ) -> Result<()> {
+        npmrc_replace(path, sweep, &[(write_key.to_string(), value.to_string())])
+    }
+
+    /// [`npmrc_set`] for any number of lines in place of the swept ones, none included.
+    pub(crate) fn npmrc_replace(
+        path: &Path,
+        sweep: &[String],
+        lines: &[(String, String)],
+    ) -> Result<()> {
         // Only a missing file is empty, as in the engine's `NpmrcEdit::load`:
         // reading an unreadable file (UTF-16, say) as empty would replace it.
         let original = match std::fs::read_to_string(path) {
@@ -1245,13 +1245,12 @@ mod npmrc_first {
             }
         };
         let mut out: Vec<String> = Vec::new();
-        let mut written = false;
-        let assignment = format!(
-            "{}={}",
-            aube_npmrc::encode(write_key),
-            aube_npmrc::encode(value)
-        );
-        let mut in_section = false;
+        let mut written = lines.is_empty();
+        let assignments = lines.iter().map(|(key, value)| {
+            format!("{}={}", aube_npmrc::encode(key), aube_npmrc::encode(value))
+        });
+        let assignments: Vec<String> = assignments.collect();
+        let (mut in_section, mut found) = (false, false);
         for line in aube_npmrc::lines(&original) {
             in_section |= aube_npmrc::is_section_header(line);
             let defines_key = !in_section
@@ -1259,18 +1258,22 @@ mod npmrc_first {
                     let base = aube_settings::npmrc_base_key(k);
                     sweep.iter().any(|s| s == k || s == base)
                 });
+            found |= defines_key;
             if defines_key {
                 if !written {
-                    out.push(assignment.clone());
+                    out.extend(assignments.iter().cloned());
                     written = true;
                 }
             } else {
                 out.push(line.to_string());
             }
         }
+        if lines.is_empty() && !found {
+            return Ok(());
+        }
         if !written {
             let at = aube_npmrc::setting_insert_index(&out);
-            out.insert(at, assignment);
+            out.splice(at..at, assignments);
         }
         let mut text = out.join("\n");
         text.push('\n');
@@ -1470,6 +1473,16 @@ mod npmrc_first {
                 classify_set("some-custom-key", false),
                 SetRoute::ProjectNpmrc
             ));
+            // pnpm 12 stops on a setting it doesn't know in the yaml once the project pins
+            // it, so one that no pnpm has goes to `.npmrc` in the yaml-home case too.
+            let nub_only = meta::all().filter(|it| it.not_in_pnpm && !it.npm_shared);
+            for meta in nub_only.filter(|it| it.type_ != "object") {
+                assert!(
+                    matches!(classify_set(meta.name, true), SetRoute::ProjectNpmrc),
+                    "{} is a setting no pnpm has, so it belongs in .npmrc",
+                    meta.name
+                );
+            }
         }
 
         /// A layout scalar ignores the scalar home entirely. Routing it by the

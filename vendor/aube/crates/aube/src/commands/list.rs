@@ -8,9 +8,10 @@
 //! No state changes — this is a pure read. Doesn't touch `node_modules/`,
 //! doesn't hit the network, doesn't take the project lock.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
 use aube_util::named_registry::plain_version;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -455,8 +456,8 @@ fn run_filtered(
 /// `aube list -g` — enumerate globally-installed packages. Works entirely
 /// off the global directory; no project, no lockfile, no network.
 fn run_global(args: &ListArgs) -> miette::Result<()> {
-    let layout = super::global::GlobalLayout::resolve()?;
-    let mut packages = super::global::scan_packages(&layout.pkg_dir);
+    let pkg_dir = super::global::pkg_dir()?;
+    let mut packages = super::global::scan_packages(&pkg_dir);
     packages.sort_by(|a, b| a.aliases.first().cmp(&b.aliases.first()));
 
     // For each alias, read its installed version from the install dir's
@@ -531,7 +532,7 @@ fn run_global(args: &ListArgs) -> miette::Result<()> {
                 eprintln!("(no matching global packages)");
                 return Ok(());
             }
-            println!("{}", layout.pkg_dir.display());
+            println!("{}", pkg_dir.display());
             let last_idx = rows.len().saturating_sub(1);
             for (i, (name, version, path)) in rows.iter().enumerate() {
                 let name = aube_util::terminal::sanitize_inline(name);

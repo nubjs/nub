@@ -253,14 +253,9 @@ impl Linker {
         self
     }
 
-    /// Configure pnpm's `public-hoist-pattern`. Each input is a glob
-    /// matched against package names; a leading `!` flips it into a
-    /// negation. After the usual direct-dep symlinks, every non-local
-    /// package whose name matches at least one positive pattern and
-    /// no negation gets a top-level `node_modules/<name>` symlink.
-    /// Invalid patterns are silently dropped (same tolerance as
-    /// pnpm), so a typo in `.npmrc` degrades to "not hoisted" instead
-    /// of failing the install.
+    /// Configure pnpm's `public-hoist-pattern`, read as [`NamePatterns`].
+    /// After the usual direct-dep symlinks, every non-local package whose
+    /// name matches gets a top-level `node_modules/<name>` symlink.
     pub fn with_public_hoist_pattern(mut self, patterns: &[String]) -> Self {
         self.public_hoist = NamePatterns::new(patterns);
         self
@@ -276,15 +271,11 @@ impl Linker {
         self
     }
 
-    /// Configure pnpm's `hoist-pattern`. Each input is a glob matched
-    /// against package names; a leading `!` flips it into a negation.
-    /// Every non-local package in the graph whose name matches at
-    /// least one positive pattern (and no negation) gets a
+    /// Configure pnpm's `hoist-pattern`, read as [`NamePatterns`]. Every
+    /// non-local package in the graph whose name matches gets a
     /// `node_modules/.aube/node_modules/<name>` symlink — the hidden
-    /// fallback dir for Node's parent-directory walk. Invalid
-    /// patterns are silently dropped (pnpm parity). Supplying an
-    /// empty list or only-negation list means "hoist nothing";
-    /// leaving this unconfigured keeps the default `*` match.
+    /// fallback dir for Node's parent-directory walk. An empty list hoists
+    /// nothing; leaving this unconfigured keeps the default `*` match.
     pub fn with_hoist_pattern(mut self, patterns: &[String]) -> Self {
         self.hoist_pattern = NamePatterns::new(patterns);
         self
@@ -425,29 +416,22 @@ impl Linker {
     }
 }
 
-/// A `hoist-pattern` or `public-hoist-pattern`: globs matched against package
-/// names, case-insensitively, where a leading `!` negates. Invalid patterns
-/// are dropped (pnpm parity), so a typo degrades to "not hoisted".
+/// A `hoist-pattern` or `public-hoist-pattern`, read by pnpm's matcher.
 #[derive(Debug, Clone, Default)]
-pub struct NamePatterns {
-    positives: Vec<glob::Pattern>,
-    negations: Vec<glob::Pattern>,
-}
+pub struct NamePatterns(aube_util::name_match::NameMatcher);
 
 impl NamePatterns {
     pub fn new(patterns: &[String]) -> Self {
-        let mut names = Self::default();
-        push_glob_patterns(patterns, &mut names.positives, &mut names.negations);
-        names
+        Self(aube_util::name_match::NameMatcher::for_project(patterns))
     }
 
-    /// No positive pattern, so nothing matches.
+    /// No pattern, so nothing matches.
     pub fn is_empty(&self) -> bool {
-        self.positives.is_empty()
+        self.0.is_empty()
     }
 
     pub fn matches(&self, name: &str) -> bool {
-        matches_with_negations(name, &self.positives, &self.negations)
+        self.0.matches(name)
     }
 }
 
@@ -478,42 +462,4 @@ pub fn hoists_workspace_member(
     public_hoist: &NamePatterns,
 ) -> bool {
     shamefully_hoist || public_hoist.matches(name)
-}
-
-fn push_glob_patterns(
-    raw: &[String],
-    positives: &mut Vec<glob::Pattern>,
-    negations: &mut Vec<glob::Pattern>,
-) {
-    for r in raw {
-        let (neg, body) = match r.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, r.as_str()),
-        };
-        let Ok(pat) = glob::Pattern::new(body) else {
-            continue;
-        };
-        if neg {
-            negations.push(pat);
-        } else {
-            positives.push(pat);
-        }
-    }
-}
-
-fn matches_with_negations(
-    name: &str,
-    positives: &[glob::Pattern],
-    negations: &[glob::Pattern],
-) -> bool {
-    if positives.is_empty() {
-        return false;
-    }
-    let opts = glob::MatchOptions {
-        case_sensitive: false,
-        require_literal_separator: false,
-        require_literal_leading_dot: false,
-    };
-    positives.iter().any(|p| p.matches_with(name, opts))
-        && !negations.iter().any(|p| p.matches_with(name, opts))
 }

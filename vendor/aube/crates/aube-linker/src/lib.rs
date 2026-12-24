@@ -35,7 +35,7 @@ pub use disk_materialize::{
 pub use error::Error;
 pub use hoisted::{HoistedPlacements, ReusableHoisted};
 pub use link::build_nested_link_targets;
-pub use materialize::validate_package_link_name;
+pub use materialize::{dep_link_path, validate_package_link_name};
 pub(crate) use materialize::{invalidate_stale_index_for_package, validate_index_key};
 pub use patches::Patches;
 pub use patches::{apply_multi_file_patch, copy_package_from_store};
@@ -45,7 +45,9 @@ pub use sweep::{
     Unlisted, is_physical_importer, mkdirp, remove_dir_all_with_retry, remove_published_dir,
     rename_dir, sweep_all_staging_dirs, sweep_stale_tmp_dirs,
 };
-pub(crate) use sweep::{sweep_stale_top_level_entries, try_remove_entry};
+pub(crate) use sweep::{
+    shipped_by_linked_directories, sweep_stale_top_level_entries, try_remove_entry,
+};
 #[cfg(windows)]
 pub use sys::win_shim_paths;
 pub use sys::{

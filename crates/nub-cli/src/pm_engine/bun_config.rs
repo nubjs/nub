@@ -54,11 +54,7 @@ pub(super) fn global_bunfig_path() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(nub_core::home::bun_home)
         .map(|dir| dir.join(".bunfig.toml"))
 }
 

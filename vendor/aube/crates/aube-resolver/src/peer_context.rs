@@ -32,18 +32,21 @@
 //! `detect_unmet_peers`.
 
 mod bind;
+mod copies;
 mod database;
 mod name;
 mod own;
 
+pub(crate) use copies::ProjectCopies;
+
 use crate::satisfies_peer;
-use crate::{FxHashMap, FxHashSet};
+use crate::{FxHashMap, FxHashSet, PackageExtension};
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
 use aube_util::PeerHoisting;
 use bind::{Binding, Reached};
 pub use database::DatabasePeers;
 use own::OwnDependency;
-pub(crate) use own::{restore_own_peers, take_own_peers};
+pub(crate) use own::{peers_in_scope, restore_own_peers, take_own_peers};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A peer dependency whose declared range doesn't match the version the
@@ -343,7 +346,7 @@ pub fn hoist_auto_installed_peers(
 /// Behind an alias is another package than that name says. npm and Bun take it anyway, and
 /// pnpm never does. In a tree that Yarn laid out a package loads whatever has the name, so
 /// an alias counts there as long as nothing else does.
-fn peer_candidates<'g>(
+pub(crate) fn peer_candidates<'g>(
     packages: impl Iterator<Item = &'g LockedPackage>,
     hoisting: PeerHoisting,
 ) -> FxHashMap<&'g str, Vec<&'g LockedPackage>> {
@@ -366,7 +369,7 @@ fn peer_candidates<'g>(
 
 /// The highest semver version among `packages` that `qualifies`. An unparseable
 /// version never wins.
-fn highest_version<'g>(
+pub(crate) fn highest_version<'g>(
     packages: impl Iterator<Item = &'g LockedPackage>,
     qualifies: impl Fn(&LockedPackage) -> bool,
 ) -> Option<&'g LockedPackage> {
@@ -722,17 +725,23 @@ impl PeerContextOptions {
 /// siblings). Fresh resolves call it internally from
 /// `Resolver::resolve`.
 pub fn apply_peer_contexts(graph: LockfileGraph, options: &PeerContextOptions) -> LockfileGraph {
-    apply_hoisted_peer_contexts(graph, &AutoInstalledPeers::new(), options)
+    apply_hoisted_peer_contexts(graph, &AutoInstalledPeers::new(), options, None)
 }
 
-/// [`apply_peer_contexts`] over a graph whose importers also hold `auto_installed`.
+/// [`apply_peer_contexts`] over a graph whose importers also hold `auto_installed`. With
+/// `copies`, a copy of a project gives way to a link where that comes to the same.
 pub(crate) fn apply_hoisted_peer_contexts(
     mut canonical: LockfileGraph,
     auto_installed: &AutoInstalledPeers,
     options: &PeerContextOptions,
+    copies: Option<&ProjectCopies<'_>>,
 ) -> LockfileGraph {
-    let bound = Binding::new(&canonical, auto_installed, &options.rules()).distinct();
-    let named = name::contextualize(bound, &canonical, options);
+    // npm's tree can install a version no edge of the graph reaches: the graph keeps one
+    // copy's edges per version, and another copy resolves a dependency from where it sits.
+    let only_in_tree = canonical.only_reached_through_npm_tree();
+    let mut binding = Binding::new(&canonical, auto_installed, &options.rules());
+    binding.place_alone(only_in_tree.iter().map(String::as_str));
+    let named = name::contextualize(binding.distinct(), &canonical, options, copies);
     (canonical.importers, canonical.packages) = named;
     canonical
 }
@@ -762,8 +771,10 @@ pub(crate) fn apply_hoisted_peer_contexts(
 ///   a fidelity gap, never a runtime break, since a later install reads the
 ///   written lockfile as an already-resolved incumbent and consumes the
 ///   suffixes as-is.
+/// * For the same reason no `packageExtensions` repair is made, so the
+///   written lockfile holds only the repairs its source recorded.
 pub fn peer_pass_for_import(
-    graph: LockfileGraph,
+    mut graph: LockfileGraph,
     kind: LockfileKind,
     project_dir: &std::path::Path,
     lockfile_per_project: bool,
@@ -771,11 +782,20 @@ pub fn peer_pass_for_import(
     if kind.records_peer_contexts() {
         return graph;
     }
+    // No other format has npm's tree, so nothing is kept for it alone.
+    graph.npm_tree.clear();
     let options = PeerContextOptions {
         parent_replaces_dependency: kind == LockfileKind::YarnBerry,
         ..PeerContextOptions::default()
     };
-    resolve_lockfile_peers(graph, project_dir, &options, lockfile_per_project, |_| {})
+    resolve_lockfile_peers(
+        graph,
+        project_dir,
+        &options,
+        lockfile_per_project,
+        &[],
+        |_| {},
+    )
 }
 
 /// Resolve the peers of a graph read from a lockfile that records no peer
@@ -786,20 +806,27 @@ pub fn peer_pass_for_import(
 ///
 /// With `lockfile_per_project` each project is alone in it: a package finds a peer
 /// among those of its project, never in another one.
+///
+/// Such a lockfile records each package as its manifest declares it, so the
+/// peers `extensions` add on a resolve are added again here.
 pub fn resolve_lockfile_peers(
     mut graph: LockfileGraph,
     project_dir: &std::path::Path,
     options: &PeerContextOptions,
     lockfile_per_project: bool,
+    extensions: &[PackageExtension],
     mut filter: impl FnMut(&mut LockfileGraph),
 ) -> LockfileGraph {
+    let by_name = crate::package_ext::extensions_by_name(extensions);
     for pkg in graph.packages.values_mut() {
-        pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
+        let extensions = by_name.get(pkg.registry_name()).into_iter().flatten();
+        crate::package_ext::repair_locked_peers(pkg, extensions.copied());
     }
     let options = &PeerContextOptions {
         hoisting: PeerHoisting::Placed,
         ..*options
     };
+    crate::package_ext::bind_repaired_peers(&mut graph, options.hoisting);
     let importer_member_links =
         crate::resolve::lockfile_member_links(&graph, project_dir, |_| true);
     let mut member_links = BTreeMap::new();
@@ -810,7 +837,7 @@ pub fn resolve_lockfile_peers(
         let mut graph = hoist_missing_peers(graph, &mut auto_installed, options);
         let links = crate::resolve::link_workspace_members(&mut graph, &importer_member_links);
         member_links.extend(links);
-        let mut graph = apply_hoisted_peer_contexts(graph, &auto_installed, options);
+        let mut graph = apply_hoisted_peer_contexts(graph, &auto_installed, options, None);
         // The hoisted importer entries were scaffolding for the passes above; pnpm
         // never surfaces auto-installed peers as importer deps.
         remove_auto_installed_peers(&mut graph, &auto_installed);
@@ -1288,7 +1315,7 @@ mod tests {
                 alias.alias_of = Some("other".to_string());
                 let options = PeerContextOptions::default();
                 let dir = std::path::Path::new(".");
-                let out = resolve_lockfile_peers(graph, dir, &options, false, |_| {});
+                let out = resolve_lockfile_peers(graph, dir, &options, false, &[], |_| {});
                 assert_eq!(
                     reach(&out, ".", path),
                     expected,

@@ -1,6 +1,8 @@
+use crate::local_source::importer_specifier;
 use crate::{ResolveTask, Unlocked};
-use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph, SectionPrecedence};
+use aube_lockfile::{DepType, DirectDep, LocalSource, LockfileGraph, SectionPrecedence};
 use aube_manifest::PackageJson;
+use aube_util::name_match::NamePatternSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Seed the BFS queue with direct deps from every importer manifest, each
@@ -24,7 +26,7 @@ pub(super) fn seed_direct_deps(
         for name in manifest
             .optional_dependencies
             .keys()
-            .filter(|name| ignored_optional_dependencies.contains(*name))
+            .filter(|name| ignored_optional_dependencies.matches_name(name))
         {
             tracing::debug!(
                 "ignoring optional dependency {name} (pnpm.ignoredOptionalDependencies)"
@@ -33,7 +35,12 @@ pub(super) fn seed_direct_deps(
         let links_members = importer_path == "." && precedence == SectionPrecedence::Npm;
         let member = move |name: &str| workspace_members.get(name).filter(|_| links_members);
         let mut linked_members = BTreeSet::new();
-        for (name, range, dep_type) in aube_lockfile::declared_dependencies(
+        for aube_lockfile::Declaration {
+            name,
+            range,
+            dep_type,
+            ..
+        } in aube_lockfile::declared_dependencies(
             manifest,
             ignored_optional_dependencies,
             precedence.for_importer(importer_path),
@@ -107,8 +114,19 @@ pub(super) fn kept_optional_peers(
                 continue;
             }
             let package = locked.packages.get(&row.dep_path);
-            let package = package.filter(|it| it.local_source.is_none() && !moves(&row.name));
-            let asked = package.map_or_else(|| range.to_string(), LockedPackage::exact_range);
+            let asked = match package.filter(|_| !moves(&row.name)) {
+                Some(package) => match &package.local_source {
+                    None => package.exact_range(),
+                    // The range finds the workspace's own project again.
+                    Some(LocalSource::Link(_)) => range.to_string(),
+                    // The lockfile's path starts at the root, whose spelling stays.
+                    Some(source) if importer == "." => source.specifier(),
+                    // Bun 1.3 looks for it in the member's folder, 1.5 in the root.
+                    Some(LocalSource::Tarball(_)) => continue,
+                    Some(source) => importer_specifier(&source.specifier(), importer),
+                },
+                None => range.to_string(),
+            };
             let mut task =
                 ResolveTask::root(row.name.clone(), asked, DepType::Optional, importer.clone());
             task.original_specifier = Some(range.to_string());

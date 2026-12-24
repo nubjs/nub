@@ -219,6 +219,7 @@ aube-npmrc = { path = "crates/aube-npmrc", version = "2" }
 aube-util = { path = "crates/aube-util", version = "2" }
 nub-host-guard = { path = "../../crates/nub-host-guard" }
 nub-given-files = { path = "../../crates/nub-given-files" }
+nub-home = { path = "../../crates/nub-home" }
 nub-package-json = { path = "../../crates/nub-package-json" }
 
 [profile.dev]

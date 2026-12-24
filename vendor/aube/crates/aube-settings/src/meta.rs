@@ -149,6 +149,10 @@ pub struct SettingMeta {
     /// engine-context posture uses this to drop the workspace-YAML
     /// source for exactly these settings.
     pub layout: bool,
+    /// Marks a setting that no pnpm release has. pnpm 11's list of what counts
+    /// in `.npmrc` is a rule for pnpm's own settings, so one of these is read
+    /// from `.npmrc` in a pnpm 11 project too.
+    pub not_in_pnpm: bool,
     /// Managed hardening policy for this setting. Empty means the setting
     /// cannot be enforced by managed config in v1.
     pub managed_policy: &'static str,
@@ -232,6 +236,15 @@ pub fn is_layout_npmrc_key(key: &str) -> bool {
     SETTINGS
         .iter()
         .any(|meta| meta.layout && meta.npmrc_keys.contains(&key) && is_supported(meta.name))
+}
+
+/// Whether an `.npmrc` key spells a setting that no pnpm release has, under any
+/// of its aliases.
+pub fn is_not_in_pnpm_npmrc_key(key: &str) -> bool {
+    let key = npmrc_base_key(key);
+    SETTINGS
+        .iter()
+        .any(|meta| meta.not_in_pnpm && meta.npmrc_keys.contains(&key) && is_supported(meta.name))
 }
 
 /// Look up a setting by its canonical pnpm name. `SETTINGS` is

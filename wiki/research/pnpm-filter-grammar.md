@@ -278,7 +278,7 @@ Whether a selection keeps the workspace root depends on the command, and `--incl
 
 The root package (the `package.json` at `workspaceDir`) is a candidate like any other project, so a selector can name it. Whether a selection that names no project keeps it depends on the command. For `run`, `exec`, `add` and `test`, pnpm appends an exclusion selector for the root (`!{<workspaceDir>}`) when no inclusion selector is present, so `-r` and `--filter '!a'` leave it out; `install`, `remove`, `update`, `list` and the other commands keep it. The exclusion is skipped when `--include-workspace-root` is set, or when the workspace patterns are absent or are exactly `["."]`.
 
-`--include-workspace-root` only suppresses that exclusion. It adds nothing to a selection an inclusion selector already decided, so `--filter a --include-workspace-root` selects `a` alone. `-w` (`--workspace-root`) appends `{<workspaceDir>}` as a selector.
+`--include-workspace-root` only suppresses that exclusion. It adds nothing to a selection an inclusion selector already decided, so `--filter a --include-workspace-root` selects `a` alone. With neither `-r` nor a selector it has no effect: `run` and `exec` stay in the current package. `-w` (`--workspace-root`) appends `{<workspaceDir>}` as a selector.
 
 ---
 
@@ -349,3 +349,4 @@ Revision history, naming the pnpm source revision each pass was read against.
 - 2026-12-22 — Nub's project graph applies overrides, as pnpm 11.29's and 12's do. Read against `workspace-projects-graph` in pnpm 12.30.1 and measured on both.
 - 2026-12-22 — A `workspace:` path in an override starts where the project's pnpm starts it. Measured on pnpm 10.34.10, 11.28.6, 11.28.7, 11.29.1, 12.14.0, 12.15.0 and 12.30.1.
 - 2026-12-22 — An edge to a sibling doesn't depend on what the registry has, though an install in a pnpm project now does.
+- 2026-12-23 — Section 10: `--include-workspace-root` alone starts no recursive run, measured with pnpm 10.34.4, 11.29.1, and 12.30.1.

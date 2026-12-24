@@ -89,6 +89,16 @@ impl LockedPackage {
         format!("{}@{}", self.registry_name(), self.version_in_key())
     }
 
+    /// Whether `other`, locked under the same key, is this package and not another of that
+    /// version: a repository, an archive, or a folder in a registry's place, or what an
+    /// alias names.
+    pub(crate) fn is_same_package(&self, other: &Self) -> bool {
+        let hashes = self.integrity.as_ref().zip(other.integrity.as_ref());
+        self.registry_name() == other.registry_name()
+            && self.local_source == other.local_source
+            && hashes.is_none_or(|(ours, theirs)| ours == theirs)
+    }
+
     /// The name and version that the registry has it under.
     fn identity(&self) -> (&str, &str) {
         (self.registry_name(), &self.version)

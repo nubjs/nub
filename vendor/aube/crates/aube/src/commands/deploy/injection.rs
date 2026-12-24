@@ -12,8 +12,9 @@
 //! verbatim and don't recurse.
 use super::DeployArgs;
 use super::filtering::StripFields;
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 

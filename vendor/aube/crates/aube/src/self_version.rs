@@ -9,7 +9,8 @@
 //! and a guard env var makes a misbehaving install degrade to a
 //! warning instead of an exec loop.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use std::path::{Path, PathBuf};
 
 /// Loop guard: set on the re-exec'd child. If the child *still*

@@ -23,53 +23,6 @@ _setup_workspace_fixture() {
 	cp -r "$PROJECT_ROOT/fixtures/workspace/"* .
 }
 
-@test "aube install: dependenciesMeta.injected copies workspace sibling" {
-	_setup_workspace_fixture
-
-	# Flip @test/lib from a symlinked workspace dep to an injected
-	# one in the consumer (@test/app). After install the top-level
-	# entry should be a symlink into a `.aube/...+inject_...`
-	# directory that contains a real copy of lib's files — proving
-	# the consumer sees a hard snapshot, not the source tree.
-	cat >packages/app/package.json <<-'EOF'
-		{
-		  "name": "@test/app",
-		  "version": "1.0.0",
-		  "dependencies": {
-		    "@test/lib": "workspace:*",
-		    "is-even": "^1.0.0"
-		  },
-		  "dependenciesMeta": {
-		    "@test/lib": { "injected": true }
-		  }
-		}
-	EOF
-
-	run aube install
-	assert_success
-
-	# Top-level entry resolves through `.aube/.../+inject_.../node_modules/@test/lib`
-	resolved="$(readlink -f packages/app/node_modules/@test/lib)"
-	[[ "$resolved" == *"/node_modules/.aube/"*"+inject_"*"/node_modules/@test/lib" ]]
-
-	# Injected copy is a real directory with lib's files present.
-	assert_file_exists "$resolved/package.json"
-	assert_file_exists "$resolved/index.js"
-
-	# Source modification does NOT leak into the consumer — the
-	# injected snapshot is decoupled from the source tree.
-	echo "// MUTATED" >>packages/lib/index.js
-	run grep -q MUTATED "$resolved/index.js"
-	assert_failure
-
-	# Injected copy still has a working resolver walk: is-odd is
-	# reachable from the injected @test/lib via a sibling symlink.
-	cd packages/app
-	run node index.js
-	assert_success
-	assert_output --partial "isOdd(3): true"
-}
-
 @test "aube install: workspace with virtualStoreDir outside node_modules" {
 	_setup_workspace_fixture
 
@@ -100,54 +53,6 @@ _setup_workspace_fixture() {
 	assert_dir_exists packages/lib/node_modules
 
 	# End-to-end resolution still works.
-	cd packages/app
-	run node index.js
-	assert_success
-	assert_output --partial "isOdd(3): true"
-}
-
-@test "aube install: dependenciesMeta.injected honors virtualStoreDir" {
-	_setup_workspace_fixture
-
-	# Same fixture as above, but relocate the virtual store so
-	# apply_injected has to consult virtualStoreDir instead of
-	# assuming `node_modules/.aube`. If the setting isn't threaded
-	# into inject, either the injected entry lands at the wrong
-	# path (breaking top-level resolution) or the sibling-symlink
-	# pass quietly drops every registry dep (breaking the require
-	# walk for is-odd).
-	cat >>.npmrc <<-'EOF'
-
-		virtual-store-dir=node_modules/.custom-vs
-	EOF
-
-	cat >packages/app/package.json <<-'EOF'
-		{
-		  "name": "@test/app",
-		  "version": "1.0.0",
-		  "dependencies": {
-		    "@test/lib": "workspace:*",
-		    "is-even": "^1.0.0"
-		  },
-		  "dependenciesMeta": {
-		    "@test/lib": { "injected": true }
-		  }
-		}
-	EOF
-
-	run aube install
-	assert_success
-
-	# Injected entry landed under the custom dir, not the default.
-	assert_dir_exists node_modules/.custom-vs
-	run test -e node_modules/.aube
-	assert_failure
-
-	resolved="$(readlink -f packages/app/node_modules/@test/lib)"
-	[[ "$resolved" == *"/node_modules/.custom-vs/"*"+inject_"*"/node_modules/@test/lib" ]]
-
-	# Sibling-symlink pass found the registry deps under the
-	# custom dir — is-odd is reachable from the injected copy.
 	cd packages/app
 	run node index.js
 	assert_success

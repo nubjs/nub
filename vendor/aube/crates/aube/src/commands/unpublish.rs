@@ -29,11 +29,12 @@ use crate::commands::exportable_manifest::{
     ensure_registry_address, publish_registry, published_name,
 };
 use crate::commands::{encode_package_name, ensure_registry_auth_for_package, split_name_spec};
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
 use aube_util::url::redact_url;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use serde_json::Value;
 
 #[derive(Debug, usage_rs::Args)]

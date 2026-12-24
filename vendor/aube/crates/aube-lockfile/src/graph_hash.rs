@@ -78,10 +78,18 @@ pub fn engine_name_default(node_version: &str) -> EngineName {
     EngineName(format!("{}-node{major}", platform_name()))
 }
 
-/// [`engine_name_default`], or the platform alone when no Node version could
-/// be resolved: a package that builds still gets a path of its own.
+/// Goes up when the builds so far can't be trusted, and every dependency is built again.
+///
+/// 2: before it, a dependency's scripts could run on another Node than the one in the
+/// name they are filed under.
+pub const BUILD_REVISION: u32 = 2;
+
+/// What a build is filed under: [`engine_name_default`], or the platform alone when no
+/// Node version could be resolved, since a package that builds still gets a path of its
+/// own. [`BUILD_REVISION`] follows it.
 pub fn engine_name(node_version: Option<&str>) -> EngineName {
-    node_version.map_or_else(|| EngineName(platform_name()), engine_name_default)
+    let engine = node_version.map_or_else(platform_name, |version| engine_name_default(version).0);
+    EngineName(format!("{engine}-{BUILD_REVISION}"))
 }
 
 /// The `<os>-<arch>` prefix of [`engine_name_default`] on its own, for

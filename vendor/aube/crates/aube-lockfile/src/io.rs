@@ -85,6 +85,20 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format is npm's, under either name it gives the file. npm
+    /// reads and writes a shrinkwrap exactly as it does a package-lock.json, so
+    /// ask this rather than compare with one of the two.
+    pub fn is_npm(self) -> bool {
+        match self {
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => true,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether a project's own required peers are among its dependencies when
     /// `auto-install-peers` is on, as pnpm, npm 7+ and Bun install them. Yarn
     /// installs none, so a yarn.lock never lists them. Exhaustive, so a new
@@ -451,7 +465,7 @@ fn write_lockfile_with(
         let trusted = trusted_now(&graph, project_dir, manifest);
         graph.to_mut().trusted_dependencies = trusted;
     }
-    if kind == LockfileKind::Pnpm {
+    if kind.records_peer_contexts() {
         let importers = graph.importers.keys();
         let manifests: Vec<_> = importers
             .filter_map(|importer| {
@@ -459,24 +473,7 @@ fn write_lockfile_with(
                 Some((importer.clone(), own.into_owned()))
             })
             .collect();
-        let projects = crate::Projects {
-            root: project_dir,
-            manifests: &manifests,
-            read: &|path: &Path| aube_manifest::PackageJson::from_path(path).ok(),
-        };
-        let graph = graph.to_mut();
-        graph.record_project_fields(projects, existing.as_ref());
-    }
-    // With the line, pnpm takes every link in the file for good. Without it, its next
-    // install adds the copies again that a resolve here replaced with links.
-    let keeps_copies = |existing: &LockfileGraph| {
-        existing.settings.inject_workspace_packages
-            && existing
-                .project_copies()
-                .all(|copy| graph.packages.contains_key(copy))
-    };
-    if graph.settings.inject_workspace_packages && !existing.as_ref().is_some_and(keeps_copies) {
-        graph.to_mut().settings.inject_workspace_packages = false;
+        graph.to_mut().record_project_fields(&manifests, kind);
     }
     let graph = &*graph;
 
@@ -543,7 +540,11 @@ fn changed_text(
     manifest: &aube_manifest::PackageJson,
     kind: LockfileKind,
 ) -> Result<Option<String>, Error> {
-    if kind != LockfileKind::Bun && lockfile_write_is_noop(existing, kind, graph) {
+    let project_dir = path.parent().unwrap_or(Path::new(""));
+    if kind != LockfileKind::Bun
+        && lockfile_write_is_noop(existing, kind, graph)
+        && (!kind.is_npm() || records_projects(existing, kind, project_dir, manifest))
+    {
         return Ok(None);
     }
     let text = render(path, graph, manifest, kind)?;
@@ -675,9 +676,8 @@ fn settle_runtime_pins(
             if range == pin.specifier {
                 return true;
             }
-            pin.specifier = range.to_string();
             let keeps =
-                aube_semver::Range::parse(range).is_some_and(|r| r.satisfies_str(&pin.version));
+                aube_semver::Range::parse(&range).is_some_and(|r| r.satisfies_str(&pin.version));
             if !keeps {
                 tracing::warn!(
                     code = aube_codes::warnings::WARN_AUBE_RUNTIME_PIN_NOT_RECORDED,
@@ -686,6 +686,7 @@ fn settle_runtime_pins(
                     project_dir.join(importer).join("package.json").display(),
                 );
             }
+            pin.specifier = range;
             keeps
         });
         !pins.is_empty()
@@ -738,8 +739,26 @@ fn records_the_same(existing: &LockfileGraph, kind: LockfileKind, new: &Lockfile
     }
     lockfile_write_is_noop(existing, kind, new)
         && existing.bun_lockfile_version == new.bun_lockfile_version
+        && existing.recorded_projects == new.recorded_projects
         && project_fields(existing).eq(project_fields(new))
         && project_peers(existing).eq(project_peers(new))
+}
+
+/// Whether `existing`, as read from the lockfile a write replaces, records of every
+/// project what its `package.json` says now. The graphs of the two are the same where
+/// only a license has changed, or a declaration that another section replaces.
+fn records_projects(
+    existing: &LockfileGraph,
+    kind: LockfileKind,
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> bool {
+    let projects = crate::Projects {
+        root: project_dir,
+        manifests: &[(".".to_string(), manifest.clone())],
+        read: &|path| aube_manifest::PackageJson::from_path(path).ok(),
+    };
+    existing.check_projects_drift(kind, projects, false) == crate::DriftStatus::Fresh
 }
 
 /// Whether `a` and `b` record the same config in a `kind` lockfile.
@@ -763,14 +782,18 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         patched_dependencies,
         patched_dependency_hashes,
         workspace_extra_fields,
+        npm_header,
+        packages,
         // Read as if it had been right, `b` has to be written.
         unlinked_members: _,
         // The file keeps its form until something else changes in it.
         registries_in_keys: _,
-        // The identity hash covers these.
+        // Only the file has it: `changed_text` compares it.
+        recorded_projects: _,
+        // The identity hash covers these, but for what `packageExtensions` added.
         importers: _,
-        packages: _,
         // What a resolve finds out, or carries over from the file.
+        npm_tree: _,
         times: _,
         skipped_optional_dependencies: _,
         bun_config_version: _,
@@ -784,6 +807,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 auto_install_peers,
                 exclude_links_from_lockfile,
                 dedupe_peers,
+                add_missing_peer_types,
                 peers_suffix_max_length,
                 inject_workspace_packages,
                 resolution,
@@ -795,6 +819,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
             *auto_install_peers == b.settings.auto_install_peers
                 && *exclude_links_from_lockfile == b.settings.exclude_links_from_lockfile
                 && *dedupe_peers == b.settings.dedupe_peers
+                && *add_missing_peer_types == b.settings.add_missing_peer_types
                 && *peers_suffix_max_length == b.settings.peers_suffix_max_length
                 && *inject_workspace_packages == b.settings.inject_workspace_packages
                 && *resolution == b.settings.resolution
@@ -822,12 +847,24 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 let owned = entries.map(|(c, n, s)| (c.clone(), n.clone(), s.clone()));
                 owned.collect()
             };
+            fn extended(
+                packages: &BTreeMap<String, LockedPackage>,
+            ) -> BTreeMap<String, &crate::AppliedExtension> {
+                let packages = packages.values();
+                packages
+                    .filter_map(|pkg| Some((pkg.source_key(), pkg.applied_extension.as_deref()?)))
+                    .collect()
+            }
             *overrides == b.overrides
                 && *trusted_dependencies == b.trusted_dependencies
                 && *patched_dependencies == b.patched_dependencies
                 && ranges(a) == ranges(b)
+                && extended(packages) == extended(&b.packages)
         }
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => b.unlinked_members.is_empty(),
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+            let hash = &b.npm_header.package_extensions_hash;
+            npm_header.package_extensions_hash == *hash && b.unlinked_members.is_empty()
+        }
         LockfileKind::Yarn | LockfileKind::YarnBerry => true,
     }
 }

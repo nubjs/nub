@@ -285,26 +285,7 @@ pub fn split_name_spec(input: &str) -> (&str, Option<&str>) {
     (input, None)
 }
 
-/// `String.prototype.localeCompare` under the `en` collation npm and pnpm sort
-/// with, for ASCII: punctuation and symbols first, in the collation's order,
-/// then digits, then letters case-insensitively, lowercase first on an
-/// otherwise equal string.
-pub fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
-    const PUNCTUATION: &[u8] = b"_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
-    fn collation_key(byte: u8) -> (u8, u8) {
-        if let Some(rank) = PUNCTUATION.iter().position(|&mark| mark == byte) {
-            return (0, rank as u8);
-        }
-        match byte {
-            b'0'..=b'9' => (1, byte),
-            _ => (2, byte.to_ascii_lowercase()),
-        }
-    }
-    left.bytes()
-        .map(collation_key)
-        .cmp(right.bytes().map(collation_key))
-        .then_with(|| right.cmp(left))
-}
+pub use crate::collate::locale_compare;
 
 #[cfg(test)]
 mod tests {
@@ -475,56 +456,5 @@ mod tests {
     #[test]
     fn split_empty_version_kept_as_some() {
         assert_eq!(split_name_spec("lodash@"), ("lodash", Some("")));
-    }
-
-    #[test]
-    fn locale_compare_orders_ascii_as_node_does() {
-        // Every printable ASCII character, sorted with `localeCompare(b, "en")`
-        // under Node 26.
-        let node = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ";
-        let mut chars: Vec<String> = (33u8..127).map(|byte| (byte as char).to_string()).collect();
-        chars.sort_by(|a, b| locale_compare(a, b));
-        assert_eq!(chars.concat(), node);
-    }
-
-    #[test]
-    fn locale_compare_matches_node() {
-        // `Array.prototype.sort` with `localeCompare`, run under Node 26.
-        let sorted = [
-            "_x",
-            "-x",
-            ".x",
-            "@a/b",
-            "@x",
-            "/x",
-            "0x",
-            "7zip",
-            "a_b",
-            "a-b",
-            "a.b",
-            "a@b",
-            "a/b",
-            "a1",
-            "A1",
-            "ab",
-            "ax",
-            "Ax",
-            "foo",
-            "foo_bar",
-            "foo-bar",
-            "foo.bar",
-            "foo1",
-            "foobar",
-            "jsonstream",
-            "JSONStream",
-        ];
-        for pair in sorted.windows(2) {
-            assert!(
-                locale_compare(pair[0], pair[1]).is_lt(),
-                "{} must sort before {}",
-                pair[0],
-                pair[1]
-            );
-        }
     }
 }

@@ -115,6 +115,12 @@
       "exit_code": 22
     },
     {
+      "name": "ERR_AUBE_SOURCE_NOT_ALLOWED",
+      "category": "Resolver",
+      "description": "In an npm project, `allow-git`, `allow-remote`, `allow-file`, or `allow-directory` keeps a dependency out. npm 12 sets the first two to `none`.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_TRUST_DOWNGRADE",
       "category": "Resolver",
       "description": "Picked version dropped trust evidence the prior version had (`trustPolicy=no-downgrade`).",
@@ -459,7 +465,7 @@
     {
       "name": "ERR_AUBE_INVALID_PACKAGE_EXTENSION",
       "category": "Manifest / workspace",
-      "description": "A `packageExtensions` entry had an invalid object shape or non-string dependency range.",
+      "description": "A `packageExtensions` entry had an invalid object shape or non-string dependency range, or npm can't apply it.",
       "exit_code": null
     },
     {
@@ -789,6 +795,18 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_EARLIER_BUILD_KEPT",
+      "category": "Install lifecycle",
+      "description": "A dependency's build scripts failed where a build by an earlier version of aube exists. That version could run them on another Node than the project's, so its builds are made again once. The install keeps the earlier build and goes on, and the next one tries again. The warning goes away once the scripts have run, for example with network access.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_JAIL_LIMITS_ONLY_VARIABLES",
+      "category": "Install lifecycle",
+      "description": "An install with `jailBuilds` ran a dependency's script on Windows. There the jail only keeps environment variables back and gives the script a temporary home. It limits neither files nor the network, as it does on macOS and Linux. Printed once per install, and only when a script runs.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED",
       "category": "Install lifecycle",
       "description": "Jailed builds were requested but node-gyp could not be prepared for them (a jailed script cannot bootstrap it itself). The install continues: builds that don't use node-gyp are unaffected, and one that does will fail with node-gyp's own error.",
@@ -903,6 +921,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_IGNORED_PACKAGE_EXTENSION",
+      "category": "Settings / config validation",
+      "description": "A `packageExtensions` entry of a Bun project was malformed and skipped, as Bun does.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE",
       "category": "Settings / config validation",
       "description": "A `minimumReleaseAgeExclude` entry was malformed and skipped.",
@@ -930,12 +954,6 @@
       "name": "WARN_AUBE_UNUSED_PATCH",
       "category": "Settings / config validation",
       "description": "A declared `patchedDependencies` key matched no installed package, downgraded from an error by `allowUnusedPatches`.",
-      "exit_code": null
-    },
-    {
-      "name": "WARN_AUBE_INVALID_PEER_PATTERN",
-      "category": "Settings / config validation",
-      "description": "A `peerDependencyRules` pattern was unparseable and skipped.",
       "exit_code": null
     },
     {
@@ -983,7 +1001,7 @@
     {
       "name": "WARN_AUBE_WORKSPACE_PACKAGE_MISSING_NAME",
       "category": "Update / prerelease",
-      "description": "A discovered workspace package had no `name` field, so update skipped local workspace version registration for it.",
+      "description": "A workspace package has no `name`: `update` can't match a dependency to it, and in a Bun project nothing is installed for it.",
       "exit_code": null
     },
     {
@@ -1248,6 +1266,12 @@
       "name": "WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED",
       "category": "Lockfile",
       "description": "The project pins pnpm 11 or later (`devEngines.packageManager`, or a v12+ `packageManager` field) but the pinned pnpm could not be resolved, so `pnpm-lock.yaml` does not record it in `packageManagerDependencies`. pnpm's `--frozen-lockfile` refuses such a lockfile; the next install retries.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED",
+      "category": "Lockfile",
+      "description": "A lockfile-only install could not fetch the packages that bundle dependencies, so the npm lockfile it wrote has no `inBundle` entries for what they bundle.",
       "exit_code": null
     },
     {

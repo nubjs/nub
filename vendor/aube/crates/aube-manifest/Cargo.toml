@@ -14,10 +14,12 @@ include = ["src/**/*.rs"]
 aube-codes = { workspace = true }
 aube-settings = { workspace = true }
 aube-util = { workspace = true }
+indexmap = { workspace = true }
 miette = { workspace = true }
 pathdiff = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+smallvec = { workspace = true }
 sonic-rs = { workspace = true }
 yaml_serde = { workspace = true }
 yamlpath = { workspace = true, optional = true }

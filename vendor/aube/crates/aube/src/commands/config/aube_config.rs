@@ -1,6 +1,7 @@
 use super::{literal_aliases, setting_for_key, settings_meta};
 use crate::commands::npmrc::symlink_target_or_self;
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 use yaml_serde::Value as YamlValue;
@@ -126,7 +127,7 @@ pub(crate) fn user_aube_config_path() -> miette::Result<Option<PathBuf>> {
     if let Some(dir) = aube_util::env::xdg_config_home() {
         return Ok(Some(dir.join(ns).join("config.toml")));
     }
-    let home = aube_util::env::home_dir().ok_or_else(|| {
+    let home = aube_util::home::shell_home().ok_or_else(|| {
         miette!(
             "could not locate home directory. set HOME or USERPROFILE to point at {} config",
             aube_util::prog()

@@ -1,5 +1,5 @@
 use crate::{DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
 /// Resolve a transitive dep name from the perspective of a package at
@@ -31,13 +31,18 @@ pub(super) fn resolve_nested_by(
     dep_name: &str,
     holds: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    let mut base = pkg_install_path.to_string();
+    const SEGMENT: &str = "/node_modules/";
+    let mut base = pkg_install_path;
+    let mut candidate = String::with_capacity(base.len() + SEGMENT.len() + dep_name.len());
     loop {
-        let candidate = if base.is_empty() {
-            format!("node_modules/{dep_name}")
+        candidate.clear();
+        candidate.push_str(base);
+        candidate.push_str(if base.is_empty() {
+            &SEGMENT[1..]
         } else {
-            format!("{base}/node_modules/{dep_name}")
-        };
+            SEGMENT
+        });
+        candidate.push_str(dep_name);
         if holds(&candidate) {
             return Some(candidate);
         }
@@ -45,18 +50,30 @@ pub(super) fn resolve_nested_by(
             return None;
         }
         // Walk up one level: strip the trailing "/node_modules/<pkg>" segment.
-        if let Some(idx) = base.rfind("/node_modules/") {
-            base.truncate(idx);
+        base = if let Some((above, _)) = split_last_node_modules(base) {
+            above
         } else if base.starts_with("node_modules/") {
             // A top-level path like "node_modules/foo" — next step is root.
-            base.clear();
-        } else if let Some(idx) = base.rfind('/') {
-            // A member target directory: its parent directory is next.
-            base.truncate(idx);
+            ""
         } else {
-            base.clear();
-        }
+            // A member target directory: its parent directory is next.
+            base.rsplit_once('/').map_or("", |(parent, _)| parent)
+        };
     }
+}
+
+/// `path.rsplit_once("/node_modules/")`, which the placement and every
+/// resolution walk ask of each path they meet, so it looks only at the last
+/// few separators rather than set up a substring search each time.
+pub(super) fn split_last_node_modules(path: &str) -> Option<(&str, &str)> {
+    let mut end = path.len();
+    while let Some(slash) = path[..end].rfind('/') {
+        if let Some(name) = path[slash..].strip_prefix("/node_modules/") {
+            return Some((&path[..slash], name));
+        }
+        end = slash;
+    }
+    None
 }
 
 /// Extract a package name from an install path like `node_modules/foo`,
@@ -99,33 +116,15 @@ pub(crate) fn dep_path_tail<'a>(name: &str, dep_path: &'a str) -> &'a str {
         })
 }
 
-/// Render a segment list `["foo", "bar"]` as an npm-style install
-/// path `node_modules/foo/node_modules/bar`. Empty list → empty
-/// string (the root importer key).
-pub(crate) fn segments_to_install_path(segs: &[String]) -> String {
-    if segs.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("node_modules/");
-    for (i, s) in segs.iter().enumerate() {
-        if i > 0 {
-            out.push_str("/node_modules/");
-        }
-        out.push_str(s);
-    }
-    out
-}
-
 /// Build a hoist + nest tree from a flat [`LockfileGraph`]-derived
 /// `canonical` map. Returned keys are segment lists — an empty list
 /// is the root importer; `["foo"]` is the hoisted top-level `foo`;
 /// `["foo", "bar"]` is a nested `bar` living under `foo` when the
 /// version conflict forced it off the top.
 ///
-/// Shared by the npm and bun writers, which both model a hoisted
-/// nested `node_modules` layout and differ only in how they render
-/// the segment list as a lookup key. Yarn v1 has no nesting and
-/// doesn't use this function.
+/// The bun writer's layout. The npm writer places as Arborist does
+/// instead (`place.rs`). Yarn v1 has no nesting and doesn't use this
+/// function.
 ///
 /// Algorithm:
 ///   1. Place each root direct dep at `[name]`.
@@ -138,40 +137,14 @@ pub(crate) fn segments_to_install_path(segs: &[String]) -> String {
 ///      if that slot is occupied by a different version, nest at
 ///      `[...parent, child]`.
 ///   3. Cycles terminate because each segment-list is placed at most once.
+///
+/// Two versions that depend on each other in turn (`a@1` on `b@1`, that on `a@2`, on
+/// `b@2`, on `a@1`) would nest forever, and a tree without links can't hold them: they
+/// are an error for the file at `path`.
 pub(crate) fn build_hoist_tree(
     path: &Path,
     canonical: &BTreeMap<String, &LockedPackage>,
     roots: &[DirectDep],
-    preferred_roots: Option<&BTreeMap<String, String>>,
-) -> Result<BTreeMap<Vec<String>, String>, Error> {
-    build_linked_hoist_tree(path, canonical, roots, preferred_roots, None)
-}
-
-/// The folders of a tree that links them, as npm's does, where others copy them.
-#[derive(Default)]
-pub(crate) struct LinkedFolders {
-    /// The root's own links, by name, with the key each leads to. The tree does not
-    /// place them, but nothing else may take their names at the root: a package of
-    /// the same name nests under its dependent instead.
-    pub(crate) held: BTreeMap<String, String>,
-    /// The folders whose dependencies the tree places, by key, with their paths. Node
-    /// looks for these from the folder itself, so what can't go to the root goes to the
-    /// folder's `node_modules`, under a first segment of `./<path>`.
-    pub(crate) with_dependencies: BTreeMap<String, String>,
-}
-
-/// [`build_hoist_tree`] for a tree that links its folders, for the file at `path`.
-///
-/// Two versions that depend on each other in turn (`a@1` on `b@1`, that on `a@2`, on
-/// `b@2`, on `a@1`) would nest forever. A tree with links ends where a package comes up
-/// again below itself: that slot leads back to the one above ([`earlier_copy`]). One
-/// without them can't hold such packages.
-pub(crate) fn build_linked_hoist_tree(
-    path: &Path,
-    canonical: &BTreeMap<String, &LockedPackage>,
-    roots: &[DirectDep],
-    preferred_roots: Option<&BTreeMap<String, String>>,
-    folders: Option<&LinkedFolders>,
 ) -> Result<BTreeMap<Vec<String>, String>, Error> {
     let mut placed: BTreeMap<Vec<String>, String> = BTreeMap::new();
     let mut queue: VecDeque<(Vec<String>, String)> = VecDeque::new();
@@ -186,48 +159,6 @@ pub(crate) fn build_linked_hoist_tree(
             queue.push_back((segs, key));
         }
     }
-    let mut held = Vec::new();
-    for (name, key) in folders.into_iter().flat_map(|folders| &folders.held) {
-        let root_slot = vec![name.clone()];
-        if !placed.contains_key(&root_slot) {
-            placed.insert(root_slot.clone(), key.clone());
-            held.push(root_slot);
-        }
-    }
-    for (key, path) in folders
-        .into_iter()
-        .flat_map(|folders| &folders.with_dependencies)
-    {
-        queue.push_back((vec![format!("./{path}")], key.clone()));
-    }
-    let is_link = |key: &str| {
-        folders.is_some()
-            && canonical
-                .get(key)
-                .is_some_and(|pkg| is_folder(&pkg.local_source))
-    };
-
-    // npm preserves an existing valid top-level placement when an install
-    // changes an unrelated dependency. Seed those choices before traversing
-    // transitives so the first BFS path to a multi-version package does not
-    // arbitrarily replace the version npm had already hoisted. Direct roots
-    // above remain authoritative, and the reachability gate prevents stale
-    // lockfile entries from surviving after their last edge is removed.
-    if let Some(preferred_roots) = preferred_roots {
-        let from_folders = queue.iter().map(|(_, key)| key.clone()).collect();
-        let reachable = reachable_canonical_keys(canonical, from_folders, is_link);
-        for (name, key) in preferred_roots {
-            if !reachable.contains(key) {
-                continue;
-            }
-            let root_slot = vec![name.clone()];
-            if placed.contains_key(&root_slot) {
-                continue;
-            }
-            placed.insert(root_slot.clone(), key.clone());
-            queue.push_back((root_slot, key.clone()));
-        }
-    }
 
     while let Some((parent_segs, parent_key)) = queue.pop_front() {
         let Some(pkg) = canonical.get(&parent_key).copied() else {
@@ -235,25 +166,47 @@ pub(crate) fn build_linked_hoist_tree(
         };
         let above = (1..=parent_segs.len()).filter_map(|depth| placed.get(&parent_segs[..depth]));
         let above: Vec<&str> = above.map(String::as_str).collect();
-        if folders.is_some() {
-            if above[..above.len().saturating_sub(1)].contains(&parent_key.as_str()) {
-                continue;
-            }
-        } else if let Some(cycle) = repeated_round(&above) {
+        if let Some(cycle) = repeated_round(&above) {
             return Err(Error::DependencyCycle {
                 path: path.to_path_buf(),
                 cycle: [cycle, &cycle[..1]].concat().join(" > "),
             });
         }
+        // What `bun.lock` has of the package's tarball is beneath it from the start.
+        for bundled in &pkg.bun_bundled {
+            let segs = [parent_segs.as_slice(), &bundled.path].concat();
+            placed.insert(segs, bundled.package.clone());
+        }
         let mut child_entries: Vec<(String, String)> = Vec::new();
         for (child_name, child_value) in &pkg.dependencies {
+            if pkg.ships(child_name) {
+                continue;
+            }
             if let Some(child_key) = canonical_child(canonical, child_name, child_value) {
                 child_entries.push((child_name.clone(), child_key));
             }
         }
 
         for (child_name, child_key) in child_entries {
-            match ancestor_resolution(&parent_segs, &child_name, &child_key, &placed) {
+            let mut hit = ancestor_resolution(&parent_segs, &child_name, &child_key, &placed);
+            // Bun never hoists a folder that it copies: whatever depends on one has it right
+            // below. Only a peer is met from above, and so is the folder inside itself.
+            let is_copied = |child: &&LockedPackage| {
+                matches!(child.local_source, Some(LocalSource::Directory(_)))
+            };
+            let is_inside_itself = || {
+                (0..parent_segs.len()).any(|at| {
+                    parent_segs[at] == child_name
+                        && placed.get(&parent_segs[..=at]) == Some(&child_key)
+                })
+            };
+            if canonical.get(&child_key).is_some_and(is_copied)
+                && pkg.declares_dependency(&child_name)
+                && !is_inside_itself()
+            {
+                hit = AncestorHit::Shadowed;
+            }
+            match hit {
                 AncestorHit::Match => continue,
                 AncestorHit::Shadowed => {
                     // An intermediate ancestor carries a *different*
@@ -267,9 +220,7 @@ pub(crate) fn build_linked_hoist_tree(
                     // carry the right version.
                     let mut nested = parent_segs.clone();
                     nested.push(child_name.clone());
-                    if placed.insert(nested.clone(), child_key.clone()).is_none()
-                        && !is_link(&child_key)
-                    {
+                    if placed.insert(nested.clone(), child_key.clone()).is_none() {
                         queue.push_back((nested, child_key));
                     }
                 }
@@ -285,7 +236,6 @@ pub(crate) fn build_linked_hoist_tree(
                     if placed
                         .insert(root_slot.clone(), child_key.clone())
                         .is_none()
-                        && !is_link(&child_key)
                     {
                         queue.push_back((root_slot, child_key));
                     }
@@ -294,9 +244,6 @@ pub(crate) fn build_linked_hoist_tree(
         }
     }
 
-    for root_slot in &held {
-        placed.remove(root_slot);
-    }
     Ok(placed)
 }
 
@@ -310,51 +257,12 @@ fn repeated_round<'a, 'k>(above: &'a [&'k str]) -> Option<&'a [&'k str]> {
     })
 }
 
-/// The install path above `install_path` that holds the same package, `key`: npm writes
-/// a link to it instead of a further copy.
-pub(super) fn earlier_copy<'p>(
-    placed: &BTreeMap<String, String>,
-    install_path: &'p str,
-    key: &str,
-) -> Option<&'p str> {
-    let mut path = install_path;
-    while let Some((above, _)) = path.rsplit_once("/node_modules/") {
-        if placed.get(above).is_some_and(|held| held == key) {
-            return Some(above);
-        }
-        path = above;
-    }
-    None
-}
-
 /// Whether a package is a folder rather than something to fetch.
 pub(super) fn is_folder(source: &Option<LocalSource>) -> bool {
     matches!(
         source,
         Some(LocalSource::Link(_) | LocalSource::Directory(_))
     )
-}
-
-fn reachable_canonical_keys(
-    canonical: &BTreeMap<String, &LockedPackage>,
-    mut queue: VecDeque<String>,
-    is_link: impl Fn(&str) -> bool,
-) -> BTreeSet<String> {
-    let mut reachable: BTreeSet<String> = queue.iter().cloned().collect();
-    while let Some(key) = queue.pop_front() {
-        let Some(pkg) = canonical.get(&key).copied() else {
-            continue;
-        };
-        for (child_name, child_value) in &pkg.dependencies {
-            if let Some(child_key) = canonical_child(canonical, child_name, child_value)
-                && reachable.insert(child_key.clone())
-                && !is_link(&child_key)
-            {
-                queue.push_back(child_key);
-            }
-        }
-    }
-    reachable
 }
 
 /// Three-way result of an ancestor-chain lookup. Differentiating
