@@ -9686,6 +9686,71 @@ fn an_install_in_ci_writes_the_lockfile_it_would_elsewhere() {
     }
 }
 
+/// pnpm 12's `--frozen-lockfile` requires the pinned pnpm at the head of
+/// `pnpm-lock.yaml`. A lockfile without it, from an older Nub or from an install that
+/// couldn't reach the registry, isn't up to date: the next install adds it.
+#[test]
+fn a_pnpm_lockfile_without_the_pinned_pnpm_gets_it() {
+    let registry = Registry::start(&["leaf@1.0.0", "pnpm@12.16.1"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let engine = json!({ "name": "pnpm", "version": "^12.16.1", "onFail": "warn" });
+    let pin = json!({ "devEngines": { "packageManager": engine } });
+    let leaf = json!({ "dependencies": { "leaf": "1.0.0" } });
+    let (manager, file) = ("pnpm@12.16.1", "pnpm-lock.yaml");
+    for layout in ["project", "settings", "member", "no lockfile"] {
+        let (project, at) = if layout == "member" {
+            let project = registry.workspace(manager, &pin, &[("a", leaf.clone())]);
+            let at = project.dir.join("packages/a");
+            (project, at)
+        } else {
+            let project = registry.project();
+            let mut manifest = json!({ "name": "app", "packageManager": manager });
+            manifest["devEngines"] = pin["devEngines"].clone();
+            manifest["dependencies"] = leaf["dependencies"].clone();
+            project.write("package.json", &manifest.to_string());
+            let at = project.dir.clone();
+            (project, at)
+        };
+        if layout == "settings" {
+            // Settings alone make no workspace, so this one doesn't waive the pin.
+            project.write("pnpm-workspace.yaml", "sharedWorkspaceLockfile: false\n");
+        }
+        let home = project.home.clone();
+        let at = Project { dir: at, home };
+        at.nub_outside_ci(&["install"]);
+        let recorded = project.read(file);
+        let pinned = "    packageManagerDependencies:\n      pnpm:\n        \
+                      specifier: ^12.16.1\n        version: 12.16.1\n";
+        assert!(recorded.contains(pinned), "{layout}:\n{recorded}");
+        let (_, unpinned) = recorded.split_once("\n---\n").unwrap();
+        project.write(file, unpinned);
+
+        // An offline install that has nothing on pnpm warns, and a frozen one doesn't mind.
+        std::fs::remove_dir_all(project.home.join(".cache")).unwrap();
+        let offline = at.nub_outside_ci(&["install", "--offline"]);
+        let warning = "PACKAGE_MANAGER_PIN_NOT_RECORDED";
+        assert!(offline.contains(warning), "{layout}:\n{offline}");
+        at.nub_outside_ci(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.read(file), unpinned, "{layout}");
+
+        let expected = match layout {
+            // It stays as it is, and so nobody waits for the pin.
+            "no lockfile" => {
+                project.write("pnpm-workspace.yaml", "lockfile: false\n");
+                unpinned
+            }
+            _ => &recorded,
+        };
+        at.nub_outside_ci(&["install"]);
+        assert_eq!(project.read(file), expected, "{layout}");
+        let again = at.nub_outside_ci(&["install"]);
+        assert!(again.contains("Already up to date"), "{layout}:\n{again}");
+        assert_eq!(project.read(file), expected, "{layout}");
+    }
+}
+
 /// pnpm clones the address its lockfile records. pnpm 11 records one that works:
 /// SSH's where only SSH reaches the repository or the project asks for it, HTTPS's
 /// otherwise. pnpm 12 always records HTTPS's. Either ends in `.git` however the
@@ -14672,6 +14737,29 @@ fn a_trust_policy_needs_publish_times_where_the_project_says_so() {
             }
         }
     }
+}
+
+/// Unasked, Nub refuses a version with less evidence than an earlier one had, before it
+/// links anything.
+#[test]
+fn a_version_that_lost_its_evidence_stops_an_install() {
+    let both: &[&str] = &["publisher", "provenance"];
+    let registry = Registry::start(&two_releases(["signed@1.0.0", "signed@1.1.0"], [both, &[]]));
+    let project = registry.project();
+    let manifest = r#"{ "name": "app", "dependencies": { "signed": "1.1.0" } }"#;
+    project.write("package.json", manifest);
+    // The check leaves out what is this old.
+    let npmrc = project.read(".npmrc");
+    project.write(".npmrc", &format!("{npmrc}trustPolicyIgnoreAfter=0\n"));
+    let out = project.run(&["install"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(23), "{stderr}");
+    assert!(stderr.contains("ERR_NUB_TRUST_DOWNGRADE"), "{stderr}");
+    assert!(!project.dir.join("node_modules/signed").exists());
+
+    project.write(".npmrc", &npmrc);
+    project.nub(&["install"]);
+    assert_eq!(project.installed("signed"), "1.1.0");
 }
 
 /// `add` saves the version that the install takes, or none.
