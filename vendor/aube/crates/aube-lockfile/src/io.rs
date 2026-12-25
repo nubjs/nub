@@ -152,6 +152,21 @@ impl LockfileKind {
         }
     }
 
+    /// Whether `engine-strict` refuses an install over an `engines.node` that the
+    /// running Node doesn't meet. npm and pnpm have the setting, and Yarn 1 refuses
+    /// without one. Bun and Yarn 2 and later never compare the field, so the
+    /// setting is a leftover there. Exhaustive, so a new kind has to answer.
+    pub fn honors_engine_strict(self) -> bool {
+        match self {
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn => true,
+            LockfileKind::YarnBerry | LockfileKind::Bun => false,
+        }
+    }
+
     /// What an install does with a package that something requires and that
     /// doesn't run on this machine. npm and Yarn 1 refuse to install one, which
     /// no install here does. Exhaustive, so a new kind has to answer.

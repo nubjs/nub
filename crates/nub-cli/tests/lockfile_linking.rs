@@ -7303,6 +7303,73 @@ fn a_switch_records_the_overrides_in_the_lockfile_of_every_project() {
     assert_eq!(member.load("leaf"), "1.0.0");
 }
 
+/// npm gives a package what is in the folder, an alias of another package included. A nested
+/// override that reaches the alias on a second path doesn't turn it into the package it is
+/// named after, whether that has the version or not.
+#[test]
+fn an_alias_stays_its_package_where_a_nested_override_reaches_it() {
+    let exports = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        exports("core@1.0.0", &[], "module.exports = 'core 1.0.0';"),
+        exports("core@1.1.0", &[], "module.exports = 'core 1.1.0';"),
+        exports(
+            "fork@1.0.0",
+            &["low@1.0.0"],
+            "module.exports = 'fork 1.0.0';",
+        ),
+        exports(
+            "fork@1.2.0",
+            &["low@1.0.0"],
+            "module.exports = 'fork 1.2.0';",
+        ),
+        exports("low@1.0.0", &[], ""),
+        exports(
+            "user@1.0.0",
+            &["core@^1.0.0"],
+            "module.exports = require('core');",
+        ),
+        exports(
+            "wrap@1.0.0",
+            &["user@1.0.0"],
+            "module.exports = require('user');",
+        ),
+        exports(
+            "alias@1.0.0",
+            &["core@npm:fork@^1.0.0"],
+            "module.exports = require('core');",
+        ),
+        exports(
+            "deep@1.0.0",
+            &["alias@1.0.0"],
+            "module.exports = require('alias');",
+        ),
+    ]);
+    for (core, other, expected) in [
+        ("npm:fork@1.2.0", "wrap", "fork 1.2.0"),
+        ("npm:fork@1.0.0", "wrap", "fork 1.0.0"),
+        ("1.1.0", "deep", "core 1.1.0"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "npm@12.2.0",
+            "dependencies": { "core": core, other: "1.0.0" },
+        });
+        manifest["overrides"][other] = json!({ "low": "1.0.0" });
+        project.write("package.json", &manifest.to_string());
+        for command in ["install", "ci"] {
+            project.nub(&[command]);
+            for name in ["core", other] {
+                assert_eq!(project.load(name), expected, "{core}: {name}, {command}");
+            }
+        }
+    }
+}
+
 /// Yarn 4's lockfile names no resolution, and has `npm:` before every range. A switch
 /// that fails leaves the project on Yarn, with the catalogs that reading it takes.
 #[test]
@@ -11863,6 +11930,57 @@ fn engines_are_checked_against_a_pinned_node_that_is_not_here_yet() {
         project.write(".node-version", pin);
         project.nub(&["install"]);
         assert_eq!(project.load("tool"), "tool", "{pin:?}");
+    }
+}
+
+/// npm and pnpm have `engine-strict`, and Yarn 1 refuses without it. Bun and Yarn 2 and
+/// later never compare `engines`, so an `.npmrc` that still sets it stops nothing there.
+#[test]
+fn engine_strict_stops_an_install_only_where_the_package_manager_would() {
+    let spec = "tool@1.0.0";
+    let registry = Registry::start(&[Package {
+        spec,
+        engine: ">=30.2.0",
+        source: "module.exports = 'tool';",
+        ..Default::default()
+    }]);
+    for (manager, kind, refused) in [
+        ("npm@11.21.3", LockfileKind::Npm, true),
+        ("pnpm@10.34.10", LockfileKind::Pnpm, true),
+        ("yarn@1.22.22", LockfileKind::Yarn, true),
+        ("yarn@4.19.0", LockfileKind::YarnBerry, false),
+        ("bun@1.5.0", LockfileKind::Bun, false),
+    ] {
+        let project = registry.project();
+        let npmrc = project.read(".npmrc") + "engine-strict=true\n";
+        project.write(".npmrc", &npmrc);
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write(".node-version", "30.1.0\n");
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": manager,
+            "dependencies": { "tool": "1.0.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        if kind != LockfileKind::Bun {
+            let lockfile = registry.lockfile(kind, &[spec], &[spec]);
+            project.write(kind.filename(), &lockfile);
+        }
+        for command in ["install", "ci"] {
+            let out = project.run(&[command]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mismatch = "wanted node >=30.2.0, got 30.1.0";
+            assert!(stderr.contains(mismatch), "{manager}, {command}: {stderr}");
+            let stopped = stderr.contains("ERR_NUB_UNSUPPORTED_ENGINE");
+            assert_eq!(stopped, refused, "{manager}, {command}: {stderr}");
+            assert_eq!(
+                out.status.success(),
+                !refused,
+                "{manager}, {command}: {stderr}"
+            );
+            if !refused {
+                assert_eq!(project.load("tool"), "tool", "{manager}, {command}");
+            }
+        }
     }
 }
 
