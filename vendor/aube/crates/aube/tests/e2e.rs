@@ -2422,6 +2422,70 @@ fn a_github_package_from_a_bun_lockfile_takes_one_archive() {
     }
 }
 
+/// A lockfile made from a `bun.lock` has the digits and the hash from there. The archive
+/// they are of is enough for an install here too, and other bytes stop it. Resolved again,
+/// the package gets its whole commit, and the hash of the archive that GitHub has for that.
+#[test]
+fn a_github_package_from_a_converted_bun_lockfile_takes_buns_archive() {
+    let _guard = e2e_lock();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let files = [("package.json", r#"{"name":"tool","version":"1.0.0"}"#)];
+    // The digits of the commit, and of an annotated tag.
+    for id in [&commit[..7], "fedcba9"] {
+        let wrapper = format!("acme-tool-{id}");
+        let bytes = github_archive(commit, &wrapper, &files);
+        let hash = aube_store::sha512_integrity(&bytes);
+        let (proxy, requests) = serve_codeload("/acme/tool/".to_string(), bytes);
+        let sandbox = |hash: &str| {
+            let sbx = Sandbox::new();
+            let entry = format!(r#"["tool@github:acme/tool#{id}", {{}}, "{wrapper}", "{hash}"]"#);
+            // No clone leaves this machine.
+            locked_by_bun(&sbx, proxy, "file:///nowhere/", &entry);
+            sbx.cmd().arg("import").assert().success();
+            fs::remove_file(sbx.project.join("bun.lock")).unwrap();
+            sbx
+        };
+        let lockfile = |sbx: &Sandbox| {
+            let written = fs::read_to_string(sbx.project.join("aube-lock.yaml")).unwrap();
+            let words: Vec<_> = written.split_whitespace().collect();
+            words.join(" ").replace('\'', "")
+        };
+        let install = |sbx: &Sandbox, how: &str| {
+            let _ = fs::remove_dir_all(sbx.project.join("node_modules"));
+            let out = sbx.cmd().args(["install", how]).assert();
+            let asked = std::mem::take(&mut *requests.lock().unwrap());
+            (out, asked)
+        };
+
+        let sbx = sandbox(&hash);
+        let converted = lockfile(&sbx);
+        let recorded = format!("commit: {id}, integrity: {hash}");
+        assert!(converted.contains(&recorded), "{recorded} in {converted}");
+        let (out, asked) = install(&sbx, "--frozen-lockfile");
+        out.success();
+        let archive = format!("codeload.github.com/acme/tool/legacy.tar.gz/{id}");
+        assert_eq!(asked, [archive]);
+        assert!(sbx.project.join("node_modules/tool/package.json").exists());
+        let (out, asked) = install(&sbx, "--frozen-lockfile");
+        out.success();
+        assert_eq!(asked, [""; 0], "{id}");
+        assert_eq!(lockfile(&sbx), converted);
+        if commit.starts_with(id) {
+            let (out, asked) = install(&sbx, "--no-frozen-lockfile");
+            out.success();
+            let whole = format!("codeload.github.com/acme/tool/tar.gz/{commit}");
+            assert_eq!(asked, std::slice::from_ref(&whole));
+            let resolved = lockfile(&sbx);
+            let recorded = format!("integrity: {hash}, tarball: https://{whole}");
+            assert!(resolved.contains(&recorded), "{recorded} in {resolved}");
+        }
+
+        let other = sandbox(&aube_store::sha512_integrity(b"other"));
+        let said = reported(&install(&other, "--frozen-lockfile").0.failure());
+        assert!(said.contains("integrity"), "{id}: {said}");
+    }
+}
+
 /// The rule for a GitHub package names all of the id that a `bun.lock` has seven digits
 /// of. The archive has a commit's, and its repository an annotated tag's. A machine that
 /// has nothing yet installs and builds the package by that rule, from the archive too. The

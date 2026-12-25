@@ -109,6 +109,12 @@ pub struct GitSource {
 }
 
 impl GitSource {
+    /// Whether `resolved` has only the first digits of a commit. `bun.lock` keeps seven of
+    /// a GitHub one, and so does a lockfile that was made from it.
+    pub fn is_cut_short(&self) -> bool {
+        self.resolved.len() < 40
+    }
+
     /// Whether both are at one commit of one repository, however its address is spelled.
     /// A fork has the commits of the repository it came from.
     pub fn same_commit(&self, other: &Self) -> bool {

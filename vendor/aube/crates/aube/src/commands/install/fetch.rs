@@ -61,7 +61,8 @@ fn lost_commit_help(name: &str) -> String {
 /// is, as in npm and pnpm:
 ///
 /// 1. What an earlier call left in the cache, the resolver's or another install's.
-/// 2. For a GitHub package of a `bun.lock`, the archive that has its hash `bun_integrity`.
+/// 2. For a GitHub package of a `bun.lock`, or of a lockfile made from one, the archive
+///    that has its hash `bun_integrity`.
 /// 3. The archive that GitHub, GitLab or Bitbucket serves of a public repository. It takes
 ///    no `git` binary and no SSH key, and only the whole commit.
 /// 4. A clone, over HTTPS and then SSH where the repository is on one of those hosts, so
@@ -82,7 +83,9 @@ async fn git_checkout(
     let remotes = aube_lockfile::git_remote_urls(&git.url);
     let url = remotes[0].clone();
 
-    if let Some(cached) = aube_store::cached_checkout(&url, &resolved, git.integrity.as_deref()) {
+    // The first digits and Bun's hash name no entry. A note leads from the digits to it.
+    let pinned = git.integrity.as_deref().filter(|_| bun_integrity.is_none());
+    if let Some(cached) = aube_store::cached_checkout(&url, &resolved, pinned) {
         return Ok(cached);
     }
     if let Some(integrity) = bun_integrity
@@ -189,7 +192,7 @@ pub(super) async fn whole_commits(
         let Some(aube_lockfile::LocalSource::Git(git)) = &pkg.local_source else {
             continue;
         };
-        if git.resolved.len() >= 40
+        if !git.is_cut_short()
             || decide_package_build(policy, pkg) == aube_scripts::AllowDecision::Allow
         {
             continue;
