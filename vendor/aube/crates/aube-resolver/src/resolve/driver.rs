@@ -1291,6 +1291,12 @@ impl<'a> ResolveDriver<'a> {
             }
             sibling = self.sibling_to_weigh(&task);
         }
+        if task.real_name.is_none()
+            && let Some(given) = self.given_by_root(&task.name, &task.range)
+        {
+            self.link_to_existing_version(&task, &given);
+            return Ok(());
+        }
 
         // `workspace:` never means "go to the registry". Reaching here
         // with the protocol still on the range means no member carries
@@ -3158,6 +3164,26 @@ impl<'a> ResolveDriver<'a> {
         true
     }
 
+    /// What the root of an npm project has under `name` from a folder, an archive, a URL, or a
+    /// repository, if its version is in `range`. It has a link to every workspace package as
+    /// well. npm puts all of that at the top of `node_modules`, where whatever else asks for
+    /// the name finds it, so the registry's package of that name would be the wrong one. An
+    /// update of other projects leaves the root as it's locked.
+    fn given_by_root(&self, name: &str, range: &str) -> Option<String> {
+        if !self.resolver.npm_links {
+            return None;
+        }
+        let locked = self.existing;
+        let root = self.importers.get(".");
+        let mut root = root.or_else(|| locked?.importers.get("."))?.iter();
+        let dep_path = &root.find(|dep| dep.name == name)?.dep_path;
+        let given = self.resolved.get(dep_path);
+        let given = given.or_else(|| locked?.packages.get(dep_path))?;
+        let is_given = given.local_source.is_some() && version_satisfies(&given.version, range);
+        let tail = dep_path.strip_prefix(name)?.strip_prefix('@')?;
+        is_given.then(|| tail.to_string())
+    }
+
     /// Park the required peers of a just-resolved package, for
     /// [`Self::take_missing_peers`] to pick the missing ones once the main tree is
     /// known. Under npm's and Bun's rules those that this first path to the package
@@ -4725,6 +4751,9 @@ impl<'a> ResolveDriver<'a> {
             || is_vulnerable(package, edge, &self.resolver.vulnerable_ranges)
             || aube_lockfile::git_workspace_name(declared).is_some()
         {
+            return Some(ReusedEdge::declared(declared));
+        }
+        if self.given_by_root(name, declared).is_some() {
             return Some(ReusedEdge::declared(declared));
         }
         let was_overridden = self
