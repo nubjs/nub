@@ -268,6 +268,8 @@ struct Update<'a> {
     ignored_optional: BTreeSet<String>,
     /// The format of the lockfile this run writes.
     lockfile_kind: aube_lockfile::LockfileKind,
+    /// For `--latest`, the projects of the workspace and how an install links them.
+    workspace: Option<(Vec<(PathBuf, PackageJson)>, aube_workspace::graph::Linking)>,
 }
 
 enum Planned {
@@ -352,6 +354,8 @@ impl<'a> Update<'a> {
             }
             Err(_) => None,
         };
+        let links_by_range =
+            aube_util::engine_context().member_pick == aube_util::pkg::MemberPick::Member;
         Ok(Update {
             args,
             depth,
@@ -362,6 +366,21 @@ impl<'a> Update<'a> {
                 &manifest, &workspace,
             ),
             lockfile_kind: super::lockfile_kind_for_write(&root)?,
+            workspace: match crate::dirs::find_workspace_root(&root) {
+                Some(workspace) if args.latest && links_by_range => {
+                    let mut dirs = aube_workspace::find_workspace_packages(&workspace)
+                        .map_err(miette::Report::new)
+                        .wrap_err("failed to discover workspace packages")?;
+                    dirs.push(workspace.clone());
+                    let projects = dirs.into_iter().filter_map(|dir| {
+                        let manifest = PackageJson::from_path(&dir.join("package.json")).ok()?;
+                        Some((dir, manifest))
+                    });
+                    let linking = super::workspace_linking(&workspace, &workspace)?;
+                    Some((projects.collect(), linking))
+                }
+                _ => None,
+            },
             manifest,
             root,
         })
@@ -380,6 +399,27 @@ impl<'a> Update<'a> {
             (name.clone(), (range.clone(), section))
         })
         .collect()
+    }
+
+    /// Which of `specifiers`, the dependencies of the project in `dir`, are linked to a
+    /// project of the workspace by the range they have. `--latest` has nothing newer for
+    /// those: a tag would swap the local package for the registry's. Bun leaves them alone,
+    /// and pnpm weighs the two versions in the resolve.
+    fn linked_members(
+        &self,
+        dir: &Path,
+        manifest: &PackageJson,
+        specifiers: &BTreeMap<String, String>,
+    ) -> BTreeSet<String> {
+        let Some((projects, linking)) = &self.workspace else {
+            return BTreeSet::new();
+        };
+        let projects: Vec<_> = projects.iter().map(|(dir, it)| (&**dir, it)).collect();
+        let siblings = aube_workspace::graph::Siblings::new(&projects, linking);
+        let linked = specifiers
+            .iter()
+            .filter(|(name, spec)| siblings.resolve(dir, manifest, name, spec).is_some());
+        linked.map(|(name, _)| name.clone()).collect()
     }
 
     /// Works out what the project in `dir` updates. In a `recursive` run each
@@ -616,6 +656,10 @@ impl<'a> Update<'a> {
                 .cloned()
                 .collect()
         };
+        let linked = match args.latest && !rich_picker {
+            true => self.linked_members(dir, &manifest, &all_specifiers),
+            false => BTreeSet::new(),
+        };
         // `--latest`: pre-compute the set of direct deps that should NOT be
         // rewritten because the user is already on a version newer than the
         // registry's `latest` dist-tag. Mirrors pnpm's regression guard from
@@ -695,7 +739,9 @@ impl<'a> Update<'a> {
                 // explicit spec to this block.
                 let targets_latest = explicit_specs
                     .get(key)
-                    .map_or(args.latest, |spec| spec == "latest");
+                    .map_or(args.latest && !linked.contains(key), |spec| {
+                        spec == "latest"
+                    });
                 if !targets_latest {
                     continue;
                 }
@@ -887,7 +933,8 @@ impl<'a> Update<'a> {
         // and the flag must not drag an in-range pick past its range.
         let latest = args.latest && !rich_picker;
         let names_ranges = latest || !explicit_specs.is_empty();
-        let renames_range = |key: &str| latest || explicit_specs.contains_key(key);
+        let renames_range =
+            |key: &str| explicit_specs.contains_key(key) || (latest && !linked.contains(key));
         // Outside `--latest` and `--no-save`, a `^` or `~` range also follows the
         // version it resolved to. Per key: a bare one does beside `<pkg>@latest`.
         let follows = !latest && rewrites_specifier && !args.no_save;
