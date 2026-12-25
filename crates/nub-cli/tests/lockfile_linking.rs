@@ -15016,9 +15016,10 @@ fn a_pnpm_without_the_trust_policy_keeps_nubs_own_check() {
     }
 }
 
-/// pnpm 12 installs without an optional dependency when it refuses every version of it, or of
-/// something it requires. It stops like pnpm 10 and 11 where the dependency is required,
-/// where the project or a local package declares it, and where the lockfile has it.
+/// pnpm 12 installs without an optional dependency when it refuses every version of it, and
+/// since 12.9 without one that requires such a dependency. Since 12.30 it stops where the
+/// project or a local package declares the optional one. Like pnpm 10 and 11 it always stops
+/// where the dependency is required, and where the lockfile has it.
 #[test]
 fn pnpm_12_leaves_out_an_optional_dependency_the_trust_policy_refuses() {
     let both: &[&str] = &["publisher", "provenance"];
@@ -15052,6 +15053,10 @@ fn pnpm_12_leaves_out_an_optional_dependency_the_trust_policy_refuses() {
             spec: "only@1.0.0",
             ..Default::default()
         },
+        Package {
+            spec: "other@1.1.0",
+            ..Default::default()
+        },
     ]);
     let pnpm_12 = "pnpm@12.30.1";
     let depends = |on: &[&str]| {
@@ -15074,10 +15079,14 @@ fn pnpm_12_leaves_out_an_optional_dependency_the_trust_policy_refuses() {
         (project, out.status.success(), stderr)
     };
 
-    for (name, left_out) in [("takes", "signed"), ("brings", "requires")] {
-        let manifest = depends(&[name]);
-        let (project, installed, stderr) = install(pnpm_12, &manifest, &refused);
-        assert!(installed, "{name}:\n{stderr}");
+    for (manager, name, left_out) in [
+        ("pnpm@12.0.0", "takes", "signed"),
+        ("pnpm@12.9.0", "brings", "requires"),
+        (pnpm_12, "takes", "signed"),
+        (pnpm_12, "brings", "requires"),
+    ] {
+        let (project, installed, stderr) = install(manager, &depends(&[name]), &refused);
+        assert!(installed, "{manager}, {name}:\n{stderr}");
         let lockfile = project.read("pnpm-lock.yaml");
         for gone in ["signed", "needs", "requires", "only"] {
             assert!(!lockfile.contains(gone), "{gone} of {name}:\n{lockfile}");
@@ -15088,6 +15097,35 @@ fn pnpm_12_leaves_out_an_optional_dependency_the_trust_policy_refuses() {
     }
 
     for (manager, manifest, of_local) in [
+        ("pnpm@12.0.0", &refused, &refused),
+        ("pnpm@12.29.0", &refused, &refused),
+        ("pnpm@12.29.0", &above, &refused),
+        ("pnpm@12.0.0", &local, &refused),
+        ("pnpm@12.29.0", &local, &refused),
+        ("pnpm@12.29.0", &local, &above),
+    ] {
+        let (project, installed, stderr) = install(manager, manifest, of_local);
+        let case = format!("{manager}, {manifest}, {of_local}");
+        assert!(installed, "{case}:\n{stderr}");
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(!lockfile.contains("@1."), "{case}:\n{lockfile}");
+        // The lockfile has the answer, so nothing is written again. Nothing is resolved again
+        // either, except by a plain install for a folder, which it compares each time.
+        for command in ["ci", "install"] {
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            let stderr = project.nub_outside_ci(&[command]);
+            let settled = !stderr.contains("signed@1.1.0");
+            let compared = command == "install" && *manifest == local;
+            assert!(settled || compared, "{case}, {command}:\n{stderr}");
+        }
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{case}");
+    }
+
+    for (manager, manifest, of_local) in [
+        ("pnpm@12.8.2", depends(&["brings"]), &refused),
+        ("pnpm@12.8.2", above.clone(), &refused),
+        ("pnpm@12.29.0", depends(&["needs"]), &refused),
+        ("pnpm@12.30.0", refused.clone(), &refused),
         ("pnpm@11.29.1", depends(&["takes"]), &refused),
         ("pnpm@11.29.1", depends(&["brings"]), &refused),
         ("pnpm@10.34.4", depends(&["takes"]), &refused),
@@ -15107,6 +15145,18 @@ fn pnpm_12_leaves_out_an_optional_dependency_the_trust_policy_refuses() {
             "{case}:\n{stderr}"
         );
     }
+
+    // Another package that the lockfile has under this name isn't what is left out.
+    let project = registry.project();
+    let mut manifest = json!({ "packageManager": pnpm_12,
+        "dependencies": { "signed": "npm:other@1.1.0" } });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install"]);
+    manifest["dependencies"]["takes"] = "1.0.0".into();
+    project.write("package.json", &manifest.to_string());
+    project.write("pnpm-workspace.yaml", NO_DOWNGRADE);
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert!(!project.read("pnpm-lock.yaml").contains("signed@1.1.0"));
 
     let yaml = format!("{NO_DOWNGRADE}trustLockfile: true\n");
     for name in ["takes", "brings"] {

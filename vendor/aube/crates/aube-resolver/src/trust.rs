@@ -17,7 +17,7 @@
 //! pnpm.
 
 use crate::platform::edges;
-use aube_lockfile::{LocalSource, LockfileGraph, resolve_dep_edge};
+use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, resolve_dep_edge};
 use aube_registry::{Attestations, NpmUser, Packument, VersionMetadata, VersionTrustMetadata};
 use aube_util::path_glob::{Dots, PathGlob};
 use std::collections::{BTreeMap, BTreeSet};
@@ -211,9 +211,15 @@ impl TrustDowngradeDetails {
     }
 }
 
+/// Whether `package` is a folder or an archive on this machine.
+pub(crate) fn is_local(package: &LockedPackage) -> bool {
+    let source = package.local_source.as_ref();
+    source.and_then(LocalSource::path).is_some()
+}
+
 /// Leaves out each optional dependency that needs a package in `refused_below`, and what came
-/// only with it, as pnpm 12 does. A key there is a package that depends on a version the policy
-/// refuses. What a project or a local package declares has to be there, so that still stops.
+/// only with it, as pnpm 12.9 and later do. A key there is a package that depends on a version
+/// the policy refuses. Since 12.30 it still stops at what a project or a local package declares.
 pub(crate) fn leave_out_what_needs_refused(
     graph: &mut LockfileGraph,
     mut refused_below: BTreeMap<String, TrustDowngradeDetails>,
@@ -237,13 +243,30 @@ pub(crate) fn leave_out_what_needs_refused(
         }
         refused_below.extend(above);
     }
-    for dep in graph.importers.values().flatten() {
-        if let Some(cause) = refused_below.remove(&dep.dep_path) {
-            return Err(cause);
+    let lacks_own = aube_util::engine_context().lacks_refused_optional(true);
+    let mut named = BTreeSet::new();
+    let mut warn = |key: &str, cause: &TrustDowngradeDetails| {
+        if named.insert(key.to_string()) {
+            cause.warn_left_out_above(&packages[key].spec_key());
+        }
+    };
+    for (importer, deps) in &mut graph.importers {
+        let (gone, kept): (Vec<_>, _) = std::mem::take(deps)
+            .into_iter()
+            .partition(|dep| refused_below.contains_key(&dep.dep_path));
+        *deps = kept;
+        for dep in gone {
+            let cause = &refused_below[&dep.dep_path];
+            if dep.dep_type != DepType::Optional || !lacks_own {
+                return Err(cause.clone());
+            }
+            warn(&dep.dep_path, cause);
+            let skipped = &mut graph.skipped_optional_dependencies;
+            let skipped = skipped.entry(importer.clone()).or_default();
+            skipped.extend(dep.specifier.map(|specifier| (dep.name, specifier)));
         }
     }
     let mut left_out = Vec::new();
-    let mut named = BTreeSet::new();
     for (key, package) in packages {
         if refused_below.contains_key(key) {
             continue;
@@ -255,13 +278,10 @@ pub(crate) fn leave_out_what_needs_refused(
             let Some(cause) = refused_below.get(&child) else {
                 continue;
             };
-            let source = package.local_source.as_ref();
-            if source.and_then(LocalSource::path).is_some() {
+            if is_local(package) && !lacks_own {
                 return Err(cause.clone());
             }
-            if named.insert(child.clone()) {
-                cause.warn_left_out_above(&packages[&child].spec_key());
-            }
+            warn(&child, cause);
             left_out.push((key.clone(), name.clone()));
         }
     }

@@ -590,11 +590,14 @@ impl<'a> ResolveDriver<'a> {
             let mut graph = LockfileGraph {
                 importers: self.importers,
                 packages: self.resolved,
+                skipped_optional_dependencies: self.skipped_optional_dependencies,
                 ..Default::default()
             };
             crate::trust::leave_out_what_needs_refused(&mut graph, self.refused_below)
                 .map_err(|cause| Error::TrustDowngrade(Box::new(cause)))?;
-            (self.importers, self.resolved) = (graph.importers, graph.packages);
+            self.importers = graph.importers;
+            self.resolved = graph.packages;
+            self.skipped_optional_dependencies = graph.skipped_optional_dependencies;
         }
 
         let resolve_elapsed = resolve_start.elapsed();
@@ -830,6 +833,19 @@ impl<'a> ResolveDriver<'a> {
             packument,
             trust_history,
         );
+    }
+
+    /// Installs without an optional dependency. The lockfile says so if a project declares it.
+    fn skip_optional(&mut self, task: &ResolveTask) {
+        if task.is_root {
+            if let Some(specifier) = &task.original_specifier {
+                self.skipped_optional_dependencies
+                    .entry(task.importer.clone())
+                    .or_default()
+                    .insert(task.name.clone(), specifier.clone());
+            }
+            self.note_root_done();
+        }
     }
 
     fn skip_unfetched_optional(&mut self, task: &ResolveTask) {
@@ -1770,17 +1786,7 @@ impl<'a> ResolveDriver<'a> {
                         task.name,
                         task.range,
                     );
-                    if task.is_root
-                        && let Some(spec) = task.original_specifier.as_ref()
-                    {
-                        self.skipped_optional_dependencies
-                            .entry(task.importer.clone())
-                            .or_default()
-                            .insert(task.name.clone(), spec.clone());
-                    }
-                    if task.is_root {
-                        self.note_root_done();
-                    }
+                    self.skip_optional(&task);
                     return Ok(());
                 }
                 PickResult::NoMatch => {
@@ -1897,22 +1903,23 @@ impl<'a> ResolveDriver<'a> {
                     }
                     picked_ref = meta;
                 }
-                None => match self.installs_without_refused(&task, check.rules) {
-                    Some(_) if task.dep_type == DepType::Optional => {
-                        if self.trust_repicks.insert(format!(
-                            "{}@{} -> ",
-                            downgrade.name, downgrade.picked_version
-                        )) {
-                            downgrade.warn_left_out();
-                        }
+                None if self.installs_without_refused(&task, check.rules) => {
+                    if task.dep_type != DepType::Optional
+                        && let Some(parent) = &task.parent
+                    {
+                        self.refused_below.insert(parent.clone(), downgrade);
                         return Ok(());
                     }
-                    Some(parent) => {
-                        self.refused_below.insert(parent.to_string(), downgrade);
-                        return Ok(());
+                    if self.trust_repicks.insert(format!(
+                        "{}@{} -> ",
+                        downgrade.name, downgrade.picked_version
+                    )) {
+                        downgrade.warn_left_out();
                     }
-                    None => return Err(Error::TrustDowngrade(Box::new(downgrade))),
-                },
+                    self.skip_optional(&task);
+                    return Ok(());
+                }
+                None => return Err(Error::TrustDowngrade(Box::new(downgrade))),
             }
         }
 
@@ -2022,17 +2029,7 @@ impl<'a> ResolveDriver<'a> {
                     version_meta.cpu,
                     version_meta.libc
                 );
-                if task.is_root
-                    && let Some(spec) = task.original_specifier.as_ref()
-                {
-                    self.skipped_optional_dependencies
-                        .entry(task.importer.clone())
-                        .or_default()
-                        .insert(task.name.clone(), spec.clone());
-                }
-                if task.is_root {
-                    self.note_root_done();
-                }
+                self.skip_optional(&task);
                 return Ok(());
             }
             tracing::warn!(
@@ -2664,15 +2661,7 @@ impl<'a> ResolveDriver<'a> {
                 probed.cpu,
                 probed.libc,
             );
-            if task.is_root {
-                if let Some(spec) = task.original_specifier.as_ref() {
-                    self.skipped_optional_dependencies
-                        .entry(task.importer.clone())
-                        .or_default()
-                        .insert(task.name.clone(), spec.clone());
-                }
-                self.note_root_done();
-            }
+            self.skip_optional(&task);
             return Ok(());
         }
         let (mut local, manifest, integrity) = if let LocalSource::Git(ref g) = raw_local {
@@ -2809,17 +2798,7 @@ impl<'a> ResolveDriver<'a> {
                     task.name,
                     task.range,
                 );
-                if task.is_root
-                    && let Some(spec) = task.original_specifier.as_ref()
-                {
-                    self.skipped_optional_dependencies
-                        .entry(task.importer.clone())
-                        .or_default()
-                        .insert(task.name.clone(), spec.clone());
-                }
-                if task.is_root {
-                    self.note_root_done();
-                }
+                self.skip_optional(&task);
                 return Ok(());
             }
             tracing::warn!(
@@ -3769,17 +3748,7 @@ impl<'a> ResolveDriver<'a> {
                 task.name,
                 locked_pkg.version
             );
-            if task.is_root
-                && let Some(spec) = task.original_specifier.as_ref()
-            {
-                self.skipped_optional_dependencies
-                    .entry(task.importer.clone())
-                    .or_default()
-                    .insert(task.name.clone(), spec.clone());
-            }
-            if task.is_root {
-                self.note_root_done();
-            }
+            self.skip_optional(&task);
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
@@ -4685,27 +4654,24 @@ impl<'a> ResolveDriver<'a> {
         })
     }
 
-    /// The package that declares a dependency of which the trust policy refuses every version,
-    /// if that may be installed without it, or be left out itself, as with pnpm 12. That
-    /// still stops where a project or a local package declares it, and where the lockfile has
-    /// a version that fits, which other machines install.
-    fn installs_without_refused<'t>(
-        &self,
-        task: &'t ResolveTask,
-        rules: crate::TrustRules,
-    ) -> Option<&'t str> {
-        let parent = task.parent.as_deref()?;
-        let source = self.resolved.get(parent)?.local_source.as_ref();
-        let locked = || {
-            self.locked_index
-                .find_highest_of_package(task.registry_name(), &task.range, |_| true)
+    /// Whether the project's pnpm can install without a dependency of which the trust policy
+    /// refuses every version: an optional one, or one of a package that may itself be left
+    /// out. It still stops where the lockfile has a version that fits, which other machines
+    /// install.
+    fn installs_without_refused(&self, task: &ResolveTask, rules: crate::TrustRules) -> bool {
+        let pnpm = aube_util::engine_context();
+        let parent = task.parent.as_ref().and_then(|key| self.resolved.get(key));
+        let may_lack = if task.dep_type == DepType::Optional {
+            pnpm.lacks_refused_optional(parent.is_none_or(crate::trust::is_local))
+        } else {
+            parent.is_some() && pnpm.lacks_what_needs_refused()
         };
-        (rules == crate::TrustRules::Pnpm11
-            && aube_util::engine_context().pnpm_reaches((12, 0, 0))
-            && !task.auto_peer
-            && source.and_then(LocalSource::path).is_none()
-            && locked().is_none())
-        .then_some(parent)
+        let locked = || {
+            let is_wanted = |locked: &LockedPackage| self.is_wanted(task, locked);
+            self.locked_index
+                .find_highest_of_package(task.registry_name(), &task.range, is_wanted)
+        };
+        rules == crate::TrustRules::Pnpm11 && may_lack && !task.auto_peer && locked().is_none()
     }
 
     /// The highest locked version of a peer in the range its package declares.
