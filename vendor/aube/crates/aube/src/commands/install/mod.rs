@@ -3596,15 +3596,16 @@ async fn run_inner(
     //     `--prod` / `--no-optional` excluded packages don't trip
     //     `engine-strict`: a dev-only dep pinning Node >=20 should not
     //     block a Node 18 production install. Defaults to warning on
-    //     mismatch; fails the install when `engine-strict` is set in
-    //     `.npmrc`. Packages with unparseable versions or ranges are
-    //     treated as "no opinion" so malformed fields or unusual Node
-    //     builds don't block installs.
+    //     mismatch; fails the install when `engine-strict` is set and the
+    //     project's package manager has such a rule. Packages with
+    //     unparseable versions or ranges are treated as "no opinion" so
+    //     malformed fields or unusual Node builds don't block installs.
     // 5c. Resolve node version, build policy, and validate engines.
     //     All three go through the `settings_ctx` loaded once at the
     //     top of `run`, so there's a single `.npmrc` read and a
     //     single workspace-yaml parse for the whole install.
-    let engine_strict = aube_settings::resolved::engine_strict(&settings_ctx);
+    let engine_strict =
+        write_kind.honors_engine_strict() && aube_settings::resolved::engine_strict(&settings_ctx);
     // `childConcurrency` caps how many dep lifecycle scripts run in
     // parallel during the post-link allowBuilds phase. Matches pnpm's
     // default of 5 when unset. Zero gets clamped up to 1 inside
