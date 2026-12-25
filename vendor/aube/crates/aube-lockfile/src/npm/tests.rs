@@ -8398,33 +8398,44 @@ fn the_reader_lists_required_peers_below_their_package() {
     }
 }
 
-/// The lockfile that a rewrite of `packages` leaves, and leaves again, where the root
-/// depends on `needs`, and the workspace project `packages/web`, if there is one, on `web`.
-/// Only one that a rewrite corrects has a [`misplaced_peer`](super::misplaced_peer).
-fn rewritten(
+/// A project with `packages` in its lockfile, where the root depends on `needs`, and the
+/// workspace project `packages/web`, if there is one, on `web`.
+fn locked_project(
+    dir: &Path,
     needs: serde_json::Value,
     web: Option<serde_json::Value>,
     mut packages: serde_json::Value,
-) -> String {
+) -> (PathBuf, aube_manifest::PackageJson) {
     use serde_json::json;
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("package-lock.json");
+    let path = dir.join("package-lock.json");
     let mut root = json!({ "name": "app", "version": "1.0.0", "dependencies": needs });
     if let Some(web) = web {
         root["workspaces"] = json!(["packages/web"]);
         let web = json!({ "name": "web", "version": "1.0.0", "dependencies": web });
-        let dir = tmp.path().join("packages/web");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("package.json"), web.to_string()).unwrap();
+        let web_dir = dir.join("packages/web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("package.json"), web.to_string()).unwrap();
         packages["packages/web"] = web;
         packages["node_modules/web"] = json!({ "resolved": "packages/web", "link": true });
     }
-    let manifest = tmp.path().join("package.json");
+    let manifest = dir.join("package.json");
     std::fs::write(&manifest, root.to_string()).unwrap();
     packages[""] = root;
     let lockfile = json!({ "name": "app", "lockfileVersion": 3, "packages": packages });
     std::fs::write(&path, lockfile.to_string()).unwrap();
     let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
+    (path, manifest)
+}
+
+/// The lockfile that a rewrite of [`locked_project`] leaves, and leaves again. Only one that a
+/// rewrite corrects has a [`misplaced_peer`](super::misplaced_peer).
+fn rewritten(
+    needs: serde_json::Value,
+    web: Option<serde_json::Value>,
+    packages: serde_json::Value,
+) -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, manifest) = locked_project(tmp.path(), needs, web, packages);
 
     let read = || super::read::parse(&path, &manifest).unwrap();
     let is_behind = |graph| super::misplaced_peer(&path, graph, &manifest).is_some();
@@ -8439,6 +8450,46 @@ fn rewritten(
     write(&path, &graph, &manifest).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
     written
+}
+
+/// A new package leaves each copy of `w` with the `u` that it finds, in range or not. npm asks
+/// nothing of a package that only a workspace project leads to.
+#[test]
+fn test_rewrite_leaves_each_copy_with_what_it_finds() {
+    use serde_json::json;
+    let on = |needs| json!({ "dependencies": needs });
+    let w = registry_entry("1.0.0", on(json!({ "u": "^1.0.0" })));
+    for at_root in ["1.2.0", "2.0.0"] {
+        let packages = json!({
+            "node_modules/n": registry_entry("1.0.0", on(json!({ "u": "1.1.0", "w": "1.0.0" }))),
+            "node_modules/n/node_modules/u": registry_entry("1.1.0", json!({})),
+            "node_modules/n/node_modules/w": w,
+            "node_modules/new": registry_entry("1.0.0", json!({})),
+            "node_modules/u": registry_entry(at_root, json!({})),
+            "node_modules/w": w,
+        });
+        let needs = json!({ "new": "1.0.0", "u": at_root });
+        let tmp = tempfile::tempdir().unwrap();
+        let web = Some(json!({ "n": "1.0.0", "w": "1.0.0" }));
+        let (path, manifest) = locked_project(tmp.path(), needs, web, packages);
+        let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+        let resolved = LockfileGraph {
+            importers: graph.importers,
+            packages: graph.packages,
+            ..Default::default()
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut before: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let packages = before["packages"].as_object_mut().unwrap();
+        packages.shift_remove("node_modules/new").unwrap();
+        std::fs::write(&path, before.to_string()).unwrap();
+        write(&path, &resolved, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(copies_of("new", &written).len(), 1);
+        let nested = "node_modules/n/node_modules/u 1.1.0".to_string();
+        let copies = [nested, format!("node_modules/u {at_root}")];
+        assert_eq!(copies_of("u", &written), copies);
+    }
 }
 
 /// `words` can't be at the root, since the peer it requires is `base` 1 and the root has
@@ -10121,6 +10172,87 @@ fn test_rewrite_drops_what_nothing_needs_whatever_is_left_of_the_file() {
     assert_eq!(anew, Vec::<String>::new());
 }
 
+/// The lockfile at `path`, written for another state of the workspace, written anew.
+fn assert_rewrite_holds(
+    path: &Path,
+    after: &Generated,
+    kinds: &Kinds,
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let dir = path.parent().unwrap();
+    let (mut graph, mut manifest) = generated_workspace(dir, after);
+    with_kinds(dir, &mut graph, &mut manifest, kinds, false);
+    // As after a resolve. What the file has and nothing needs any more is gone.
+    graph.retain_reached();
+    write(path, &graph, &manifest).unwrap();
+    assert_holds(&graph, &manifest, path, false)?;
+    let written = std::fs::read_to_string(path).unwrap();
+    proptest::prop_assert_eq!(flagged_extraneous(&written), Vec::<String>::new());
+    Ok(())
+}
+
+/// Inputs of the property below that a random one meets once in thousands of runs. In two, a copy
+/// goes when all is placed, and what needed it finds one that nobody has asked for its
+/// dependencies yet. In the third, a package loses what it was given. In the last, one is asked
+/// for what npm leaves until all is placed, and gets it only then.
+#[test]
+fn test_rewrite_asks_again_after_a_late_change() {
+    // Each package by its index, with the name and the version that it needs; then its peers,
+    // what the root, `a`, `t` and `inner` need, what the update moves, and what they need then.
+    for (packages, peers, before, moved, after) in [
+        (
+            &[(2, 1, 1), (3, 4, 2), (5, 4, 3), (13, 1, 3)][..],
+            &[(7, 4, 2)][..],
+            [&[][..], &[(2, 2)], &[(0, 3)], &[]],
+            &[(5, 4, 1)][..],
+            [&[][..], &[(1, 1)], &[], &[]],
+        ),
+        (
+            &[(1, 1, 1), (2, 1, 3), (3, 3, 2), (5, 3, 2), (7, 0, 3)],
+            &[(10, 1, 3)],
+            [&[], &[(2, 2)], &[], &[(1, 1)]],
+            &[(5, 3, 1)],
+            [&[], &[(0, 2)], &[], &[]],
+        ),
+        (
+            &[(2, 2, 2), (2, 3, 2), (7, 0, 3)],
+            &[(0, 2, 2), (10, 2, 3)],
+            [&[], &[], &[(0, 1), (3, 3)], &[]],
+            &[(2, 2, 1), (2, 3, 1)],
+            [&[], &[(0, 1)], &[(3, 2)], &[]],
+        ),
+        (
+            &[(2, 4, 1), (12, 1, 2), (14, 1, 2)],
+            &[],
+            [&[], &[], &[], &[(1, 3), (4, 3)]],
+            &[(12, 1, 1)],
+            [&[(0, 1), (1, 3)], &[(1, 2)], &[], &[(0, 3)]],
+        ),
+    ] {
+        let workspace =
+            |moved: &[(usize, usize, u8)], projects: [&[(usize, u8)]; 4]| -> Generated {
+                let mut deps: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+                for &(package, name, version) in packages {
+                    let now = moved.iter().find(|it| (it.0, it.1) == (package, name));
+                    let version = now.map_or(version, |it| it.2);
+                    deps[package].push((name, version, false));
+                }
+                for &(package, name, version) in peers {
+                    deps[package].push((name, version, true));
+                }
+                let [root, members @ ..] = projects.map(<[_]>::to_vec);
+                (deps, root, members.to_vec())
+            };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package-lock.json");
+        let (graph, manifest) = generated_workspace(tmp.path(), &workspace(&[], before));
+        for _ in 0..2 {
+            write(&path, &graph, &manifest).unwrap();
+        }
+        let after = workspace(moved, after);
+        assert_rewrite_holds(&path, &after, &(vec![0; 75], vec![0; 24])).unwrap();
+    }
+}
+
 proptest::proptest! {
     /// Placing what the members install never changes what an edge resolves
     /// to: however the root, the members and the packages want versions of
@@ -10149,8 +10281,9 @@ proptest::proptest! {
     /// tree it starts from holds the peer's dependent where the peer cannot
     /// go, and leaves nothing behind it no longer reaches; a rewrite of an
     /// unchanged graph drops only what the first write left extraneous, as
-    /// npm's does, then changes nothing. A package keeps its dependencies,
-    /// as a published version does. No peer is optional: npm's next install
+    /// npm's does, then changes nothing. A package keeps its
+    /// dependencies, as a published version does, but an update can give it other
+    /// versions of them. No peer is optional: npm's next install
     /// leaves an optional peer a rewrite pruned missing, where a rewrite of
     /// the same graph, which still resolves it, places it again
     /// (`test_rewrite_prunes_what_only_an_optional_peer_reaches_once_flagged`
@@ -10159,6 +10292,7 @@ proptest::proptest! {
     fn prop_npm_rewrite_keeps_every_resolution(
         before in generated(),
         after in generated(),
+        moves in proptest::collection::vec(proptest::prop_oneof![3 => 0..1u8, 1 => 1..3u8], 15),
         kinds in kinds(),
     ) {
         let tmp = tempfile::tempdir().unwrap();
@@ -10178,12 +10312,13 @@ proptest::proptest! {
         );
         write(&path, &graph, &manifest).unwrap();
         proptest::prop_assert_eq!(&std::fs::read_to_string(&path).unwrap(), &second);
-        let after = (before.0, after.1, after.2);
-        let (mut graph, mut manifest) = generated_workspace(tmp.path(), &after);
-        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds, false);
-        write(&path, &graph, &manifest).unwrap();
-        assert_holds(&graph, &manifest, &path, false)?;
-        let written = std::fs::read_to_string(&path).unwrap();
-        proptest::prop_assert_eq!(flagged_extraneous(&written), Vec::<String>::new());
+        let mut packages = before.0;
+        for (deps, by) in packages.iter_mut().zip(moves) {
+            for (_, version, _) in deps.iter_mut().filter(|(.., peer)| !peer) {
+                *version = (*version - 1 + by) % 3 + 1;
+            }
+        }
+        let after = (packages, after.1, after.2);
+        assert_rewrite_holds(&path, &after, &kinds)?;
     }
 }

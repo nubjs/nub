@@ -56,6 +56,10 @@
 //! does not keep, so a package a dependent needs at its version stays.
 //! A workspace member's link always goes to the root's slot of its name.
 //!
+//! Arborist goes through the old tree with the old versions still in it. Here
+//! the ones that the graph no longer has are gone from it, so what the new
+//! ones lead to is asked once the queue is empty.
+//!
 //! The tree then gives each package its flags (`calc-dep-flags.js`) and its
 //! bundler (`Node.getBundler`). A package nothing reaches but through an
 //! optional peer edge is `extraneous`, which a rewrite then drops and a tree
@@ -229,6 +233,8 @@ struct Placed<'g> {
     keys: BTreeMap<String, (&'g str, usize)>,
     copies: FxMap<String, BTreeSet<String>>,
     count: usize,
+    /// Whether a package came or went since this was last asked.
+    has_changed: bool,
 }
 
 impl<'g> Placed<'g> {
@@ -250,6 +256,7 @@ impl<'g> Placed<'g> {
             copies.insert(slot.clone());
         }
         self.count += 1;
+        self.has_changed = true;
         self.keys.insert(slot, (key, self.count));
     }
 
@@ -259,7 +266,9 @@ impl<'g> Placed<'g> {
         {
             copies.remove(slot);
         }
-        self.keys.remove(slot).map(|(key, _)| key)
+        let (key, _) = self.keys.remove(slot)?;
+        self.has_changed = true;
+        Some(key)
     }
 
     /// The paths that hold a package named `name`.
@@ -311,6 +320,9 @@ fn within<'s>(
             .take_while(move |path| path.starts_with(&prefix)),
     )
 }
+
+/// The place of a package, the name of something it needs, and what it finds under that name.
+type Finding<'g> = (String, &'g str, Option<Cow<'g, str>>);
 
 pub(super) struct Placement<'g> {
     canonical: &'g BTreeMap<String, &'g LockedPackage>,
@@ -592,9 +604,13 @@ impl<'g> Placement<'g> {
             self.queue_invalidated(&slot, "", &mut queue);
         }
         let rebound = self.rebound();
+        // For a dependency the others can find another version than the graph has. Either is fine,
+        // or the file is wrong, and npm leaves both below a project.
+        let others = self.placed.iter().filter(|it| !rebound.contains(it.0));
+        let mut left: BTreeSet<Finding> = others.flat_map(|it| self.unmet(it.0, false)).collect();
         let mut reached: BTreeSet<String> = BTreeSet::new();
         self.queue_reached(String::new(), &mut reached, &mut queue, |loc| {
-            self.unmet(loc)
+            !self.unmet(loc, true).is_empty()
         });
         let mut stragglers = false;
         loop {
@@ -615,6 +631,8 @@ impl<'g> Placement<'g> {
                 if directory {
                     let asks = |loc: &str| rebound.contains(loc);
                     self.queue_reached(loc, &mut reached, &mut queue, asks);
+                } else {
+                    reached.insert(loc);
                 }
             }
             // Arborist's `#resolveLinks`: the directories the links point
@@ -635,6 +653,25 @@ impl<'g> Placement<'g> {
                     .map(|importer| importer.to_string())
                     .collect();
             }
+            // Now something leads to what the file has behind a version that is gone, and to a
+            // copy that has taken the place of one below it. And a package can have lost what
+            // it had found. This ends, since a walk that queues something meets a new place or
+            // a new finding, and there are finitely many.
+            if next.is_empty() && std::mem::take(&mut self.placed.has_changed) {
+                let mut now: BTreeSet<String> = BTreeSet::new();
+                for from in std::iter::once(&"").chain(&self.importers) {
+                    self.queue_reached(from.to_string(), &mut now, &mut queue, |loc| {
+                        if !reached.contains(loc) {
+                            return !self.unmet(loc, true).is_empty();
+                        }
+                        let asked = left.len();
+                        left.extend(self.unmet(loc, false));
+                        left.len() > asked
+                    });
+                }
+                reached.append(&mut now);
+                continue;
+            }
             if next.is_empty() && !self.behind.is_empty() {
                 self.correcting = true;
                 for (loc, name) in std::mem::take(&mut self.behind) {
@@ -650,6 +687,9 @@ impl<'g> Placement<'g> {
                 // What was in between may have gone since.
                 for copy in std::mem::take(&mut self.hidden) {
                     self.dedupe(&copy);
+                }
+                if self.placed.has_changed {
+                    continue;
                 }
                 if self.given_back.is_none() {
                     self.give_back_peers(&mut queue);
@@ -738,7 +778,7 @@ impl<'g> Placement<'g> {
         from: String,
         reached: &mut BTreeSet<String>,
         queue: &mut Queue,
-        asks: impl Fn(&str) -> bool,
+        mut asks: impl FnMut(&str) -> bool,
     ) {
         let mut stack = vec![from];
         while let Some(loc) = stack.pop() {
@@ -791,12 +831,18 @@ impl<'g> Placement<'g> {
             .collect()
     }
 
-    /// Whether an edge of `loc` resolves to something it does not take.
-    fn unmet(&self, loc: &str) -> bool {
-        self.edges(loc).iter().any(|edge| {
-            let held = self.edge_resolves_to(loc, edge.name);
-            !edge.unshipped && !edge.need.accepts(self.canonical, held.as_deref())
-        })
+    /// The dependencies, and with `peers` those as well, for which the package at `loc` finds
+    /// something that they don't take.
+    fn unmet(&self, loc: &str, peers: bool) -> Vec<Finding<'g>> {
+        let edges = self.edges(loc);
+        let asked = edges
+            .iter()
+            .filter(|it| !it.unshipped && (peers || !it.kind.peer));
+        let found = asked.map(|it| (it, self.edge_resolves_to(loc, it.name)));
+        let unmet = found.filter(|(it, found)| !it.need.accepts(self.canonical, found.as_deref()));
+        unmet
+            .map(|(it, found)| (loc.to_string(), it.name, found))
+            .collect()
     }
 
     /// Once npm's tree is placed, follow the peers only a repair names, as
@@ -829,7 +875,7 @@ impl<'g> Placement<'g> {
             .collect();
         for loc in repaired {
             self.index(&loc);
-            if self.unmet(&loc) {
+            if !self.unmet(&loc, true).is_empty() {
                 queue.push(loc);
             }
         }
