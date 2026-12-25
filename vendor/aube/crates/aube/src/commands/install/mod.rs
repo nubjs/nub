@@ -159,7 +159,7 @@ use lockfile_dir::{
     parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
 };
 use materialize::{
-    GvsPrewarmInputs, VirtualStorePlanInputs, combine_install_pipeline_errors, materialize_channel,
+    GvsPrewarmInputs, MaterializeSender, VirtualStorePlanInputs, combine_install_pipeline_errors,
     plan_virtual_store, spawn_gvs_prewarm,
 };
 pub(crate) use settings::PeerDependencyRules;
@@ -2101,7 +2101,6 @@ async fn run_inner(
             let lock_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (lock_patches, lock_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
-            let (lock_materialize_tx, lock_materialize_rx) = materialize_channel();
             let lock_materialize_graph = lock_install_graph.clone();
             prewarmed_graph =
                 cfg!(debug_assertions).then(|| std::sync::Arc::clone(&lock_materialize_graph));
@@ -2137,11 +2136,10 @@ async fn run_inner(
                 virtual_store_plan: lock_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
             };
-            let lock_materialize_handle = spawn_gvs_prewarm(
+            let (lock_materialize_tx, lock_materialize_handle) = spawn_gvs_prewarm(
                 mode_reset_pending,
                 locked_gate.cleared(),
                 lock_prewarm_inputs,
-                lock_materialize_rx,
             );
             let lock_project_local_dep_paths = if effective_gvs {
                 gvs::legacy_vite_project_local_closure(&graph)
@@ -2417,16 +2415,10 @@ async fn run_inner(
             // until the versions in the lockfile have passed.
             let fetch_defer_scripts = locked_gate.is_running();
             // Each imported (dep_path, index) feeds the GVS-prewarm
-            // materializer running concurrently with the rest of fetch.
-            /*
-             * Materialize channel sized from the cross run learned
-             * recommendation when available, falling back to the
-             * static default. Tokio mpsc cap is fixed at
-             * construction so the only knob we can turn here is
-             * the initial size for this process. Bounds 256 to
-             * 16384 cap RAM and floor progress.
-             */
-            let (materialize_tx, materialize_rx) = materialize_channel();
+            // materializer running concurrently with the rest of fetch. It
+            // needs the whole graph, so what is found before that waits here.
+            let (materializer_starts, materializer) =
+                tokio::sync::oneshot::channel::<MaterializeSender>();
             // Clone the shared deprecations accumulator into the
             // spawned task. The install command reads it back after
             // `filter_graph` prunes the post-resolve graph.
@@ -2583,16 +2575,6 @@ async fn run_inner(
                         .await
                         {
                             Ok(Some(index)) => {
-                                // Send failure means the materializer
-                                // task died. Bail now instead of
-                                // continuing to import tarballs into a
-                                // half-wired virtual store.
-                                materialize_tx
-                                    .send((pkg.dep_path.clone(), index.clone()))
-                                    .await
-                                    .map_err(|_| {
-                                        miette!("materializer task exited before fetch finished")
-                                    })?;
                                 indices.insert(pkg.dep_path, index);
                                 cached_count += 1;
                                 if let Some(p) = fetch_progress.as_ref() {
@@ -2660,12 +2642,6 @@ async fn run_inner(
                             Some(read_key),
                         )
                     {
-                        materialize_tx
-                            .send((pkg.dep_path.clone(), index.clone()))
-                            .await
-                            .map_err(|_| {
-                                miette!("materializer task exited before fetch finished")
-                            })?;
                         // What the lockfile records must not depend on the store
                         // having the package.
                         if let Some(integrity) = no_integrity_key {
@@ -2876,15 +2852,20 @@ async fn run_inner(
                     }));
                 }
 
+                let exited = || miette!("materializer task exited before fetch finished");
+                let materialize_tx = materializer.await.map_err(|_| exited())?;
+                for (dep_path, index) in &indices {
+                    let sent = materialize_tx.send((dep_path.clone(), index.clone()));
+                    sent.await.map_err(|_| exited())?;
+                }
+
                 // Collect all fetch results via JoinSet. Drop on
                 // error aborts outstanding siblings.
                 let fetch_count = handles.len();
                 while let Some(joined) = handles.join_next().await {
                     let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
-                    materialize_tx
-                        .send((dep_path.clone(), index.clone()))
-                        .await
-                        .map_err(|_| miette!("materializer task exited before fetch finished"))?;
+                    let sent = materialize_tx.send((dep_path.clone(), index.clone()));
+                    sent.await.map_err(|_| exited())?;
                     if let Some(integrity) = computed_integrity {
                         computed_integrities
                             .insert(strip_peer_context_suffix(&dep_path).to_owned(), integrity);
@@ -3128,12 +3109,13 @@ async fn run_inner(
                 "materialize_spawn",
                 None,
             );
-            let materialize_handle = spawn_gvs_prewarm(
+            let (materialize_tx, materialize_handle) = spawn_gvs_prewarm(
                 mode_reset_pending,
                 locked_gate.cleared(),
                 materialize_inputs,
-                materialize_rx,
             );
+            // Not received if the fetch has failed, which its handle says below.
+            let _ = materializer_starts.send(materialize_tx);
 
             // On fetch err, await the materializer (don't abort): the
             // failing fetch task drops its `tx`, so the materializer's
