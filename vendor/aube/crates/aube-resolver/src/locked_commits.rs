@@ -61,8 +61,10 @@ struct LockedCommit {
 pub(crate) struct HeldCommit {
     /// The commit. Bun's lockfile has the first digits of it, or of an annotated tag's id.
     pub id: String,
-    /// The hash Bun's lockfile has of its archive.
+    /// The hash that Bun's lockfile, or one made from it, has of Bun's archive.
     pub bun_integrity: Option<String>,
+    /// Whether the lockfile is Bun's, which has no hash of another archive.
+    pub in_bun_lock: bool,
 }
 
 /// A git dependency as a resolve comes to it.
@@ -93,6 +95,7 @@ impl LockedCommits {
                 commit: HeldCommit {
                     id: commit(held)?,
                     bun_integrity: pkg.bun_archive_integrity().map(str::to_string),
+                    in_bun_lock: pkg.has_bun_github_address(),
                 },
                 asked: asked.cloned(),
             })

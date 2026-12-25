@@ -1158,6 +1158,17 @@ fn place_tree(
             }
         }
     }
+    // So does the root where a range links it, unless a member has its name.
+    let is_member = |name: &String| {
+        let mut members = member_manifests.values();
+        members.any(|member| member.name.as_ref() == Some(name))
+    };
+    if let Some(name) = manifest.name.as_ref().filter(|name| !is_member(name)) {
+        let key = format!("{name}@{}", manifest.version.as_deref().unwrap_or("0.0.0"));
+        if !canonical.contains_key(&key) {
+            link_dirs.insert(key, String::new());
+        }
+    }
     let members: Vec<(&str, &str)> = graph
         .importers
         .keys()

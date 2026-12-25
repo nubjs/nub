@@ -43,7 +43,7 @@ mod sweep;
 mod unreviewed_builds;
 mod workspace;
 
-pub(crate) use resolve::check_patch_drift;
+pub(crate) use resolve::{check_patch_drift, read_replaced_members, warn_replaced_members};
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
 use advisory::resolve_osv_routing_settings;
@@ -160,7 +160,7 @@ use lockfile_dir::{
     parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
 };
 use materialize::{
-    GvsPrewarmInputs, VirtualStorePlanInputs, combine_install_pipeline_errors, materialize_channel,
+    GvsPrewarmInputs, MaterializeSender, VirtualStorePlanInputs, combine_install_pipeline_errors,
     plan_virtual_store, spawn_gvs_prewarm,
 };
 pub(crate) use settings::PeerDependencyRules;
@@ -1450,6 +1450,10 @@ async fn run_inner(
             let lockfile = lockfile_pre_parse.as_ref();
             let lockfile = lockfile.map(|(graph, kind)| (graph, *kind));
             resolve::warn_unlinked_members(&installed, lockfile, false);
+            if let Some((graph, kind)) = lockfile {
+                let replaced = resolve::replaced_members(&cwd, graph, kind, declared_manifests)?;
+                warn_replaced_members(kind, &replaced);
+            }
         }
         resolve::run_lockfile_only(resolve::LockfileOnlyInput {
             rewrite_lockfile: opts.rewrite_lockfile,
@@ -1726,6 +1730,10 @@ async fn run_inner(
                 .map(|(graph, kind)| (graph, *kind))),
         mode == FrozenMode::Frozen,
     );
+    if let Some((graph, kind)) = &lockfile_pre_parse {
+        let replaced = resolve::replaced_members(&cwd, graph, *kind, declared_manifests)?;
+        warn_replaced_members(*kind, &replaced);
+    }
     let lockfile_behind = selected.is_some_and(|selected| selected.behind);
 
     // Deprecation messages from freshly-resolved packages. Only the
@@ -1776,6 +1784,7 @@ async fn run_inner(
     // (lockfile-matched fast path, killswitch disabled, `lockfile=false`,
     // or after the rare catch-up integrity rewrite joined it early).
     let mut lockfile_write_handle: Option<lockfile_write_overlap::LockfileWriteHandle> = None;
+    let mut writes_lockfile = false;
     // An offline install that skipped an optional package for being
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
@@ -2010,11 +2019,8 @@ async fn run_inner(
             .await?;
             for (key, commit) in &commits {
                 for graph in [&mut graph, &mut lock_install_graph] {
-                    let pkg = graph.packages.get_mut(key);
-                    if let Some(aube_lockfile::LocalSource::Git(git)) =
-                        pkg.and_then(|pkg| pkg.local_source.as_mut())
-                    {
-                        git.resolved.clone_from(commit);
+                    if let Some(pkg) = graph.packages.get_mut(key) {
+                        pkg.complete_commit(commit);
                     }
                 }
             }
@@ -2108,7 +2114,6 @@ async fn run_inner(
             let lock_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (lock_patches, lock_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
-            let (lock_materialize_tx, lock_materialize_rx) = materialize_channel();
             let lock_materialize_graph = lock_install_graph.clone();
             prewarmed_graph =
                 cfg!(debug_assertions).then(|| std::sync::Arc::clone(&lock_materialize_graph));
@@ -2144,11 +2149,10 @@ async fn run_inner(
                 virtual_store_plan: lock_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
             };
-            let lock_materialize_handle = spawn_gvs_prewarm(
+            let (lock_materialize_tx, lock_materialize_handle) = spawn_gvs_prewarm(
                 mode_reset_pending,
                 locked_gate.cleared(),
                 lock_prewarm_inputs,
-                lock_materialize_rx,
             );
             let lock_project_local_dep_paths = if effective_gvs {
                 gvs::legacy_vite_project_local_closure(&graph)
@@ -2424,16 +2428,10 @@ async fn run_inner(
             // until the versions in the lockfile have passed.
             let fetch_defer_scripts = locked_gate.is_running();
             // Each imported (dep_path, index) feeds the GVS-prewarm
-            // materializer running concurrently with the rest of fetch.
-            /*
-             * Materialize channel sized from the cross run learned
-             * recommendation when available, falling back to the
-             * static default. Tokio mpsc cap is fixed at
-             * construction so the only knob we can turn here is
-             * the initial size for this process. Bounds 256 to
-             * 16384 cap RAM and floor progress.
-             */
-            let (materialize_tx, materialize_rx) = materialize_channel();
+            // materializer running concurrently with the rest of fetch. It
+            // needs the whole graph, so what is found before that waits here.
+            let (materializer_starts, materializer) =
+                tokio::sync::oneshot::channel::<MaterializeSender>();
             // Clone the shared deprecations accumulator into the
             // spawned task. The install command reads it back after
             // `filter_graph` prunes the post-resolve graph.
@@ -2590,16 +2588,6 @@ async fn run_inner(
                         .await
                         {
                             Ok(Some(index)) => {
-                                // Send failure means the materializer
-                                // task died. Bail now instead of
-                                // continuing to import tarballs into a
-                                // half-wired virtual store.
-                                materialize_tx
-                                    .send((pkg.dep_path.clone(), index.clone()))
-                                    .await
-                                    .map_err(|_| {
-                                        miette!("materializer task exited before fetch finished")
-                                    })?;
                                 indices.insert(pkg.dep_path, index);
                                 cached_count += 1;
                                 if let Some(p) = fetch_progress.as_ref() {
@@ -2667,12 +2655,6 @@ async fn run_inner(
                             Some(read_key),
                         )
                     {
-                        materialize_tx
-                            .send((pkg.dep_path.clone(), index.clone()))
-                            .await
-                            .map_err(|_| {
-                                miette!("materializer task exited before fetch finished")
-                            })?;
                         // What the lockfile records must not depend on the store
                         // having the package.
                         if let Some(integrity) = no_integrity_key {
@@ -2883,15 +2865,20 @@ async fn run_inner(
                     }));
                 }
 
+                let exited = || miette!("materializer task exited before fetch finished");
+                let materialize_tx = materializer.await.map_err(|_| exited())?;
+                for (dep_path, index) in &indices {
+                    let sent = materialize_tx.send((dep_path.clone(), index.clone()));
+                    sent.await.map_err(|_| exited())?;
+                }
+
                 // Collect all fetch results via JoinSet. Drop on
                 // error aborts outstanding siblings.
                 let fetch_count = handles.len();
                 while let Some(joined) = handles.join_next().await {
                     let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
-                    materialize_tx
-                        .send((dep_path.clone(), index.clone()))
-                        .await
-                        .map_err(|_| miette!("materializer task exited before fetch finished"))?;
+                    let sent = materialize_tx.send((dep_path.clone(), index.clone()));
+                    sent.await.map_err(|_| exited())?;
                     if let Some(integrity) = computed_integrity {
                         computed_integrities
                             .insert(strip_peer_context_suffix(&dep_path).to_owned(), integrity);
@@ -3135,12 +3122,13 @@ async fn run_inner(
                 "materialize_spawn",
                 None,
             );
-            let materialize_handle = spawn_gvs_prewarm(
+            let (materialize_tx, materialize_handle) = spawn_gvs_prewarm(
                 mode_reset_pending,
                 locked_gate.cleared(),
                 materialize_inputs,
-                materialize_rx,
             );
+            // Not received if the fetch has failed, which its handle says below.
+            let _ = materializer_starts.send(materialize_tx);
 
             // On fetch err, await the materializer (don't abort): the
             // failing fetch task drops its `tx`, so the materializer's
@@ -3255,6 +3243,7 @@ async fn run_inner(
             let persist_times = settings::resolve_resolution_mode(&settings_ctx)
                 == aube_resolver::ResolutionMode::TimeBased;
             if lockfile_enabled {
+                writes_lockfile = true;
                 if lockfile_include_tarball_url {
                     crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
                 }
@@ -3626,15 +3615,16 @@ async fn run_inner(
     //     `--prod` / `--no-optional` excluded packages don't trip
     //     `engine-strict`: a dev-only dep pinning Node >=20 should not
     //     block a Node 18 production install. Defaults to warning on
-    //     mismatch; fails the install when `engine-strict` is set in
-    //     `.npmrc`. Packages with unparseable versions or ranges are
-    //     treated as "no opinion" so malformed fields or unusual Node
-    //     builds don't block installs.
+    //     mismatch; fails the install when `engine-strict` is set and the
+    //     project's package manager has such a rule. Packages with
+    //     unparseable versions or ranges are treated as "no opinion" so
+    //     malformed fields or unusual Node builds don't block installs.
     // 5c. Resolve node version, build policy, and validate engines.
     //     All three go through the `settings_ctx` loaded once at the
     //     top of `run`, so there's a single `.npmrc` read and a
     //     single workspace-yaml parse for the whole install.
-    let engine_strict = aube_settings::resolved::engine_strict(&settings_ctx);
+    let engine_strict =
+        write_kind.honors_engine_strict() && aube_settings::resolved::engine_strict(&settings_ctx);
     // `childConcurrency` caps how many dep lifecycle scripts run in
     // parallel during the post-link allowBuilds phase. Matches pnpm's
     // default of 5 when unset. Zero gets clamped up to 1 inside
@@ -3748,8 +3738,9 @@ async fn run_inner(
     if let Some(handle) = lockfile_write_handle.take() {
         lockfile_write_overlap::join(handle).await?;
     }
+    // CI's frozen mode keeps a lockfile that is there as it is, and writes a missing one.
     if lockfile_enabled
-        && !matches!(mode, FrozenMode::Frozen)
+        && (writes_lockfile || !matches!(mode, FrozenMode::Frozen))
         && (shared_workspace_lockfile || !has_workspace)
     {
         sync_with_manifests(

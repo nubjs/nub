@@ -16,9 +16,11 @@
 //! `time` entries error when the picked version isn't excluded — same as
 //! pnpm.
 
+use crate::platform::edges;
+use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, resolve_dep_edge};
 use aube_registry::{Attestations, NpmUser, Packument, VersionMetadata, VersionTrustMetadata};
 use aube_util::path_glob::{Dots, PathGlob};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -167,7 +169,7 @@ pub enum TrustCheckError {
     MissingTime(MissingTimeDetails),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TrustDowngradeDetails {
     pub name: String,
     pub picked_version: String,
@@ -179,19 +181,118 @@ pub struct TrustDowngradeDetails {
 impl TrustDowngradeDetails {
     /// Says that `version` takes the place of the refused one.
     pub(crate) fn warn_skipped(&self, version: &str) {
+        self.warn(format_args!("resolved to {}@{version} instead", self.name));
+    }
+
+    /// Says that nothing takes the place of the refused one, an optional dependency.
+    pub(crate) fn warn_left_out(&self) {
+        self.warn(format_args!("installing without this optional dependency"));
+    }
+
+    /// Says that `optional`, which needs the refused one, is left out.
+    fn warn_left_out_above(&self, optional: &str) {
+        self.warn(format_args!(
+            "installing without {optional}, an optional dependency that needs it"
+        ));
+    }
+
+    fn warn(&self, outcome: std::fmt::Arguments<'_>) {
         let evidence = self.current_evidence;
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_TRUST_DOWNGRADE_SKIPPED,
             "skipped {}@{} (trustPolicy=no-downgrade): earlier published version {} had {} but \
-             this version has {}; resolved to {}@{version} instead",
+             this version has {}; {outcome}",
             self.name,
             self.picked_version,
             self.prior_version,
             self.prior_evidence.label(),
             evidence.map_or("no trust evidence", TrustEvidence::label),
-            self.name,
         );
     }
+}
+
+/// Whether `package` is a folder or an archive on this machine.
+pub(crate) fn is_local(package: &LockedPackage) -> bool {
+    let source = package.local_source.as_ref();
+    source.and_then(LocalSource::path).is_some()
+}
+
+/// Leaves out each optional dependency that needs a package in `refused_below`, and what came
+/// only with it, as pnpm 12.9 and later do. A key there is a package that depends on a version
+/// the policy refuses. Since 12.30 it still stops at what a project or a local package declares.
+pub(crate) fn leave_out_what_needs_refused(
+    graph: &mut LockfileGraph,
+    mut refused_below: BTreeMap<String, TrustDowngradeDetails>,
+) -> Result<(), TrustDowngradeDetails> {
+    graph.retain_reached();
+    let packages = &graph.packages;
+    let target =
+        |name: &str, tail: &str| resolve_dep_edge(name, tail, |k| packages.contains_key(k));
+    loop {
+        let mut above = Vec::new();
+        for (key, package) in packages {
+            let mut required = edges(package).filter(|(_, _, optional)| !optional);
+            let cause =
+                required.find_map(|(name, tail, _)| refused_below.get(&target(name, tail)?));
+            if let Some(cause) = cause.filter(|_| !refused_below.contains_key(key)) {
+                above.push((key.clone(), cause.clone()));
+            }
+        }
+        if above.is_empty() {
+            break;
+        }
+        refused_below.extend(above);
+    }
+    let lacks_own = aube_util::engine_context().lacks_refused_optional(true);
+    let mut named = BTreeSet::new();
+    let mut warn = |key: &str, cause: &TrustDowngradeDetails| {
+        if named.insert(key.to_string()) {
+            cause.warn_left_out_above(&packages[key].spec_key());
+        }
+    };
+    for (importer, deps) in &mut graph.importers {
+        let (gone, kept): (Vec<_>, _) = std::mem::take(deps)
+            .into_iter()
+            .partition(|dep| refused_below.contains_key(&dep.dep_path));
+        *deps = kept;
+        for dep in gone {
+            let cause = &refused_below[&dep.dep_path];
+            if dep.dep_type != DepType::Optional || !lacks_own {
+                return Err(cause.clone());
+            }
+            warn(&dep.dep_path, cause);
+            let skipped = &mut graph.skipped_optional_dependencies;
+            let skipped = skipped.entry(importer.clone()).or_default();
+            skipped.extend(dep.specifier.map(|specifier| (dep.name, specifier)));
+        }
+    }
+    let mut left_out = Vec::new();
+    for (key, package) in packages {
+        if refused_below.contains_key(key) {
+            continue;
+        }
+        for (name, tail, _) in edges(package) {
+            let Some(child) = target(name, tail) else {
+                continue;
+            };
+            let Some(cause) = refused_below.get(&child) else {
+                continue;
+            };
+            if is_local(package) && !lacks_own {
+                return Err(cause.clone());
+            }
+            warn(&child, cause);
+            left_out.push((key.clone(), name.clone()));
+        }
+    }
+    for (key, name) in left_out {
+        if let Some(package) = graph.packages.get_mut(&key) {
+            package.optional_dependencies.remove(&name);
+            package.dependencies.remove(&name);
+        }
+    }
+    graph.retain_reached();
+    Ok(())
 }
 
 #[derive(Debug)]

@@ -264,6 +264,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// printed once per outcome rather than once per parent that depends on
     /// the package.
     trust_repicks: FxHashSet<String>,
+    /// Packages that require a version the trust policy refuses, by dep path. Which of them an
+    /// optional dependency brings is known only once everything is resolved.
+    refused_below: BTreeMap<String, crate::trust::TrustDowngradeDetails>,
     /// Packages named in the warning that nothing dates their versions.
     trust_unanswered: FxHashSet<String>,
     /// Catalog picks gathered as the BFS rewrites `catalog:` task
@@ -393,14 +396,17 @@ impl<'a> ResolveDriver<'a> {
         // Seeded from the resolver first: a caller resolving a SUBSET of
         // the workspace (`update` scoped to one member) supplies the
         // members its `manifests` slice omits, without which an alias
-        // naming a sibling would find nothing. The manifests overlay it,
-        // so whenever the caller passes the full set — install — the map
-        // is exactly what it was before.
-        let mut workspace_member_importers: BTreeMap<String, String> =
-            resolver.workspace_member_importers.clone();
-        workspace_member_importers.extend(workspace.manifests.iter().filter_map(
-            |(importer_path, manifest)| Some((manifest.name.clone()?, importer_path.clone())),
-        ));
+        // naming a sibling would find nothing.
+        //
+        // A name is a member's before it is the root's, or that of a
+        // directory that npm links, whatever order the projects come in.
+        let mut workspace_member_importers = resolver.workspace_members.clone();
+        let seeded = resolver.workspace_member_importers.clone().into_iter();
+        let given = workspace.manifests.iter();
+        let given = given.filter_map(|(path, it)| Some((it.name.clone()?, path.clone())));
+        for (name, path) in seeded.chain(given) {
+            workspace_member_importers.entry(name).or_insert(path);
+        }
         let linked_dirs = workspace
             .manifests
             .iter()
@@ -559,6 +565,7 @@ impl<'a> ResolveDriver<'a> {
             manifests: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
+            refused_below: BTreeMap::new(),
             trust_unanswered: FxHashSet::default(),
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
@@ -589,6 +596,19 @@ impl<'a> ResolveDriver<'a> {
         self.seed_initial_prefetches();
         self.bfs_loop().await?;
         self.fetcher.drain().await;
+        if !self.refused_below.is_empty() {
+            let mut graph = LockfileGraph {
+                importers: self.importers,
+                packages: self.resolved,
+                skipped_optional_dependencies: self.skipped_optional_dependencies,
+                ..Default::default()
+            };
+            crate::trust::leave_out_what_needs_refused(&mut graph, self.refused_below)
+                .map_err(|cause| Error::TrustDowngrade(Box::new(cause)))?;
+            self.importers = graph.importers;
+            self.resolved = graph.packages;
+            self.skipped_optional_dependencies = graph.skipped_optional_dependencies;
+        }
 
         let resolve_elapsed = resolve_start.elapsed();
         tracing::debug!(
@@ -823,6 +843,19 @@ impl<'a> ResolveDriver<'a> {
             packument,
             trust_history,
         );
+    }
+
+    /// Installs without an optional dependency. The lockfile says so if a project declares it.
+    fn skip_optional(&mut self, task: &ResolveTask) {
+        if task.is_root {
+            if let Some(specifier) = &task.original_specifier {
+                self.skipped_optional_dependencies
+                    .entry(task.importer.clone())
+                    .or_default()
+                    .insert(task.name.clone(), specifier.clone());
+            }
+            self.note_root_done();
+        }
     }
 
     fn skip_unfetched_optional(&mut self, task: &ResolveTask) {
@@ -1265,6 +1298,12 @@ impl<'a> ResolveDriver<'a> {
             }
             sibling = self.sibling_to_weigh(&task);
         }
+        if task.real_name.is_none()
+            && let Some(given) = self.given_by_root(&task.name, &task.range)
+        {
+            self.link_to_existing_version(&task, &given);
+            return Ok(());
+        }
 
         // `workspace:` never means "go to the registry". Reaching here
         // with the protocol still on the range means no member carries
@@ -1314,11 +1353,14 @@ impl<'a> ResolveDriver<'a> {
                 .is_none_or(|sibling| is_newer(&settled, &sibling.version))
         {
             let keyed = task.keyed(&settled);
-            if !self.newly_reached(&task, &dep_path_for(&task.name, &keyed)) {
+            let dep_path = dep_path_for(&task.name, &keyed);
+            if !self.newly_reached(&task, &dep_path) {
                 self.link_to_existing_version(&task, &keyed);
                 return Ok(());
             }
-            task.range = settled;
+            if let Some(package) = self.resolved.get(&dep_path) {
+                task.look_up(package);
+            }
         }
 
         if self.try_lockfile_reuse(&mut task).await? {
@@ -1763,17 +1805,7 @@ impl<'a> ResolveDriver<'a> {
                         task.name,
                         task.range,
                     );
-                    if task.is_root
-                        && let Some(spec) = task.original_specifier.as_ref()
-                    {
-                        self.skipped_optional_dependencies
-                            .entry(task.importer.clone())
-                            .or_default()
-                            .insert(task.name.clone(), spec.clone());
-                    }
-                    if task.is_root {
-                        self.note_root_done();
-                    }
+                    self.skip_optional(&task);
                     return Ok(());
                 }
                 PickResult::NoMatch => {
@@ -1890,6 +1922,22 @@ impl<'a> ResolveDriver<'a> {
                     }
                     picked_ref = meta;
                 }
+                None if self.installs_without_refused(&task, check.rules) => {
+                    if task.dep_type != DepType::Optional
+                        && let Some(parent) = &task.parent
+                    {
+                        self.refused_below.insert(parent.clone(), downgrade);
+                        return Ok(());
+                    }
+                    if self.trust_repicks.insert(format!(
+                        "{}@{} -> ",
+                        downgrade.name, downgrade.picked_version
+                    )) {
+                        downgrade.warn_left_out();
+                    }
+                    self.skip_optional(&task);
+                    return Ok(());
+                }
                 None => return Err(Error::TrustDowngrade(Box::new(downgrade))),
             }
         }
@@ -2005,17 +2053,7 @@ impl<'a> ResolveDriver<'a> {
                     version_meta.cpu,
                     version_meta.libc
                 );
-                if task.is_root
-                    && let Some(spec) = task.original_specifier.as_ref()
-                {
-                    self.skipped_optional_dependencies
-                        .entry(task.importer.clone())
-                        .or_default()
-                        .insert(task.name.clone(), spec.clone());
-                }
-                if task.is_root {
-                    self.note_root_done();
-                }
+                self.skip_optional(&task);
                 return Ok(());
             }
             tracing::warn!(
@@ -2577,15 +2615,7 @@ impl<'a> ResolveDriver<'a> {
                 probed.cpu,
                 probed.libc,
             );
-            if task.is_root {
-                if let Some(spec) = task.original_specifier.as_ref() {
-                    self.skipped_optional_dependencies
-                        .entry(task.importer.clone())
-                        .or_default()
-                        .insert(task.name.clone(), spec.clone());
-                }
-                self.note_root_done();
-            }
+            self.skip_optional(&task);
             return Ok(());
         }
         let (mut local, manifest, integrity) = if let LocalSource::Git(ref g) = raw_local {
@@ -2719,17 +2749,7 @@ impl<'a> ResolveDriver<'a> {
                     task.name,
                     task.range,
                 );
-                if task.is_root
-                    && let Some(spec) = task.original_specifier.as_ref()
-                {
-                    self.skipped_optional_dependencies
-                        .entry(task.importer.clone())
-                        .or_default()
-                        .insert(task.name.clone(), spec.clone());
-                }
-                if task.is_root {
-                    self.note_root_done();
-                }
+                self.skip_optional(&task);
                 return Ok(());
             }
             tracing::warn!(
@@ -3094,6 +3114,26 @@ impl<'a> ResolveDriver<'a> {
             self.link_to_existing_version(task, &version);
         }
         true
+    }
+
+    /// What the root of an npm project has under `name` from a folder, an archive, a URL, or a
+    /// repository, if its version is in `range`. It has a link to every workspace package as
+    /// well. npm puts all of that at the top of `node_modules`, where whatever else asks for
+    /// the name finds it, so the registry's package of that name would be the wrong one. An
+    /// update of other projects leaves the root as it's locked.
+    fn given_by_root(&self, name: &str, range: &str) -> Option<String> {
+        if !self.resolver.npm_links {
+            return None;
+        }
+        let locked = self.existing;
+        let root = self.importers.get(".");
+        let mut root = root.or_else(|| locked?.importers.get("."))?.iter();
+        let dep_path = &root.find(|dep| dep.name == name)?.dep_path;
+        let given = self.resolved.get(dep_path);
+        let given = given.or_else(|| locked?.packages.get(dep_path))?;
+        let is_given = given.local_source.is_some() && version_satisfies(&given.version, range);
+        let tail = dep_path.strip_prefix(name)?.strip_prefix('@')?;
+        is_given.then(|| tail.to_string())
     }
 
     /// Park the required peers of a just-resolved package, for
@@ -3692,17 +3732,7 @@ impl<'a> ResolveDriver<'a> {
                 task.name,
                 locked_pkg.version
             );
-            if task.is_root
-                && let Some(spec) = task.original_specifier.as_ref()
-            {
-                self.skipped_optional_dependencies
-                    .entry(task.importer.clone())
-                    .or_default()
-                    .insert(task.name.clone(), spec.clone());
-            }
-            if task.is_root {
-                self.note_root_done();
-            }
+            self.skip_optional(task);
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
@@ -3712,7 +3742,7 @@ impl<'a> ResolveDriver<'a> {
             && locked_pkg.local_source.is_none()
             && !locked_pkg.in_bundle
         {
-            task.look_up_locked(locked_pkg);
+            task.look_up(locked_pkg);
             return Ok(false);
         }
         let keyed = task.keyed(&version);
@@ -3736,7 +3766,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(edges) = self.reused_edges(locked_pkg, above, &unlocked) else {
             // Only the packument has the ranges behind these edges. Go back to
             // it, keeping this version.
-            task.look_up_locked(locked_pkg);
+            task.look_up(locked_pkg);
             return Ok(false);
         };
 
@@ -4056,6 +4086,7 @@ impl<'a> ResolveDriver<'a> {
     fn reach(&mut self, task: &mut ResolveTask, dep_path: &str) {
         if self.newly_reached(task, dep_path) {
             self.visited.remove(dep_path);
+            self.refused_below.remove(dep_path);
             let elsewhere = |edge: &ResolveTask| edge.parent.as_deref() != Some(dep_path);
             self.queue.retain(elsewhere);
             self.deferred_transitives.retain(elsewhere);
@@ -4632,6 +4663,26 @@ impl<'a> ResolveDriver<'a> {
         })
     }
 
+    /// Whether the project's pnpm can install without a dependency of which the trust policy
+    /// refuses every version: an optional one, or one of a package that may itself be left
+    /// out. It still stops where the lockfile has a version that fits, which other machines
+    /// install.
+    fn installs_without_refused(&self, task: &ResolveTask, rules: crate::TrustRules) -> bool {
+        let pnpm = aube_util::engine_context();
+        let parent = task.parent.as_ref().and_then(|key| self.resolved.get(key));
+        let may_lack = if task.dep_type == DepType::Optional {
+            pnpm.lacks_refused_optional(parent.is_none_or(crate::trust::is_local))
+        } else {
+            parent.is_some() && pnpm.lacks_what_needs_refused()
+        };
+        let locked = || {
+            let is_wanted = |locked: &LockedPackage| self.is_wanted(task, locked);
+            self.locked_index
+                .find_highest_of_package(task.registry_name(), &task.range, is_wanted)
+        };
+        rules == crate::TrustRules::Pnpm11 && may_lack && !task.auto_peer && locked().is_none()
+    }
+
     /// The highest locked version of a peer in the range its package declares.
     fn locked_peer(&self, name: &str, range: &str) -> Option<&'a LockedPackage> {
         self.locked_index.find_highest_satisfying(
@@ -4677,6 +4728,9 @@ impl<'a> ResolveDriver<'a> {
             || is_vulnerable(package, edge, &self.resolver.vulnerable_ranges)
             || aube_lockfile::git_workspace_name(declared).is_some()
         {
+            return Some(ReusedEdge::declared(declared));
+        }
+        if self.given_by_root(name, declared).is_some() {
             return Some(ReusedEdge::declared(declared));
         }
         let was_overridden = self
@@ -4965,13 +5019,8 @@ impl<'a> ResolveDriver<'a> {
             .get(&task.name)?
             .iter()
             .filter(|keyed| !unlocked || self.shares_unlocked(task, keyed))
-            .filter(|keyed| self.is_settled_package(task, keyed))
-            .filter_map(|keyed| task.version_of(keyed))
-            .find(|v| {
-                pin.is_none_or(|p| p.version == *v)
-                    && version_satisfies(v, &task.range)
-                    && !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges)
-            })?
+            .filter_map(|keyed| self.settled_for(task, keyed))
+            .find(|v| pin.is_none_or(|p| p.version == *v))?
             .to_string();
         // The highest version the lockfile holds for the range outranks
         // whichever one this resolve settled first, so the lockfile reuse that
@@ -5041,6 +5090,19 @@ impl<'a> ResolveDriver<'a> {
             self.locked_index
                 .find_satisfying(name, range, is_wanted, vulnerable)
         }
+    }
+
+    /// The version in `keyed`, which is settled under the task's name, if the task can have
+    /// that package. An alias is judged by the advisories of what it installs.
+    fn settled_for<'v>(&self, task: &ResolveTask, keyed: &'v str) -> Option<&'v str> {
+        let version = task.version_of(keyed)?;
+        if !version_satisfies(version, &task.range) || !self.is_settled_package(task, keyed) {
+            return None;
+        }
+        let settled = self.resolved.get(&dep_path_for(&task.name, keyed));
+        let package = settled.map_or(task.registry_name(), LockedPackage::registry_name);
+        let vulnerable = is_vulnerable(package, version, &self.resolver.vulnerable_ranges);
+        (!vulnerable).then_some(version)
     }
 
     /// Whether what is settled as `keyed` under the task's name is the package it asks for,
@@ -5202,12 +5264,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(best) = self.resolved_versions.get(&task.name).and_then(|versions| {
             versions
                 .iter()
-                .filter(|keyed| self.is_settled_package(task, keyed))
-                .filter_map(|keyed| task.version_of(keyed))
-                .filter(|v| {
-                    version_satisfies(v, &task.range)
-                        && !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges)
-                })
+                .filter_map(|keyed| self.settled_for(task, keyed))
                 .max_by(|a, b| {
                     match (
                         node_semver::Version::parse(a),

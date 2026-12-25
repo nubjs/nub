@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "nub-cli"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "anyhow",
  "aube",
@@ -2761,6 +2761,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2 0.11.0",
  "shlex",
  "string_wizard",
@@ -2780,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "nub-core"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "anyhow",
  "aube-npmrc",
@@ -2866,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "nub-phantom-scan"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "nub-package-json",
  "nub-phantom-core",

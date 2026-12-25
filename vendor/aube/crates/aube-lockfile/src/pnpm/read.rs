@@ -138,6 +138,18 @@ fn read_git_directories(raw: &mut RawPnpmLockfile) {
     }
 }
 
+/// Drop the hash beside a commit that is of no archive ([`crate::GitSource::is_hashed`]).
+fn drop_hashes_of_no_archive(raw: &mut RawPnpmLockfile) {
+    let resolutions = raw.packages.values_mut().flat_map(|p| &mut p.resolution);
+    for resolution in resolutions.filter(|r| r.commit.is_some() && r.integrity.is_some()) {
+        if let Some(LocalSource::Git(git)) = local_source_from_resolution(resolution)
+            && !git.is_hashed()
+        {
+            resolution.integrity = None;
+        }
+    }
+}
+
 /// The graph's spelling of a dep path that names a directory inside a git
 /// repository, itself or among its peers.
 fn respell_git_directory(spelling: &str) -> Option<String> {
@@ -250,6 +262,7 @@ pub(crate) fn parse_str(
     };
     strip_patch_hash_markers(&mut raw);
     read_git_directories(&mut raw);
+    drop_hashes_of_no_archive(&mut raw);
 
     // Version guard before any structural pass: a pre-v9 lockfile is
     // valid YAML that yields zero importers, which would otherwise

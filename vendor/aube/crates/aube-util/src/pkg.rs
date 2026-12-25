@@ -170,7 +170,7 @@ pub enum PlainRanges {
     /// Every one but the root, as in npm, Yarn 1 and Bun.
     #[default]
     Members,
-    /// Every one (`true`).
+    /// Every one (`true`). npm and Yarn 1 do that where `workspaces` lists the root.
     Projects,
     /// Every one, for the dependencies of installed packages too (`deep`).
     ProjectsDeep,

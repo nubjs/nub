@@ -1746,3 +1746,41 @@ fn a_linked_directory_s_bundled_dependency_is_left_to_it() {
     fx.write("app/dep/package.json", &dep(""));
     fx.frozen_refuses();
 }
+
+/// The resolver hands each package to the fetcher, and the fetcher to the linker, which
+/// starts only once everything is resolved. More packages than fit in between must not
+/// keep the three waiting for each other.
+#[test]
+fn an_install_ends_with_more_packages_than_wait_for_the_linker() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "dep/package.json",
+        r#"{ "name": "dep", "version": "1.0.0" }"#,
+    );
+    let dependencies = (0..3200).map(|n| format!(r#""dep{n}": "file:./dep""#));
+    let dependencies = dependencies.collect::<Vec<_>>().join(",");
+    let manifest = format!(r#"{{ "name": "app", "dependencies": {{ {dependencies} }} }}"#);
+    fixture.write("package.json", &manifest);
+    // How many fit depends on this, and by default on the machine's cores.
+    let mut install = fixture.command("", &["install"]);
+    let mut install = install.env("NUB_CONCURRENCY", "16").spawn().unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = install.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(300) {
+            install.kill().unwrap();
+            install.wait().unwrap();
+            panic!("nub install stands still");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(status.success());
+    assert!(
+        fixture
+            .root
+            .join("node_modules/dep3199/package.json")
+            .exists()
+    );
+}
