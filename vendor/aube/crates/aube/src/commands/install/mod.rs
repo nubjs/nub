@@ -2003,11 +2003,8 @@ async fn run_inner(
             .await?;
             for (key, commit) in &commits {
                 for graph in [&mut graph, &mut lock_install_graph] {
-                    let pkg = graph.packages.get_mut(key);
-                    if let Some(aube_lockfile::LocalSource::Git(git)) =
-                        pkg.and_then(|pkg| pkg.local_source.as_mut())
-                    {
-                        git.resolved.clone_from(commit);
+                    if let Some(pkg) = graph.packages.get_mut(key) {
+                        pkg.complete_commit(commit);
                     }
                 }
             }
