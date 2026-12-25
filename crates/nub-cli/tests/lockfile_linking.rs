@@ -11866,6 +11866,51 @@ fn engines_are_checked_against_a_pinned_node_that_is_not_here_yet() {
     }
 }
 
+/// npm and pnpm have `engine-strict`, and Yarn 1 refuses without it. Bun and Yarn 2 and
+/// later never compare `engines`, so an `.npmrc` that still sets it stops nothing there.
+#[test]
+fn engine_strict_stops_an_install_only_where_the_package_manager_would() {
+    let spec = "tool@1.0.0";
+    let registry = Registry::start(&[Package {
+        spec,
+        engine: ">=30.2.0",
+        source: "module.exports = 'tool';",
+        ..Default::default()
+    }]);
+    for (manager, kind, refused) in [
+        ("npm@11.21.3", LockfileKind::Npm, true),
+        ("pnpm@10.34.10", LockfileKind::Pnpm, true),
+        ("yarn@1.22.22", LockfileKind::Yarn, true),
+        ("yarn@4.19.0", LockfileKind::YarnBerry, false),
+        ("bun@1.5.0", LockfileKind::Bun, false),
+    ] {
+        let project = registry.project();
+        let npmrc = project.read(".npmrc") + "engine-strict=true\n";
+        project.write(".npmrc", &npmrc);
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write(".node-version", "30.1.0\n");
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": manager,
+            "dependencies": { "tool": "1.0.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        if kind != LockfileKind::Bun {
+            let lockfile = registry.lockfile(kind, &[spec], &[spec]);
+            project.write(kind.filename(), &lockfile);
+        }
+        for command in ["install", "ci"] {
+            if refused {
+                let stderr = project.nub_fails(&[command]);
+                let code = "ERR_NUB_UNSUPPORTED_ENGINE";
+                assert!(stderr.contains(code), "{manager}, {command}: {stderr}");
+            } else {
+                project.nub(&[command]);
+                assert_eq!(project.load("tool"), "tool", "{manager}, {command}");
+            }
+        }
+    }
+}
+
 /// `engines` leave out optional dependencies alone. A local package has no
 /// tarball to fetch, so a resolve and a frozen install bring it in differently.
 #[test]
