@@ -169,6 +169,9 @@ impl Flags {
 /// What the existing file records, which a rewrite starts from.
 #[derive(Default)]
 pub(super) struct Seed {
+    /// Whether there is such a file. npm drops what nothing needs from a tree that it loaded,
+    /// and keeps it in one that it built from nothing.
+    pub(super) is_rewrite: bool,
     /// Packages by install path, as canonical keys.
     pub(super) placed: BTreeMap<String, String>,
     /// Links to a directory by install path, as the directory.
@@ -341,10 +344,10 @@ pub(super) struct Placement<'g> {
     /// Those of them the existing file does not record, which Arborist
     /// places with the root's other dependencies.
     root_links: Vec<String>,
-    /// Whether placement starts from an existing file's tree.
-    seeded: bool,
-    /// Where that tree has a package that the graph no longer holds, or a peer below the
-    /// package that requires it.
+    /// See [`Seed::is_rewrite`].
+    is_rewrite: bool,
+    /// Where the existing file's tree has a package that the graph no longer holds, or a peer
+    /// below the package that requires it.
     dropped: BTreeSet<String>,
     /// The packages that have such a peer in the file, and how many have it back, once
     /// those that found no other copy do.
@@ -462,7 +465,6 @@ impl<'g> Placement<'g> {
             })
             .filter(|(_, ranges)| !ranges.is_empty())
             .collect();
-        let seeded = !seed.is_empty();
         let pinned = held.keys().cloned().collect();
         let root_links = held
             .iter()
@@ -495,7 +497,7 @@ impl<'g> Placement<'g> {
             peer_ranges,
             pinned,
             root_links,
-            seeded,
+            is_rewrite: seed.is_rewrite,
             dropped: seed.dropped,
             nested_peers: seed.nested_peers,
             given_back: None,
@@ -846,7 +848,7 @@ impl<'g> Placement<'g> {
         tops: impl IntoIterator<Item = &'t str>,
     ) -> BTreeMap<String, Flags> {
         let flags = self.calc_flags(tops);
-        if self.seeded {
+        if self.is_rewrite {
             let unreached: Vec<String> = self
                 .placed
                 .iter()

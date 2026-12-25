@@ -10084,6 +10084,43 @@ fn test_rewrite_ends_where_unreached_peers_conflict_over_one_slot() {
     );
 }
 
+/// Only a tree built from nothing keeps a copy that nothing but an optional peer reaches. A
+/// rewrite drops it, whatever is left of the tree in the file. `r` 2 needs `q` 1, whose
+/// optional peer is `r` 1. For `s` 1, which needs that one as well, everything is placed anew,
+/// because the root has `r` 3 now.
+#[test]
+fn test_rewrite_drops_what_nothing_needs_whatever_is_left_of_the_file() {
+    let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+    packages[3] = vec![(2, 1, true)];
+    packages[7] = vec![(1, 1, false)];
+    packages[8] = vec![(3, 1, false)];
+    packages[9] = vec![(2, 1, true)];
+    let mut kinds: Kinds = (vec![0; 15 * 5], vec![0; 4 * 6]);
+    kinds.0[3 * 5 + 2] = 3;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let extraneous_in = |root: &[(usize, u8)], members: [&[(usize, u8)]; 3]| {
+        let spec = (
+            packages.clone(),
+            root.to_vec(),
+            members.map(<[_]>::to_vec).into(),
+        );
+        let (mut graph, mut manifest) = generated_workspace(tmp.path(), &spec);
+        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds, true);
+        write(&path, &graph, &manifest).unwrap();
+        flagged_extraneous(&std::fs::read_to_string(&path).unwrap())
+    };
+    let none: [&[(usize, u8)]; 3] = [&[], &[], &[]];
+    let of_r = extraneous_in(&[(2, 2)], none);
+    assert_eq!(of_r, ["node_modules/r/node_modules/r"]);
+    let empty = r#"{ "lockfileVersion": 3, "packages": { "": {} } }"#;
+    std::fs::write(&path, empty).unwrap();
+    assert_eq!(extraneous_in(&[(2, 2)], none), Vec::<String>::new());
+    assert_eq!(extraneous_in(&[(3, 1)], none), Vec::<String>::new());
+    let anew = extraneous_in(&[(2, 3)], [&[(3, 1)], &[(2, 2)], &[]]);
+    assert_eq!(anew, Vec::<String>::new());
+}
+
 proptest::proptest! {
     /// Placing what the members install never changes what an edge resolves
     /// to: however the root, the members and the packages want versions of

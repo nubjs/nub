@@ -1209,6 +1209,7 @@ fn place_tree(
         let lacking = placement.lacking(nested);
         if lacking > 0 {
             let anew = place(super::place::Seed {
+                is_rewrite: true,
                 nested_peers: placement.had_nested_peers().clone(),
                 ..Default::default()
             });
@@ -1265,6 +1266,7 @@ fn existing_tree(path: &Path, canonical: &BTreeMap<String, &LockedPackage>) -> s
     let Ok(raw) = crate::parse_json::<RawNpmLockfile>(path, &content) else {
         return seed;
     };
+    seed.is_rewrite = raw.lockfile_version.is_some();
     let in_bundle = |at: &str| raw.packages.get(at).is_some_and(|entry| entry.in_bundle);
     let installed = |at: &str| {
         super::read::inside_project(at)
