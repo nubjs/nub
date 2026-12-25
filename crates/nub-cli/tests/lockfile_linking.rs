@@ -11899,12 +11899,18 @@ fn engine_strict_stops_an_install_only_where_the_package_manager_would() {
             project.write(kind.filename(), &lockfile);
         }
         for command in ["install", "ci"] {
-            if refused {
-                let stderr = project.nub_fails(&[command]);
-                let code = "ERR_NUB_UNSUPPORTED_ENGINE";
-                assert!(stderr.contains(code), "{manager}, {command}: {stderr}");
-            } else {
-                project.nub(&[command]);
+            let out = project.run(&[command]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mismatch = "wanted node >=30.2.0, got 30.1.0";
+            assert!(stderr.contains(mismatch), "{manager}, {command}: {stderr}");
+            let stopped = stderr.contains("ERR_NUB_UNSUPPORTED_ENGINE");
+            assert_eq!(stopped, refused, "{manager}, {command}: {stderr}");
+            assert_eq!(
+                out.status.success(),
+                !refused,
+                "{manager}, {command}: {stderr}"
+            );
+            if !refused {
                 assert_eq!(project.load("tool"), "tool", "{manager}, {command}");
             }
         }

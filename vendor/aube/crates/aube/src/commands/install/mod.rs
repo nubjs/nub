@@ -3607,8 +3607,8 @@ async fn run_inner(
     //     All three go through the `settings_ctx` loaded once at the
     //     top of `run`, so there's a single `.npmrc` read and a
     //     single workspace-yaml parse for the whole install.
-    let engine_strict = write_kind.honors_engine_strict()
-        && aube_settings::resolved::engine_strict(&settings_ctx);
+    let engine_strict =
+        write_kind.honors_engine_strict() && aube_settings::resolved::engine_strict(&settings_ctx);
     // `childConcurrency` caps how many dep lifecycle scripts run in
     // parallel during the post-link allowBuilds phase. Matches pnpm's
     // default of 5 when unset. Zero gets clamped up to 1 inside
