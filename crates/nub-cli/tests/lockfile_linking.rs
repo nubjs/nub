@@ -3962,6 +3962,28 @@ impl Project {
         std::fs::read_to_string(self.dir.join(file)).unwrap()
     }
 
+    /// Make the installed tree one that an older version linked, from the lockfile that is
+    /// there now.
+    fn linked_by_an_older_nub(&self, lockfile: &str, links_revision: u32) {
+        let written = std::fs::metadata(self.dir.join(lockfile)).unwrap();
+        let since = written.modified().unwrap();
+        let since = since.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let state = self.dir.join("node_modules/.store/.nub-state");
+        for file in ["fresh.json", "state.json"] {
+            let Ok(text) = std::fs::read_to_string(state.join(file)) else {
+                continue;
+            };
+            let mut json: Value = serde_json::from_str(&text).unwrap();
+            json["layout"]["links_revision"] = links_revision.into();
+            json["lockfile_meta"] = json!({
+                "size": written.len(),
+                "mtime_secs": since.as_secs(),
+                "mtime_nanos": since.subsec_nanos(),
+            });
+            std::fs::write(state.join(file), json.to_string()).unwrap();
+        }
+    }
+
     /// The version of `name` at the top of its `node_modules`.
     fn installed(&self, name: &str) -> String {
         let manifest = self.read(&format!("node_modules/{name}/package.json"));
@@ -5788,26 +5810,7 @@ fn a_member_that_an_npm_lockfile_has_as_a_package_is_linked() {
         assert_eq!(loads(), ["member"; 2], "{linker}");
         quiet(&project.nub_outside_ci(&["install"]));
 
-        // The state of an install by the older version, with the lockfile it wrote.
-        let linked_by_the_older_version = || {
-            let written = std::fs::metadata(&lockfile).unwrap();
-            let since = written.modified().unwrap();
-            let since = since.duration_since(std::time::UNIX_EPOCH).unwrap();
-            let state = modules.join(".store/.nub-state");
-            for file in ["fresh.json", "state.json"] {
-                let Ok(text) = std::fs::read_to_string(state.join(file)) else {
-                    continue;
-                };
-                let mut json: Value = serde_json::from_str(&text).unwrap();
-                json["layout"]["links_revision"] = 4.into();
-                json["lockfile_meta"] = json!({
-                    "size": written.len(),
-                    "mtime_secs": since.as_secs(),
-                    "mtime_nanos": since.subsec_nanos(),
-                });
-                std::fs::write(state.join(file), json.to_string()).unwrap();
-            }
-        };
+        let linked_by_the_older_version = || project.linked_by_an_older_nub("package-lock.json", 4);
 
         // Its first install linked the member and wrote the entry.
         std::fs::write(&lockfile, &older).unwrap();
@@ -5834,6 +5837,154 @@ fn a_member_that_an_npm_lockfile_has_as_a_package_is_linked() {
         assert_eq!(loads(), ["member"; 2], "{linker}");
         assert_eq!(locked(), right, "{linker}");
         quiet(&project.nub_outside_ci(&["install"]));
+    }
+}
+
+/// npm's and Bun's lockfiles link every member, and their frozen installs refuse one that has
+/// the registry's package for it. Nub before 0.11.9 could write such a lockfile. A plain
+/// install corrects it, also where the tree was linked from it.
+#[test]
+fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("lib@1.5.0", "module.exports = 'registry';"),
+        package("other@1.0.0", ""),
+        package("other@1.1.0", ""),
+        Package {
+            dependencies: &["lib@1.5.0"],
+            ..package("plugin@1.0.0", "")
+        },
+    ]);
+    let npm_link = "\"node_modules/lib\": {\n      \"resolved\": \"packages/lib\"";
+    for (manager, file, link) in [
+        ("npm@11.21.3", "package-lock.json", npm_link),
+        (
+            "bun@1.5.0",
+            "bun.lock",
+            r#""lib": ["lib@workspace:packages/lib"]"#,
+        ),
+    ] {
+        let root = json!({ "dependencies": { "other": "^1.0.0", "plugin": "1.0.0" } });
+        let app = json!({ "dependencies": { "lib": "^1.0.0", "other": "^1.0.0" } });
+        let lib = json!({ "dependencies": { "other": "^1.0.0" } });
+        // npm and Bun install the `devDependencies` of a member.
+        let two = json!({
+            "dependencies": { "lib": "^1.0.0" }, "devDependencies": { "lib": "1.5.0" },
+        });
+        let members = [("app", app), ("lib", lib), ("two", two)];
+        let project = registry.workspace(manager, &root, &members);
+        project.write("packages/lib/index.js", "module.exports = 'member';");
+        let app = project.member("app");
+        project.nub(&["install"]);
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.member("two").load("lib"), "registry");
+        let right = project.read(file);
+        assert!(right.contains(link), "{right}");
+        let integrity = &registry.integrity["lib@1.5.0"];
+        let address = format!("{}{}", registry.url, archive_path("lib", "1.5.0"));
+        let damaged = if file == "bun.lock" {
+            let entry = format!(r#""lib": ["lib@1.5.0", "{address}", {{}}, "{integrity}"]"#);
+            right.replace(link, &entry)
+        } else {
+            let mut json: Value = serde_json::from_str(&right).unwrap();
+            json["packages"]["node_modules/lib"] =
+                json!({ "version": "1.5.0", "resolved": address, "integrity": integrity });
+            json.to_string()
+        };
+        let found = format!(
+            "{file} {{}} lib@1.5.0 from the registry where the project uses its own package in packages/lib"
+        );
+
+        project.write(file, &damaged);
+        // Another format would hide it.
+        let by_it: [&[&str]; 3] = [
+            &["install", "--frozen-lockfile"],
+            &["import"],
+            &["pm", "use", "nub"],
+        ];
+        for args in by_it {
+            let refused = one_line(&project.nub_fails(args));
+            let says =
+                found.replace("{}", "has") + " help: run `nub install` and commit the lockfile";
+            assert!(refused.contains(&says), "{args:?}: {refused}");
+            assert_eq!(project.read(file), damaged, "{args:?}");
+        }
+
+        let commands = [
+            (&project, &["install"][..]),
+            (&project, &["install", "--lockfile-only"]),
+            (&project, &["update", "other"]),
+            (&app, &["update", "other"]),
+            (&project, &["remove", "other"]),
+        ];
+        for linked_from_it in [false, true] {
+            for (dir, args) in commands {
+                let at = format!("{file}, {args:?}, linked from it: {linked_from_it}");
+                let manifest = dir.read("package.json");
+                if linked_from_it {
+                    project.write(file, &right);
+                    project.nub_outside_ci(&["install"]);
+                }
+                project.write(file, &damaged);
+                if linked_from_it {
+                    project.linked_by_an_older_nub(file, 5);
+                }
+                let stderr = dir.nub_outside_ci(args);
+                let says = found.replace("{}", "had");
+                assert!(one_line(&stderr).contains(&says), "{at}: {stderr}");
+                let written = project.read(file);
+                match args[0] {
+                    "install" => assert_eq!(written, right, "{at}"),
+                    _ => assert!(written.contains(link), "{at}: {written}"),
+                }
+                let stderr = project.nub_outside_ci(&["install"]);
+                assert!(!one_line(&stderr).contains(&says), "{at}, again: {stderr}");
+                project.nub(&["install", "--frozen-lockfile"]);
+                assert_eq!(app.load("lib"), "member", "{at}");
+                dir.write("package.json", &manifest);
+            }
+        }
+    }
+}
+
+/// A release moves a member into a range that had the registry's package. The lockfile keeps
+/// that one until an update, but in Bun, whose frozen install refuses it.
+#[test]
+fn a_lockfile_keeps_a_registrys_package_when_a_release_of_the_member_fits() {
+    let release = |spec| Package {
+        spec,
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[release("lib@1.5.0"), release("lib@2.0.0")]);
+    for (file, manager) in FORMATS {
+        let app = json!({ "dependencies": { "lib": "^2.0.0" } });
+        let user = json!({ "peerDependencies": { "lib": "^1.0.0" } });
+        let members = [("app", app), ("lib", json!({})), ("user", user)];
+        let project = registry.workspace(manager, &json!({}), &members);
+        project.nub(&["install"]);
+        let locked = project.read(file);
+        project.nub(&["install", "--frozen-lockfile"]);
+
+        let released = project
+            .read("packages/lib/package.json")
+            .replace("1.0.0", "2.1.0");
+        project.write("packages/lib/package.json", &released);
+        project.write("packages/lib/index.js", "module.exports = 'member';");
+        let loads = if file == "bun.lock" {
+            project.nub_fails(&["install", "--frozen-lockfile"]);
+            project.nub_outside_ci(&["install"]);
+            "member"
+        } else {
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(project.read(file), locked);
+            "registry"
+        };
+        assert_eq!(project.member("app").load("lib"), loads, "{file}");
     }
 }
 

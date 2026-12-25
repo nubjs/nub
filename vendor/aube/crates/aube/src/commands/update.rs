@@ -1198,19 +1198,28 @@ impl<'a> Update<'a> {
             manifests.push((project.importer.clone(), project.asks.clone()));
         }
         // Every other importer is carried over as locked (see
-        // `carry_over_other_importers`), but for three kinds, which resolve here
+        // `carry_over_other_importers`), but for four kinds, which resolve here
         // with the rest of their trees still locked.
         //
         // One has a package whose dependency the lockfile lacks: a copy of it can't be
-        // written, and a resolve adds the entry. One binds a peer to a dependency of
-        // the root that moves: that was decided against the old version.
+        // written, and a resolve adds the entry. One has a registry's package in the
+        // place of a workspace member, which resolves too, since an npm lockfile can
+        // lack it. One binds a peer to a dependency of the root that moves: that was
+        // decided against the old version.
         // `<indirect>@<spec>` is out of `reused` graph-wide, so a direct dependency such
         // a project has on it is pinned to its locked version for this resolve, and its
         // range restored afterwards.
         let mut member_pins: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let replaced = match &self.lockfile {
+            Some(locked) => install::read_replaced_members(&self.root, locked, self.lockfile_kind)?,
+            None => Default::default(),
+        };
         let root_project = projects.iter().find(|project| project.importer == ".");
         if let (Some(locked), Some(reused)) = (&self.lockfile, &mut reused) {
             let mut again = importers_lacking_an_entry(locked);
+            for (member, projects) in &replaced {
+                again.extend(projects.iter().chain([&member.dir]).cloned());
+            }
             if let Some(root) = root_project {
                 let moving: BTreeSet<&str> = locked
                     .importers
@@ -1240,7 +1249,7 @@ impl<'a> Update<'a> {
                 manifests.push((importer, manifest));
             }
         }
-        // The third asks for a catalog entry that changes, and moves with it.
+        // The fourth asks for a catalog entry that changes, and moves with it.
         let changing: BTreeSet<(&str, &str)> = projects
             .iter()
             .flat_map(|project| &project.catalog_targets)
@@ -1287,6 +1296,7 @@ impl<'a> Update<'a> {
             .await
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies")?;
+        install::warn_replaced_members(self.lockfile_kind, &replaced);
         for (importer, pins) in &member_pins {
             for dep in graph.importers.get_mut(importer).into_iter().flatten() {
                 if let Some((_, spec)) = pins.iter().find(|(name, _)| *name == dep.name) {
