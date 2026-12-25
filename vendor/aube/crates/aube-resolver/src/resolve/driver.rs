@@ -1307,11 +1307,14 @@ impl<'a> ResolveDriver<'a> {
                 .is_none_or(|sibling| is_newer(&settled, &sibling.version))
         {
             let keyed = task.keyed(&settled);
-            if !self.newly_reached(&task, &dep_path_for(&task.name, &keyed)) {
+            let dep_path = dep_path_for(&task.name, &keyed);
+            if !self.newly_reached(&task, &dep_path) {
                 self.link_to_existing_version(&task, &keyed);
                 return Ok(());
             }
-            task.range = settled;
+            if let Some(package) = self.resolved.get(&dep_path) {
+                task.look_up(package);
+            }
         }
 
         if self.try_lockfile_reuse(&mut task).await? {
@@ -3760,7 +3763,7 @@ impl<'a> ResolveDriver<'a> {
             && locked_pkg.local_source.is_none()
             && !locked_pkg.in_bundle
         {
-            task.look_up_locked(locked_pkg);
+            task.look_up(locked_pkg);
             return Ok(false);
         }
         let keyed = task.keyed(&version);
@@ -3784,7 +3787,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(edges) = self.reused_edges(locked_pkg, above, &unlocked) else {
             // Only the packument has the ranges behind these edges. Go back to
             // it, keeping this version.
-            task.look_up_locked(locked_pkg);
+            task.look_up(locked_pkg);
             return Ok(false);
         };
 
@@ -4988,13 +4991,8 @@ impl<'a> ResolveDriver<'a> {
             .get(&task.name)?
             .iter()
             .filter(|keyed| !unlocked || self.shares_unlocked(task, keyed))
-            .filter(|keyed| self.is_settled_package(task, keyed))
-            .filter_map(|keyed| task.version_of(keyed))
-            .find(|v| {
-                pin.is_none_or(|p| p.version == *v)
-                    && version_satisfies(v, &task.range)
-                    && !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges)
-            })?
+            .filter_map(|keyed| self.settled_for(task, keyed))
+            .find(|v| pin.is_none_or(|p| p.version == *v))?
             .to_string();
         // The highest version the lockfile holds for the range outranks
         // whichever one this resolve settled first, so the lockfile reuse that
@@ -5064,6 +5062,19 @@ impl<'a> ResolveDriver<'a> {
             self.locked_index
                 .find_satisfying(name, range, is_wanted, vulnerable)
         }
+    }
+
+    /// The version in `keyed`, which is settled under the task's name, if the task can have
+    /// that package. An alias is judged by the advisories of what it installs.
+    fn settled_for<'v>(&self, task: &ResolveTask, keyed: &'v str) -> Option<&'v str> {
+        let version = task.version_of(keyed)?;
+        if !version_satisfies(version, &task.range) || !self.is_settled_package(task, keyed) {
+            return None;
+        }
+        let settled = self.resolved.get(&dep_path_for(&task.name, keyed));
+        let package = settled.map_or(task.registry_name(), LockedPackage::registry_name);
+        let vulnerable = is_vulnerable(package, version, &self.resolver.vulnerable_ranges);
+        (!vulnerable).then_some(version)
     }
 
     /// Whether what is settled as `keyed` under the task's name is the package it asks for,
@@ -5225,12 +5236,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(best) = self.resolved_versions.get(&task.name).and_then(|versions| {
             versions
                 .iter()
-                .filter(|keyed| self.is_settled_package(task, keyed))
-                .filter_map(|keyed| task.version_of(keyed))
-                .filter(|v| {
-                    version_satisfies(v, &task.range)
-                        && !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges)
-                })
+                .filter_map(|keyed| self.settled_for(task, keyed))
                 .max_by(|a, b| {
                     match (
                         node_semver::Version::parse(a),
