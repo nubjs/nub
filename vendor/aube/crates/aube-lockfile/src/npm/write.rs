@@ -899,12 +899,26 @@ pub(crate) fn render(
                     != Some(&super::canonical_key_from_dep_path(&dep.dep_path))
             })
             .collect();
+        // What the project links holds its name here as well, or the registry's package for
+        // a dependency further down would take the place of the link.
+        let held = importer_roots.iter().filter(|dep| is_npm_link(graph, dep));
+        let held = held.map(|dep| {
+            let key = super::canonical_key_from_dep_path(&dep.dep_path);
+            let linked = canonical.get(&key);
+            let is_link = linked.is_some_and(|pkg| super::is_folder(&pkg.local_source));
+            // The empty key matches none.
+            (dep.name.clone(), if is_link { key } else { String::new() })
+        });
+        let folders_here = LinkedFolders {
+            held: held.collect(),
+            ..Default::default()
+        };
         let workspace_tree = super::build_linked_hoist_tree(
             path,
             &canonical,
             &workspace_tree_roots,
             None,
-            Some(&LinkedFolders::default()),
+            Some(&folders_here),
         )?;
         // Skip subtrees whose top-level segment is already hoisted to
         // `node_modules/<name>` at the same canonical version: Node's
