@@ -42,7 +42,7 @@ mod sweep;
 mod unreviewed_builds;
 mod workspace;
 
-pub(crate) use resolve::check_patch_drift;
+pub(crate) use resolve::{check_patch_drift, read_replaced_members, warn_replaced_members};
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
 use advisory::resolve_osv_routing_settings;
@@ -1449,6 +1449,10 @@ async fn run_inner(
             let lockfile = lockfile_pre_parse.as_ref();
             let lockfile = lockfile.map(|(graph, kind)| (graph, *kind));
             resolve::warn_unlinked_members(&installed, lockfile, false);
+            if let Some((graph, kind)) = lockfile {
+                let replaced = resolve::replaced_members(&cwd, graph, kind, declared_manifests)?;
+                warn_replaced_members(kind, &replaced);
+            }
         }
         resolve::run_lockfile_only(resolve::LockfileOnlyInput {
             rewrite_lockfile: opts.rewrite_lockfile,
@@ -1725,6 +1729,10 @@ async fn run_inner(
                 .map(|(graph, kind)| (graph, *kind))),
         mode == FrozenMode::Frozen,
     );
+    if let Some((graph, kind)) = &lockfile_pre_parse {
+        let replaced = resolve::replaced_members(&cwd, graph, *kind, declared_manifests)?;
+        warn_replaced_members(*kind, &replaced);
+    }
     let lockfile_behind = selected.is_some_and(|selected| selected.behind);
 
     // Deprecation messages from freshly-resolved packages. Only the
