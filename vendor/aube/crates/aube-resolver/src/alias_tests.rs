@@ -39,6 +39,8 @@ fn registry(rules: PeerHoisting, overrides: &[(&str, &str)]) -> Resolver {
         pkg("has-needs", "1.0.0", &[], &[("needs", "1.0.0")]),
         pkg("has-aliases", "1.0.0", &[], &[("aliases", "1.0.0")]),
         pkg("has-peers", "1.0.0", &[], &[("peers", "1.0.0")]),
+        pkg("states", "1.0.0", &[], &[("inner", "npm:inner@^1.0.0")]),
+        pkg("has-states", "1.0.0", &[], &[("states", "1.0.0")]),
     ])
     .with_peer_hoisting(rules)
     .with_override_selection(selection)
@@ -426,6 +428,28 @@ async fn a_package_that_a_nested_override_reaches_stays_the_one_in_its_folder() 
                 [expected],
                 "{project:?}, from a lockfile"
             );
+        }
+    }
+}
+
+/// An alias that the project has replaced, or the package it has replaced by one, is still in
+/// the lockfile. A second path to what is in its place now doesn't bring it back.
+#[tokio::test]
+async fn a_package_that_the_project_has_replaced_does_not_come_back_from_the_lockfile() {
+    let users = ["has-needs", "has-aliases", "has-states"];
+    let overrides = [
+        ("has-needs>**>third", "1.0.0"),
+        ("has-aliases>**>third", "1.0.0"),
+        ("has-states>**>third", "1.0.0"),
+    ];
+    let real = ("inner", "1.0.0");
+    for (before, now, expected) in [(ALIAS, real, "inner 1.0.0"), (real, ALIAS, "alt 1.0.0")] {
+        let rules = PeerHoisting::Npm;
+        let locked = resolve(rules, &overrides, &[(".", &[before])], None).await;
+        for user in users {
+            let projects: Projects = &[(".", &[now, (user, "1.0.0")])];
+            let graph = resolve(rules, &overrides, projects, Some(&locked)).await;
+            assert_eq!(installed(&graph), [expected], "{now:?} with {user}");
         }
     }
 }

@@ -476,11 +476,11 @@ impl ResolveTask {
 
     /// Sends the task to the registry for `package`, which is locked or settled and which it
     /// takes. That can be another package than it names: an edge in a lockfile has only the
-    /// alias, and npm goes by the folder in `node_modules`.
+    /// alias, and npm goes by the folder in `node_modules`. The task states the package from
+    /// here on, so a lockfile that has another one in that folder doesn't decide again.
     fn look_up(&mut self, package: &aube_lockfile::LockedPackage) {
         self.range = package.version.clone();
-        let name = package.registry_name();
-        self.real_name = (name != self.name).then(|| name.to_string());
+        self.real_name = Some(package.registry_name().to_string());
     }
 
     fn lockfile_specifier(&self) -> Option<String> {
