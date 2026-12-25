@@ -1151,12 +1151,10 @@ jobs:
       # profile — kept out deliberately). That genuinely-Windows-only code is
       # why one Windows leg is KEPT on PR rather than moved to trunk-only.
       #
-      # This leg also compiles + runs the cfg(windows) arm of the
-      # `nub upgrade` npm channel: the npm_upgrade_invocation_is_os_correct
-      # unit test pins the Windows argv (`cmd /C npm install -g …`), which is
-      # what fixes npm-channel upgrade on a plain Windows box (no `sh` there).
-      # A real end-to-end `npm install -g` is left CI-dark on purpose — it
-      # mutates global state and needs a published release.
+      # This leg also starts a stand-in npm through the `nub upgrade` npm
+      # channel (tests/upgrade_windows.rs). A real end-to-end `npm install -g`
+      # is left CI-dark on purpose — it mutates global state and needs a
+      # published release.
       #
       # Node matrix spans the support range so the integration suite (which
       # nub runs against whatever `node` is first on PATH) exercises every
