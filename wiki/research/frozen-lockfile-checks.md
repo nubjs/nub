@@ -97,6 +97,7 @@ Nub applies the rule of the package manager a project uses, at the major it decl
 - **`pnpm-lock.yaml` and `nub.lock`** are compared as text, project by project. A project that left the workspace doesn't count. [[vendor/aube/crates/aube-util/src/engine_context.rs#PnpmSettings]] carries where each of pnpm's majors reads its settings.
 - **`yarn.lock`** is read with the catalogs and `packageExtensions` of `.yarnrc.yml`, because Yarn 4 records the ranges that result from them. Every range must then have an entry. The file says nothing about the extensions themselves, so an install that finds everything up to date also compares every `.yarnrc.yml` with what the last install read.
 - **A `file:` archive** the install links has to match the checksum the lockfile holds for it, in every format but Yarn 4's, which keeps six digits of it. One that `--prod`, `--filter`, or the platform leaves out isn't compared.
+- **A Git package** is told by its commit. `package-lock.json` can have a hash beside one, of what npm packed itself, and npm skips the check there. pnpm writes none, and ignores one it finds. So Nub keeps a hash there only if an archive has it ([[vendor/aube/crates/aube-lockfile/src/source.rs#GitSource#is_hashed]]): Bun's, beside the first digits of a commit, and its own for a directory in a repository.
 
 A plain install keeps comparing text for every format, because npm and Bun rewrite the recorded ranges there as well. After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
 
@@ -107,3 +108,4 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 Revision history.
 
 - 2026-12-22 — Initial publication.
+- 2026-12-25 — Added the hash beside a Git package.

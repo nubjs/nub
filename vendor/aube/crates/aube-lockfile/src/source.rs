@@ -115,6 +115,14 @@ impl GitSource {
         self.resolved.len() < 40
     }
 
+    /// Whether a hash beside this commit in `pnpm-lock.yaml` or `nub.lock` is of an archive
+    /// that an install downloads. pnpm writes none there and ignores one. Nub keeps Bun's
+    /// beside the first digits of a commit, and its own for a directory in a repository. Any
+    /// other is of what npm packed itself: switches from `package-lock.json` copied it.
+    pub fn is_hashed(&self) -> bool {
+        self.subpath.is_some() || self.is_cut_short()
+    }
+
     /// Whether both are at one commit of one repository, however its address is spelled.
     /// A fork has the commits of the repository it came from.
     pub fn same_commit(&self, other: &Self) -> bool {

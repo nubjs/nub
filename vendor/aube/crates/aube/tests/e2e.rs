@@ -2326,9 +2326,12 @@ fn serve_codeload(
     (addr, requests)
 }
 
-/// A project with `github:acme/tool` and `entry` for it in its `bun.lock`. GitHub is
-/// behind `proxy`, and its repositories are at `github`.
-fn locked_by_bun(sbx: &Sandbox, proxy: std::net::SocketAddr, github: &str, entry: &str) {
+/// What `package.json` and the lockfiles say of a project with `github:acme/tool`.
+const WITH_TOOL: &str = r#""name": "consumer", "dependencies": { "tool": "github:acme/tool" }"#;
+
+/// A project with `github:acme/tool`. GitHub is behind `proxy`, and its repositories are at
+/// `github`.
+fn with_tool(sbx: &Sandbox, proxy: std::net::SocketAddr, github: &str) {
     let npmrc = format!("https-proxy=http://{proxy}/\nstrict-ssl=false\n");
     fs::write(sbx.home.join(".npmrc"), npmrc).unwrap();
     let gitconfig = format!(
@@ -2336,12 +2339,16 @@ fn locked_by_bun(sbx: &Sandbox, proxy: std::net::SocketAddr, github: &str, entry
          insteadOf = ssh://git@github.com/\n"
     );
     fs::write(sbx.home.join(".gitconfig"), gitconfig).unwrap();
-    let project = r#""name": "consumer", "dependencies": { "tool": "github:acme/tool" }"#;
-    sbx.write_manifest(&format!(r#"{{ {project}, "version": "0.0.0" }}"#));
+    sbx.write_manifest(&format!(r#"{{ {WITH_TOOL}, "version": "0.0.0" }}"#));
+}
+
+/// [`with_tool`], and `entry` for it in a `bun.lock`.
+fn locked_by_bun(sbx: &Sandbox, proxy: std::net::SocketAddr, github: &str, entry: &str) {
+    with_tool(sbx, proxy, github);
     sbx.write_file(
         "bun.lock",
         &format!(
-            r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ {project} }} }},
+            r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ {WITH_TOOL} }} }},
                  "packages": {{ "tool": {entry} }} }}"#
         ),
     );
@@ -2483,6 +2490,53 @@ fn a_github_package_from_a_converted_bun_lockfile_takes_buns_archive() {
         let other = sandbox(&aube_store::sha512_integrity(b"other"));
         let said = reported(&install(&other, "--frozen-lockfile").0.failure());
         assert!(said.contains("integrity"), "{id}: {said}");
+    }
+}
+
+/// `package-lock.json` can have a hash beside a git package, of what npm packed itself. No
+/// archive has it, so a lockfile made from that one is written without it, and one that an
+/// earlier release wrote with it installs too.
+#[test]
+fn a_github_package_from_a_converted_npm_lockfile_has_no_hash() {
+    let _guard = e2e_lock();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let files = [("package.json", r#"{"name":"tool","version":"1.0.0"}"#)];
+    let bytes = github_archive(commit, &format!("tool-{commit}"), &files);
+    let (proxy, _) = serve_codeload("/acme/tool/".to_string(), bytes);
+    let hash = aube_store::sha512_integrity(b"packed by npm");
+    // No clone leaves this machine.
+    let sandbox = || {
+        let sbx = Sandbox::new();
+        with_tool(&sbx, proxy, "file:///nowhere/");
+        sbx
+    };
+    let lockfile = |sbx: &Sandbox| fs::read_to_string(sbx.project.join("aube-lock.yaml")).unwrap();
+
+    let npm = sandbox();
+    npm.write_file(
+        "package-lock.json",
+        &format!(
+            r#"{{ {WITH_TOOL}, "version": "0.0.0", "lockfileVersion": 3, "packages": {{
+                 "": {{ {WITH_TOOL}, "version": "0.0.0" }},
+                 "node_modules/tool": {{ "version": "1.0.0", "integrity": "{hash}",
+                   "resolved": "git+ssh://git@github.com/acme/tool.git#{commit}" }} }} }}"#
+        ),
+    );
+    npm.cmd().arg("import").assert().success();
+    let converted = lockfile(&npm);
+    assert!(converted.contains("type: git"), "{converted}");
+    assert!(!converted.contains("integrity"), "{converted}");
+
+    let earlier = converted.replace("type: git", &format!("type: git, integrity: {hash}"));
+    for locked in [&converted, &earlier] {
+        let sbx = sandbox();
+        sbx.write_file("aube-lock.yaml", locked);
+        sbx.cmd()
+            .args(["install", "--frozen-lockfile"])
+            .assert()
+            .success();
+        assert!(sbx.project.join("node_modules/tool/package.json").exists());
+        assert_eq!(&lockfile(&sbx), locked);
     }
 }
 
