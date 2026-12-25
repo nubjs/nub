@@ -5710,8 +5710,8 @@ fn an_npm_lockfile_links_a_member_that_is_a_peer() {
     }
 }
 
-/// A package that depends on the name of a member gets the registry's, which its place in
-/// the lockfile must not give to the projects that link the member.
+/// A package that depends on another version of a member gets the registry's, which its place
+/// in the lockfile must not give to the projects that link the member.
 #[test]
 fn an_npm_lockfile_keeps_a_link_beside_the_registrys_copy() {
     let package = |spec, dependencies, source| Package {
@@ -5721,10 +5721,10 @@ fn an_npm_lockfile_keeps_a_link_beside_the_registrys_copy() {
         ..Default::default()
     };
     let registry = Registry::start(&[
-        package("lib@1.5.0", &[], "module.exports = 'registry'"),
+        package("lib@2.0.0", &[], "module.exports = 'registry'"),
         package(
             "plugin@1.0.0",
-            &["lib@^1.0.0"],
+            &["lib@^2.0.0"],
             "module.exports = require('lib')",
         ),
         package("other@1.0.0", &[], ""),
@@ -9918,7 +9918,8 @@ fn a_plain_range_links_a_member_with_the_name_of_the_root() {
 
 /// An update of every project hands the resolver the root after the projects that it depends
 /// on, and npm links a `file:` directory as one more project. Neither takes the place of a
-/// member with its name, also where the registry's copy of the member's version is installed.
+/// member with its name, also where the registry's copy of the member's version is installed,
+/// which `plugin` gets under Bun's rules and Nub's. npm has the member at the top for it.
 #[test]
 fn a_member_comes_before_the_root_or_a_directory_of_its_name() {
     let package = |spec, dependencies, peers, source| Package {
@@ -9952,7 +9953,12 @@ fn a_member_comes_before_the_root_or_a_directory_of_its_name() {
             project.nub(args);
             let loaded = project.load("./packages/app");
             let context = format!("{manager}, {args:?}, {root}");
-            assert_eq!(loaded, "member,registry,member", "{context}");
+            let for_plugin = if manager.starts_with("npm") {
+                "member"
+            } else {
+                "registry"
+            };
+            assert_eq!(loaded, format!("member,{for_plugin},member"), "{context}");
         }
     };
     let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
@@ -9969,6 +9975,95 @@ fn a_member_comes_before_the_root_or_a_directory_of_its_name() {
         let root = json!({ "name": "top", "dependencies": dependencies });
         check("npm@11.21.3", &root, update);
     }
+}
+
+/// npm puts a folder or an archive that the root depends on at the top of `node_modules`,
+/// where whatever else asks for the name finds it. The registry can have somebody else's
+/// package of that name. Bun gives a package that one all the same.
+#[test]
+fn a_range_takes_the_folder_or_archive_that_an_npm_root_has() {
+    let loads_lib = "module.exports = require('lib');";
+    let package = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("lib@1.0.0", &[], "module.exports = 'registry 1';"),
+        package("lib@2.0.0", &[], "module.exports = 'registry 2';"),
+        package("plugin@1.0.0", &["lib@^1.0.0"], loads_lib),
+        package("plain@1.0.0", &[], ""),
+    ]);
+    let set_up = |manager, spec| {
+        let dependencies = json!({ "lib": spec, "plugin": "1.0.0", "tool": "file:libs/tool" });
+        let root = json!({ "dependencies": dependencies });
+        let asks = |range| json!({ "dependencies": { "lib": range } });
+        let members = [("app", asks("^1.0.0")), ("other", asks("^2.0.0"))];
+        let project = registry.workspace(manager, &root, &members);
+        let tool = json!({ "name": "tool", "version": "1.0.0", "dependencies": { "lib": "1" } });
+        let lib = r#"{ "name": "lib", "version": "1.1.0" }"#;
+        for (file, text) in [
+            ("libs/lib/package.json", lib),
+            ("libs/lib/index.js", "module.exports = 'local';"),
+            ("libs/tool/package.json", &tool.to_string()),
+            ("libs/tool/index.js", loads_lib),
+            ("packages/app/index.js", loads_lib),
+            ("packages/other/index.js", loads_lib),
+        ] {
+            project.write(file, text);
+        }
+        let status = scratch::command("tar")
+            .args(["-czf", "lib.tgz", "-C", "libs", "lib"])
+            .current_dir(&project.dir)
+            .status();
+        assert!(status.expect("spawn tar").success());
+        project
+    };
+    for spec in ["file:libs/lib", "file:lib.tgz"] {
+        let project = set_up("npm@11.21.3", spec);
+        let app = Project {
+            dir: project.dir.join("packages/app"),
+            home: project.home.clone(),
+        };
+        let check = |command: &[&str]| {
+            let loaded = ["plugin", "tool", "./packages/app", "./packages/other"];
+            let loaded = loaded.map(|name| project.load(name)).join(",");
+            let context = format!("{spec}, {command:?}");
+            assert_eq!(loaded, "local,local,local,registry 2", "{context}");
+        };
+        for command in [
+            &["install"][..],
+            &["add", "-W", "plain@1.0.0"],
+            &["update", "-r"],
+            &["dedupe"],
+        ] {
+            project.nub(command);
+            check(command);
+        }
+        // The root isn't part of those updates.
+        for command in [&["update"][..], &["update", "--latest"]] {
+            app.nub(command);
+            check(command);
+            let manifest = app.read("package.json");
+            assert!(manifest.contains("^1.0.0"), "{spec}, {manifest}");
+        }
+        project.nub(&["ci"]);
+        check(&["ci"]);
+        let lockfile = project.read("package-lock.json");
+        assert!(
+            !lockfile.contains(&archive_path("lib", "1.0.0")),
+            "{lockfile}"
+        );
+        // A lockfile that has the registry's package comes right with the next change.
+        project.nub(&["remove", "lib"]);
+        assert_eq!(project.load("plugin"), "registry 1");
+        project.nub(&["add", "-W", &format!("lib@{spec}")]);
+        check(&["add", spec]);
+    }
+    let project = set_up("bun@1.5.0", "file:libs/lib");
+    project.nub(&["install"]);
+    assert_eq!(project.load("plugin"), "registry 1");
 }
 
 /// `--latest` has nothing for a range that links a workspace package: the registry can lack

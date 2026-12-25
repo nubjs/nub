@@ -404,9 +404,11 @@ impl<'a> Update<'a> {
     /// Which of `specifiers`, the dependencies of the project in `dir`, are linked to a
     /// project of the workspace by the range they have. `--latest` has nothing newer for
     /// those: a tag would swap the local package for the registry's. Bun leaves them alone,
-    /// and pnpm weighs the two versions in the resolve.
+    /// and pnpm weighs the two versions in the resolve. In an npm project, a range can lead to
+    /// what the root has from a folder or an archive as well.
     fn linked_members(
         &self,
+        importer: &str,
         dir: &Path,
         manifest: &PackageJson,
         specifiers: &BTreeMap<String, String>,
@@ -416,9 +418,17 @@ impl<'a> Update<'a> {
         };
         let projects: Vec<_> = projects.iter().map(|(dir, it)| (&**dir, it)).collect();
         let siblings = aube_workspace::graph::Siblings::new(&projects, linking);
-        let linked = specifiers
-            .iter()
-            .filter(|(name, spec)| siblings.resolve(dir, manifest, name, spec).is_some());
+        let is_npm = super::install::settings::links_file_directories(Some(self.lockfile_kind));
+        let locked = self.lockfile.as_ref().filter(|_| is_npm);
+        let is_local = |name: &str, spec: &str| {
+            let found = locked.and_then(|locked| lookup_pkg(locked, importer, name));
+            found.is_some_and(|package| {
+                package.local_source.is_some() && aube_semver::satisfies(&package.version, spec)
+            })
+        };
+        let linked = specifiers.iter().filter(|(name, spec)| {
+            is_local(name, spec) || siblings.resolve(dir, manifest, name, spec).is_some()
+        });
         linked.map(|(name, _)| name.clone()).collect()
     }
 
@@ -657,7 +667,7 @@ impl<'a> Update<'a> {
                 .collect()
         };
         let linked = match args.latest && !rich_picker {
-            true => self.linked_members(dir, &manifest, &all_specifiers),
+            true => self.linked_members(&importer, dir, &manifest, &all_specifiers),
             false => BTreeSet::new(),
         };
         // `--latest`: pre-compute the set of direct deps that should NOT be
@@ -1526,7 +1536,10 @@ impl<'a> Update<'a> {
                 exact_pin |= named.is_some_and(|spec| node_semver::Version::parse(spec).is_err());
                 named.cloned()
             } else {
-                installed_version(graph, &project.importer, key).map(str::to_string)
+                // The registry can lack the version of a local package.
+                let found = lookup_pkg(graph, &project.importer, key);
+                let found = found.filter(|package| package.local_source.is_none());
+                found.map(|package| package.version.clone())
             };
             let Some(resolved) = resolved else {
                 continue;
