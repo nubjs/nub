@@ -1,9 +1,12 @@
 use crate::commands::locked_versions::{LockedGate, LockedPolicy};
 use crate::progress::InstallProgress;
-use aube_lockfile::{DriftStatus, LocalSource, LockfileGraph, LockfileKind, UnlinkedMember};
+use aube_lockfile::{
+    DirectDep, DriftStatus, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence,
+    UnlinkedMember, declared_dependencies,
+};
 use aube_registry::RegistryPackage;
 use miette::{Context, miette};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use super::frozen::FrozenMode;
@@ -220,7 +223,10 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                             ),
                             DriftStatus::Fresh
                         )
-                        && matches!(misplaced_package_drift(cwd, g), DriftStatus::Fresh)
+                        && matches!(
+                            misplaced_package_drift(cwd, g, *k, declared_manifests)?,
+                            DriftStatus::Fresh
+                        )
                         && config_drift.is_none()
             );
     let locked = lockfile_pre_parse.map(|(graph, _)| graph);
@@ -691,22 +697,154 @@ fn pnpmfile_drift(
 /// Drift between the registry a dependency names and the one its locked package
 /// is taken from: see [`aube_resolver::misplaced_packages`]. The lockfile's specifier
 /// reads the same for both. So it does for an [`UnlinkedMember`].
-fn misplaced_package_drift(cwd: &Path, graph: &LockfileGraph) -> DriftStatus {
-    if let Some(member) = graph.unlinked_members.first() {
-        return DriftStatus::Stale {
+fn misplaced_package_drift(
+    cwd: &Path,
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> miette::Result<DriftStatus> {
+    let replaced = replaced_members(cwd, graph, kind, manifests)?;
+    let mut members = graph.unlinked_members.iter().chain(replaced.keys());
+    if let Some(member) = members.next() {
+        return Ok(DriftStatus::Stale {
             reason: format!("{} is not linked to {}", member.name, member.dir),
-        };
+        });
     }
-    match crate::commands::misplaced_packages(cwd, graph).first() {
-        Some(it) => DriftStatus::Stale {
-            reason: format!(
-                "{} is not from {}, which {} asks for it",
-                aube_lockfile::locked_key(&it.locked.dep_path),
-                aube_util::url::redact_url(&it.registry.url),
-                it.specifier
-            ),
+    Ok(
+        match crate::commands::misplaced_packages(cwd, graph).first() {
+            Some(it) => DriftStatus::Stale {
+                reason: format!(
+                    "{} is not from {}, which {} asks for it",
+                    aube_lockfile::locked_key(&it.locked.dep_path),
+                    aube_util::url::redact_url(&it.registry.url),
+                    it.specifier
+                ),
+            },
+            None => DriftStatus::Fresh,
         },
-        None => DriftStatus::Fresh,
+    )
+}
+
+/// The workspace members that a lockfile has a registry's package for, each with the projects
+/// that would get it.
+pub(crate) type ReplacedMembers = BTreeMap<UnlinkedMember, BTreeSet<String>>;
+
+/// Where an npm or Bun lockfile has a registry's package although the range of the project
+/// takes a workspace member. Nub before 0.11.9 could write one, and a frozen install of
+/// the package manager refuses it.
+///
+/// npm's goes by the link that each member has at the top of the lockfile. With that in
+/// place it takes a registry's package below, because the member can have come into the
+/// range later. Bun's goes by the range.
+///
+/// A project's peers don't count. The resolver takes those from the registry.
+pub(crate) fn replaced_members(
+    root: &Path,
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> miette::Result<ReplacedMembers> {
+    let mut replaced = ReplacedMembers::new();
+    if !links_every_member(kind) {
+        return Ok(replaced);
+    }
+    let link = |dep: &DirectDep| {
+        let link = graph.packages.get(&dep.dep_path)?.local_source.as_ref()?;
+        matches!(link, LocalSource::Link(_))
+            .then(|| aube_util::path::normalize_dep_path(&link.path_posix()))
+    };
+    // A graph has no link to the root.
+    let mut linked = BTreeSet::from([".".to_string()]);
+    if kind != LockfileKind::Bun {
+        // And the root has every link at the top.
+        let top = graph.importers.get(".").into_iter().flatten();
+        linked.extend(top.filter_map(link));
+        if manifests.iter().all(|(dir, _)| linked.contains(dir)) {
+            return Ok(replaced);
+        }
+    }
+    let linking = crate::commands::workspace_linking(root, Path::new("."))?;
+    let projects: Vec<_> = manifests
+        .iter()
+        .map(|(dir, manifest)| (Path::new(dir), manifest))
+        .collect();
+    let siblings = aube_workspace::graph::Siblings::new(&projects, &linking);
+    let no_ignored = BTreeSet::new();
+    for (importer, manifest) in manifests {
+        let precedence = SectionPrecedence::of(kind).for_importer(importer);
+        for (name, spec, _) in declared_dependencies(manifest, &no_ignored, precedence, |_| false) {
+            let Some(member) = siblings.resolve(Path::new(importer), manifest, name, spec) else {
+                continue;
+            };
+            let (dir, _) = &manifests[member];
+            let mut rows = graph.importers.get(importer).into_iter().flatten();
+            let row = rows.find(|row| row.name == *name);
+            if let Some(locked) = row.and_then(|row| graph.packages.get(&row.dep_path))
+                && locked.local_source.is_none()
+                && !linked.contains(dir)
+            {
+                let member = UnlinkedMember {
+                    name: locked.registry_name().to_string(),
+                    version: locked.version.clone(),
+                    dir: dir.clone(),
+                };
+                let projects = replaced.entry(member).or_default();
+                projects.insert(importer.clone());
+            }
+        }
+    }
+    Ok(replaced)
+}
+
+/// [`replaced_members`] for a command that has not read the projects.
+pub(crate) fn read_replaced_members(
+    root: &Path,
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+) -> miette::Result<ReplacedMembers> {
+    if !links_every_member(kind) {
+        return Ok(ReplacedMembers::new());
+    }
+    let members = aube_workspace::find_workspace_packages(root).unwrap_or_default();
+    let dirs = members.into_iter().chain([root.to_path_buf()]);
+    let manifests: BTreeMap<_, _> = dirs
+        .filter_map(|dir| {
+            let importer = crate::commands::workspace_importer_path(root, &dir).ok()?;
+            let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"));
+            Some((importer, manifest.ok()?))
+        })
+        .collect();
+    let manifests: Vec<_> = manifests.into_iter().collect();
+    replaced_members(root, graph, kind, &manifests)
+}
+
+fn links_every_member(kind: LockfileKind) -> bool {
+    use LockfileKind::{Bun, Npm, NpmShrinkwrap};
+    matches!(kind, Npm | NpmShrinkwrap | Bun)
+}
+
+/// Refuse to go by a `kind` lockfile that has [`replaced_members`].
+fn refuse_replaced_members(kind: LockfileKind, replaced: &ReplacedMembers) -> miette::Result<()> {
+    let Some(UnlinkedMember { name, version, dir }) = replaced.keys().next() else {
+        return Ok(());
+    };
+    Err(miette!(
+        code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+        "{} has {name}@{version} from the registry where the project uses its own package in {dir}\n\
+         help: run `{}` and commit the lockfile",
+        kind.filename(),
+        aube_util::cmd("install")
+    ))
+}
+
+/// Name the [`replaced_members`] of the `kind` lockfile that is written again.
+pub(crate) fn warn_replaced_members(kind: LockfileKind, replaced: &ReplacedMembers) {
+    for UnlinkedMember { name, version, dir } in replaced.keys() {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY,
+            "{} had {name}@{version} from the registry where the project uses its own package in {dir}: linked that one",
+            kind.filename(),
+        );
     }
 }
 
@@ -1010,6 +1148,7 @@ fn accept_frozen_lockfile(
              help: run without --frozen-lockfile to update the lockfile"
         ));
     }
+    refuse_replaced_members(kind, &replaced_members(cwd, &graph, kind, manifests)?)?;
     let outdated = |reason: String| {
         miette!(
             code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
@@ -1310,7 +1449,9 @@ pub(super) fn select_lockfile_result(
                             stale => stale,
                         };
                         let drift = match drift {
-                            DriftStatus::Fresh => misplaced_package_drift(cwd, graph),
+                            DriftStatus::Fresh => {
+                                misplaced_package_drift(cwd, graph, *kind, manifests)?
+                            }
                             stale => stale,
                         };
                         match drift {
@@ -1649,7 +1790,8 @@ pub async fn fill_missing_entries(
 /// A lockfile that lacks an entry its own tool needs is refused, since written out in
 /// another format the hole would read as that tool's own. One that tool installs from
 /// is filled: Yarn 1 resolves what is missing itself, and npm does without a package
-/// that only a workspace member reaches, which no other tool does.
+/// that only a workspace member reaches, which no other tool does. One with a registry's
+/// package in the place of a workspace member is refused as well.
 pub async fn backfill_imported_graph(
     graph: &mut LockfileGraph,
     kind: LockfileKind,
@@ -1663,6 +1805,7 @@ pub async fn backfill_imported_graph(
     {
         return Err(miette!("{} is broken: {reason}", kind.filename()));
     }
+    refuse_replaced_members(kind, &read_replaced_members(project_dir, graph, kind)?)?;
     if kind == LockfileKind::Bun && target != kind {
         drop_kept_peers(graph, target, project_dir);
     }
