@@ -6236,6 +6236,158 @@ fn a_package_extension_added_to_a_yarn_project_reaches_node_modules() {
     assert!(linked.exists(), "{:?}", project.tree());
 }
 
+/// Yarn 2 and later lock a package that the project patched with the whole resolution of
+/// what it patched, which says where the package comes from. The registry's package of the
+/// same name and version is somebody else's.
+#[test]
+fn a_package_patched_in_a_yarn_project_comes_from_its_own_source() {
+    let own = "const isPatched = require('fs').existsSync(__dirname + '/patched');\n\
+               module.exports = isPatched ? 'own, patched' : 'own';\n";
+    let theirs = |spec| Package {
+        spec,
+        source: "module.exports = 'somebody else\\'s'",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        theirs("cloned@1.0.0"),
+        theirs("renamed@1.0.0"),
+        theirs("vendored@1.0.0"),
+        Package {
+            spec: "real@1.0.0",
+            source: own,
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let served = registry.root.join("repositories");
+    let repo = served.join("cloned.git");
+    let vendored = project.dir.join("vendor/package");
+    for (dir, name) in [(&repo, "cloned"), (&vendored, "vendored")] {
+        std::fs::create_dir_all(dir).unwrap();
+        let manifest = json!({ "name": name, "version": "1.0.0" });
+        std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join("index.js"), own).unwrap();
+    }
+    let status = scratch::command("tar")
+        .args(["-czf", "vendored.tgz", "package"])
+        .current_dir(project.dir.join("vendor"))
+        .status()
+        .expect("spawn tar");
+    assert!(status.success());
+    let served = served.to_string_lossy().replace('\\', "/");
+    let gitconfig = project.home.join(".gitconfig");
+    std::fs::create_dir_all(&project.home).unwrap();
+    let settings = format!(
+        "[user]\n name = t\n email = t@example.com\n\
+         [url \"file:///{}/\"]\n insteadOf = https://git.example.com/\n",
+        served.trim_start_matches('/')
+    );
+    std::fs::write(&gitconfig, settings).unwrap();
+    for args in ["init -q", "add -A", "commit -qm init"] {
+        git(&repo, &gitconfig, args);
+    }
+    let commit = git(&repo, &gitconfig, "rev-parse HEAD");
+
+    let patch = "diff --git a/patched b/patched\nnew file mode 100644\n--- /dev/null\n\
+                 +++ b/patched\n@@ -0,0 +1 @@\n+yes\n";
+    project.write(".yarn/patches/fix.patch", patch);
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    let patched = |source: &str| format!("patch:{source}#~/.yarn/patches/fix.patch");
+    let archive = "file:./vendor/vendored.tgz";
+    let address = format!("https://git.example.com/cloned.git#commit={commit}");
+    let ranges = [
+        (
+            "cloned",
+            patched(&format!(
+                "cloned@{}",
+                address.replace(':', "%3A").replace('#', "%23")
+            )),
+        ),
+        ("renamed", patched("renamed@npm%3Areal@1.0.0")),
+        (
+            "vendored",
+            patched(
+                "vendored@file%3A./vendor/vendored.tgz%23./vendor/vendored.tgz\
+                 %3A%3Ahash=1a2b3c&locator=app%2540workspace%253A.",
+            ),
+        ),
+    ];
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "yarn@4.19.0",
+        "dependencies": ranges.iter().cloned().collect::<BTreeMap<_, _>>(),
+    });
+    project.write("package.json", &manifest.to_string());
+    let entry = |key: &str, resolution: &str| {
+        format!(
+            "\n\"{key}\":\n  version: 1.0.0\n  resolution: \"{resolution}\"\n  \
+             languageName: node\n  linkType: hard\n"
+        )
+    };
+    let lockfile = |resolution: &dyn Fn(&str, &str) -> String| {
+        let unpatched = [
+            entry(&format!("cloned@{address}"), &format!("cloned@{address}")),
+            entry("real@npm:1.0.0", "real@npm:1.0.0"),
+            entry(
+                &format!("vendored@{archive}::locator=app%40workspace%3A."),
+                &format!(
+                    "vendored@{archive}#./vendor/vendored.tgz::hash=1a2b3c&locator=app%40workspace%3A."
+                ),
+            ),
+        ];
+        let patched = ranges
+            .iter()
+            .map(|(name, range)| entry(&format!("{name}@{range}"), &resolution(name, range)));
+        let declared: String = ranges
+            .iter()
+            .map(|(name, range)| format!("    {name}: \"{range}\"\n"))
+            .collect();
+        format!(
+            "__metadata:\n  version: 8\n  cacheKey: 10c0\n{}\n\"app@workspace:.\":\n  \
+             version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  \
+             dependencies:\n{declared}  languageName: unknown\n  linkType: soft\n",
+            unpatched.into_iter().chain(patched).collect::<String>(),
+        )
+    };
+    let by_yarn = lockfile(&|name, range| {
+        let range = range.replace("renamed@npm%3Areal@", "real@npm%3A");
+        format!("{name}@{range}::version=1.0.0&hash=4d5e6f")
+    });
+    let names = ["cloned", "renamed", "vendored"];
+    let has_its_own = |case: &str| {
+        for name in names {
+            assert_eq!(project.load(name), "own, patched", "{name} {case}");
+        }
+        let asked = registry.asked();
+        let is_real = |path: &String| path.starts_with("/real");
+        assert!(asked.iter().all(is_real), "{case}: {asked:?}");
+    };
+    let clean = || {
+        let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+    };
+
+    project.write("yarn.lock", &by_yarn);
+    for command in ["ci", "install"] {
+        clean();
+        project.nub(&[command]);
+        has_its_own(command);
+        assert_eq!(project.read("yarn.lock"), by_yarn, "{command}");
+    }
+
+    // A tree that an older version linked has the registry's.
+    clean();
+    project.write(
+        "yarn.lock",
+        &lockfile(&|name, _| format!("{name}@npm:1.0.0")),
+    );
+    project.nub(&["install"]);
+    assert_eq!(project.load("vendored"), "somebody else's");
+    project.write("yarn.lock", &by_yarn);
+    project.linked_by_an_older_nub("yarn.lock", 7);
+    registry.asked();
+    project.nub(&["install"]);
+    has_its_own("where an older version installed them");
+}
+
 /// `wrap` declares no peers, and `lib` below it renders with the `react` of whoever
 /// installs `wrap`. Earlier releases wrote one `wrap` for both members, bound to the
 /// first one's `react`. Such a lockfile installs as written, and the next resolve gives
