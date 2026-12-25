@@ -646,14 +646,20 @@ fn links_outdated(
     }
     // 8: the folder of a package from a named registry has the registry in its name. And
     // the lockfile of an npm or Bun workspace could have a registry's package for a member,
-    // which the next install corrects.
-    use aube_lockfile::LockfileKind::{Bun, Npm, NpmShrinkwrap};
+    // which the next install corrects. And a package that Yarn patched was always the
+    // registry's of its name.
+    use aube_lockfile::LockfileKind::{Bun, Npm, NpmShrinkwrap, YarnBerry};
     let is_workspace = || {
         let members = aube_workspace::find_workspace_packages(project_dir);
         members.is_ok_and(|members| !members.is_empty())
     };
     revision < 8
-        && (asks_a_registry() || matches!(kind, Some(Npm | NpmShrinkwrap | Bun)) && is_workspace())
+        && (asks_a_registry()
+            || matches!(kind, Some(Npm | NpmShrinkwrap | Bun)) && is_workspace()
+            || kind == Some(YarnBerry)
+                && some_lockfile(project_dir, member_lockfiles, |text| {
+                    aube_lockfile::yarn::names_patched_source(text)
+                }))
 }
 
 /// Whether the project's lockfile [`names_a_registry`]. Taken for granted where
