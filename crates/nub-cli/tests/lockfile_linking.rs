@@ -7303,6 +7303,73 @@ fn a_switch_records_the_overrides_in_the_lockfile_of_every_project() {
     assert_eq!(member.load("leaf"), "1.0.0");
 }
 
+/// npm gives a package what is in the folder, an alias of another package included. A nested
+/// override that reaches the alias on a second path doesn't turn it into the package it is
+/// named after, whether that has the version or not.
+#[test]
+fn an_alias_stays_its_package_where_a_nested_override_reaches_it() {
+    let exports = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        exports("core@1.0.0", &[], "module.exports = 'core 1.0.0';"),
+        exports("core@1.1.0", &[], "module.exports = 'core 1.1.0';"),
+        exports(
+            "fork@1.0.0",
+            &["low@1.0.0"],
+            "module.exports = 'fork 1.0.0';",
+        ),
+        exports(
+            "fork@1.2.0",
+            &["low@1.0.0"],
+            "module.exports = 'fork 1.2.0';",
+        ),
+        exports("low@1.0.0", &[], ""),
+        exports(
+            "user@1.0.0",
+            &["core@^1.0.0"],
+            "module.exports = require('core');",
+        ),
+        exports(
+            "wrap@1.0.0",
+            &["user@1.0.0"],
+            "module.exports = require('user');",
+        ),
+        exports(
+            "alias@1.0.0",
+            &["core@npm:fork@^1.0.0"],
+            "module.exports = require('core');",
+        ),
+        exports(
+            "deep@1.0.0",
+            &["alias@1.0.0"],
+            "module.exports = require('alias');",
+        ),
+    ]);
+    for (core, other, expected) in [
+        ("npm:fork@1.2.0", "wrap", "fork 1.2.0"),
+        ("npm:fork@1.0.0", "wrap", "fork 1.0.0"),
+        ("1.1.0", "deep", "core 1.1.0"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "npm@12.2.0",
+            "dependencies": { "core": core, other: "1.0.0" },
+        });
+        manifest["overrides"][other] = json!({ "low": "1.0.0" });
+        project.write("package.json", &manifest.to_string());
+        for command in ["install", "ci"] {
+            project.nub(&[command]);
+            for name in ["core", other] {
+                assert_eq!(project.load(name), expected, "{core}: {name}, {command}");
+            }
+        }
+    }
+}
+
 /// Yarn 4's lockfile names no resolution, and has `npm:` before every range. A switch
 /// that fails leaves the project on Yarn, with the catalogs that reading it takes.
 #[test]
@@ -11866,6 +11933,57 @@ fn engines_are_checked_against_a_pinned_node_that_is_not_here_yet() {
     }
 }
 
+/// npm and pnpm have `engine-strict`, and Yarn 1 refuses without it. Bun and Yarn 2 and
+/// later never compare `engines`, so an `.npmrc` that still sets it stops nothing there.
+#[test]
+fn engine_strict_stops_an_install_only_where_the_package_manager_would() {
+    let spec = "tool@1.0.0";
+    let registry = Registry::start(&[Package {
+        spec,
+        engine: ">=30.2.0",
+        source: "module.exports = 'tool';",
+        ..Default::default()
+    }]);
+    for (manager, kind, refused) in [
+        ("npm@11.21.3", LockfileKind::Npm, true),
+        ("pnpm@10.34.10", LockfileKind::Pnpm, true),
+        ("yarn@1.22.22", LockfileKind::Yarn, true),
+        ("yarn@4.19.0", LockfileKind::YarnBerry, false),
+        ("bun@1.5.0", LockfileKind::Bun, false),
+    ] {
+        let project = registry.project();
+        let npmrc = project.read(".npmrc") + "engine-strict=true\n";
+        project.write(".npmrc", &npmrc);
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write(".node-version", "30.1.0\n");
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": manager,
+            "dependencies": { "tool": "1.0.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        if kind != LockfileKind::Bun {
+            let lockfile = registry.lockfile(kind, &[spec], &[spec]);
+            project.write(kind.filename(), &lockfile);
+        }
+        for command in ["install", "ci"] {
+            let out = project.run(&[command]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mismatch = "wanted node >=30.2.0, got 30.1.0";
+            assert!(stderr.contains(mismatch), "{manager}, {command}: {stderr}");
+            let stopped = stderr.contains("ERR_NUB_UNSUPPORTED_ENGINE");
+            assert_eq!(stopped, refused, "{manager}, {command}: {stderr}");
+            assert_eq!(
+                out.status.success(),
+                !refused,
+                "{manager}, {command}: {stderr}"
+            );
+            if !refused {
+                assert_eq!(project.load("tool"), "tool", "{manager}, {command}");
+            }
+        }
+    }
+}
+
 /// `engines` leave out optional dependencies alone. A local package has no
 /// tarball to fetch, so a resolve and a frozen install bring it in differently.
 #[test]
@@ -14980,6 +15098,192 @@ fn a_trust_policy_means_what_the_projects_pnpm_makes_of_it() {
             let case = format!("{name}, {manager}, {yaml:?}");
             assert_eq!(project.installed(name), version, "{case}");
         }
+    }
+}
+
+/// pnpm has `trustPolicy` since 10.21, and an older one installs whatever it refuses. Nub's
+/// own check stays on there: it takes another version, and stops only for want of one.
+#[test]
+fn a_pnpm_without_the_trust_policy_keeps_nubs_own_check() {
+    let both: &[&str] = &["publisher", "provenance"];
+    let registry = Registry::start(&two_releases(["signed@1.0.0", "signed@1.1.0"], [both, &[]]));
+    for (manager, range, installs) in [
+        ("pnpm@10.20.0", "^1.0.0", true),
+        ("pnpm@10.20.0", "1.1.0", false),
+        ("pnpm@10.21.0", "^1.0.0", false),
+    ] {
+        let case = format!("{manager}, {range}");
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "packageManager": manager,
+            "dependencies": { "signed": range } });
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-workspace.yaml", NO_DOWNGRADE);
+        // The check leaves out what is this old.
+        let npmrc = project.read(".npmrc") + "trustPolicyIgnoreAfter=0\n";
+        project.write(".npmrc", &npmrc);
+        let out = project.run(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), installs, "{case}:\n{stderr}");
+        assert!(stderr.contains("signed@1.1.0"), "{case}:\n{stderr}");
+        if installs {
+            assert_eq!(project.installed("signed"), "1.0.0", "{case}");
+            assert!(!project.read("pnpm-lock.yaml").contains("signed@1.1.0"));
+        } else {
+            assert!(!project.dir.join("node_modules/signed").exists(), "{case}");
+        }
+    }
+}
+
+/// pnpm 12 installs without an optional dependency when it refuses every version of it, and
+/// since 12.9 without one that requires such a dependency. Since 12.30 it stops where the
+/// project or a local package declares the optional one. Like pnpm 10 and 11 it always stops
+/// where the dependency is required, and where the lockfile has it.
+#[test]
+fn pnpm_12_leaves_out_an_optional_dependency_the_trust_policy_refuses() {
+    let both: &[&str] = &["publisher", "provenance"];
+    let [signed, unsigned] = two_releases(["signed@1.0.0", "signed@1.1.0"], [both, &[]]);
+    let registry = Registry::start(&[
+        signed,
+        unsigned,
+        Package {
+            spec: "takes@1.0.0",
+            source: "try { require('signed') } catch { module.exports = 'without signed' }",
+            optional: &["signed@1.1.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "needs@1.0.0",
+            dependencies: &["signed@1.1.0", "only@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "requires@1.0.0",
+            dependencies: &["needs@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "brings@1.0.0",
+            source: "try { require('requires') } catch { module.exports = 'without requires' }",
+            optional: &["requires@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "only@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.1.0",
+            ..Default::default()
+        },
+    ]);
+    let pnpm_12 = "pnpm@12.30.1";
+    let depends = |on: &[&str]| {
+        let on = on.iter().map(|name| (name.to_string(), json!("1.0.0")));
+        json!({ "dependencies": on.collect::<serde_json::Map<_, _>>() })
+    };
+    let refused = json!({ "optionalDependencies": { "signed": "1.1.0" } });
+    let above = json!({ "optionalDependencies": { "requires": "1.0.0" } });
+    let local = json!({ "dependencies": { "local": "file:local" } });
+    let install = |manager: &str, manifest: &serde_json::Value, of_local: &serde_json::Value| {
+        let project = registry.project();
+        let mut manifest = manifest.clone();
+        manifest["packageManager"] = manager.into();
+        project.write("package.json", &manifest.to_string());
+        project.write("local/package.json", &of_local.to_string());
+        project.write("pnpm-workspace.yaml", NO_DOWNGRADE);
+        let out = project.run(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains("signed@1.1.0"), "{manifest}:\n{stderr}");
+        (project, out.status.success(), stderr)
+    };
+
+    for (manager, name, left_out) in [
+        ("pnpm@12.0.0", "takes", "signed"),
+        ("pnpm@12.9.0", "brings", "requires"),
+        (pnpm_12, "takes", "signed"),
+        (pnpm_12, "brings", "requires"),
+    ] {
+        let (project, installed, stderr) = install(manager, &depends(&[name]), &refused);
+        assert!(installed, "{manager}, {name}:\n{stderr}");
+        let lockfile = project.read("pnpm-lock.yaml");
+        for gone in ["signed", "needs", "requires", "only"] {
+            assert!(!lockfile.contains(gone), "{gone} of {name}:\n{lockfile}");
+        }
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["ci"]);
+        assert_eq!(project.load(name), format!("without {left_out}"));
+    }
+
+    for (manager, manifest, of_local) in [
+        ("pnpm@12.0.0", &refused, &refused),
+        ("pnpm@12.29.0", &refused, &refused),
+        ("pnpm@12.29.0", &above, &refused),
+        ("pnpm@12.0.0", &local, &refused),
+        ("pnpm@12.29.0", &local, &refused),
+        ("pnpm@12.29.0", &local, &above),
+    ] {
+        let (project, installed, stderr) = install(manager, manifest, of_local);
+        let case = format!("{manager}, {manifest}, {of_local}");
+        assert!(installed, "{case}:\n{stderr}");
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(!lockfile.contains("@1."), "{case}:\n{lockfile}");
+        // The lockfile has the answer, so nothing is written again. Nothing is resolved again
+        // either, except by a plain install for a folder, which it compares each time.
+        for command in ["ci", "install"] {
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            let stderr = project.nub_outside_ci(&[command]);
+            let settled = !stderr.contains("signed@1.1.0");
+            let compared = command == "install" && *manifest == local;
+            assert!(settled || compared, "{case}, {command}:\n{stderr}");
+        }
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{case}");
+    }
+
+    for (manager, manifest, of_local) in [
+        ("pnpm@12.8.2", depends(&["brings"]), &refused),
+        ("pnpm@12.8.2", above.clone(), &refused),
+        ("pnpm@12.29.0", depends(&["needs"]), &refused),
+        ("pnpm@12.30.0", refused.clone(), &refused),
+        ("pnpm@11.29.1", depends(&["takes"]), &refused),
+        ("pnpm@11.29.1", depends(&["brings"]), &refused),
+        ("pnpm@10.34.4", depends(&["takes"]), &refused),
+        (pnpm_12, depends(&["needs"]), &refused),
+        (pnpm_12, depends(&["takes", "needs"]), &refused),
+        (pnpm_12, depends(&["brings", "needs"]), &refused),
+        (pnpm_12, refused.clone(), &refused),
+        (pnpm_12, above.clone(), &refused),
+        (pnpm_12, local.clone(), &refused),
+        (pnpm_12, local.clone(), &above),
+    ] {
+        let (_, installed, stderr) = install(manager, &manifest, of_local);
+        let case = format!("{manager}, {manifest}, {of_local}");
+        assert!(!installed, "{case}:\n{stderr}");
+        assert!(
+            stderr.contains("ERR_NUB_TRUST_DOWNGRADE"),
+            "{case}:\n{stderr}"
+        );
+    }
+
+    // Another package that the lockfile has under this name isn't what is left out.
+    let project = registry.project();
+    let mut manifest = json!({ "packageManager": pnpm_12,
+        "dependencies": { "signed": "npm:other@1.1.0" } });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install"]);
+    manifest["dependencies"]["takes"] = "1.0.0".into();
+    project.write("package.json", &manifest.to_string());
+    project.write("pnpm-workspace.yaml", NO_DOWNGRADE);
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert!(!project.read("pnpm-lock.yaml").contains("signed@1.1.0"));
+
+    let yaml = format!("{NO_DOWNGRADE}trustLockfile: true\n");
+    for name in ["takes", "brings"] {
+        let project = registry.locked_unchecked(pnpm_12, &yaml, &[name]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(lockfile.contains("signed@1.1.0"), "{lockfile}");
+        let stderr = project.nub_fails(&["update"]);
+        assert!(stderr.contains("ERR_NUB_TRUST_DOWNGRADE"), "{stderr}");
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile);
     }
 }
 

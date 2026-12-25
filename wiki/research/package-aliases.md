@@ -62,6 +62,7 @@ A lookup by name alone would find either package, so each one also says which pa
 
 - [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] compares the package behind a version it has already settled, and behind one the lockfile has, with the one a dependency asks for. `is_settled_package` and `is_wanted` hold the exceptions for npm and Bun.
 - Under npm's and Bun's rules a project's dependency stays on an alias that the lockfile gave it only if the same override applies now as did then. `package-lock.json` records no overrides, so one that is there counts as new, and Nub installs what it names as soon as it resolves the project again.
+- A nested override can reach a package that is resolved already, and what is below it is then resolved again. It stays the package it was, which under npm's rules isn't always the one that the second path asks for (`look_up`).
 - An edge in a lockfile gives an aliased child's version and not its package. [[vendor/aube/crates/aube-resolver/src/locked_index.rs#LockedIndex]] finds it among the locked packages, and the edge carries it from there on.
 - Under pnpm's rules a dependency that is new takes a version the lockfile has of its package, also when that is there under another name.
 - The search for a missing peer leaves aliases out under pnpm's rules, as [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Hoisting a missing peer]] describes. A peer that an alias provided is bound again on each resolve. pnpm 11, and 12 where another version could take its place, keep it as long as the alias's package is in the tree at all, under whatever name.
@@ -71,5 +72,6 @@ A lookup by name alone would find either package, so each one also says which pa
 
 Revision history.
 
+- 2026-12-24 — Added what a nested override does to an alias that it reaches on a second path.
 - 2026-12-23 — Added what an override does to a project's own dependency, measured on Bun 1.5.0 and 1.3.14 and npm 11.20.
 - 2026-12-23 — Initial publication.
