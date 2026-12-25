@@ -1,7 +1,7 @@
 {
  "_source": "@nubjs/extensions",
- "_version": "1.0.73",
- "_generated": "2026-12-24",
+ "_version": "1.0.74",
+ "_generated": "2026-12-25",
  "_refresh": "node scripts/sync-package-extensions.mjs",
  "packageExtensions": {
   "@a2ui/web_core@*": {
@@ -5528,6 +5528,11 @@
     "long": "*"
    }
   },
+  "@whiskeysockets/baileys@>=7.0.0-rc <7.0.0": {
+   "dependencies": {
+    "long": "*"
+   }
+  },
   "@workflow/astro@*": {
    "peerDependencies": {
     "astro": "*"
@@ -9226,6 +9231,16 @@
    "peerDependencies": {
     "react-dom": "*",
     "react": "*"
+   }
+  },
+  "react-map-gl@*": {
+   "peerDependencies": {
+    "@vis.gl/react-fiber": "*"
+   },
+   "peerDependenciesMeta": {
+    "@vis.gl/react-fiber": {
+     "optional": true
+    }
    }
   },
   "react-native-device-info@*": {
