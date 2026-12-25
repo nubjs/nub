@@ -645,7 +645,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_TRUST_DOWNGRADE_SKIPPED,
         category: category::RESOLVER,
-        description: "`trustPolicy=no-downgrade` refused the version the range would otherwise resolve to, so an older satisfying version that keeps its trust evidence was installed instead.",
+        description: "`trustPolicy=no-downgrade` refused the version the range would otherwise resolve to, so an older satisfying version that keeps its trust evidence was installed instead. Where there is none, pnpm 12 leaves an optional dependency out.",
         exit_code: None,
     },
     // Lockfile

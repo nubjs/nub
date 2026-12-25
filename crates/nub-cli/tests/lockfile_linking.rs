@@ -14983,6 +14983,142 @@ fn a_trust_policy_means_what_the_projects_pnpm_makes_of_it() {
     }
 }
 
+/// pnpm has `trustPolicy` since 10.21, and an older one installs whatever it refuses. Nub's
+/// own check stays on there: it takes another version, and stops only for want of one.
+#[test]
+fn a_pnpm_without_the_trust_policy_keeps_nubs_own_check() {
+    let both: &[&str] = &["publisher", "provenance"];
+    let registry = Registry::start(&two_releases(["signed@1.0.0", "signed@1.1.0"], [both, &[]]));
+    for (manager, range, installs) in [
+        ("pnpm@10.20.0", "^1.0.0", true),
+        ("pnpm@10.20.0", "1.1.0", false),
+        ("pnpm@10.21.0", "^1.0.0", false),
+    ] {
+        let case = format!("{manager}, {range}");
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "packageManager": manager,
+            "dependencies": { "signed": range } });
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-workspace.yaml", NO_DOWNGRADE);
+        // The check leaves out what is this old.
+        let npmrc = project.read(".npmrc") + "trustPolicyIgnoreAfter=0\n";
+        project.write(".npmrc", &npmrc);
+        let out = project.run(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), installs, "{case}:\n{stderr}");
+        assert!(stderr.contains("signed@1.1.0"), "{case}:\n{stderr}");
+        if installs {
+            assert_eq!(project.installed("signed"), "1.0.0", "{case}");
+            assert!(!project.read("pnpm-lock.yaml").contains("signed@1.1.0"));
+        } else {
+            assert!(!project.dir.join("node_modules/signed").exists(), "{case}");
+        }
+    }
+}
+
+/// pnpm 12 installs without an optional dependency when it refuses every version of it, or of
+/// something it requires. It stops like pnpm 10 and 11 where the dependency is required,
+/// where the project or a local package declares it, and where the lockfile has it.
+#[test]
+fn pnpm_12_leaves_out_an_optional_dependency_the_trust_policy_refuses() {
+    let both: &[&str] = &["publisher", "provenance"];
+    let [signed, unsigned] = two_releases(["signed@1.0.0", "signed@1.1.0"], [both, &[]]);
+    let registry = Registry::start(&[
+        signed,
+        unsigned,
+        Package {
+            spec: "takes@1.0.0",
+            source: "try { require('signed') } catch { module.exports = 'without signed' }",
+            optional: &["signed@1.1.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "needs@1.0.0",
+            dependencies: &["signed@1.1.0", "only@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "requires@1.0.0",
+            dependencies: &["needs@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "brings@1.0.0",
+            source: "try { require('requires') } catch { module.exports = 'without requires' }",
+            optional: &["requires@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "only@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let pnpm_12 = "pnpm@12.30.1";
+    let depends = |on: &[&str]| {
+        let on = on.iter().map(|name| (name.to_string(), json!("1.0.0")));
+        json!({ "dependencies": on.collect::<serde_json::Map<_, _>>() })
+    };
+    let refused = json!({ "optionalDependencies": { "signed": "1.1.0" } });
+    let above = json!({ "optionalDependencies": { "requires": "1.0.0" } });
+    let local = json!({ "dependencies": { "local": "file:local" } });
+    let install = |manager: &str, manifest: &serde_json::Value, of_local: &serde_json::Value| {
+        let project = registry.project();
+        let mut manifest = manifest.clone();
+        manifest["packageManager"] = manager.into();
+        project.write("package.json", &manifest.to_string());
+        project.write("local/package.json", &of_local.to_string());
+        project.write("pnpm-workspace.yaml", NO_DOWNGRADE);
+        let out = project.run(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains("signed@1.1.0"), "{manifest}:\n{stderr}");
+        (project, out.status.success(), stderr)
+    };
+
+    for (name, left_out) in [("takes", "signed"), ("brings", "requires")] {
+        let manifest = depends(&[name]);
+        let (project, installed, stderr) = install(pnpm_12, &manifest, &refused);
+        assert!(installed, "{name}:\n{stderr}");
+        let lockfile = project.read("pnpm-lock.yaml");
+        for gone in ["signed", "needs", "requires", "only"] {
+            assert!(!lockfile.contains(gone), "{gone} of {name}:\n{lockfile}");
+        }
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["ci"]);
+        assert_eq!(project.load(name), format!("without {left_out}"));
+    }
+
+    for (manager, manifest, of_local) in [
+        ("pnpm@11.29.1", depends(&["takes"]), &refused),
+        ("pnpm@11.29.1", depends(&["brings"]), &refused),
+        ("pnpm@10.34.4", depends(&["takes"]), &refused),
+        (pnpm_12, depends(&["needs"]), &refused),
+        (pnpm_12, depends(&["takes", "needs"]), &refused),
+        (pnpm_12, depends(&["brings", "needs"]), &refused),
+        (pnpm_12, refused.clone(), &refused),
+        (pnpm_12, above.clone(), &refused),
+        (pnpm_12, local.clone(), &refused),
+        (pnpm_12, local.clone(), &above),
+    ] {
+        let (_, installed, stderr) = install(manager, &manifest, of_local);
+        let case = format!("{manager}, {manifest}, {of_local}");
+        assert!(!installed, "{case}:\n{stderr}");
+        assert!(
+            stderr.contains("ERR_NUB_TRUST_DOWNGRADE"),
+            "{case}:\n{stderr}"
+        );
+    }
+
+    let yaml = format!("{NO_DOWNGRADE}trustLockfile: true\n");
+    for name in ["takes", "brings"] {
+        let project = registry.locked_unchecked(pnpm_12, &yaml, &[name]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(lockfile.contains("signed@1.1.0"), "{lockfile}");
+        let stderr = project.nub_fails(&["update"]);
+        assert!(stderr.contains("ERR_NUB_TRUST_DOWNGRADE"), "{stderr}");
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile);
+    }
+}
+
 /// Without publish times there is no telling which version came first. pnpm 11 and 12
 /// let one pass, unless the project says otherwise, and pnpm 10 never does.
 #[test]

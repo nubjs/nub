@@ -264,6 +264,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// printed once per outcome rather than once per parent that depends on
     /// the package.
     trust_repicks: FxHashSet<String>,
+    /// Packages that require a version the trust policy refuses, by dep path. Which of them an
+    /// optional dependency brings is known only once everything is resolved.
+    refused_below: BTreeMap<String, crate::trust::TrustDowngradeDetails>,
     /// Packages named in the warning that nothing dates their versions.
     trust_unanswered: FxHashSet<String>,
     /// Catalog picks gathered as the BFS rewrites `catalog:` task
@@ -552,6 +555,7 @@ impl<'a> ResolveDriver<'a> {
             manifests: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
+            refused_below: BTreeMap::new(),
             trust_unanswered: FxHashSet::default(),
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
@@ -582,6 +586,16 @@ impl<'a> ResolveDriver<'a> {
         self.seed_initial_prefetches();
         self.bfs_loop().await?;
         self.fetcher.drain().await;
+        if !self.refused_below.is_empty() {
+            let mut graph = LockfileGraph {
+                importers: self.importers,
+                packages: self.resolved,
+                ..Default::default()
+            };
+            crate::trust::leave_out_what_needs_refused(&mut graph, self.refused_below)
+                .map_err(|cause| Error::TrustDowngrade(Box::new(cause)))?;
+            (self.importers, self.resolved) = (graph.importers, graph.packages);
+        }
 
         let resolve_elapsed = resolve_start.elapsed();
         tracing::debug!(
@@ -1883,7 +1897,22 @@ impl<'a> ResolveDriver<'a> {
                     }
                     picked_ref = meta;
                 }
-                None => return Err(Error::TrustDowngrade(Box::new(downgrade))),
+                None => match self.installs_without_refused(&task, check.rules) {
+                    Some(_) if task.dep_type == DepType::Optional => {
+                        if self.trust_repicks.insert(format!(
+                            "{}@{} -> ",
+                            downgrade.name, downgrade.picked_version
+                        )) {
+                            downgrade.warn_left_out();
+                        }
+                        return Ok(());
+                    }
+                    Some(parent) => {
+                        self.refused_below.insert(parent.to_string(), downgrade);
+                        return Ok(());
+                    }
+                    None => return Err(Error::TrustDowngrade(Box::new(downgrade))),
+                },
             }
         }
 
@@ -4079,6 +4108,7 @@ impl<'a> ResolveDriver<'a> {
     fn reach(&mut self, task: &mut ResolveTask, dep_path: &str) {
         if self.newly_reached(task, dep_path) {
             self.visited.remove(dep_path);
+            self.refused_below.remove(dep_path);
             let elsewhere = |edge: &ResolveTask| edge.parent.as_deref() != Some(dep_path);
             self.queue.retain(elsewhere);
             self.deferred_transitives.retain(elsewhere);
@@ -4653,6 +4683,29 @@ impl<'a> ResolveDriver<'a> {
             }
             versions
         })
+    }
+
+    /// The package that declares a dependency of which the trust policy refuses every version,
+    /// if that may be installed without it, or be left out itself, as with pnpm 12. That
+    /// still stops where a project or a local package declares it, and where the lockfile has
+    /// a version that fits, which other machines install.
+    fn installs_without_refused<'t>(
+        &self,
+        task: &'t ResolveTask,
+        rules: crate::TrustRules,
+    ) -> Option<&'t str> {
+        let parent = task.parent.as_deref()?;
+        let source = self.resolved.get(parent)?.local_source.as_ref();
+        let locked = || {
+            self.locked_index
+                .find_highest_of_package(task.registry_name(), &task.range, |_| true)
+        };
+        (rules == crate::TrustRules::Pnpm11
+            && aube_util::engine_context().pnpm_reaches((12, 0, 0))
+            && !task.auto_peer
+            && source.and_then(LocalSource::path).is_none()
+            && locked().is_none())
+        .then_some(parent)
     }
 
     /// The highest locked version of a peer in the range its package declares.

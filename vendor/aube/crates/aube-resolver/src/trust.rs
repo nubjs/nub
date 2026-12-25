@@ -16,9 +16,11 @@
 //! `time` entries error when the picked version isn't excluded — same as
 //! pnpm.
 
+use crate::platform::edges;
+use aube_lockfile::{LocalSource, LockfileGraph, resolve_dep_edge};
 use aube_registry::{Attestations, NpmUser, Packument, VersionMetadata, VersionTrustMetadata};
 use aube_util::path_glob::{Dots, PathGlob};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -167,7 +169,7 @@ pub enum TrustCheckError {
     MissingTime(MissingTimeDetails),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TrustDowngradeDetails {
     pub name: String,
     pub picked_version: String,
@@ -179,19 +181,98 @@ pub struct TrustDowngradeDetails {
 impl TrustDowngradeDetails {
     /// Says that `version` takes the place of the refused one.
     pub(crate) fn warn_skipped(&self, version: &str) {
+        self.warn(format_args!("resolved to {}@{version} instead", self.name));
+    }
+
+    /// Says that nothing takes the place of the refused one, an optional dependency.
+    pub(crate) fn warn_left_out(&self) {
+        self.warn(format_args!("installing without this optional dependency"));
+    }
+
+    /// Says that `optional`, which needs the refused one, is left out.
+    fn warn_left_out_above(&self, optional: &str) {
+        self.warn(format_args!(
+            "installing without {optional}, an optional dependency that needs it"
+        ));
+    }
+
+    fn warn(&self, outcome: std::fmt::Arguments<'_>) {
         let evidence = self.current_evidence;
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_TRUST_DOWNGRADE_SKIPPED,
             "skipped {}@{} (trustPolicy=no-downgrade): earlier published version {} had {} but \
-             this version has {}; resolved to {}@{version} instead",
+             this version has {}; {outcome}",
             self.name,
             self.picked_version,
             self.prior_version,
             self.prior_evidence.label(),
             evidence.map_or("no trust evidence", TrustEvidence::label),
-            self.name,
         );
     }
+}
+
+/// Leaves out each optional dependency that needs a package in `refused_below`, and what came
+/// only with it, as pnpm 12 does. A key there is a package that depends on a version the policy
+/// refuses. What a project or a local package declares has to be there, so that still stops.
+pub(crate) fn leave_out_what_needs_refused(
+    graph: &mut LockfileGraph,
+    mut refused_below: BTreeMap<String, TrustDowngradeDetails>,
+) -> Result<(), TrustDowngradeDetails> {
+    graph.retain_reached();
+    let packages = &graph.packages;
+    let target =
+        |name: &str, tail: &str| resolve_dep_edge(name, tail, |k| packages.contains_key(k));
+    loop {
+        let mut above = Vec::new();
+        for (key, package) in packages {
+            let mut required = edges(package).filter(|(_, _, optional)| !optional);
+            let cause =
+                required.find_map(|(name, tail, _)| refused_below.get(&target(name, tail)?));
+            if let Some(cause) = cause.filter(|_| !refused_below.contains_key(key)) {
+                above.push((key.clone(), cause.clone()));
+            }
+        }
+        if above.is_empty() {
+            break;
+        }
+        refused_below.extend(above);
+    }
+    for dep in graph.importers.values().flatten() {
+        if let Some(cause) = refused_below.remove(&dep.dep_path) {
+            return Err(cause);
+        }
+    }
+    let mut left_out = Vec::new();
+    let mut named = BTreeSet::new();
+    for (key, package) in packages {
+        if refused_below.contains_key(key) {
+            continue;
+        }
+        for (name, tail, _) in edges(package) {
+            let Some(child) = target(name, tail) else {
+                continue;
+            };
+            let Some(cause) = refused_below.get(&child) else {
+                continue;
+            };
+            let source = package.local_source.as_ref();
+            if source.and_then(LocalSource::path).is_some() {
+                return Err(cause.clone());
+            }
+            if named.insert(child.clone()) {
+                cause.warn_left_out_above(&packages[&child].spec_key());
+            }
+            left_out.push((key.clone(), name.clone()));
+        }
+    }
+    for (key, name) in left_out {
+        if let Some(package) = graph.packages.get_mut(&key) {
+            package.optional_dependencies.remove(&name);
+            package.dependencies.remove(&name);
+        }
+    }
+    graph.retain_reached();
+    Ok(())
 }
 
 #[derive(Debug)]
