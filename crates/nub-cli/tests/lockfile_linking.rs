@@ -9523,6 +9523,116 @@ fn import_writes_each_projects_own_lockfile() {
     assert_eq!(read("packages/new/"), "kept");
 }
 
+/// A workspace often has the name of the package that it is for, and that package is a
+/// member. A plain range links the member then, and the root where `workspaces` lists it
+/// as `.`, which Bun leaves to the registry.
+#[test]
+fn a_plain_range_links_a_member_with_the_name_of_the_root() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "lib@1.0.0",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
+    for (manager, root) in [
+        ("npm@11.21.3", "root"),
+        ("bun@1.5.0", "registry"),
+        (nub, "root"),
+    ] {
+        for (workspaces, gets) in [
+            (json!(["packages/*"]), "member"),
+            (json!([".", "packages/app"]), root),
+            (json!(["packages/app"]), "registry"),
+        ] {
+            let from_lib = json!({ "dependencies": { "lib": "^1.0.0" } });
+            let mut manifest = json!({ "name": "lib", "workspaces": workspaces });
+            if gets == "member" {
+                manifest["version"] = "0.0.0".into();
+                manifest["dependencies"] = from_lib["dependencies"].clone();
+            }
+            let members = [("app", from_lib), ("lib", json!({}))];
+            let project = registry.workspace(manager, &manifest, &members);
+            project.write("index.js", "module.exports = 'root';");
+            project.write("packages/lib/index.js", "module.exports = 'member';");
+            project.write("packages/app/index.js", "module.exports = require('lib');");
+            for args in [
+                &["install"][..],
+                &["add", "-W", "other@1.0.0"],
+                &["dedupe"],
+                &["install", "--frozen-lockfile"],
+            ] {
+                project.nub(args);
+                let at = format!("{manager}, {workspaces}, {args:?}");
+                assert_eq!(project.load("./packages/app"), gets, "{at}");
+                if gets == "member" {
+                    assert_eq!(project.load("lib"), gets, "{at}, from the root");
+                }
+            }
+        }
+    }
+}
+
+/// An update of every project hands the resolver the root after the projects that it depends
+/// on, and npm links a `file:` directory as one more project. Neither takes the place of a
+/// member with its name, also where the registry's copy of the member's version is installed.
+#[test]
+fn a_member_comes_before_the_root_or_a_directory_of_its_name() {
+    let package = |spec, dependencies, peers, source| Package {
+        spec,
+        dependencies,
+        peers,
+        source,
+        ..Default::default()
+    };
+    let loads_lib = "module.exports = require('lib');";
+    let registry = Registry::start(&[
+        package("lib@1.0.0", &[], &[], "module.exports = 'registry';"),
+        package("plugin@1.0.0", &["lib@1.0.0"], &[], loads_lib),
+        package("theme@1.0.0", &[], &["lib@^1.0.0"], loads_lib),
+    ]);
+    let check = |manager: &str, root: &Value, update: &[&str]| {
+        let ranges = json!({ "lib": "^1.0.0", "plugin": "1.0.0", "theme": "1.0.0" });
+        let app = json!({ "dependencies": ranges });
+        let members = [("app", app), ("lib", json!({}))];
+        let project = registry.workspace(manager, root, &members);
+        project.write("index.js", "module.exports = 'root';");
+        project.write("packages/lib/index.js", "module.exports = 'member';");
+        project.write(
+            "vendored/package.json",
+            r#"{ "name": "lib", "version": "1.0.0" }"#,
+        );
+        project.write("vendored/index.js", "module.exports = 'directory';");
+        let index = "module.exports = ['lib', 'plugin', 'theme'].map(it => require(it)).join();";
+        project.write("packages/app/index.js", index);
+        for args in [&["install"][..], update, &["ci"]] {
+            project.nub(args);
+            let loaded = project.load("./packages/app");
+            let context = format!("{manager}, {args:?}, {root}");
+            assert_eq!(loaded, "member,registry,member", "{context}");
+        }
+    };
+    let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
+    for update in [&["update", "-r"][..], &["update", "--latest", "-r"]] {
+        for manager in ["npm@11.21.3", "bun@1.5.0", nub] {
+            for version in [Value::Null, "1.0.0".into(), "2.0.0".into()] {
+                let dependencies = json!({ "app": "*" });
+                let root =
+                    json!({ "name": "lib", "version": version, "dependencies": dependencies });
+                check(manager, &root, update);
+            }
+        }
+        let dependencies = json!({ "vendored": "file:vendored" });
+        let root = json!({ "name": "top", "dependencies": dependencies });
+        check("npm@11.21.3", &root, update);
+    }
+}
+
 /// A plain range on the project at the root installs the published package, for the
 /// root itself too. Only `workspace:` links it.
 #[test]

@@ -765,8 +765,23 @@ pub(crate) fn render(
 
     // Links to the root itself, from a member or from the root: npm writes
     // their records with an empty `resolved`, the root's own entry being the
-    // target.
-    for key in importer_link_paths(graph, ".", "", &placed, &member_links, &packages) {
+    // target. A resolve leaves a project without a package, so there the
+    // root's name says that a range links it.
+    let links_root = |dep: &DirectDep| {
+        graph.link_importer(dep) == Some(".")
+            || !graph.packages.contains_key(&dep.dep_path)
+                && manifest.name.as_ref() == Some(&dep.name)
+                && !member_links.contains_key(dep.name.as_str())
+    };
+    for key in importer_link_paths(
+        graph,
+        ".",
+        "",
+        links_root,
+        &placed,
+        &member_links,
+        &packages,
+    ) {
         packages.insert(
             key,
             WriteNpmPackage {
@@ -845,6 +860,7 @@ pub(crate) fn render(
             graph,
             importer_path,
             importer_path,
+            |dep| graph.link_importer(dep) == Some(importer_path),
             &placed,
             &member_links,
             &packages,
@@ -1605,6 +1621,7 @@ fn importer_link_paths(
     graph: &LockfileGraph,
     target: &str,
     resolved: &str,
+    links_target: impl Fn(&DirectDep) -> bool,
     placed: &BTreeMap<String, String>,
     member_links: &BTreeMap<&str, &str>,
     packages: &BTreeMap<String, WriteNpmPackage>,
@@ -1613,7 +1630,7 @@ fn importer_link_paths(
         .importers
         .iter()
         .flat_map(|(dependent, deps)| deps.iter().map(move |dep| (dependent, dep)))
-        .filter(|(_, dep)| graph.link_importer(dep) == Some(target))
+        .filter(|(_, dep)| links_target(dep))
         .map(|(dependent, dep)| {
             let root_key = format!("node_modules/{}", dep.name);
             let taken = dependent != "."

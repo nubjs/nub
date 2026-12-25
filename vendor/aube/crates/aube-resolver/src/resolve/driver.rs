@@ -396,14 +396,17 @@ impl<'a> ResolveDriver<'a> {
         // Seeded from the resolver first: a caller resolving a SUBSET of
         // the workspace (`update` scoped to one member) supplies the
         // members its `manifests` slice omits, without which an alias
-        // naming a sibling would find nothing. The manifests overlay it,
-        // so whenever the caller passes the full set — install — the map
-        // is exactly what it was before.
-        let mut workspace_member_importers: BTreeMap<String, String> =
-            resolver.workspace_member_importers.clone();
-        workspace_member_importers.extend(workspace.manifests.iter().filter_map(
-            |(importer_path, manifest)| Some((manifest.name.clone()?, importer_path.clone())),
-        ));
+        // naming a sibling would find nothing.
+        //
+        // A name is a member's before it is the root's, or that of a
+        // directory that npm links, whatever order the projects come in.
+        let mut workspace_member_importers = resolver.workspace_members.clone();
+        let seeded = resolver.workspace_member_importers.clone().into_iter();
+        let given = workspace.manifests.iter();
+        let given = given.filter_map(|(path, it)| Some((it.name.clone()?, path.clone())));
+        for (name, path) in seeded.chain(given) {
+            workspace_member_importers.entry(name).or_insert(path);
+        }
         let linked_dirs = workspace
             .manifests
             .iter()
