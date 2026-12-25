@@ -41,7 +41,7 @@ pub fn start<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut pause = Duration::from_millis(1);
     loop {
         match spawn() {
-            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && pause < LONGEST_PAUSE => {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && pause <= LONGEST_PAUSE => {
                 std::thread::sleep(pause);
                 pause *= 2;
             }
