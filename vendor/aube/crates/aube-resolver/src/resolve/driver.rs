@@ -3748,7 +3748,7 @@ impl<'a> ResolveDriver<'a> {
                 task.name,
                 locked_pkg.version
             );
-            self.skip_optional(&task);
+            self.skip_optional(task);
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
