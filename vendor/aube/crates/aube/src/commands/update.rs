@@ -2066,15 +2066,20 @@ async fn pick_update_rich(
     }
     let Some(existing) = existing else {
         return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_NO_LOCKFILE,
             "No lockfile found. Run `{}` first.",
             aube_util::cmd("install")
         ));
     };
 
+    // A row starts from the locked version, so the registry is asked only where there is one.
+    let (registry_keys, not_locked): (Vec<&String>, Vec<&String>) = registry_keys
+        .into_iter()
+        .partition(|key| lookup_pkg(existing, importer, key).is_some());
     let packuments = fetch_packuments(&registry_keys, specifiers, real_names, cwd).await?;
     let gate = super::outdated::age_gate_for(cwd)?;
     let mut rows = Vec::new();
-    let (mut not_locked, mut not_fetched) = (Vec::new(), Vec::new());
+    let mut not_fetched = Vec::new();
     let mut warned = std::collections::HashSet::new();
     for key in &registry_keys {
         let Some(packument) = packuments.get(key.as_str()) else {
@@ -2083,7 +2088,6 @@ async fn pick_update_rich(
         };
         let real_name = &real_names[*key];
         let Some(locked) = lookup_pkg(existing, importer, key) else {
-            not_locked.push(key.to_string());
             continue;
         };
         let current = locked.version.clone();
@@ -2168,12 +2172,14 @@ async fn pick_update_rich(
     }
     if rows.is_empty() && !not_fetched.is_empty() {
         return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
             "Nothing to pick from: couldn't fetch {} from the registry.",
             not_fetched.join(", ")
         ));
     }
     if rows.is_empty() && !not_locked.is_empty() {
-        return Ok(RichPick::NotLocked(not_locked));
+        let names = not_locked.into_iter().cloned().collect();
+        return Ok(RichPick::NotLocked(names));
     }
     if rows.is_empty() {
         return Ok(RichPick::NothingOutdated);
