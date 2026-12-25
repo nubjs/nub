@@ -7967,6 +7967,55 @@ fn test_write_lets_an_older_peer_replace_one_every_dependent_takes() {
     );
 }
 
+/// A package can bring a plug together with versions of its peers that the plug refuses. The
+/// plug then goes up to versions that it takes, and the package has its own ones below it, as
+/// npm 11.21.3 and 12.2.3 write it. Where the graph has one of these peers at the package's
+/// version, the plug still finds that.
+#[test]
+fn test_write_puts_a_plug_above_a_package_that_needs_other_versions_of_its_peers() {
+    let root = [("own", "1.0.0")];
+    let mut graph = registry_graph(
+        &[
+            ("h", "1.0.0", &[]),
+            ("h", "2.0.0", &[]),
+            (
+                "own",
+                "1.0.0",
+                &[("h", "2.0.0"), ("plug", "1.0.0"), ("r", "2.0.0")],
+            ),
+            ("plug", "1.0.0", &[]),
+            ("r", "1.0.0", &[]),
+            ("r", "2.0.0", &[]),
+        ],
+        &root,
+    );
+    let mut write_with = |r: &str| {
+        let plug = graph.packages.get_mut("plug@1.0.0").unwrap();
+        for (peer, version) in [("h", "1.0.0"), ("r", r)] {
+            plug.dependencies.insert(peer.into(), version.into());
+            plug.peer_dependencies.insert(peer.into(), "^1.0.0".into());
+        }
+        fresh_npm_write(&graph, &root).1
+    };
+    let both = [
+        "node_modules/h 1.0.0",
+        "node_modules/own 1.0.0",
+        "node_modules/own/node_modules/h 2.0.0",
+        "node_modules/own/node_modules/r 2.0.0",
+        "node_modules/plug 1.0.0",
+        "node_modules/r 1.0.0",
+    ];
+    assert_eq!(write_with("1.0.0"), both);
+    let one = [
+        "node_modules/h 1.0.0",
+        "node_modules/own 1.0.0",
+        "node_modules/own/node_modules/h 2.0.0",
+        "node_modules/plug 1.0.0",
+        "node_modules/r 2.0.0",
+    ];
+    assert_eq!(write_with("2.0.0"), one);
+}
+
 /// npm 11.19.0's lock for crossing peer sets in nested members: `t` takes
 /// `xs@3`, whose peer is `xp@1`, after `inner` placed `xr@2`, whose peer is
 /// `xp@3`, in `t`. At `t`, the deepest place `xp@1` can go, Arborist replaces
@@ -8878,9 +8927,10 @@ fn generated_workspace(
 
 /// Drop each peer edge no tree may be able to hold, until every one left can
 /// sit beside its dependent wherever that goes: a peer that has peers of its
-/// own, or one where a dependent of its dependent needs another version of
-/// its name, as a dependency or a peer, or holds a link of that name, as the
-/// root does for each member.
+/// own, or one where a project that depends on its dependent needs another version of
+/// its name, or holds a link of that name, as the root does for each member. A package that
+/// depends on both has its own version below it, and the dependent goes above, but not where
+/// that version is a peer of the package too.
 fn drop_unplaceable_peers(graph: &mut LockfileGraph) {
     let members: Vec<&str> = GENERATED_MEMBERS.iter().map(|(_, name)| *name).collect();
     loop {
@@ -8920,10 +8970,18 @@ fn drop_unplaceable_peers(graph: &mut LockfileGraph) {
         }));
         // A dependency's peers sit beside it.
         let mut unplaceable: Option<(String, String)> = None;
-        'find: for deps in &nodes {
+        let packages = graph.packages.values().map(Some);
+        let holders = graph.importers.iter().map(|_| None).chain(packages);
+        'find: for (holder, deps) in holders.zip(&nodes) {
             let mut beside: BTreeMap<String, String> = deps.clone();
             for key in deps.values() {
                 for (peer, want) in peers_of(key.as_str()) {
+                    let own = deps.get(&peer).filter(|own| **own != want);
+                    let goes_above = own.is_some()
+                        && holder.is_some_and(|pkg| !pkg.peer_dependencies.contains_key(&peer));
+                    if goes_above && peers_of(want.as_str()).is_empty() {
+                        continue;
+                    }
                     let clash = beside.get(&peer).is_some_and(|there| *there != want)
                         || !peers_of(want.as_str()).is_empty();
                     if clash {

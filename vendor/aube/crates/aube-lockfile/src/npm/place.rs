@@ -1335,14 +1335,15 @@ impl<'g> Placement<'g> {
         if self.bundler(&slot).is_some() {
             return Verdict::Conflict;
         }
-        if target == entry {
-            return Verdict::Ok;
-        }
+        // What `target` depends on itself comes first, also for a peer of what it brings.
         if self
             .need(target, name)
             .is_some_and(|own| !own.accepts(self.canonical, Some(want)))
         {
             return Verdict::Conflict;
+        }
+        if target == entry {
+            return Verdict::Ok;
         }
         let Some(current) = self.resolve(target, name) else {
             return Verdict::Ok;
@@ -1369,6 +1370,14 @@ impl<'g> Placement<'g> {
         self.placed
             .get(slot)
             .is_some_and(|key| self.evicted.get(slot).is_some_and(|out| out.contains(key)))
+    }
+
+    /// What `entry` depends on itself under the name of a peer that doesn't take it. In the
+    /// peer set that `entry` brings, this has the peer's place (`#loadPeerSet`): the package
+    /// goes up as if its peer took it, and asks for its peer from there.
+    fn own_over(&self, entry: &str, peer: &Edge<'g>) -> Option<Need<'g>> {
+        let own = self.need(entry, peer.name)?;
+        (!peer.need.accepts(self.canonical, Some(&own.want))).then_some(own)
     }
 
     /// The peer edges of the package `key`, with what each takes, in the
@@ -1406,10 +1415,14 @@ impl<'g> Placement<'g> {
         }
         seen.push(want.to_string());
         self.peer_needs(want).iter().all(|edge| {
-            let (peer, need) = (edge.name, &edge.need);
-            if need.accepts(self.canonical, self.resolves_to(target, peer).as_deref()) {
+            let peer = edge.name;
+            let own = self.own_over(entry, edge);
+            let found = self.resolves_to(target, peer);
+            let is_met = |need: &Need| need.accepts(self.canonical, found.as_deref());
+            if is_met(&edge.need) || own.as_ref().is_some_and(is_met) {
                 return true;
             }
+            let need = own.as_ref().unwrap_or(&edge.need);
             let Some(at) = self.nesting_target(target, peer) else {
                 return false;
             };
@@ -1434,7 +1447,7 @@ impl<'g> Placement<'g> {
         queue: &mut Queue,
     ) {
         if from == entry {
-            self.peer_set = self.peer_closure(name, &need.want);
+            self.peer_set = self.peer_closure(name, &need.want, entry);
         }
         // The highest target where the package and its peers fit, else, as
         // Arborist settles a peer conflict it is not strict about, the
@@ -1526,14 +1539,13 @@ impl<'g> Placement<'g> {
             let Some(key) = self.placed.get(&slot) else {
                 continue;
             };
-            for Edge { name, need, .. } in self.peer_needs(key) {
+            for edge in self.peer_needs(key) {
+                let found = self.edge_resolves_to(&slot, edge.name);
                 if self.present(&slot)
-                    && !need.accepts(
-                        self.canonical,
-                        self.edge_resolves_to(&slot, name).as_deref(),
-                    )
+                    && self.own_over(entry, &edge).is_none()
+                    && !edge.need.accepts(self.canonical, found.as_deref())
                 {
-                    self.place(&slot, name, &need, entry, queue);
+                    self.place(&slot, edge.name, &edge.need, entry, queue);
                 }
             }
         }
@@ -1900,16 +1912,22 @@ impl<'g> Placement<'g> {
         up.iter().all(|node| reached.contains(node))
     }
 
-    /// The peer set placement starts from the edge named `name` that takes
+    /// The peer set placement starts from `entry`'s edge named `name` that takes
     /// `want`: it and, by name, every peer it brings.
-    fn peer_closure(&self, name: &'g str, want: &Cow<'g, str>) -> BTreeMap<&'g str, Cow<'g, str>> {
+    fn peer_closure(
+        &self,
+        name: &'g str,
+        want: &Cow<'g, str>,
+        entry: &str,
+    ) -> BTreeMap<&'g str, Cow<'g, str>> {
         let mut set = BTreeMap::from([(name, want.clone())]);
         let mut stack = vec![want.clone()];
         while let Some(key) = stack.pop() {
-            for Edge { name, need, .. } in self.peer_needs(&key) {
-                if let std::collections::btree_map::Entry::Vacant(slot) = set.entry(name) {
-                    slot.insert(need.want.clone());
-                    stack.push(need.want);
+            for edge in self.peer_needs(&key) {
+                let want = self.own_over(entry, &edge).unwrap_or(edge.need).want;
+                if let std::collections::btree_map::Entry::Vacant(slot) = set.entry(edge.name) {
+                    slot.insert(want.clone());
+                    stack.push(want);
                 }
             }
         }
