@@ -474,14 +474,13 @@ impl ResolveTask {
         self.real_name.clone().filter(|real| *real != self.name)
     }
 
-    /// Sends the task to the registry for the version `locked` has. An edge
-    /// reused from a lockfile carries only the alias, and the real name stands
-    /// in the package entry.
-    fn look_up_locked(&mut self, locked: &aube_lockfile::LockedPackage) {
-        self.range = locked.version.clone();
-        if locked.alias_of.is_some() {
-            self.real_name = locked.alias_of.clone();
-        }
+    /// Sends the task to the registry for `package`, which is locked or settled and which it
+    /// takes. That can be another package than it names: an edge in a lockfile has only the
+    /// alias, and npm goes by the folder in `node_modules`.
+    fn look_up(&mut self, package: &aube_lockfile::LockedPackage) {
+        self.range = package.version.clone();
+        let name = package.registry_name();
+        self.real_name = (name != self.name).then(|| name.to_string());
     }
 
     fn lockfile_specifier(&self) -> Option<String> {

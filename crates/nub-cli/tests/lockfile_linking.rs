@@ -7303,6 +7303,73 @@ fn a_switch_records_the_overrides_in_the_lockfile_of_every_project() {
     assert_eq!(member.load("leaf"), "1.0.0");
 }
 
+/// npm gives a package what is in the folder, an alias of another package included. A nested
+/// override that reaches the alias on a second path doesn't turn it into the package it is
+/// named after, whether that has the version or not.
+#[test]
+fn an_alias_stays_its_package_where_a_nested_override_reaches_it() {
+    let exports = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        exports("core@1.0.0", &[], "module.exports = 'core 1.0.0';"),
+        exports("core@1.1.0", &[], "module.exports = 'core 1.1.0';"),
+        exports(
+            "fork@1.0.0",
+            &["low@1.0.0"],
+            "module.exports = 'fork 1.0.0';",
+        ),
+        exports(
+            "fork@1.2.0",
+            &["low@1.0.0"],
+            "module.exports = 'fork 1.2.0';",
+        ),
+        exports("low@1.0.0", &[], ""),
+        exports(
+            "user@1.0.0",
+            &["core@^1.0.0"],
+            "module.exports = require('core');",
+        ),
+        exports(
+            "wrap@1.0.0",
+            &["user@1.0.0"],
+            "module.exports = require('user');",
+        ),
+        exports(
+            "alias@1.0.0",
+            &["core@npm:fork@^1.0.0"],
+            "module.exports = require('core');",
+        ),
+        exports(
+            "deep@1.0.0",
+            &["alias@1.0.0"],
+            "module.exports = require('alias');",
+        ),
+    ]);
+    for (core, other, expected) in [
+        ("npm:fork@1.2.0", "wrap", "fork 1.2.0"),
+        ("npm:fork@1.0.0", "wrap", "fork 1.0.0"),
+        ("1.1.0", "deep", "core 1.1.0"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "npm@12.2.0",
+            "dependencies": { "core": core, other: "1.0.0" },
+        });
+        manifest["overrides"][other] = json!({ "low": "1.0.0" });
+        project.write("package.json", &manifest.to_string());
+        for command in ["install", "ci"] {
+            project.nub(&[command]);
+            for name in ["core", other] {
+                assert_eq!(project.load(name), expected, "{core}: {name}, {command}");
+            }
+        }
+    }
+}
+
 /// Yarn 4's lockfile names no resolution, and has `npm:` before every range. A switch
 /// that fails leaves the project on Yarn, with the catalogs that reading it takes.
 #[test]
