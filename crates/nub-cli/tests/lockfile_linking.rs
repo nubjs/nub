@@ -9633,6 +9633,118 @@ fn a_member_comes_before_the_root_or_a_directory_of_its_name() {
     }
 }
 
+/// `--latest` has nothing for a range that links a workspace package: the registry can lack
+/// the package or have somebody else's. Bun leaves the range as well.
+#[test]
+fn an_update_to_the_latest_leaves_linked_members_alone() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("lib@0.5.0", "module.exports = 'registry 0.5.0';"),
+        package("lib@1.5.0", "module.exports = 'registry 1.5.0';"),
+        package("other@1.0.0", ""),
+        package("other@2.0.0", ""),
+    ]);
+    let project = |manager: &str, root: Value, app: Value| {
+        let old = json!({ "dependencies": { "lib": "^0.5.0" } });
+        let app = json!({ "dependencies": app });
+        let members = [
+            ("app", app),
+            ("old", old),
+            ("lib", json!({ "version": "1.2.0" })),
+            ("private", json!({})),
+        ];
+        let project = registry.workspace(manager, &root, &members);
+        if manager.starts_with("pnpm") {
+            let settings = project.read("pnpm-workspace.yaml");
+            let settings = format!("{settings}linkWorkspacePackages: true\n");
+            project.write("pnpm-workspace.yaml", &settings);
+        }
+        for name in ["lib", "private"] {
+            project.write(
+                &format!("packages/{name}/index.js"),
+                "module.exports = 'member';",
+            );
+        }
+        let names = "module.exports = [require('lib'), require('private')].join();";
+        project.write("packages/app/index.js", names);
+        project.write("packages/old/index.js", "module.exports = require('lib');");
+        project.nub(&["install"]);
+        project
+    };
+    let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
+    for manager in ["npm@11.21.3", "bun@1.5.0", nub] {
+        for (in_app, args, old) in [
+            (false, &["update", "--latest", "-r"][..], "registry 1.5.0"),
+            (true, &["update", "--latest"], "registry 0.5.0"),
+            (
+                true,
+                &["update", "--latest", "lib", "private", "other"],
+                "registry 0.5.0",
+            ),
+        ] {
+            let ranges = json!({ "lib": "^1.0.0", "private": "*", "other": "^1.0.0" });
+            let project = project(manager, json!({}), ranges);
+            match in_app {
+                true => project.member("app").nub(args),
+                false => project.nub(args),
+            };
+            let at = format!("{manager}, {args:?}");
+            let app: Value =
+                serde_json::from_str(&project.read("packages/app/package.json")).unwrap();
+            let ranges = json!({ "lib": "^1.0.0", "private": "*", "other": "^2.0.0" });
+            assert_eq!(app["dependencies"], ranges, "{at}");
+            for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+                assert_eq!(
+                    project.load("./packages/app"),
+                    "member,member",
+                    "{at}, {args:?}"
+                );
+                assert_eq!(project.load("./packages/old"), old, "{at}, {args:?}");
+                project.nub(args);
+            }
+        }
+        // Asked for by a tag, the registry's takes its place.
+        let ranges = json!({ "lib": "^1.0.0", "private": "*" });
+        let asked = project(manager, json!({}), ranges);
+        asked.member("app").nub(&["update", "lib@latest"]);
+        let loaded = asked.load("./packages/app");
+        assert_eq!(loaded, "registry 1.5.0,member", "{manager}");
+        if manager.starts_with("npm") {
+            continue;
+        }
+        let entries = |other| json!({ "lib": "^1.0.0", "private": "*", "other": other });
+        let root =
+            json!({ "workspaces": { "packages": ["packages/*"], "catalog": entries("^1.0.0") } });
+        let ranges = json!({ "lib": "catalog:", "private": "catalog:", "other": "catalog:" });
+        let project = project(manager, root, ranges);
+        project.nub(&["update", "--latest", "-r"]);
+        let root: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(
+            root["workspaces"]["catalog"],
+            entries("^2.0.0"),
+            "{manager}"
+        );
+        assert_eq!(
+            project.load("./packages/app"),
+            "member,member",
+            "{manager}, catalog"
+        );
+    }
+    let asked = registry.asked();
+    assert!(!asked.iter().any(|it| it.contains("private")), "{asked:?}");
+
+    // pnpm compares the two versions, and the registry's latest is newer.
+    let ranges = json!({ "lib": "~1.2.0", "private": "*" });
+    let project = project("pnpm@10.34.4", json!({}), ranges);
+    assert_eq!(project.load("./packages/app"), "member,member");
+    project.nub(&["update", "--latest", "-r"]);
+    assert_eq!(project.load("./packages/app"), "registry 1.5.0,member");
+}
+
 /// A plain range on the project at the root installs the published package, for the
 /// root itself too. Only `workspace:` links it.
 #[test]
