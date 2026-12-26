@@ -3,7 +3,7 @@ title: Plugins
 description: Extend the Nub CLI with your own subcommands, using the same executable-name convention as git and cargo plugins.
 ---
 
-Nub runs an unknown verb as a plugin. For `nub <verb>`, it finds an executable named `nub-<verb>` and runs it with the remaining arguments, the same convention as `git-foo` and `cargo-foo`.
+Nub runs an unknown verb as a plugin. For `nub <verb>`, it finds an executable named `nub-<verb>` and runs it with the remaining arguments. Git and Cargo do the same with `git-foo` and `cargo-foo`:
 
 ```bash
 nub changeset publish      # runs nub-changeset publish
@@ -12,7 +12,7 @@ nub release --tag beta     # runs nub-release --tag beta
 
 ## Installing a plugin
 
-A plugin is any package that installs a `nub-<verb>` bin. There is no manifest and no registration step.
+A plugin is any package that installs a `nub-<verb>` bin. There's no manifest and no registration step:
 
 ```bash
 nub add -D nub-changeset   # ships a nub-changeset bin
@@ -32,11 +32,11 @@ Nub never looks up the bare verb.
 
 A plugin never shadows a built-in command. Nub matches `run`, `install`, `add`, and every other built-in verb before it looks for a plugin.
 
-Script names also come first. A verb that names a script in the local `package.json`, or one of `dev`, `build`, `test`, `start`, and `lint`, gets a `nub run <verb>` hint instead of a plugin lookup. Name a plugin after something that is not a script, or run it through its bin.
+Script names also come first. Some verbs get a `nub run <verb>` hint instead of a plugin lookup: a script name in the local `package.json`, or one of `dev`, `build`, `test`, `start`, and `lint`. Name a plugin after something that isn't a script, or run it through its bin.
 
 ## Writing a plugin
 
-A plugin is an executable: a JavaScript bin or a native binary. Installed bins are not transpiled, so a plugin written in TypeScript publishes its compiled output.
+A plugin is an executable: a JavaScript bin or a native binary. Nub doesn't transpile installed bins. If you write a plugin in TypeScript, publish its compiled output:
 
 ```js title="nub-changeset"
 #!/usr/bin/env node
@@ -46,7 +46,7 @@ console.log(`releasing ${target}`);
 
 A JavaScript plugin runs under Nub's runtime augmentation, as a `nub run` script does. A native plugin runs directly. Nub exits with the plugin's exit code.
 
-To run a plugin without augmentation, put `--node` before the verb. After the verb, every argument goes to the plugin untouched.
+To run a plugin without augmentation, put `--node` before the verb. After the verb, every argument goes to the plugin untouched:
 
 ```bash
 nub --node changeset       # plain Node

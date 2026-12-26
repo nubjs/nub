@@ -13,9 +13,9 @@ nub run --filter @org/api dev   # one workspace package
 nub run                         # no name: list the scripts
 ```
 
-The runner takes pnpm's `run` flags with the same spelling and semantics. Package management stays with whatever the project already uses, whether that is pnpm, npm, Yarn, or Bun.
+The runner takes pnpm's `run` flags, with the same spelling and semantics. The project keeps its own package manager, whether that's pnpm, npm, Yarn, or Bun.
 
-Dispatch happens in Rust with no Node bootstrap, so the runner adds a few milliseconds before the script's first byte:
+The runner is written in Rust and doesn't run on Node. It adds a few milliseconds before the script's first byte:
 
 <Bench
   label="script dispatch · warm · 50 runs"
@@ -30,13 +30,13 @@ Dispatch happens in Rust with no Node bootstrap, so the runner adds a few millis
   source="https://github.com/nubjs/nub/tree/main/tests/bench/script-runner"
 />
 
-Scripts always run through `nub run`. A bare `nub build` does not fall through to a script; it fails with a hint to run `nub run build`. See [Running files](/docs/runtime) for what `nub <file>` does.
+Scripts always run through `nub run`. A bare `nub build` doesn't run a script. It fails with a hint to run `nub run build`. See [Running files](/docs/runtime) for what `nub <file>` does.
 
-On Unix, a script attached to the terminal gets the terminal's foreground process group, so interactive tools can read input and receive Ctrl-C directly. Nub restores the terminal when the script exits.
+Interactive scripts can read input and receive Ctrl-C directly.
 
 ## Argument forwarding
 
-Everything after the script name goes to the script, with no `--` separator needed. That includes `--`, which is forwarded as in `pnpm run` rather than stripped as in `npm run`:
+Everything after the script name goes to the script. No `--` separator is needed. If you pass one, the script receives it too, as in `pnpm run` (`npm run` strips it):
 
 ```bash
 nub run test --watch          # the test script receives --watch
@@ -71,7 +71,7 @@ nub run --ignore-scripts build  # build only
 
 ## Multiple scripts
 
-A `/regex/` in place of a script name runs every script whose name matches, as `pnpm run` does. Matching scripts run concurrently, up to `min(4, CPU count)` at a time, with each line prefixed by its script name.
+Put a `/regex/` in place of the script name to run every script whose name matches, as in `pnpm run`. Matching scripts run concurrently, up to `min(4, CPU count)` at a time. Each output line is labeled with its script name.
 
 ```bash
 # build:js, build:css, … concurrently
@@ -80,7 +80,7 @@ nub run "/^build:/"
 nub run --workspace-concurrency 1 "/^build:/"
 ```
 
-The selector must be a slash-delimited regular expression. A plain `build:*` is a literal script name, not a glob.
+The selector must be a regular expression between slashes. A plain `build:*` is a literal script name, not a glob.
 
 Equivalents for `npm-run-all` / `npm-run-all2`:
 
@@ -96,11 +96,11 @@ Read the [full docs](https://pnpm.io/cli/run#running-multiple-scripts) for pnpm'
 
 ## Workspaces
 
-Nub reads the workspace from the `"workspaces"` field in `package.json` (npm, Yarn, Bun) or from `pnpm-workspace.yaml` (pnpm). It walks up from the current directory to find the root, so these commands work anywhere inside the monorepo.
+Nub reads the workspace from the `"workspaces"` field in `package.json` (npm, Yarn, Bun) or from `pnpm-workspace.yaml` (pnpm). It walks up from the current directory to find the root, so these commands work anywhere in the monorepo.
 
 ### `-r, --recursive`
 
-Run the script in every workspace package. Packages run in topological order: a package's dependencies run before it does.
+Run the script in every workspace package. Packages run in topological order, each after its dependencies:
 
 ```bash
 nub run -r build              # every workspace package
@@ -122,7 +122,11 @@ nub run --filter '!@org/legacy' build  # exclude a package
 nub run --filter @org/api --filter @org/web build  # union of both
 ```
 
-A path selector is a glob over package directories, resolved from the current directory: `./packages/*` selects every package directly under `packages`, `./packages/**` every package at any depth below it, and `./packages` only a package whose directory is `packages` itself.
+A path selector is a glob over package directories, resolved from the current directory:
+
+- `./packages/*` selects every package directly under `packages`.
+- `./packages/**` selects every package at any depth below it.
+- `./packages` selects only a package whose directory is `packages` itself.
 
 The `...` forms walk the dependency graph:
 
@@ -133,7 +137,7 @@ nub run --filter "@org/web^..." build  # @org/web's dependencies only
 nub run --filter "...^@org/web" build  # @org/web's dependents only
 ```
 
-A `[ref]` selects packages changed since a git ref, the common CI pattern for testing only what moved:
+A `[ref]` selects packages changed since a git ref. Use it in CI to test only what moved:
 
 ```bash
 nub run --filter "[main]" test           # changed since main
@@ -148,7 +152,7 @@ Read the [full docs](https://pnpm.io/filtering) for the filter grammar on pnpm.i
 
 ### `-w, --workspace-root`
 
-The `-w` flag targets only the root package, wherever you run it from. It is pnpm's boolean root selector, not npm's member selector.
+Target only the root package, wherever you run the command from. This is pnpm's boolean `-w`, not npm's member selector.
 
 ```bash
 nub run -w lint                          # "lint" at the workspace root
@@ -171,7 +175,7 @@ Use `--parallel` for long-running dev servers and `--sequential` for scripts tha
 
 ### `--no-bail`
 
-A workspace run stops at the first package that fails. The `--no-bail` flag runs every package and reports failures at the end.
+A workspace run stops at the first package that fails. To run every package and report failures at the end, pass `--no-bail`:
 
 ```bash
 nub run -r --no-bail test
@@ -191,7 +195,7 @@ These flags control how a workspace run lays out each package's output.
 
 ### `--stream`, `--aggregate-output`
 
-On a terminal, Nub streams interleaved output and prefixes each line with the package directory and script name (`packages/api build: <line>`), as `pnpm -r` does. In CI or when output is piped, it buffers each package's output and flushes it when the package finishes.
+On a terminal, output streams interleaved, as in `pnpm -r`. Each line starts with the package directory and script name: `packages/api build: <line>`. In CI, or when output is piped, Nub holds each package's output until that package finishes. To force either one:
 
 ```bash
 nub run -r --stream build            # force interleaved live output
@@ -200,13 +204,13 @@ nub run -r --aggregate-output build  # force per-package buffering
 
 ### `--reporter`
 
-The `ndjson` reporter prints one JSON event per line, for CI. Nub has no `--report-summary`; use `--reporter ndjson` for machine-readable per-package results.
+The `ndjson` reporter prints one JSON event per line, for CI. Nub has no `--report-summary`, so use this reporter for machine-readable results per package:
 
 ```bash
 nub run -r --reporter ndjson build
 ```
 
-The `--reporter-hide-prefix` flag drops the per-line label, so a CI annotation matcher reads the script's own `error: file:line` output. Nub's own framing lines keep their label.
+The `--reporter-hide-prefix` flag drops the label from each output line, so a CI annotation matcher reads the script's own `error: file:line` output. Nub's own framing lines keep their label:
 
 ```bash
 nub run -r --stream --reporter-hide-prefix build
@@ -214,7 +218,7 @@ nub run -r --stream --reporter-hide-prefix build
 
 ### `--silent`
 
-The `--silent` flag (or `-s`) drops Nub's `$ <command>` preamble. The script's own output is unchanged.
+The `--silent` flag (or `-s`) drops Nub's `$ <command>` preamble. The script's own output is unchanged:
 
 ```bash
 nub run --silent build
@@ -222,14 +226,14 @@ nub run --silent build
 
 ### `--color`
 
-Prefixed output is piped, so most tools switch their own color off. With `--color`, scripts keep their colors:
+Prefixed output goes through a pipe, so most tools turn their color off. With `--color`, scripts keep their colors:
 
 ```bash
 nub run -r --parallel --color=always dev  # scripts keep their colors
 nub run -r --no-color build               # plain text from Nub and scripts
 ```
 
-Nub passes the choice to scripts as `FORCE_COLOR`: `1` for `--color=always` and `0` for `--no-color`, matching pnpm. Without the flag, the usual environment variables decide:
+Nub passes the choice to scripts as `FORCE_COLOR`, matching pnpm: `1` for `--color=always` and `0` for `--no-color`. Without the flag, the usual environment variables decide:
 
 ```bash
 NO_COLOR=1 nub run -r build      # off, whatever the terminal says
@@ -238,7 +242,7 @@ FORCE_COLOR=1 nub run -r build   # on, even when the output is piped
 
 ## Environment
 
-Scripts get the npm-compatible environment, so tools that read `npm_*` variables behave as they do under `npm run`. The `node_modules/.bin` chain is on `PATH`, so installed CLIs run by bare name.
+Scripts get an npm-compatible environment, so tools that read `npm_*` variables behave as they do under `npm run`. The `node_modules/.bin` chain is on `PATH`, so installed CLIs run by bare name:
 
 ```json title="package.json"
 {
@@ -272,13 +276,14 @@ Read the [full docs](https://docs.npmjs.com/cli/v11/using-npm/scripts#environmen
 
 ## The script shell
 
-Nub runs every script body through a POSIX `sh`, so one script behaves the same on macOS, Linux, and Windows. Operators such as `&&`, pipes, `$(…)`, `${PORT:-3000}`, and inline `NODE_ENV=production` assignments work everywhere.
+Nub runs every script through a POSIX `sh`, so one script behaves the same on macOS, Linux, and Windows. Operators such as `&&`, pipes, `$(…)`, `${PORT:-3000}`, and inline `NODE_ENV=production` assignments work on all three.
 
-On macOS and Linux the shell is the system `/bin/sh`. Windows has no POSIX shell, so Nub ships busybox next to its binary and uses it instead of `cmd.exe`. Dependency install scripts run through the same shell during `nub install`. Environment variables reach the script and every program it starts as Windows set them, so a path such as `$USERPROFILE` keeps its backslashes.
+- **macOS and Linux:** the system `sh`.
+- **Windows:** busybox, which Nub ships next to its binary, instead of `cmd.exe`. Environment variables reach the script, and every program it starts, unchanged. A path such as `$USERPROFILE` keeps its backslashes.
 
-The shell is POSIX `sh`, not bash. Bash-only syntax such as `[[ … ]]`, arrays, and `${VAR^^}` is not guaranteed. That is the same contract `npm` gives, whose `sh -c` is dash on Debian and Ubuntu.
+Dependency install scripts run through the same shell. Bash-only syntax such as `[[ … ]]`, arrays, and `${VAR^^}` isn't guaranteed to work. The same goes for npm, whose `sh -c` is dash on Debian and Ubuntu.
 
-To pin a different shell, set `script-shell` in `.npmrc`, or pass `--script-shell` for one run:
+To use a different shell, set `script-shell` in `.npmrc`, or pass `--script-shell` for one run:
 
 ```ini title=".npmrc"
 script-shell = /bin/bash
@@ -288,7 +293,7 @@ script-shell = /bin/bash
 nub run --script-shell /bin/bash build
 ```
 
-On Windows, you can set it to `cmd`. Scripts and install scripts then use its syntax:
+On Windows, you can set it to `cmd`. Scripts and install scripts then use `cmd` syntax:
 
 ```ini title=".npmrc"
 script-shell = cmd
@@ -302,14 +307,14 @@ Read the [full docs](https://pnpm.io/settings/other#scriptshell) for pnpm's `scr
 
 ## Dependency freshness
 
-Before a script runs, Nub checks `node_modules` against `package.json`. A missing dependency, or one installed outside its declared range, prints a warning and the script still runs:
+Before a script runs, Nub checks `node_modules` against `package.json`. If a dependency is missing, or installed outside its declared range, Nub prints a warning and runs the script anyway:
 
 ```
 nub: dependencies may be out of date (`chalk` is not installed).
 Run `nub install`.
 ```
 
-The check reads a tree from any installer, and it also runs before `nub <file>`, `nub exec`, and `nubx`.
+The check reads a tree from any installer. It also runs before `nub <file>`, `nub exec`, and `nubx`.
 
 Set the policy with `verify-deps-before-run` in `.npmrc`:
 
@@ -326,7 +331,7 @@ verify-deps-before-run = warn
 
 In a pnpm project, the same setting is `verifyDepsBeforeRun` in `pnpm-workspace.yaml`. On pnpm 11 and 12, it's read only from there and from pnpm's global `config.yaml`.
 
-The pnpm value `prompt` acts as `warn`. A project [`nub.jsonc`](/docs/config) sets the same policy under [`verifyDeps`](/docs/config#verifydeps), where `off` is spelled `false`:
+The pnpm value `prompt` acts as `warn`. A project [`nub.jsonc`](/docs/config) sets the same policy under [`verifyDeps`](/docs/config#verifydeps). There, `off` is spelled `false`:
 
 ```jsonc title="nub.jsonc"
 {
@@ -342,7 +347,7 @@ NUB_VERIFY_DEPS=off nub run build   # for this shell
 nub run --no-check build            # for one run; --no-install is an alias
 ```
 
-A tree Nub installed under a different Node major is reinstalled before the run, because native addons are built per Node major. The `off` policy disables this too.
+If Nub installed the tree under a different Node major, it reinstalls before the run, because native addons are built per Node major. The `off` policy disables this too:
 
 ```
 nub: dependencies were installed for Node 22, this run uses Node 26.
@@ -355,14 +360,14 @@ Read the [full docs](https://pnpm.io/settings/build#verifydepsbeforerun) for pnp
 
 ## Undeclared dependencies
 
-Nub warns about a phantom dependency: a package your source imports without declaring it, which resolves only because a transitive dependency was hoisted into `node_modules`. It works under a flat npm or Yarn install and breaks under an isolated one.
+Nub warns about a phantom dependency: a package your source imports without declaring it. The import resolves only because a transitive dependency was hoisted into `node_modules`. It works under a flat npm or Yarn install, and breaks under an isolated one.
 
 ```
 nub: src/index.ts imports `ansi-styles`, which isn't in package.json.
 Run `nub add ansi-styles` (WARN_PHANTOM_DEP).
 ```
 
-The warning never changes the exit code. Turn it off with `phantom-check` in `.npmrc`, or with `NUB_PHANTOM_CHECK=off` for one shell:
+The warning never changes the exit code. To turn it off, set `phantom-check` in `.npmrc`, or `NUB_PHANTOM_CHECK=off` for one shell:
 
 ```ini title=".npmrc"
 phantom-check = off
@@ -370,13 +375,13 @@ phantom-check = off
 
 ## `--node`
 
-During a `nub run`, `node` resolves to Nub, so a subprocess that spawns `node` gets Nub's augmentation too. That covers a `#!/usr/bin/env node` shebang and `child_process.spawn("node", …)`. The `--node` flag turns augmentation off for one invocation; see [the runtime overview](/docs/runtime#--node) for the full contract.
+During a `nub run`, `node` resolves to Nub. A subprocess that starts `node` gets Nub's augmentation too, whether through a `#!/usr/bin/env node` shebang or `child_process.spawn("node", …)`. To turn augmentation off for one run, pass `--node` (see [the runtime overview](/docs/runtime#--node)):
 
 ```bash
 nub run --node test
 ```
 
-Script lookup, workspace selection, `npm_*` variables, `node_modules/.bin` on `PATH`, and lifecycle hooks still apply. Use it when a script expects plain Node, or to rule Nub out when bisecting a bug.
+Script lookup, workspace selection, `npm_*` variables, `node_modules/.bin` on `PATH`, and lifecycle hooks still apply. Use the flag when a script expects plain Node, or to rule Nub out while you bisect a bug.
 
 ## Related
 

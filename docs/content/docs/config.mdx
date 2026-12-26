@@ -3,7 +3,7 @@ title: Config reference
 description: The project file that configures Nub's runtime, dependency installs, and temporary package runs.
 ---
 
-Put `nub.jsonc` at the project root, or the workspace root in a monorepo. Every project field it takes, with its full value set:
+Put `nub.jsonc` at the project root, or the workspace root in a monorepo. These are the project fields, with every value they take, except `nodeExecutable` (covered below):
 
 ```jsonc title="nub.jsonc" full
 {
@@ -44,7 +44,7 @@ Put `nub.jsonc` at the project root, or the workspace root in a monorepo. Every 
 }
 ```
 
-Nub reads the nearest file, walking up from the working directory. The file is JSON with comments and trailing commas, and an unknown key or invalid value stops the command with an error. Edit it by hand or with [`nub config`](#nub-config).
+Nub reads the nearest file, walking up from the working directory. The format is JSON with comments and trailing commas. An unknown key or invalid value stops the command with an error. Edit the file by hand or with [`nub config`](#nub-config).
 
 ## Precedence
 
@@ -56,9 +56,9 @@ Every setting resolves through the same chain, most specific first:
 - **Global `nub.jsonc`** — personal defaults for every project
 - **Built-in default**
 
-The global file lives at `~/.config/nub/nub.jsonc`, or under `$XDG_CONFIG_HOME` when that is set; `nub config path` prints it. It takes the same fields as the project file, plus the global-only [`dlx`](#dlx) block.
+The global file lives at `~/.config/nub/nub.jsonc`, or under `$XDG_CONFIG_HOME` if that's set. To print the path, run `nub config path`. The file takes the same fields as the project one, plus the global-only [`dlx`](#dlx) block.
 
-Because the global file applies to every project on your machine, Nub reads it leniently. An unrecognized section is ignored, and a bad value skips the whole file instead of failing the command.
+The global file applies to every project on your machine, so Nub reads it leniently. It ignores an unrecognized section. A bad value skips the whole file instead of failing the command.
 
 ## Relative paths
 
@@ -80,7 +80,7 @@ A path relative to each project's own directory belongs in the project file.
 
 ## JSON Schema
 
-Nub publishes a JSON Schema for `nub.jsonc`, both project and global. Point the `$schema` key at it for editor completion and validation; Nub itself ignores the key.
+Nub publishes a JSON Schema for `nub.jsonc`, both project and global. Point the `$schema` key at it for editor completion and validation. Nub itself ignores the key:
 
 ```jsonc title="nub.jsonc"
 {
@@ -102,7 +102,7 @@ The top-level fields configure file runs, package scripts, and watch mode.
 
 ### `preload`
 
-Load one or more modules before the entry file. An entry is a path or a bare package specifier, resolved the way an import in your project would be.
+Load one or more modules before the entry file. An entry is a path or a bare package specifier. A bare specifier resolves like an import in your project.
 
 Packages your tsconfig lists under [`contentMappers`](/docs/runtime/loaders#content-mappers) load without an entry here. An entry here loads after them and takes precedence.
 
@@ -116,11 +116,11 @@ Packages your tsconfig lists under [`contentMappers`](/docs/runtime/loaders#cont
 }
 ```
 
-A bare specifier resolves through the package's `exports` map, so [`conditions`](#conditions) steer which file it loads.
+A bare specifier resolves through the package's `exports` map, so [`conditions`](#conditions) decide which file it loads.
 
 ### `nodeOptions`
 
-Pass Node options to runtime commands.
+Pass Node options to runtime commands:
 
 ```jsonc title="nub.jsonc"
 {
@@ -132,7 +132,7 @@ Pass Node options to runtime commands.
 }
 ```
 
-The config command addresses this field as `runtime.nodeOptions`. The bare `nodeOptions` key is pnpm's `.npmrc` setting of the same name.
+The bare `nodeOptions` key is pnpm's `.npmrc` setting of the same name. The config command calls this field `runtime.nodeOptions`:
 
 ```bash
 nub config set runtime.nodeOptions '["--enable-source-maps"]'
@@ -140,7 +140,7 @@ nub config set runtime.nodeOptions '["--enable-source-maps"]'
 
 ### `v8Flags`
 
-Pass V8 flags to every Node process Nub starts, including the ones your package scripts launch as `node`.
+Pass V8 flags to every Node process Nub starts, including the ones your package scripts launch as `node`:
 
 ```jsonc title="nub.jsonc"
 {
@@ -152,11 +152,11 @@ Pass V8 flags to every Node process Nub starts, including the ones your package 
 }
 ```
 
-These flags reach Node on its command line, so the whole V8 set is available, including flags `NODE_OPTIONS` rejects such as `--stack-size` and `--no-opt`. Use [`nodeOptions`](#nodeoptions) for Node's own options.
+These flags go on Node's command line, so every V8 flag works, including those `NODE_OPTIONS` rejects, such as `--stack-size` and `--no-opt`. For Node's own options, use [`nodeOptions`](#nodeoptions).
 
 ### `nodeCompat`
 
-Use plain Node behavior while keeping Nub's Node version selection. This is the project-wide form of the `--node` flag.
+Use plain Node behavior, on the Node version Nub selects. This is the project-wide form of the `--node` flag:
 
 ```jsonc title="nub.jsonc"
 {
@@ -169,7 +169,7 @@ Nub then loads none of its runtime hooks, environment files, preloads, custom lo
 
 ### `nodeExecutable`
 
-Name the Node binary to run, instead of letting Nub resolve a version. The `$(...)` form runs a command that prints the path:
+Name the Node binary to run, instead of letting Nub pick a version. The `$(...)` form runs a command that prints the path:
 
 ```jsonc title="nub.jsonc"
 {
@@ -178,7 +178,11 @@ Name the Node binary to run, instead of letting Nub resolve a version. The `$(..
 }
 ```
 
-The command runs through the platform shell (`sh -c`, or `cmd /C` on Windows) in your working directory, so a directory-aware tool such as mise, asdf, fnm, or Volta resolves the version for that directory. Nub reads the first line of output. A non-zero exit stops the run with that tool's error. To skip the project's pins and take the first Node on `PATH`, use `"$(which node)"`, or `"$(where node)"` on Windows.
+How the command form works:
+
+- The command runs in your working directory, through the platform shell (`sh -c`, or `cmd /C` on Windows). A directory-aware tool such as mise, asdf, fnm, or Volta picks the version for that directory.
+- Nub reads the first line of output. If the command exits non-zero, the run stops with that tool's error.
+- To skip the project's pins and take the first Node on `PATH`, use `"$(which node)"`, or `"$(where node)"` on Windows.
 
 A path works too:
 
@@ -195,13 +199,13 @@ A path works too:
 }
 ```
 
-An absolute path exists only on your machine, so it usually belongs in the global file. A relative path suits a binary checked into the repository. On Windows the `.exe` extension is optional.
+An absolute path exists only on your machine, so it usually belongs in the global file. Use a relative path for a binary checked into the repository. On Windows, the `.exe` extension is optional.
 
-Either form bypasses the [pin sources](/docs/node#pin-sources), Nub's cache, and any download. The binary's version is still detected, so the [floor and tier selection](/docs/runtime#supported-versions-and-tiers) still apply, and Nub warns when that version contradicts a pin the project declares. The `NODE_EXECUTABLE` environment variable is the per-shell form of this field and outranks it.
+Either form skips the [pin sources](/docs/node#pin-sources), Nub's cache, and any download. Nub still detects the binary's version, so the [floor and tier selection](/docs/runtime#supported-versions-and-tiers) apply. Nub warns if that version contradicts a pin the project declares. The `NODE_EXECUTABLE` environment variable is the per-shell form of this field, and outranks it.
 
 ### `prefix`
 
-Put a command in front of everything Nub runs for the project.
+Put a command in front of everything Nub runs for the project:
 
 ```jsonc title="nub.jsonc"
 {
@@ -219,11 +223,11 @@ nub run build        # dotenvx run -- sh -c "<the build script>"
 nub watch server.ts  # dotenvx run -- node --watch server.ts
 ```
 
-- A script is wrapped as a whole, so a script that starts no Node process still runs behind the prefix.
-- A nested `nub run` inside a script does not wrap the same project again.
-- The `nubx` and [`nub dlx`](/docs/nubx#nub-dlx) commands, which run someone else's CLI, take no prefix; neither does compatibility mode (`--node`).
+- A script is wrapped as a whole, so the prefix runs even when the script starts no Node process.
+- A nested `nub run` inside a script doesn't wrap the same project again.
+- The `nubx` and [`nub dlx`](/docs/nubx#nub-dlx) commands run someone else's CLI, so they take no prefix. Neither does compatibility mode (`--node`).
 
-The program resolves from the project's `node_modules/.bin`, then `PATH`, so a wrapper installed as a devDependency needs no global install. A path works too, absolute or relative to the file. Use the array form for a Windows path, because the string form treats a backslash as an escape.
+Nub looks for the program in the project's `node_modules/.bin`, then on `PATH`, so a wrapper installed as a devDependency needs no global install. The string form treats a backslash as an escape, so give a Windows path in the array form. A path can be absolute, or relative to the file:
 
 ```jsonc title="nub.jsonc"
 {
@@ -232,11 +236,11 @@ The program resolves from the project's `node_modules/.bin`, then `PATH`, so a w
 }
 ```
 
-Nub still loads [environment files](/docs/runtime/env) for the Node process, and on a file run the wrapper sees them too. A wrapper that manages the environment itself pairs the prefix with `"envFile": false`.
+Nub still loads [environment files](/docs/runtime/env) for the Node process. On a file run, the wrapper sees them too. If the wrapper manages the environment itself, set `"envFile": false` as well.
 
 ### `envFile`
 
-Choose which environment files Nub loads.
+Choose which environment files Nub loads:
 
 | Value | Effect |
 | --- | --- |
@@ -245,7 +249,7 @@ Choose which environment files Nub loads.
 | `[".env", ".env.local"]` | Exactly these files, in order; later values win |
 | `"varlock"` | Hand the environment to Varlock |
 
-A path always goes in an array, even a single one. Paths expand `${VAR}` and `$VAR` from the environment, and resolve as described under [relative paths](#relative-paths).
+Paths always go in an array, even a single one. They expand `${VAR}` and `$VAR` from the environment, and resolve as described under [relative paths](#relative-paths):
 
 ```jsonc title="nub.jsonc"
 {
@@ -258,11 +262,11 @@ A path always goes in an array, even a single one. Paths expand `${VAR}` and `$V
 APP_ENV=staging nub app.ts   # reads .env and .env.staging
 ```
 
-A `.env.schema` file selects Varlock only when nothing else decides. Any explicit `envFile` value outranks it, at every scope including your global config, and so do the `--env-file` and `--no-env-file` flags. A project keeps Varlock under a global `"envFile": false` by setting `"envFile": "varlock"`.
+A `.env.schema` file selects Varlock only when nothing else decides. Any explicit `envFile` value outranks it, at every scope, your global config included. So do the `--env-file` and `--no-env-file` flags. If your global config has `"envFile": false`, set `"envFile": "varlock"` in a project to keep Varlock there.
 
 ### `loader`
 
-Map an extension onto one of Nub's loaders.
+Map an extension onto one of Nub's loaders:
 
 ```jsonc title="nub.jsonc"
 {
@@ -288,11 +292,11 @@ tsx
 jsx
 ```
 
-Nub already imports `.txt`, `.jsonc`, `.json5`, `.toml`, `.yaml`, and `.yml`, along with the TypeScript and JSX extensions. An entry can also override one of those: `".ts": "text"` imports TypeScript sources as strings, and `".ts": "tsx"` turns JSX on for them.
+Nub already imports `.txt`, `.jsonc`, `.json5`, `.toml`, `.yaml`, and `.yml`, along with the TypeScript and JSX extensions. An entry can also override one of those. For example, `".ts": "text"` imports TypeScript sources as strings, and `".ts": "tsx"` turns JSX on for them.
 
 ### `verifyDeps`
 
-Check whether installed dependencies may be stale before a run.
+Before a run, check whether installed dependencies may be stale:
 
 ```jsonc title="nub.jsonc"
 {
@@ -310,7 +314,7 @@ Check whether installed dependencies may be stale before a run.
 
 ### `tsconfig`
 
-Choose the TypeScript config Nub's runtime reads. Nub uses it for [path mapping](https://www.typescriptlang.org/tsconfig/#paths), [custom conditions](#conditions), and JSX and decorator settings, not for type checking.
+Choose the TypeScript config Nub's runtime reads. Nub uses it for [path mapping](https://www.typescriptlang.org/tsconfig/#paths), [custom conditions](#conditions), and JSX and decorator settings, not for type checking:
 
 ```jsonc title="nub.jsonc"
 {
@@ -330,11 +334,11 @@ Choose the TypeScript config Nub's runtime reads. Nub uses it for [path mapping]
 }
 ```
 
-The JSX and decorator fields below override their `compilerOptions` counterparts. In a TypeScript project, prefer setting them in the tsconfig.
+The JSX and decorator fields below override their `compilerOptions` counterparts. In a TypeScript project, prefer the tsconfig.
 
 ### `conditions`
 
-Add package export conditions. Nub passes each to Node as `--conditions`, alongside Node's built-in ones, and your names are matched before `default`.
+Add package export conditions. Nub passes each to Node as `--conditions`, alongside Node's built-in ones. Your names match before `default`:
 
 ```jsonc title="nub.jsonc"
 {
@@ -357,7 +361,7 @@ Add package export conditions. Nub passes each to Node as `--conditions`, alongs
 }
 ```
 
-Nub also applies the [`customConditions`](https://www.typescriptlang.org/tsconfig/#customConditions) in your TypeScript config, including one inherited through `extends`. The file the type checker followed is then the file that runs.
+Nub also applies the [`customConditions`](https://www.typescriptlang.org/tsconfig/#customConditions) in your TypeScript config, including one inherited through `extends`. The file the type checker followed is then the file that runs:
 
 ```jsonc title="tsconfig.json"
 {
@@ -370,7 +374,7 @@ Nub also applies the [`customConditions`](https://www.typescriptlang.org/tsconfi
 
 ### `jsx`
 
-Configure JSX without a TypeScript config. The modes are `react`, `react-jsx`, and `react-jsxdev`.
+Configure JSX without a TypeScript config. The modes are `react`, `react-jsx`, and `react-jsxdev`:
 
 ```jsonc title="nub.jsonc"
 {
@@ -393,7 +397,7 @@ The classic runtime takes `jsxFactory` as its element function and `jsxFragmentF
 
 ### `decorators`
 
-Enable TypeScript's legacy decorator transform, the equivalent of `experimentalDecorators`.
+Turn on TypeScript's legacy decorator transform, the equivalent of `experimentalDecorators`:
 
 ```jsonc title="nub.jsonc"
 {
@@ -404,7 +408,7 @@ Enable TypeScript's legacy decorator transform, the equivalent of `experimentalD
 
 ### `emitDecoratorMetadata`
 
-Emit the design-type metadata that decorator-based dependency injection and ORM libraries read. It takes effect with legacy decorators enabled.
+Emit the design-type metadata that decorator-based dependency injection and ORM libraries read. It takes effect with legacy decorators on:
 
 ```jsonc title="nub.jsonc"
 {
@@ -416,14 +420,14 @@ Emit the design-type metadata that decorator-based dependency injection and ORM 
 
 ## `install`
 
-The install block takes four fields. In a project, the layout fields apply everywhere; the release-age fields apply only when Nub is the project's package manager.
+The install block takes four fields. In a project, the layout fields apply everywhere. The release-age fields apply only when Nub is the project's package manager.
 
 | Behavior | Fields | Applies to |
 | --- | --- | --- |
 | `node_modules` layout | `linker`, `publicHoist` | Every project, including npm, pnpm, Yarn, and Bun incumbents |
 | Version cooling window | `minimumReleaseAge`, `minimumReleaseAgeExclude` | Nub-identity projects |
 
-Under another incumbent, Nub names each release-age field it skipped:
+Under another package manager, Nub names each release-age field it skipped:
 
 ```text
 nub: `install.minimumReleaseAge` ignored — it is nub-native install config,
@@ -431,11 +435,11 @@ and this project resolves as pnpm. Run `nub pm use nub` to make nub the
 project's package manager.
 ```
 
-Global installs (`nub add -g`) read all four fields from the global file alone. For `nubx` and `nub dlx`, layout comes from the global file and release age follows the current project, falling back to the global file when unset.
+Global installs (`nub add -g`) read all four fields from the global file alone. For `nubx` and `nub dlx`, layout comes from the global file. Their release age follows the current project, and falls back to the global file when unset.
 
 ### `install.linker`
 
-Pick the dependency layout. A string names a strategy with its defaults.
+Pick the dependency layout. A string names a strategy with its defaults:
 
 ```jsonc title="nub.jsonc"
 {
@@ -456,7 +460,7 @@ Pick the dependency layout. A string names a strategy with its defaults.
 Read the [full docs](https://pnpm.io/settings/node-modules#nodelinker) on pnpm.io.
 </Callout>
 
-In the object form, two strategies take an extra key: `eject` under `global-virtual-store`, and `hoist` under `isolated`. A key under the wrong strategy is an error that names the strategy it belongs to.
+A key under the wrong strategy is an error. In the object form, two strategies take an extra key: `eject` under `global-virtual-store`, and `hoist` under `isolated`:
 
 ```jsonc title="nub.jsonc"
 {
@@ -470,9 +474,9 @@ In the object form, two strategies take an extra key: `eject` under `global-virt
 }
 ```
 
-Ejected packages are written into the project as real directories instead of linked from the shared store. Use it for a package that resolves paths relative to its own location on disk, as native builds and self-extracting binaries do. The list adds to the packages Nub already ejects, so `"eject": []` leaves the built-in list in force.
+Nub writes ejected packages into the project as real directories, instead of linking them from the shared store. Eject a package that resolves paths relative to its own location on disk, as native builds and self-extracting binaries do. Your list adds to the packages Nub already ejects, so `"eject": []` leaves the built-in list in force.
 
-Under `isolated`, `hoist` fills the hidden fallback tree that dependencies reach when they import something they never declared. It takes `true` (everything, pnpm's default), `false` (an undeclared import fails), or a list of patterns.
+Under `isolated`, `hoist` fills the hidden fallback tree that dependencies reach when they import something they never declared. It takes `true` (everything, pnpm's default), `false` (an undeclared import fails), or a list of patterns:
 
 ```jsonc title="nub.jsonc"
 {
@@ -486,11 +490,9 @@ Under `isolated`, `hoist` fills the hidden fallback tree that dependencies reach
 }
 ```
 
-The `"pnp"` strategy is reserved, and an install that names it is rejected with `ERR_NUB_CONFIG_UNSUPPORTED`.
-
 ### `install.publicHoist`
 
-Put packages in the project's top-level `node_modules` without declaring them. Use it for tools that resolve from the project root, such as TypeScript finding `@types/*` or a linter loading its plugins.
+Put packages in the project's top-level `node_modules` without declaring them. Use it for tools that resolve from the project root, such as TypeScript finding `@types/*` or a linter loading its plugins:
 
 ```jsonc title="nub.jsonc"
 {
@@ -509,7 +511,7 @@ A single `"*"` lifts everything, like pnpm's `shamefully-hoist`. Every package c
 
 ### `install.minimumReleaseAge`
 
-Reject versions published too recently. Nub enforces a 24-hour [cooling window](/docs/install#cooling-window) by default, so this field changes its length; `"0s"` turns it off.
+Reject versions published too recently. Nub enforces a 24-hour [cooling window](/docs/install#cooling-window) by default. This field changes its length, and `"0s"` turns it off:
 
 ```jsonc title="nub.jsonc"
 {
@@ -553,9 +555,9 @@ Exclude packages that must update immediately with `minimumReleaseAgeExclude`:
 
 ## `dlx`
 
-The dlx block configures temporary package runs through `nubx`, `nub dlx`, and `nub x`. It is read from the global file only, and a project `nub.jsonc` carrying a `dlx` block stops the command.
+The dlx block configures temporary package runs through `nubx`, `nub dlx`, and `nub x`. Nub reads it from the global file only. A `dlx` block in a project `nub.jsonc` stops the command.
 
-The `consent` field governs an implicit `nubx` registry fetch. An explicit `nub dlx` run supplies its own consent and is unaffected.
+An explicit `nub dlx` is its own consent, so the `consent` field doesn't affect it. The field governs an implicit `nubx` registry fetch:
 
 ```jsonc title="~/.config/nub/nub.jsonc"
 {
@@ -568,7 +570,7 @@ The `consent` field governs an implicit `nubx` registry fetch. An explicit `nub 
 
 ## `nub config`
 
-The `nub config` commands create the file and read or write single fields.
+The `nub config` commands create the file and read or write single fields:
 
 ```bash
 nub config init                               # commented project file
@@ -580,7 +582,7 @@ nub config path                               # the global file's location
 
 ### Creating the file
 
-The `init` command writes a project file with every field commented out except `$schema`. Run from anywhere in a workspace, it writes the file at the workspace root, which every member reads. It refuses to replace an existing file.
+The `init` command writes a project file with every field commented out except `$schema`. From anywhere in a workspace, it writes the file at the workspace root, which every member reads. It refuses to replace an existing file. For the global file, add `--global`:
 
 ```bash
 nub config init --global   # the global file, including dlx.consent
@@ -589,7 +591,7 @@ nub global config init     # equivalent prefix form
 
 ### Writing a field
 
-Writes go to the project file, and `--global` sends them to the global one. Fields under [`dlx`](#dlx) always go to the global file.
+Writes go to the project file. With `--global`, they go to the global one. Fields under [`dlx`](#dlx) always go to the global file:
 
 ```bash
 nub config set --global envFile false       # personal default, everywhere
@@ -597,7 +599,7 @@ nub global config set envFile false         # equivalent prefix form
 nub config set dlx.consent never            # global; selector redundant
 ```
 
-Each field is written whole. Pass an array or object as one shell-quoted JSON argument; a scalar needs no JSON quoting.
+Each field is written whole. A scalar needs no JSON quoting. Pass an array or object as one shell-quoted JSON argument:
 
 ```bash
 nub config set preload '["./setup.ts","tsx/esm"]'
@@ -606,7 +608,7 @@ nub config set install.linker \
   '{"strategy":"isolated","hoist":["@types/*"]}'
 ```
 
-A value is checked against the same rules that read the file, so a rejected write leaves the file untouched. An accepted write keeps comments, blank lines, and key order.
+An accepted write keeps comments, blank lines, and key order. Nub checks a value against the same rules that read the file, so a rejected write leaves the file untouched:
 
 ```text
 $ nub config set install.minimumReleaseAge 3
@@ -616,7 +618,7 @@ expected an integer followed by a unit s|m|h|d|w (e.g. "3d")
 
 ### Reading a field
 
-Reads take the project file first and fall back to the global one. Structured values print as compact JSON that `set` accepts back, scalar strings print unquoted, and an unset field prints `undefined`.
+Reads take the project file, or the global one if the field is unset there. Structured values print as compact JSON that `set` accepts back. Scalar strings print unquoted, and an unset field prints `undefined`.
 
 ```bash
 nub config get --local nodeCompat   # project file only
@@ -625,7 +627,7 @@ nub config get preload --json       # the exact stored value
 
 ### Keys outside `nub.jsonc`
 
-A key that is not a field of `nub.jsonc` reads and writes `.npmrc`, where npm, Yarn, and pnpm see it too. Under a pnpm 11 project, the settings pnpm moved out of `.npmrc` go to `pnpm-workspace.yaml` instead. Registry and auth keys stay in `.npmrc` on every project.
+A key that isn't a field of `nub.jsonc` reads and writes `.npmrc`, where npm, Yarn, and pnpm see it too. In a project on pnpm 11 or later, the settings pnpm moved out of `.npmrc` go to `pnpm-workspace.yaml` instead. Registry, auth, and layout keys stay in `.npmrc` in every project.
 
 Nub refuses a key that nothing would read back, and names what works instead:
 
@@ -636,9 +638,7 @@ Error: nub config set updateNotifier: `updateNotifier` is not a nub setting
   `nub upgrade` when you want a new version.
 ```
 
-Refused keys are absent from `nub config list --all` too.
-
-A `nub.jsonc` field outranks the `.npmrc` spelling of the same setting. When the project sets one, writing the other spelling is refused:
+A `nub.jsonc` field outranks the `.npmrc` spelling of the same setting. If the field is set, Nub refuses to write the other spelling:
 
 ```text
 $ nub config set nodeLinker isolated
