@@ -4078,6 +4078,168 @@ fn an_offline_install_finds_the_host_binding_of_an_old_yarn_lockfile() {
     assert_eq!(locked, lock, "an install must not change yarn.lock");
 }
 
+/// npm 5 and 6 recorded no platform, no `engines`, and no peers in their lockfile. npm 7 and
+/// later ask the registry for them, and so does an install: it takes only the host's binding,
+/// leaves out what this Node is too old for, and links the peer. The lockfile that an `add` or
+/// an `update` writes then has them, and each package stays where it was.
+#[test]
+fn a_lockfile_of_npm_6_installs_only_what_fits_the_host() {
+    let mut packages = tool_and_bindings();
+    packages.extend([
+        Package {
+            spec: "plugin@1.0.0",
+            peers: &["host@^1.0.0"],
+            optional: &["extra@1.0.0", "future@1.0.0"],
+            source: "module.exports = 'plugin of ' + require('host');",
+            ..Default::default()
+        },
+        Package {
+            spec: "host@1.0.0",
+            source: "module.exports = 'host';",
+            ..Default::default()
+        },
+        Package {
+            spec: "future@1.0.0",
+            engine: ">=99",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            optional: &["other@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            os: &["aix"],
+            ..Default::default()
+        },
+        Package {
+            spec: "added@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "host@1.1.0",
+            source: "module.exports = 'host';",
+            ..Default::default()
+        },
+    ]);
+    let registry = Registry::start(&packages);
+    let is_new = |it: &&Package| ["added@1.0.0", "host@1.1.0"].contains(&it.spec);
+    let locked = packages.iter().filter(|it| !is_new(it));
+    let entries = locked.map(|package| {
+        let (name, version) = split(package.spec);
+        let mut entry = json!({
+            "version": version,
+            "resolved": format!("{}{}", registry.url, archive_path(name, version)),
+            "integrity": registry.integrity[package.spec],
+        });
+        if !package.optional.is_empty() {
+            entry["requires"] = ranges(package.optional).into();
+        }
+        if !["host", "plugin", "tool"].contains(&name) {
+            entry["optional"] = true.into();
+        }
+        (name.to_string(), entry)
+    });
+    let mut entries: Map<String, Value> = entries.collect();
+    // A fresh tree would have this one at the top.
+    let nested = entries.shift_remove("extra").unwrap();
+    entries["plugin"]["dependencies"] = json!({ "extra": nested });
+    let lock = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 1, "requires": true,
+        "dependencies": entries,
+    });
+    let lock = lock.to_string();
+    let dependencies = json!({ "host": "1.0.0", "plugin": "1.0.0", "tool": "1.0.0" });
+
+    // `--no-optional` first, because the two installs share a store.
+    for (args, expected) in [
+        (&["install", "--no-optional"][..], vec![]),
+        (&["install"], vec![host_binding()]),
+        (&["install", "--frozen-lockfile"], vec![host_binding()]),
+    ] {
+        let project = registry.project();
+        project.depend_on("npm@10.9.4", dependencies.clone());
+        project.write("package-lock.json", &lock);
+        project.nub_outside_ci(args);
+        let check = |after: &str| {
+            assert_eq!(installed_bindings(&project), expected, "{args:?}{after}");
+            assert_eq!(downloaded_bindings(&registry), expected, "{args:?}{after}");
+            for unfit in ["future@1.0.0", "other@1.0.0"] {
+                assert!(!project.entry(unfit).exists(), "{args:?}{after}: {unfit}");
+            }
+            assert_eq!(project.load("plugin"), "plugin of host", "{args:?}{after}");
+        };
+        check("");
+        assert_eq!(project.read("package-lock.json"), lock, "{args:?}");
+
+        let modules = project.dir.join("node_modules");
+        std::fs::remove_dir_all(&modules).unwrap();
+        project.nub_outside_ci(&[args, &["--offline"]].concat());
+        check(", offline");
+
+        std::fs::remove_dir_all(&modules).unwrap();
+        let npmrc = project.read(".npmrc");
+        project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+        project.nub(args);
+        let scope = std::fs::read_dir(modules.join("@tool"));
+        assert_eq!(scope.map_or(0, Iterator::count), expected.len(), "{args:?}");
+        for unfit in ["future", "other"] {
+            assert!(!modules.join(unfit).exists(), "{args:?}: {unfit}");
+        }
+    }
+
+    // The command that is offline has the metadata of `added`. For the others there is only
+    // what the installs above have put in the store, which is nothing of an unfit one.
+    let other = registry.project();
+    for cached in ["packuments-v1", "packuments-full-v1"] {
+        std::fs::remove_dir_all(other.home.join(".cache/nub/pm").join(cached)).ok();
+    }
+    other.depend_on("npm@10.9.4", json!({}));
+    other.nub_outside_ci(&["add", "added@1.0.0"]);
+    for args in [
+        &["add", "added@1.0.0", "--offline"][..],
+        &["add", "added@1.0.0"],
+        &["add", "added@1.0.0", "--lockfile-only"],
+        &["update", "host"],
+    ] {
+        let project = registry.project();
+        let ranges = json!({ "host": "^1.0.0", "plugin": "1.0.0", "tool": "1.0.0" });
+        project.depend_on("npm@10.9.4", ranges);
+        project.write("package-lock.json", &lock);
+        project.nub_outside_ci(args);
+        let written: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+        assert_eq!(written["lockfileVersion"], 3, "{args:?}");
+        let entry = |at: &str| &written["packages"][format!("node_modules/{at}")];
+        let is_offline = args.contains(&"--offline");
+        for package in packages.iter().filter(|it| !is_new(it)) {
+            let entry = match split(package.spec).0 {
+                "extra" => entry("plugin/node_modules/extra"),
+                name => entry(name),
+            };
+            assert!(entry.is_object(), "{args:?}, {}: {written}", package.spec);
+            let is_known = !is_offline || package.spec == host_binding();
+            let has_os = !package.os.is_empty() && is_known;
+            assert_eq!(entry["os"].is_array(), has_os, "{args:?}: {entry}");
+        }
+        assert_eq!(entry("plugin")["peerDependencies"]["host"], "^1.0.0");
+        let engines = &entry("future")["engines"];
+        assert_eq!(
+            engines["node"] == ">=99",
+            !is_offline,
+            "{args:?}: {engines}"
+        );
+        let extra = entry("plugin/node_modules/extra");
+        assert_eq!(extra["optionalDependencies"]["other"], "1.0.0");
+        let host = if args[0] == "update" {
+            "1.1.0"
+        } else {
+            "1.0.0"
+        };
+        assert_eq!(entry("host")["version"], host, "{args:?}");
+    }
+}
+
 /// Rewrites every cached packument version of `name` under `dir` to claim
 /// `os: ["aix"]`, and returns how many versions that changed.
 fn retarget_cached_os(dir: &Path, name: &str) -> usize {

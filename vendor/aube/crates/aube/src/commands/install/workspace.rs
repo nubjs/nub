@@ -591,7 +591,7 @@ pub(crate) fn parse_installed_graph(
     let root = unshared_root.as_deref().unwrap_or(project_dir);
     let ws_config = aube_manifest::WorkspaceConfig::load(root).unwrap_or_default();
     crate::commands::with_settings_ctx(root, |ctx| {
-        if !kind.records_package_metadata()
+        if !graph.records_package_metadata(kind)
             && let Ok(store) = crate::commands::open_store_for_maintenance(root)
         {
             super::resolve::fill_package_metadata_from_disk(&mut graph, &store, root);

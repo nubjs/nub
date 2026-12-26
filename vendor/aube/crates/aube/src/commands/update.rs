@@ -221,7 +221,7 @@ async fn run_inner(
         Some(ws) if ws != cwd && resolve_shared_workspace_lockfile(&ws) => ws,
         _ => cwd.clone(),
     };
-    let update = Update::at(root, &args, depth)?;
+    let update = Update::at(root, &args, depth).await?;
     match update.plan(&cwd, manifest, recursive).await? {
         Planned::Update(project) => update.apply(vec![*project]).await?,
         Planned::Nothing => return Ok(None),
@@ -334,7 +334,7 @@ impl ProjectUpdate {
 }
 
 impl<'a> Update<'a> {
-    fn at(root: PathBuf, args: &'a UpdateArgs, depth: usize) -> miette::Result<Self> {
+    async fn at(root: PathBuf, args: &'a UpdateArgs, depth: usize) -> miette::Result<Self> {
         let manifest = super::load_manifest_or_default(&root)?;
         let (workspace, _) = aube_manifest::workspace::load_both(&root).unwrap_or_default();
         let lockfile_kind = super::lockfile_kind_for_write(&root)?;
@@ -347,7 +347,9 @@ impl<'a> Update<'a> {
                 ) {
                     drop_deleted_members(&mut graph, &root);
                 }
-                Some(graph)
+                let client = super::make_client(&root);
+                let completed = install::with_later_npm_fields(Some(&graph), &client, &root);
+                Some(completed.await?.unwrap_or(graph))
             }
             // Written again without them, it would drop the other projects.
             Err(e)
@@ -2426,7 +2428,7 @@ async fn run_filtered(
 
         super::retarget_cwd(&root)?;
         let lock = super::take_install_project_lock(&root)?;
-        let update = Update::at(root, &args, depth)?;
+        let update = Update::at(root, &args, depth).await?;
         let mut projects = Vec::new();
         for pkg in matched {
             match update

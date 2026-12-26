@@ -139,21 +139,6 @@ impl LockfileKind {
         }
     }
 
-    /// Whether the format records each package's own manifest fields: its
-    /// `peerDependencies` and its `os`/`cpu`. Without them they have to come
-    /// from the packages themselves.
-    pub fn records_package_metadata(self) -> bool {
-        match self {
-            LockfileKind::Yarn => false,
-            LockfileKind::Aube
-            | LockfileKind::Pnpm
-            | LockfileKind::Npm
-            | LockfileKind::NpmShrinkwrap
-            | LockfileKind::YarnBerry
-            | LockfileKind::Bun => true,
-        }
-    }
-
     /// Whether an optional dependency is left out when the running Node doesn't
     /// meet its `engines.node`. npm and pnpm do it; Bun and Yarn 2 and later
     /// install the package. Yarn 1 leaves it out too, unless `.yarnrc` sets

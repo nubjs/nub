@@ -3,6 +3,8 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
+pub use driver::set_manifest_fields;
+
 use crate::asked::Overrides;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::manifest_rewrite::rewrite_projects;

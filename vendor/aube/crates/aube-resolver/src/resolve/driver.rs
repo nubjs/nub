@@ -6422,43 +6422,52 @@ fn attach_integrity_to_git_source(local: &mut LocalSource, integrity: Option<&st
 /// package and miss another. `bin_name` names a bare-path `bin`: the real
 /// package's name, never an alias.
 fn manifest_fields(meta: &aube_registry::VersionMetadata, bin_name: &str) -> LockedPackage {
-    LockedPackage {
-        os: meta.os.clone(),
-        cpu: meta.cpu.clone(),
-        libc: meta.libc.clone(),
-        bundled_dependencies: meta.bundled_names(),
-        bundled_dependencies_declared: aube_lockfile::BundledDeclaration::of(
-            meta.bundled_dependencies.as_ref(),
-        ),
-        engines: meta.engines.clone(),
-        bin: meta.bin.commands(bin_name).into_iter().collect(),
-        license: meta.license.clone(),
-        funding: meta.funding.clone(),
-        npm_only: meta.npm_only.clone(),
-        // The slots a bun.lock read fills, so the bun and pnpm writers copy
-        // the manifest's shape: `deprecated` (the raw message: the
-        // `allowedDeprecatedVersions` gate only silences the install
-        // warning, and pnpm still records it), `bin` as declared, or
-        // `directories.bin` as bun's `binDir` where there is no `bin`.
-        extra_meta: meta
-            .deprecated
-            .as_deref()
-            .map(|msg| ("deprecated", serde_json::Value::String(msg.to_string())))
-            .into_iter()
-            .chain(meta.bin.declared().map(|bin| ("bin", bin)))
-            .chain(
-                meta.bin_dir
-                    .clone()
-                    .filter(|_| meta.bin.is_unset())
-                    .map(|dir| ("binDir", serde_json::Value::String(dir))),
-            )
-            .map(|(key, value)| (key.to_string(), value))
-            .collect(),
-        has_install_script: meta.has_install_script,
-        has_prepare_script: meta.has_prepare_script,
-        deprecated: meta.deprecated.clone(),
-        ..Default::default()
-    }
+    let mut package = LockedPackage::default();
+    set_manifest_fields(&mut package, meta, bin_name);
+    package
+}
+
+/// Sets on `package` what an entry takes from its manifest besides the dependencies and
+/// peers, for a lockfile that doesn't have it. `bin_name` as in a fresh resolve: the real
+/// package's name.
+pub fn set_manifest_fields(
+    package: &mut LockedPackage,
+    meta: &aube_registry::VersionMetadata,
+    bin_name: &str,
+) {
+    package.os = meta.os.clone();
+    package.cpu = meta.cpu.clone();
+    package.libc = meta.libc.clone();
+    package.bundled_dependencies = meta.bundled_names();
+    package.bundled_dependencies_declared =
+        aube_lockfile::BundledDeclaration::of(meta.bundled_dependencies.as_ref());
+    package.engines = meta.engines.clone();
+    package.bin = meta.bin.commands(bin_name).into_iter().collect();
+    package.license = meta.license.clone();
+    package.funding = meta.funding.clone();
+    package.npm_only = meta.npm_only.clone();
+    // The slots a bun.lock read fills, so the bun and pnpm writers copy
+    // the manifest's shape: `deprecated` (the raw message: the
+    // `allowedDeprecatedVersions` gate only silences the install
+    // warning, and pnpm still records it), `bin` as declared, or
+    // `directories.bin` as bun's `binDir` where there is no `bin`.
+    package.extra_meta = meta
+        .deprecated
+        .as_deref()
+        .map(|msg| ("deprecated", serde_json::Value::String(msg.to_string())))
+        .into_iter()
+        .chain(meta.bin.declared().map(|bin| ("bin", bin)))
+        .chain(
+            meta.bin_dir
+                .clone()
+                .filter(|_| meta.bin.is_unset())
+                .map(|dir| ("binDir", serde_json::Value::String(dir))),
+        )
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    package.has_install_script = meta.has_install_script;
+    package.has_prepare_script = meta.has_prepare_script;
+    package.deprecated = meta.deprecated.clone();
 }
 
 /// A registry `peerDependenciesMeta` in the lockfile's type.

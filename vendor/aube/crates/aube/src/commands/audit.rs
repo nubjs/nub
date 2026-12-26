@@ -913,6 +913,9 @@ async fn write_fix_lockfile_update(
     let members = super::update::workspace_members(cwd)?;
     let workspace_catalogs = super::load_workspace_catalogs(cwd)?;
     let kind = super::lockfile_kind_for_write(cwd)?;
+    let client = super::make_client(cwd);
+    let completed = super::install::with_later_npm_fields(Some(graph), &client, cwd).await?;
+    let graph = completed.as_ref().unwrap_or(graph);
     let resolver = super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
         .with_project_root(cwd.to_path_buf())
         .with_vulnerable_ranges(vulnerable_ranges.clone());
