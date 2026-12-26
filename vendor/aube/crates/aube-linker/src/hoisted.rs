@@ -126,13 +126,15 @@ impl HoistedPlacements {
         // Mirror the installer's dispatch: the default (`None`) hoists a
         // multi-importer workspace into ONE shared tree; every other case
         // plans per importer. Recomputing with the wrong planner would
-        // return paths that don't exist on disk.
+        // return paths that don't exist on disk. No projects either: a tree
+        // whose placements nothing recorded got its links to them after the plan.
+        let projects = BTreeMap::new();
         if matches!(hoisting_limits, HoistingLimits::None) && seeds.len() > 1 {
-            let plan = plan_workspace(&seeds, graph)?;
+            let plan = plan_workspace(&seeds, graph, &projects)?;
             record(&plan, &mut placements);
         } else {
             for (nm, deps) in &seeds {
-                let plan = plan_importer(nm, deps, graph, hoisting_limits)?;
+                let plan = plan_importer(nm, deps, graph, hoisting_limits, &projects)?;
                 record(&plan, &mut placements);
             }
         }
@@ -253,8 +255,9 @@ struct TreeNode {
     /// directory: peer-context variants of one package npm's tree holds once
     /// ([`plan_npm_tree`]).
     more_dep_paths: Vec<String>,
-    /// A link to this directory, where npm's tree holds one: the node is a
-    /// symlink at `pkg_dir` and places nothing below it.
+    /// A link to this directory, where npm's tree holds one or an importer
+    /// depends on a project: the node is a symlink at `pkg_dir` and places
+    /// nothing below it.
     link: Option<PathBuf>,
 }
 
@@ -322,6 +325,49 @@ impl PlacementPlan {
         });
         self.importer_nodes.push(idx);
         idx
+    }
+
+    /// Give importer node `importer` a link to each of the `projects` it
+    /// depends on that has no package in `graph`. Runs ahead of every
+    /// placement, so a package with a project's name goes below what needs it,
+    /// as it does where the lockfile has a `link:` package for the project.
+    fn link_projects(
+        &mut self,
+        importer: usize,
+        deps: &[DirectDep],
+        graph: &LockfileGraph,
+        projects: &BTreeMap<String, PathBuf>,
+    ) -> Result<(), Error> {
+        for dep in deps {
+            let Some(project) = projects.get(&dep.name) else {
+                continue;
+            };
+            if graph.packages.contains_key(&dep.dep_path) || self.has_link(importer, &dep.name) {
+                continue;
+            }
+            crate::validate_package_link_name(&dep.name)?;
+            let pkg_dir = self.nodes[importer].nm_dir.join(&dep.name);
+            let idx = self.nodes.len();
+            self.nodes.push(TreeNode {
+                nm_dir: pkg_dir.join("node_modules"),
+                pkg_dir: Some(pkg_dir),
+                parent: Some(importer),
+                children: BTreeMap::new(),
+                dep_path: None,
+                more_dep_paths: Vec::new(),
+                copy_of: None,
+                resolved_above: BTreeMap::new(),
+                link: Some(project.clone()),
+            });
+            self.nodes[importer].children.insert(dep.name.clone(), idx);
+        }
+        Ok(())
+    }
+
+    /// Whether `name` is a link in the `node_modules` of node `idx`.
+    fn has_link(&self, idx: usize, name: &str) -> bool {
+        let child = self.nodes[idx].children.get(name);
+        child.is_some_and(|&child| self.nodes[child].link.is_some())
     }
 
     /// Package names placed directly in importer node `idx`'s
@@ -462,12 +508,13 @@ impl PlacementPlan {
     }
 
     /// Pre-claim the root `node_modules/` slot for `name` with `dep_path`,
-    /// returning the (possibly pre-existing) node index. Seats the
-    /// most-referenced version of a multi-version name at root before the
-    /// BFS so it wins the slot deterministically instead of by arrival order.
-    fn preplace_root_child(&mut self, name: &str, dep_path: &str) -> usize {
-        if let Some(&existing) = self.nodes[self.root_idx].children.get(name) {
-            return existing;
+    /// returning the node index, or `None` where the root has a link to a
+    /// project of that name. Seats the most-referenced version of a
+    /// multi-version name at root before the BFS so it wins the slot
+    /// deterministically instead of by arrival order.
+    fn preplace_root_child(&mut self, name: &str, dep_path: &str) -> Option<usize> {
+        if self.nodes[self.root_idx].children.contains_key(name) {
+            return None;
         }
         let parent_nm = self.nodes[self.root_idx].nm_dir.clone();
         let pkg_dir = parent_nm.join(name);
@@ -487,7 +534,7 @@ impl PlacementPlan {
         self.nodes[self.root_idx]
             .children
             .insert(name.to_string(), new_idx);
-        new_idx
+        Some(new_idx)
     }
 }
 
@@ -660,7 +707,9 @@ fn preplace_root_winners<'a>(
 ) {
     let root_idx = plan.root_idx;
     for (name, dep_path) in preferred_root_versions(root_direct, other_direct, graph) {
-        let node_idx = plan.preplace_root_child(&name, &dep_path);
+        let Some(node_idx) = plan.preplace_root_child(&name, &dep_path) else {
+            continue;
+        };
         let Some(pkg) = graph.packages.get(&dep_path) else {
             continue;
         };
@@ -668,15 +717,18 @@ fn preplace_root_winners<'a>(
     }
 }
 
-/// Build a placement plan for a single importer.
+/// Build a placement plan for a single importer. `projects` are the
+/// workspace's, by name.
 pub(crate) fn plan_importer(
     importer_nm: &Path,
     root_deps: &[DirectDep],
     graph: &LockfileGraph,
     hoisting_limits: HoistingLimits,
+    projects: &BTreeMap<String, PathBuf>,
 ) -> Result<PlacementPlan, Error> {
     let mut plan = PlacementPlan::new(importer_nm.to_path_buf());
     let mut queue: VecDeque<(usize, usize, String, String)> = VecDeque::new();
+    plan.link_projects(plan.root_idx, root_deps, graph, projects)?;
 
     if matches!(
         hoisting_limits,
@@ -690,7 +742,7 @@ pub(crate) fn plan_importer(
     // order. BFS makes shallower deps win placement ties over
     // deeper ones, which matches npm's first-writer-wins policy.
     for dep in root_deps {
-        if !graph.packages.contains_key(&dep.dep_path) {
+        if !graph.packages.contains_key(&dep.dep_path) || plan.has_link(plan.root_idx, &dep.name) {
             continue;
         }
         queue.push_back((
@@ -730,12 +782,13 @@ pub(crate) fn plan_importer(
 /// importer, ROOT FIRST. The root becomes the arena root; each member
 /// becomes an importer node (see [`PlacementPlan::add_importer_node`])
 /// whose deps are seeded with `floor = root`, so they hoist to the root
-/// unless blocked by a nearer different-version placement. Deps that
-/// resolve to a workspace sibling are not in `graph.packages` and are
-/// skipped here — the caller symlinks them separately.
+/// unless blocked by a nearer different-version placement. A dep that
+/// resolves to one of the `projects`, by name, can have no package in
+/// `graph.packages`: it is a link in the importer's own `node_modules`.
 pub(crate) fn plan_workspace(
     importers: &[(PathBuf, Vec<DirectDep>)],
     graph: &LockfileGraph,
+    projects: &BTreeMap<String, PathBuf>,
 ) -> Result<PlacementPlan, Error> {
     let (root_nm, root_deps) = importers
         .first()
@@ -765,6 +818,9 @@ pub(crate) fn plan_workspace(
         let idx = plan.add_importer_node(nm_dir.clone(), reachable.then_some(plan.root_idx));
         seeds.push((idx, deps.as_slice(), reachable));
     }
+    for (importer_idx, deps, _) in &seeds {
+        plan.link_projects(*importer_idx, deps, graph, projects)?;
+    }
 
     // Deterministic root winner. The root importer's OWN direct deps own
     // their root slot unconditionally (a member's differing version nests
@@ -783,6 +839,9 @@ pub(crate) fn plan_workspace(
             let Some(pkg) = graph.packages.get(&dep.dep_path) else {
                 continue;
             };
+            if plan.has_link(*importer_idx, &dep.name) {
+                continue;
+            }
             // A `link:` workspace sibling stays in the requiring member's
             // own `node_modules` (its target owns its deps; Node resolves
             // through the live symlink), matching pnpm's layout — do NOT hoist
@@ -890,8 +949,8 @@ pub(crate) fn plan_npm_tree(
 /// Both the installer ([`link_hoisted_importer`]'s workspace caller) and
 /// the on-disk recompute ([`HoistedPlacements::from_graph`]) derive the
 /// workspace plan from THIS, so they agree on the tree deterministically.
-/// Deps are passed raw: the planners skip edges absent from
-/// `graph.packages` (workspace siblings, dev-stripped deps), so no
+/// Deps are passed raw: the planners place no package for one absent from
+/// `graph.packages` (a workspace sibling, a dev-stripped dep), so no
 /// pre-filter is needed here.
 pub(crate) fn workspace_importer_seeds(
     root_dir: &Path,
@@ -950,6 +1009,8 @@ pub(crate) fn workspace_importer_seeds(
 pub(crate) struct HoistedImporterDirs<'a> {
     pub(crate) root: &'a Path,
     pub(crate) importer: &'a Path,
+    /// The workspace's projects, by name.
+    pub(crate) projects: &'a BTreeMap<String, PathBuf>,
 }
 
 /// What one placement node contributed to the importer-wide totals.
@@ -1028,13 +1089,15 @@ fn materialize_hoisted_node(
     // It also has to be in the SAME place, under a parent left alone too: a
     // conflicting version can have held this slot, and a parent's refill puts
     // back the copy it bundles. And everything nested in it has to still
-    // belong there, or it would shadow what this package resolves now.
+    // belong there, or it would shadow what this package resolves now. It is
+    // never a link: older versions put one to a project of its name in its place.
     if parent_reused
         && linker.reusable_hoisted.contains(dep_path, &pkg_dir)
         && linker
             .reusable_hoisted
             .children_of(&pkg_dir)
             .all(|name| children.contains_key(&name))
+        && !pkg_dir.is_symlink()
         && pkg_dir.join("package.json").is_file()
     {
         stats.packages_cached += 1;
@@ -1173,7 +1236,8 @@ pub(crate) fn link_hoisted_importer(
     placements: &mut HoistedPlacements,
 ) -> Result<(), Error> {
     let nm = dirs.importer.join(linker.modules_dir_name());
-    let plan = plan_importer(&nm, root_deps, graph, linker.hoisting_limits)?;
+    let limits = linker.hoisting_limits;
+    let plan = plan_importer(&nm, root_deps, graph, limits, dirs.projects)?;
     materialize_plan(
         linker,
         dirs.root,
@@ -1249,7 +1313,7 @@ pub(crate) fn materialize_plan(
     let mut reused: Vec<bool> = plan.nodes.iter().map(|n| n.pkg_dir.is_none()).collect();
     let parallelism = linker.link_parallelism();
     for level in 1..=max_depth {
-        // The links npm's tree holds, serially: one symlink each.
+        // The links, serially: one symlink each.
         for idx in (0..plan.nodes.len()).filter(|&idx| depth[idx] == level) {
             let node = &plan.nodes[idx];
             let (Some(target), Some(pkg_dir)) = (&node.link, &node.pkg_dir) else {
@@ -1350,6 +1414,22 @@ pub(crate) fn materialize_plan(
 mod tests {
     use super::*;
     use aube_lockfile::{DepType, LockedPackage};
+
+    fn plan_workspace(
+        importers: &[(PathBuf, Vec<DirectDep>)],
+        graph: &LockfileGraph,
+    ) -> Result<PlacementPlan, Error> {
+        super::plan_workspace(importers, graph, &BTreeMap::new())
+    }
+
+    fn plan_importer(
+        importer_nm: &Path,
+        root_deps: &[DirectDep],
+        graph: &LockfileGraph,
+        limits: HoistingLimits,
+    ) -> Result<PlacementPlan, Error> {
+        super::plan_importer(importer_nm, root_deps, graph, limits, &BTreeMap::new())
+    }
 
     fn dep(name: &str, dep_path: &str) -> DirectDep {
         DirectDep {
@@ -1474,6 +1554,37 @@ mod tests {
             1,
             "the shared majority version exists once, at root"
         );
+    }
+
+    #[test]
+    fn nothing_goes_below_a_link_to_a_project() {
+        // The root depends on the project `bar`, and two packages on two versions of the
+        // registry's. Neither gets the root's place, nor what it needs one in the project.
+        let nm = PathBuf::from("/ws/node_modules");
+        let mut graph = LockfileGraph::default();
+        for package in [
+            pkg("foo", "1.0.0", &[("bar", "2.0.0")]),
+            pkg("baz", "1.0.0", &[("bar", "3.0.0")]),
+            pkg("bar", "2.0.0", &[("leaf", "1.0.0")]),
+            pkg("bar", "3.0.0", &[("leaf", "1.0.0")]),
+            pkg("leaf", "1.0.0", &[]),
+            pkg("leaf", "9.0.0", &[]),
+        ] {
+            graph.packages.insert(package.dep_path.clone(), package);
+        }
+        let root = ["bar@99.0.0", "foo@1.0.0", "baz@1.0.0", "leaf@9.0.0"]
+            .map(|dep_path| dep(dep_path.split_once('@').unwrap().0, dep_path));
+        let seeds = [(nm.clone(), root.to_vec()), ("/ws/app".into(), vec![])];
+        let projects = BTreeMap::from([("bar".to_string(), PathBuf::from("/ws/bar"))]);
+
+        let plan = super::plan_workspace(&seeds, &graph, &projects).unwrap();
+
+        let link = &plan.nodes[plan.nodes[plan.root_idx].children["bar"]];
+        assert_eq!(link.link, Some("/ws/bar".into()));
+        assert!(link.children.is_empty());
+        let bars = ["bar@2.0.0", "bar@3.0.0"].map(|bar| package_dir(&plan, bar));
+        let places = ["foo/node_modules/bar", "baz/node_modules/bar"];
+        assert_eq!(bars, places.map(|place| nm.join(place)));
     }
 
     #[test]
