@@ -75,8 +75,8 @@ pub(super) struct LinkPhaseInput<'a> {
     /// what every later record (registry, `.modules.yaml`, state) writes.
     pub(super) materialization: super::gvs::Materialization,
     pub(super) has_workspace: bool,
-    pub(super) dep_selection_filtered: bool,
-    pub(super) workspace_filter_empty: bool,
+    /// See [`removes_outdated_entries`].
+    pub(super) removes_outdated_entries: bool,
     pub(super) ignore_scripts: bool,
     /// Whether the `defaultTrust` floor could authorize *any* build
     /// script on this install. When true, dep lifecycle scripts may run
@@ -97,6 +97,20 @@ pub(super) struct LinkPhaseOutput {
     pub(super) patch_hashes: BTreeMap<String, String>,
     pub(super) managed_bin_links: ManagedBinLinks,
     pub(super) injected_copies: inject::Copies,
+}
+
+/// Whether the link phase removes the entries of the project's virtual store whose
+/// package changed since the last install ([`delta::changed_subtree_roots`]). An install
+/// of a part of the tree can't tell, as each hash has the package's dependencies in it.
+pub(super) fn removes_outdated_entries(
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+    node_linker: aube_linker::NodeLinker,
+    opts: &super::InstallOptions,
+) -> bool {
+    !aube_settings::resolved::virtual_store_only(settings_ctx)
+        && matches!(node_linker, aube_linker::NodeLinker::Isolated)
+        && !opts.dep_selection.is_filtered()
+        && opts.workspace_filter.is_empty()
 }
 
 /// Hoisted placements that can be left as they are rather than wiped and
@@ -220,8 +234,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         link_concurrency_setting,
         materialization,
         has_workspace,
-        dep_selection_filtered,
-        workspace_filter_empty,
+        removes_outdated_entries,
         ignore_scripts,
         floor_may_allow_any,
         prog_ref,
@@ -331,11 +344,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // Linker invalidation reads `current_subtree_hashes`; the late
     // state writeback reads the leaf map. Sharing the BLAKE3 leaf
     // pass cuts a duplicate `compute_package_hashes` traversal.
-    let (current_leaf_hashes, current_subtree_hashes) = if !virtual_store_only
-        && matches!(node_linker, aube_linker::NodeLinker::Isolated)
-        && !dep_selection_filtered
-        && workspace_filter_empty
-    {
+    let (current_leaf_hashes, current_subtree_hashes) = if removes_outdated_entries {
         let (leaf, subtree) =
             delta::compute_leaf_and_subtree_hashes(graph_for_link, &patch_hashes, cwd);
         (Some(leaf), Some(subtree))

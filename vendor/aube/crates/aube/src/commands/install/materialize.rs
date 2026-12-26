@@ -1,3 +1,4 @@
+use super::delta;
 use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use miette::{Context, miette};
@@ -50,9 +51,11 @@ pub(super) enum VirtualStorePlan {
         hashes: std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>,
     },
     /// `.aube/<dep_path>` entries are per-project directories keyed by
-    /// dep_path alone, so their existence *is* the linker's freshness
-    /// test and there is no shared target to compare against.
-    PerProject,
+    /// dep_path alone. The linker takes one that exists, but the link phase
+    /// removes the `outdated` ones first ([`super::link::removes_outdated_entries`]).
+    PerProject {
+        outdated: std::sync::Arc<std::collections::HashSet<String>>,
+    },
 }
 
 impl VirtualStorePlan {
@@ -60,8 +63,8 @@ impl VirtualStorePlan {
     /// will reuse without a `PackageIndex`. Mirrors `aube-linker`'s own
     /// freshness tests: `classify_entry_state` under the global virtual
     /// store (the stored target must be the subdir this graph expects
-    /// *and* still exist) and the plain existence check the per-project
-    /// materializer uses.
+    /// *and* still exist) and, in a project's own, the check for an entry
+    /// that the link phase leaves in place.
     pub(super) fn entry_is_current(
         &self,
         entry: &std::path::Path,
@@ -84,7 +87,7 @@ impl VirtualStorePlan {
                 matches!(std::fs::read_link(entry), Ok(target) if target == expected)
                     && entry.exists()
             }
-            Self::PerProject => entry.exists(),
+            Self::PerProject { outdated } => !outdated.contains(dep_path) && entry.exists(),
         }
     }
 
@@ -93,7 +96,7 @@ impl VirtualStorePlan {
     fn hashes(&self) -> Option<&std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>> {
         match self {
             Self::Global { hashes, .. } => Some(hashes),
-            Self::PerProject => None,
+            Self::PerProject { .. } => None,
         }
     }
 }
@@ -115,6 +118,8 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     pub patch_hashes: std::collections::BTreeMap<String, String>,
     pub node_version: Option<String>,
     pub build_policy: std::sync::Arc<aube_scripts::BuildPolicy>,
+    /// See [`super::link::removes_outdated_entries`].
+    pub removes_outdated_entries: bool,
     /// See [`super::build_may_key_engine`] — the plan must key exactly as the
     /// link phase will, or link discards these hashes and recomputes.
     pub default_trust_enabled: bool,
@@ -147,6 +152,7 @@ pub(super) async fn plan_virtual_store(
         patch_hashes,
         node_version,
         build_policy,
+        removes_outdated_entries,
         default_trust_enabled,
     } = inputs;
 
@@ -159,7 +165,16 @@ pub(super) async fn plan_virtual_store(
         probe = probe.with_use_global_virtual_store(enabled);
     }
     if !probe.uses_global_virtual_store() {
-        return Ok(VirtualStorePlan::PerProject);
+        let linked = removes_outdated_entries
+            .then(|| crate::state::read_state_subtree_hashes(cwd))
+            .flatten();
+        let outdated = linked.map_or_else(Vec::new, |linked| {
+            let (_, current) = delta::compute_leaf_and_subtree_hashes(graph, &patch_hashes, cwd);
+            delta::changed_subtree_roots(&linked, &current)
+        });
+        return Ok(VirtualStorePlan::PerProject {
+            outdated: std::sync::Arc::new(outdated.into_iter().collect()),
+        });
     }
     let virtual_store = store.virtual_store_dir();
 

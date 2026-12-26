@@ -1576,6 +1576,8 @@ async fn run_inner(
     // transition and wipe `node_modules` (issue #71). `resolve_node_linker`
     // is the same resolver the link phase uses, so the two stay in lockstep.
     let resolved_node_linker = link::resolve_node_linker(&settings_ctx)?;
+    let removes_outdated_entries =
+        link::removes_outdated_entries(&settings_ctx, resolved_node_linker, &opts);
     let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
     // A member relinked from this resolution gets its lockfile rewritten to
     // match, or the next `prune` would read the old one.
@@ -2224,6 +2226,7 @@ async fn run_inner(
                 patch_hashes: lock_patch_hashes,
                 node_version: lock_node_version,
                 build_policy: lock_build_policy,
+                removes_outdated_entries,
                 default_trust_enabled,
             })
             .await?;
@@ -3206,6 +3209,7 @@ async fn run_inner(
                 patch_hashes: materialize_patch_hashes,
                 node_version: node_version_for_prewarm.clone(),
                 build_policy: build_policy_for_prewarm.clone(),
+                removes_outdated_entries,
                 default_trust_enabled,
             })
             .await?;
@@ -3843,8 +3847,7 @@ async fn run_inner(
         link_concurrency_setting,
         materialization,
         has_workspace,
-        dep_selection_filtered: opts.dep_selection.is_filtered(),
-        workspace_filter_empty: opts.workspace_filter.is_empty(),
+        removes_outdated_entries,
         ignore_scripts: scripts.ignored(),
         floor_may_allow_any: default_trust_floor.may_allow_any(),
         prog_ref,
