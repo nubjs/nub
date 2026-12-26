@@ -2,25 +2,21 @@
 
 use crate::Resolver;
 use aube_lockfile::{CatalogEntry, DirectDep, LockfileGraph};
-use aube_util::overrides::{OverrideMap, OverrideRule};
+use aube_util::overrides::{OverrideMap, OverrideRule, Segment};
 use aube_util::pkg::catalog_name;
 use std::collections::BTreeSet;
 
 /// The dependencies that an override gave everywhere before and that is gone now. What it
 /// locked can still be in range, so pnpm resolves them as if the lockfile didn't have them. An
-/// override for one parent or range gave only some, and those stay.
+/// override for one parent, range, or section gave only some, and those stay.
 pub(super) fn freed_dependencies(
     before: &[OverrideRule],
     now: &[OverrideRule],
 ) -> BTreeSet<String> {
     let gone = before.iter().filter(|rule| {
-        gives_everywhere(rule) && now.iter().all(|other| other.raw_key != rule.raw_key)
+        rule.gives_everywhere() && now.iter().all(|other| other.raw_key != rule.raw_key)
     });
     gone.map(|rule| rule.target.name.clone()).collect()
-}
-
-fn gives_everywhere(rule: &OverrideRule) -> bool {
-    rule.block.is_empty() && rule.parents.is_empty() && rule.target.version_req.is_none()
 }
 
 /// Whether pnpm 12 takes nothing in `locked` together with what is below it, but looks at
@@ -60,8 +56,11 @@ fn takes_overrides(locked: &LockfileGraph, now: &OverrideMap, rules: &[OverrideR
             let rule = rules.iter().find(|rule| rule.raw_key == *key);
             rule.is_some_and(|rule| {
                 let name = &rule.target.name;
-                let mut of_name = rules.iter().filter(|other| other.target.name == *name);
+                let mut of_name = rules.iter().filter(|other| other.target.names(name));
+                let mut segments = rule.parents.iter().chain([&rule.target]);
                 rule.target.version_req.is_none()
+                    && !segments.any(Segment::is_pattern)
+                    && rule.section.is_none()
                     && of_name.all(|other| other == rule)
                     && (value == "-" || can_move(locked, name, value))
             })

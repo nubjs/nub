@@ -113,6 +113,7 @@ pub const ERR_AUBE_FILTER_GIT_FAILED: &str = "ERR_AUBE_FILTER_GIT_FAILED";
 pub const ERR_AUBE_MANIFEST_PARSE: &str = "ERR_AUBE_MANIFEST_PARSE";
 pub const ERR_AUBE_MANIFEST_YAML_PARSE: &str = "ERR_AUBE_MANIFEST_YAML_PARSE";
 pub const ERR_AUBE_INVALID_PACKAGE_EXTENSION: &str = "ERR_AUBE_INVALID_PACKAGE_EXTENSION";
+pub const ERR_AUBE_INVALID_OVERRIDE: &str = "ERR_AUBE_INVALID_OVERRIDE";
 pub const ERR_AUBE_PNPMFILE_NOT_FOUND: &str = "ERR_AUBE_PNPMFILE_NOT_FOUND";
 
 // ── engine / cli ────────────────────────────────────────────────────
@@ -667,6 +668,12 @@ pub const ALL: &[CodeMeta] = &[
         name: ERR_AUBE_INVALID_PACKAGE_EXTENSION,
         category: category::MANIFEST_WORKSPACE,
         description: "A `packageExtensions` entry had an invalid object shape or non-string dependency range, or npm can't apply it.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_INVALID_OVERRIDE,
+        category: category::MANIFEST_WORKSPACE,
+        description: "An override for `pkg@` named more than one package, or its value was no exact version.",
         exit_code: None,
     },
     CodeMeta {

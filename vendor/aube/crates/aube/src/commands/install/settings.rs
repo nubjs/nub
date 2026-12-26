@@ -302,11 +302,12 @@ pub(crate) fn maybe_cleanup_unused_catalogs(
     let Some(ws_path) = aube_manifest::workspace::workspace_yaml_existing(cwd) else {
         return Ok(());
     };
-    let overrides = manifests
-        .iter()
-        .find(|(importer, _)| importer == ".")
-        .map(|(_, root)| aube_util::overrides::compile(&declared_overrides(ctx, root)))
-        .unwrap_or_default();
+    let root = manifests.iter().find(|(importer, _)| importer == ".");
+    let overrides = root.map(|(_, root)| {
+        let overrides = declared_overrides(ctx, root);
+        aube_util::overrides::compile(&aube_lockfile::spell_out_overrides(overrides, declared))
+    });
+    let overrides = overrides.unwrap_or_default();
     let referenced: BTreeSet<(&str, &str)> = manifests
         .iter()
         .flat_map(|(_, manifest)| {
@@ -1537,6 +1538,15 @@ pub(crate) fn configure_resolver(
              dependencies, devDependencies, or optionalDependencies — \
              dropping the override"
         );
+    }
+    let effective_overrides =
+        aube_lockfile::spell_out_overrides(effective_overrides, workspace_catalogs);
+    let resolved = aube_lockfile::overrides_with_catalogs(&effective_overrides, workspace_catalogs);
+    if let Some(misuse) = aube_util::overrides::misused_empty_range(&resolved) {
+        return Err(miette::miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_OVERRIDE,
+            "{misuse}"
+        ));
     }
     if !effective_overrides.is_empty() {
         tracing::debug!("applying {} overrides", effective_overrides.len());

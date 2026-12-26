@@ -20,7 +20,7 @@ use aube_lockfile::{LockedPackage, declared_dependencies};
 use aube_manifest::PackageJson;
 use aube_registry::{Packument, RegistryPackage};
 use aube_util::named_registry::plain_version;
-use aube_util::overrides::{Above, Blocks, ancestor_frames};
+use aube_util::overrides::{Above, Blocks, Declared, ancestor_frames};
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use aube_util::{
     ChosenVersions, KeepsPeers, LockedPeers, LockedProviders, RaisesLocked, VersionWeights,
@@ -494,9 +494,15 @@ impl<'a> ResolveDriver<'a> {
     /// does before it resolves: the highest version there that the override admits.
     pub(super) fn moved_by_override(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
         let mut rules = self.overrides_in_lockfile.iter();
-        let rule = rules.find(|rule| rule.target.name == task.name)?;
+        let section = Some(task.section());
+        let rule = rules.find(|rule| rule.names(&task.name, section))?;
         let parents = self.parents_in_selectors(task);
-        if !rule.claims(&task.name, &ancestor_frames(&parents), &task.blocks) {
+        if !rule.claims(
+            &task.name,
+            section,
+            &ancestor_frames(&parents),
+            &task.blocks,
+        ) {
             return None;
         }
         self.locked_index.find_highest_satisfying(
@@ -538,7 +544,10 @@ impl<'a> ResolveDriver<'a> {
             parents: &self.parents_in_selectors(task),
             blocks: &task.blocks,
         };
-        let (given, _) = self.enter_override(&task.name, &declared, above);
+        let (given, _) = self.enter_override(
+            Declared::new(&task.name, &declared, Some(task.section())),
+            above,
+        );
         let declared = given.map_or(declared, str::to_string);
         let declared = match parse_npm_spec(&declared) {
             Some(NpmSpec::Alias { range, .. }) => range.unwrap_or_default(),

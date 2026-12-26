@@ -8,7 +8,7 @@
 use crate::local_source::{
     git_source, is_same_source, same_git_package, same_git_request, source_matches_declaration,
 };
-use crate::override_rule::{self, Above, OverrideRule};
+use crate::override_rule::{self, Above, OverrideRule, Section};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, without_peers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -102,6 +102,7 @@ pub(crate) struct GitDependency<'a> {
     /// The package that has it; `None` for a direct dependency.
     pub parent: Option<&'a LockedPackage>,
     pub name: &'a str,
+    pub section: Option<Section>,
     pub range: &'a str,
     /// Whether an override wrote `range`.
     pub overridden: bool,
@@ -195,7 +196,8 @@ impl LockedCommits {
         };
         let same_request = |asked: &String| same_git_request(asked, now.range);
         let frames = override_rule::ancestor_frames(now.above.parents);
-        let claims = |rule: &&OverrideRule| rule.claims(now.name, &frames, now.above.blocks);
+        let claims =
+            |rule: &&OverrideRule| rule.claims(now.name, now.section, &frames, now.above.blocks);
         let same = match &self.overrides {
             Some(then)
                 if !then
@@ -298,6 +300,7 @@ mod tests {
                 importer,
                 parent: None,
                 name: "tool",
+                section: None,
                 range,
                 overridden: false,
                 overrides: &[],
@@ -396,6 +399,7 @@ mod tests {
                 importer: ".",
                 parent: Some(&from_github("parent")),
                 name: "child",
+                section: None,
                 range: "acme/child#main",
                 overridden: false,
                 overrides: &[],
@@ -426,6 +430,7 @@ mod tests {
                 importer: ".",
                 parent: Some(&parent()),
                 name: "child",
+                section: None,
                 range: range.map_or("acme/child#main", |(_, to)| to),
                 overridden: range.is_some(),
                 overrides: &overrides,

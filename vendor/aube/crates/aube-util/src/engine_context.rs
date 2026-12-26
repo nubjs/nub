@@ -25,6 +25,7 @@
 //! [`Embedder`] fallback.
 
 use crate::named_registry::NamedRegistries;
+use crate::overrides::{EmptyRange, KeySyntax, RangeMatching};
 use crate::pkg::{MemberPick, PlainRanges};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -1245,6 +1246,22 @@ impl EngineContext {
     pub fn pnpm_has_change(&self, in_11: (u64, u64), in_12: (u64, u64)) -> bool {
         let reaches = |major, (minor, patch)| self.pnpm_reaches((major, minor, patch));
         reaches(11, in_11) && (!reaches(12, (0, 0)) || reaches(12, in_12))
+    }
+
+    /// How the project's package manager reads the keys of its overrides.
+    pub fn override_keys(&self) -> KeySyntax {
+        let (empty_range, patterns) = match self.override_selections[0].ranges {
+            RangeMatching::Nub => return KeySyntax::CURRENT,
+            RangeMatching::Pnpm if self.pnpm_has_change((13, 0), (0, 0)) => {
+                (EmptyRange::Admitting, self.pnpm_reaches((12, 17, 0)))
+            }
+            RangeMatching::Pnpm | RangeMatching::Npm => (EmptyRange::Absent, false),
+            RangeMatching::Bun | RangeMatching::BunNames => (EmptyRange::Nothing, false),
+        };
+        KeySyntax {
+            empty_range,
+            patterns,
+        }
     }
 }
 

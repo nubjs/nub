@@ -20,7 +20,7 @@ use crate::diagnostic::IntoDiagnostic;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
 use aube_registry::{Packument, RegistryPackage};
-use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
+use aube_util::overrides::{self, Above, Blocks, Declared, OverrideMap, OverrideSelection};
 use miette::{Context, miette};
 use node_semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
@@ -785,7 +785,7 @@ fn overrides_declared_dependency(
     .filter_map(|section| section.get(name))
     .any(|spec| {
         OverrideSelection::NPM
-            .pick(&rules, name, spec, spec, above)
+            .pick(&rules, Declared::new(name, spec, None), above)
             .is_some_and(|fix| fix != spec)
     })
 }
@@ -860,7 +860,7 @@ fn drop_lowering(
     loop {
         let rules = overrides::compile(fixes);
         let lowered = requests.iter().find_map(|(range, version)| {
-            let fix = selection.pick(&rules, name, range, range, above)?;
+            let fix = selection.pick(&rules, Declared::new(name, range, None), above)?;
             (Version::parse(fix).ok()? < *version).then(|| (fix.to_string(), version.clone()))
         });
         let Some((fix, version)) = lowered else {

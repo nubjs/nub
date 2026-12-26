@@ -475,6 +475,12 @@
       "exit_code": null
     },
     {
+      "name": "ERR_AUBE_INVALID_OVERRIDE",
+      "category": "Manifest / workspace",
+      "description": "An override for `pkg@` named more than one package, or its value was no exact version.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_PNPMFILE_NOT_FOUND",
       "category": "Manifest / workspace",
       "description": "A pnpmfile named by `--pnpmfile`, `--global-pnpmfile` or the `pnpmfile` / `globalPnpmfile` settings does not exist.",

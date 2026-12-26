@@ -1,7 +1,7 @@
 //! Where npm's nested overrides reach into a workspace.
 use crate::{LocalSource, LockfileGraph, SectionPrecedence, declared_dependencies};
 use aube_manifest::PackageJson;
-use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideRule, OverrideSelection};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use aube_util::pkg::{
     NpmSpec, WorkspaceSpec, parse_npm_spec, parse_workspace_spec, split_name_spec,
@@ -147,7 +147,8 @@ pub fn project_blocks(
                 parents: &[],
                 blocks: &Blocks::default(),
             };
-            let (_, entered) = selection.enter(rules, name, version, version, outside);
+            let member = Declared::new(name, version, None);
+            let (_, entered) = selection.enter(rules, member, outside);
             (path.to_string(), entered)
         })
         .collect();
@@ -176,7 +177,8 @@ pub fn project_blocks(
             let declared = range_of(declared);
             let version = target.version.as_deref().unwrap_or(declared);
             let range = aube_semver::parse_range(declared).map_or(version, |_| declared);
-            let (picked, reached) = selection.enter(rules, name, range, range, above);
+            let member = Declared::new(name, range, None);
+            let (picked, reached) = selection.enter(rules, member, above);
             if !links(picked.map_or(declared, range_of), target) {
                 continue;
             }
@@ -336,7 +338,8 @@ mod tests {
                     parents: &[],
                     blocks: &blocks[path],
                 };
-                let picked = OverrideSelection::NPM.pick(&rules, "leaf", "^1", "^1", above);
+                let picked =
+                    OverrideSelection::NPM.pick(&rules, Declared::new("leaf", "^1", None), above);
                 picked.is_some()
             };
             let members = manifests.iter().skip(1).map(|(path, _)| path.as_str());

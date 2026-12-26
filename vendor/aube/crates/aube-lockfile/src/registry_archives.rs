@@ -56,7 +56,7 @@ impl LockfileGraph {
                 continue;
             };
             for (key, pkg) in &self.packages {
-                if pkg.name == rule.target.name
+                if rule.target.names(&pkg.name)
                     && pkg.registry_name() == package
                     && pkg.version == version
                 {

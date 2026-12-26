@@ -11,7 +11,7 @@ use crate::{
     DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, PeerDepMeta,
     parse_git_spec, version_protocol,
 };
-use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideSelection};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, OverrideSelection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -72,7 +72,7 @@ fn git_directory_specs(
             blocks: &Blocks::default(),
         };
         let spec = OverrideSelection::BUN
-            .pick(&overrides, name, spec, spec, above)
+            .pick(&overrides, Declared::new(name, spec, None), above)
             // `$name` is the root's own specifier for it.
             .filter(|replacement| !replacement.starts_with('$'))
             .unwrap_or(spec);

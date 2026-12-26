@@ -13,7 +13,7 @@
 //! [`range_binds_member`] are the resolver's own rule.
 
 use aube_manifest::PackageJson;
-use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideRule, OverrideSelection, Section};
 use aube_util::pkg::{
     NpmSpec, PlainRanges, WorkspaceSpec, parse_npm_spec, parse_workspace_spec, range_binds_member,
 };
@@ -261,7 +261,16 @@ impl<'a> Siblings<'a> {
             parents: parent.as_slice(),
             blocks: &Blocks::default(),
         };
-        selection.pick(rules, name, spec, range, above)
+        // As in `declared`.
+        let sections = [
+            Section::Prod,
+            Section::Optional,
+            Section::Dev,
+            Section::Peer,
+        ];
+        let section = manifest.first_with(name, sections);
+        let declared = Declared::new(name, spec, section).with_range(range);
+        selection.pick(rules, declared, above)
     }
 
     /// `spec`, or the catalog entry it refers to.

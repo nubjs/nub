@@ -85,6 +85,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[pnpm-version-choice]] — which version a range takes in each release of pnpm, fresh and over a lockfile
 - [[pnpm-named-registries]] — where pnpm keeps the registry a package comes from, and what tells two packages of one name apart
 - [[pnpm-settings-files]] — which file each pnpm reads a project's settings from, and where a switch to pnpm puts them
+- [[pnpm-override-keys]] — what the keys of `overrides` name in each release of pnpm, in npm, and in Bun
 - [[package-aliases]] — which package a dependency or a peer gets where another one is installed under its name
 - [[foreign-packages]] — what each package manager does with a required package that is made for another machine
 - [[release-age-limits]] — which version each package manager installs under a release age limit when the registry has no publish times

@@ -232,11 +232,9 @@ pub fn local_dependency_drift(
     graph: &LockfileGraph,
     context: &LocalDependencyContext<'_>,
 ) -> Option<String> {
-    let overridden: BTreeSet<String> = crate::override_rule::compile(context.overrides)
-        .into_iter()
-        .filter(|rule| rule.replacement.is_some())
-        .map(|rule| rule.target.name)
-        .collect();
+    let mut rules = crate::override_rule::compile(context.overrides);
+    rules.retain(|rule| rule.replacement.is_some());
+    let is_overridden = |name: &str| rules.iter().any(|rule| rule.target.names(name));
     if let Some(reason) = moved_dependency(graph, context.project_root) {
         return Some(reason);
     }
@@ -252,7 +250,7 @@ pub fn local_dependency_drift(
         {
             return None;
         }
-        package_drift(graph, pkg, read, &overridden, context)
+        package_drift(graph, pkg, read, &is_overridden, context)
             .map(|reason| format!("{} ({}): {reason}", pkg.name, local.specifier()))
     })
 }
@@ -278,7 +276,7 @@ fn package_drift(
     graph: &LockfileGraph,
     pkg: &LockedPackage,
     read: &ReadManifest,
-    overridden: &BTreeSet<String>,
+    is_overridden: &dyn Fn(&str) -> bool,
     context: &LocalDependencyContext<'_>,
 ) -> Option<String> {
     let ReadManifest { manifest, added } = read;
@@ -307,7 +305,7 @@ fn package_drift(
         pkg,
         peer_dependencies,
         peer_dependencies_meta,
-        overridden,
+        is_overridden,
         peer_may_differ,
     ) {
         return Some(reason);
@@ -322,7 +320,7 @@ fn package_drift(
     };
     let declared = dependencies.iter().chain(optional_dependencies.iter());
     for (name, spec) in declared {
-        if peers.contains(name) || overridden.contains(name) {
+        if peers.contains(name) || is_overridden(name) {
             continue;
         }
         let locked = pkg
@@ -376,7 +374,7 @@ fn package_drift(
             !dependencies.contains_key(*name)
                 && !optional_dependencies.contains_key(*name)
                 && !peers.contains(name)
-                && !overridden.contains(*name)
+                && !is_overridden(name)
                 && !context.ignored_optional.matches_name(name)
                 && !pkg.peer_dependencies.contains_key(*name)
                 && !pkg.peer_dependencies_meta.contains_key(*name)
@@ -392,7 +390,7 @@ fn peer_drift(
     pkg: &LockedPackage,
     declared: &BTreeMap<String, String>,
     meta: &BTreeMap<String, aube_registry::PeerDepMeta>,
-    overridden: &BTreeSet<String>,
+    is_overridden: &dyn Fn(&str) -> bool,
     may_differ: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let names: BTreeSet<&String> = declared
@@ -400,7 +398,7 @@ fn peer_drift(
         .chain(meta.keys())
         .chain(pkg.peer_dependencies.keys())
         .chain(pkg.peer_dependencies_meta.keys())
-        .filter(|name| !overridden.contains(*name))
+        .filter(|name| !is_overridden(name))
         .collect();
     // A peer only `peerDependenciesMeta` names counts on both sides: npm's
     // lockfile records it there alone, a resolve under `peerDependencies` too.

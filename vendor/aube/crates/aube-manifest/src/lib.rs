@@ -14,7 +14,7 @@ pub use yarnrc::{
     yarnrc_paths,
 };
 
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{OverrideMap, Section};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1183,6 +1183,20 @@ impl PackageJson {
             .or_else(|| self.dev_dependencies.get(name))
             .or_else(|| self.optional_dependencies.get(name))
             .map(String::as_str)
+    }
+
+    /// The first of `sections` that has `name`.
+    pub fn first_with(&self, name: &str, sections: [Section; 4]) -> Option<Section> {
+        let has_it = |section: &Section| {
+            let declared = match section {
+                Section::Prod => &self.dependencies,
+                Section::Dev => &self.dev_dependencies,
+                Section::Optional => &self.optional_dependencies,
+                Section::Peer => &self.peer_dependencies,
+            };
+            declared.contains_key(name)
+        };
+        sections.into_iter().find(has_it)
     }
 
     /// The range that a peer `name` of a project or a package goes by in the Bun
