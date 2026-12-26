@@ -64,24 +64,26 @@ pub(super) fn resolve_install_layout(
     })
 }
 
-/// Resolve `--lockfile-dir` / `lockfileDir` into the physical lockfile
-/// directory plus the importer key this project owns inside that lockfile. With
+/// The directory `--lockfile-dir` / `lockfileDir` names, which may not be there yet. With
 /// `lockfile=false` no project shares one.
+pub(super) fn shared_lockfile_dir(
+    cwd: &std::path::Path,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<std::path::PathBuf> {
+    aube_settings::resolved::lockfile_dir(settings_ctx)
+        .filter(|_| aube_settings::resolved::lockfile(settings_ctx))
+        .map(|dir| cwd.join(dir))
+}
+
+/// Resolve [`shared_lockfile_dir`] into the physical lockfile directory plus the
+/// importer key this project owns inside that lockfile.
 pub(super) fn resolve_lockfile_location(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<(std::path::PathBuf, String)> {
-    let shared_dir = aube_settings::resolved::lockfile_dir(settings_ctx)
-        .filter(|_| aube_settings::resolved::lockfile(settings_ctx));
-    let location = match shared_dir {
-        Some(raw) => {
-            let raw_path = std::path::Path::new(&raw);
-            let resolved = if raw_path.is_absolute() {
-                raw_path.to_path_buf()
-            } else {
-                cwd.join(raw_path)
-            };
+    let location = match shared_lockfile_dir(cwd, settings_ctx) {
+        Some(resolved) => {
             std::fs::create_dir_all(&resolved)
                 .into_diagnostic()
                 .wrap_err_with(|| format!("--lockfile-dir: {}", resolved.display()))?;

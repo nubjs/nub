@@ -641,34 +641,40 @@ pub(crate) fn run_node_gyp_bootstrap(args: &[String]) -> Result<i32> {
     }
 }
 
-/// Record the pnpm a project now pins in `pnpm-lock.yaml`'s env document —
-/// the last step of `nub pm use pnpm`, whose lockfile alignment (keep,
-/// convert, rename) writes only the project document. Returns the version
-/// recorded, `None` when the lockfile already pins it or the pin is one
-/// pnpm does not record (pnpm 10 and below).
-/// The integrity `<dir>/pnpm-lock.yaml`'s env document records for the pinned
-/// `pnpm` at `version` — the digest a cold pnpm 11+ download is checked against
-/// when the pin carries no `+sha512` hash of its own. Only the leading
-/// document is read.
-pub(crate) fn pnpm_lockfile_integrity(dir: &Path, version: &str) -> Option<String> {
+/// The env document of the `pnpm-lock.yaml` of the project at `dir`, which records the
+/// pinned pnpm. Only this leading document is read.
+fn pnpm_env_lockfile(dir: &Path) -> Option<aube_lockfile::pnpm::EnvLockfile> {
+    // `lockfileDir` can keep the lockfile elsewhere.
+    ensure_engine_config_policy();
+    let dir = aube::commands::install::lockfile_dir(dir, &[]);
     let file = std::fs::File::open(dir.join("pnpm-lock.yaml")).ok()?;
     let env = aube_lockfile::pnpm::read_env_document(file).ok()??;
-    aube_lockfile::pnpm::EnvLockfile::parse(&env)?
+    aube_lockfile::pnpm::EnvLockfile::parse(&env)
+}
+
+/// The integrity the lockfile of the project at `dir` records for the pinned
+/// `pnpm` at `version` — the digest a cold pnpm 11+ download is checked against
+/// when the pin carries no `+sha512` hash of its own.
+pub(crate) fn pnpm_lockfile_integrity(dir: &Path, version: &str) -> Option<String> {
+    pnpm_env_lockfile(dir)?
         .package_manager_integrity("pnpm", version)
         .map(str::to_string)
 }
 
-/// The pnpm version `<dir>/pnpm-lock.yaml`'s env document records — what a
+/// The pnpm version the lockfile of the project at `dir` records — what a
 /// pnpm 11.1.3+ `devEngines.packageManager` range runs when it allows it.
 pub(crate) fn pnpm_lockfile_version(dir: &Path) -> Option<String> {
-    let file = std::fs::File::open(dir.join("pnpm-lock.yaml")).ok()?;
-    let env = aube_lockfile::pnpm::read_env_document(file).ok()??;
-    aube_lockfile::pnpm::EnvLockfile::parse(&env)?
+    pnpm_env_lockfile(dir)?
         .package_manager_dependencies()?
         .get("pnpm")
         .map(|dep| dep.version.clone())
 }
 
+/// Record the pnpm a project now pins in `pnpm-lock.yaml`'s env document —
+/// the last step of `nub pm use pnpm`, whose lockfile alignment (keep,
+/// convert, rename) writes only the project document. Returns the version
+/// recorded, `None` when the lockfile already pins it or the pin is one
+/// pnpm does not record (pnpm 10 and below).
 pub(crate) fn sync_pnpm_package_manager_pin(root: &Path) -> Result<Option<String>> {
     record_pnpm_package_manager_pin(root, None)
 }
@@ -680,10 +686,12 @@ pub(crate) fn record_pnpm_package_manager_pin(
     target: Option<&str>,
 ) -> Result<Option<String>> {
     let session = engine_session_quiet(Some(root))?;
+    let lockfile_dir = aube::commands::install::lockfile_dir(root, &[]);
     session
         .runtime
         .block_on(aube::package_manager_pin::record_pnpm_env_lockfile(
             root,
+            &lockfile_dir,
             target,
             aube_registry::NetworkMode::Online,
         ))

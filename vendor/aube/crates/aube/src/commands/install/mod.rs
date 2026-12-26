@@ -94,12 +94,12 @@ pub(crate) use workspace::{
 /// [`crate::package_manager_pin`]). Best-effort like the runtime pin: an
 /// offline install that cannot resolve the pinned pnpm warns and goes on.
 pub(crate) async fn sync_package_manager_pin(
+    cwd: &std::path::Path,
     lockfile_dir: &std::path::Path,
     network_mode: aube_registry::NetworkMode,
 ) {
-    if let Err(error) =
-        crate::package_manager_pin::sync_pnpm_env_lockfile(lockfile_dir, network_mode).await
-    {
+    use crate::package_manager_pin::sync_pnpm_env_lockfile;
+    if let Err(error) = sync_pnpm_env_lockfile(cwd, lockfile_dir, network_mode).await {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED,
             "could not record the pinned pnpm in pnpm-lock.yaml: {error:?}"
@@ -121,7 +121,9 @@ fn bun_project_trusts(
 /// Record in a lockfile that is up to date otherwise what its package manager takes
 /// from `package.json` on every install: the fields it copies (`edited`), the pinned
 /// pnpm, or what a Bun project trusts.
+#[allow(clippy::too_many_arguments)]
 async fn sync_with_manifests(
+    cwd: &std::path::Path,
     lockfile_dir: &std::path::Path,
     kind: aube_lockfile::LockfileKind,
     graph: &aube_lockfile::LockfileGraph,
@@ -137,7 +139,7 @@ async fn sync_with_manifests(
             .wrap_err("failed to write lockfile")?;
     }
     if kind == aube_lockfile::LockfileKind::Pnpm {
-        sync_package_manager_pin(lockfile_dir, network_mode).await;
+        sync_package_manager_pin(cwd, lockfile_dir, network_mode).await;
     } else if bun_project_trusts(kind, graph, manifests) {
         aube_lockfile::sync_trusted_dependencies(lockfile_dir, manifest)
             .map_err(miette::Report::new)
@@ -152,6 +154,13 @@ pub(crate) fn resolve_active_lockfile_dir(
     settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<std::path::PathBuf> {
     layout::resolve_lockfile_location(cwd, manifest, settings_ctx).map(|(dir, _)| dir)
+}
+
+/// The folder an install in `cwd` keeps its lockfile in, for a command that only looks
+/// there: nothing is created or checked.
+pub fn lockfile_dir(cwd: &std::path::Path, cli_flags: &[(String, String)]) -> std::path::PathBuf {
+    super::with_settings_ctx_and_cli(cwd, cli_flags, |ctx| layout::shared_lockfile_dir(cwd, ctx))
+        .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// The lockfile of the project at `cwd`, wherever `lockfileDir` puts it, with the
@@ -3884,6 +3893,7 @@ async fn run_inner(
         && (shared_workspace_lockfile || !has_workspace)
     {
         sync_with_manifests(
+            &cwd,
             &lockfile_dir,
             write_kind,
             &graph,

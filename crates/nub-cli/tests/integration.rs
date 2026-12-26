@@ -13470,8 +13470,9 @@ fn pm_cmd(dir: &Path, args: &[&str]) -> std::process::Output {
 }
 
 /// An unhashed pnpm 11 pin (the pair pnpm 11 reads silently) is checked on a
-/// cold download against the integrity `pnpm-lock.yaml` records, so a registry
-/// serving a different tarball with matching metadata is refused.
+/// cold download against the integrity `pnpm-lock.yaml` records, wherever
+/// `lockfileDir` keeps it, so a registry serving a different tarball with matching
+/// metadata is refused.
 #[cfg(unix)]
 #[test]
 fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
@@ -13483,9 +13484,14 @@ fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
     let registry =
         serve_registry_routes(|port| pm_registry_routes(port, vec![(release, tgz, sri)]));
     let sri = recorded_sri;
-    let which = |recorded: &str| {
+    let which = |recorded: &str, lockfile_dir: &str| {
         let dir = unique_test_cache();
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(lockfile_dir)).unwrap();
+        std::fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            format!("lockfileDir: ./{lockfile_dir}\n"),
+        )
+        .unwrap();
         std::fs::write(
             dir.join("package.json"),
             r#"{"packageManager":"pnpm@11.0.0","devEngines":{"packageManager":{"name":"pnpm","version":"11.0.0","onFail":"warn"}}}"#,
@@ -13493,7 +13499,7 @@ fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
         .unwrap();
         std::fs::write(dir.join(".npmrc"), format!("registry={registry}\n")).unwrap();
         std::fs::write(
-            dir.join("pnpm-lock.yaml"),
+            dir.join(lockfile_dir).join("pnpm-lock.yaml"),
             format!(
                 "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    \
                  packageManagerDependencies:\n      pnpm:\n        specifier: 11.0.0\n        \
@@ -13510,16 +13516,18 @@ fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
         )
     };
 
-    let (code, stderr) = which(&sri);
-    assert_eq!(code, Some(0), "the recorded tarball must install: {stderr}");
-
     let tampered = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
-    let (code, stderr) = which(tampered);
-    assert_ne!(code, Some(0));
-    assert!(
-        stderr.contains("against the integrity pnpm-lock.yaml records"),
-        "a tarball the lockfile doesn't record must be refused: {stderr}"
-    );
+    for lockfile_dir in ["", "locks"] {
+        let (code, stderr) = which(&sri, lockfile_dir);
+        assert_eq!(code, Some(0), "the recorded tarball must install: {stderr}");
+
+        let (code, stderr) = which(tampered, lockfile_dir);
+        assert_ne!(code, Some(0));
+        assert!(
+            stderr.contains("against the integrity pnpm-lock.yaml records"),
+            "a tarball the lockfile doesn't record must be refused: {stderr}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&work);
 }
 

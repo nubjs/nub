@@ -143,6 +143,7 @@ fn install_fast_path_eligible(
     if matches!(mode, FrozenMode::Prefer)
         && !crate::package_manager_pin::env_document_is_current(
             workspace_root.as_deref().unwrap_or(cwd),
+            &opts.cli_flags,
         )
         && pin_sync_writes_lockfile(cwd, opts)
     {
