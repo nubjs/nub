@@ -38,6 +38,12 @@ pub fn entries_in(dir: &Path) -> impl Iterator<Item = (String, PathBuf)> + use<>
     })
 }
 
+/// Take the mark off the copy at `dir`, which turned out to be whole, and say whether it stays.
+pub fn keep_copy(dir: &Path) -> bool {
+    let _ = std::fs::remove_file(mark_in(dir));
+    copy_stays(dir)
+}
+
 type ListCopies = dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync;
 
 /// What a [`Store`] and its clones know of the copies while an install runs.

@@ -1290,6 +1290,169 @@ fn a_shared_copy_is_looked_at_once_after_the_first_start_of_the_machine() {
     }
 }
 
+/// While it lives, the entry can't be moved: on Windows because a file in it is open, elsewhere
+/// because the linker is told so.
+struct Held {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(not(windows))]
+    entry: PathBuf,
+}
+
+impl Held {
+    #[cfg(windows)]
+    fn new(entry: PathBuf) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let file = entry.join("node_modules/foo/package.json");
+        let mut options = std::fs::OpenOptions::new();
+        let _file = options.read(true).share_mode(FILE_SHARE_READ).open(file);
+        let _file = _file.unwrap();
+        Self { _file }
+    }
+
+    #[cfg(not(windows))]
+    fn new(entry: PathBuf) -> Self {
+        Self::with(entry, std::io::ErrorKind::PermissionDenied)
+    }
+
+    #[cfg(not(windows))]
+    fn with(entry: PathBuf, error: std::io::ErrorKind) -> Self {
+        let mut unmovable = crate::materialize::UNMOVABLE.lock().unwrap();
+        unmovable.push((entry.clone(), error));
+        Self { entry }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut unmovable = crate::materialize::UNMOVABLE.lock().unwrap();
+        unmovable.retain(|(entry, _)| *entry != self.entry);
+    }
+}
+
+/// A project whose copies are in the shared store with `gvs`, else its own, linked once: how
+/// to link it again, its store, and its entry of `foo`.
+fn linked(root: &Path, gvs: bool) -> (impl Fn() -> Result<LinkStats, Error>, Store, PathBuf) {
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let (store, indices) = setup_store_with_files(root);
+    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs).with_hoist(false);
+    let aube_dir = project.join("node_modules/.aube");
+    let link = move || linker.link_all(&project, &make_graph(), &indices);
+    link().unwrap();
+    let stores = if gvs {
+        store.virtual_store_dir()
+    } else {
+        aube_dir.clone()
+    };
+    store.set_project_copies(move || aube_store::entries_in(&aube_dir).collect());
+    (link, store, stores.join("foo@1.0.0"))
+}
+
+#[test]
+fn a_copy_that_cannot_be_replaced_stays_only_if_it_is_whole() {
+    type Change = fn(&Path);
+    let changes: [(&str, bool, Change); 5] = [
+        ("nothing", true, |_| {}),
+        ("a file of its build", true, |package| {
+            std::fs::create_dir(package.join("build")).unwrap();
+            std::fs::write(package.join("build/addon.node"), "built").unwrap();
+        }),
+        ("another content", false, |package| {
+            std::fs::write(package.join("index.js"), "damaged").unwrap();
+        }),
+        ("a lost file", false, |package| {
+            std::fs::remove_file(package.join("index.js")).unwrap();
+        }),
+        ("a link to another package", false, |package| {
+            let link = package.with_file_name("bar");
+            aube_store::remove_entry(&link).unwrap();
+            crate::sys::create_dir_link(package, &link).unwrap();
+        }),
+    ];
+    for (gvs, (what, is_whole, change)) in [false, true]
+        .into_iter()
+        .flat_map(|gvs| changes.map(|change| (gvs, change)))
+    {
+        let what = format!("{what}, shared: {gvs}");
+        let dir = tempfile::tempdir().unwrap();
+        let (link, store, entry) = linked(dir.path(), gvs);
+        let index_js = entry.join("node_modules/foo/index.js");
+        change(index_js.parent().unwrap());
+        let changed = std::fs::read(&index_js).ok();
+
+        store.replace_copies("foo@1.0.0");
+        let held = Held::new(entry.clone());
+        let linked = link();
+        assert_eq!(std::fs::read(&index_js).ok(), changed, "{what}");
+        assert_eq!(aube_store::copy_stays(&entry), is_whole, "{what}");
+        match linked {
+            Ok(_) => assert!(is_whole, "{what}"),
+            Err(Error::NotReplaced {
+                package,
+                path,
+                help,
+                ..
+            }) => {
+                assert!(!is_whole, "{what}");
+                assert_eq!((package.as_str(), path), ("foo@1.0.0", entry.clone()));
+                assert_eq!(help.is_some(), cfg!(windows));
+            }
+            Err(error) => panic!("{what}: {error}"),
+        }
+
+        drop(held);
+        link().unwrap();
+        let content = std::fs::read_to_string(&index_js).unwrap();
+        assert_eq!(content, "module.exports = 'foo';", "{what}");
+        assert!(aube_store::copy_stays(&entry), "{what}");
+    }
+}
+
+/// Each place that needs a name in the virtual store for something else frees it this way.
+#[cfg(unix)]
+#[test]
+fn an_entry_that_cannot_be_removed_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (stores, entry) = (dir.path(), dir.path().join("foo@1.0.0"));
+    std::fs::create_dir(&entry).unwrap();
+    let allow = |mode| {
+        std::fs::set_permissions(stores, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let clear = || crate::sweep::clear_store_entry(&entry, &make_graph().packages["foo@1.0.0"]);
+
+    allow(0o555);
+    let cleared = clear();
+    allow(0o755);
+    let refused = matches!(&cleared, Err(Error::NotReplaced { path, .. }) if *path == entry);
+    assert!(refused, "{cleared:?}");
+    clear().unwrap();
+    assert!(!entry.exists());
+    clear().unwrap();
+}
+
+/// A folder in the lower layer of a container image can't be renamed, but its files can go.
+#[cfg(not(windows))]
+#[test]
+fn a_damaged_copy_of_a_lower_layer_is_replaced() {
+    for gvs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, store, entry) = linked(dir.path(), gvs);
+        let index_js = entry.join("node_modules/foo/index.js");
+        std::fs::write(&index_js, "damaged").unwrap();
+        store.replace_copies("foo@1.0.0");
+        let _held = Held::with(entry.clone(), std::io::ErrorKind::CrossesDevices);
+        link().unwrap();
+        let content = std::fs::read_to_string(&index_js).unwrap();
+        assert_eq!(content, "module.exports = 'foo';", "shared: {gvs}");
+        assert!(aube_store::copy_stays(&entry), "shared: {gvs}");
+    }
+}
+
 /// The store finds the copies of a package by names that the linker gives them.
 #[test]
 fn the_copies_of_a_package_are_found_by_its_key_in_the_graph() {

@@ -3,9 +3,9 @@ use tracing::trace;
 use crate::patches::{reconcile_patched_entries, record_applied_patches};
 use crate::pool::with_link_pool;
 use crate::sweep::{
-    EntryState, classify_entry_state, classify_local_entry_state, is_physical_importer, mkdirp,
-    remove_hidden_hoist_tree, sweep_dead_hidden_hoist_entries, sweep_stale_tmp_dirs,
-    sweep_stale_top_level_entries, try_remove_entry, try_remove_store_entry,
+    EntryState, classify_entry_state, classify_local_entry_state, clear_store_entry,
+    is_physical_importer, mkdirp, remove_hidden_hoist_tree, sweep_dead_hidden_hoist_entries,
+    sweep_stale_tmp_dirs, sweep_stale_top_level_entries, try_remove_entry, try_remove_store_entry,
 };
 use crate::{Error, HoistedPlacements, LinkStats, Linker, NodeLinker, hoisted, sys};
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
@@ -259,15 +259,7 @@ impl Linker {
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
             if replaced_on_full_install(local) {
-                try_remove_store_entry(&aube_entry);
-                if aube_entry.exists() {
-                    return Err(Error::Io(
-                        aube_entry,
-                        std::io::Error::other(
-                            "failed to remove stale local dependency materialization",
-                        ),
-                    ));
-                }
+                clear_store_entry(&aube_entry, pkg)?;
             }
             if copy_stays(&aube_entry) {
                 stats.packages_cached += 1;
@@ -843,15 +835,7 @@ impl Linker {
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
             if replaced_on_full_install(local) {
-                try_remove_store_entry(&aube_entry);
-                if aube_entry.exists() {
-                    return Err(Error::Io(
-                        aube_entry,
-                        std::io::Error::other(
-                            "failed to remove stale local dependency materialization",
-                        ),
-                    ));
-                }
+                clear_store_entry(&aube_entry, pkg)?;
             }
             if copy_stays(&aube_entry) {
                 stats.packages_cached += 1;
@@ -1508,16 +1492,7 @@ impl Linker {
             // what disk-materialize exists to prevent. Fail loudly
             // instead.
             if std::fs::read_link(&local_aube_entry).is_ok() {
-                try_remove_store_entry(&local_aube_entry);
-                if std::fs::symlink_metadata(&local_aube_entry).is_ok() {
-                    return Err(Error::Io(
-                        local_aube_entry.clone(),
-                        std::io::Error::other(
-                            "failed to remove stale shared-store link before \
-                             disk-materializing the package",
-                        ),
-                    ));
-                }
+                clear_store_entry(&local_aube_entry, pkg)?;
             }
             // Undeclared imports this ejected package makes are
             // resolved by the collective project-local hidden
@@ -1621,11 +1596,11 @@ impl Linker {
         // non-recursive `remove_dir` cannot clear that, and
         // the swallowed error then resurfaces as EEXIST /
         // os-183 from the junction/symlink creation below.
-        // `try_remove_store_entry` clears dir, symlink, junction,
+        // `clear_store_entry` clears dir, symlink, junction,
         // and dangling-link shapes alike — the same call
         // the git/tarball sibling path already uses.
         if matches!(state, EntryState::Stale) {
-            try_remove_store_entry(&local_aube_entry);
+            clear_store_entry(&local_aube_entry, pkg)?;
         }
         // Parent dirs were pre-created above the
         // par_iter; no per-package `mkdirp` here.

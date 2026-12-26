@@ -25,7 +25,7 @@ use cas::copy_dir_recursive;
 #[cfg(test)]
 pub(crate) use cas::parse_compress_store_gate;
 pub(crate) use cas::{cas_file_matches_len, cas_file_matches_name};
-pub use copies::{STAGING_PREFIX, copy_stays, entries_in, remove_entry};
+pub use copies::{STAGING_PREFIX, copy_stays, entries_in, keep_copy, remove_entry};
 #[cfg(test)]
 use git::{codeload_cache_paths, git_command, git_commit_matches, validate_git_positional};
 pub use index::{PackageIndex, StoredFile, index_content_fingerprint};

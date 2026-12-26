@@ -14507,6 +14507,39 @@ fn adds_patched_txt(text: &str) -> String {
     format!("--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+{text}\n")
 }
 
+/// Packages are put in place while others are still downloaded. If one can't be, the install
+/// ends with the error of that one and its code.
+#[test]
+fn an_install_ends_with_the_error_of_a_package_it_cannot_put_in_place() {
+    let registry = Registry::start(&[Package {
+        spec: "lib@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app",
+        "dependencies": { "lib": "1.0.0" },
+        "patchedDependencies": { "lib@1.0.0": "lib.patch" },
+    });
+    project.write("package.json", &manifest.to_string());
+    let edits_a_missing_file = "--- a/gone.js\n+++ b/gone.js\n@@ -1 +1 @@\n-one\n+two\n";
+    project.write("lib.patch", edits_a_missing_file);
+    for ci in ["true", "false"] {
+        let mut install = project.command(&["install", "--no-frozen-lockfile"]);
+        let out = install.env("CI", ci).output().unwrap();
+        let said = one_line(&String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(60), "CI={ci}: {said}");
+        for part in [
+            "ERR_NUB_PATCH_FAILED",
+            "failed to link lib@1.0.0",
+            "gone.js",
+        ] {
+            assert!(said.contains(part), "CI={ci}, {part}: {said}");
+        }
+        assert!(!said.contains("materializer"), "CI={ci}: {said}");
+    }
+}
+
 /// `patch-commit` writes to `patches/`, and Yarn to `.yarn/patches/`. A patch counts by where
 /// the project declares it, so an install after an edit of either one applies the new text.
 #[test]

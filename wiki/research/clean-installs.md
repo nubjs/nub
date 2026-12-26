@@ -42,6 +42,7 @@ There's one place for it, where an install also drops a tree that was linked in 
 - With a filter, or with `recursive-install=false`, only the projects that are installed are cleaned, as in pnpm. If the packages move from the shared store into the project, the ones that were linked before are linked again.
 - What npm and Yarn record about their tree in `.package-lock.json`, `.yarn-integrity`, or `.yarn-state.yml` goes in every project, since the next install would take it for a description of the new one.
 - Each package goes by its name first, in one rename. So a run that is stopped halfway leaves a package either whole or gone, and the next install adds the ones that are gone. A package that can't be renamed gets a mark before its files go, and the next install replaces it ([[vendor/aube/crates/aube-store/src/copies.rs#remove_entry]]).
+- On Windows a package can't be renamed while a program has it open. An install that has to replace one compares it with the new copy, file by file. A whole one stays, and otherwise the install ends with an error that names the package ([[vendor/aube/crates/aube-linker/src/materialize.rs#place_materialized_entry]]).
 - A `node_modules` that is a mount point, such as a Docker volume, is emptied and stays. A `modulesDir` outside its project isn't emptied.
 
 A `preinstall` finds the old packages, where npm's and pnpm's find none. And while the old packages are there, an install can't link the new ones during the download, so a clean install over an existing tree takes a little longer where the shared store is empty.
@@ -50,5 +51,6 @@ A `preinstall` finds the old packages, where npm's and pnpm's find none. And whi
 
 Every revision to this document, with the date and what changed.
 
+- 2026-12-25 — Added what an install does with a damaged package that a program has open.
 - 2026-12-25 — Added how a package is removed, for a run that is stopped halfway.
 - 2026-12-25 — Initial publication.

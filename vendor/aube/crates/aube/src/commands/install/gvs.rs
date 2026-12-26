@@ -1,6 +1,5 @@
-use crate::diagnostic::IntoDiagnostic;
 use crate::state;
-use miette::{Context, miette};
+use miette::miette;
 use std::path::{Path, PathBuf};
 
 pub(super) fn resolve_global_virtual_store_override(
@@ -961,9 +960,13 @@ pub(super) fn remove_packages(aube_dir: &Path, keep: &KeepPaths) -> miette::Resu
         if keep.covers(&dir, &real.join(name)) {
             continue;
         }
-        aube_store::remove_entry(&dir)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to remove {}", dir.display()))?;
+        aube_store::remove_entry(&dir).map_err(|error| {
+            let removed = format!("failed to remove {}: {error}", dir.display());
+            match aube_linker::still_open_help(&error) {
+                Some(help) => miette!(help = help, "{removed}"),
+                None => miette!("{removed}"),
+            }
+        })?;
     }
     Ok(())
 }
