@@ -7285,6 +7285,168 @@ async fn an_unchanged_git_dependency_spelled_another_way_keeps_its_reused_parent
     }
 }
 
+// `blockExoticSubdeps` keeps out what a resolve would bring in, and every install of the
+// lockfile installs what that has. No case may ask the network, so what isn't taken from
+// the lockfile fails.
+#[tokio::test]
+async fn what_the_lockfile_has_at_the_same_edge_passes_the_exotic_guard() {
+    let git = LocalSource::Git(aube_lockfile::GitSource {
+        url: "git+ssh://git@github.com/acme/child.git".to_string(),
+        committish: None,
+        resolved: "98e8ff1da1a89f93d1397a24d7413ed15421c139".to_string(),
+        integrity: None,
+        subpath: None,
+    });
+    let archive = |integrity: &str| {
+        LocalSource::RemoteTarball(aube_lockfile::RemoteTarballSource {
+            url: "https://example.com/child-1.0.0.tgz".to_string(),
+            integrity: integrity.to_string(),
+            git_hosted: false,
+        })
+    };
+    let (of_git, of_archive) = (
+        "github:acme/child#main",
+        "https://example.com/child-1.0.0.tgz",
+    );
+    let archive_of = |integrity| (archive(integrity), of_archive);
+    // Every one leaves the lockfile as it is but for what it names. Whether the parent is
+    // looked up again, though locked, for the override another dependency of it has got.
+    let same = |_: &mut LockfileGraph| {};
+    let unreached = |lock: &mut LockfileGraph| lock.importers.clear();
+    let of_another_parent = |lock: &mut LockfileGraph| {
+        let mut parent = lock.packages.remove("parent@1.0.0").unwrap();
+        parent.version = "0.9.0".to_string();
+        parent.dep_path = "parent@0.9.0".to_string();
+        lock.packages.insert(parent.dep_path.clone(), parent);
+        lock.importers.get_mut(".").unwrap()[0].dep_path = "parent@0.9.0".to_string();
+    };
+    type Edit<'a> = &'a dyn Fn(&mut LockfileGraph);
+    type Case<'a> = (&'a str, (LocalSource, &'a str), Edit<'a>, bool, bool);
+    let cases: [Case<'_>; 9] = [
+        ("a commit", (git.clone(), of_git), &same, false, true),
+        ("an archive", archive_of("sha512-a"), &same, false, true),
+        (
+            "below a parent looked up",
+            (git.clone(), of_git),
+            &same,
+            true,
+            true,
+        ),
+        (
+            "an archive below one",
+            archive_of("sha512-a"),
+            &same,
+            true,
+            true,
+        ),
+        ("no checksum", archive_of(""), &same, false, true),
+        (
+            "nothing leads to it",
+            (git.clone(), of_git),
+            &unreached,
+            false,
+            false,
+        ),
+        (
+            "another parent",
+            (git.clone(), of_git),
+            &of_another_parent,
+            false,
+            false,
+        ),
+        (
+            "another repository",
+            (git, "github:acme/fork#main"),
+            &same,
+            true,
+            false,
+        ),
+        (
+            "another address",
+            (archive("sha512-a"), "https://example.com/child-1.0.1.tgz"),
+            &same,
+            true,
+            false,
+        ),
+    ];
+    for (case, (source, asked), edit, looked_up, passes) in cases {
+        for block_locked_exotic_subdeps in [false, true] {
+            let client = Arc::new(aube_registry::client::RegistryClient::new(
+                "http://127.0.0.1:0",
+            ));
+            let overrides = looked_up.then(|| ("other".to_string(), "1.0.0".to_string()));
+            let mut resolver = Resolver::new(client)
+                .with_overrides(overrides.into_iter().collect())
+                .with_dependency_policy(crate::DependencyPolicy {
+                    block_locked_exotic_subdeps,
+                    ..Default::default()
+                });
+            let mut parent = make_packument("parent", &["1.0.0"], "1.0.0");
+            let declared = &mut parent.versions.get_mut("1.0.0").unwrap().dependencies;
+            declared.insert("child".to_string(), asked.to_string());
+            declared.insert("other".to_string(), "^1.0.0".to_string());
+            let other = make_packument("other", &["1.0.0"], "1.0.0");
+            for packument in [parent, other] {
+                let name = RegistryPackage::configured(&packument.name);
+                resolver.cache.insert(name, packument);
+            }
+            let key = source.dep_path("child");
+            let edge = key.strip_prefix("child@").unwrap().to_string();
+            let package = |name: &str, dep_path: &str| LockedPackage {
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                dep_path: dep_path.to_string(),
+                ..Default::default()
+            };
+            let packages = [
+                LockedPackage {
+                    dependencies: [
+                        ("child".to_string(), edge),
+                        ("other".to_string(), "1.0.0".to_string()),
+                    ]
+                    .into(),
+                    ..package("parent", "parent@1.0.0")
+                },
+                package("other", "other@1.0.0"),
+                LockedPackage {
+                    local_source: Some(source.clone()),
+                    ..package("child", &key)
+                },
+            ];
+            let row = DirectDep {
+                name: "parent".to_string(),
+                dep_path: "parent@1.0.0".to_string(),
+                dep_type: DepType::Production,
+                specifier: Some("1.0.0".to_string()),
+            };
+            let mut existing = LockfileGraph {
+                importers: [(".".to_string(), vec![row])].into(),
+                packages: packages.map(|it| (it.dep_path.clone(), it)).into(),
+                ..Default::default()
+            };
+            edit(&mut existing);
+            let mut manifest = PackageJson::default();
+            manifest
+                .dependencies
+                .insert("parent".to_string(), "1.0.0".to_string());
+
+            let resolved = resolver.resolve(&manifest, Some(&existing)).await;
+            let case = format!("{case}, {block_locked_exotic_subdeps}");
+            if passes && !block_locked_exotic_subdeps {
+                let graph = resolved.unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(
+                    graph.packages[&key].local_source,
+                    Some(source.clone()),
+                    "{case}"
+                );
+            } else {
+                let err = resolved.expect_err(&case).to_string();
+                assert!(err.contains("blockExoticSubdeps"), "{case}: {err}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_range_binds_to_the_registry_and_not_a_locked_url_package() {
     let client = Arc::new(aube_registry::client::RegistryClient::new(

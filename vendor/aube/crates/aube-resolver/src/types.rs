@@ -175,6 +175,8 @@ pub struct DependencyPolicy {
     pub trust_check: Option<crate::trust::TrustCheck>,
     pub block_exotic_subdeps: bool,
     pub allowed_sources: aube_util::AllowedSources,
+    /// Whether that includes one the lockfile has already.
+    pub block_locked_exotic_subdeps: bool,
 }
 
 impl Default for DependencyPolicy {
@@ -187,6 +189,7 @@ impl Default for DependencyPolicy {
             trust_check: Some(crate::trust::TrustCheck::default()),
             block_exotic_subdeps: true,
             allowed_sources: aube_util::AllowedSources::default(),
+            block_locked_exotic_subdeps: false,
         }
     }
 }

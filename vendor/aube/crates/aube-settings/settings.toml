@@ -901,6 +901,11 @@ docs = """
 When true, transitive deps referenced via `git+`, `file:`, or direct
 tarball URLs are rejected. Helps prevent supply-chain attacks via
 unexpected download sources.
+
+A git or tarball dependency that the lockfile already has for the same
+version of a package stays, until an update asks for it again. pnpm
+11.29, 12.23, and later reject it too, so it is rejected in a project
+that uses one of them, as in one that sets this for pnpm 10.
 """
 sources.cli = []
 sources.env = ["npm_config_block_exotic_subdeps", "NPM_CONFIG_BLOCK_EXOTIC_SUBDEPS", "AUBE_BLOCK_EXOTIC_SUBDEPS"]
