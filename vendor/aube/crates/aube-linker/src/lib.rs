@@ -37,8 +37,7 @@ pub use hoisted::{HoistedPlacements, ReusableHoisted};
 pub use link::build_nested_link_targets;
 pub use materialize::{build_marker_path, dep_link_path, validate_package_link_name};
 pub(crate) use materialize::{invalidate_stale_index_for_package, validate_index_key};
-pub use patches::Patches;
-pub use patches::{apply_multi_file_patch, copy_package_from_store};
+pub use patches::{Patch, PatchError, Patches, apply_multi_file_patch, copy_package_from_store};
 pub use pool::default_linker_parallelism;
 pub use quarantine::strip_quarantine_from_tree;
 pub use sweep::{

@@ -124,6 +124,7 @@ const SINCE: &[(&str, Release)] = &[
     ("strictDepBuilds", (10, 3, 0)),
     ("syncInjectedDepsAfterScripts", (10, 5, 0)),
     ("allowUnusedPatches", (10, 7, 0)),
+    ("ignorePatchFailures", (10, 7, 0)),
     ("dangerouslyAllowAllBuilds", (10, 9, 0)),
     ("catalogMode", (10, 12, 0)),
     ("ci", (10, 12, 0)),
@@ -155,6 +156,7 @@ const SINCE: &[(&str, Release)] = &[
 /// The release that stopped reading each of these.
 const UNTIL: &[(&str, Release)] = &[
     ("allowNonAppliedPatches", (11, 0, 0)),
+    ("ignorePatchFailures", (11, 0, 0)),
     ("managePackageManagerVersions", (11, 0, 0)),
     ("neverBuiltDependencies", (11, 0, 0)),
     ("onlyBuiltDependencies", (11, 0, 0)),

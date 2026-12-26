@@ -14576,6 +14576,90 @@ fn an_edited_patch_is_applied_wherever_its_file_is() {
     }
 }
 
+/// pnpm 9 and 10 install a package although its patch doesn't fit if the key names no
+/// version, and pnpm 10 goes by `ignorePatchFailures` where a project sets it. All others
+/// stop, also where such a package is in the store that projects share. A patch whose change
+/// is in the package already stops none.
+#[test]
+fn a_patch_that_does_not_fit_stops_an_install_where_it_stops_the_projects_pnpm() {
+    let registry = Registry::start(&[Package {
+        spec: "@acme/lib@1.0.0",
+        source: "module.exports = 'two'\n",
+        ..Default::default()
+    }]);
+    let changes = |from: &str, to: &str| {
+        let [from, to] = [from, to].map(|it| format!("module.exports = '{it}'"));
+        format!("--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-{from}\n+{to}\n")
+    };
+    let (warning, error) = ("WARN_NUB_PATCH_NOT_APPLIED", "ERR_NUB_PATCH_FAILED");
+    let mut misfit = String::new();
+    for (layout, ci) in [("isolated", "false"), ("hoisted", "true")] {
+        for (manager, key, setting, goes_on) in [
+            ("pnpm@9.15.9", "@acme/lib", None, true),
+            ("pnpm@9.15.9", "@acme/lib@1.0.0", Some(true), false),
+            ("pnpm@10.34.10", "@acme/lib", None, true),
+            ("pnpm@10.34.10", "@acme/lib", Some(false), false),
+            ("pnpm@10.34.10", "@acme/lib@1.0.0", None, false),
+            ("pnpm@10.34.10", "@acme/lib@1.0.0", Some(true), true),
+            ("pnpm@11.29.1", "@acme/lib", Some(true), false),
+            ("", "@acme/lib", None, false),
+        ] {
+            let case = format!("{manager}, {key}, {setting:?}, {layout}");
+            let project = registry.project();
+            project.configure(&format!("node-linker={layout}"));
+            let mut manifest = json!({ "name": "app", "dependencies": { "@acme/lib": "1.0.0" } });
+            let mut patches = json!({ "patchedDependencies": { key: "lib.patch" } });
+            if let Some(setting) = setting {
+                patches["ignorePatchFailures"] = setting.into();
+            }
+            if manager.is_empty() {
+                manifest["patchedDependencies"] = patches["patchedDependencies"].clone();
+            } else {
+                manifest["packageManager"] = manager.into();
+            }
+            if setting == Some(true) && !manager.starts_with("pnpm@9") {
+                project.write("pnpm-workspace.yaml", &patches.to_string());
+            } else if !manager.is_empty() {
+                manifest["pnpm"] = patches;
+            }
+            project.write("package.json", &manifest.to_string());
+            let run = |args: &[&str]| {
+                let out = project.command(args).env("CI", ci).output().unwrap();
+                let said = one_line(&String::from_utf8_lossy(&out.stderr));
+                (out.status.success(), said)
+            };
+
+            // One that stops finds the package in the store, as one that went on left it.
+            if goes_on {
+                misfit = changes("zero", &case);
+            }
+            project.write("lib.patch", &misfit);
+            let (installs, said) = run(&["install", "--no-frozen-lockfile"]);
+            assert_eq!(installs, goes_on, "{case}: {said}");
+            let code = if goes_on { warning } else { error };
+            assert!(said.contains(code), "{case}: {said}");
+            assert!(said.contains("@acme/lib@1.0.0"), "{case}: {said}");
+            if goes_on {
+                assert!(said.contains("lib.patch"), "{case}: {said}");
+                assert_eq!(project.load("@acme/lib"), "two", "{case}");
+                let locked = project.read("pnpm-lock.yaml");
+                assert!(locked.contains("path: lib.patch"), "{case}: {locked}");
+                let (installs, said) = run(&["ci"]);
+                assert!(installs && said.contains(warning), "{case}: {said}");
+                assert_eq!(project.load("@acme/lib"), "two", "{case}");
+                assert_eq!(project.read("pnpm-lock.yaml"), locked, "{case}");
+            }
+            let (edits, said) = run(&["patch", "@acme/lib@1.0.0", "--edit-dir", "edits"]);
+            assert_eq!(edits, goes_on, "{case}: {said}");
+
+            project.write("lib.patch", &changes("one", "two"));
+            let (installs, said) = run(&["install", "--no-frozen-lockfile"]);
+            assert!(installs && !said.contains(warning), "{case}: {said}");
+            assert_eq!(project.load("@acme/lib"), "two", "{case}");
+        }
+    }
+}
+
 /// npm 12 applies the `patchedDependencies` of `package.json` and records each package's
 /// patch, by path and hash, so a frozen install refuses a lockfile with others. Older ones
 /// ignore the field and drop the record: a lockfile without any installs as it is wherever

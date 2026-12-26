@@ -1042,6 +1042,14 @@ impl PackageJson {
         out
     }
 
+    /// pnpm 10's `ignorePatchFailures`: the manifest half, as in [`Self::allow_unused_patches`].
+    pub fn ignore_patch_failures(&self) -> Option<bool> {
+        let objects = self.pnpm_aube_objects();
+        objects
+            .filter_map(|settings| settings.get("ignorePatchFailures")?.as_bool())
+            .last()
+    }
+
     /// The `dependenciesMeta` field.
     pub fn dependencies_meta(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
         self.extra.get("dependenciesMeta")?.as_object()
