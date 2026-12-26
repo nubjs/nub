@@ -28,10 +28,11 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockfileGraph;
 use aube_registry::VersionMetadata;
 use aube_resolver::ReadPackageHook;
-use miette::{IntoDiagnostic, Result, WrapErr, miette};
+use miette::{Result, WrapErr, miette};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

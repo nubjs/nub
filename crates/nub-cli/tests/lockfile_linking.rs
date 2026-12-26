@@ -361,10 +361,13 @@ impl Registry {
                     .map(|pkg| {
                         let (spec, version) = (pkg.spec, split(pkg.spec).1);
                         format!(
-                            "\n{spec}:\n  version \"{version}\"\n  resolved \"{}\"\n  integrity {}\n{}",
+                            "\n{spec}:\n  version \"{version}\"\n  resolved \"{}\"\n  integrity {}\n{}{}",
                             tarball(pkg),
                             self.integrity[spec],
                             section("dependencies", pkg.dependencies, &|v| format!(" \"{v}\"")),
+                            section("optionalDependencies", pkg.optional, &|v| {
+                                format!(" \"{v}\"")
+                            }),
                         )
                     })
                     .collect();
@@ -375,23 +378,29 @@ impl Registry {
                 let blocks: String = locked
                     .map(|pkg| {
                         let (name, version) = split(pkg.spec);
-                        let meta: String = pkg
-                            .meta_peers
-                            .iter()
-                            .map(|peer| format!("    {peer}:\n      optional: true\n"))
-                            .collect();
+                        let optional = |section: &str, names: Vec<&str>| {
+                            let lines: String = names
+                                .iter()
+                                .map(|name| format!("    {name}:\n      optional: true\n"))
+                                .collect();
+                            match names.is_empty() {
+                                true => String::new(),
+                                false => format!("  {section}:\n{lines}"),
+                            }
+                        };
                         format!(
-                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}{}\"\n{}{}{}{}  languageName: node\n  linkType: hard\n",
+                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}{}\"\n{}{}{}{}{}  languageName: node\n  linkType: hard\n",
                             match pkg.moved {
                                 true => format!("::__archiveUrl={}", escaped(&tarball(pkg))),
                                 false => String::new(),
                             },
-                            section("dependencies", pkg.dependencies, &npm),
+                            section("dependencies", &[pkg.dependencies, pkg.optional].concat(), &npm),
                             section("peerDependencies", pkg.peers, &|v| format!(": \"{v}\"")),
-                            match pkg.meta_peers {
-                                [] => String::new(),
-                                _ => format!("  peerDependenciesMeta:\n{meta}"),
-                            },
+                            optional(
+                                "dependenciesMeta",
+                                pkg.optional.iter().map(|spec| split(spec).0).collect(),
+                            ),
+                            optional("peerDependenciesMeta", pkg.meta_peers.to_vec()),
                             match pkg.os {
                                 [] => String::new(),
                                 _ => format!("  conditions: os={}\n", pkg.os.join(" | os=")),
@@ -1890,6 +1899,92 @@ fn a_converted_berry_lockfile_records_every_integrity() {
     for spec in specs {
         let entry = format!("resolution: {{integrity: {}}}", registry.integrity[spec]);
         assert!(lock.contains(&entry), "no {entry} in\n{lock}");
+    }
+}
+
+/// pnpm goes by the `snapshots` of its lockfile: it installs a package for another
+/// platform if nothing there says that only optional dependencies need it.
+#[test]
+fn a_converted_lockfile_has_the_snapshots_of_a_resolved_one() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        runs: true,
+        ..package(spec)
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["host@1.0.0", "themed@1.0.0"],
+            optional: &["foreign@1.0.0"],
+            ..package("tool@1.0.0")
+        },
+        Package {
+            os: &["aix"],
+            dependencies: &["under@1.0.0"],
+            ..package("foreign@1.0.0")
+        },
+        package("under@1.0.0"),
+        package("host@1.0.0"),
+        Package {
+            peers: &["host@1.0.0"],
+            meta_peers: &["theme"],
+            ..package("themed@1.0.0")
+        },
+        manager("npm@11.21.3"),
+        manager("pnpm@11.5.0"),
+        manager("bun@1.5.0"),
+    ]);
+    let specs = [
+        "tool@1.0.0",
+        "foreign@1.0.0",
+        "under@1.0.0",
+        "host@1.0.0",
+        "themed@1.0.0",
+    ];
+    let project = |manager: &str| {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&specs[..1]),
+        });
+        let kind = match manager {
+            "yarn@1.22.22" => LockfileKind::Yarn,
+            "yarn@4.12.0" => LockfileKind::YarnBerry,
+            manager => {
+                project.write("package.json", &manifest.to_string());
+                project.nub(&["pm", "use", manager]);
+                project.nub(&["install", "--lockfile-only"]);
+                return project;
+            }
+        };
+        manifest["packageManager"] = manager.into();
+        project.write("package.json", &manifest.to_string());
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write("yarn.lock", &registry.lockfile(kind, &specs[..1], &specs));
+        project
+    };
+    let snapshots = |project: &Project, file: &str| {
+        let lockfile = project.read(file);
+        let (_, snapshots) = lockfile.split_once("\nsnapshots:\n").unwrap();
+        snapshots.to_string()
+    };
+    let resolved = snapshots(&project("pnpm@11.5.0"), "pnpm-lock.yaml");
+    assert_eq!(resolved.matches("optional: true").count(), 2, "{resolved}");
+    for text in ["themed@1.0.0(host@1.0.0)", "transitivePeerDependencies"] {
+        assert!(resolved.contains(text), "{text}:\n{resolved}");
+    }
+    for from in ["npm@11.21.3", "yarn@1.22.22", "yarn@4.12.0", "bun@1.5.0"] {
+        for (switch, file) in [
+            (&["pm", "use", "pnpm@11.5.0"][..], "pnpm-lock.yaml"),
+            (&["pm", "use", "nub"], "nub.lock"),
+            (&["import"], "pnpm-lock.yaml"),
+        ] {
+            let project = project(from);
+            project.nub(switch);
+            assert_eq!(snapshots(&project, file), resolved, "{from}: {switch:?}");
+        }
     }
 }
 
@@ -9439,11 +9534,121 @@ fn a_bun_project_keeps_the_optional_peers_its_lockfile_has() {
             let _ = std::fs::remove_dir_all(member.join("node_modules"));
             project.nub(&["install", "--frozen-lockfile"]);
             assert_eq!(installed(), [installs, installs, true], "{case}, {to}");
+            if installs {
+                // pnpm's frozen install refuses a version outside the range.
+                let fits = range.unwrap().replace('^', "");
+                assert_eq!(version_at(&found_from(&member, "peer")), fits, "{case}");
+            }
             for written in ["package-lock.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
                 let _ = std::fs::remove_file(project.dir.join(written));
             }
         }
     }
+}
+
+/// Yarn installs none of a project's own peers, npm and Bun the required ones, and pnpm all
+/// of them. A switch adds what the new one installs, or its frozen install would refuse the
+/// lockfile.
+#[test]
+fn a_switch_adds_the_own_peers_that_the_new_package_manager_installs() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        runs: true,
+        ..package(spec)
+    };
+    let registry = Registry::start(&[
+        package("host@1.0.0"),
+        package("needed@1.0.0"),
+        package("tested@1.0.0"),
+        package("tested@2.0.0"),
+        Package {
+            peers: &["host@1.0.0"],
+            ..package("extra@1.0.0")
+        },
+        manager("npm@11.21.3"),
+        manager("pnpm@11.29.1"),
+        manager("yarn@1.22.22"),
+        manager("bun@1.5.0"),
+    ]);
+    let all = [true; 2];
+    let required = [true, false];
+    let targets = [
+        ("pnpm@11.29.1", "pnpm-lock.yaml", all),
+        ("npm@11.21.3", "package-lock.json", required),
+        ("bun@1.5.0", "bun.lock", required),
+        ("nub", "nub.lock", required),
+        ("yarn@1.22.22", "yarn.lock", [false; 2]),
+    ];
+    for (from, importer) in [
+        ("yarn@1.22.22", ""),
+        ("npm@11.21.3", ""),
+        ("npm@11.21.3", "packages/a"),
+        ("bun@1.5.0", ""),
+        ("bun@1.5.0", "packages/a"),
+    ] {
+        for (to, lockfile, installs) in targets.into_iter().filter(|it| it.0 != from) {
+            let case = format!("{from} to {to}, {importer:?}");
+            let own = json!({
+                "dependencies": { "host": "1.0.0" },
+                "devDependencies": { "tested": "1.0.0" },
+                "peerDependencies": { "needed": "^1.0.0", "extra": "^1.0.0", "tested": "2" },
+                "peerDependenciesMeta": {
+                    "extra": { "optional": true }, "tested": { "optional": true },
+                },
+            });
+            let project = if importer.is_empty() {
+                registry.workspace(from, &own, &[])
+            } else {
+                registry.workspace(from, &json!({}), &[("a", own)])
+            };
+            if from.starts_with("yarn") {
+                let locked = &["host@1.0.0", "tested@1.0.0"];
+                let lock = registry.lockfile(LockfileKind::Yarn, locked, locked);
+                project.write("yarn.lock", &lock);
+            } else {
+                project.nub(&["install"]);
+            }
+            project.nub(&["pm", "use", to]);
+            let switched = project.read(lockfile);
+            if to.starts_with("yarn") {
+                assert!(!switched.contains("needed"), "{case}:\n{switched}");
+            }
+
+            for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
+                for dir in ["", importer] {
+                    let modules = project.dir.join(dir).join("node_modules");
+                    let _ = std::fs::remove_dir_all(modules);
+                }
+                project.nub(args);
+                let from = project.dir.join(importer);
+                let has = |name| {
+                    let mut dirs = from.ancestors().take(3);
+                    dirs.any(|dir| dir.join("node_modules").join(name).exists())
+                };
+                let installed = ["needed", "extra"].map(has);
+                assert_eq!(installed, installs, "{case}, {args:?}:\n{switched}");
+                let tested = version_at(&found_from(&from, "tested"));
+                assert_eq!(tested, "1.0.0", "{case}: the project's devDependency");
+                assert_eq!(project.read(lockfile), switched, "{case}, {args:?}");
+            }
+        }
+    }
+
+    // Without one that can't be resolved the lockfile is what it was.
+    let own = json!({ "dependencies": { "host": "1.0.0" },
+        "peerDependencies": { "absent": "1" },
+        "peerDependenciesMeta": { "absent": { "optional": true } } });
+    let project = registry.workspace("npm@11.21.3", &own, &[]);
+    project.nub(&["install"]);
+    let switched = project.run(&["pm", "use", "pnpm@11.29.1"]);
+    let said = String::from_utf8_lossy(&switched.stderr);
+    assert!(switched.status.success(), "{said}");
+    let warned = said.contains("the lockfile lacks peerDependencies");
+    assert!(warned, "{said}");
+    assert!(project.read("pnpm-lock.yaml").contains("host@1.0.0"));
 }
 
 /// Bun leaves out what is made for another system although it is required, and what only

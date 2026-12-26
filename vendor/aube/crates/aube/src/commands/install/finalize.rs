@@ -15,8 +15,9 @@ use super::sweep::{linked_entries, sweep_orphaned_aube_entries};
 use super::workspace::importer_project_dir;
 use super::{InstallPhaseTimings, delta, gvs, unreviewed_builds};
 use crate::commands::inject;
+use crate::diagnostic::IntoDiagnostic;
 use crate::state;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct FinalizePhaseInput<'a> {

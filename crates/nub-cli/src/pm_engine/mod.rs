@@ -4136,19 +4136,24 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
 /// Fill in what a lockfile being converted doesn't record and its `target` needs
 /// (a yarn v1 one has no peers or platforms, a yarn 2+ one no integrity, a pnpm
 /// one no archive URLs), from the engine's store and registry, and refuse one
-/// that lacks an entry it needs.
+/// that lacks an entry it needs. `per_project` is for a lockfile in each project.
 fn backfill_imported_graph(
     graph: &mut aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
     target: aube_lockfile::LockfileKind,
     root: &Path,
+    per_project: bool,
 ) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("failed to build the lockfile conversion's tokio runtime")?
         .block_on(aube::commands::install::backfill_imported_graph(
-            graph, kind, target, root,
+            graph,
+            kind,
+            target,
+            root,
+            per_project,
         ))
         .map_err(present::carry)
 }

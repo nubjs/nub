@@ -3,6 +3,7 @@
 
 use super::install::settings::resolve_trust_check;
 use super::release_age;
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use aube_registry::{NetworkMode, RegistryPackage};
 use aube_resolver::{
@@ -12,7 +13,7 @@ use aube_resolver::{
 use aube_settings::{ResolveCtx, resolved};
 use aube_store::Store;
 use aube_util::named_registry::plain_version;
-use miette::{IntoDiagnostic, miette};
+use miette::miette;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;

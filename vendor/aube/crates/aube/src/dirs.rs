@@ -5,7 +5,8 @@
 //! it with [`set_cwd`] instead of spawning a fresh `aube` process just to
 //! get clean global state.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 

@@ -8,7 +8,8 @@
 //! and the workspace file's. Of the last two, `aube_util::PnpmSettings`
 //! says which one a pnpm project's major reads.
 
-use miette::{Context, IntoDiagnostic, Result, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, Result, miette};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

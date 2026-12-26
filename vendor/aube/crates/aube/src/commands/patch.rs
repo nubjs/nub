@@ -22,8 +22,9 @@
 //! `name@version` store entry (`file:`, git, tarball) falls back to
 //! snapshotting the linked tree, and its recommit appends instead.
 
+use crate::diagnostic::IntoDiagnostic;
 use crate::patches::{ResolvedPatch, copy_dir_all};
-use miette::{Context, IntoDiagnostic, Result, miette};
+use miette::{Context, Result, miette};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

@@ -10,8 +10,9 @@
 //! Lines are read and written through [`aube_npmrc`], the same grammar every
 //! reader applies, so a value that holds `#`, `;` or `=` reads back as set.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub, registry_uri_key_pub};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::path::{Path, PathBuf};
 
 /// Re-export of [`registry_uri_key_pub`] under the name used elsewhere

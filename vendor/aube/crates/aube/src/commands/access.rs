@@ -1,7 +1,8 @@
 //! `aube access` — manage package visibility and team access on an npm registry.
 
 use crate::commands::{make_client, make_writing_client, split_name_spec};
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct AccessArgs {

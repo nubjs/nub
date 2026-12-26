@@ -1,4 +1,5 @@
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 use super::bin_linking::materialized_pkg_dir;
 use super::node_gyp_bootstrap;
@@ -1575,7 +1576,7 @@ pub(super) async fn run_import_on_blocking(
     strict_integrity: bool,
     strict_pkg_content_check: bool,
 ) -> miette::Result<(aube_store::PackageIndex, std::time::Duration)> {
-    use miette::IntoDiagnostic;
+    use crate::diagnostic::IntoDiagnostic;
     tokio::task::spawn_blocking(move || -> miette::Result<_> {
         let import_start = std::time::Instant::now();
         let index = import_verified_tarball_streamed(

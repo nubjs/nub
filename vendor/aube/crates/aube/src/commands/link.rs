@@ -1,5 +1,6 @@
 use super::{symlink_dir, validate_link_name};
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct LinkArgs {

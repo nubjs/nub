@@ -8,9 +8,10 @@
 //! No state changes — this is a pure read. Doesn't touch `node_modules/`,
 //! doesn't hit the network, doesn't take the project lock.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
 use aube_util::named_registry::plain_version;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

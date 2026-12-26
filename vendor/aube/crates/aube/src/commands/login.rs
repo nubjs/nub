@@ -15,8 +15,9 @@
 //! scope's packages to the right registry without further config.
 
 use crate::commands::npmrc::{NpmrcEdit, registry_host_key, resolve_registry, user_npmrc_path};
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::config::npmrc_token_key_scope;
-use miette::{IntoDiagnostic, miette};
+use miette::miette;
 use std::io::{BufRead, IsTerminal};
 use std::time::{Duration, Instant};
 

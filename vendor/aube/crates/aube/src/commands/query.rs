@@ -5,8 +5,9 @@
 //! and filters them with simple selector predicates. No registry or security
 //! service calls are made.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

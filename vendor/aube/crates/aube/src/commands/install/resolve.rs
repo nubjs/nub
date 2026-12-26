@@ -1855,6 +1855,11 @@ pub async fn fill_missing_entries(
 /// migrating a yarn or pnpm lockfile
 /// (`fetch_necessary_package_metadata_after_yarn_or_pnpm_migration`).
 ///
+/// Then it goes through what a resolve ends with. An install takes a pnpm-format
+/// lockfile for resolved and restores neither the copy that a package has of each peer
+/// nor the mark on what only optional dependencies need, without which pnpm 10 installs
+/// that for every platform. `per_project` is for a lockfile in each project.
+///
 /// The overrides it records are those the project's config has for the target, so
 /// that config is in place by now.
 ///
@@ -1868,6 +1873,7 @@ pub async fn backfill_imported_graph(
     kind: LockfileKind,
     target: LockfileKind,
     project_dir: &Path,
+    per_project: bool,
 ) -> miette::Result<()> {
     let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
         .map_err(miette::Report::new)?;
@@ -1880,7 +1886,7 @@ pub async fn backfill_imported_graph(
     if kind == LockfileKind::Bun && target != kind {
         drop_kept_peers(graph, target, project_dir);
     }
-    super::folders::resolve_folders(graph, target, project_dir, &manifest).await?;
+    super::folders::resolve_folders_and_peers(graph, target, project_dir, &manifest).await?;
     let holes = if kind == LockfileKind::Yarn {
         graph.edges_without_entry()
     } else {
@@ -1912,6 +1918,13 @@ pub async fn backfill_imported_graph(
     }
     if target.requires_tarball_url() {
         crate::commands::record_tarball_urls(&client, graph);
+    }
+    if target.records_peer_contexts() {
+        let read = std::mem::take(graph);
+        *graph = aube_resolver::peer_pass_for_import(read, kind, project_dir, per_project);
+    }
+    if !kind.records_peer_contexts() {
+        crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     }
     Ok(())
 }

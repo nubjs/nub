@@ -869,16 +869,7 @@ fn write_converted(
         .map_err(carry)
         .context("reading package.json for the lockfile conversion")?;
     let to_kind = target_kind(target);
-    super::backfill_imported_graph(&mut graph, from_kind, to_kind, root)?;
-    // A pnpm-format lockfile is read back as already peer-resolved, so an npm,
-    // yarn or bun source (no peer contexts recorded) gets the pass `nub import`
-    // runs; without it the written snapshots lack peer suffixes and the edges
-    // of resolved optional peers.
-    let graph = if matches!(to_kind, LockfileKind::Pnpm | LockfileKind::Aube) {
-        aube_resolver::peer_pass_for_import(graph, from_kind, root, false)
-    } else {
-        graph
-    };
+    super::backfill_imported_graph(&mut graph, from_kind, to_kind, root, false)?;
     let written = aube_lockfile::write_lockfile_as(root, &graph, &manifest, to_kind)
         .map_err(carry)
         .with_context(|| format!("writing {}", lockfile_name(target)))?;
