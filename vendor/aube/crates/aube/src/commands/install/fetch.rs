@@ -1960,7 +1960,8 @@ mod tests {
     }
 
     // pnpm installs a `file:` directory as `pack` would publish it: the `files` field and
-    // `.npmignore` decide, and `deployAllFiles` brings every file back.
+    // `.npmignore` decide, and `deployAllFiles` brings every file back. None of them brings
+    // what an install is writing there.
     #[tokio::test]
     async fn a_file_directory_installs_the_files_pack_would_publish() {
         let dir = tempfile::tempdir().unwrap();
@@ -1982,7 +1983,8 @@ mod tests {
         ] {
             let path = dir.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
+            std::fs::write(&path, body).unwrap();
+            std::fs::write(aube_util::fs_atomic::sibling_tempdir(&path), body).unwrap();
         }
         let store = std::sync::Arc::new(aube_store::Store::at(dir.path().join("store")));
         store.prepare_for_write().unwrap();

@@ -114,6 +114,11 @@ fn collect_directory_fingerprints(
     Ok(entries)
 }
 
+/// What is no file of a local package, in whichever directory of it.
+fn is_passed_over(name: &str) -> bool {
+    matches!(name, ".git" | "node_modules") || aube_util::fs_atomic::is_own_sibling(name)
+}
+
 fn collect_directory_fingerprints_recursive(
     base: &Path,
     current: &Path,
@@ -124,14 +129,12 @@ fn collect_directory_fingerprints_recursive(
         .map_err(|e| Error::Tar(format!("read_dir {}: {e}", current.display())))?;
     for entry in dir_entries {
         let entry = entry.map_err(|e| Error::Tar(format!("read_dir entry: {e}")))?;
+        if is_passed_over(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         let file_type = entry
             .file_type()
             .map_err(|e| Error::Tar(format!("file_type: {e}")))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if matches!(name.as_ref(), ".git" | "node_modules") {
-            continue;
-        }
         let path = entry.path();
         if file_type.is_dir() {
             collect_directory_fingerprints_recursive(base, &path, hash_content, entries)?;
@@ -193,8 +196,8 @@ fn fingerprint_file(
 impl Store {
     /// Import every file under a directory into the store, producing a
     /// `PackageIndex` keyed by paths relative to `dir`. Used by `file:`
-    /// deps pointing at an on-disk package directory. Common noise
-    /// (`.git`, `node_modules`) is skipped so local packages don't drag
+    /// deps pointing at an on-disk package directory. What
+    /// [`is_passed_over`] is skipped so local packages don't drag
     /// the target's own installed deps into the virtual store.
     pub fn import_directory(&self, dir: &Path) -> Result<PackageIndex, Error> {
         let mut index = PackageIndex::default();
@@ -213,14 +216,12 @@ impl Store {
         for entry in entries {
             let entry =
                 entry.map_err(|e| Error::Tar(format!("read_dir {}: {e}", current.display())))?;
+            if is_passed_over(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             let file_type = entry
                 .file_type()
                 .map_err(|e| Error::Tar(format!("file_type: {e}")))?;
-            let name_os = entry.file_name();
-            let name_str = name_os.to_string_lossy();
-            if matches!(name_str.as_ref(), ".git" | "node_modules") {
-                continue;
-            }
             let path = entry.path();
             if file_type.is_dir() {
                 self.import_directory_recursive(base, &path, index)?;
@@ -917,6 +918,12 @@ mod directory_fingerprint_tests {
             metadata_hash,
             directory_metadata_fingerprint(&source, &bundled).unwrap()
         );
+
+        // An install is writing a lockfile there.
+        let writing = aube_util::fs_atomic::sibling_tempdir(&source.join("pnpm-lock.yaml"));
+        std::fs::write(writing, b"lockfileVersion: ").unwrap();
+        let hashes = directory_fingerprints(&source, &bundled).unwrap();
+        assert_eq!(hashes, (content_hash.clone(), metadata_hash.clone()));
 
         let before_content = content_hash;
         std::fs::write(source.join("lib/index.js"), b"module.exports = 'v2';\n").unwrap();
