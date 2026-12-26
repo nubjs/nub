@@ -1,5 +1,4 @@
 use super::delta;
-use super::index_remap::strip_peer_context_suffix;
 use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_store::copy_stays;
@@ -177,7 +176,7 @@ pub(super) async fn plan_virtual_store(
     // The graph is known here, and nothing of it is in place yet.
     for (dep_path, package) in &graph.packages {
         if force {
-            store.replace_copies(strip_peer_context_suffix(dep_path));
+            store.replace_copies(aube_lockfile::without_peers(dep_path));
         }
         if let Some(name) = &package.alias_of {
             store.add_alias(name, &package.version, &package.name);

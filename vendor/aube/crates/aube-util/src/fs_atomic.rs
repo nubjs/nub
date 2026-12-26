@@ -239,6 +239,8 @@ fn create(path: &Path, access: &Access) -> io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    #[cfg(not(unix))]
+    let _ = access;
     options.open(path)
 }
 
