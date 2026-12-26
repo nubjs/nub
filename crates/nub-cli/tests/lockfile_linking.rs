@@ -29677,6 +29677,32 @@ fn a_version_that_lost_its_evidence_stops_an_install() {
     assert_eq!(project.installed("signed"), "1.1.0");
 }
 
+/// Many projects approve only some of their releases on npm and publish the others from CI. A
+/// release after an approved one needs a trusted publisher, not another approval.
+#[test]
+fn an_approval_on_npm_counts_for_the_release_that_has_it() {
+    let (approved, both): (&[&str], &[&str]) = (&["approver"], &["publisher", "provenance"]);
+    let registry = Registry::start(
+        &[
+            two_releases(["back@1.0.0", "back@1.1.0"], [approved, both]),
+            two_releases(["up@1.0.0", "up@1.1.0"], [both, approved]),
+            two_releases(["down@1.0.0", "down@1.1.0"], [approved, &["provenance"]]),
+        ]
+        .concat(),
+    );
+    for manager in ["npm@11.21.3", "nub@1.0.0"] {
+        let project = registry.project();
+        project.depend(manager, &["back", "up", "down"]);
+        // The check leaves out what is this old.
+        let npmrc = project.read(".npmrc") + "trustPolicyIgnoreAfter=0\n";
+        project.write(".npmrc", &npmrc);
+        project.nub(&["install"]);
+        for (name, version) in [("back", "1.1.0"), ("up", "1.1.0"), ("down", "1.0.0")] {
+            assert_eq!(project.installed(name), version, "{manager}, {name}");
+        }
+    }
+}
+
 /// `add` saves the version that the install takes, or none.
 #[test]
 fn add_passes_over_a_version_the_trust_policy_refuses() {
