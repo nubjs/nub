@@ -177,23 +177,77 @@ pub(super) fn parse_berry_str(
                 format!("yarn berry block '{key_str}' has no resolution"),
             )
         })?;
-        let (res_name, res_protocol, res_body) = parse_berry_spec(resolution).ok_or_else(|| {
+        let malformed = || {
             Error::parse(
                 path,
                 format!("yarn berry block '{key_str}' has malformed resolution '{resolution}'"),
             )
-        })?;
-
-        // Yarn reads a local path relative to the workspace or package that declared
-        // it; aube reads it from the project root, so rebase it.
-        let base_dir = specs
+        };
+        let declared_in = specs
             .iter()
             .find_map(|spec| spec_locator(spec))
             .and_then(|locator| locator_dir(&locator));
+        // The project's patch file, from the project root. Yarn has patches of its own
+        // as well (`builtin<compat/resolve>`), which are no files.
+        let (patch, is_patched_by_yarn_alone) = match parse_berry_spec(resolution)
+            .ok_or_else(malformed)?
+        {
+            (_, "patch", body) => match patch_protocol_path(body) {
+                PatchSelector::Single { path, in_project } => {
+                    let dir = declared_in.as_deref().filter(|_| !in_project);
+                    let path = rebase_on_workspace(dir.unwrap_or("."), Path::new(&path));
+                    (Some(path), false)
+                }
+                PatchSelector::Skip => (None, true),
+                PatchSelector::Multiple => {
+                    return Err(Error::parse(
+                        path,
+                        format!(
+                            "yarn berry patch block '{key_str}' lists multiple patch files in one selector; aube applies one patch per package"
+                        ),
+                    ));
+                }
+            },
+            _ => (None, false),
+        };
+        // A patched package comes from where the package that Yarn patched does.
+        let source = unpatched(resolution).ok_or_else(malformed)?;
+        let (res_name, res_protocol, res_body) = parse_berry_spec(&source).ok_or_else(malformed)?;
+
+        // Yarn reads a local path relative to the workspace or package that declared
+        // it; aube reads it from the project root, so rebase it.
+        let base_dir = spec_locator(&source)
+            .and_then(|locator| locator_dir(&locator))
+            .or(declared_in);
         let local_path = || {
-            let path = strip_hash_fragment(res_body);
-            let path = Path::new(path.split_once("::").map_or(path, |(path, _)| path));
+            let path = Path::new(path_of(res_body));
             rebase_on_workspace(base_dir.as_deref().unwrap_or("."), path)
+        };
+
+        let mut reject = |protocol: &str| {
+            if !strict {
+                tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_YARN_BERRY_UNSUPPORTED,
+                    "yarn berry unrecognized protocol '{}' in block '{}' — entry skipped",
+                    protocol,
+                    key_str,
+                );
+                return;
+            }
+            // Record the unresolvable block under each of its header specs so a
+            // non-optional consumer raises a fatal (and an optional one a warn) at the
+            // edge sites below, rather than silently vanishing from the graph.
+            for spec in specs
+                .iter()
+                .flat_map(|spec| with_and_without_qualifiers(spec))
+            {
+                let block = crate::UnsupportedSpec {
+                    name: res_name.to_string(),
+                    key: resolution.to_string(),
+                    protocol: protocol.to_string(),
+                };
+                unsupported.insert(spec.to_string(), block);
+            }
         };
 
         // Map the resolution protocol onto aube's data model. `npm:` is
@@ -202,6 +256,12 @@ pub(super) fn parse_berry_str(
         // source the linker needs to materialize differently.
         let local_source = match res_protocol {
             "npm" => None,
+            // The patch would change the folder itself, which is the project's own. Yarn
+            // leaves a link to nowhere.
+            "workspace" | "portal" | "link" if patch.is_some() => {
+                reject(&format!("patch:{res_protocol}"));
+                continue;
+            }
             "workspace" => {
                 // Workspace blocks are importers, not packages: the root
                 // (`name@workspace:.`) and every member (`name@workspace:pkgs/x`).
@@ -224,42 +284,6 @@ pub(super) fn parse_berry_str(
                 workspace_dirs.insert(dep_path, PathBuf::from(res_body));
                 continue;
             }
-            "patch" => match patch_protocol_path(res_body) {
-                PatchSelector::Single { path, in_project } => {
-                    let dir = base_dir.as_deref().filter(|_| !in_project).unwrap_or(".");
-                    let path = rebase_on_workspace(dir, Path::new(&path));
-                    patched_dependencies.insert(
-                        format!("{res_name}@{version}"),
-                        path.to_string_lossy().replace('\\', "/"),
-                    );
-                    None
-                }
-                PatchSelector::Skip => {
-                    tracing::warn!(
-                        code = aube_codes::warnings::WARN_AUBE_YARN_BERRY_UNSUPPORTED,
-                        "yarn berry patch protocol in block '{}' is not supported — entry skipped",
-                        key_str,
-                    );
-                    // Yarn locks the package it patches as well, so whatever
-                    // asks for the patched one gets that.
-                    for spec in &specs {
-                        let dep_path = format!("{res_name}@{version}");
-                        if let Some((unqualified, _)) = spec.split_once("::") {
-                            spec_to_dep_path.insert(unqualified.to_string(), dep_path.clone());
-                        }
-                        spec_to_dep_path.insert(spec.clone(), dep_path);
-                    }
-                    continue;
-                }
-                PatchSelector::Multiple => {
-                    return Err(Error::parse(
-                        path,
-                        format!(
-                            "yarn berry patch block '{key_str}' lists multiple patch files in one selector; aube applies one patch per package"
-                        ),
-                    ));
-                }
-            },
             "portal" => Some(LocalSource::Portal(local_path())),
             "exec" => Some(LocalSource::Exec(local_path())),
             "file" => Some(file_protocol_source(res_body)),
@@ -284,29 +308,7 @@ pub(super) fn parse_berry_str(
                 Some(git_source_from_url(&format!("{res_protocol}:{res_body}")))
             }
             _ => {
-                if strict {
-                    // Record the unresolvable block under each of its header
-                    // specs so a non-optional consumer raises a fatal (and an
-                    // optional one a warn) at the edge sites below, rather than
-                    // silently vanishing from the graph.
-                    for spec in &specs {
-                        unsupported.insert(
-                            spec.clone(),
-                            crate::UnsupportedSpec {
-                                name: res_name.to_string(),
-                                key: resolution.to_string(),
-                                protocol: res_protocol.to_string(),
-                            },
-                        );
-                    }
-                    continue;
-                }
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_YARN_BERRY_UNSUPPORTED,
-                    "yarn berry unrecognized protocol '{}' in block '{}' — entry skipped",
-                    res_protocol,
-                    key_str,
-                );
+                reject(res_protocol);
                 continue;
             }
         };
@@ -329,6 +331,28 @@ pub(super) fn parse_berry_str(
             Some(src) => src.dep_path(res_name),
             None => format!("{res_name}@{version}"),
         };
+        if is_patched_by_yarn_alone {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_YARN_BERRY_UNSUPPORTED,
+                "yarn berry patch protocol in block '{}' is not supported — entry skipped",
+                key_str,
+            );
+            // Yarn locks the package it patches as well, so whatever asks for the
+            // patched one gets that.
+            for spec in specs
+                .iter()
+                .flat_map(|spec| with_and_without_qualifiers(spec))
+            {
+                spec_to_dep_path.insert(spec.to_string(), dep_path.clone());
+            }
+            continue;
+        }
+        if let Some(patch) = patch {
+            patched_dependencies.insert(
+                format!("{res_name}@{version}"),
+                patch.to_string_lossy().replace('\\', "/"),
+            );
+        }
         resolution_of.insert(dep_path.clone(), resolution.to_string());
 
         for spec in &specs {
@@ -1194,13 +1218,20 @@ pub(super) fn rebase_on_workspace(dir: &str, path: &std::path::Path) -> PathBuf 
     out
 }
 
+/// The path in the body of a `file:`, `link:`, `portal:` or `exec:` resolution. Yarn
+/// puts a `#…` behind it, and for some a `::locator=…` alone: Yarn 3 for an archive.
+fn path_of(body: &str) -> &str {
+    let path = strip_hash_fragment(body);
+    path.split_once("::").map_or(path, |(path, _)| path)
+}
+
 /// Resolve a `file:`-protocol body like `./vendor/foo` or
 /// `./vendor/foo-1.0.0.tgz#hash` to a [`LocalSource`]. The fragment
 /// (`#...`) that berry appends to pin the imported checksum is
 /// stripped — aube's `LocalSource` records the path only, and the
 /// checksum round-trips via `yarn_checksum`.
 pub(super) fn file_protocol_source(body: &str) -> LocalSource {
-    let path = PathBuf::from(strip_hash_fragment(body));
+    let path = PathBuf::from(path_of(body));
     let is_tarball = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1210,6 +1241,38 @@ pub(super) fn file_protocol_source(body: &str) -> LocalSource {
     } else {
         LocalSource::Directory(path)
     }
+}
+
+/// The resolution of the package that Yarn patched, from under every `patch:` around it.
+/// Each has that package's whole resolution before its `#`, percent-encoded:
+/// `foo@patch:foo@file%3A./foo.tgz#./fix.patch`. A resolution without a patch is its own.
+fn unpatched(resolution: &str) -> Option<String> {
+    let mut source = resolution.to_string();
+    while let (_, "patch", body) = parse_berry_spec(&source)? {
+        source = percent_decode(strip_hash_fragment(body))?;
+    }
+    Some(source)
+}
+
+/// Whether the `lockfile` text holds a package that the project patched in Yarn 2 or later
+/// and that isn't the registry's package of the same name.
+pub fn names_patched_source(lockfile: &str) -> bool {
+    let resolutions = lockfile
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("resolution: "));
+    resolutions
+        .map(|resolution| resolution.trim_matches('"'))
+        .filter_map(|resolution| Some((parse_berry_spec(resolution)?, unpatched(resolution)?)))
+        .any(|((name, protocol, _), source)| {
+            protocol == "patch" && !source.starts_with(&format!("{name}@npm:"))
+        })
+}
+
+/// `spec` as it stands in a block's key, and without the `::a=1&b=2` that Yarn adds there,
+/// as what depends on it has it.
+fn with_and_without_qualifiers(spec: &str) -> impl Iterator<Item = &str> {
+    let without = spec.split_once("::").map(|(spec, _)| spec);
+    [spec].into_iter().chain(without)
 }
 
 /// Classification of a Yarn `patch:` selector's real-file list.

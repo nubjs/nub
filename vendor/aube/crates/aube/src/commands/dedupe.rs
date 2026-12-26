@@ -53,10 +53,13 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         vec![(".".to_string(), manifest.clone())];
     let (members, mut ws_package_versions) = member_manifests(&cwd, &workspace_packages)?;
     manifests.extend(members);
-    // A project can depend on the workspace root too.
+    // A project can depend on the workspace root too. A member that has the root's name
+    // comes before it.
     if let Some(name) = &manifest.name {
         let version = manifest.version.as_deref().unwrap_or("0.0.0");
-        ws_package_versions.insert(name.clone(), version.to_string());
+        ws_package_versions
+            .entry(name.clone())
+            .or_insert_with(|| version.to_string());
     }
 
     // With a lockfile per project, each is deduped on its own versions and its own

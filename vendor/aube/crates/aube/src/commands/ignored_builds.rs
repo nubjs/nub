@@ -191,7 +191,7 @@ pub(super) fn complete_approved_commits(
 ) -> miette::Result<()> {
     let cut_short = |pkg: &aube_lockfile::LockedPackage| {
         matches!(&pkg.local_source, Some(aube_lockfile::LocalSource::Git(git))
-            if git.resolved.len() < 40)
+            if git.is_cut_short())
     };
     if graph.packages.values().any(cut_short) {
         let policy = build_policy(&approvals_dir(project_dir))?;

@@ -121,33 +121,6 @@ pub(crate) fn parse_compress_store_gate(spec: &str) -> Option<Gate> {
     }
 }
 
-#[cfg(test)]
-mod compress_gate_tests {
-    use super::parse_compress_store_gate;
-
-    #[test]
-    fn affirmative_and_directives_yield_a_gate() {
-        // Bare/affirmative or unrecognized values → the fleet default gate.
-        for spec in ["", "1", "true", "on", "yes", "whatever"] {
-            assert!(
-                parse_compress_store_gate(spec).is_some(),
-                "spec {spec:?} should produce a gate"
-            );
-        }
-        // Explicit glob / size directives parse into a gate.
-        assert!(parse_compress_store_gate("glob:**/*.so").is_some());
-        assert!(parse_compress_store_gate("size:>= 1MB").is_some());
-        assert!(parse_compress_store_gate("glob:**/*.node;size:>= 512KB").is_some());
-    }
-
-    #[test]
-    fn malformed_size_predicate_fails_closed() {
-        // A bad size predicate disables compression (None) rather than
-        // silently widening the gate — the addon still lands plain.
-        assert!(parse_compress_store_gate("size:banana").is_none());
-    }
-}
-
 /// Write `content` to a tempfile beside `path`, ready to be renamed onto it.
 fn stage_cas_file(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile, Error> {
     use std::io::Write;
@@ -1004,5 +977,32 @@ fn hex_digit(n: u8) -> u8 {
         0..=9 => b'0' + n,
         10..=15 => b'a' + n - 10,
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod compress_gate_tests {
+    use super::parse_compress_store_gate;
+
+    #[test]
+    fn affirmative_and_directives_yield_a_gate() {
+        // Bare/affirmative or unrecognized values → the fleet default gate.
+        for spec in ["", "1", "true", "on", "yes", "whatever"] {
+            assert!(
+                parse_compress_store_gate(spec).is_some(),
+                "spec {spec:?} should produce a gate"
+            );
+        }
+        // Explicit glob / size directives parse into a gate.
+        assert!(parse_compress_store_gate("glob:**/*.so").is_some());
+        assert!(parse_compress_store_gate("size:>= 1MB").is_some());
+        assert!(parse_compress_store_gate("glob:**/*.node;size:>= 512KB").is_some());
+    }
+
+    #[test]
+    fn malformed_size_predicate_fails_closed() {
+        // A bad size predicate disables compression (None) rather than
+        // silently widening the gate — the addon still lands plain.
+        assert!(parse_compress_store_gate("size:banana").is_none());
     }
 }
