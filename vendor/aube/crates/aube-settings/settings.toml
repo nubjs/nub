@@ -864,18 +864,21 @@ When `no-downgrade` (the default), aube rejects a newly resolved version that
 carries weaker trust evidence than any earlier-published version of the same
 package. Versions already present in the active lockfile are trusted without
 re-fetching their publishing evidence.
-Recognized evidence: npm staged-publish approval metadata (`approver`)
+Recognized evidence: npm staged-publish approval metadata (`_npmUser.approver`)
 outranks structured npm trusted-publisher metadata
 (`_npmUser.trustedPublisher.id`), which outranks structured SLSA provenance
-metadata (`dist.attestations.provenance.predicateType`). Set to `off` to
+metadata (`dist.attestations.provenance.predicateType`). An approval counts for
+the version that has it: a later version needs a trusted publisher, not another
+approval. Set to `off` to
 disable, or use `trustPolicyExclude` to whitelist specific packages or
 versions. This policy validates registry metadata shape; it does not
 cryptographically verify the attached attestation bundle.
 
 A pnpm project that sets the policy itself gets the check of its own pnpm.
 pnpm 10 counts any trusted publisher and any provenance attestation. pnpm 11
-and later count a trusted publisher only with a provenance attestation, and a
-staged publish (`_npmUser.approver`) for more than both. They check the versions
+and later count a trusted publisher only with a provenance attestation, and an
+approval for more than both, so they want another one for every later version.
+They check the versions
 in the lockfile as well, unless `trustLockfile` is on.
 """
 sources.cli = []

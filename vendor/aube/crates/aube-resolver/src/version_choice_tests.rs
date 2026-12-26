@@ -1218,7 +1218,8 @@ async fn a_locked_version_that_a_policy_refuses_gives_way_to_another_in_range() 
             let time = format!("{year}-01-01T00:00:00.000Z");
             util.time.insert(version.clone(), time);
             if !is_refused {
-                meta.approver = Some(serde_json::json!({ "name": "release-manager" }));
+                meta.npm_user.get_or_insert_default().approver =
+                    Some(serde_json::json!({ "name": "release-manager" }));
             }
         }
         if policy == "gone" {

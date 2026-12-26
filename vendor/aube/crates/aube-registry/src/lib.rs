@@ -395,8 +395,6 @@ struct TolerantPublishTimes(#[serde(deserialize_with = "publish_times")] BTreeMa
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionTrustMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approver: Option<serde_json::Value>,
     #[serde(
         default,
         rename = "_npmUser",
@@ -508,14 +506,9 @@ pub struct VersionMetadata {
     /// Deprecation message from the registry, if this version is deprecated.
     #[serde(default, deserialize_with = "non_empty_string")]
     pub deprecated: Option<String>,
-    /// npm staged-publish approval metadata. When present, the
-    /// resolver treats it as the strongest trust evidence because the
-    /// publish went through a registry-side approval flow.
-    #[serde(default)]
-    pub approver: Option<serde_json::Value>,
     /// `_npmUser` block from the packument, when present. The
-    /// trust-policy check reads `_npmUser.trustedPublisher` as the
-    /// strongest trust-evidence signal (npm's "trusted publishers"
+    /// trust-policy check reads who approved a staged publish there, and
+    /// `_npmUser.trustedPublisher` (npm's "trusted publishers"
     /// feature, OIDC-backed). Some old packuments emit `_npmUser` as
     /// a `"name <email>"` string rather than an object — that shape
     /// degrades to `None` instead of failing the whole packument.
@@ -604,8 +597,6 @@ struct VersionMetadataRaw {
     declares_install_script: bool,
     #[serde(default, deserialize_with = "non_empty_string")]
     deprecated: Option<String>,
-    #[serde(default)]
-    approver: Option<serde_json::Value>,
     #[serde(default, rename = "_npmUser", deserialize_with = "npm_user_tolerant")]
     npm_user: Option<NpmUser>,
 }
@@ -657,7 +648,6 @@ impl From<VersionMetadataRaw> for VersionMetadata {
             has_prepare_script: false,
             version_missing: false,
             deprecated: raw.deprecated,
-            approver: raw.approver,
             npm_user: raw.npm_user,
         }
     }
@@ -768,7 +758,6 @@ impl VersionMetadata {
             engines: manifest.engines,
             // What only a registry serves.
             dist: None,
-            approver: None,
             npm_user: None,
         }
     }
@@ -1498,7 +1487,7 @@ mod tests {
                     "name":"platform-package",
                     "version":"1.0.0",
                     "dependencies":{"discarded":"1"},
-                    "approver":{"name":"release-manager"}
+                    "_npmUser":{"approver":{"name":"release-manager"}}
                 },
                 "2.0.0":{
                     "name":"platform-package",
@@ -1632,12 +1621,13 @@ mod tests {
             r#"{
                 "name":"x",
                 "version":"1.0.0",
-                "approver":{"name":"release-manager"}
+                "_npmUser":{"name":"ci","approver":{"name":"release-manager"}}
             }"#,
         );
         assert_eq!(
-            v.approver
+            v.npm_user
                 .as_ref()
+                .and_then(|user| user.approver.as_ref())
                 .and_then(|a| a.get("name"))
                 .and_then(serde_json::Value::as_str),
             Some("release-manager")
@@ -1701,7 +1691,6 @@ mod tests {
             has_prepare_script: false,
             version_missing: false,
             deprecated: None,
-            approver: None,
             npm_user: None,
         };
         let json = serde_json::to_string(&v).unwrap();

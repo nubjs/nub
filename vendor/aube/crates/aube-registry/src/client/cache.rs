@@ -235,7 +235,7 @@ pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> s
     // [`Packument`] reaches `serde_json::Value` through the fields it keeps as
     // declared (`engines`, `funding`, `license`, `os`, ...) and through
     // `dist.attestations.provenance`, `_npmUser.trustedPublisher` and
-    // `approver`. Those three are trust-policy evidence, so a corrupted one
+    // `_npmUser.approver`. Those three are trust-policy evidence, so a corrupted one
     // degrades a security decision silently rather than failing a parse.
     let json = to_cache_bytes(cached)?;
     aube_util::fs_atomic::atomic_write(path, &json)
