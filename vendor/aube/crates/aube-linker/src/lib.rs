@@ -177,11 +177,9 @@ pub struct Linker {
     /// patterns in full, so passing `[]` or only-negation means
     /// "hoist nothing". Only consulted when `hoist == true`.
     hoist_pattern: NamePatterns,
-    /// pnpm's `hoist-workspace-packages`: when false, workspace
-    /// packages are not symlinked into the root `node_modules/`.
-    /// Other workspace packages can still resolve them through the
-    /// lockfile's workspace protocol, but plain `require('<ws-pkg>')`
-    /// from the root stops working. Default true.
+    /// pnpm's `hoist-workspace-packages`: when false, the hoist patterns
+    /// don't match workspace packages. The importers that depend on one
+    /// still get it. Default true.
     hoist_workspace_packages: bool,
     /// pnpm's `hoistingLimits` for `node-linker=hoisted`. Isolated
     /// linking ignores this setting because hidden/public hoisting is

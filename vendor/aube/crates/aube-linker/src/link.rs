@@ -594,8 +594,7 @@ impl Linker {
     /// `node_modules` independently.
     ///
     /// Either way, sibling workspace packages resolve through symlinks (not
-    /// the placement tree), added in a post-pass gated on
-    /// `hoist_workspace_packages`.
+    /// the placement tree), added in a post-pass.
     fn link_workspace_hoisted(
         &self,
         root_dir: &Path,
@@ -697,7 +696,7 @@ impl Linker {
         // holds its links itself. The materialize sweep above may have
         // removed a prior install's symlink (it is not a plan child);
         // re-adding it here converges.
-        if self.hoist_workspace_packages && npm_plan.is_none() {
+        if npm_plan.is_none() {
             for (importer_path, deps) in &physical {
                 let nm = self.checked_modules_dir(&importer_dir(importer_path))?;
                 for dep in *deps {
@@ -1191,9 +1190,6 @@ impl Linker {
                         && !graph.packages.contains_key(&dep.dep_path)
                     {
                         let ws_dir = &workspace_dirs[&dep.name];
-                        if !self.hoist_workspace_packages {
-                            return Ok(false);
-                        }
                         let link_parent = link_path.parent().unwrap_or(nm);
                         let rel_target =
                             pathdiff::diff_paths(ws_dir, link_parent).unwrap_or(ws_dir.clone());
@@ -1314,16 +1310,8 @@ impl Linker {
         &self,
         root_dir: &Path,
         graph: &'a LockfileGraph,
-        workspace_dirs: &BTreeMap<String, PathBuf>,
     ) -> Vec<(&'a str, &'a str)> {
         let root_dir = aube_util::path::normalize_lexical(root_dir);
-        let is_project = |dep: &DirectDep| {
-            workspace_dirs.contains_key(&dep.name) && !graph.packages.contains_key(&dep.dep_path)
-        };
-        let is_wanted = |dep: &&DirectDep| {
-            !graph.links_undeclared_project(dep)
-                && (self.hoist_workspace_packages || !is_project(dep))
-        };
         // The folder that a `link:` names is the user's, and can come later.
         let is_folder = |dep: &DirectDep| {
             let package = graph.packages.get(&dep.dep_path);
@@ -1345,7 +1333,7 @@ impl Linker {
             .flat_map(|(importer, deps)| {
                 let project = aube_util::path::normalize_lexical(&root_dir.join(importer));
                 deps.iter()
-                    .filter(is_wanted)
+                    .filter(|dep| !graph.links_undeclared_project(dep))
                     .filter(move |dep| !is_linked(&project, dep))
                     .map(move |dep| (importer.as_str(), dep.name.as_str()))
             })

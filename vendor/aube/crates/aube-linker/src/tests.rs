@@ -3918,6 +3918,48 @@ fn public_hoist_surfaces_workspace_members_in_the_root_modules_dir() {
     );
 }
 
+/// Whether `app` gets the project it depends on, and the root one that nobody does, with
+/// `hoist-workspace-packages=false`.
+fn projects_linked_without_hoisting(layout: NodeLinker) -> [bool; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    let projects = ["app", "lib", "other"].map(|name| {
+        let project = root.join("packages").join(name);
+        std::fs::create_dir_all(&project).unwrap();
+        (name.to_string(), project)
+    });
+    let (store, indices) = setup_store_with_files(dir.path());
+    let mut graph = make_graph();
+    // The resolver leaves the package of a project out.
+    let lib = DirectDep {
+        name: "lib".to_string(),
+        dep_path: "lib@1.0.0".to_string(),
+        dep_type: DepType::Production,
+        specifier: Some("workspace:*".to_string()),
+    };
+    graph.importers.insert("packages/app".into(), vec![lib]);
+
+    Linker::new(&store, LinkStrategy::Copy)
+        .with_node_linker(layout)
+        .with_public_hoist_pattern(&["*".to_string()])
+        .with_hoist_workspace_packages(false)
+        .link_workspace(&root, &graph, &indices, &projects.into())
+        .unwrap();
+    ["packages/app/node_modules/lib", "node_modules/other"].map(|link| root.join(link).exists())
+}
+
+#[test]
+fn a_project_gets_the_one_it_depends_on_if_none_is_hoisted() {
+    let linked = projects_linked_without_hoisting(NodeLinker::Isolated);
+    assert_eq!(linked, [true, false]);
+}
+
+#[test]
+fn a_project_gets_the_one_it_depends_on_if_none_is_hoisted_in_the_hoisted_layout() {
+    let linked = projects_linked_without_hoisting(NodeLinker::Hoisted);
+    assert_eq!(linked, [true, false]);
+}
+
 #[test]
 fn a_link_names_what_projects_depend_on_and_do_not_find() {
     let row = |name: &str, specifier: Option<&str>| DirectDep {
@@ -3952,7 +3994,7 @@ fn a_link_names_what_projects_depend_on_and_do_not_find() {
         // Found, but not by this link.
         std::fs::create_dir_all(dir.path().join("node_modules/gone")).unwrap();
         let gone = ("packages/app", "gone");
-        assert_eq!(linker.unlinked(&root, &graph, &projects), [gone]);
+        assert_eq!(linker.unlinked(&root, &graph), [gone]);
 
         // One layout has a link for each project, to here. The other shares the root's package.
         let foo = match layout {
@@ -3960,29 +4002,30 @@ fn a_link_names_what_projects_depend_on_and_do_not_find() {
             NodeLinker::Hoisted => "node_modules/foo",
         };
         std::fs::remove_dir_all(root.join(foo)).unwrap();
-        let found = linker.unlinked(&root, &graph, &projects);
+        let found = linker.unlinked(&root, &graph);
         assert_eq!(found, [(".", "foo"), ("packages/app", "foo"), gone]);
 
-        // Nobody asked for these links.
         std::fs::remove_dir_all(root.join("packages/app/node_modules")).unwrap();
         graph.importers.remove(".");
         graph
             .importers
             .insert("packages/app".into(), vec![row("lib", Some("^1.0.0"))]);
-        let found = linker.unlinked(&root, &graph, &projects);
-        assert_eq!(found, [("packages/app", "lib")]);
         let linker = linker.with_hoist_workspace_packages(false);
-        assert!(linker.unlinked(&root, &graph, &projects).is_empty());
+        let found = linker.unlinked(&root, &graph);
+        assert_eq!(found, [("packages/app", "lib")]);
+
+        // Nobody asked for these links.
+        graph.importers.remove("packages/app");
         let of_npm = aube_lockfile::NpmNode::Link("packages/lib".into());
         graph.npm_tree = [("node_modules/lib".to_string(), of_npm)].into();
         graph.importers.insert(".".into(), vec![row("gone", None)]);
-        assert!(linker.unlinked(&root, &graph, &projects).is_empty());
+        assert!(linker.unlinked(&root, &graph).is_empty());
         graph
             .importers
             .insert(".".into(), vec![row("gone", Some("^1.0.0"))]);
-        assert_eq!(linker.unlinked(&root, &graph, &projects), [(".", "gone")]);
+        assert_eq!(linker.unlinked(&root, &graph), [(".", "gone")]);
         let linker = linker.with_virtual_store_only(true);
-        assert!(linker.unlinked(&root, &graph, &projects).is_empty());
+        assert!(linker.unlinked(&root, &graph).is_empty());
     }
 }
 
