@@ -1,3 +1,4 @@
+use super::source::with_name;
 use crate::DepType;
 use aube_util::overrides::OverrideMap;
 use serde::Deserialize;
@@ -188,8 +189,8 @@ impl BunEntry {
         let ident = arr
             .first()
             .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("package '{key}' has no ident string at position 0"))?
-            .to_string();
+            .ok_or_else(|| format!("package '{key}' has no ident string at position 0"))?;
+        let ident = with_name(key, ident);
 
         let mut meta = RawBunMeta::default();
         let mut integrity: Option<String> = None;
