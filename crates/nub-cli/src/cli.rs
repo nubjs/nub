@@ -1698,10 +1698,19 @@ pub enum DropArg {
     Debugger,
 }
 
-/// The hidden verbs Nub starts itself with, or the engine's shims do.
+/// The hidden verbs Nub starts itself with, or the engine's shims and Nub's GitHub
+/// Actions do.
 fn is_reentry_verb(arg: &str) -> bool {
-    arg == "__node-gyp-bootstrap" || arg == crate::pm_engine::git_checkout::VERB
+    arg == "__node-gyp-bootstrap"
+        || arg == crate::pm_engine::git_checkout::VERB
+        || arg == CACHE_REVISION_VERB
 }
+
+/// Prints what the cache key in `setup-node/action.yml` and `nubjs/setup-nub` ends in.
+/// A job whose key matches exactly saves nothing back, so work that this Nub does again on
+/// an earlier one's cache would be done in every job. Asked of the installed Nub because
+/// a project can pin an older one, whose builds are filed under an older number.
+const CACHE_REVISION_VERB: &str = "__cache-revision";
 
 /// Top-level entry point. Returns the process exit code.
 pub fn run() -> Result<i32> {
@@ -2615,6 +2624,10 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
     }
     if subcommand == crate::pm_engine::git_checkout::VERB {
         return crate::pm_engine::git_checkout::run(&rest[1..]);
+    }
+    if subcommand == CACHE_REVISION_VERB {
+        println!("{}", aube_lockfile::graph_hash::BUILD_REVISION);
+        return Ok(0);
     }
 
     // pnpm's value grammar for every switch (`--prod=false`, `-D false`,
