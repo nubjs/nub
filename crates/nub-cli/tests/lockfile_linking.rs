@@ -36644,3 +36644,236 @@ fn an_install_in_a_yarn_project_goes_by_the_resolutions_of_now() {
         assert_eq!(locked, [verb == "ci", verb == "import"], "{verb}");
     }
 }
+
+/// `lib`, which has an optional dependency of its own, `tool`, `dev`, and `opt`.
+fn packages_for_options() -> Registry {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    Registry::start(&[
+        Package {
+            optional: &["own@1.0.0"],
+            ..package("lib@1.0.0")
+        },
+        package("own@1.0.0"),
+        package("tool@1.0.0"),
+        package("dev@1.0.0"),
+        package("opt@1.0.0"),
+        Package {
+            postinstall: "require('fs').appendFileSync(process.env.BUILDS, 'native ')",
+            ..package("native@1.0.0")
+        },
+    ])
+}
+
+/// The names of `names` that `project` has in its own `node_modules`.
+fn installed_of<'n>(project: &Project, names: &[&'n str]) -> Vec<&'n str> {
+    let modules = project.dir.join("node_modules");
+    let there = |name: &&&str| modules.join(name).join("package.json").exists();
+    names.iter().filter(there).copied().collect()
+}
+
+#[test]
+fn add_leaves_the_dev_dependencies_out_with_prod() {
+    let registry = packages_for_options();
+    let fields = json!({ "dependencies": ranges(&["lib@1.0.0"]),
+        "devDependencies": ranges(&["dev@1.0.0"]) });
+    let names = ["dev", "lib", "tool"];
+    for flag in ["--prod", "--production"] {
+        for filtered in [false, true] {
+            let case = format!("{flag}, filtered: {filtered}");
+            let project =
+                registry.workspace("pnpm@12.30.1", &json!({}), &[("web", fields.clone())]);
+            let web = project.member("web");
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(installed_of(&web, &names), ["dev", "lib"], "{case}");
+            match filtered {
+                true => project.nub_outside_ci(&["--filter", "web", "add", flag, "tool"]),
+                false => web.nub_outside_ci(&["add", flag, "tool"]),
+            };
+            assert_eq!(installed_of(&web, &names), ["lib", "tool"], "{case}");
+            let manifest: Value = serde_json::from_str(&web.read("package.json")).unwrap();
+            assert!(
+                manifest["dependencies"]["tool"].is_string(),
+                "{case}: {manifest}"
+            );
+            assert!(
+                project.read("pnpm-lock.yaml").contains("dev@1.0.0:"),
+                "{case}"
+            );
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(
+                installed_of(&web, &names),
+                names,
+                "{case}, the next install"
+            );
+        }
+    }
+}
+
+/// `--no-optional` is an option of `fetch` in every pnpm up to 11, but it does nothing before
+/// 11.28.1.
+#[test]
+fn fetch_takes_the_options_of_an_install() {
+    let registry = packages_for_options();
+    let all = ["dev", "lib", "opt", "own"];
+    for (manager, options, expected) in [
+        ("pnpm@10.34.10", &["--no-optional"][..], &all[..]),
+        ("pnpm@11.28.0", &["--no-optional"], &all),
+        ("pnpm@11.28.1", &["--no-optional"], &["dev", "lib"]),
+        ("pnpm@11.29.1", &["--no-optional", "--prod"], &["lib"]),
+        ("npm@11.20.0", &["--no-optional"], &["dev", "lib"]),
+        (
+            "pnpm@11.29.1",
+            &["--ignore-scripts", "--ignore-pnpmfile", "--prefer-offline"],
+            &all,
+        ),
+        ("pnpm@11.29.1", &["--ignore-scripts=false"], &all),
+    ] {
+        let case = format!("{manager}, {options:?}");
+        let mut project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": manager,
+            "dependencies": ranges(&["lib@1.0.0"]),
+            "devDependencies": ranges(&["dev@1.0.0"]),
+            "optionalDependencies": ranges(&["opt@1.0.0"]) });
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install", "--lockfile-only"]);
+        project.home = registry
+            .root
+            .join(format!("home of {case}").replace(['"', '/'], ""));
+
+        registry.asked();
+        let stderr = project.nub_fails(&["fetch", "--offline", "--minimum-release-age=3d"]);
+        assert_eq!(registry.asked(), [""; 0], "{case}: {stderr}");
+        assert!(stderr.contains("offline"), "{case}: {stderr}");
+
+        project.nub(&[&["fetch"], options].concat());
+        let mut fetched = registry.asked();
+        fetched.retain(|path| path.ends_with(".tgz"));
+        let archives = expected.iter().map(|name| archive_path(name, "1.0.0"));
+        let archives: Vec<String> = archives.map(|path| format!("/{path}")).collect();
+        assert_eq!(fetched, archives, "{case}");
+        assert!(!project.dir.join("node_modules/lib").exists(), "{case}");
+        // What it left behind is enough for the install that it's for.
+        let options = options.iter().filter(|it| **it != "--prefer-offline");
+        let args: Vec<&str> = ["fetch", "--offline"]
+            .iter()
+            .chain(options)
+            .copied()
+            .collect();
+        project.nub(&args);
+    }
+}
+
+#[test]
+fn a_rebuild_of_what_is_pending_builds_a_package_once() {
+    let registry = packages_for_options();
+    let log = registry.root.join("builds.log");
+    let project = registry.project();
+    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "pnpm@10.34.10",
+        "dependencies": ranges(&["lib@1.0.0", "native@1.0.0"]),
+        "pnpm": { "onlyBuiltDependencies": ["native"] } });
+    project.write("package.json", &manifest.to_string());
+    for (args, builds) in [
+        (&["install", "--ignore-scripts"][..], 0),
+        (&["rebuild", "--pending"], 1),
+        (&["rebuild", "--pending"], 1),
+        (&["rebuild", "--pending", "-r"], 1),
+        (&["rebuild"], 2),
+        // A name goes ahead of the option.
+        (&["rebuild", "--pending", "native"], 3),
+    ] {
+        let mut command = project.command(args);
+        let out = command.env("CI", "false").env("BUILDS", &log);
+        let out = out.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        let built = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(built, "native ".repeat(builds), "{args:?}: {stderr}");
+    }
+}
+
+/// With `package-lock=false` too, where an install keeps its lockfile in `node_modules`.
+#[test]
+fn dedupe_can_update_the_lockfile_alone() {
+    let registry = packages_for_options();
+    for (file, manager) in FORMATS {
+        for settings in ["", "package-lock=false"] {
+            let project = registry.project();
+            project.depend(manager, &["lib"]);
+            if file == "package-lock.json" {
+                project.configure(settings);
+            } else if !settings.is_empty() {
+                continue;
+            }
+            project.nub_outside_ci(&["dedupe", "--lockfile-only"]);
+            let case = format!("{file}, {settings:?}");
+            assert!(project.read(file).contains("own"), "{case}");
+            assert!(!project.dir.join("node_modules").exists(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn dedupe_can_leave_the_pnpmfile_out() {
+    let registry = packages_for_options();
+    let project = registry.project();
+    project.depend("pnpm@11.29.1", &["lib"]);
+    let hook = "module.exports = { hooks: { readPackage: (pkg) => {\n\
+                  if (pkg.name === 'lib') pkg.dependencies = { ...pkg.dependencies, tool: '1.0.0' };\n\
+                  return pkg;\n} } };";
+    project.write(".pnpmfile.cjs", hook);
+    for (args, has_tool) in [
+        (&["dedupe"][..], true),
+        (&["dedupe", "--ignore-pnpmfile"], false),
+        (&["dedupe", "--ignore-pnpmfile=false"], true),
+    ] {
+        project.nub_outside_ci(args);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert_eq!(lockfile.contains("tool@1.0.0"), has_tool, "{args:?}");
+        assert_eq!(lockfile.contains("pnpmfileChecksum"), has_tool, "{args:?}");
+        let given = "node_modules/.store/lib@1.0.0/node_modules/tool";
+        assert_eq!(project.dir.join(given).exists(), has_tool, "{args:?}");
+    }
+}
+
+/// `-w` picks a project, as `--filter` does. The lockfile covers the workspace all the same.
+#[test]
+fn an_install_can_be_for_the_root_of_the_workspace() {
+    let registry = packages_for_options();
+    for (file, manager) in FORMATS {
+        for (args, web, api) in [
+            (&["install", "-w"][..], false, false),
+            (&["-w", "install"], false, false),
+            (&["install", "--workspace-root", "-r"], false, false),
+            (&["install", "-w", "--filter", "api"], false, true),
+            (&["install", "-w", "--filter-prod", "api"], false, true),
+        ] {
+            let depends = |spec: &str| json!({ "dependencies": ranges(&[spec]) });
+            let members = [("web", depends("lib@1.0.0")), ("api", depends("opt@1.0.0"))];
+            let project = registry.workspace(manager, &depends("tool@1.0.0"), &members);
+            for from in [&project.member("web"), &project] {
+                from.nub_outside_ci(args);
+                let case = format!("{file}, {args:?} in {}", from.dir.display());
+                let names = ["lib", "opt", "tool"];
+                assert_eq!(installed_of(&project, &names), ["tool"], "{case}");
+                let found = installed_of(&project.member("web"), &names);
+                assert_eq!(!found.is_empty(), web, "{case}");
+                let found = installed_of(&project.member("api"), &names);
+                assert_eq!(!found.is_empty(), api, "{case}");
+                let lockfile = project.read(file);
+                assert!(
+                    lockfile.contains("lib") && lockfile.contains("opt"),
+                    "{case}"
+                );
+                project.lose_node_modules();
+            }
+        }
+    }
+    let project = registry.project();
+    project.depend("pnpm@11.29.1", &["lib"]);
+    let stderr = project.nub_fails(&["install", "-w"]);
+    assert!(stderr.contains("--workspace-root"), "{stderr}");
+    assert!(!project.dir.join("node_modules").exists(), "{stderr}");
+}

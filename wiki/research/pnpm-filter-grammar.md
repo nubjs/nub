@@ -280,7 +280,7 @@ Whether a selection keeps the workspace root depends on the command, and `--incl
 
 The root package (the `package.json` at `workspaceDir`) is a candidate like any other project, so a selector can name it. Whether a selection that names no project keeps it depends on the command. For `run`, `exec`, `add` and `test`, pnpm appends an exclusion selector for the root (`!{<workspaceDir>}`) when no inclusion selector is present, so `-r` and `--filter '!a'` leave it out; `install`, `remove`, `update`, `list` and the other commands keep it. The exclusion is skipped when `--include-workspace-root` is set, or when the workspace patterns are absent or are exactly `["."]`.
 
-`--include-workspace-root` only suppresses that exclusion. It adds nothing to a selection an inclusion selector already decided, so `--filter a --include-workspace-root` selects `a` alone. With neither `-r` nor a selector it has no effect: `run` and `exec` stay in the current package. `-w` (`--workspace-root`) appends `{<workspaceDir>}` as a selector.
+`--include-workspace-root` only suppresses that exclusion. It adds nothing to a selection an inclusion selector already decided, so `--filter a --include-workspace-root` selects `a` alone. With neither `-r` nor a selector it has no effect: `run` and `exec` stay in the current package. `-w` (`--workspace-root`) appends `{<workspaceDir>}` as a selector. So `install -w` installs the root alone, `-r` beside it changes nothing, and `--filter a` beside it adds `a`. The lockfile covers the whole workspace in each case.
 
 ---
 
@@ -355,3 +355,4 @@ Revision history, naming the pnpm source revision each pass was read against.
 - 2026-12-24 — A peer in a Bun workspace is an edge to the project of its name.
 - 2026-12-24 — Bun's `linkWorkspacePackages`, and what its `true` leaves out.
 - 2026-12-25 — An alias of another package is no edge, and in a Bun workspace it is one to the project of that name.
+- 2026-12-26 — Section 10: what `-w` selects for an install, measured with pnpm 10.34.10, 11.29.1, and 12.30.1.

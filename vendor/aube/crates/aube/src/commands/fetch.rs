@@ -11,6 +11,7 @@ use super::locked_versions::{LockedGate, LockedPolicy};
 use super::{install, make_client};
 use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockedPackage;
+use aube_util::engine_context;
 use miette::{Context, miette};
 use std::collections::BTreeMap;
 
@@ -23,6 +24,33 @@ pub struct FetchArgs {
     /// Skip `devDependencies`.
     #[usage(long, short = 'P', conflicts = "--dev")]
     pub prod: bool,
+
+    // A fetch reads no pnpmfile and runs no script, so there is nothing for these to turn off.
+    /// Use no pnpmfile.
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_pnpmfile: Option<bool>,
+
+    /// Skip lifecycle scripts.
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_scripts: Option<bool>,
+
+    /// Skip `optionalDependencies`.
+    #[usage(long)]
+    pub no_optional: bool,
+    #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
     pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
@@ -32,6 +60,7 @@ pub struct FetchArgs {
 }
 
 pub async fn run(args: FetchArgs) -> miette::Result<()> {
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -65,11 +94,14 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         }
     };
 
+    // pnpm took the option before that and fetched them anyway.
+    let no_optional = args.no_optional && engine_context().pnpm_reaches((11, 28, 1));
+    let is_partial = args.prod || args.dev || no_optional;
     // yarn.lock and bun.lock don't record dep type on their own entries —
     // classification is derived from package.json at parse time. Without a
-    // manifest, `--prod`/`--dev` would silently fetch zero packages because no
+    // manifest, a partial fetch would silently fetch zero packages because no
     // project has a dependency. Error loudly instead.
-    if (args.prod || args.dev)
+    if is_partial
         && !manifest_path.exists()
         && matches!(
             kind,
@@ -79,14 +111,15 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         )
     {
         return Err(miette!(
-            "--prod/--dev filtering requires package.json when reading {}\n\
+            "--prod, --dev, and --no-optional need a package.json when reading {}\n\
              help: add package.json (even an empty `{{}}` with dependencies), \
              or omit the flag to fetch all packages",
             kind.filename()
         ));
     }
 
-    super::refuse_misplaced_packages(&cwd, &graph, aube_registry::NetworkMode::Online).await?;
+    let network_mode = super::global_network_mode();
+    super::refuse_misplaced_packages(&cwd, &graph, network_mode).await?;
 
     let total_packages = graph.packages.len();
 
@@ -108,11 +141,10 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         aube_resolver::platform::filter_graph(&mut graph, &filter);
     }
 
-    // Pick which packages to fetch based on --prod / --dev.
     // Default: everything in the lockfile.
-    let filtered: BTreeMap<String, LockedPackage> = if args.prod || args.dev {
+    let filtered: BTreeMap<String, LockedPackage> = if is_partial {
         let filter = super::DepFilter::from_flags(args.prod, args.dev);
-        super::collect_dep_closure(&graph, filter, false)
+        super::collect_dep_closure(&graph, filter, no_optional)
             .into_iter()
             .map(|(dep_path, pkg)| (dep_path, pkg.clone()))
             .collect()
@@ -147,7 +179,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         &LockedPolicy::resolve(&ctx)?,
         &cwd,
         &ctx,
-        aube_registry::NetworkMode::Online,
+        network_mode,
         Some(&graph),
         |_| {
             let packages = filtered.clone();
