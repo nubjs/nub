@@ -54,6 +54,28 @@ fn trusted() -> Trusted {
     }
 }
 
+/// The certificates of a PEM text that a client can be built with, and whether that is all
+/// of them. `reqwest` gives up on a whole text over one entry that it can't decode, and it
+/// only decodes: a client that gets anything else than a certificate can't be built.
+pub fn certificates(pem: &[u8]) -> (Vec<Certificate>, bool) {
+    let pem = String::from_utf8_lossy(pem);
+    let entries: Vec<_> = pem
+        .split_inclusive("-----END CERTIFICATE-----")
+        .map(|entry| Certificate::from_pem_bundle(entry.as_bytes()))
+        .collect();
+    let decoded = entries.iter().all(Result::is_ok);
+    let mut certs: Vec<_> = entries.into_iter().flatten().flatten().collect();
+    let fit = |certs: &[Certificate]| {
+        let builder = reqwest::Client::builder().tls_certs_only(certs.iter().cloned());
+        builder.build().is_ok()
+    };
+    let complete = fit(&certs);
+    if !complete {
+        certs.retain(|cert| fit(std::slice::from_ref(cert)));
+    }
+    (certs, decoded && complete)
+}
+
 /// The certificates in the file that `NODE_EXTRA_CA_CERTS` names. npm and pnpm trust them
 /// because they run on Node. As in Node, a file that can't be used is a warning.
 fn node_extra_ca_certs() -> Vec<Certificate> {
@@ -61,24 +83,33 @@ fn node_extra_ca_certs() -> Vec<Certificate> {
     else {
         return Vec::new();
     };
-    let certs = std::fs::read(&path)
-        .map_err(|error| ("WARN_NUB_UNREADABLE_CAFILE", error.to_string()))
-        .and_then(|pem| {
-            Certificate::from_pem_bundle(&pem)
-                .map_err(|error| ("WARN_NUB_INVALID_CAFILE", error.to_string()))
-        });
-    certs.unwrap_or_else(|(code, error)| {
-        // Once, though an install builds a client per registry.
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                code,
-                "ignoring NODE_EXTRA_CA_CERTS {}: {error}",
-                path.display()
-            );
-        });
-        Vec::new()
-    })
+    // Once, though an install builds a client per registry.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let path = std::path::Path::new(&path);
+    match std::fs::read(path).map(|pem| certificates(&pem)) {
+        Ok((certs, complete)) => {
+            if !complete {
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        code = "WARN_NUB_INVALID_CAFILE",
+                        "ignoring what is no certificate in NODE_EXTRA_CA_CERTS {}",
+                        path.display()
+                    );
+                });
+            }
+            certs
+        }
+        Err(error) => {
+            SAID.call_once(|| {
+                tracing::warn!(
+                    code = "WARN_NUB_UNREADABLE_CAFILE",
+                    "ignoring NODE_EXTRA_CA_CERTS {}: {error}",
+                    path.display()
+                );
+            });
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]

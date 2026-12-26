@@ -12,28 +12,28 @@ fn apply_extra_root_certs(
     scope: &str,
 ) -> reqwest::ClientBuilder {
     for pem in ca {
-        match reqwest::Certificate::from_pem(pem.as_bytes()) {
-            Ok(cert) => builder = builder.add_root_certificate(cert),
-            Err(e) => tracing::warn!(
+        let (certs, complete) = aube_util::http::certificates(pem.as_bytes());
+        if !complete {
+            tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_INVALID_CA,
-                "ignoring invalid {scope} ca: {e}"
-            ),
+                "ignoring what is no certificate in the {scope} ca"
+            );
         }
+        builder = builder.tls_certs_merge(certs);
     }
     if let Some(cafile) = cafile {
         match std::fs::read(cafile) {
-            Ok(bytes) => match reqwest::Certificate::from_pem_bundle(&bytes) {
-                Ok(certs) => {
-                    for cert in certs {
-                        builder = builder.add_root_certificate(cert);
-                    }
+            Ok(bytes) => {
+                let (certs, complete) = aube_util::http::certificates(&bytes);
+                if !complete {
+                    tracing::warn!(
+                        code = aube_codes::warnings::WARN_AUBE_INVALID_CAFILE,
+                        "ignoring what is no certificate in the {scope} cafile {}",
+                        cafile.display()
+                    );
                 }
-                Err(e) => tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_INVALID_CAFILE,
-                    "ignoring invalid {scope} cafile {}: {e}",
-                    cafile.display()
-                ),
-            },
+                builder = builder.tls_certs_merge(certs);
+            }
             Err(e) => tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_UNREADABLE_CAFILE,
                 "ignoring unreadable {scope} cafile {}: {e}",
@@ -312,7 +312,7 @@ pub(super) fn force_full_packument() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_http_client, client_identity};
+    use super::{Path, build_http_client, client_identity};
     use crate::config::{AuthConfig, FetchPolicy, NpmConfig, TlsConfig};
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
@@ -575,6 +575,51 @@ mod tests {
         }
         pem.push_str(&format!("-----END {label}-----\n"));
         pem
+    }
+
+    /// Whichever setting names it, a bundle with an entry that is no certificate counts for
+    /// the others. A client that got the entry couldn't be built.
+    #[test]
+    fn an_entry_that_is_no_certificate_is_left_out() {
+        let env = EnvVarGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let server = PrivateCaServer::start().await;
+            let bundle = &server.ca_bundle;
+            let ca = std::fs::read_to_string(bundle).expect("read ca bundle");
+            let garbled = "-----BEGIN CERTIFICATE-----\n?\n-----END CERTIFICATE-----\n";
+            let mixed = pem_block("CERTIFICATE", b"none") + garbled + &ca;
+            std::fs::write(bundle, &mixed).expect("write ca bundle");
+
+            let ca = NpmConfig {
+                ca: vec![mixed],
+                ..Default::default()
+            };
+            let cafile = NpmConfig {
+                cafile: Some(bundle.clone()),
+                ..Default::default()
+            };
+            for (setting, config, extra) in [
+                ("ca", ca, Path::new("")),
+                ("cafile", cafile, Path::new("")),
+                (
+                    "NODE_EXTRA_CA_CERTS",
+                    NpmConfig::default(),
+                    bundle.as_path(),
+                ),
+            ] {
+                env.set(extra);
+                let client = build_http_client(&config, None, &FetchPolicy::default());
+                let response = client.get(&server.url).send().await;
+                let response =
+                    response.unwrap_or_else(|e| panic!("{setting}: {}", error_chain(&e)));
+                assert_eq!(response.status(), reqwest::StatusCode::OK, "{setting}");
+            }
+        });
     }
 
     /// Every probe-client constructor in the crate, built fresh so each
