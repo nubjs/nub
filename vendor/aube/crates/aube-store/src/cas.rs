@@ -62,10 +62,13 @@ pub(crate) fn cas_file_matches_name(path: &Path) -> bool {
     let Some((shard, rest)) = name(path.parent()).zip(name(Some(path))) else {
         return false;
     };
+    has_hash(path, &format!("{shard}{rest}"))
+}
+
+pub(crate) fn has_hash(path: &Path, expected: &str) -> bool {
     let mut hasher = blake3::Hasher::new();
     std::fs::File::open(path).is_ok_and(|file| {
-        hasher.update_reader(file).is_ok()
-            && hasher.finalize().to_hex().as_str() == format!("{shard}{rest}")
+        hasher.update_reader(file).is_ok() && hasher.finalize().to_hex().as_str() == expected
     })
 }
 

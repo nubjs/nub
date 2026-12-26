@@ -1225,6 +1225,71 @@ fn a_copy_that_is_to_be_replaced_makes_way_for_a_new_one() {
     }
 }
 
+const FOO_PATCH: &str = "diff --git a/index.js b/index.js
+--- a/index.js
++++ b/index.js
+@@ -1 +1 @@
+-module.exports = 'foo';
+\\ No newline at end of file
++module.exports = 'patched';
+\\ No newline at end of file
+";
+
+/// The files of a copy aren't always the store's, so a look at those doesn't tell what happened
+/// to these.
+#[test]
+fn a_shared_copy_is_looked_at_once_after_the_first_start_of_the_machine() {
+    use std::time::{Duration, SystemTime};
+
+    const FOO: &str = "module.exports = 'foo';";
+    const PATCHED: &str = "module.exports = 'patched';";
+    let now = SystemTime::now();
+    let a_year = Duration::from_secs(365 * 86_400);
+    for (case, copied, content, stays) in [
+        ("whole", now - a_year, FOO, true),
+        ("empty", now - a_year, "", false),
+        ("from the future", now + a_year, "", false),
+        ("empty since the start", now, "", true),
+        ("built", now - a_year, "", true),
+        ("patched", now - a_year, PATCHED, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (store, indices) = setup_store_with_files(dir.path());
+        let patches = (case == "patched").then(|| ("foo@1.0.0".to_string(), FOO_PATCH.to_string()));
+        let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+            .with_hoist(false)
+            .with_patches(patches.into_iter().collect());
+        let link = || {
+            linker.link_all(&project, &make_graph(), &indices).unwrap();
+            std::fs::remove_dir_all(project.join("node_modules")).unwrap();
+        };
+        link();
+        let entry = store.virtual_store_dir().join("foo@1.0.0");
+        let package = entry.join("node_modules/foo");
+        let file = package.join("index.js");
+        let key = aube_store::tree_key("foo@1.0.0", &indices["foo@1.0.0"]);
+        let in_tree = store.tree_path(&key).join("from the first install");
+        std::fs::create_dir_all(&in_tree).unwrap();
+        std::fs::write(&file, content).unwrap();
+        if case == "built" {
+            std::fs::write(crate::build_marker_path(&package, "foo"), "").unwrap();
+        }
+        aube_util::fs::set_date(&entry, copied).unwrap();
+
+        link();
+        let expected = if stays { content } else { FOO };
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected, "{case}");
+        assert_eq!(in_tree.exists(), stays, "{case}");
+
+        std::fs::write(&file, "").unwrap();
+        link();
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(content, "", "{case}: looked at twice");
+    }
+}
+
 /// The store finds the copies of a package by names that the linker gives them.
 #[test]
 fn the_copies_of_a_package_are_found_by_its_key_in_the_graph() {
@@ -3752,15 +3817,6 @@ fn a_link_names_what_projects_depend_on_and_do_not_find() {
 // patch as applied, and kept serving the old project-local bytes.
 #[test]
 fn patch_change_rewrites_project_local_entries_under_gvs() {
-    const PATCH: &str = "diff --git a/index.js b/index.js
---- a/index.js
-+++ b/index.js
-@@ -1 +1 @@
--module.exports = 'foo';
-\\ No newline at end of file
-+module.exports = 'patched';
-\\ No newline at end of file
-";
     for layout in ["disk-materialized", "project-local"] {
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("project");
@@ -3785,7 +3841,7 @@ fn patch_change_rewrites_project_local_entries_under_gvs() {
             linker.link_all(&project_dir, &graph, &indices).unwrap();
             std::fs::read_to_string(project_dir.join("node_modules/foo/index.js")).unwrap()
         };
-        let patched: crate::Patches = [("foo@1.0.0".to_string(), PATCH.to_string())].into();
+        let patched: crate::Patches = [("foo@1.0.0".to_string(), FOO_PATCH.to_string())].into();
 
         assert_eq!(link(Default::default(), "1111"), "module.exports = 'foo';");
         assert_eq!(

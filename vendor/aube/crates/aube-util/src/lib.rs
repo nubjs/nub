@@ -68,6 +68,7 @@ pub mod pkg;
 pub mod snapshot;
 pub mod terminal;
 pub mod tree_lock;
+pub mod uptime;
 pub mod url;
 mod version_weights;
 

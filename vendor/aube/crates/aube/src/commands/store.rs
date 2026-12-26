@@ -2266,7 +2266,7 @@ mod extracted_tree_prune_tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("built.node"), "built").unwrap();
             let used = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
-            aube_util::fs::set_dir_date(&dir, used).unwrap();
+            aube_util::fs::set_date(&dir, used).unwrap();
         };
         build("used@1.0.0", 29);
         build("unused@1.0.0", 31);
@@ -2276,7 +2276,7 @@ mod extracted_tree_prune_tests {
         let staged = engine.join(".tmp-side-effects-0011223344556677-1");
         std::fs::create_dir_all(&staged).unwrap();
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
-        aube_util::fs::set_dir_date(&staged, long_ago).unwrap();
+        aube_util::fs::set_date(&staged, long_ago).unwrap();
 
         let plan = plan_builds_prune(&root);
         assert_eq!((plan.entries.len(), plan.held), (1, 1));

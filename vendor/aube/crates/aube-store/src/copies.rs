@@ -6,7 +6,7 @@
 //! folder, and whoever links the package next puts a new one in its place. That holds for every
 //! project that shares the copy, and for an install that is cut short in between.
 
-use crate::Store;
+use crate::{PackageIndex, Store, tree_key};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -167,6 +167,39 @@ impl Store {
                 }
             }
         }
+    }
+
+    /// [`copy_stays`] for the entry of a package in the shared virtual store, whose files are in
+    /// `package`. They don't have to be the ones that the store has now: an entry can have copies
+    /// or clones, or links to files that were damaged and then replaced in the store. So a look
+    /// at these is due as well, unless the entry `is_changed`, by a build or a patch.
+    pub fn shared_copy_stays(
+        &self,
+        entry: &Path,
+        package: &Path,
+        index: &PackageIndex,
+        is_changed: impl FnOnce() -> bool,
+    ) -> bool {
+        if !copy_stays(entry) {
+            return false;
+        }
+        let files = || match is_changed() {
+            true => Vec::new(),
+            false => {
+                let package = aube_util::path::dir_for_files(package, index.keys());
+                let files = index.iter().map(|(name, file)| (package.join(name), file));
+                files.collect()
+            }
+        };
+        if self.outlived_a_start(entry, files) {
+            return true;
+        }
+        mark(entry);
+        // The entry may have been cloned from it.
+        if let Some(name) = entry.file_name().and_then(|name| name.to_str()) {
+            remove(&self.tree_path(&tree_key(name, index)));
+        }
+        false
     }
 
     /// Have the copies replaced that only this project has.
