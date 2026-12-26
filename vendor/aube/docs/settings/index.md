@@ -33,6 +33,10 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`before`](#setting-before) | `string` | npm's `before`: install only versions published by this date. |
 | [`minReleaseAge`](#setting-minreleaseage) | `string` | npm's `min-release-age`: delay installation of newly published versions (days). |
 | [`minReleaseAgeExclude`](#setting-minreleaseageexclude) | `list<string>` | npm's `min-release-age-exclude`: packages exempt from the release-age limit. |
+| [`allowDirectory`](#setting-allowdirectory) | `string` | npm's `allow-directory`: whose dependencies on a folder to install (`all`, `root`, or `none`). |
+| [`allowFile`](#setting-allowfile) | `string` | npm's `allow-file`: whose dependencies on an archive on disk to install (`all`, `root`, or `none`). |
+| [`allowGit`](#setting-allowgit) | `string` | npm's `allow-git`: whose git dependencies to install (`all`, `root`, or `none`). |
+| [`allowRemote`](#setting-allowremote) | `string` | npm's `allow-remote`: whose dependencies on a URL to install (`all`, `root`, or `none`). |
 | [`trustLockfile`](#setting-trustlockfile) | `bool` | Install the versions in the lockfile without checking their age or trust evidence. |
 | [`securityScanner`](#setting-securityscanner) | `string` | Bun-compatible security scanner module. |
 | [`advisoryCheck`](#setting-advisorycheck) | `"on" \| "required" \| "off"` | OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs. |
@@ -535,6 +539,56 @@ npm's `min-release-age-exclude`: packages exempt from the release-age limit.
 
 Read in an npm project, in addition to `minimumReleaseAgeExclude`. Each
 entry is a name or a glob, in which `*` stops at the `/` of a scope.
+
+### `allowDirectory` {#setting-allowdirectory}
+
+npm's `allow-directory`: whose dependencies on a folder to install (`all`, `root`, or `none`).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_allow_directory`, `pnpm_config_allow_directory`, `NPM_CONFIG_ALLOW_DIRECTORY`, `PNPM_CONFIG_ALLOW_DIRECTORY`
+- .npmrc keys: `allow-directory`, `allowDirectory`
+
+Read in an npm project. `root` takes those of the project and its
+workspace members, and no package's. A folder that the lockfile already has
+is linked either way.
+
+### `allowFile` {#setting-allowfile}
+
+npm's `allow-file`: whose dependencies on an archive on disk to install (`all`, `root`, or `none`).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_allow_file`, `pnpm_config_allow_file`, `NPM_CONFIG_ALLOW_FILE`, `PNPM_CONFIG_ALLOW_FILE`
+- .npmrc keys: `allow-file`, `allowFile`
+
+Read in an npm project. `root` takes those of the project and its
+workspace members, and no package's.
+
+### `allowGit` {#setting-allowgit}
+
+npm's `allow-git`: whose git dependencies to install (`all`, `root`, or `none`).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_allow_git`, `pnpm_config_allow_git`, `NPM_CONFIG_ALLOW_GIT`, `PNPM_CONFIG_ALLOW_GIT`
+- .npmrc keys: `allow-git`, `allowGit`
+
+Read in an npm project, where it is `none` from npm 12 on. `root` takes those
+of the project and its workspace members, and no package's.
+
+### `allowRemote` {#setting-allowremote}
+
+npm's `allow-remote`: whose dependencies on a URL to install (`all`, `root`, or `none`).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_allow_remote`, `pnpm_config_allow_remote`, `NPM_CONFIG_ALLOW_REMOTE`, `PNPM_CONFIG_ALLOW_REMOTE`
+- .npmrc keys: `allow-remote`, `allowRemote`
+
+Read in an npm project, where it is `none` from npm 12 on. `root` takes those
+of the project and its workspace members, and no package's. A package that a
+registry serves from another address isn't one of them.
 
 ### `trustLockfile` {#setting-trustlockfile}
 

@@ -3141,6 +3141,12 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // policy; accepting the old warm tree would skip the policy-aware install
     // path entirely.
     hash_release_age_settings(&mut hasher, &ctx);
+    // An optional dependency that these leave out is installed once they allow it, and the
+    // environment or a newer npm can say so too.
+    let sources = crate::commands::install::allowed_sources(&ctx).unwrap_or_default();
+    if sources != aube_util::AllowedSources::default() {
+        hasher.update(format!("allowed_sources={sources:?}\0").as_bytes());
+    }
     // Catalog pruning runs after resolution, so a false→true environment
     // change must invalidate the warm path even though it does not alter the
     // installed dependency tree itself.

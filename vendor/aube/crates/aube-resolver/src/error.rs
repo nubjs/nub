@@ -1,3 +1,4 @@
+use crate::allowed_sources::SourceNotAllowedDetails;
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::semver_util::highest_stable_version;
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
@@ -39,6 +40,11 @@ pub enum Error {
         .0.name, .0.spec, .0.parent
     )]
     BlockedExoticSubdep(Box<ExoticSubdepDetails>),
+    #[error(
+        "{} can't be installed, because `{}` is `{}`",
+        .0.package(), .0.setting, .0.allow.as_str()
+    )]
+    SourceNotAllowed(Box<SourceNotAllowedDetails>),
     #[error(
         "`{}` asks for the package `{}` by its name in the repository's workspace, which isn't supported. Ask for its directory in the repository instead: `cwd=<directory>` in place of `workspace={}`, or `path:/<directory>` as pnpm spells it",
         .0.spec, .0.workspace, .0.workspace
@@ -261,6 +267,7 @@ impl miette::Diagnostic for Error {
             Self::UnknownCatalog(_) => ERR_AUBE_UNKNOWN_CATALOG,
             Self::UnknownCatalogEntry(_) => ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
             Self::BlockedExoticSubdep(_) => ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
+            Self::SourceNotAllowed(_) => ERR_AUBE_SOURCE_NOT_ALLOWED,
             Self::GitWorkspaceName(_) => ERR_AUBE_GIT_WORKSPACE_NAME,
             Self::TrustDowngrade(_) => ERR_AUBE_TRUST_DOWNGRADE,
             Self::TrustCheckMissingTime(_) => ERR_AUBE_TRUST_MISSING_TIME,
@@ -282,6 +289,7 @@ impl miette::Diagnostic for Error {
             Self::UnknownCatalog(d) => Some(Box::new(format_unknown_catalog_help(d))),
             Self::UnknownCatalogEntry(d) => Some(Box::new(format_unknown_catalog_entry_help(d))),
             Self::BlockedExoticSubdep(d) => Some(Box::new(format_exotic_subdep_help(d))),
+            Self::SourceNotAllowed(d) => Some(Box::new(format_source_not_allowed_help(d))),
             Self::GitWorkspaceName(d) => Some(Box::new(format_git_workspace_name_help(d))),
             Self::TrustDowngrade(d) => Some(Box::new(format_trust_downgrade_help(d))),
             Self::TrustCheckMissingTime(d) => Some(Box::new(format_trust_missing_time_help(d))),
@@ -773,6 +781,31 @@ fn format_exotic_subdep_help(d: &ExoticSubdepDetails) -> String {
         "to install another version instead: add an override for `{}`\nto allow every such dependency: run `{} blockExoticSubdeps false`",
         d.name,
         aube_util::cmd("config set")
+    ));
+    s
+}
+
+fn format_source_not_allowed_help(d: &SourceNotAllowedDetails) -> String {
+    let mut s = String::new();
+    push_importer(&mut s, &d.importer);
+    push_chain(&mut s, &d.ancestors, &d.name);
+    let what = match d.setting {
+        "allow-git" => "git dependencies",
+        "allow-remote" => "dependencies on a URL",
+        "allow-file" => "dependencies on an archive",
+        _ => "dependencies on a folder",
+    };
+    if matches!(d.setting, "allow-git" | "allow-remote") && d.allow == aube_util::Allow::None {
+        s.push_str(&format!("npm 12 takes no {what} by default\n"));
+    }
+    let (whose, value) = match d.by_project {
+        true => ("this project's own ", "root"),
+        false => ("all ", "all"),
+    };
+    s.push_str(&format!(
+        "to allow {whose}{what}: run `{} {} {value}`",
+        aube_util::cmd("config set"),
+        d.setting
     ));
     s
 }

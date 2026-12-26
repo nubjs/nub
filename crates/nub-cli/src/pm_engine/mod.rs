@@ -91,7 +91,8 @@ use aube_manifest::workspace::WorkspaceRule;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{
-    AddConvention, CheckoutSettings, PeerHoisting, PnpmSettings, TagStandIn, WorkspaceMembership,
+    AddConvention, Allow, AllowedSources, CheckoutSettings, PeerHoisting, PnpmSettings, TagStandIn,
+    WorkspaceMembership,
 };
 
 /// Serializes tests that touch the process-global engine state — the
@@ -2014,6 +2015,25 @@ fn bun_scopes_overrides(dir: &Path) -> bool {
     !older || aube_lockfile::bun::written_since_1_4(&dir.join("bun.lock"))
 }
 
+/// What `allow-git` and its siblings are in the npm project at `dir` that sets none of
+/// them. npm 12 stopped taking anything from git or a URL. A range that an older npm is
+/// in keeps the older rule.
+fn npm_source_defaults(dir: &Path) -> AllowedSources {
+    let from_12 = aube_semver::Range::parse(">=12.0.0-0").expect("a valid range");
+    let is_12 = nub_core::pm::resolve::declared_pm_version(dir, "npm")
+        .and_then(|version| aube_semver::Range::parse(&version))
+        .is_some_and(|declared| from_12.covers(&declared));
+    if is_12 {
+        AllowedSources {
+            git: Allow::None,
+            remote: Allow::None,
+            ..Default::default()
+        }
+    } else {
+        AllowedSources::default()
+    }
+}
+
 /// The declared incumbent pnpm major, or `None` when the project does not
 /// declare pnpm as its package manager (a non-pnpm/unknown/absent
 /// `packageManager`/`devEngines` name, or an undeclared/unparseable version).
@@ -3095,6 +3115,10 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         ConfigSurface::NonPnpmCompat { .. } => AddConvention::Bun,
         ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => AddConvention::Pnpm,
     };
+    let npm_sources = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", dir } => Some(npm_source_defaults(dir)),
+        _ => None,
+    };
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.pnpm_settings = pnpm_settings;
@@ -3169,6 +3193,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         let is_npm = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
         c.replaces_registry_host = is_npm;
         c.npm_release_age = is_npm;
+        c.npm_sources = npm_sources;
         // nub treats packageExtensions as a checksummed, drift-enforced config
         // like pnpm: it stamps `packageExtensionsChecksum` on its own generic
         // lockfile (nub.lock) and re-resolves / frozen-fails on a mismatch.

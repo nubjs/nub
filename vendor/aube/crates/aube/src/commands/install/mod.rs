@@ -165,6 +165,7 @@ use materialize::{
     plan_virtual_store, spawn_gvs_prewarm,
 };
 pub(crate) use settings::PeerDependencyRules;
+pub(crate) use settings::allowed_sources;
 pub(crate) use settings::declared_overrides;
 pub(crate) use settings::maybe_cleanup_unused_catalogs;
 pub(crate) use settings::resolve_catalog_prune;
@@ -1426,6 +1427,7 @@ async fn run_inner(
                         &scope,
                     ))
                 },
+                allowed_sources: optional_filter.sources,
                 strict_no_lockfile: opts.strict_no_lockfile,
                 read_manifest: &|path: &std::path::Path| {
                     aube_manifest::PackageJson::from_path(path).ok()
@@ -1709,6 +1711,7 @@ async fn run_inner(
                 &link_scope,
             ))
         },
+        allowed_sources: optional_filter.sources,
         strict_no_lockfile: opts.strict_no_lockfile,
         read_manifest: &read_for_drift,
         recorded_settings: &settings::recorded_settings(&settings_ctx),
@@ -1999,6 +2002,11 @@ async fn run_inner(
                 false,
             );
             aube_resolver::refuse_locked_git_workspace_names(&lock_install_graph, &cwd)?;
+            aube_resolver::refuse_locked_sources(
+                &lock_install_graph.packages,
+                &lock_install_graph.importers,
+                &optional_filter.sources,
+            )?;
 
             // Lockfile path: the total is known upfront, so seed the overall
             // bar with the package count and enter the fetch phase.

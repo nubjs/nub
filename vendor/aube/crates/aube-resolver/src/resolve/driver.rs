@@ -20,6 +20,7 @@ use super::ImporterMemberLinks;
 use super::fetch::{FetchKey, FetchScheduler, FetchSource, PackumentNeed, TrustHistory};
 use super::seed::{kept_optional_peers, seed_direct_deps};
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
+use crate::allowed_sources::SourceNotAllowedDetails;
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
@@ -797,6 +798,21 @@ impl<'a> ResolveDriver<'a> {
         Some(entry.map_or_else(|| spec.to_string(), |(_, range)| range))
     }
 
+    /// End the task of an optional dependency that this resolve leaves out. The lockfile
+    /// says so if a project declares it.
+    fn leave_out(&mut self, task: &ResolveTask) {
+        if !task.is_root {
+            return;
+        }
+        if let Some(spec) = &task.original_specifier {
+            self.skipped_optional_dependencies
+                .entry(task.importer.clone())
+                .or_default()
+                .insert(task.name.clone(), spec.clone());
+        }
+        self.note_root_done();
+    }
+
     /// Decrement the pending-directs counter when a root task reaches
     /// a terminal state. Used by the TimeBased cutoff trigger at the
     /// top of the outer loop.
@@ -881,19 +897,6 @@ impl<'a> ResolveDriver<'a> {
             packument,
             trust_history,
         );
-    }
-
-    /// Installs without an optional dependency. The lockfile says so if a project declares it.
-    fn skip_optional(&mut self, task: &ResolveTask) {
-        if task.is_root {
-            if let Some(specifier) = &task.original_specifier {
-                self.skipped_optional_dependencies
-                    .entry(task.importer.clone())
-                    .or_default()
-                    .insert(task.name.clone(), specifier.clone());
-            }
-            self.note_root_done();
-        }
     }
 
     fn skip_unfetched_optional(&mut self, task: &ResolveTask) {
@@ -1864,7 +1867,7 @@ impl<'a> ResolveDriver<'a> {
                         task.name,
                         task.range,
                     );
-                    self.skip_optional(&task);
+                    self.leave_out(&task);
                     return Ok(());
                 }
                 PickResult::NoMatch => {
@@ -1991,7 +1994,7 @@ impl<'a> ResolveDriver<'a> {
                     )) {
                         downgrade.warn_left_out();
                     }
-                    self.skip_optional(&task);
+                    self.leave_out(&task);
                     return Ok(());
                 }
                 None => return Err(Error::TrustDowngrade(Box::new(downgrade))),
@@ -2123,7 +2126,7 @@ impl<'a> ResolveDriver<'a> {
                     version_meta.cpu,
                     version_meta.libc
                 );
-                self.skip_optional(&task);
+                self.leave_out(&task);
                 return Ok(());
             }
             tracing::warn!(
@@ -2633,6 +2636,26 @@ impl<'a> ResolveDriver<'a> {
                 ),
             ));
         }
+        let by_project = || {
+            let asks = |dep: &DirectDep| dep.specifier.as_ref() == Some(&task.range);
+            task.is_root || self.importers.values().flatten().any(asks)
+        };
+        let allowed = self.resolver.dependency_policy.allowed_sources;
+        if let Some(refused) = SourceNotAllowedDetails::of(&allowed, &raw_local, by_project) {
+            let refused = Error::SourceNotAllowed(Box::new(SourceNotAllowedDetails {
+                name: task.name.clone(),
+                spec: aube_util::url::redact_url(&task.range),
+                importer: task.importer.clone(),
+                ancestors: task.ancestors.to_vec(),
+                ..refused
+            }));
+            if task.dep_type != DepType::Optional {
+                return Err(refused);
+            }
+            tracing::warn!("skipping optional dependency {}: {refused}", task.name);
+            self.leave_out(&task);
+            return Ok(());
+        }
         // A URL the lockfile pins with an integrity, whose bytes the store
         // still holds, resolves without the network, as a locked registry
         // package does.
@@ -2675,7 +2698,7 @@ impl<'a> ResolveDriver<'a> {
                 probed.cpu,
                 probed.libc,
             );
-            self.skip_optional(&task);
+            self.leave_out(&task);
             return Ok(());
         }
         let (local, manifest, integrity) = if let LocalSource::Git(ref g) = raw_local {
@@ -2825,7 +2848,7 @@ impl<'a> ResolveDriver<'a> {
                     task.name,
                     task.range,
                 );
-                self.skip_optional(&task);
+                self.leave_out(&task);
                 return Ok(());
             }
             tracing::warn!(
@@ -3883,7 +3906,7 @@ impl<'a> ResolveDriver<'a> {
                 task.name,
                 locked_pkg.version
             );
-            self.skip_optional(task);
+            self.leave_out(task);
             return Ok(true);
         }
         let version = locked_pkg.version.clone();

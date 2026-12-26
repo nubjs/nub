@@ -637,8 +637,46 @@ pub(crate) fn resolve_dependency_policy(
 
     policy.trust_check = resolve_trust_check(ctx);
     policy.block_exotic_subdeps = aube_settings::resolved::block_exotic_subdeps(ctx);
+    policy.allowed_sources = allowed_sources(ctx)?;
 
     Ok(policy)
+}
+
+/// npm's `allow-git`, `allow-remote`, `allow-file`, and `allow-directory`, or everything
+/// where the project isn't npm's.
+pub(crate) fn allowed_sources(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<aube_util::AllowedSources> {
+    use aube_settings::resolved;
+    use aube_util::{Allow, AllowedSources};
+
+    let Some(unset) = aube_util::engine_context().npm_sources else {
+        return Ok(AllowedSources::default());
+    };
+    // npm skips an empty variable.
+    let env = ctx.env.iter().filter(|(_, value)| !value.is_empty());
+    let env: Vec<_> = env.cloned().collect();
+    let ctx = &aube_settings::ResolveCtx { env: &env, ..*ctx };
+    let read = |key: &str, value: Option<String>, unset: Allow| match value.as_deref() {
+        None => Ok(unset),
+        Some("all") => Ok(Allow::All),
+        Some("root") => Ok(Allow::Root),
+        Some("none") => Ok(Allow::None),
+        Some(other) => Err(miette!(
+            help = "write `all`, `root`, or `none`",
+            "`{key}={other}` isn't a value that npm takes"
+        )),
+    };
+    Ok(AllowedSources {
+        git: read("allow-git", resolved::allow_git(ctx), unset.git)?,
+        remote: read("allow-remote", resolved::allow_remote(ctx), unset.remote)?,
+        file: read("allow-file", resolved::allow_file(ctx), unset.file)?,
+        directory: read(
+            "allow-directory",
+            resolved::allow_directory(ctx),
+            unset.directory,
+        )?,
+    })
 }
 
 /// `trustPolicy` with the settings beside it, `None` for `off`.
@@ -816,6 +854,8 @@ pub(crate) fn optional_filter(
                 crate::engines::effective_node_version(node_version.as_deref())
             })
             .flatten(),
+        // The install itself reports a value that npm doesn't take.
+        sources: allowed_sources(ctx).unwrap_or_default(),
     }
 }
 

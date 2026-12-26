@@ -471,6 +471,64 @@ sources.npmrc = ["min-release-age-exclude"]
 npmShared = true
 examples = []
 
+[allowDirectory]
+description = "npm's `allow-directory`: whose dependencies on a folder to install (`all`, `root`, or `none`)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project. `root` takes those of the project and its
+workspace members, and no package's. A folder that the lockfile already has
+is linked either way.
+"""
+sources.cli = []
+sources.env = ["npm_config_allow_directory", "NPM_CONFIG_ALLOW_DIRECTORY"]
+sources.npmrc = ["allow-directory"]
+npmShared = true
+examples = []
+
+[allowFile]
+description = "npm's `allow-file`: whose dependencies on an archive on disk to install (`all`, `root`, or `none`)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project. `root` takes those of the project and its
+workspace members, and no package's.
+"""
+sources.cli = []
+sources.env = ["npm_config_allow_file", "NPM_CONFIG_ALLOW_FILE"]
+sources.npmrc = ["allow-file"]
+npmShared = true
+examples = []
+
+[allowGit]
+description = "npm's `allow-git`: whose git dependencies to install (`all`, `root`, or `none`)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project, where it is `none` from npm 12 on. `root` takes those
+of the project and its workspace members, and no package's.
+"""
+sources.cli = []
+sources.env = ["npm_config_allow_git", "NPM_CONFIG_ALLOW_GIT"]
+sources.npmrc = ["allow-git"]
+npmShared = true
+examples = []
+
+[allowRemote]
+description = "npm's `allow-remote`: whose dependencies on a URL to install (`all`, `root`, or `none`)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project, where it is `none` from npm 12 on. `root` takes those
+of the project and its workspace members, and no package's. A package that a
+registry serves from another address isn't one of them.
+"""
+sources.cli = []
+sources.env = ["npm_config_allow_remote", "NPM_CONFIG_ALLOW_REMOTE"]
+sources.npmrc = ["allow-remote"]
+npmShared = true
+examples = []
+
 [trustLockfile]
 description = "Install the versions in the lockfile without checking their age or trust evidence."
 type = "bool"

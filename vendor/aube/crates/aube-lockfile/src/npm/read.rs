@@ -176,9 +176,10 @@ fn build_graph(
 
     // npm does not tag remote-tarball package entries separately from
     // registry packages: both use an HTTP(S) `resolved` URL. The declared
-    // dependency specifier is the discriminator. Collect every URL spec so
-    // matching entries retain their non-registry identity instead of later
-    // being sent through packument validation.
+    // dependency specifier is the discriminator, or the override in its place.
+    // Collect every URL spec so matching entries retain their non-registry
+    // identity instead of later being sent through packument validation.
+    let overrides = manifest.overrides_map();
     let remote_tarball_specs: BTreeSet<&str> = raw
         .packages
         .values()
@@ -189,6 +190,7 @@ fn build_graph(
                 .chain(entry.dev_dependencies.values())
                 .chain(entry.optional_dependencies.values())
         })
+        .chain(overrides.values())
         .map(String::as_str)
         .filter(|spec| LocalSource::looks_like_remote_tarball_url(spec))
         .collect();

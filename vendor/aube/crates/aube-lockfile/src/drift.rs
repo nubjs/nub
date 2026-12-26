@@ -488,10 +488,12 @@ impl LockfileGraph {
     }
 
     /// Record each optional dependency that its project has no row for as one the
-    /// lockfile's own install could not resolve. Returns whether there was one.
+    /// lockfile's own install could not resolve, where `was_skipped` says so of the
+    /// project and the specifier. Returns whether there was one.
     pub fn skip_unresolved_optionals(
         &mut self,
         projects: &[(String, aube_manifest::PackageJson)],
+        was_skipped: impl Fn(&str, &str) -> bool,
     ) -> bool {
         let mut any = false;
         for (importer, manifest) in projects {
@@ -501,6 +503,7 @@ impl LockfileGraph {
             for (name, spec) in &manifest.optional_dependencies {
                 if rows.iter().any(|row| row.name == *name)
                     || self.ignored_optional_dependencies.contains(name)
+                    || !was_skipped(importer, spec)
                 {
                     continue;
                 }
@@ -2348,7 +2351,7 @@ mod drift_tests {
         assert_ne!(pnpm_drift(&graph, &member), DriftStatus::Fresh);
 
         let projects = [("editor".to_string(), member.clone())];
-        assert!(graph.skip_unresolved_optionals(&projects));
+        assert!(graph.skip_unresolved_optionals(&projects, |_, _| true));
         assert_eq!(pnpm_drift(&graph, &member), DriftStatus::Fresh);
 
         member.dependencies.insert("added".into(), "^1".into());

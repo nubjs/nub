@@ -21061,6 +21061,213 @@ fn an_npm_project_has_npms_limit_on_the_age_of_a_release() {
     }
 }
 
+impl Registry {
+    /// A repository with the package `tool`, and the address of the archive of `ui`.
+    fn outside_sources(&self) -> (String, String) {
+        let manifest = r#"{"name":"tool","version":"1.0.0"}"#;
+        let git = self.repository("tool", &[("package.json", manifest)]);
+        (git, format!("{}ui/-/ui-1.0.0.tgz", self.url))
+    }
+}
+
+/// npm 12 takes nothing from git or a URL unless `allow-git` and `allow-remote` say so, and
+/// npm 11 reads them too. Nub decides alike with a lockfile and without one. Measured on
+/// npm 11.21 and 12.2.
+#[test]
+fn an_npm_project_takes_from_git_and_a_url_what_its_npm_takes() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "needs-ui@1.0.0",
+            dependencies: &["ui@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "ui@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let (git, url) = registry.outside_sources();
+    let both = |value: &str| match value {
+        "" => String::new(),
+        value => format!("allow-git={value}\nallow-remote={value}\n"),
+    };
+    // An override gives `needs-ui` its archive, which is the project's too in `$ui`.
+    let shared = json!({ "dependencies": { "needs-ui": "1.0.0", "ui": url },
+        "overrides": { "ui": "$ui" } });
+    for (refuses, package, is_own, manifest) in [
+        (
+            "allow-git",
+            "tool",
+            true,
+            json!({ "dependencies": { "tool": git } }),
+        ),
+        (
+            "allow-remote",
+            "ui",
+            true,
+            json!({ "devDependencies": { "ui": url } }),
+        ),
+        (
+            "allow-remote",
+            "ui",
+            false,
+            json!({ "dependencies": { "needs-ui": "1.0.0" }, "overrides": { "ui": url } }),
+        ),
+        ("allow-remote", "ui", true, shared),
+    ] {
+        let project = registry.project();
+        let npmrc = project.read(".npmrc");
+        let declare = |npm: &str, value: &str| {
+            let mut manifest = manifest.clone();
+            manifest["name"] = "app".into();
+            manifest["devEngines"] = json!({ "packageManager": { "name": "npm", "version": npm } });
+            project.write("package.json", &manifest.to_string());
+            project.write(".npmrc", &(npmrc.clone() + &both(value)));
+            let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+        };
+        declare("12.2.3", "all");
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        let lockfile = project.read("package-lock.json");
+        for (npm, value, installs) in [
+            ("12.2.3", "", false),
+            ("12.2.3", "root", is_own),
+            ("12.2.3", "all", true),
+            ("^12.1.0 || ^13.0.0", "", false),
+            (">=11.0.0", "", true),
+            ("11.21.3", "", true),
+            ("11.21.3", "root", is_own),
+            ("11.21.3", "none", false),
+        ] {
+            for locked in [true, false] {
+                let case = format!("{package}, npm {npm}, `{value}`, locked: {locked}");
+                declare(npm, value);
+                project.write("package-lock.json", &lockfile);
+                if !locked {
+                    std::fs::remove_file(project.dir.join("package-lock.json")).unwrap();
+                }
+                let out = project.run(&["install"]);
+                let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
+                assert_eq!(out.status.success(), installs, "{case}: {stderr}");
+                if !installs {
+                    assert!(
+                        stderr.contains("ERR_NUB_SOURCE_NOT_ALLOWED"),
+                        "{case}: {stderr}"
+                    );
+                    let allowed = if is_own { "root" } else { "all" };
+                    let advice = format!("`nub config set {refuses} {allowed}`");
+                    assert!(stderr.contains(&advice), "{case}: {stderr}");
+                }
+            }
+        }
+    }
+}
+
+/// npm leaves out what is optional, and never fetches a development dependency that it
+/// doesn't install. `add` writes nothing it can't install.
+#[test]
+fn what_an_npm_project_does_not_take_is_left_out_where_it_can_be() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "needs-ui@1.0.0",
+            dependencies: &["ui@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "ui@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let (git, url) = registry.outside_sources();
+    let project = |manager: &str, field: &str| {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "packageManager": manager,
+            field: { "tool": git, "ui": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+    let has_tool = |project: &Project| project.dir.join("node_modules/tool").exists();
+
+    let optional = project("npm@12.2.3", "optionalDependencies");
+    let install = &["install", "--no-frozen-lockfile"];
+    optional.nub(install);
+    assert!(!has_tool(&optional));
+    // That lockfile lacks it, which `npm ci` refuses.
+    optional.nub(&["ci"]);
+    assert!(!has_tool(&optional));
+    let allow = |value| {
+        let mut command = optional.command(&["install"]);
+        command
+            .env("CI", "false")
+            .env("npm_config_allow_git", value);
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{value:?}: {out:?}");
+    };
+    allow("");
+    assert!(!has_tool(&optional));
+    allow("root");
+    assert!(has_tool(&optional));
+    let locked = optional.read("package-lock.json");
+    assert!(locked.contains("node_modules/tool"), "{locked}");
+    let fetched = optional.run(&["fetch"]);
+    let stderr = String::from_utf8_lossy(&fetched.stderr);
+    assert!(stderr.contains("Fetching 1 of 2 packages"), "{stderr}");
+    optional.nub(&["ci"]);
+    assert!(!has_tool(&optional));
+    // Neither the project nor its lockfile changed since.
+    allow("root");
+    assert!(has_tool(&optional));
+
+    // An optional package goes with what it needs.
+    let branch = registry.project();
+    for (npm, installs) in [("npm@11.21.3", true), ("npm@12.2.3", false)] {
+        let manifest = json!({ "name": "app", "packageManager": npm,
+            "optionalDependencies": { "needs-ui": "1.0.0" }, "overrides": { "ui": url } });
+        branch.write("package.json", &manifest.to_string());
+        if installs {
+            branch.nub(install);
+        }
+        branch.nub(&["ci"]);
+        let installed = branch.dir.join("node_modules/needs-ui").exists();
+        assert_eq!(installed, installs, "{npm}");
+    }
+
+    let development = project("npm@11.21.3", "devDependencies");
+    development.nub(install);
+    let manifest = development.read("package.json");
+    development.write("package.json", &manifest.replace("11.21.3", "12.2.3"));
+    for command in ["ci", "fetch"] {
+        development.nub(&[command, "--prod"]);
+        let stderr = development.nub_fails(&[command]);
+        assert!(stderr.contains("ERR_NUB_SOURCE_NOT_ALLOWED"), "{stderr}");
+    }
+    development.nub(&["config", "set", "allow-git", "root"]);
+    development.nub(&["ci"]);
+    assert!(has_tool(&development));
+
+    // Not even the name in the archive is read.
+    registry.asked.lock().unwrap().clear();
+    for source in [&git, &url, &format!("named@{url}")] {
+        let before = development.read("package.json");
+        development.write(".npmrc", &(optional.read(".npmrc") + "allow-git=none\n"));
+        let stderr = development.nub_fails(&["add", source]);
+        assert!(stderr.contains("ERR_NUB_SOURCE_NOT_ALLOWED"), "{stderr}");
+        assert_eq!(development.read("package.json"), before);
+    }
+    let asked = registry.asked.lock().unwrap().join(" ");
+    assert!(!asked.contains("ui-1.0.0.tgz"), "{asked}");
+    development.write(".npmrc", &(optional.read(".npmrc") + "allow-git=yes\n"));
+    let stderr = one_line(&development.nub_fails(&["ci"]));
+    assert!(stderr.contains("`allow-git=yes`"), "{stderr}");
+
+    // They are npm's, and nobody else reads them.
+    for manager in ["pnpm@11.29.1", "bun@1.4.0", "nub@0.12.0"] {
+        let other = project(manager, "dependencies");
+        other.write(".npmrc", &(other.read(".npmrc") + "allow-git=none\n"));
+        other.nub(install);
+        assert!(has_tool(&other), "{manager}");
+    }
+}
+
 /// What a tag stands for while its version is too new, see `aube_util::TagStandIn`.
 #[test]
 fn a_tag_that_is_too_new_stands_for_what_the_projects_manager_takes() {
@@ -21145,6 +21352,40 @@ fn a_git_dependency_of_a_catalog_is_fetched_anew_when_it_is_added_again() {
             json!({ "lib": "catalog:" }),
             "{pnpm}"
         );
+    }
+}
+
+/// The name is the one in its `package.json`, as every package manager has it, and the
+/// repository's only where that has none, as in Bun.
+#[test]
+fn add_saves_a_git_package_under_its_own_name() {
+    let registry = Registry::start(&[]);
+    let named = [
+        (
+            "package.json",
+            r#"{ "name": "@acme/lib", "version": "1.0.0" }"#,
+        ),
+        ("index.js", "module.exports = 'lib'"),
+    ];
+    let lib = registry.repository("node-lib", &named);
+    let nameless =
+        registry.repository("nameless", &[("package.json", r#"{ "version": "1.0.0" }"#)]);
+    for manager in ["npm@11.21.3", "pnpm@11.29.1", "bun@1.4.0", "nub@0.12.0"] {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "packageManager": manager,
+            "devDependencies": { "@acme/lib": lib } });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        project.nub(&["add", &lib, &format!("other@{lib}"), &nameless]);
+        let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        let added = json!({ "nameless": nameless, "other": lib });
+        assert_eq!(manifest["dependencies"], added, "{manager}");
+        assert_eq!(
+            manifest["devDependencies"],
+            json!({ "@acme/lib": lib }),
+            "{manager}"
+        );
+        assert_eq!(project.load("@acme/lib"), "lib", "{manager}");
     }
 }
 

@@ -22,7 +22,9 @@
 //! [`OptionalFilter`], which trims a finished graph to what this host installs.
 
 use crate::FxHashSet;
+use crate::allowed_sources::{SourceNotAllowedDetails, is_direct};
 use aube_lockfile::{DepType, LockedPackage, LockfileGraph, RequiredElsewhere, resolve_dep_edge};
+use aube_util::AllowedSources;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// User-declared override for the host triple used when filtering
@@ -249,6 +251,8 @@ pub struct OptionalFilter {
     pub ignored: BTreeSet<String>,
     /// The Node a package's `engines.node` has to admit, or `None` not to ask.
     pub node_version: Option<String>,
+    /// What npm's `allow-git` and its siblings take from outside a registry.
+    pub sources: AllowedSources,
 }
 
 impl OptionalFilter {
@@ -371,8 +375,44 @@ pub(crate) fn edges(pkg: &LockedPackage) -> impl Iterator<Item = (&String, &Stri
     required.chain(optional.map(|(name, tail)| (name, tail, true)))
 }
 
+/// The packages whose source `allowed` refuses, and those that need one of them: npm
+/// leaves out an optional dependency on either.
+fn refused_packages(graph: &LockfileGraph, allowed: &AllowedSources) -> FxHashSet<String> {
+    let is_refused = |key: &String, pkg: &LockedPackage| {
+        let source = pkg.local_source.as_ref();
+        let refused = source.and_then(|source| {
+            SourceNotAllowedDetails::of_locked(allowed, source, || is_direct(&graph.importers, key))
+        });
+        refused.is_some()
+    };
+    let mut refused = FxHashSet::default();
+    let mut found: Vec<String> = graph
+        .packages
+        .iter()
+        .filter(|(key, pkg)| is_refused(key, pkg))
+        .map(|(key, _)| key.clone())
+        .collect();
+    while !found.is_empty() {
+        refused.extend(found);
+        let needs_one = |pkg: &LockedPackage| {
+            edges(pkg).any(|(name, tail, optional)| {
+                let child = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k));
+                !optional && child.is_some_and(|child| refused.contains(&child))
+            })
+        };
+        found = graph
+            .packages
+            .iter()
+            .filter(|(key, pkg)| !refused.contains(*key) && needs_one(pkg))
+            .map(|(key, _)| key.clone())
+            .collect();
+    }
+    refused
+}
+
 /// Every package reached from an importer over the edges that `filter` follows.
 fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashSet<String> {
+    let refused = refused_packages(graph, &filter.sources);
     let mut installed = FxHashSet::default();
     let mut reached: Vec<(String, bool)> = graph
         .importers
@@ -385,7 +425,8 @@ fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashS
         let Some(pkg) = graph.packages.get(&key) else {
             continue;
         };
-        if installed.contains(&key) || !filter.installs(pkg, optional) {
+        let left_out = optional && refused.contains(&key) || !filter.installs(pkg, optional);
+        if installed.contains(&key) || left_out {
             continue;
         }
         for (name, tail, optional) in edges(pkg) {

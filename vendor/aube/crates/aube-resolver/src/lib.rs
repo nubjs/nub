@@ -1,3 +1,4 @@
+mod allowed_sources;
 mod builder;
 mod catalog;
 mod conversion;
@@ -29,6 +30,7 @@ mod trust;
 mod types;
 mod workspace_spec;
 
+pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse_new_source};
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
@@ -37,8 +39,9 @@ pub use error::{
 pub use git_workspace::{GitWorkspaceDetails, refuse_locked_git_workspace_names};
 pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
-    LocalManifest, fetch_bun_archive, fetch_tarball_package_json, is_non_registry_specifier,
-    read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+    LocalManifest, fetch_bun_archive, fetch_git_package_name, fetch_tarball_package_json,
+    is_non_registry_specifier, read_local_manifest, read_tarball_package_json,
+    resolve_exec_script_path,
 };
 pub use locked_subdeps::refuse_locked_exotic_subdeps;
 pub use locked_versions::{
