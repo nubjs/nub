@@ -18,10 +18,15 @@ for (const [name, source] of files) {
   let module;
   try {
     module = new vm.SourceTextModule(source, { identifier: `file:///${name}` });
+  } catch (error) {
+    // A package shipped as installed brings its own test fixtures, some of them broken
+    // on purpose. Nothing that runs loads one, so only it goes without.
+    if (error.name !== "SyntaxError") throw error;
   } finally {
     v8.setFlagsFromString("--lazy");
   }
   if (v8.cachedDataVersionTag() !== tag) throw new Error("V8 flags were not restored");
+  if (!module) continue;
   const cache = module.createCachedData();
   // Node's compile-cache envelope, src/compile_cache.cc. V8 generates its own
   // inner header and validates that header when the ordinary ESM loader reads it.

@@ -127,7 +127,7 @@ Cache selection validates the properties it relies on before using extracted fil
 
 Large, native-target extracted artifacts on Node 24 and later carry eagerly compiled ESM bytecode. Node still loads the original source and validates every cache entry before using it.
 
-The [[crates/nub-cli/src/compile/code_cache.rs#attach|cache builder]] runs the target Node in a separate process. It compiles modules without linking or evaluating them, restores normal V8 flags before serializing, and packages the caches as one compressed asset. The bootstrap installs them atomically into Node's ordinary cache before the ESM graph loads; later starts check a completion marker.
+The [[crates/nub-cli/src/compile/code_cache.rs#attach|cache builder]] runs the target Node in a separate process. It compiles modules without linking or evaluating them, restores normal V8 flags before serializing, and packages the caches as one compressed asset. A file that does not parse, such as a test fixture in a package shipped as installed, goes without one. The bootstrap installs them atomically into Node's ordinary cache before the ESM graph loads; later starts check a completion marker.
 
 The cache requires the same Node version, architecture, and V8 flags. Disabled, portable, or read-only caches, an unwritable cache directory, and missing or incompatible data skip packaged-cache installation. Node retains its normal source-loading fallback. SEA, inline, `--smol`, and cross-target artifacts do not use this optimization.
 
