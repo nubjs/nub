@@ -17,4 +17,4 @@ pub mod race;
 pub mod resolve;
 pub mod ticket_cache;
 
-pub use nub_http::client_builder;
+pub use nub_http::{certificates, client_builder};
