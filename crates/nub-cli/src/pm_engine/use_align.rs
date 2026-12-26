@@ -478,7 +478,7 @@ impl Alignment {
         }
         named.extend(named_by_lockfile(root, &graph));
         if converts {
-            aube::commands::install::refuse_to_convert(root, &graph, source_kind(from))
+            aube::commands::install::prepare_to_convert(root, &mut graph, source_kind(from))
                 .map_err(carry)?;
             refuse_unconvertible(root, target, &graph)?;
             // The registries that are left are the ones of a scope, which `target` reads.

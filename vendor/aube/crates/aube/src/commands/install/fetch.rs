@@ -232,6 +232,35 @@ pub(super) async fn whole_commits(
     Ok(commits)
 }
 
+/// Give each git package of a lockfile that is being converted its whole commit, as every
+/// lockfile but Bun's has it: pnpm refuses the seven digits that `bun.lock` keeps of a
+/// GitHub commit. The install takes the same checkout then. A package that can't be fetched
+/// now stays as it is, which Nub installs too.
+pub(super) async fn complete_converted_commits(
+    graph: &mut aube_lockfile::LockfileGraph,
+    client: &aube_registry::client::RegistryClient,
+    git_shallow_hosts: &[String],
+) {
+    for pkg in graph.packages.values_mut() {
+        let bun_integrity = pkg.bun_archive_integrity().map(str::to_string);
+        let Some(aube_lockfile::LocalSource::Git(git)) = &mut pkg.local_source else {
+            continue;
+        };
+        if !git.is_cut_short() {
+            continue;
+        }
+        let bun_integrity = bun_integrity.as_deref();
+        match git_checkout(client, git, bun_integrity, git_shallow_hosts, &pkg.name, "").await {
+            Ok(checkout) => {
+                git.resolved = checkout.commit;
+                // It is of the archive that Bun has for the digits.
+                pkg.integrity = None;
+            }
+            Err(e) => tracing::debug!("{} keeps the digits of its commit: {e}", pkg.name),
+        }
+    }
+}
+
 /// Whether the package in `checkout` has scripts that an install asks an approval for.
 fn has_builds(checkout: &std::path::Path, subpath: Option<&str>) -> bool {
     let dir = subpath.map_or(checkout.to_path_buf(), |sub| checkout.join(sub));

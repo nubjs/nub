@@ -228,6 +228,20 @@ impl LockfileKind {
         }
     }
 
+    /// Whether each archive that a package is from needs its hash there. A commit at GitHub,
+    /// GitLab, or Bitbucket is the archive that the host serves of it. The others have the
+    /// commit, and do without a hash. The lockfile named for the embedder goes as pnpm's.
+    pub fn records_archive_hashes(self) -> bool {
+        match self {
+            LockfileKind::Aube | LockfileKind::Pnpm => true,
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether the format's dedupe moves each range to the highest version the
     /// lockfile holds that satisfies it, as Yarn's does. In the others some versions
     /// are preferred, such as those that a project itself asks for.

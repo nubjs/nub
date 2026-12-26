@@ -2448,9 +2448,11 @@ fn a_github_package_from_a_bun_lockfile_takes_one_archive() {
     }
 }
 
-/// A lockfile made from a `bun.lock` has the digits and the hash from there. The archive
-/// they are of is enough for an install here too, and other bytes stop it. Resolved again,
-/// the package gets its whole commit, and the hash of the archive that GitHub has for that.
+/// A conversion takes the whole commit from the archive that `bun.lock` has the digits and
+/// the hash of. The new lockfile has the archive of that commit, as a resolve writes it, and
+/// an install then needs no other. One that was made where GitHub couldn't be reached has
+/// the digits and the hash instead, and Bun's archive is enough for it. Other bytes stop the
+/// install. Resolved again, the package gets the archive of its whole commit too.
 #[test]
 fn a_github_package_from_a_converted_bun_lockfile_takes_buns_archive() {
     let _guard = e2e_lock();
@@ -2462,12 +2464,18 @@ fn a_github_package_from_a_converted_bun_lockfile_takes_buns_archive() {
         let bytes = github_archive(commit, &wrapper, &files);
         let hash = aube_store::sha512_integrity(&bytes);
         let (proxy, requests) = serve_codeload("/acme/tool/".to_string(), bytes);
-        let sandbox = |hash: &str| {
+        let sandbox = |hash: &str, reachable: bool| {
             let sbx = Sandbox::new();
             let entry = format!(r#"["tool@github:acme/tool#{id}", {{}}, "{wrapper}", "{hash}"]"#);
             // No clone leaves this machine.
             locked_by_bun(&sbx, proxy, "file:///nowhere/", &entry);
+            let npmrc = sbx.home.join(".npmrc");
+            let through_proxy = fs::read_to_string(&npmrc).unwrap();
+            if !reachable {
+                fs::write(&npmrc, "https-proxy=http://127.0.0.1:9/\nfetch-retries=0\n").unwrap();
+            }
             sbx.cmd().arg("import").assert().success();
+            fs::write(&npmrc, through_proxy).unwrap();
             fs::remove_file(sbx.project.join("bun.lock")).unwrap();
             sbx
         };
@@ -2483,15 +2491,25 @@ fn a_github_package_from_a_converted_bun_lockfile_takes_buns_archive() {
             (out, asked)
         };
 
-        let sbx = sandbox(&hash);
+        let archive = format!("codeload.github.com/acme/tool/legacy.tar.gz/{id}");
+        let whole = format!("codeload.github.com/acme/tool/tar.gz/{commit}");
+        let resolved = format!("integrity: {hash}, tarball: https://{whole}");
+        let sbx = sandbox(&hash, true);
         let converted = lockfile(&sbx);
-        let recorded = format!("commit: {id}, integrity: {hash}");
+        assert!(converted.contains(&resolved), "{resolved} in {converted}");
+        let (out, asked) = install(&sbx, "--frozen-lockfile");
+        out.success();
+        assert_eq!(asked, [archive.clone(), whole.clone()], "{id}");
+        assert_eq!(lockfile(&sbx), converted);
+        assert!(sbx.project.join("node_modules/tool/package.json").exists());
+
+        let sbx = sandbox(&hash, false);
+        let converted = lockfile(&sbx);
+        let recorded = format!("{{commit: {id}, integrity: {hash}, repo: ");
         assert!(converted.contains(&recorded), "{recorded} in {converted}");
         let (out, asked) = install(&sbx, "--frozen-lockfile");
         out.success();
-        let archive = format!("codeload.github.com/acme/tool/legacy.tar.gz/{id}");
-        assert_eq!(asked, [archive]);
-        assert!(sbx.project.join("node_modules/tool/package.json").exists());
+        assert_eq!(asked, [archive], "{id}");
         let (out, asked) = install(&sbx, "--frozen-lockfile");
         out.success();
         assert_eq!(asked, [""; 0], "{id}");
@@ -2499,28 +2517,29 @@ fn a_github_package_from_a_converted_bun_lockfile_takes_buns_archive() {
         if commit.starts_with(id) {
             let (out, asked) = install(&sbx, "--no-frozen-lockfile");
             out.success();
-            let whole = format!("codeload.github.com/acme/tool/tar.gz/{commit}");
-            assert_eq!(asked, std::slice::from_ref(&whole));
-            let resolved = lockfile(&sbx);
-            let recorded = format!("integrity: {hash}, tarball: https://{whole}");
-            assert!(resolved.contains(&recorded), "{recorded} in {resolved}");
+            assert_eq!(asked, [whole]);
+            let written = lockfile(&sbx);
+            assert!(written.contains(&resolved), "{resolved} in {written}");
         }
 
-        let other = sandbox(&aube_store::sha512_integrity(b"other"));
+        let other = sandbox(&aube_store::sha512_integrity(b"other"), true);
         let said = reported(&install(&other, "--frozen-lockfile").0.failure());
         assert!(said.contains("integrity"), "{id}: {said}");
     }
 }
 
-/// `package-lock.json` can have a hash beside a git package, of what npm packed itself. No
-/// archive has it, so a lockfile made from that one is written without it, and one that an
-/// earlier release wrote with it installs too.
+/// `package-lock.json` has the SSH address of a GitHub package, and it can have the hash of
+/// what npm packed itself, which no archive has. A lockfile made from that one has GitHub's
+/// archive with its own hash, as a resolve writes it: pnpm clones what it finds an SSH
+/// address of. Where GitHub can't be reached it has the commit without a hash. One that an
+/// earlier release wrote with npm's hash installs too.
 #[test]
-fn a_github_package_from_a_converted_npm_lockfile_has_no_hash() {
+fn a_github_package_from_a_converted_npm_lockfile_is_an_archive() {
     let _guard = e2e_lock();
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let files = [("package.json", r#"{"name":"tool","version":"1.0.0"}"#)];
     let bytes = github_archive(commit, &format!("tool-{commit}"), &files);
+    let archived = aube_store::sha512_integrity(&bytes);
     let (proxy, _) = serve_codeload("/acme/tool/".to_string(), bytes);
     let hash = aube_store::sha512_integrity(b"packed by npm");
     // No clone leaves this machine.
@@ -2530,24 +2549,34 @@ fn a_github_package_from_a_converted_npm_lockfile_has_no_hash() {
         sbx
     };
     let lockfile = |sbx: &Sandbox| fs::read_to_string(sbx.project.join("aube-lock.yaml")).unwrap();
+    let converted = |reachable: bool| {
+        let sbx = sandbox();
+        sbx.write_file(
+            "package-lock.json",
+            &format!(
+                r#"{{ {WITH_TOOL}, "version": "0.0.0", "lockfileVersion": 3, "packages": {{
+                     "": {{ {WITH_TOOL}, "version": "0.0.0" }},
+                     "node_modules/tool": {{ "version": "1.0.0", "integrity": "{hash}",
+                       "resolved": "git+ssh://git@github.com/acme/tool.git#{commit}" }} }} }}"#
+            ),
+        );
+        if !reachable {
+            let nowhere = "https-proxy=http://127.0.0.1:9/\nfetch-retries=0\n";
+            fs::write(sbx.home.join(".npmrc"), nowhere).unwrap();
+        }
+        sbx.cmd().arg("import").assert().success();
+        lockfile(&sbx)
+    };
 
-    let npm = sandbox();
-    npm.write_file(
-        "package-lock.json",
-        &format!(
-            r#"{{ {WITH_TOOL}, "version": "0.0.0", "lockfileVersion": 3, "packages": {{
-                 "": {{ {WITH_TOOL}, "version": "0.0.0" }},
-                 "node_modules/tool": {{ "version": "1.0.0", "integrity": "{hash}",
-                   "resolved": "git+ssh://git@github.com/acme/tool.git#{commit}" }} }} }}"#
-        ),
-    );
-    npm.cmd().arg("import").assert().success();
-    let converted = lockfile(&npm);
-    assert!(converted.contains("type: git"), "{converted}");
-    assert!(!converted.contains("integrity"), "{converted}");
-
-    let earlier = converted.replace("type: git", &format!("type: git, integrity: {hash}"));
-    for locked in [&converted, &earlier] {
+    let archive = converted(true);
+    let expected =
+        format!("{archived}, tarball: https://codeload.github.com/acme/tool/tar.gz/{commit}");
+    assert!(archive.contains(&expected), "{expected} in {archive}");
+    let cloned = converted(false);
+    assert!(cloned.contains("type: git"), "{cloned}");
+    assert!(!cloned.contains("integrity"), "{cloned}");
+    let earlier = cloned.replace("type: git", &format!("type: git, integrity: {hash}"));
+    for locked in [&archive, &cloned, &earlier] {
         let sbx = sandbox();
         sbx.write_file("aube-lock.yaml", locked);
         sbx.cmd()

@@ -2358,7 +2358,8 @@ fn a_converted_berry_lockfile_records_every_integrity() {
 /// Each package manager goes by its own lockfile. pnpm installs a package for another platform
 /// if nothing there says that only optional dependencies need it. npm, pnpm, and Bun link no
 /// command that isn't in it, and npm and Bun run no install script. So a converted one has to
-/// say all that a resolve writes, also where the old one doesn't.
+/// say all that a resolve writes, also where the old one doesn't. pnpm reads one hash in a
+/// field, where npm and Yarn 1 can have written several.
 #[test]
 fn a_converted_lockfile_is_what_a_resolve_writes() {
     let package = |spec| Package {
@@ -2419,6 +2420,8 @@ fn a_converted_lockfile_is_what_a_resolve_writes() {
         project.nub(&["install", "--lockfile-only"]);
         project
     };
+    let hash = &registry.integrity["host@1.0.0"];
+    let hashes = format!("sha1-2Klr13/Wjfd5OnMDajug1UBdR3s= {hash}");
     let locked = |manager: &str| {
         let (file, lockfile) = match manager {
             "npm@10.9.4" => {
@@ -2448,7 +2451,8 @@ fn a_converted_lockfile_is_what_a_resolve_writes() {
                     "yarn@1.22.22" => LockfileKind::Yarn,
                     _ => LockfileKind::YarnBerry,
                 };
-                ("yarn.lock", registry.lockfile(kind, &specs[..1], &specs))
+                let lockfile = registry.lockfile(kind, &specs[..1], &specs);
+                ("yarn.lock", lockfile.replace(hash, &hashes))
             }
             "npm@11.21.3" => {
                 let mut lockfile: Value =
@@ -2460,7 +2464,9 @@ fn a_converted_lockfile_is_what_a_resolve_writes() {
                 for field in ["resolved", "integrity"] {
                     under.as_object_mut().unwrap().shift_remove(field).unwrap();
                 }
-                ("package-lock.json", lockfile.to_string())
+                let lockfile = lockfile.to_string();
+                assert!(lockfile.contains(hash), "{lockfile}");
+                ("package-lock.json", lockfile.replace(hash, &hashes))
             }
             manager => return resolved(manager),
         };
@@ -2523,6 +2529,258 @@ fn a_converted_lockfile_is_what_a_resolve_writes() {
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
+/// Bun installs nothing for a project of a workspace that has no name, and it reads no
+/// `bun.lock` that lists one.
+#[test]
+fn a_lockfile_converted_for_bun_leaves_out_a_project_without_a_name() {
+    let package = |spec| Package {
+        spec,
+        bin: &["command"],
+        source: "module.exports = require('./package.json').name",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("shared@1.0.0"),
+        package("only-there@1.0.0"),
+        package("npm@11.21.3"),
+        package("pnpm@11.5.0"),
+        package("bun@1.5.0"),
+    ]);
+    let resolved = |manager: &str| {
+        let named = json!({ "dependencies": { "shared": "1.0.0" } });
+        let nameless = json!({ "dependencies": { "shared": "1.0.0", "only-there": "1.0.0" } });
+        let members = [("named", named), ("nameless", json!({}))];
+        let project = registry.workspace("nub", &json!({}), &members);
+        project.write("packages/nameless/package.json", &nameless.to_string());
+        project.nub(&["pm", "use", manager]);
+        project.nub(&["install", "--lockfile-only"]);
+        project
+    };
+    let expected = resolved("bun@1.5.0").read("bun.lock");
+    assert!(!expected.contains("only-there"), "{expected}");
+    for from in ["npm@11.21.3", "pnpm@11.5.0", "nub"] {
+        let project = resolved(from);
+        project.nub(&["pm", "use", "bun@1.5.0"]);
+        assert_eq!(project.read("bun.lock"), expected, "{from}");
+        project.nub(&["ci"]);
+        let named = project.member("named");
+        assert_eq!(named.load("shared"), "shared", "{from}");
+    }
+}
+
+/// npm and Bun go on installing from a lockfile whose ranges are older than the manifests', as
+/// long as its versions fit. pnpm and Nub compare the text, so a converted lockfile has the
+/// ranges of today.
+#[test]
+fn a_converted_lockfile_has_the_ranges_that_the_manifests_have_now() {
+    let package = |spec| Package {
+        spec,
+        bin: &["command"],
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("kept@1.0.0"),
+        package("kept@2.0.0"),
+        package("gone@1.0.0"),
+        package("npm@11.21.3"),
+        package("pnpm@11.5.0"),
+        package("bun@1.5.0"),
+    ]);
+    let declare = |project: &Project, of_root: Value, kept: &str, sibling: Value| {
+        let mut root: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        root["dependencies"] = of_root;
+        project.write("package.json", &root.to_string());
+        for (name, dependencies) in [("lib", json!({ "kept": kept })), ("user", sibling)] {
+            let own = json!({ "name": name, "version": "1.1.0", "dependencies": dependencies });
+            project.write(&format!("packages/{name}/package.json"), &own.to_string());
+        }
+    };
+    // pnpm links no project for a range.
+    let sibling = |links: bool, range: &str| match links {
+        true => json!({ "lib": range }),
+        false => json!({}),
+    };
+    let declare_now = |project: &Project, kept, links| {
+        let of_root = json!({ "kept": kept });
+        declare(project, of_root, "1.0.0", sibling(links, "^1.1.0"));
+    };
+    let resolved = |manager: &str, declare: &dyn Fn(&Project)| {
+        let members = [("lib", json!({})), ("user", json!({}))];
+        let project = registry.workspace("nub", &json!({}), &members);
+        declare(&project);
+        project.nub(&["pm", "use", manager]);
+        project.nub(&["install", "--lockfile-only"]);
+        project
+    };
+    let locked = |manager: &str, links| {
+        resolved(manager, &|project| {
+            let mut of_root = json!({ "kept": "^1.0.0" });
+            // Bun refuses a lockfile with more than the projects need.
+            if manager.starts_with("npm") {
+                of_root["gone"] = "1.0.0".into();
+            }
+            declare(project, of_root, "^1.0.0", sibling(links, "^1.0.0"));
+        })
+    };
+    let mut differ = Vec::new();
+    for (to, file) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("pnpm@11.5.0", "pnpm-lock.yaml"),
+        ("nub", "nub.lock"),
+        ("bun@1.5.0", "bun.lock"),
+    ] {
+        let links = !to.starts_with("pnpm");
+        let expected = resolved(to, &|project| declare_now(project, "1.0.0", links)).read(file);
+        for from in ["npm@11.21.3", "bun@1.5.0"] {
+            if from == to {
+                continue;
+            }
+            let project = locked(from, links);
+            declare_now(&project, "1.0.0", links);
+            project.nub(&["ci"]);
+            project.nub(&["pm", "use", to]);
+            let converted = project.read(file);
+            if converted != expected {
+                differ.push(format!(
+                    "{from} to {to}:\n{converted}\nexpected:\n{expected}"
+                ));
+            }
+            project.nub(&["ci"]);
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+
+    // Neither installs a version that doesn't fit, so nothing else does after the switch.
+    for from in ["npm@11.21.3", "bun@1.5.0"] {
+        let project = locked(from, false);
+        declare_now(&project, "^2.0.0", false);
+        project.nub_fails(&["ci"]);
+        project.nub(&["pm", "use", "pnpm@11.5.0"]);
+        let refused = project.nub_fails(&["ci"]);
+        assert!(refused.contains("kept"), "{from}: {refused}");
+    }
+}
+
+/// The registry has no manifest of a package from a git repository or from an archive
+/// elsewhere, and `bun.lock` can lack the hash of the archive, which pnpm refuses. A
+/// converted lockfile has what a resolve finds there, whoever depends on it.
+#[test]
+fn a_converted_lockfile_has_what_is_from_elsewhere_as_a_resolve_does() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let with_all = |spec| Package {
+        bin: &["command"],
+        builds: true,
+        engine: ">=18",
+        ..package(spec, &["leaf@^1.0.0"])
+    };
+    let elsewhere = Registry::start(&[
+        with_all("fetched@1.0.0"),
+        with_all("its-name@1.0.0"),
+        with_all("below@1.0.0"),
+        with_all("cloned@1.0.0"),
+        with_all("its-own@1.0.0"),
+    ]);
+    let archive = |name: &str| format!("{}{}", elsewhere.url, archive_path(name, "1.0.0"));
+    let below = &*format!("below@{}", archive("below")).leak();
+    let manager = |spec| Package {
+        runs: true,
+        ..package(spec, &[])
+    };
+    let registry = Registry::start(&[
+        package("above@1.0.0", &*vec![below].leak()),
+        package("leaf@1.0.0", &[]),
+        manager("npm@11.21.3"),
+        manager("pnpm@10.34.4"),
+        manager("bun@1.5.0"),
+        manager("yarn@1.22.22"),
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": {
+            "above": "1.0.0",
+            "fetched": archive("fetched"),
+            "other-name": archive("its-name"),
+            "cloned": git_repo_of(&elsewhere, "cloned@1.0.0"),
+            "other-own": git_repo_of(&elsewhere, "its-own@1.0.0"),
+        },
+    });
+    let resolved = |manager: &str| {
+        let project = registry.project();
+        project.write("package.json", &manifest.to_string());
+        let npmrc = project.read(".npmrc") + "\nblock-exotic-subdeps=false\n";
+        project.write(".npmrc", &npmrc);
+        project.nub(&["pm", "use", manager]);
+        project.nub(&["install", "--lockfile-only"]);
+        project
+    };
+    let locked = |manager: &str| match manager {
+        "yarn@1.22.22" => {
+            let project = resolved("npm@11.21.3");
+            project.nub(&["pm", "use", manager]);
+            project
+        }
+        "bun@1.5.0" => {
+            let project = resolved(manager);
+            let lockfile = project.read("bun.lock");
+            let without_hashes =
+                lockfile
+                    .lines()
+                    .map(|line| match line.split_once(", \"sha512-") {
+                        Some((before, _)) if line.contains(&elsewhere.url) => format!("{before}],"),
+                        _ => line.to_string(),
+                    });
+            let without_hashes = without_hashes.collect::<Vec<_>>().join("\n");
+            assert_ne!(without_hashes, lockfile.trim_end(), "{lockfile}");
+            project.write("bun.lock", &without_hashes);
+            project
+        }
+        manager => resolved(manager),
+    };
+    let mut differ = Vec::new();
+    for (to, file) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("pnpm@10.34.4", "pnpm-lock.yaml"),
+        ("nub", "nub.lock"),
+        ("bun@1.5.0", "bun.lock"),
+    ] {
+        let expected = resolved(to).read(file);
+        for from in ["npm@11.21.3", "pnpm@10.34.4", "bun@1.5.0", "yarn@1.22.22"] {
+            // pnpm's lockfile is only renamed for Nub.
+            if from == to || (from, to) == ("pnpm@10.34.4", "nub") {
+                continue;
+            }
+            let project = locked(from);
+            project.nub(&["pm", "use", to]);
+            let converted = project.read(file);
+            if converted != expected {
+                differ.push(format!(
+                    "{from} to {to}:\n{converted}\nexpected:\n{expected}"
+                ));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+
+    // Another archive than the locked one doesn't take its place.
+    let project = resolved("bun@1.5.0");
+    let served = &elsewhere.integrity["fetched@1.0.0"];
+    let locked = format!("sha512-{}==", "A".repeat(86));
+    project.write(
+        "bun.lock",
+        &project.read("bun.lock").replace(served, &locked),
+    );
+    project.nub(&["pm", "use", "pnpm@10.34.4"]);
+    let converted = project.read("pnpm-lock.yaml");
+    let keeps = converted.contains(&locked) && !converted.contains(served);
+    assert!(keeps, "{converted}");
+    let refused = project.nub_fails(&["ci"]);
+    assert!(refused.contains("integrity mismatch"), "{refused}");
+}
+
 /// npm's lockfile also lists what a package has in its own tarball, without a hash. pnpm
 /// installs from no lockfile with such a package, and a resolve lists none for it.
 #[test]
@@ -2570,6 +2828,8 @@ fn a_converted_lockfile_leaves_out_what_a_package_ships() {
 
 /// A lockfile can name another registry than the one that the project is configured for. A
 /// converted one still has to, or an install asks a registry that may not have the package.
+/// pnpm 11 refuses an address that its own registry doesn't list, so pnpm's and Nub's
+/// lockfiles name no other one for an archive that the project's registry has as well.
 #[test]
 fn a_converted_lockfile_names_another_registry_as_the_old_one_does() {
     let manager = |spec| Package {
@@ -2577,18 +2837,21 @@ fn a_converted_lockfile_names_another_registry_as_the_old_one_does() {
         runs: true,
         ..Default::default()
     };
-    let packages = [
-        Package {
-            spec: "tool@1.0.0",
-            bin: &["tool"],
-            ..Default::default()
-        },
-        manager("npm@11.21.3"),
-        manager("pnpm@11.5.0"),
-        manager("bun@1.5.0"),
-        manager("yarn@1.22.22"),
-    ];
-    let [registry, other] = [0, 1].map(|_| Registry::start(&packages));
+    let with_tool = |source| {
+        Registry::start(&[
+            Package {
+                spec: "tool@1.0.0",
+                bin: &["tool"],
+                source,
+                ..Default::default()
+            },
+            manager("npm@11.21.3"),
+            manager("pnpm@11.5.0"),
+            manager("bun@1.5.0"),
+            manager("yarn@1.22.22"),
+        ])
+    };
+    let [other, with_the_same, with_another] = ["", "", "module.exports = 1;"].map(with_tool);
     let specs = &["tool@1.0.0"][..];
     let manifest = json!({ "name": "app", "version": "1.0.0", "private": true,
         "dependencies": ranges(specs) });
@@ -2610,19 +2873,26 @@ fn a_converted_lockfile_names_another_registry_as_the_old_one_does() {
             "yarn@1.22.22" => other.lockfile(LockfileKind::Yarn, specs, specs),
             _ => project_of_bun.read(from_file),
         };
-        for (to, file) in managers.iter().filter(|(to, _)| to != from) {
-            let project = registry.project_at_home(&format!("{from_file} to {file}"));
+        let targets = managers.iter().filter(|(to, _)| to != from);
+        let targets = targets.flat_map(|to| [(to, &with_another), (to, &with_the_same)]);
+        for ((to, file), registry) in targets {
+            let has_it = std::ptr::eq(registry, &with_the_same);
+            let case = format!("{from_file} to {file}, {has_it}");
+            let project = registry.project_at_home(&case);
             let mut manifest = manifest.clone();
             manifest["packageManager"] = (*from).into();
             project.write("package.json", &manifest.to_string());
             project.write(from_file, &lockfile);
             project.nub(&["pm", "use", to]);
             let converted = project.read(file);
-            let address = format!("{}tool/-/tool-1.0.0.tgz", other.url);
-            assert!(converted.contains(&address), "{from}, {to}:\n{converted}");
+            let stays = !has_it || !["pnpm-lock.yaml", "nub.lock"].contains(file);
+            let path = "/tool/-/tool-1.0.0.tgz";
+            let address = format!("{}{}", other.url, &path[1..]);
+            assert_eq!(converted.contains(&address), stays, "{case}:\n{converted}");
             other.asked();
             project.nub(&["install", "--frozen-lockfile"]);
-            assert_eq!(other.asked(), ["/tool/-/tool-1.0.0.tgz"], "{from}, {to}");
+            let asked = if stays { vec![path] } else { vec![] };
+            assert_eq!(other.asked(), asked, "{case}");
         }
     }
 }

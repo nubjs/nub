@@ -62,6 +62,14 @@ fn parse_sri(expected: &str) -> Option<(IntegrityAlgo, Vec<&str>)> {
     })
 }
 
+/// The hash of `integrity` that [`verify_integrity`] goes by, where there are several. pnpm
+/// reads no more than one. `None` if two are as strong, since either can be the archive's.
+pub fn strongest_hash(integrity: &str) -> Option<&str> {
+    let (algo, digests) = parse_sri(integrity)?;
+    let mut hashes = integrity.split_ascii_whitespace();
+    hashes.find(|hash| digests.len() == 1 && hash.starts_with(algo.prefix()))
+}
+
 /// Validate a package name and return the `safe_name` form used as a
 /// cache filename stem (`/` collapsed to `__` so scoped names survive
 /// a single path component). Refuses anything outside the npm name
@@ -442,6 +450,15 @@ mod tests {
         // An SRI option suffix (`?name=value`) is not part of the digest.
         assert!(verify_integrity(data, &format!("{sha512}?foo=bar")).is_ok());
         assert!(verify_integrity(data, &format!("{sha1} {sha512}?x")).is_ok());
+        // That hash alone is as good, but not one of two that are as strong.
+        for (several, hash) in [
+            (format!("{sha1} {sha512}"), Some(&*sha512)),
+            (format!("{sha512} {sha1}"), Some(&*sha512)),
+            (sha1.clone(), Some(&*sha1)),
+            (format!("{wrong} {sha512}"), None),
+        ] {
+            assert_eq!(strongest_hash(&several), hash, "{several}");
+        }
         // The streaming path sees the same values.
         let mut digest = [0u8; 64];
         digest.copy_from_slice(&Sha512::digest(data));

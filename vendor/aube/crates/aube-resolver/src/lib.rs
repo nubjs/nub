@@ -36,6 +36,7 @@ mod workspace_spec;
 
 pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse_new_source};
 pub use asked::{AtNpmCi, MissingOptional, Unasked, missing_optionals, unasked_dependency};
+pub use conversion::read_locked_source;
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails,

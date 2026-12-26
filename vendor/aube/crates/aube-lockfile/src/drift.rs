@@ -511,12 +511,21 @@ impl LockfileGraph {
     }
 
     /// Drop each importer that is no longer one of `projects`, nor a directory a
-    /// `file:` dependency links to, with the packages only it reached. Returns
-    /// whether there was one. pnpm compares the projects it has and installs
-    /// nothing for the rest, while a plain install rewrites the lockfile without
-    /// them.
+    /// `file:` dependency links to, with the packages only it reached and the link
+    /// that npm makes to every project at the root. Returns whether there was one.
+    /// pnpm compares the projects it has and installs nothing for the rest, while a
+    /// plain install rewrites the lockfile without them.
     pub fn retain_projects(&mut self, projects: &[(String, aube_manifest::PackageJson)]) -> bool {
         let gone = self.gone_projects(projects);
+        let leads_there = |dep: &DirectDep| {
+            let path = self.link_importer(dep).filter(|_| dep.specifier.is_none());
+            path.is_some_and(|path| gone.contains(path))
+        };
+        let rows = self.importers.get(".").into_iter().flatten();
+        let kept: Vec<DirectDep> = rows.filter(|dep| !leads_there(dep)).cloned().collect();
+        if let Some(rows) = self.importers.get_mut(".") {
+            *rows = kept;
+        }
         for path in &gone {
             self.importers.remove(path);
             self.skipped_optional_dependencies.remove(path);
