@@ -5567,6 +5567,50 @@ fn a_members_own_peers_link_to_what_the_install_holds() {
     }
 }
 
+/// A project and the registry's package of its name and version are two, whichever way another
+/// project depends on it: by its name, by another one, or as a peer.
+#[test]
+fn every_dependency_on_a_project_is_told_from_the_package_of_its_version() {
+    let berry = "__metadata:\n  version: 8\n\n\"bar@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"bar@npm:1.0.0\"\n\n\"bar@workspace:*, bar@workspace:pkgs/bar, other@workspace:pkgs/bar\":\n  version: 0.0.0-use.local\n  resolution: \"bar@workspace:pkgs/bar\"\n";
+    let classic = "# yarn lockfile v1\n\nbar@^1.0.0:\n  version \"1.0.0\"\n";
+    for (lock, dependencies) in [
+        (berry, r#""bar":"workspace:*","other":"workspace:pkgs/bar""#),
+        (classic, r#""bar":"*""#),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        for (dir, body) in [
+            ("app", format!(r#""dependencies":{{{dependencies}}}"#)),
+            ("bar", r#""version":"1.0.0""#.to_string()),
+            ("peer", r#""peerDependencies":{"bar":"^1.0.0"}"#.to_string()),
+        ] {
+            let dir_path = root.path().join("pkgs").join(dir);
+            std::fs::create_dir_all(&dir_path).unwrap();
+            let manifest = format!(r#"{{"name":"{dir}",{body}}}"#);
+            std::fs::write(dir_path.join("package.json"), manifest).unwrap();
+        }
+        std::fs::write(root.path().join("yarn.lock"), lock).unwrap();
+        let mut manifest = make_manifest(&[], &[]);
+        manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
+        let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
+        assert!(graph.packages["bar@1.0.0"].local_source.is_none(), "{lock}");
+        let folders = |project: &str| {
+            let rows = graph.importers[&format!("pkgs/{project}")].iter();
+            let folder = |key| match graph.packages.get(key)?.local_source.as_ref()? {
+                LocalSource::Link(dir) => dir.to_str(),
+                _ => None,
+            };
+            rows.map(|row| (row.name.as_str(), folder(&row.dep_path)))
+                .collect::<Vec<_>>()
+        };
+        let mut by_app = vec![("bar", Some("pkgs/bar"))];
+        if lock == berry {
+            by_app.push(("other", Some("pkgs/bar")));
+        }
+        assert_eq!(folders("app"), by_app, "{lock}");
+        assert_eq!(folders("peer"), [("bar", Some("pkgs/bar"))], "{lock}");
+    }
+}
+
 /// Yarn 1 keeps a name declared in several sections once: in the first of
 /// `optionalDependencies`, `dependencies` and `devDependencies`, under the
 /// first range that is neither empty nor `*`. typescript-eslint v6's

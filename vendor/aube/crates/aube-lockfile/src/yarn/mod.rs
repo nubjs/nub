@@ -208,6 +208,38 @@ pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPac
     crate::LockedPackage::without_version(name, crate::LocalSource::Link(dir.to_path_buf()))
 }
 
+/// The projects of a workspace by the key of the link to each, with their `name@version` and
+/// folder. A reader has a project under that key until [`settle_links`]: a package of the
+/// registry can have its `name@version`, and Yarn keeps the two apart.
+pub(super) type Projects = BTreeMap<String, (String, PathBuf)>;
+
+/// Gives a project's dependency on another one the form that a resolve leaves: `name@version`,
+/// without a package. It stays a link where a package has that key, or it would be that
+/// package. So does one under a name of its own, by which nothing else finds the folder, and
+/// one that has a package already.
+pub(super) fn settle_links(
+    importers: &mut BTreeMap<String, Vec<crate::DirectDep>>,
+    packages: &mut BTreeMap<String, crate::LockedPackage>,
+    projects: &Projects,
+) {
+    for dep in importers.values_mut().flatten() {
+        let Some((own, dir)) = projects.get(&dep.dep_path) else {
+            continue;
+        };
+        let link = workspace_link_package(&dep.name, dir);
+        let version = own.strip_prefix(dep.name.as_str());
+        if version.is_some_and(|it| it.starts_with('@'))
+            && !packages.contains_key(own)
+            && !packages.contains_key(&link.dep_path)
+        {
+            dep.dep_path.clone_from(own);
+        } else {
+            dep.dep_path.clone_from(&link.dep_path);
+            packages.entry(link.dep_path.clone()).or_insert(link);
+        }
+    }
+}
+
 /// A project's own required peers that none of its sections declares, linked
 /// to what the install already holds: a workspace in range, the root's own
 /// copy, or else the newest version in range among the packages `reached`.

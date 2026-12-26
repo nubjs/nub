@@ -2140,6 +2140,116 @@ mod tests {
         }
     }
 
+    /// `app` depends on the project `bar`, and on `foo`, which has the registry's `bar` of the
+    /// same version. Every lockfile keeps the two apart, and so does one converted from it. Only
+    /// in Yarn 1 a project comes before the entry, so there `foo` has the project as well.
+    #[test]
+    fn a_project_is_not_the_package_of_its_name_and_version() {
+        let pnpm = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/app:\n    \
+                    dependencies:\n      bar:\n        specifier: workspace:*\n        version: \
+                    link:../bar\n      foo:\n        specifier: 1.0.0\n        version: 1.0.0\n\n  \
+                    packages/bar: {}\n\npackages:\n\n  bar@1.0.0:\n    resolution: {integrity: \
+                    sha512-BAR==}\n\n  foo@1.0.0:\n    resolution: {integrity: \
+                    sha512-FOO==}\n\nsnapshots:\n\n  bar@1.0.0: {}\n\n  foo@1.0.0:\n    \
+                    dependencies:\n      bar: 1.0.0\n";
+        let npm = r#"{ "name": "root", "lockfileVersion": 3, "packages": {
+            "": { "name": "root", "workspaces": ["packages/*"] },
+            "node_modules/app": { "resolved": "packages/app", "link": true },
+            "node_modules/bar": { "resolved": "packages/bar", "link": true },
+            "node_modules/foo": { "version": "1.0.0", "dependencies": { "bar": "^1.0.0" } },
+            "node_modules/foo/node_modules/bar": { "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/bar/-/bar-1.0.0.tgz" },
+            "packages/app": { "version": "1.0.0", "dependencies": { "bar": "*", "foo": "1.0.0" } },
+            "packages/bar": { "version": "1.0.0" } } }"#;
+        let bun = r#"{ "lockfileVersion": 1,
+            "workspaces": {
+                "": { "name": "root" },
+                "packages/app": { "name": "app", "version": "1.0.0",
+                    "dependencies": { "bar": "workspace:*", "foo": "1.0.0" } },
+                "packages/bar": { "name": "bar", "version": "1.0.0" } },
+            "packages": {
+                "app": ["app@workspace:packages/app"],
+                "bar": ["bar@workspace:packages/bar"],
+                "foo": ["foo@1.0.0", "", { "dependencies": { "bar": "^1.0.0" } }, "sha512-FOO=="],
+                "foo/bar": ["bar@1.0.0", "", {}, "sha512-BAR=="] } }"#;
+        let yarn_1 = "# yarn lockfile v1\n\n\nbar@^1.0.0:\n  version \"1.0.0\"\n\nfoo@1.0.0:\n  \
+                      version \"1.0.0\"\n  dependencies:\n    bar \"^1.0.0\"\n";
+        let yarn_4 = "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"bar@npm:^1.0.0\":\n  version: \
+                      1.0.0\n  resolution: \"bar@npm:1.0.0\"\n  languageName: node\n  linkType: \
+                      hard\n\n\"bar@workspace:*, bar@workspace:packages/bar\":\n  version: \
+                      0.0.0-use.local\n  resolution: \"bar@workspace:packages/bar\"\n  \
+                      languageName: unknown\n  linkType: soft\n\n\"foo@npm:1.0.0\":\n  version: \
+                      1.0.0\n  resolution: \"foo@npm:1.0.0\"\n  dependencies:\n    bar: \
+                      \"npm:^1.0.0\"\n  languageName: node\n  linkType: hard\n";
+        // What `app` and `foo` have for `bar`: the project's folder, if it is that.
+        let bars = |graph: &LockfileGraph| {
+            let folder = |package: &LockedPackage| match &package.local_source {
+                Some(link @ LocalSource::Link(_)) => link.path_posix(),
+                source => format!("{} {source:?}", package.version),
+            };
+            let rows = &graph.importers["packages/app"];
+            let row = rows.iter().find(|it| it.name == "bar").unwrap();
+            let by_app = graph.packages.get(&row.dep_path);
+            let foo = graph.packages.values().find(|it| it.name == "foo").unwrap();
+            [
+                by_app.map_or("packages/bar".to_string(), folder),
+                folder(graph.dependency(foo, "bar").unwrap()),
+            ]
+        };
+        for (kind, text) in [
+            (LockfileKind::Pnpm, pnpm),
+            (LockfileKind::Npm, npm),
+            (LockfileKind::Bun, bun),
+            (LockfileKind::Yarn, yarn_1),
+            (LockfileKind::YarnBerry, yarn_4),
+        ] {
+            let range = match kind {
+                LockfileKind::Npm | LockfileKind::Yarn => "*",
+                _ => "workspace:*",
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let app = format!(
+                r#"{{"name":"app","version":"1.0.0","dependencies":{{"bar":"{range}","foo":"1.0.0"}}}}"#
+            );
+            for (path, manifest) in [
+                (".", r#"{"name":"root","workspaces":["packages/*"]}"#),
+                ("packages/app", &app),
+                ("packages/bar", r#"{"name":"bar","version":"1.0.0"}"#),
+            ] {
+                std::fs::create_dir_all(dir.path().join(path)).unwrap();
+                std::fs::write(dir.path().join(path).join("package.json"), manifest).unwrap();
+            }
+            let manifest = dir.path().join("package.json");
+            let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
+            let read = |path: &Path, kind| {
+                let content = super::read_lockfile(path).unwrap();
+                super::parse_one(path, content, kind, &manifest, Default::default()).unwrap()
+            };
+            let lockfile = dir.path().join(kind.filename());
+            std::fs::write(&lockfile, text).unwrap();
+            let mut graph = read(&lockfile, kind);
+            let by_foo = match kind {
+                LockfileKind::Yarn => "packages/bar",
+                _ => "1.0.0 None",
+            };
+            assert_eq!(bars(&graph), ["packages/bar", by_foo], "{kind:?}");
+            std::fs::remove_file(&lockfile).unwrap();
+            // A switch asks the registry for the checksums that a lockfile lacks. An entry
+            // without one can be a project's in `package-lock.json`.
+            for package in graph.packages.values_mut() {
+                if package.local_source.is_none() {
+                    package.integrity = Some(format!("sha512-{}==", "A".repeat(86)));
+                }
+            }
+            for to in [LockfileKind::Pnpm, LockfileKind::Npm, LockfileKind::Bun] {
+                let path = super::rewrite_lockfile_as(dir.path(), &graph, &manifest, to).unwrap();
+                let bars = bars(&read(&path, to));
+                assert_eq!(bars, ["packages/bar", by_foo], "from {kind:?} to {to:?}");
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
     /// The formats that hold one entry per package, whose writers follow each
     /// package's dependencies to list them and to find what the file has to hold.
     const FLAT_KINDS: [LockfileKind; 4] = [
