@@ -1049,6 +1049,12 @@ fn engine_session_inner(
     } else {
         engine_brand_preflight();
     }
+    aube_registry::config::check_saved_logins().map_err(|why| {
+        present::carry(miette::miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_AUTH_SETTING,
+            "{why}"
+        ))
+    })?;
     let cwd = std::env::current_dir()?;
     let root = install_root(&cwd).unwrap_or_else(|| cwd.clone());
     let detached = matches!(target, SessionTarget::Global | SessionTarget::Scratch);

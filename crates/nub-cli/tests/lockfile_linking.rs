@@ -149,6 +149,8 @@ struct Registry {
     asked: Arc<Mutex<Vec<String>>>,
     /// See [`Registry::answer`].
     broken: Arc<Mutex<Vec<(&'static str, u16)>>>,
+    /// The path of every request with a login, and the login.
+    logins: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
@@ -342,16 +344,18 @@ impl Registry {
         let server_stop = stop.clone();
         let responses = Arc::new(responses);
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let broken = Arc::default();
+        let (broken, logins) = (Arc::default(), Arc::default());
         let (server_asked, server_broken) = (asked.clone(), Arc::clone(&broken));
+        let server_logins = Arc::clone(&logins);
         let server = thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let (responses, asked) = (responses.clone(), server_asked.clone());
                         let broken = Arc::clone(&server_broken);
+                        let logins = Arc::clone(&server_logins);
                         thread::spawn(move || {
-                            let _ = serve_one(stream, &responses, &asked, &broken);
+                            let _ = serve_one(stream, &responses, &asked, &broken, &logins);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -368,6 +372,7 @@ impl Registry {
             integrity: integrities,
             asked,
             broken,
+            logins,
             stop,
             server: Some(server),
         }
@@ -614,6 +619,7 @@ fn serve_one(
     responses: &HashMap<String, Vec<u8>>,
     asked: &Mutex<Vec<String>>,
     broken: &Mutex<Vec<(&'static str, u16)>>,
+    logins: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -637,6 +643,13 @@ fn serve_one(
         .replace("%2f", "/")
         .replace("%2F", "/");
     asked.lock().unwrap().push(path.clone());
+    let login = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(": ")?;
+        name.eq_ignore_ascii_case("authorization").then_some(value)
+    });
+    if let Some(login) = login {
+        logins.lock().unwrap().push(format!("{path} {login}"));
+    }
     let is_of = |what: &str| match what.rfind('@').filter(|at| *at > 0) {
         Some(at) => path == format!("/{}", archive_path(&what[..at], &what[at + 1..])),
         None => {
@@ -5123,6 +5136,377 @@ fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
         let shown = String::from_utf8_lossy(&shown);
         let asked = [&npmrcs.url, &globals.url][usize::from(loaded[0] == "2.0.0")];
         assert_eq!(shown.trim(), asked, "{pnpm}, {yaml}{workspace}");
+    }
+}
+
+/// pnpm 12.1 to 12.15 saved a login in `_auth` of the global `config.yaml`, and later ones
+/// still read it. Its token outranks one in an `.npmrc` and goes to its own registry
+/// alone, which also serves the scope if nothing else names a registry for it.
+#[test]
+fn a_login_in_pnpms_config_yaml_goes_to_its_registry_alone() {
+    let leaf = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let public = Registry::start(&[leaf("leaf@1.0.0"), leaf("@acme/leaf@1.0.0")]);
+    let private = Registry::start(&[leaf("leaf@2.0.0"), leaf("@acme/leaf@2.0.0")]);
+    let host = private.url.strip_prefix("http:").unwrap();
+    let login = |scope: &str, token: &str| {
+        let url = private.url.trim_end_matches('/');
+        format!("_auth:\n  {url}:\n    '{scope}':\n      authToken: {token}\n")
+    };
+    let own = login("@acme", "own-token");
+    let for_all = login("@", "own-token");
+    let [set, unset] = ["'${TOKEN}'", "'${UNSET}'"].map(|token| login("@acme", token));
+    let elsewhere = format!("@acme:registry={}\n", public.url);
+    let scopes_own = format!("@acme:registry={}\n", private.url);
+    let older = format!("{host}:@acme:_authToken=older-token\n{host}:_authToken=older-token\n");
+    let default = format!("registry={}\n", private.url);
+    // The versions installed, and the token the private registry is sent for the scope.
+    let rows = [
+        (own.as_str(), "", "", ["1.0.0", "2.0.0"], "own-token"),
+        (&set, "", "", ["1.0.0", "2.0.0"], "variable-token"),
+        (&unset, "", "", ["1.0.0", "2.0.0"], ""),
+        (&own, &elsewhere, "", ["1.0.0", "1.0.0"], ""),
+        (&own, &older, "", ["1.0.0", "2.0.0"], "own-token"),
+        (&own, &default, "", ["2.0.0", "2.0.0"], "own-token"),
+        (&for_all, &scopes_own, "", ["1.0.0", "2.0.0"], "own-token"),
+        ("", "", &own, ["1.0.0", "1.0.0"], ""),
+    ];
+    for (row, (yaml, npmrc, workspace, versions, token)) in rows.into_iter().enumerate() {
+        let case = format!("{yaml}{npmrc}{workspace}");
+        let project = public.project_at_home(&format!("home-{row}"));
+        let config = project.home.join(".config/pnpm/config.yaml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, yaml).unwrap();
+        let manifest = json!({
+            "packageManager": "pnpm@12.30.1",
+            "dependencies": { "leaf": "*", "@acme/leaf": "*" },
+        });
+        project.write("package.json", &manifest.to_string());
+        project.write(".npmrc", &(project.read(".npmrc") + npmrc));
+        if !workspace.is_empty() {
+            project.write("pnpm-workspace.yaml", workspace);
+        }
+        let mut install = project.command(&["install"]);
+        let out = install
+            .env("TOKEN", "variable-token")
+            .output()
+            .expect("spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}{stderr}");
+        for (name, version) in ["leaf", "@acme/leaf"].iter().zip(versions) {
+            let manifest = project.read(&format!("node_modules/{name}/package.json"));
+            assert!(manifest.contains(version), "{case}{name}: {manifest}");
+        }
+        assert_eq!(*public.logins.lock().unwrap(), [""; 0], "{case}");
+        let sent = std::mem::take(&mut *private.logins.lock().unwrap());
+        assert_eq!(sent.is_empty(), token.is_empty(), "{case}{sent:?}");
+        let bearer = format!(" Bearer {token}");
+        let expected = |sent: &String| sent.starts_with("/@acme/") && sent.ends_with(&bearer);
+        assert!(sent.iter().all(expected), "{case}{sent:?}");
+        let listed = project.nub(&["config", "list"]);
+        assert!(!listed.contains("-token"), "{listed}");
+    }
+    // The registry of a login for all packages is the default where nothing names one.
+    let project = private.project();
+    let config = project.home.join(".config/pnpm/config.yaml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, for_all).unwrap();
+    std::fs::remove_file(project.dir.join(".npmrc")).unwrap();
+    let manifest = json!({ "packageManager": "pnpm@12.30.1", "dependencies": { "leaf": "*" } });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install"]);
+    let sent = private.logins.lock().unwrap();
+    let expected = |sent: &String| sent.ends_with(" Bearer own-token");
+    assert!(!sent.is_empty() && sent.iter().all(expected), "{sent:?}");
+    for scope in [&[][..], &["--global"]] {
+        let shown = project.nub(&[&["config", "get", "registry"], scope].concat());
+        assert_eq!(shown.trim(), private.url, "{scope:?}");
+    }
+    // It isn't where that is the registry of a scope, and no other one is instead.
+    project.write(".npmrc", &scopes_own);
+    let url = private.url.trim_end_matches('/');
+    let first = "_auth:\n  https://first.example.com: { '@': { authToken: first-token } }\n";
+    let two = format!("{first}  {url}: {{ '@': {{ authToken: own-token }} }}\n");
+    std::fs::write(&config, two).unwrap();
+    let shown = project.nub(&["config", "get", "registry"]);
+    assert_eq!(shown.trim(), "https://registry.npmjs.org/");
+    let kept = project.nub_outside_ci(&["logout", "--registry", &private.url]);
+    assert!(one_line(&kept).contains("config.yaml"), "{kept}");
+
+    // pnpm stops at a login it can't read, and names no more of it than the host.
+    let login = "authToken: own-token";
+    for (entry, reason) in [
+        (
+            format!("{url}: {{ acme: {{ {login} }} }}"),
+            "`acme` in entry 1",
+        ),
+        (
+            format!("{url}: {{ '@acme/leaf': {{ {login} }} }}"),
+            "`@acme/leaf` in entry 1",
+        ),
+        (
+            format!("{url}: {{ '@': {{ {login}, user: me }} }}"),
+            "`@` in entry 1",
+        ),
+        (format!("{url}: {{ '@': own-token }}"), "`@` in entry 1"),
+        (format!("{url}: own-token"), "entry 1"),
+        (
+            format!("{url}?own-token: {{ '@': {{ {login} }} }}"),
+            "entry 1",
+        ),
+        (
+            "https://me:own-token@npm.example.com: {}".into(),
+            "entry 1 (https://npm.example.com)",
+        ),
+        ("own-token: {}".into(), "entry 1 has to be"),
+    ] {
+        std::fs::write(&config, format!("_auth:\n  {entry}\n")).unwrap();
+        let refusal = one_line(&project.nub_fails(&["install"]));
+        let code = "ERR_NUB_INVALID_AUTH_SETTING";
+        assert!(
+            refusal.contains(code) && refusal.contains(reason),
+            "{entry}: {refusal}"
+        );
+        assert!(!refusal.contains("own-token"), "{entry}: {refusal}");
+    }
+    // What another version's scope would be is left alone, and pnpm has the setting from 11.10 on.
+    std::fs::write(&config, format!("_auth:\n  {url}: {{ later: true }}\n")).unwrap();
+    project.nub(&["config", "get", "registry"]);
+    project.write(
+        "package.json",
+        &manifest.to_string().replace("12.30.1", "11.9.0"),
+    );
+    std::fs::write(
+        &config,
+        format!("_auth:\n  {url}: {{ '@': {{ {login} }} }}\n"),
+    )
+    .unwrap();
+    project.write(".npmrc", "");
+    let shown = project.nub(&["config", "get", "registry"]);
+    assert_eq!(shown.trim(), "https://registry.npmjs.org/");
+}
+
+/// `pnpm_config__auth` has logins too. Their registries outrank those in every file, and
+/// each token still goes to its own registry alone.
+#[test]
+fn the_logins_in_pnpm_config_auth_go_to_their_registries_alone() {
+    let leaf = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let public = Registry::start(&[leaf("leaf@1.0.0"), leaf("@acme/leaf@1.0.0")]);
+    let private = Registry::start(&[leaf("leaf@2.0.0"), leaf("@acme/leaf@2.0.0")]);
+    let [open, closed] = [&public, &private].map(|it| it.url.trim_end_matches('/'));
+    let host = private.url.strip_prefix("http:").unwrap();
+    let login = |token: &str| json!({ "authToken": token });
+    let scoped = json!({ closed: { "@acme": login("own-token") } }).to_string();
+    let whole = json!({ closed: { "@": login("own-token") } }).to_string();
+    let variable = json!({ closed: { "@": login("${TOKEN}") } }).to_string();
+    let two = json!({ open: { "@": login("public-token") }, closed: { "@": login("own-token") } });
+    let two = two.to_string();
+    let apart =
+        json!({ open: { "@acme": login("public-token") }, closed: { "@": login("own-token") } });
+    let apart = apart.to_string();
+    let [scoped, whole, variable, two, apart] =
+        [&scoped, &whole, &variable, &two, &apart].map(|it| it.as_str());
+    let elsewhere = format!("@acme:registry={}\n", public.url);
+    let scopes_own = format!("@acme:registry={}\n", private.url);
+    let older = format!("{host}:_authToken=older-token\nregistry={}\n", private.url);
+    let default = format!("registry: {}\n", public.url);
+    let (lower, upper) = ("pnpm_config__auth", "PNPM_CONFIG__AUTH");
+    let empty = (lower, "");
+    let named = |name| (name, public.url.as_str());
+    let (v11, v12) = ("pnpm@11.29.1", "pnpm@12.30.1");
+    // The versions installed, and what the public and the private registry are sent.
+    let none = ["1.0.0", "1.0.0"];
+    let [all, scope] = [["2.0.0", "2.0.0"], ["1.0.0", "2.0.0"]];
+    let rows = [
+        (v11, vec![(lower, scoped)], "", "", scope, "", "own-token"),
+        (v12, vec![(upper, scoped)], "", "", scope, "", "own-token"),
+        (
+            v12,
+            vec![empty, (upper, scoped)],
+            "",
+            "",
+            scope,
+            "",
+            "own-token",
+        ),
+        (
+            v12,
+            vec![(lower, scoped)],
+            &elsewhere,
+            "",
+            scope,
+            "",
+            "own-token",
+        ),
+        (v11, vec![(lower, whole)], "", "", all, "", "own-token"),
+        (
+            v11,
+            vec![(lower, whole)],
+            "",
+            &default,
+            all,
+            "",
+            "own-token",
+        ),
+        (
+            v11,
+            vec![(lower, variable)],
+            "",
+            "",
+            all,
+            "",
+            "variable-token",
+        ),
+        (v12, vec![(lower, whole)], &older, "", all, "", "own-token"),
+        (
+            v12,
+            vec![(lower, whole)],
+            &scopes_own,
+            "",
+            scope,
+            "",
+            "own-token",
+        ),
+        (
+            v11,
+            vec![(lower, whole), named("npm_config_registry")],
+            "",
+            "",
+            all,
+            "",
+            "own-token",
+        ),
+        (
+            v11,
+            vec![(lower, whole), named("pnpm_config_registry")],
+            "",
+            "",
+            none,
+            "",
+            "",
+        ),
+        (
+            v12,
+            vec![(lower, whole), named("PNPM_CONFIG_REGISTRY")],
+            "",
+            "",
+            none,
+            "",
+            "",
+        ),
+        // Of two, the one that is the default registry anyway.
+        (v11, vec![(lower, two)], "", "", none, "public-token", ""),
+        // The file gives the scope the registry that the variable makes the default.
+        (
+            v12,
+            vec![(lower, apart)],
+            &scopes_own,
+            "",
+            ["2.0.0", "1.0.0"],
+            "public-token",
+            "own-token",
+        ),
+        // Another package manager doesn't read them, and neither does an older pnpm.
+        ("pnpm@11.9.0", vec![(lower, whole)], "", "", none, "", ""),
+        ("pnpm@10.34.10", vec![(lower, whole)], "", "", none, "", ""),
+        ("npm@11.21.3", vec![(lower, whole)], "", "", none, "", ""),
+        ("bun@1.5.0", vec![(lower, whole)], "", "", none, "", ""),
+        ("nub", vec![(lower, whole)], "", "", none, "", ""),
+    ];
+    for (row, (manager, env, npmrc, workspace, versions, to_public, to_private)) in
+        rows.into_iter().enumerate()
+    {
+        let case = format!("{manager} {env:?}\n{npmrc}{workspace}");
+        let project = public.project_at_home(&format!("home-{row}"));
+        let mut manifest = json!({ "dependencies": { "leaf": "*", "@acme/leaf": "*" } });
+        if manager != "nub" {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.write(".npmrc", &(project.read(".npmrc") + npmrc));
+        if !workspace.is_empty() {
+            project.write("pnpm-workspace.yaml", workspace);
+        }
+        let run = |args: &[&str]| {
+            let mut command = project.command(args);
+            command.env("TOKEN", "variable-token").envs(env.clone());
+            let out = command.output().expect("spawn nub");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{case}{stderr}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run(&["install"]);
+        for (name, version) in ["leaf", "@acme/leaf"].iter().zip(versions) {
+            let manifest = project.read(&format!("node_modules/{name}/package.json"));
+            assert!(manifest.contains(version), "{case}{name}: {manifest}");
+        }
+        for (registry, token) in [(&public, to_public), (&private, to_private)] {
+            let sent = std::mem::take(&mut *registry.logins.lock().unwrap());
+            let is_it = |sent: &String| sent.ends_with(&format!(" Bearer {token}"));
+            assert_eq!(sent.is_empty(), token.is_empty(), "{case}{sent:?}");
+            assert!(sent.iter().all(is_it), "{case}{sent:?}");
+        }
+        let default = if versions[0] == "2.0.0" {
+            &private
+        } else {
+            &public
+        };
+        let shown = run(&["config", "get", "registry"]);
+        assert_eq!(shown.trim(), default.url, "{case}");
+        let listed = run(&["config", "list"]);
+        assert!(!listed.contains("-token"), "{case}{listed}");
+    }
+
+    let project = public.project();
+    project.write(
+        "package.json",
+        &json!({ "packageManager": v11 }).to_string(),
+    );
+    let with = |value: &str, args: &[&str]| {
+        let out = project.command(args).env(lower, value).output();
+        let out = out.expect("spawn nub");
+        (
+            out.status.success(),
+            one_line(&String::from_utf8_lossy(&out.stderr)),
+        )
+    };
+    // A file's token for the same registry doesn't count.
+    let config = project.home.join(".config/pnpm/config.yaml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let in_file = format!("_auth: {}\n", whole.replace("own-token", "older-token"));
+    std::fs::write(&config, in_file).unwrap();
+    let (ok, shown) = with(whole, &["view", "leaf"]);
+    let sent = std::mem::take(&mut *private.logins.lock().unwrap());
+    let is_it = |sent: &String| sent.ends_with(" Bearer own-token");
+    assert!(
+        ok && !sent.is_empty() && sent.iter().all(is_it),
+        "{shown} {sent:?}"
+    );
+    std::fs::remove_file(&config).unwrap();
+
+    let (_, kept) = with(whole, &["logout", "--registry", &private.url]);
+    assert!(kept.contains("in the environment"), "{kept}");
+    private.asked();
+    let (ok, shown) = with(whole, &["view", "leaf", "--registry", &public.url]);
+    assert!(ok, "{shown}");
+    assert_eq!(private.asked(), [""; 0]);
+    for (value, reason) in [
+        ("own-token", "`pnpm_config__auth`: it isn't JSON"),
+        ("null", "`pnpm_config__auth`: it isn't an object"),
+        (&scoped.replace("@acme", "acme"), "`acme` in entry 1"),
+    ] {
+        let (ok, refusal) = with(value, &["install"]);
+        let code = "ERR_NUB_INVALID_AUTH_SETTING";
+        assert!(
+            !ok && refusal.contains(code) && refusal.contains(reason),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("own-token"), "{refusal}");
     }
 }
 

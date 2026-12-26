@@ -91,6 +91,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[foreign-packages]] — what each package manager does with a required package that is made for another machine
 - [[release-age-limits]] — which version each package manager installs under a release age limit when the registry has no publish times
 - [[npm-allowed-sources]] — which dependencies from git, a URL, or this disk npm installs, by release, and how Nub follows it
+- [[registry-logins]] — where npm and pnpm keep logins, and which registry gets which one
 - [[publishing]] — the registry, dist-tag and `package.json` that npm and pnpm publish with, and which of them Nub follows
 - [[npm-config-user-agent]] — what the user-agent string carries, and the scaffolder gap it opens
 - [[nub-field-write-vs-detection]] — whether a version range in the manifest survives five package-manager detectors

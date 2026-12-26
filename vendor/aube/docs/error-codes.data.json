@@ -283,6 +283,12 @@
       "exit_code": 44
     },
     {
+      "name": "ERR_AUBE_INVALID_AUTH_SETTING",
+      "category": "Registry / network",
+      "description": "A login in pnpm's `_auth` doesn't have the form that pnpm reads.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_REGISTRY_WRITE_REJECTED",
       "category": "Registry / network",
       "description": "Registry rejected a publish/deprecate/owner write with a non-2xx response.",
