@@ -6,7 +6,7 @@
 //! check here compares with it, so no project is stale after a write.
 
 use crate::io::{ParseOptions, atomic_write_lockfile, parse_one, read_lockfile};
-use crate::{DriftStatus, Error, LockfileGraph, LockfileKind, Projects};
+use crate::{DriftStatus, Error, LockfileGraph, LockfileKind, NpmNode, Projects};
 use aube_manifest::PackageJson;
 use aube_util::pkg::{PlainRanges, range_binds_member, workspace_alias_target};
 use serde_json::Value;
@@ -58,6 +58,108 @@ impl LockfileGraph {
     pub fn unlisted_project<'a>(&self, manifests: &'a [(String, PackageJson)]) -> Option<&'a str> {
         let mut projects = manifests.iter().map(|(importer, _)| importer.as_str());
         projects.find(|importer| !self.importers.contains_key(*importer))
+    }
+
+    /// What makes the package manager that writes a `kind` lockfile refuse this one under
+    /// `--frozen-lockfile`, of all that [`Self::check_drift`] can't see: a workspace
+    /// project it lacks, or that it has under another name or at a version that a sibling's
+    /// range no longer admits.
+    ///
+    /// Nub installs a lockfile that has too much without that part. Bun refuses one with a
+    /// project that left the workspace, and pnpm since 11.28 and 12.8 one with a project
+    /// whose folder has lost its `package.json`.
+    pub fn check_frozen_projects(&self, kind: LockfileKind, projects: Projects<'_>) -> DriftStatus {
+        let stale = |reason| DriftStatus::Stale { reason };
+        let lists_all = kind.is_npm() || kind == LockfileKind::Bun;
+        // pnpm wants the ones that declare something, and `check_drift` sees most of that.
+        let before_pnpm_12 =
+            kind == LockfileKind::Pnpm && !aube_util::engine_context().pnpm_reaches((12, 0, 0));
+        let is_wanted = |manifest: &PackageJson| {
+            let has_peers =
+                self.settings.auto_install_peers && !manifest.peer_dependencies.is_empty();
+            lists_all || before_pnpm_12 && (has_peers || manifest.publish_directory().is_some())
+        };
+        // `npm ci` compares the version at each place, so a package can stand for the link to
+        // a project that is listed.
+        let has_package = |importer: &str, manifest: &PackageJson| {
+            let place = format!("node_modules/{}", manifest.name.as_ref()?);
+            let NpmNode::Package(key) = self.npm_tree.get(&place)? else {
+                return None;
+            };
+            let recorded = self.recorded_projects.get(importer)?.get("version")?;
+            Some(recorded.as_str()? == self.packages.get(key)?.version)
+        };
+        let members = projects.manifests.iter().filter(|(path, _)| path != ".");
+        let unlisted = members.clone().find(|(importer, manifest)| {
+            !self.importers.contains_key(importer)
+                && is_wanted(manifest)
+                && has_package(importer, manifest) != Some(true)
+        });
+        if let Some((importer, _)) = unlisted {
+            let reason = format!("{importer} is in the workspace but not in the lockfile");
+            return stale(reason);
+        }
+        if !lists_all {
+            return DriftStatus::Fresh;
+        }
+        for change in self.changed_fields(kind, projects) {
+            let ChangedField { importer, .. } = change;
+            let member = members.clone().find(|(path, _)| path == importer);
+            let Some(name) = member.and_then(|(_, manifest)| manifest.name.as_deref()) else {
+                continue;
+            };
+            let link = self.npm_tree.get(&format!("node_modules/{name}"));
+            let is_linked = matches!(link, Some(NpmNode::Link(dir)) if dir == importer);
+            if change.field == "name" && !is_linked {
+                return stale(format!(
+                    "{importer} is named {name}, which the lockfile doesn't have"
+                ));
+            }
+            let text = |value: Option<&'_ Value>| Some(value?.as_str()?.to_string());
+            let versions = text(change.recorded).zip(text(change.now.as_ref()));
+            let Some((recorded, now)) = versions.filter(|_| change.field == "version") else {
+                continue;
+            };
+            let left_behind = |(path, manifest): &(String, PackageJson)| {
+                let sections = [
+                    &manifest.dependencies,
+                    &manifest.dev_dependencies,
+                    &manifest.optional_dependencies,
+                ];
+                let ranges = sections.into_iter().filter_map(|it| it.get(name));
+                let mut plain = ranges.filter(|range| !range.starts_with("workspace:"));
+                let range = plain.find(|range| binds(range, &recorded) && !binds(range, &now))?;
+                let owner = project_label(path);
+                Some(format!(
+                    "{owner} asks for {name} {range}, but {importer} has version {now}"
+                ))
+            };
+            // npm links a project at the root whatever the root asks for.
+            let mut askers = projects.manifests.iter();
+            let asks =
+                askers.find_map(|it| left_behind(it).filter(|_| !kind.is_npm() || it.0 != "."));
+            if let Some(reason) = asks {
+                return stale(reason);
+            }
+        }
+        DriftStatus::Fresh
+    }
+
+    /// Whether this is a `bun.lock` that Bun left `project` out of. Bun before 1.4.4 does that
+    /// where the root has the registry's package of its name, in a range that the project
+    /// doesn't meet. It installs nothing for the project then, and a frozen install compares
+    /// nothing of it.
+    pub fn bun_leaves_out(&self, (importer, manifest): &(String, PackageJson)) -> bool {
+        let version = manifest.version.as_deref().unwrap_or("0.0.0");
+        let is_too_old_or_new =
+            |range: &str| aube_semver::parse_range(range).is_ok() && !binds(range, version);
+        let mut rows = self.importers.get(".").into_iter().flatten();
+        self.bun_lockfile_version.is_some()
+            && !self.importers.contains_key(importer)
+            && rows.any(|row| {
+                manifest.name.as_ref() == Some(&row.name)
+                    && row.specifier.as_deref().is_some_and(is_too_old_or_new)
+            })
     }
 
     /// Compare what a `kind` lockfile copies from the `package.json` of each project
@@ -228,6 +330,14 @@ impl LockfileGraph {
                 .then(|| range.map(String::as_str))
         });
         of_projects.chain(of_packages)
+    }
+}
+
+/// What a message calls the project at `importer`.
+pub fn project_label(importer: &str) -> &str {
+    match importer {
+        "." => "the root project",
+        importer => importer,
     }
 }
 

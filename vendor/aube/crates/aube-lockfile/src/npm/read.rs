@@ -860,6 +860,19 @@ fn build_graph(
             graph.recorded_projects.insert(target.clone(), recorded);
         }
     }
+    // A member that has lost its link to a package of its name is listed all the same.
+    for (path, entry) in &raw.packages {
+        if !path.is_empty()
+            && !entry.link
+            && crate::npm::layout::package_name_from_install_path(path).is_none()
+            && is_member(path)
+            && !graph.recorded_projects.contains_key(path)
+            && let Some(entry) = entry.as_recorded.clone()
+        {
+            let recorded = super::write::recorded_fields(path, entry);
+            graph.recorded_projects.insert(path.clone(), recorded);
+        }
+    }
     Ok(graph)
 }
 

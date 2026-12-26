@@ -230,8 +230,9 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // that importer's roots and garbage-collect packages that are no longer
     // reachable. Anything that path declines — a shared-workspace graph, a
     // surviving package that took a peer from the removed one, patch or
-    // catalog drift, a package from the wrong registry — falls through to
-    // the install pipeline below.
+    // catalog drift, a package from the wrong registry, a lockfile that was
+    // behind the projects already — falls through to the install pipeline
+    // below.
     let workspace_config = aube_manifest::WorkspaceConfig::load(&cwd)
         .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
@@ -261,6 +262,14 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
                     aube_lockfile::DriftStatus::Fresh
                 )
                 && super::misplaced_packages(&cwd, graph).is_empty()
+                && install::lacks_what_projects_ask(
+                    &cwd,
+                    &manifest,
+                    &workspace_config,
+                    graph,
+                    lockfile_kind,
+                )
+                .is_ok_and(|lacks| !lacks)
         });
     let used_lockfile_prune = graph.is_some();
     if let Some(graph) = graph.as_mut() {

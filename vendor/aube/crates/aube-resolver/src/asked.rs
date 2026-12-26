@@ -8,7 +8,9 @@
 //! package it leaves one that an override should have moved.
 
 use crate::local_source::{is_declared_source, is_non_registry_specifier};
-use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, Projects, SectionPrecedence};
+use aube_lockfile::{
+    LocalSource, LockedPackage, LockfileGraph, NpmNode, Projects, SectionPrecedence,
+};
 use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideRule, OverrideSelection, compile};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
@@ -93,6 +95,60 @@ pub(crate) fn can_stand_for(locked: &LockedPackage, spec: &str, from: Option<&Pa
     version.is_none_or(|version| aube_lockfile::may_admit(range, version))
 }
 
+/// Whose dependencies [`unasked_dependency`] compares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AskedBy {
+    /// What the projects declare, which is where `npm ci` refuses a lockfile. It takes one
+    /// that has another version below a package.
+    Projects,
+    Anything,
+}
+
+/// Whether `npm ci` takes `graph` though the project at `path` asks for `name` at `spec`, and
+/// is locked to `locked`. It goes by the version even if `spec` names another package.
+///
+/// npm builds the tree anew and wants each of its versions in the lockfile, at the same
+/// place. A right version goes to the root where nothing else is in its way. So a wrong copy
+/// in the project's own `node_modules` gives way to a right one at the root, or, with none
+/// there, stays because it is newer.
+fn npm_ci_takes(
+    graph: &LockfileGraph,
+    path: &str,
+    name: &str,
+    locked: &LockedPackage,
+    spec: &str,
+) -> bool {
+    if is_non_registry_specifier(spec) {
+        return false;
+    }
+    let range = match parse_npm_spec(spec) {
+        Some(NpmSpec::Alias { range, .. }) => range.unwrap_or("*"),
+        Some(NpmSpec::Range(range)) => range,
+        None => spec,
+    };
+    let version = locked.recorded_version();
+    let fits = |version: Option<&str>| version.is_none_or(|it| aube_lockfile::may_admit(range, it));
+    if fits(version) {
+        return true;
+    }
+    let place = format!("node_modules/{name}");
+    if !graph.npm_tree.contains_key(&format!("{path}/{place}")) {
+        return false;
+    }
+    match graph.npm_tree.get(&place) {
+        Some(NpmNode::Package(key)) => {
+            let at_root = graph.packages.get(key);
+            fits(at_root.and_then(LockedPackage::recorded_version))
+        }
+        Some(NpmNode::Link(_)) => true,
+        None => {
+            let lowest = aube_semver::parse_range(range).ok();
+            let lowest = lowest.and_then(|range| range.min_version());
+            lowest < version.and_then(aube_semver::Version::parse)
+        }
+    }
+}
+
 /// A dependency that is locked to something else than is asked for.
 struct Unasked<'a> {
     name: &'a str,
@@ -112,6 +168,7 @@ pub fn unasked_dependency(
     projects: Projects<'_>,
     workspace_overrides: &OverrideMap,
     selection: OverrideSelection,
+    asked_by: AskedBy,
 ) -> Option<String> {
     let (_, root) = projects.manifests.iter().find(|(path, _)| path == ".")?;
     let rules = compile(&aube_lockfile::effective_overrides(
@@ -138,9 +195,16 @@ pub fn unasked_dependency(
     };
     // A peer that something else depends on is what that asks for.
     let mut depended_on: BTreeSet<&str> = BTreeSet::new();
-    let reason = |owner: &str, name: &str, locked: &LockedPackage, wanted: &str| {
-        let version = &locked.version;
-        format!("{owner} has {name} {version}, but {wanted} is asked for")
+    let reason = |owner: &str, declared: Declared<'_>, locked: &LockedPackage, wanted: &str| {
+        let (name, version) = (declared.name, &locked.version);
+        match wanted == declared.range {
+            true => format!("{owner} asks for {name} {wanted}, but the lockfile has {version}"),
+            false => {
+                format!(
+                    "an override asks for {name} {wanted} in {owner}, but the lockfile has {version}"
+                )
+            }
+        }
     };
 
     let (ignored, outside) = (BTreeSet::new(), Blocks::default());
@@ -176,17 +240,25 @@ pub fn unasked_dependency(
                 range,
                 is_peer: own.is_none(),
             };
-            let (wanted, below) = overrides.wanted(declared, locked, above);
+            let (mut wanted, below) = overrides.wanted(declared, locked, above);
+            if asked_by == AskedBy::Projects {
+                wanted = wanted.filter(|it| !npm_ci_takes(graph, path, &dep.name, locked, it));
+            }
             if own.is_some() {
                 depended_on.insert(&dep.dep_path);
             }
             unasked.extend(wanted.map(|wanted| Unasked {
                 name: &dep.name,
                 peer: own.is_none().then_some(&*dep.dep_path),
-                reason: reason(path, &dep.name, locked, wanted),
+                reason: reason(aube_lockfile::project_label(path), declared, locked, wanted),
             }));
             queue.push((&dep.dep_path, below));
         }
+    }
+    if asked_by == AskedBy::Projects {
+        // Which peer is locked can be up to a package further down.
+        let found = unasked.into_iter().find(|it| it.peer.is_none());
+        return found.map(|it| it.reason);
     }
 
     let mut reached: BTreeMap<&str, Vec<Blocks>> = BTreeMap::new();
@@ -237,7 +309,7 @@ pub fn unasked_dependency(
             wrong.extend(wanted.map(|wanted| Unasked {
                 name,
                 peer: own.is_none().then_some(key),
-                reason: reason(&package.spec_key(), name, locked, wanted),
+                reason: reason(&package.spec_key(), declared, locked, wanted),
             }));
             queue.push((key, below));
         }
@@ -285,6 +357,15 @@ mod tests {
 
     /// What `lock` lacks for a project with these dependencies and `overrides`.
     fn unasked(lock: &str, dependencies: &str, overrides: serde_json::Value) -> Option<String> {
+        unasked_by(AskedBy::Anything, lock, dependencies, overrides)
+    }
+
+    fn unasked_by(
+        asked_by: AskedBy,
+        lock: &str,
+        dependencies: &str,
+        overrides: serde_json::Value,
+    ) -> Option<String> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("package-lock.json"), lock).unwrap();
         let names = dependencies.split(' ');
@@ -299,17 +380,18 @@ mod tests {
             projects,
             &OverrideMap::new(),
             OverrideSelection::NPM,
+            asked_by,
         )
     }
 
     #[test]
     fn a_dependency_no_override_in_effect_can_have_picked_is_found() {
         let of_mid = |wanted: &str| {
-            Some(format!(
-                "mid@1.0.0 has deep 1.2.0, but {wanted} is asked for"
-            ))
+            let locked = "in mid@1.0.0, but the lockfile has 1.2.0";
+            Some(format!("an override asks for deep {wanted} {locked}"))
         };
-        let of_wrap = "wrap@1.0.0 has host 1.0.0, but 2.0.0 is asked for".to_string();
+        let of_wrap =
+            "an override asks for host 2.0.0 in wrap@1.0.0, but the lockfile has 1.0.0".to_string();
         for (overrides, expected) in [
             (json!({}), None),
             (json!({ "deep": "2.0.0" }), of_mid("2.0.0")),
@@ -329,7 +411,15 @@ mod tests {
         ] {
             let found = unasked(LOCK, "mid wrap", overrides.clone());
             assert_eq!(found, expected, "{overrides}");
+            let found = unasked_by(AskedBy::Projects, LOCK, "mid wrap", overrides);
+            assert_eq!(found, None);
         }
+        // `npm ci` looks at what the project itself declares.
+        let own = json!({ "mid": "2.0.0", "deep": "2.0.0" });
+        let found = unasked_by(AskedBy::Projects, LOCK, "mid wrap", own);
+        let reason =
+            "an override asks for mid 2.0.0 in the root project, but the lockfile has 1.0.0";
+        assert_eq!(found.as_deref(), Some(reason));
         let below_wrap = unasked(LOCK, "wrap", json!({ "wrap": { "deep": "2.0.0" } }));
         assert_eq!(below_wrap, of_mid("2.0.0"));
         // The project's own `host` is the peer too, and no override moves that.
@@ -344,11 +434,69 @@ mod tests {
         assert_eq!(unasked(&bundled, "mid wrap", of_deep), None);
     }
 
+    #[test]
+    fn a_package_that_npm_ci_leaves_where_it_is_is_no_projects_to_refuse() {
+        let lock = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "app", "workspaces": ["one"] },
+    "node_modules/one": { "resolved": "one", "link": true },
+    "one": { "dependencies": { "deep": "^1.0.0" } },
+    "one/node_modules/deep": { "version": "1.2.0" }
+  }
+}"#;
+        let hoisted = lock.replace("one/node_modules/deep", "node_modules/deep");
+        let beside = |version: &str| {
+            let at_root =
+                format!(r#""node_modules/deep": {{ "version": "{version}" }}, "one": {{"#);
+            lock.replace(r#""one": {"#, &at_root)
+        };
+        let (beside_older, beside_newer) = (beside("1.0.0"), beside("2.0.0"));
+        let linked = hoisted.replace(
+            r#""node_modules/deep": {"#,
+            r#""node_modules/deep": { "resolved": "deep", "link": true }, "deep": {"#,
+        );
+        let refuses = |lock: &str, section: &str, wanted: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package-lock.json"), lock).unwrap();
+            let root =
+                json!({ "name": "app", "workspaces": ["one"], "overrides": { "deep": wanted } });
+            let one = json!({ "name": "one", section: { "deep": "^1.0.0" } });
+            let projects = [(".", root), ("one", one)]
+                .map(|(path, it)| (path.to_string(), serde_json::from_value(it).unwrap()));
+            let graph = aube_lockfile::parse_lockfile(dir.path(), &projects[0].1).unwrap();
+            let projects = Projects::unlinked(&projects);
+            let (none, npm) = (OverrideMap::new(), OverrideSelection::NPM);
+            unasked_dependency(&graph, projects, &none, npm, AskedBy::Projects).is_some()
+        };
+        for (wanted, expected) in [
+            ("1.1.0", [true, false, true, true]),
+            ("1.0.0", [true, false, false, true]),
+            ("^1.3.0", [true, true, true, true]),
+            ("2.0.0", [true, true, true, false]),
+            // npm goes by the version, whatever package has it.
+            ("npm:other@^1.0.0", [false; 4]),
+            ("npm:other@2", [true, true, true, false]),
+            ("acme/deep", [true; 4]),
+        ] {
+            let locks = [&hoisted, lock, &beside_older, &beside_newer];
+            assert_eq!(
+                locks.map(|lock| refuses(lock, "dependencies", wanted)),
+                expected,
+                "{wanted}"
+            );
+            let of_a_folder = refuses(&linked, "dependencies", wanted);
+            assert_eq!(of_a_folder, expected[0], "{wanted}, a folder at the root");
+        }
+        let peer = refuses(&hoisted, "peerDependencies", "2.0.0");
+        assert!(!peer, "which peer is locked can be up to another package");
+    }
+
     /// Of an override that is gone, the lockfile has only the package.
     #[test]
     fn a_dependency_out_of_its_declared_range_is_found() {
         let moved = LOCK.replace("1.2.0", "2.0.0");
-        let wrong = "mid@1.0.0 has deep 2.0.0, but ^1.0.0 is asked for".to_string();
+        let wrong = "mid@1.0.0 asks for deep ^1.0.0, but the lockfile has 2.0.0".to_string();
         assert_eq!(unasked(&moved, "mid wrap", json!({})), Some(wrong.clone()));
         assert_eq!(
             unasked(&moved, "mid wrap", json!({ "deep": "2.0.0" })),
@@ -364,7 +512,9 @@ mod tests {
         let twice = moved.replace(r#""node_modules/wrap": {"#, copy);
         assert_eq!(unasked(&twice, "mid wrap", json!({})), None);
         let of_deep = unasked(&twice, "mid wrap", json!({ "deep": "1.2.0" }));
-        assert_eq!(of_deep, Some(wrong.replace("^1.0.0", "1.2.0")));
+        let of_override =
+            "an override asks for deep 1.2.0 in mid@1.0.0, but the lockfile has 2.0.0";
+        assert_eq!(of_deep.as_deref(), Some(of_override));
         // npm installs a peer out of its range with `--legacy-peer-deps`.
         let host = r#""node_modules/host": { "version": "1.0.0""#;
         let peer = LOCK.replace(host, &host.replace("1.0.0", "2.0.0"));

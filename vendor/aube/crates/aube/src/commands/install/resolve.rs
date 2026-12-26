@@ -6,6 +6,7 @@ use aube_lockfile::{
 };
 use aube_registry::RegistryPackage;
 use miette::{Context, miette};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -623,7 +624,9 @@ fn lockfile_config_drift(
     // `yarn.lock`.
     let lists_all =
         !config.member_lockfiles && !matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry);
-    let unlisted = (!frozen && lists_all).then(|| graph.unlisted_project(projects.manifests));
+    // What Bun left out can stay out until there is something to install for it.
+    let manifests = less_left_out(graph, projects.manifests);
+    let unlisted = (!frozen && lists_all).then(|| graph.unlisted_project(&manifests));
     if let Some(importer) = unlisted.flatten() {
         return Ok(Some(ConfigDrift {
             what: "package.json",
@@ -946,6 +949,23 @@ impl<'a> LocalDriftProject<'a> {
     }
 }
 
+/// The first dependency that npm's lockfile has at another version than is asked for, under
+/// the overrides in effect. Every other format records its overrides.
+fn unasked_npm_dependency(
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    projects: aube_lockfile::Projects<'_>,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    asked_by: aube_resolver::AskedBy,
+) -> Option<String> {
+    let selection = aube_util::engine_context().override_selections[0];
+    let unasked = || {
+        let overrides = &ws_config.overrides;
+        aube_resolver::unasked_dependency(graph, projects, overrides, selection, asked_by)
+    };
+    kind.is_npm().then(unasked).flatten()
+}
+
 /// Drift between a local package on disk and its locked entry. The importer
 /// comparison sees only the specifier, which reads the same after the package
 /// behind it changes.
@@ -1014,14 +1034,10 @@ fn local_package_drift(
     {
         return stale;
     }
-    if npm
-        && frozen.is_none()
-        && let Some(reason) = aube_resolver::unasked_dependency(
-            graph,
-            project.projects(),
-            &ws_config.overrides,
-            aube_util::engine_context().override_selections[0],
-        )
+    let asked_by = aube_resolver::AskedBy::Anything;
+    if frozen.is_none()
+        && let Some(reason) =
+            unasked_npm_dependency(graph, kind, project.projects(), ws_config, asked_by)
     {
         return DriftStatus::Stale { reason };
     }
@@ -1158,11 +1174,48 @@ struct FrozenProject<'a> {
     local: LocalDriftProject<'a>,
 }
 
+/// `manifests` as pnpm 12 compares them with a lockfile, and so a project of Nub's own: it
+/// doesn't ask for the peers of a project the lockfile has nothing of.
+fn less_unlisted_peers<'a>(
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    manifests: &'a [(String, aube_manifest::PackageJson)],
+) -> Cow<'a, [(String, aube_manifest::PackageJson)]> {
+    let applies = kind == LockfileKind::Aube
+        || kind == LockfileKind::Pnpm && aube_util::engine_context().pnpm_reaches((12, 0, 0));
+    let is_unlisted = |importer: &str| importer != "." && !graph.importers.contains_key(importer);
+    let mut with_peers = manifests
+        .iter()
+        .filter(|(importer, it)| !it.peer_dependencies.is_empty() && is_unlisted(importer));
+    if !applies || with_peers.next().is_none() {
+        return Cow::Borrowed(manifests);
+    }
+    let mut manifests = manifests.to_vec();
+    for (importer, manifest) in &mut manifests {
+        if is_unlisted(importer) {
+            manifest.peer_dependencies.clear();
+        }
+    }
+    Cow::Owned(manifests)
+}
+
+/// `manifests` without the projects that Bun left out of its lockfile.
+fn less_left_out<'a>(
+    graph: &LockfileGraph,
+    manifests: &'a [(String, aube_manifest::PackageJson)],
+) -> Cow<'a, [(String, aube_manifest::PackageJson)]> {
+    if !manifests.iter().any(|it| graph.bun_leaves_out(it)) {
+        return Cow::Borrowed(manifests);
+    }
+    let listed = manifests.iter().filter(|it| !graph.bun_leaves_out(it));
+    Cow::Owned(listed.cloned().collect())
+}
+
 /// The graph `--frozen-lockfile` installs from the lockfile `graph` was read from,
 /// or the error it stops with. It refuses what the project's own package manager
 /// refuses, so CI that installs with that one installs with this one: pnpm when a
-/// declaration's text changed, npm and Bun when the packages would change. The
-/// lockfile itself is never written.
+/// declaration's text changed, npm and Bun when the packages or the projects would
+/// change. The lockfile itself is never written.
 fn accept_frozen_lockfile(
     mut graph: LockfileGraph,
     kind: LockfileKind,
@@ -1208,6 +1261,19 @@ fn accept_frozen_lockfile(
         ));
     }
     refuse_replaced_members(kind, &replaced_members(cwd, &graph, kind, manifests)?)?;
+    let goes_without = |it: &&(String, _)| !declares_nothing(&it.1) && graph.bun_leaves_out(it);
+    for (importer, _) in manifests.iter().filter(goes_without) {
+        behind = true;
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_PROJECT_NOT_IN_LOCKFILE,
+            "{importer} is not in bun.lock, so nothing is installed for it"
+        );
+    }
+    let manifests = &*less_left_out(&graph, manifests);
+    let projects = aube_lockfile::Projects {
+        manifests,
+        ..projects
+    };
     let outdated = |reason: String| {
         miette!(
             code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
@@ -1217,6 +1283,35 @@ fn accept_frozen_lockfile(
             aube_util::cmd("install")
         )
     };
+    let lacks_an_empty_one = manifests.iter().any(|(importer, it)| {
+        !graph.importers.contains_key(importer)
+            && it.dependencies.is_empty()
+            && it.dev_dependencies.is_empty()
+            && it.optional_dependencies.is_empty()
+    });
+    let not_committed = |reason: String| {
+        let whose = match lacks_an_empty_one {
+            true => format!(
+                ". An install by {} 0.11.9 or earlier left out a workspace package without \
+                 dependencies, so this may not come from a change you made",
+                aube_util::prog()
+            ),
+            false => String::new(),
+        };
+        miette!(
+            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+            "lockfile is out of date with package.json: {reason}\n\
+             help: run `{}` and commit the lockfile{whose}",
+            aube_util::cmd("install")
+        )
+    };
+    // The paths of a lockfile elsewhere don't start at this project.
+    let lists_projects = project.lockfile_importer_key == "." && !project.member_lockfiles;
+    if lists_projects
+        && let DriftStatus::Stale { reason } = graph.check_frozen_projects(kind, projects)
+    {
+        return Err(not_committed(reason));
+    }
     let root = manifests
         .iter()
         .find(|(importer, _)| importer == ".")
@@ -1230,8 +1325,15 @@ fn accept_frozen_lockfile(
     ) {
         return Err(outdated(reason));
     }
+    let compared = match lists_projects {
+        true => less_unlisted_peers(&graph, kind, manifests),
+        false => Cow::Borrowed(manifests),
+    };
     let mut drift = graph.check_drift_workspace_for_kind(
-        projects,
+        aube_lockfile::Projects {
+            manifests: &compared,
+            ..projects
+        },
         &ws_config.overrides,
         &ws_config.ignored_optional_dependencies,
         catalogs,
@@ -1298,6 +1400,10 @@ fn accept_frozen_lockfile(
              help: run without --frozen-lockfile to repair it",
             kind.filename()
         ));
+    }
+    let asked_by = aube_resolver::AskedBy::Projects;
+    if let Some(reason) = unasked_npm_dependency(&graph, kind, projects, ws_config, asked_by) {
+        return Err(not_committed(reason));
     }
     let lockfile = project.lockfile_dir.join(kind.filename());
     behind |= frozen_local_drift(&graph, kind, &project.local, project.install_selection)?
@@ -1604,6 +1710,30 @@ pub(crate) fn check_patch_drift(
         &effective_patch_paths,
         &effective_patch_hashes,
     ))
+}
+
+/// Whether the frozen install that follows [`check_patch_drift`]'s caller would refuse the
+/// trimmed `graph` for what the lockfile lacked before.
+pub(crate) fn lacks_what_projects_ask(
+    cwd: &Path,
+    manifest: &aube_manifest::PackageJson,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+) -> miette::Result<bool> {
+    let members = aube_workspace::find_workspace_packages(cwd).map_err(miette::Report::new)?;
+    let mut manifests = vec![(".".to_string(), manifest.clone())];
+    manifests.extend(crate::commands::member_manifests(cwd, &members)?.0);
+    let projects = aube_lockfile::Projects {
+        root: cwd,
+        manifests: &manifests,
+        read: &|path| aube_manifest::PackageJson::from_path(path).ok(),
+    };
+    let asked_by = aube_resolver::AskedBy::Projects;
+    Ok(
+        graph.check_frozen_projects(kind, projects) != DriftStatus::Fresh
+            || unasked_npm_dependency(graph, kind, projects, ws_config, asked_by).is_some(),
+    )
 }
 
 /// Set the manifest fields a yarn v1 lockfile doesn't record: `os`/`cpu`/`libc`

@@ -498,9 +498,7 @@ impl LockfileGraph {
     ) -> bool {
         let mut any = false;
         for (importer, manifest) in projects {
-            let Some(rows) = self.importers.get(importer) else {
-                continue;
-            };
+            let rows = self.importers.get(importer).map_or(&[][..], Vec::as_slice);
             for (name, spec) in &manifest.optional_dependencies {
                 if rows.iter().any(|row| row.name == *name)
                     || self.ignored_optional_dependencies.matches_name(name)
