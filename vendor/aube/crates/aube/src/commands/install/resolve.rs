@@ -2474,6 +2474,9 @@ pub async fn backfill_imported_graph(
         [true, false] => graph.lock_archives_by_address(),
         _ => {}
     }
+    if kind == LockfileKind::YarnBerry {
+        drop_yarns_node_gyp(graph, &client, &packument_cache_dir).await;
+    }
     super::folders::resolve_folders_and_peers(graph, target, project_dir, &manifest).await?;
     let holes = if kind == LockfileKind::Yarn {
         graph.edges_without_entry()
@@ -2516,6 +2519,36 @@ pub async fn backfill_imported_graph(
         crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     }
     Ok(())
+}
+
+/// Drop the dependency on `node-gyp@latest` that Yarn 2 and later give a package whose
+/// scripts run it. `yarn.lock` lists it among the package's own, so the registry has to say
+/// which it is. No other package manager has it, and `npm ci` refuses the lockfile once the
+/// tag has moved on.
+async fn drop_yarns_node_gyp(
+    graph: &mut LockfileGraph,
+    client: &aube_registry::client::RegistryClient,
+    packument_cache_dir: &Path,
+) {
+    const NODE_GYP: &str = "node-gyp";
+    let packages = graph.packages.iter();
+    let with_it = packages.filter(|(_, pkg)| {
+        let range = pkg.declared_dependencies.get(NODE_GYP);
+        pkg.local_source.is_none() && range.is_some_and(|range| range == "latest")
+    });
+    let with_it: Vec<String> = with_it.map(|(key, _)| key.clone()).collect();
+    if with_it.is_empty() {
+        return;
+    }
+    fill_from_registry_manifests(graph, with_it, client, packument_cache_dir, |pkg, own| {
+        let own = [&own.dependencies, &own.optional_dependencies];
+        if !own.iter().any(|section| section.contains_key(NODE_GYP)) {
+            pkg.declared_dependencies.remove(NODE_GYP);
+            pkg.dependencies.remove(NODE_GYP);
+        }
+    })
+    .await;
+    graph.retain_reached();
 }
 
 /// Drop the optional peers of a project that only Bun goes on installing, unless `target`

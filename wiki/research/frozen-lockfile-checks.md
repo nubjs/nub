@@ -139,6 +139,7 @@ The formats don't record the same of a project's dependencies. So a lockfile con
 - **A project's own peers** are installed by pnpm, which lists each with its range. Yarn doesn't install them.
 - **A patch** is a path in `bun.lock`, a path and a hash in the lockfile of pnpm 9 and 10, and a hash from pnpm 11 on. pnpm 11 also takes the older form. pnpm 10 refuses the newer one.
 - **An override with the value `catalog:`** gives a dependency that text as its range in pnpm 9 and 10. From pnpm 11 on it is the range from the catalog.
+- **A dependency that the package manager adds** has an entry in its lockfile and in no other. The compatibility database of pnpm and Yarn gives `got@9` two packages with types. Yarn 2 and later also gives `node-gyp@latest` to a package whose scripts run it. npm and Bun install neither. Bun 1.3 refuses a `bun.lock` with an entry that nothing asks for, and `npm ci` a locked `node-gyp` that is no longer the latest.
 - **An override below a package** is `parent/child` in Yarn, `parent>child` in pnpm, and either in Bun, all for the package's own dependencies. Yarn 1 applies it only below a `parent` that the project itself depends on. npm's nested object reaches the packages further below too, as `parent/**/child` does in Yarn 1. pnpm has no form for that or for two parents, and stops on a key that it can't read.
 
 `nub pm use` and `nub import` leave the lockfile that a first install of the next package manager writes:
@@ -147,6 +148,9 @@ The formats don't record the same of a project's dependencies. So a lockfile con
 - [[vendor/aube/crates/aube-resolver/src/conversion.rs#Resolver#record_overrides]] records the overrides and the peers' ranges. An override that the locked versions don't follow isn't recorded, for the same reason.
 - [[vendor/aube/crates/aube-util/src/overrides.rs#pnpm_selector]] spells the keys of `overrides` and `resolutions` for pnpm. A switch writes them so in `package.json`, or in `pnpm-workspace.yaml` for pnpm 11 and later, which don't read `resolutions`. It names what pnpm applies less widely, and what it leaves out.
 - [[vendor/aube/crates/aube/src/patches.rs#complete_recorded_patches]] adds the path or the hash of a patch that the project declares as well.
+- [[vendor/aube/crates/aube/src/commands/install/resolve.rs#drop_yarns_node_gyp]] takes off Yarn's `node-gyp` where the registry's manifest of the package has none. `yarn.lock` lists it among the package's own.
+
+What the database adds is in no converted `package-lock.json` or `bun.lock`: the package's row lists what its manifest has, and an entry needs a row that asks for it. A new lockfile of Nub's has both. npm and Bun take it and leave it as it is.
 
 Between pnpm and Nub the format is the same, so the lockfile is renamed. Then only the overrides, the addresses, the aliases, and [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Injected projects|what it says of the projects]] are adapted. Between two majors of pnpm it stays as it is.
 
@@ -393,6 +397,7 @@ Revision history.
 - 2026-12-24 — Added the required peers that `package-lock.json` has below the package that needs them.
 - 2026-12-24 — Added npm's link to a root that the workspace lists.
 - 2026-12-24 — Added the `file:` folders of a Bun project.
+- 2026-12-24 — Added the dependencies that only pnpm's and Yarn's database, or Yarn itself, gives a package.
 - 2026-12-24 — Added the keys of overrides below a package, and what a switch to pnpm does with them.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.

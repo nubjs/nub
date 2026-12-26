@@ -68,6 +68,7 @@ fn repairs_alone<'g>(
                 continue;
             };
             let names = pkg.dependencies.keys();
+            let names = names.filter(|name| pkg.has_place_in_bun_lock(name));
             let names = names.filter(|name| with_repairs || !is_repair(pkg, name));
             stack.extend(names.filter_map(|name| found_from(at, name)));
         }
