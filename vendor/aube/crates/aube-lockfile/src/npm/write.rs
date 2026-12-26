@@ -1274,9 +1274,10 @@ fn existing_tree(path: &Path, canonical: &BTreeMap<String, &LockedPackage>) -> s
     let Ok(content) = crate::read_lockfile(path) else {
         return seed;
     };
-    let Ok(raw) = crate::parse_json::<RawNpmLockfile>(path, &content) else {
+    let Ok(mut raw) = crate::parse_json::<RawNpmLockfile>(path, &content) else {
         return seed;
     };
+    super::read::normalize_install_path_prefixes(&mut raw);
     seed.is_rewrite = raw.lockfile_version.is_some();
     let in_bundle = |at: &str| raw.packages.get(at).is_some_and(|entry| entry.in_bundle);
     let installed = |at: &str| {

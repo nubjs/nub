@@ -1473,7 +1473,7 @@ impl<'de: 'a, 'a> serde::Deserialize<'de> for Members<'a> {
 /// A no-op where npm wrote project-relative paths. There a path that climbs
 /// belongs to a linked folder outside the project, whose own
 /// `../shared/node_modules/foo` must not pass for the project's `foo`.
-fn normalize_install_path_prefixes(raw: &mut super::raw::RawNpmLockfile) {
+pub(super) fn normalize_install_path_prefixes(raw: &mut super::raw::RawNpmLockfile) {
     let mut installed = raw
         .packages
         .keys()

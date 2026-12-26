@@ -8631,6 +8631,73 @@ fn test_rewrite_drops_a_required_peer_below_its_package_for_one_above() {
     assert_eq!(copies_of("leaf", &written), [leaf]);
 }
 
+/// The places in a lockfile that a rewrite leaves of `places`, once where the file names them
+/// from the project, and once as npm does if it gets to the project through a link: out of the
+/// project and back. The file doesn't have `added` yet.
+fn places_rewritten(
+    needs: serde_json::Value,
+    places: &serde_json::Value,
+    added: &str,
+) -> [Vec<String>; 2] {
+    use serde_json::json;
+    ["", "../../real/app/"].map(|before| {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, manifest) = locked_project(tmp.path(), needs.clone(), None, places.clone());
+        let read = || super::read::parse(&path, &manifest).unwrap();
+        let graph = as_resolved(&read());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lockfile: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut packages = json!({ "": lockfile["packages"][""] });
+        for (place, entry) in places.as_object().unwrap() {
+            if place != added {
+                packages[format!("{before}{place}")] = entry.clone();
+            }
+        }
+        lockfile["packages"] = packages;
+        std::fs::write(&path, lockfile.to_string()).unwrap();
+
+        assert_eq!(super::misplaced_peer(&path, &read(), &manifest), None);
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let written = lock_packages(&written).into_keys();
+        written.filter(|place| !place.is_empty()).collect()
+    })
+}
+
+/// `words` finds no other `base` that it takes.
+#[test]
+fn test_rewrite_keeps_a_required_peer_that_a_path_out_and_back_leads_to() {
+    use serde_json::json;
+    let requires = json!({ "peerDependencies": { "base": "^1.0.0" } });
+    let places = json!({
+        "node_modules/base": registry_entry("2.0.0", json!({})),
+        "node_modules/words": registry_entry("1.0.0", requires),
+        "node_modules/words/node_modules/base": registry_entry("1.0.0", json!({})),
+    });
+    let needs = json!({ "base": "^2.0.0", "words": "1.0.0" });
+    let kept: Vec<_> = places.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(places_rewritten(needs, &places, ""), [kept.clone(), kept]);
+}
+
+/// Without the file, the `base` of `apple` would be at the root.
+#[test]
+fn test_rewrite_keeps_places_that_paths_out_and_back_lead_to() {
+    use serde_json::json;
+    let on_base = |range: &str| json!({ "dependencies": { "base": range } });
+    let places = json!({
+        "node_modules/apple": registry_entry("1.0.0", on_base("^1.0.0")),
+        "node_modules/apple/node_modules/base": registry_entry("1.0.0", json!({})),
+        "node_modules/base": registry_entry("2.0.0", json!({})),
+        "node_modules/new": registry_entry("1.0.0", json!({})),
+        "node_modules/zebra": registry_entry("1.0.0", on_base("^2.0.0")),
+    });
+    let needs = json!({ "apple": "1.0.0", "new": "1.0.0", "zebra": "1.0.0" });
+    let kept: Vec<_> = places.as_object().unwrap().keys().cloned().collect();
+    let written = places_rewritten(needs, &places, "node_modules/new");
+    assert_eq!(written, [kept.clone(), kept]);
+}
+
 /// Dropping the root's `hopt`, which then only `ho`'s optional peer edge
 /// reaches, prunes it from the tree the file records once the flags are
 /// set: the `hdeep` it depends on stays `optional` and `peer` and is not
