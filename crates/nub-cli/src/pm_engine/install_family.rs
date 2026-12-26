@@ -69,10 +69,10 @@
 //! - **`dlx` with no command / leading `--help`** renders nub-side help: the
 //!   engine's internal help path prints aube's own CLI help (the trailing
 //!   var-arg swallows `--help` before the parser can settle it).
-//! - **`patch` stdout, `unlink`/`prune` stderr are fd-captured**
+//! - **`patch` stdout and `unlink` stderr are fd-captured**
 //!   ([`super::with_fd_captured`]) and re-emitted through the rewrite: those
 //!   verbs print branded hint lines (`` Run `aube install`… ``,
-//!   `…from .aube,…`, `` run "aube patch-commit …" ``) via raw
+//!   `` run "aube patch-commit …" ``) via raw
 //!   `println!`/`eprintln!` that bypass the report path. Capture is safe
 //!   exactly there: no child processes and no progress UI. `approve-builds`
 //!   is not captured: it runs build scripts in-process (see
@@ -357,7 +357,8 @@ install_cli! {
     DedupeCli, "nub dedupe", aube::commands::dedupe::DedupeArgs, ProjectGlobals
 }
 install_cli! {
-    /// Remove packages from `node_modules` that the lockfile doesn't list.
+    /// Remove packages from `node_modules` that the project doesn't need. If it has changed since
+    /// the last install, this installs first.
     PruneCli, "nub prune", aube::commands::prune::PruneArgs, SelectionGlobals
 }
 install_cli! {
@@ -843,27 +844,47 @@ fn run_dedupe(typed: &str, args: &[String]) -> Result<i32> {
 }
 
 fn run_prune(typed: &str, args: &[String]) -> Result<i32> {
-    let (globals, verb) = parse_or_return!(PruneCli, typed, args);
+    let (globals, mut verb) = parse_or_return!(PruneCli, typed, args);
     let session = super::engine_session(globals.dir.as_deref())?;
-    // prune prints its summary via raw eprintln with a hardcoded `.aube`
-    // store label (the walked directory is the *resolved* virtualStoreDir —
-    // node_modules/.store here — only the label lies). Capture + neutralize.
-    // Under `--silent` the output guard redirects stderr, so the rebranded
-    // reprint is suppressed too; the guard drops before `finish`.
-    let result = with_output(&globals.output, || {
-        let (result, captured) = super::with_fd_captured(2, || {
-            session.runtime.block_on(aube::commands::prune::run(
-                verb,
-                globals.filter.effective_filter(),
-            ))
+    let filter = globals.filter.effective_filter();
+    let outdated = match aube::commands::prune::outdated(&verb, &filter) {
+        Ok(outdated) => outdated,
+        Err(report) => return Ok(present::emit_report(&report)),
+    };
+    // Unapproved build scripts fail an install that is complete.
+    let mut code = 0;
+    if let Some(outdated) = outdated {
+        with_output(&globals.output, || {
+            let reason = present::rewrite(&outdated.reason);
+            eprintln!("nub: {reason}. Running `nub install` first.");
         });
-        eprint!(
-            "{}",
-            present::rewrite(&captured).replace(" from .aube,", " from the virtual store,")
-        );
-        result
-    });
-    finish(result)
+        let filter = match outdated.projects {
+            Some(filter) => WorkspaceFilterFlags {
+                filter,
+                ..Default::default()
+            },
+            None => globals.filter,
+        };
+        let flags = InstallFlags {
+            prod: outdated.dep_selection.prod_only(),
+            dev: outdated.dep_selection.dev_only(),
+            no_optional: outdated.dep_selection.skip_optional(),
+            ignore_scripts: verb.ignore_scripts,
+            stays_in_project: true,
+            filter,
+            output: globals.output,
+            ..Default::default()
+        };
+        let exit = install_in(&session, flags)?;
+        if exit.tree_code() != 0 {
+            return Ok(exit.code);
+        }
+        code = exit.code;
+        verb.installed = true;
+    }
+    let run = aube::commands::prune::run(verb, filter);
+    let pruned = finish_quieted(&globals.output, &session, run)?;
+    Ok(if pruned == 0 { code } else { pruned })
 }
 
 fn run_rebuild(typed: &str, args: &[String]) -> Result<i32> {
@@ -1551,6 +1572,9 @@ pub struct InstallFlags {
     pub force: bool,
     pub node_linker: Option<String>,
     pub shamefully_hoist: Option<bool>,
+    /// Leave the packages in the project if they are there. Not a CLI flag: set only by
+    /// [`run_prune`].
+    pub stays_in_project: bool,
     pub registry: Option<String>,
     pub dir: Option<std::path::PathBuf>,
     /// Run every lifecycle script, as npm does. Not a CLI flag: set only by the
@@ -1671,13 +1695,18 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         super::note_project_lockfile_is_named();
     }
     let session = super::engine_session(flags.dir.as_deref())?;
+    Ok(install_in(&session, flags)?.code)
+}
+
+/// The rest of [`run_install`], for a command that has the session already.
+fn install_in(session: &EngineSession, flags: InstallFlags) -> Result<Exit> {
     if let Some(code) = settled_empty_selection(
         &flags.output,
-        &session,
+        session,
         &flags.filter.effective_filter(),
         "install",
     ) {
-        return Ok(code);
+        return Ok(Exit::of(Ok(Some(code))));
     }
 
     // Config-derived install knobs (the IMPLEMENT wins): the active PM's
@@ -1685,7 +1714,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // frozen install (bun `frozenLockfile` / yarn `--immutable`), or disable
     // all build scripts (yarn `enableScripts: false`). Resolved here, applied
     // below — the explicit CLI flag always wins (it's OR'd in, never overridden).
-    let config = super::install_config_signals(&session);
+    let config = super::install_config_signals(session);
 
     // FAIL LOUD when STRICT offline mode is active AND a yarn `yarn-offline-mirror`
     // is configured: nub can't read a configured mirror directory, so in strict
@@ -1695,7 +1724,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // `enableNetwork: false` / Berry `--offline`, or the `--offline` CLI flag).
     // `--prefer-offline` is deliberately EXCLUDED: it permits network fallback,
     // so it is not strict offline and must not trip the mirror fatal.
-    if let Some(err) = offline_mirror_preflight(&session, flags.offline || config.offline) {
+    if let Some(err) = offline_mirror_preflight(session, flags.offline || config.offline) {
         return Err(err);
     }
 
@@ -1764,7 +1793,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     );
     // `No` starts over from a lockfile it can't read, as pnpm does.
     if opts.mode != FrozenMode::No
-        && let Some(err) = pnpm_lockfile_version_preflight(&session)
+        && let Some(err) = pnpm_lockfile_version_preflight(session)
     {
         return Err(err);
     }
@@ -1790,10 +1819,11 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // `run_install_command` (vendor/aube lib.rs) and feeds to
     // `discover_workspace_plan`.
     opts.workspace_filter = flags.filter.effective_filter();
+    opts.stays_in_project = flags.stays_in_project;
 
-    let yarn = yarn_detected(&session);
+    let yarn = yarn_detected(session);
     if yarn {
-        refuse_fresh_yarn("install", &session, "yarn install")?;
+        refuse_fresh_yarn("install", session, "yarn install")?;
         let detected = session.detected.as_ref().expect("yarn implies detection");
         let dir = &detected.dir;
         // Refuse upfront when the flags *ask* for a lockfile write…
@@ -1821,15 +1851,15 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     }
 
     super::min_release_age::arm();
-    let exit = run_engine(&session, opts, "install", yarn, &flags.output)?;
+    let exit = run_engine(session, opts, "install", yarn, &flags.output)?;
     let code = exit.tree_code();
-    persist_release_age(&session, code == 0, &flags.output);
+    persist_release_age(session, code == 0, &flags.output);
     // Vite symlink-GVS serving compat (#315): after a successful install, write
     // `node_modules/.modules.yaml` and (for Vite < 8.1) patch the ejected vite
     // dist so its dev server serves the machine-global store. Gated internally on
     // vite-in-graph only (unconditional — no user opt-out); best-effort, never
     // fails the install.
-    apply_vite_compat(&session, code);
+    apply_vite_compat(session, code);
     // Virgin install only: stamp a caret RANGE into `devEngines.packageManager`
     // so the project advertises nub the standard, cross-tool way WITHOUT locking
     // itself to one exact nub version. nub's canonical lockfile is deliberately
@@ -1846,9 +1876,9 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // lockfile, no pre-existing nub lockfile, no `packageManager`/`devEngines`
     // declaration). Any incumbent signal ⇒ `false` ⇒ no write — nub never imposes
     // its brand on another PM's project (the symmetric brand boundary).
-    stamp_if_virgin(&session, code);
-    record_engine(&session, code);
-    Ok(exit.code)
+    stamp_if_virgin(session, code);
+    record_engine(session, code);
+    Ok(exit)
 }
 
 /// Stamp the virgin `devEngines.packageManager` range after a successful

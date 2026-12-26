@@ -644,10 +644,6 @@ fn lockfile_config_drift(
     config: &LockfileConfig<'_>,
 ) -> miette::Result<Option<ConfigDrift>> {
     let patches = crate::patches::patch_drift(cwd, graph, kind, config.frozen)?;
-    let stale = |status: DriftStatus| match status {
-        DriftStatus::Stale { reason } => Some(reason),
-        DriftStatus::Fresh => None,
-    };
     if let Some(reason) = stale(patches) {
         return Ok(Some(ConfigDrift {
             what: "patch configuration",
@@ -1772,6 +1768,60 @@ async fn usable_lockfile<'g>(
     })
 }
 
+fn stale(status: DriftStatus) -> Option<String> {
+    match status {
+        DriftStatus::Stale { reason } => Some(reason),
+        DriftStatus::Fresh => None,
+    }
+}
+
+/// How a lockfile, read into `graph`, differs from what the projects and the workspace declare.
+fn declared_drift(
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    projects: aube_lockfile::Projects<'_>,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    catalogs: &crate::commands::CatalogMap,
+    is_workspace_project: bool,
+) -> Option<String> {
+    let projects_drift = || {
+        stale(graph.check_drift_workspace_for_kind(
+            projects,
+            &ws_config.overrides,
+            &ws_config.ignored_optional_dependencies,
+            catalogs,
+            is_workspace_project,
+            kind,
+        ))
+    };
+    stale(graph.check_catalogs_drift(catalogs))
+        .or_else(projects_drift)
+        .or_else(|| stale(graph.check_required_entries(kind)))
+}
+
+/// Whether the projects at `cwd` declare something that their lockfile lacks or has otherwise.
+/// One that is only in the lockfile doesn't count, as in a frozen install.
+pub(crate) fn lockfile_lacks_an_edit(
+    cwd: &Path,
+    manifest: &aube_manifest::PackageJson,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    catalogs: &crate::commands::CatalogMap,
+) -> miette::Result<bool> {
+    let members = aube_workspace::find_workspace_packages(cwd).map_err(miette::Report::new)?;
+    let mut manifests = vec![(".".to_string(), manifest.clone())];
+    manifests.extend(crate::commands::member_manifests(cwd, &members)?);
+    let projects = aube_lockfile::Projects {
+        root: cwd,
+        manifests: &manifests,
+        read: &|path| aube_manifest::PackageJson::from_path(path).ok(),
+    };
+    let lacks = |(graph, kind)| {
+        declared_drift(&graph, kind, projects, ws_config, catalogs, false).is_some()
+            || unasked_npm_dependency(&graph, kind, projects, ws_config).is_some()
+    };
+    Ok(super::workspace::read_lockfiles(cwd, &manifests).is_none_or(lacks))
+}
+
 /// Compare a lockfile, read into `graph`, with everything that such an install goes by.
 async fn lockfile_verdict(
     graph: &LockfileGraph,
@@ -1786,28 +1836,21 @@ async fn lockfile_verdict(
         is_workspace_project,
         missing_optionals,
     } = *compared;
-    let stale = |status: DriftStatus| match status {
-        DriftStatus::Stale { reason } => Some(reason),
-        DriftStatus::Fresh => None,
-    };
     let LocalDriftProject {
         cwd,
         manifest,
         ws_config,
         ..
     } = *project;
-    let declared = stale(graph.check_catalogs_drift(catalogs))
-        .or_else(|| {
-            stale(graph.check_drift_workspace_for_kind(
-                project.projects(),
-                &ws_config.overrides,
-                &ws_config.ignored_optional_dependencies,
-                catalogs,
-                is_workspace_project,
-                kind,
-            ))
-        })
-        .or_else(|| stale(graph.check_required_entries(kind)));
+    let projects = project.projects();
+    let declared = declared_drift(
+        graph,
+        kind,
+        projects,
+        ws_config,
+        catalogs,
+        is_workspace_project,
+    );
     if let Some(reason) = declared {
         return Ok(Verdict::Stale(reason));
     }

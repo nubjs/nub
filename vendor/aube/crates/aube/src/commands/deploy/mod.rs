@@ -344,6 +344,7 @@ pub async fn run(
             // chained after one — it runs the hook itself.
             picks: Default::default(),
             picks_anew: false,
+            stays_in_project: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,

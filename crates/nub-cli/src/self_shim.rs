@@ -61,7 +61,7 @@ fn is_delegating_verb(verb: &str) -> bool {
     }
     matches!(
         crate::pm_engine::lookup_verb(verb).map(|v| v.canonical),
-        Some("add" | "remove" | "update" | "import" | "dedupe")
+        Some("add" | "remove" | "update" | "import" | "dedupe" | "prune")
     )
 }
 
@@ -284,7 +284,8 @@ pub(crate) fn handoff_args(
         return Ok(args);
     }
     let request = Request::read(rest);
-    if !scripts_off(&request, cwd_override) {
+    // An earlier release's `prune` runs no scripts.
+    if request.verb == "prune" || !scripts_off(&request, cwd_override) {
         return Ok(args);
     }
     with_scripts_off(&pinned, &request, args)
@@ -368,6 +369,7 @@ mod tests {
             "up",
             "import",
             "dedupe",
+            "prune",
         ] {
             assert!(is_delegating_verb(verb), "{verb} should delegate");
         }
@@ -395,7 +397,6 @@ mod tests {
             "help",
             "app.ts",
             "./build.js",
-            "prune",
             "rebuild",
         ] {
             assert!(!is_delegating_verb(verb), "{verb} must not delegate");

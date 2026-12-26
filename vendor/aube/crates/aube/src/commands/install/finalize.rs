@@ -703,16 +703,18 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             .wrap_err("failed to record the linked graph")?;
     }
 
-    // A `--prod`/`--dev`/`--no-optional` install writes no state, so the
-    // next install rebuilds the full graph. A `--filter` install writes
+    // A `--prod`/`--dev`/`--no-optional` install writes a state that only `prune`
+    // reads, so the next install rebuilds the full graph. A `--filter` install writes
     // one that records its selection (`workspace_selection`), which is
     // what lets a repeat of it take the warm path, and leaves out the
     // per-package hashes: they would describe the whole graph to the
     // next install's delta passes, which would then skip linking and
     // building what this one never touched.
-    let records_tree = describes_tree && !virtual_store_only && !dep_selection.is_filtered();
+    let records_inputs = describes_tree && !virtual_store_only;
+    let records_tree = records_inputs && !dep_selection.is_filtered();
     let scoped = workspace_selection.is_some();
-    if records_tree {
+    let in_part = scoped || dep_selection.is_filtered();
+    if records_inputs {
         let phase_start = std::time::Instant::now();
         // Fingerprint every package in the final graph so the next
         // install can diff and skip unchanged entries. Missing or
@@ -723,7 +725,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         // dep_path in the writeback `graph`. Any miss falls back to a
         // fresh compute over `graph`. Under npm's `legacy-peer-deps` only
         // the linked graph has the links to peers, so it always holds.
-        let (package_content_hashes, package_subtree_hashes, graph_lthash) = if scoped {
+        let (package_content_hashes, package_subtree_hashes, graph_lthash) = if in_part {
             (BTreeMap::new(), BTreeMap::new(), String::new())
         } else {
             let package_content_hashes = current_leaf_hashes
@@ -756,9 +758,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         // One parse for every prior-install field this block consumes.
         // The per-field accessors each re-parse the full O(graph) state
         // file; on a large monorepo that was four parses of the same
-        // bytes. The diagnostics below compare graphs, so a scoped
-        // install, which records none, skips them.
-        let prior_state = if scoped {
+        // bytes. The diagnostics below compare graphs, so an install of
+        // a part, which records none, skips them.
+        let prior_state = if in_part {
             None
         } else {
             state::read_state_delta_snapshot(cwd)
@@ -876,7 +878,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_state(
             cwd,
             state::WriteStateInput {
-                section_filtered: dep_selection.prod_or_dev_axis(),
+                section_filtered: dep_selection.is_filtered(),
                 package_jsons,
                 cli_flags,
                 package_content_hashes,

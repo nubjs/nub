@@ -1175,7 +1175,7 @@ pub(crate) fn resolve_modules_dir_name_for_cwd(cwd: &std::path::Path) -> String 
 /// The settings can say another layout than the one that is there: a
 /// `--node-linker=hoisted` was never written to them, and a drive without links
 /// only holds the flat one. They decide for a tree of another tool, which left no
-/// state. A filtered install (`--prod`) writes no state either, but it does record
+/// state. A filtered install (`--prod`) leaves none here either, but it does record
 /// where a hoisted link put each package, which an isolated one doesn't.
 pub(crate) fn tree_is_hoisted(
     cwd: &std::path::Path,

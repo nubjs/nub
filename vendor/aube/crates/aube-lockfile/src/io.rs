@@ -1161,6 +1161,17 @@ pub fn parse_lockfile_with_kind_and_options(
     Ok((graph, kind))
 }
 
+/// [`parse_lockfile`] with `content` in place of what the file has by now.
+pub fn parse_earlier_lockfile(
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+    content: String,
+) -> Result<LockfileGraph, Error> {
+    let (path, kind) =
+        lockfile_to_read(project_dir).ok_or_else(|| Error::NotFound(project_dir.to_path_buf()))?;
+    parse_one(&path, content, kind, manifest, ParseOptions::default())
+}
+
 /// Read the lockfile of an npm or Bun project with what `projects` and the
 /// `linked` directories of their `file:` dependencies declare now, bound to the
 /// packages it places. [`LockfileGraph::check_declared`] then tells whether that

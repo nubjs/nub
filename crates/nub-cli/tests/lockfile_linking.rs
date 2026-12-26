@@ -21001,6 +21001,749 @@ fn catalog_prune_writes_for_the_commands_that_prune_in_pnpm() {
     }
 }
 
+/// The first lockfile formats of npm and Yarn don't say which packages the project itself
+/// depends on.
+#[test]
+fn prune_goes_by_package_json_where_the_lockfile_names_no_direct_dependencies() {
+    let specs = ["deep@1.0.0", "gone@1.0.0", "kept@1.0.0", "moved@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        dependencies: if spec == "gone@1.0.0" {
+            &["deep@1.0.0"]
+        } else {
+            &[]
+        },
+        ..Default::default()
+    }));
+    let entries = registry.packages.iter().map(|package| {
+        let (name, version) = split(package.spec);
+        let entry = json!({
+            "version": version, "resolved": format!("{}{}", registry.url, package.archive()),
+            "integrity": registry.integrity[package.spec], "requires": ranges(package.dependencies),
+        });
+        (name.to_string(), entry)
+    });
+    let npm = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 1, "requires": true,
+        "dependencies": entries.collect::<Map<String, Value>>(),
+    });
+    let npm = npm.to_string();
+    let yarn = registry.lockfile(LockfileKind::Yarn, &[], &specs);
+    for (manager, lockfile, lock) in [
+        ("npm@6.14.18", "package-lock.json", npm),
+        ("yarn@1.22.22", "yarn.lock", yarn),
+    ] {
+        let project = registry.project();
+        let depend = |dependencies: Value, dev: Value| {
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": dependencies, "devDependencies": dev,
+            });
+            project.write("package.json", &manifest.to_string());
+        };
+        let has = |name: &str| project.dir.join("node_modules").join(name).exists();
+        let is_stored = |name: &str| {
+            project
+                .dir
+                .join(format!("node_modules/.store/{name}@1.0.0"))
+                .exists()
+        };
+        project.write(lockfile, &lock);
+        depend(
+            json!({ "gone": "1.0.0", "kept": "1.0.0", "moved": "1.0.0" }),
+            json!({}),
+        );
+        project.nub_outside_ci(&["install"]);
+        let out = project.nub_outside_ci(&["prune"]);
+        assert!(out.contains("Nothing to prune"), "{manager}: {out}");
+        assert!(has("gone") && is_stored("deep"), "{manager}");
+
+        depend(json!({ "kept": "1.0.0" }), json!({ "moved": "1.0.0" }));
+        project.nub_outside_ci(&["prune"]);
+        assert!(!has("gone") && !is_stored("deep"), "{manager}");
+        assert!(has("kept") && has("moved"), "{manager}");
+        project.nub_outside_ci(&["prune", "--prod"]);
+        assert!(has("kept") && !has("moved"), "{manager}");
+    }
+}
+
+/// pnpm's and npm's `prune` are installs. Nub's installs first where the projects have changed
+/// since the last install, and otherwise it asks nobody and leaves the lockfile alone.
+#[test]
+fn prune_installs_first_what_has_changed() {
+    let specs = [
+        "gone@1.0.0",
+        "kept@1.0.0",
+        "lib@1.0.0",
+        "lib@2.0.0",
+        "new@1.0.0",
+        "peer@1.0.0",
+    ];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    }));
+    for (manager, lockfile) in [
+        ("pnpm@10.34.10", "pnpm-lock.yaml"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+        ("npm@11.6.2", "package-lock.json"),
+        ("bun@1.4.5", "bun.lock"),
+        ("nub@0.11.0", "nub.lock"),
+    ] {
+        let project = registry.project();
+        let depend = |dependencies: Value, dev: Value| {
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": dependencies, "devDependencies": dev,
+                "peerDependencies": { "peer": "^1.0.0" },
+            });
+            project.write("package.json", &manifest.to_string());
+        };
+        let has = |name: &str| project.dir.join("node_modules").join(name).exists();
+        let changes_nothing = |args: &[&str], when: &str| {
+            assert!(has("peer"), "{manager}, {when}");
+            let locked = project.read(lockfile);
+            registry.asked();
+            let out = project.nub_outside_ci(args);
+            assert!(out.contains("Nothing to prune"), "{manager}, {when}: {out}");
+            assert_eq!(registry.asked(), Vec::<String>::new(), "{manager}, {when}");
+            assert_eq!(project.read(lockfile), locked, "{manager}, {when}");
+        };
+
+        depend(json!({}), json!({}));
+        project.nub_outside_ci(&["install"]);
+        let out = project.nub_outside_ci(&["prune"]);
+        assert!(
+            out.contains("Nothing to prune"),
+            "{manager}, without dependencies: {out}"
+        );
+
+        depend(
+            json!({ "gone": "^1.0.0", "kept": "^1.0.0", "lib": "^1.0.0" }),
+            json!({}),
+        );
+        project.nub_outside_ci(&["install"]);
+        changes_nothing(&["prune"], "after an install");
+
+        depend(
+            json!({ "kept": "^1.0.0", "lib": "^2.0.0", "new": "^1.0.0" }),
+            json!({}),
+        );
+        let out = project.nub_outside_ci(&["prune"]);
+        assert!(out.contains("package.json has changed"), "{manager}: {out}");
+        assert!(!out.contains("Nothing to prune"), "{manager}: {out}");
+        assert!(!has("gone"), "{manager}");
+        assert!(!project.read(lockfile).contains("gone"), "{manager}");
+        for (name, version) in [("kept", "1.0.0"), ("lib", "2.0.0"), ("new", "1.0.0")] {
+            assert_eq!(project.load(name), version, "{manager}: {name}");
+        }
+        changes_nothing(&["prune"], "after a prune");
+
+        std::fs::remove_file(project.dir.join(lockfile)).unwrap();
+        project.nub_outside_ci(&["prune"]);
+        changes_nothing(&["prune"], "after a prune without a lockfile");
+
+        // What the options take out isn't installed first.
+        for (option, group) in [
+            ("--prod", "devDependencies"),
+            ("--no-optional", "optionalDependencies"),
+        ] {
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": { "kept": "^1.0.0", "lib": "^2.0.0", "new": "^1.0.0" },
+                "peerDependencies": { "peer": "^1.0.0" },
+            });
+            manifest[group] = json!({ "gone": "^1.0.0" });
+            project.write("package.json", &manifest.to_string());
+            let out = project.nub_outside_ci(&["prune", option]);
+            let is_pruned = ["Pruned", "Nothing to prune"].map(|text| out.contains(text));
+            assert_eq!(is_pruned, [false; 2], "{manager}, {option}: {out}");
+            assert!(!has("gone"), "{manager}, {option}");
+        }
+        depend(
+            json!({ "lib": "^2.0.0", "new": "^1.0.0" }),
+            json!({ "kept": "^1.0.0" }),
+        );
+        project.nub_outside_ci(&["prune", "--prod"]);
+        assert!(!has("kept") && has("lib"), "{manager}");
+        changes_nothing(&["prune", "--prod"], "after a prune for production");
+
+        // In CI, as `nub install`, it changes no lockfile.
+        depend(
+            json!({ "lib": "^1.0.0", "new": "^1.0.0" }),
+            json!({ "kept": "^1.0.0" }),
+        );
+        let locked = project.read(lockfile);
+        std::fs::create_dir(project.dir.join("node_modules/stray")).unwrap();
+        let out = project.nub_fails(&["prune"]);
+        assert!(
+            out.contains("ERR_NUB_OUTDATED_LOCKFILE"),
+            "{manager}: {out}"
+        );
+        assert_eq!(project.read(lockfile), locked, "{manager}");
+        assert_eq!(project.load("lib"), "2.0.0", "{manager}");
+        assert!(has("stray"), "{manager}: a failed install ends it");
+    }
+}
+
+/// What an install without some dependency groups left out stays out of a `prune`, until an
+/// install brings it back.
+#[test]
+fn prune_leaves_out_the_groups_of_the_last_install() {
+    let names = ["dep", "dev", "extra"];
+    let specs = [
+        "dep@1.0.0",
+        "dep@2.0.0",
+        "dev@1.0.0",
+        "dev@2.0.0",
+        "extra@1.0.0",
+        "extra@2.0.0",
+    ];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    }));
+    for (flag, has) in [
+        ("--prod", [true, false, true]),
+        ("--dev", [false, true, false]),
+        ("--no-optional", [true, true, false]),
+    ] {
+        let project = registry.project();
+        let depend = |version: &str| {
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": "nub@0.11.0",
+                "dependencies": { "dep": version },
+                "devDependencies": { "dev": version },
+                "optionalDependencies": { "extra": version },
+            });
+            project.write("package.json", &manifest.to_string());
+        };
+        let assert_linked = |has: [bool; 3], version: &str| {
+            for (name, has) in names.into_iter().zip(has) {
+                let dir = project.dir.join("node_modules").join(name);
+                assert_eq!(dir.exists(), has, "{flag}: {name}");
+                if has {
+                    assert_eq!(project.load(name), version, "{flag}: {name}");
+                }
+            }
+        };
+        let installs_nothing = || {
+            let out = project.nub_outside_ci(&["prune"]);
+            assert!(!out.contains("Running"), "{flag}: {out}");
+        };
+        depend("1.0.0");
+        project.nub_outside_ci(&["install", flag]);
+        installs_nothing();
+        assert_linked(has, "1.0.0");
+        depend("2.0.0");
+        project.nub_outside_ci(&["prune"]);
+        assert_linked(has, "2.0.0");
+        depend("1.0.0");
+        project.nub_outside_ci(&["install"]);
+        installs_nothing();
+        assert_linked([true; 3], "1.0.0");
+    }
+}
+
+/// A `prune` after an edit installs as the last install did: the packages stay where that one
+/// put them, and what it left out stays out.
+#[test]
+fn prune_installs_like_the_last_install() {
+    let specs = ["dev@1.0.0", "lib@1.0.0", "lib@2.0.0", "tool@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    }));
+    let raise = |web: &Project| {
+        let manifest = web.read("package.json");
+        let raised = manifest.replace(r#""lib":"1.0.0""#, r#""lib":"2.0.0""#);
+        assert_ne!(raised, manifest);
+        web.write("package.json", &raised);
+    };
+    let web = json!({
+        "dependencies": { "lib": "1.0.0" }, "devDependencies": { "dev": "1.0.0" },
+    });
+    let api = json!({ "dependencies": { "tool": "1.0.0" } });
+    let members = [("web", web), ("api", api)];
+    for (manager, lockfile, is_hoisted) in [
+        ("pnpm@11.29.1", "pnpm-lock.yaml", false),
+        ("npm@11.6.2", "package-lock.json", false),
+        ("npm@11.6.2", "package-lock.json", true),
+        ("nub@0.11.0", "nub.lock", false),
+    ] {
+        let workspace = || {
+            let project = registry.workspace(manager, &json!({}), &members);
+            if is_hoisted {
+                project.configure("node-linker=hoisted");
+            }
+            project
+        };
+        for (install, in_project, has_dev, has_api) in [
+            (&["install"][..], false, true, true),
+            (&["ci"], true, true, true),
+            (&["install", "--prod"], false, false, true),
+            (&["install", "--filter", "web"], false, true, false),
+        ] {
+            let project = workspace();
+            project.nub_outside_ci(&["install", "--lockfile-only"]);
+            project.nub_outside_ci(install);
+            let places = || {
+                let lib = found_from(&project.member("web").dir, "lib");
+                let has = |member: &str, name: &str| {
+                    let modules = project.member(member).dir.join("node_modules");
+                    modules.join(name).exists()
+                        || project.dir.join("node_modules").join(name).exists()
+                };
+                let root = std::fs::canonicalize(&project.dir).unwrap();
+                (lib.starts_with(root), has("web", "dev"), has("api", "tool"))
+            };
+            let before = places();
+            assert_eq!(before.1, has_dev, "{manager}, {install:?}");
+            assert_eq!(before.2, has_api, "{manager}, {install:?}");
+            assert!(
+                is_hoisted || before.0 == in_project,
+                "{manager}, {install:?}"
+            );
+            let out = project.nub_outside_ci(&["prune"]);
+            assert!(
+                out.contains("Nothing to prune"),
+                "{manager}, {install:?}: {out}"
+            );
+            raise(&project.member("web"));
+            project.nub_outside_ci(&["prune"]);
+            assert_eq!(
+                project.member("web").load("lib"),
+                "2.0.0",
+                "{manager}, {install:?}"
+            );
+            assert_eq!(places(), before, "{manager}, {install:?}");
+            if has_dev && has_api {
+                let out = project.nub_outside_ci(&["install"]);
+                assert!(!out.contains("packages)"), "{manager}, {install:?}: {out}");
+            }
+        }
+
+        // One that isn't selected keeps what it has, although the lockfile has moved on.
+        // With all packages at the root, an install links every project.
+        let (kept, after) = match is_hoisted {
+            true => ("2.0.0", "Nothing to prune"),
+            false => ("1.0.0", "left out packages/web"),
+        };
+        for install in [&["install"][..], &["install", "--filter", "web"]] {
+            let project = workspace();
+            project.nub_outside_ci(install);
+            let web = project.member("web");
+            raise(&web);
+            let case = format!("{manager}, {install:?}");
+            project.nub_outside_ci(&["prune", "--filter", "api"]);
+            assert_eq!(web.load("lib"), kept, "{case}");
+            assert_eq!(project.member("api").load("tool"), "1.0.0", "{case}");
+            let out = project.nub_outside_ci(&["prune", "--filter", "api"]);
+            assert!(out.contains("Nothing to prune"), "{case}: {out}");
+            let out = project.nub_outside_ci(&["prune"]);
+            assert!(out.contains(after), "{case}: {out}");
+            assert_eq!(web.load("lib"), "2.0.0", "{case}");
+            let out = project.nub_outside_ci(&["prune"]);
+            assert!(out.contains("Nothing to prune"), "{case}: {out}");
+            if !is_hoisted {
+                let out = project.nub_outside_ci(&["install"]);
+                assert!(!out.contains("packages)"), "{case}: {out}");
+            }
+
+            // A new project is installed, too.
+            let new = project.member("new");
+            std::fs::create_dir(&new.dir).unwrap();
+            let manifest = r#"{"name":"new","version":"1.0.0","dependencies":{"lib":"1.0.0"}}"#;
+            new.write("package.json", manifest);
+            project.nub_outside_ci(&["prune"]);
+            assert_eq!(new.load("lib"), "1.0.0", "{case}");
+            assert!(project.read(lockfile).contains("packages/new"), "{case}");
+
+            // One that's gone leaves the lockfile.
+            std::fs::remove_dir_all(&new.dir).unwrap();
+            project.nub_outside_ci(&["prune"]);
+            assert!(!project.read(lockfile).contains("packages/new"), "{case}");
+        }
+    }
+}
+
+#[test]
+fn prune_installs_first_what_another_lockfile_has() {
+    let version = "module.exports = require('./package.json').version;";
+    let specs = ["leaf@1.0.0", "leaf@1.1.0", "lib@1.0.0", "lib@1.1.0"];
+    let mut packages = Vec::from(specs.map(|spec| Package {
+        spec,
+        source: version,
+        ..Default::default()
+    }));
+    packages.push(Package {
+        spec: "mid@1.0.0",
+        dependencies: &["leaf@^1.0.0"],
+        source: "module.exports = require('leaf');",
+        ..Default::default()
+    });
+    packages.push(Package {
+        spec: "more@1.0.0",
+        dependencies: &["leaf@^1.1.0"],
+        ..Default::default()
+    });
+    let registry = Registry::start(&packages);
+    for (manager, lockfile) in [
+        ("pnpm@10.34.10", "pnpm-lock.yaml"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+        ("npm@11.6.2", "package-lock.json"),
+        ("bun@1.4.5", "bun.lock"),
+        ("nub@0.11.0", "nub.lock"),
+    ] {
+        for (name, older, now) in [
+            (
+                "lib",
+                vec![json!({ "lib": "1.0.0" })],
+                json!({ "lib": "^1.0.0" }),
+            ),
+            (
+                "mid",
+                vec![json!({ "leaf": "1.0.0", "mid": "1.0.0" })],
+                json!({ "mid": "1.0.0" }),
+            ),
+            // Both versions are there, and `mid` changes from one to the other, or the project.
+            (
+                "mid",
+                vec![json!({ "leaf": "1.0.0", "mid": "1.0.0" })],
+                json!({ "mid": "1.0.0", "more": "1.0.0" }),
+            ),
+            (
+                "leaf",
+                vec![json!({ "leaf": "1.0.0" }), json!({ "leaf": "^1.0.0" })],
+                json!({ "leaf": "^1.0.0", "more": "1.0.0" }),
+            ),
+        ] {
+            let case = format!("{manager}, {now}");
+            let project = registry.project();
+            let lock = |dependencies: &Value| {
+                project.depend_on(manager, dependencies.clone());
+                project.nub_outside_ci(&["install", "--lockfile-only"]);
+                project.read(lockfile)
+            };
+            let theirs = lock(&now);
+            std::fs::remove_file(project.dir.join(lockfile)).unwrap();
+            for step in older.iter().chain([&now]) {
+                lock(step);
+            }
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(project.load(name), "1.0.0", "{case}");
+
+            project.write(lockfile, &theirs);
+            if name == "lib" {
+                // As if the last install was one of an older version, which leaves it alone.
+                let copy = "node_modules/.store/.nub-state/lockfile";
+                assert_ne!(project.read(copy), theirs, "{case}");
+                project.write(copy, &theirs);
+            }
+            let out = project.nub_outside_ci(&["prune"]);
+            assert_eq!(project.load(name), "1.1.0", "{case}: {out}");
+            assert_eq!(project.read(lockfile), theirs, "{case}");
+        }
+
+        // The last install has left it out.
+        let project = registry.project();
+        let depend = |dependencies: Value, dev: Value| {
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": dependencies, "devDependencies": dev,
+            });
+            project.write("package.json", &manifest.to_string());
+        };
+        let both = json!({ "leaf": "1.0.0", "lib": "1.0.0" });
+        depend(both.clone(), json!({}));
+        project.nub_outside_ci(&["install", "--lockfile-only"]);
+        let theirs = project.read(lockfile);
+        depend(json!({ "leaf": "1.0.0" }), json!({ "lib": "1.0.0" }));
+        project.nub_outside_ci(&["install", "--prod"]);
+        assert!(!project.dir.join("node_modules/lib").exists(), "{manager}");
+        depend(both, json!({}));
+        project.write(lockfile, &theirs);
+        project.nub_outside_ci(&["prune"]);
+        assert_eq!(project.load("lib"), "1.0.0", "{manager}");
+    }
+}
+
+#[test]
+fn prune_installs_first_after_an_edit_of_the_overrides() {
+    let version = "module.exports = require('./package.json').version;";
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            source: version,
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.1.0",
+            source: version,
+            ..Default::default()
+        },
+        Package {
+            spec: "mid@1.0.0",
+            dependencies: &["leaf@^1.0.0"],
+            source: "module.exports = require('leaf');",
+            ..Default::default()
+        },
+    ]);
+    let overrides = json!({ "leaf": "1.0.0" });
+    for (manager, field, value) in [
+        (
+            "pnpm@10.34.10",
+            "pnpm",
+            json!({ "overrides": overrides.clone() }),
+        ),
+        ("npm@11.6.2", "overrides", overrides.clone()),
+        ("bun@1.4.5", "overrides", overrides.clone()),
+        ("nub@0.11.0", "overrides", overrides),
+    ] {
+        let project = registry.project();
+        project.depend_on(manager, json!({ "mid": "1.0.0" }));
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("mid"), "1.1.0", "{manager}");
+        let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        manifest[field] = value;
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["prune"]);
+        assert_eq!(project.load("mid"), "1.0.0", "{manager}");
+    }
+}
+
+/// The same where each project has a lockfile of its own.
+#[test]
+fn prune_installs_first_what_has_changed_in_a_project_with_its_own_lockfile() {
+    let specs = ["lib@1.0.0", "lib@2.0.0", "tool@1.0.0", "tool@2.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    }));
+    let members = [
+        ("web", json!({ "dependencies": { "lib": "1.0.0" } })),
+        ("api", json!({ "dependencies": { "tool": "catalog:" } })),
+    ];
+    let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+    let settings = |tool: &str| {
+        let yaml = "packages: ['packages/*']\nsharedWorkspaceLockfile: false\n";
+        let yaml = format!("{yaml}catalog:\n  tool: {tool}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+    };
+    let changes_nothing = |when: &str| {
+        let out = project.nub_outside_ci(&["prune"]);
+        assert!(out.contains("Nothing to prune"), "{when}: {out}");
+    };
+    settings("1.0.0");
+    project.nub_outside_ci(&["install"]);
+    changes_nothing("after an install");
+
+    settings("2.0.0");
+    project.nub_outside_ci(&["prune"]);
+    assert_eq!(project.member("api").load("tool"), "2.0.0");
+    changes_nothing("after an edit of the catalog");
+
+    let web = project.member("web");
+    let manifest = web.read("package.json");
+    web.write("package.json", &manifest.replace("1.0.0\"}}", "2.0.0\"}}"));
+    project.nub_outside_ci(&["prune", "--filter", "api"]);
+    assert_eq!(web.load("lib"), "1.0.0");
+    project.nub_outside_ci(&["prune"]);
+    assert_eq!(web.load("lib"), "2.0.0");
+    changes_nothing("after an edit of one project and a prune of the other");
+
+    let depend = |range: &str| {
+        let range = format!("{range}\"}}}}");
+        web.write("package.json", &manifest.replace("1.0.0\"}}", &range));
+        project.nub_outside_ci(&["install"]);
+    };
+    depend(">=1.0.0");
+    let theirs = web.read("pnpm-lock.yaml");
+    depend("1.0.0");
+    depend(">=1.0.0");
+    assert_eq!(web.load("lib"), "1.0.0");
+    web.write("pnpm-lock.yaml", &theirs);
+    project.nub_outside_ci(&["prune"]);
+    assert_eq!(web.load("lib"), "2.0.0");
+    changes_nothing("after another lockfile of one project");
+
+    let new = project.member("new");
+    std::fs::create_dir(&new.dir).unwrap();
+    let manifest = r#"{"name":"new","version":"1.0.0","dependencies":{"lib":"1.0.0"}}"#;
+    new.write("package.json", manifest);
+    project.nub_outside_ci(&["prune"]);
+    assert_eq!(new.load("lib"), "1.0.0");
+    changes_nothing("after a new project");
+
+    let later = project.dir.join("later");
+    std::fs::rename(&new.dir, &later).unwrap();
+    std::fs::remove_dir_all(later.join("node_modules")).unwrap();
+    project.nub_outside_ci(&["prune"]);
+    changes_nothing("after a project is gone");
+    std::fs::rename(&later, &new.dir).unwrap();
+    changes_nothing("after it's back with its lockfile");
+}
+
+/// An image often gets its projects in two steps, with the install in between and no network
+/// after it. What the second step brings is in the lockfile, so `prune` installs nothing for it.
+#[test]
+fn prune_installs_nothing_for_projects_that_the_lockfile_has() {
+    let specs = ["dev@1.0.0", "lib@1.0.0", "tool@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    }));
+    let web = json!({
+        "dependencies": { "lib": "1.0.0" }, "devDependencies": { "dev": "1.0.0" },
+    });
+    let api = json!({ "dependencies": { "tool": "1.0.0" } });
+    let members = [("web", web), ("never", api.clone()), ("api", api)];
+    for (manager, lockfile) in [
+        ("pnpm@10.34.10", "pnpm-lock.yaml"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+        ("npm@11.6.2", "package-lock.json"),
+        ("bun@1.4.5", "bun.lock"),
+        ("nub@0.11.0", "nub.lock"),
+    ] {
+        for install in ["ci", "install"] {
+            let project = registry.workspace(manager, &json!({}), &members);
+            project.nub_outside_ci(&["install", "--lockfile-only"]);
+            let locked = project.read(lockfile);
+            let (web, api) = (project.member("web"), project.member("api"));
+            let later = project.dir.join("later");
+            std::fs::rename(&api.dir, &later).unwrap();
+            std::fs::remove_dir_all(project.member("never").dir).unwrap();
+            project.nub_outside_ci(&[install]);
+            assert_eq!(web.load("dev"), "1.0.0", "{manager}, {install}");
+
+            std::fs::rename(&later, &api.dir).unwrap();
+            // An `install` has taken the project out of the lockfile.
+            let is_rewritten = project.read(lockfile) != locked;
+            assert_eq!(is_rewritten, install == "install", "{manager}, {install}");
+            project.write(lockfile, &locked);
+            project.configure("fund=false");
+            let manifest = web.read("package.json");
+            let edited = manifest.replace(
+                r#""name":"web","version":"1.0.0""#,
+                r#""name":"web","version":"1.0.1""#,
+            );
+            assert_ne!(edited, manifest);
+            web.write("package.json", &edited);
+            // `nub ci` keeps the packages in the project.
+            if install == "ci" {
+                for dir in [".cache", ".local"] {
+                    let _ = std::fs::remove_dir_all(project.home.join(dir));
+                }
+            }
+            registry.asked();
+            let out = project.nub_outside_ci(&["prune", "--prod"]);
+            let case = format!("{manager}, {install}: {out}");
+            assert!(!out.contains("Running"), "{case}");
+            assert_eq!(registry.asked(), Vec::<String>::new(), "{case}");
+            assert_eq!(project.read(lockfile), locked, "{case}");
+            assert_eq!(web.load("lib"), "1.0.0", "{case}");
+            assert!(!web.dir.join("node_modules/dev").exists(), "{case}");
+            assert!(!api.dir.join("node_modules/tool").exists(), "{case}");
+        }
+    }
+}
+
+/// The install before a `prune` runs the project's scripts unless told not to. Where it leaves
+/// a build for approval, `prune` still cleans up, and fails as the install does.
+#[test]
+fn prune_runs_the_scripts_of_its_install() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "gone@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "native@1.0.0",
+            builds: true,
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let depend = |dependencies: &[&str]| {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "nub@0.11.0",
+            "dependencies": ranges(dependencies),
+            "scripts": { "postinstall": "node -e \"require('fs').writeFileSync('ran', '')\"" },
+        });
+        project.write("package.json", &manifest.to_string());
+    };
+    let ran = || std::fs::remove_file(project.dir.join("ran")).is_ok();
+    depend(&["gone@1.0.0"]);
+    project.nub_outside_ci(&["install"]);
+    assert!(ran());
+    depend(&[]);
+    project.nub_outside_ci(&["prune", "--ignore-scripts"]);
+    assert!(!ran());
+    depend(&["gone@1.0.0"]);
+    project.nub_outside_ci(&["prune"]);
+    assert!(ran());
+
+    depend(&["native@1.0.0"]);
+    let out = project.command(&["prune"]).env("CI", "false").output();
+    let out = out.expect("spawn nub");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{error}");
+    for expected in ["ERR_NUB_IGNORED_BUILDS", "Pruned 1 entry"] {
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+/// A pnpm project has its catalogs and overrides in a file of the workspace.
+#[test]
+fn prune_installs_first_after_an_edit_of_the_workspace_file() {
+    let specs = ["lib@1.0.0", "lib@2.0.0", "stale@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    }));
+    let project = registry.project();
+    project.depend_on(
+        "pnpm@11.29.1",
+        json!({ "lib": "catalog:", "stale": "catalog:" }),
+    );
+    let file = "pnpm-workspace.yaml";
+    let settings =
+        |lib: &str, more: &str| format!("catalogPrune: true\ncatalog:\n  lib: {lib}\n{more}");
+    project.write(file, &settings("2.0.0", "  stale: 1.0.0\n"));
+    project.nub_outside_ci(&["install", "--lockfile-only"]);
+    project.write(file, &settings("1.0.0", "  stale: 1.0.0\n"));
+    let out = project.nub_outside_ci(&["prune"]);
+    assert!(
+        out.contains("Nothing to prune"),
+        "nothing is installed: {out}"
+    );
+    project.nub_outside_ci(&["install"]);
+
+    project.write(file, &settings("2.0.0", "  stale: 1.0.0\n"));
+    project.nub_outside_ci(&["prune"]);
+    assert_eq!(project.load("lib"), "2.0.0");
+
+    let overridden = settings("2.0.0", "  stale: 1.0.0\noverrides:\n  lib: 1.0.0\n");
+    project.write(file, &overridden);
+    project.nub_outside_ci(&["prune"]);
+    assert_eq!(project.load("lib"), "1.0.0");
+
+    // The last use of an entry goes.
+    project.depend_on("pnpm@11.29.1", json!({ "lib": "catalog:" }));
+    project.nub_outside_ci(&["prune"]);
+    assert_eq!(
+        project.read(file),
+        overridden.replace("  stale: 1.0.0\n", "")
+    );
+    assert!(!project.read("pnpm-lock.yaml").contains("stale"));
+}
+
 /// Yarn reads catalogs from `.yarnrc.yml` and Bun from `workspaces`, so
 /// `nub pm use bun` moves them. `nub pm use nub` has its test in
 /// `pm_two_mode.rs`; this switch asks the registry for Bun. No package manager of a

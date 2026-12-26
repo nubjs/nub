@@ -46,7 +46,8 @@ mod unreviewed_builds;
 mod workspace;
 
 pub(crate) use resolve::{
-    lacks_what_projects_ask, read_replaced_members, warn_replaced_members, with_later_npm_fields,
+    lacks_what_projects_ask, lockfile_lacks_an_edit, read_replaced_members, warn_replaced_members,
+    with_later_npm_fields,
 };
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
@@ -1274,8 +1275,12 @@ async fn run_inner(
     let prog = InstallProgress::try_new();
     let prog_ref = prog.as_ref();
 
+    let stays = || {
+        let is_there = settings::detect_aube_dir_gvs_mode(&aube_dir) == Some(false);
+        (opts.stays_in_project && is_there).then_some(false)
+    };
     let use_global_virtual_store_override =
-        gvs::resolve_global_virtual_store_override(&settings_ctx, &manifests);
+        gvs::resolve_global_virtual_store_override(&settings_ctx, &manifests).or_else(stays);
 
     // Remember which lockfile format the project currently uses so
     // every downstream write site (the `--lockfile-only` short-circuit

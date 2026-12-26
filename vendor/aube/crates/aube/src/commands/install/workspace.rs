@@ -732,6 +732,22 @@ pub(super) fn fold_member_lockfiles(
     (locked.then_some((graph, kind)), mismatch)
 }
 
+/// The lockfile of the workspace at `root`, or those that its projects keep as one. `None` if
+/// there is none that can be read.
+pub(super) fn read_lockfiles(
+    root: &Path,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> Option<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)> {
+    let (_, manifest) = manifests.iter().find(|(importer, _)| importer == ".")?;
+    let parsed = aube_lockfile::parse_lockfile_with_kind(root, manifest);
+    if per_project_lockfile_root(root).is_none() {
+        return parsed.ok();
+    }
+    let kind = first_member_lockfile_kind(root).ok()?;
+    let options = ParseOptions::default();
+    fold_member_lockfiles(parsed.ok(), kind, root, manifests, options).0
+}
+
 fn fold_member_graph(
     projects: &mut ProjectFold,
     importer_path: &str,

@@ -3190,6 +3190,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 force,
                 node_linker,
                 shamefully_hoist,
+                stays_in_project: false,
                 registry,
                 dir,
                 allow_all_builds: false,
