@@ -500,10 +500,14 @@ fn write_lockfile_with(
     } else {
         legacy_present.first()
     };
-    let existing = replaced.and_then(|file| {
-        let content = read_lockfile(file).ok()?;
-        parse_one(file, content, kind, manifest, ParseOptions::default()).ok()
-    });
+    let read = |file: &PathBuf| {
+        let content = read_lockfile(file)?;
+        parse_one(file, content, kind, manifest, ParseOptions::default())
+    };
+    let existing = match replaced.map(read) {
+        Some(Err(error @ Error::OtherProjects(..))) => return Err(error),
+        read => read.and_then(Result::ok),
+    };
     // Every command that writes a lockfile passes here, and most of them built
     // the graph from a fresh resolve, which knows nothing of what only the file
     // records. Without this a runtime pin that nobody touched looks removed, and
@@ -586,7 +590,7 @@ fn write_lockfile_with(
     for lp in &legacy_present {
         let _ = std::fs::remove_file(on_disk(lp));
     }
-    crate::kept::keep_only(&path);
+    crate::place::keep_only(&path);
     Ok(path)
 }
 
@@ -1243,10 +1247,10 @@ pub fn parse_for_import(
 ) -> Result<(LockfileGraph, LockfileKind), Error> {
     reject_bun_binary(project_dir)?;
     for (path, kind) in read_candidates(project_dir, /*include_aube=*/ false) {
-        if !path.exists() {
+        if !on_disk(&path).exists() {
             continue;
         }
-        let kind = refine_yarn_kind(&path, kind);
+        let kind = refine_yarn_kind(&on_disk(&path), kind);
         let content = read_lockfile(&path)?;
         match parse_one(&path, content, kind, manifest, ParseOptions::default()) {
             Err(Error::NotFound(_)) => {}
@@ -1395,7 +1399,7 @@ pub(crate) fn parse_one(
         LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::parse_str(path, &content, manifest),
         LockfileKind::Bun => bun::parse_str(path, content),
     }?;
-    validate_resolution_shapes(path, &graph)?;
+    validate_resolution_shapes(&on_disk(path), &graph)?;
     Ok(graph)
 }
 
@@ -2540,6 +2544,13 @@ pub enum Error {
     #[error("failed to parse lockfile {0}: {1}")]
     #[diagnostic(code(ERR_AUBE_LOCKFILE_PARSE))]
     Parse(std::path::PathBuf, String),
+    /// A write of one project would drop the others.
+    #[error("lockfile {0} already records other projects ({1})")]
+    #[diagnostic(
+        code(ERR_AUBE_LOCKFILE_PARSE),
+        help("give each project a `lockfileDir` of its own, or list them in one workspace")
+    )]
+    OtherProjects(std::path::PathBuf, String),
     #[error("lockfile {0} has registry-style dependency path `{1}` backed by {2} resolution")]
     #[diagnostic(
         code(ERR_AUBE_RESOLUTION_SHAPE_MISMATCH),

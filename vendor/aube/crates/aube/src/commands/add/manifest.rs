@@ -497,7 +497,7 @@ pub(super) async fn update_manifest_for_add(
             .iter()
             .any(|r| needs_version(r) && (r.agreed || r.spec.has_explicit_range))
     {
-        locked_versions(cwd, &client, &opts.setting_overrides)
+        locked_versions(cwd, &client)
     } else {
         BTreeMap::new()
     };
@@ -1118,15 +1118,10 @@ fn agreed_range(projects: &[aube_manifest::PackageJson], name: &str) -> Option<S
 fn locked_versions(
     cwd: &Path,
     client: &aube_registry::client::RegistryClient,
-    setting_overrides: &[(String, String)],
 ) -> BTreeMap<RegistryPackage, Vec<String>> {
     let dir = crate::commands::lockfile_project_dir(cwd);
     let graph = crate::commands::load_manifest_or_default(&dir).and_then(|manifest| {
-        let lockfile_dir =
-            crate::commands::with_settings_ctx_and_cli(&dir, setting_overrides, |ctx| {
-                crate::commands::install::resolve_active_lockfile_dir(&dir, &manifest, ctx)
-            })?;
-        aube_lockfile::parse_lockfile(&lockfile_dir, &manifest).map_err(miette::Report::new)
+        aube_lockfile::parse_lockfile(&dir, &manifest).map_err(miette::Report::new)
     });
     let mut versions = BTreeMap::<RegistryPackage, Vec<String>>::new();
     for locked in graph.iter().flat_map(|graph| graph.packages.values()) {

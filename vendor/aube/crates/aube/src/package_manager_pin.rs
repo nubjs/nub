@@ -266,7 +266,7 @@ fn recorded_shape(wanted: &WantedPnpm, version: &str) -> (&'static [&'static str
 /// the pnpm `<project_dir>/package.json` pins — what
 /// [`sync_pnpm_env_lockfile`] would leave alone. No network, and only the
 /// lockfile's leading document is read, so the warm install path can ask.
-pub fn env_document_is_current(project_dir: &Path, cli_flags: &[(String, String)]) -> bool {
+pub fn env_document_is_current(project_dir: &Path) -> bool {
     let Some(manifest) = read_manifest(project_dir) else {
         return true;
     };
@@ -274,7 +274,8 @@ pub fn env_document_is_current(project_dir: &Path, cli_flags: &[(String, String)
     if !is_older && wanted_pnpm(&manifest).is_none() {
         return true;
     }
-    let path = crate::commands::install::lockfile_dir(project_dir, cli_flags).join(LOCKFILE);
+    let path = project_dir.join(LOCKFILE);
+    let path = aube_lockfile::on_disk(&path);
     let Ok(file) = std::fs::File::open(&path) else {
         return true;
     };
@@ -296,7 +297,7 @@ fn lockfile_without_env(content: &str) -> Option<&str> {
         .map(|_| main)
 }
 
-/// Bring the env document of `<lockfile_dir>/pnpm-lock.yaml` in line with
+/// Bring the env document of the project's `pnpm-lock.yaml` in line with
 /// the pnpm pin in `<project_dir>/package.json`. Rewrites only that
 /// document, leaving the project document's bytes alone, and only when it
 /// does not already pin the wanted pnpm. Returns the pnpm version newly
@@ -307,10 +308,9 @@ fn lockfile_without_env(content: &str) -> Option<&str> {
 /// keeps it after a pin is dropped.
 pub async fn sync_pnpm_env_lockfile(
     project_dir: &Path,
-    lockfile_dir: &Path,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<Option<String>> {
-    record_pnpm_env_lockfile(project_dir, lockfile_dir, None, network_mode).await
+    record_pnpm_env_lockfile(project_dir, None, network_mode).await
 }
 
 /// [`sync_pnpm_env_lockfile`], recording `target` when the pin allows it
@@ -318,7 +318,6 @@ pub async fn sync_pnpm_env_lockfile(
 /// there is none. A `target` the pin does not allow is ignored.
 pub async fn record_pnpm_env_lockfile(
     project_dir: &Path,
-    lockfile_dir: &Path,
     target: Option<&str>,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<Option<String>> {
@@ -326,7 +325,8 @@ pub async fn record_pnpm_env_lockfile(
     if aube_lockfile::kept_lockfile_dir(project_dir).is_some() {
         return Ok(None);
     }
-    let lockfile_path = lockfile_dir.join(LOCKFILE);
+    let lockfile_path = project_dir.join(LOCKFILE);
+    let lockfile_path = aube_lockfile::on_disk(&lockfile_path);
     // With a target and no lockfile, write what pnpm's own first command
     // writes there: the env document alone.
     let Some(content) = read_lockfile(&lockfile_path, target.is_some())? else {
@@ -624,10 +624,9 @@ mod tests {
             std::fs::write(dir.path().join("package.json"), manifest.to_string()).unwrap();
             std::fs::write(&lockfile, content).unwrap();
             let case = format!("{manifest}:\n{content}");
-            let is_current = env_document_is_current(dir.path(), &[]);
+            let is_current = env_document_is_current(dir.path());
             assert_eq!(is_current, content == left, "{case}");
-            let recorded =
-                sync_pnpm_env_lockfile(dir.path(), dir.path(), aube_registry::NetworkMode::Offline);
+            let recorded = sync_pnpm_env_lockfile(dir.path(), aube_registry::NetworkMode::Offline);
             assert_eq!(recorded.await.unwrap(), None, "{case}");
             assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), left, "{case}");
         }
@@ -654,7 +653,6 @@ mod tests {
         }
         let read = read_lockfile(&lockfile, true);
         let result = record_pnpm_env_lockfile(
-            dir.path(),
             dir.path(),
             Some("11.29.0"),
             aube_registry::NetworkMode::Offline,

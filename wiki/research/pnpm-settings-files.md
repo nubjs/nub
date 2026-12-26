@@ -50,6 +50,8 @@ One line in a pnpm user's `~/.npmrc` would do that to each npm project on the ma
 
 So the last three count in every project. The first is in [[vendor/aube/crates/aube-util/src/engine_context.rs#EngineContext]] as one of `pnpm_only_settings`, which the readers of `.npmrc` and of the environment leave out. An install names a line that it leaves out if it's in the project's own `.npmrc`. npm's setting for this is `legacy-peer-deps`, and Nub follows it.
 
+[[lockfile-dir|`lockfileDir`]] is the other one that npm and Bun projects don't have, because both look for the lockfile in the project.
+
 ## Where `nub config set` writes
 
 `nub config set` puts a setting where an install in the same folder reads it, and `nub config delete` takes it back out. Both ask what the install asks of each file: [[vendor/aube/crates/aube-registry/src/config/load.rs#npmrc_setting_counts]] and [[vendor/aube/crates/aube-manifest/src/workspace/config.rs#yaml_setting_counts]].
@@ -141,3 +143,4 @@ Revision history.
 - 2026-12-24 — Added where an approved or denied build is written for each pnpm.
 - 2026-12-24 — Added which of pnpm's peer settings count in npm and Bun projects.
 - 2026-12-24 — Added what `nub config set` names where no file sets a value.
+- 2026-12-24 — Added `lockfileDir` as a setting that npm and Bun projects don't have.

@@ -976,7 +976,8 @@ mod config_set {
     /// setting's first option takes its value, and the others are switches for one value.
     fn for_one_command(meta: &SettingMeta) -> Option<String> {
         if aube_settings::is_pnpm_only(meta.name) {
-            let npm = engine_context().peer_hoisting == aube_util::PeerHoisting::Npm;
+            let npm = meta.name == "autoInstallPeers"
+                && engine_context().peer_hoisting == aube_util::PeerHoisting::Npm;
             return npm.then(|| "set npm's `legacy-peer-deps` instead".to_string());
         }
         let install = switches::replay(Cli::command(), &["install".to_string()], &[]);
@@ -1180,10 +1181,10 @@ mod config_set {
         const KINDS: &[(&str, &[&str])] = &[
             ("", NPMRC),
             ("nub@0.11.8", NPMRC),
-            ("npm@12.2.0", NPMRC_WITHOUT_PEERS),
+            ("npm@12.2.0", NPMRC_OF_NPM_AND_BUN),
             ("yarn@1.22.22", NPMRC),
             ("yarn@4.9.2", NPMRC),
-            ("bun@1.5.0", NPMRC_WITHOUT_PEERS),
+            ("bun@1.5.0", NPMRC_OF_NPM_AND_BUN),
             ("deno@2.5.0", NPMRC),
             ("pnpm@9.15.9", NPMRC),
             ("pnpm@10.4.1", NPMRC),
@@ -1200,7 +1201,7 @@ mod config_set {
             "globalDir",
             "lockfile.includeResolutionSettings",
         ];
-        const NPMRC_WITHOUT_PEERS: &[&str] = &[
+        const NPMRC_OF_NPM_AND_BUN: &[&str] = &[
             "addMissingPeerTypes",
             "autoDedupe",
             "autoInstallPeers",
@@ -1208,6 +1209,7 @@ mod config_set {
             "globalBinDir",
             "globalDir",
             "lockfile.includeResolutionSettings",
+            "lockfileDir",
         ];
         const NPMRC_AND_YAML: &[&str] = &[
             "globalBinDir",

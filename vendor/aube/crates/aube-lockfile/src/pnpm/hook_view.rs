@@ -24,6 +24,7 @@ use aube_manifest::PackageJson;
 use serde_json::{Map, Value};
 
 use super::dep_path::remove_suffix;
+use crate::place::Frame;
 use crate::{Error, LockfileGraph, LockfileSettings};
 
 /// pnpm's own `LOCKFILE_VERSION` for the v9 schema, mirrored here so the
@@ -88,7 +89,11 @@ pub fn lockfile_object_with_keys(
 ///
 /// The file leaves `peersSuffixMaxLength` out at its default. This object
 /// always carries it, as pnpm's does.
-pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSettings) -> Value {
+pub fn empty_lockfile_object(
+    project_dir: &std::path::Path,
+    importer_ids: &[String],
+    settings: &LockfileSettings,
+) -> Value {
     let root = [".".to_string()];
     let importer_ids = if importer_ids.is_empty() {
         &root[..]
@@ -96,9 +101,10 @@ pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSetting
         importer_ids
     };
     let mut importers = Map::new();
+    let frame = Frame::writing(&project_dir.join("pnpm-lock.yaml"));
     for id in importer_ids {
         importers.insert(
-            id.clone(),
+            frame.as_ref().map_or_else(|| id.clone(), |it| it.path(id)),
             Value::Object(Map::from_iter([
                 ("dependencies".to_string(), Value::Object(Map::new())),
                 ("specifiers".to_string(), Value::Object(Map::new())),
@@ -279,6 +285,7 @@ mod tests {
     #[test]
     fn empty_object_has_no_packages_key() {
         let value = empty_lockfile_object(
+            std::path::Path::new("/app"),
             &[".".to_string()],
             &LockfileSettings {
                 auto_install_peers: true,

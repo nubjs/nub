@@ -2,7 +2,7 @@ use crate::commands::inject::is_current;
 use crate::commands::install::DepSelection;
 use crate::commands::pack;
 use aube_registry::RegistryPackage;
-use aube_util::NamedRegistries;
+use aube_util::{LockfilePlace, NamedRegistries};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,13 +58,25 @@ fn state_dir(project_dir: &Path) -> PathBuf {
     resolve_paths(project_dir).1
 }
 
-/// Where the lockfile of a project that has `lockfile=false` is kept, and `None` for one
-/// that has its own. An embedder hands it to the lockfile's readers and writers as
-/// [`EngineContext::kept_lockfile_dir`](aube_util::EngineContext::kept_lockfile_dir).
-pub fn kept_lockfile_dir(project_dir: &Path) -> Option<PathBuf> {
+/// Where the lockfile of the project is, if not in its folder. An embedder hands it to the
+/// lockfile's readers and writers as
+/// [`EngineContext::lockfile_place`](aube_util::EngineContext::lockfile_place).
+pub fn lockfile_place(project_dir: &Path) -> Option<LockfilePlace> {
     crate::commands::with_settings_ctx(project_dir, |ctx| {
-        let kept = !aube_settings::resolved::lockfile(ctx);
-        kept.then(|| kept_lockfile_dir_with(project_dir, ctx))
+        if !aube_settings::resolved::lockfile(ctx) {
+            return Some(LockfilePlace::Kept(kept_lockfile_dir_with(
+                project_dir,
+                ctx,
+            )));
+        }
+        let project_dir = std::path::absolute(project_dir).ok()?;
+        let dir = crate::commands::install::configured_lockfile_dir(&project_dir, ctx)?;
+        // The one there is the workspace's, and no member has one.
+        let root = crate::dirs::find_workspace_root(&project_dir);
+        let is_root = root.is_none_or(|root| root == project_dir);
+        let members = aube_workspace::find_workspace_packages(&project_dir);
+        let alone = members.is_ok_and(|members| members.is_empty());
+        (is_root && dir != project_dir).then_some(LockfilePlace::Moved { dir, alone })
     })
 }
 
@@ -87,7 +99,12 @@ pub(crate) fn restore_kept_lockfile(
     }
     let name = aube_lockfile::lockfile_name(project_dir, kind);
     let kept = kept_lockfile_dir_with(project_dir, ctx).join(&name);
-    match std::fs::copy(kept, project_dir.join(&name)) {
+    let own = project_dir.join(&name);
+    // The paths in the kept one start at the project.
+    if aube_lockfile::on_disk(&own) != own {
+        return Ok(());
+    }
+    match std::fs::copy(kept, own) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
         _ => Ok(()),
     }
@@ -1348,7 +1365,7 @@ fn collect_member_lockfile_state(
     let mut hashes = BTreeMap::new();
     let mut metas = BTreeMap::new();
     let shared = crate::commands::with_settings_ctx(project_dir, |ctx| {
-        aube_settings::resolved::shared_workspace_lockfile(ctx)
+        crate::commands::install::shares_lockfile(ctx)
     });
     if shared {
         return (hashes, metas);
@@ -3404,7 +3421,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // up-to-date check. A named pnpmfile that is missing hashes apart from
     // every real one, so the warm path misses and the install reports it.
     hasher.update(b"pnpmfile=");
-    match crate::pnpmfile::Pnpmfiles::resolve(project_dir, None, None, None) {
+    match crate::pnpmfile::PnpmfileFlags::default().resolve(project_dir, cli_flags) {
         Ok(pnpmfiles) => {
             for path in pnpmfiles.ordered() {
                 hasher.update(hashed_path(&path).as_os_str().as_encoded_bytes());
@@ -5234,7 +5251,7 @@ mod tests {
         // freshness verdict — otherwise the hook silently never re-applies
         // and the lockfile + node_modules go stale on the warm path.
         //
-        // `hash_settings` reaches the cwd-default arm of `Pnpmfiles::resolve`, so
+        // `hash_settings` reaches the default arm of `PnpmfileFlags::resolve`, so
         // this shares the process-global gate seam with pnpmfile's own tests
         // even though it lives in another module of the same test binary.
         let _lock = crate::pnpmfile::default_gate_lock();

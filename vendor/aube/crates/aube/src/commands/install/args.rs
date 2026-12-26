@@ -53,13 +53,6 @@ pub struct InstallArgs {
     /// Skip all lifecycle scripts, the project's own and its dependencies'.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
-    /// Read and write the lockfile in the given directory.
-    ///
-    /// Instead of placing the lockfile alongside `package.json`, the
-    /// project becomes an importer keyed by its relative path from the
-    /// lockfile directory. Mirrors pnpm's `--lockfile-dir`.
-    #[usage(long, value_name = "PATH")]
-    pub lockfile_dir: Option<String>,
     /// Resolve dependencies and write the lockfile, but don't link
     /// `node_modules`.
     ///
@@ -196,9 +189,6 @@ impl InstallArgs {
         }
         if let Some(linker) = self.node_linker.as_deref() {
             out.push(("node-linker".to_string(), linker.to_string()));
-        }
-        if let Some(d) = self.lockfile_dir.as_deref() {
-            out.push(("lockfile-dir".to_string(), d.to_string()));
         }
         if let Some(method) = self.package_import_method.as_deref() {
             out.push(("package-import-method".to_string(), method.to_string()));
@@ -592,6 +582,19 @@ impl InstallOptions {
     pub fn set_ignore_scripts(&mut self, flag: Option<bool>) {
         self.cli_flags
             .extend(crate::commands::ignore_scripts_flag(flag));
+    }
+
+    /// The pnpmfiles this install runs in `cwd`.
+    pub(super) fn pnpmfiles(
+        &self,
+        cwd: &std::path::Path,
+    ) -> miette::Result<crate::pnpmfile::Pnpmfiles> {
+        let flags = crate::pnpmfile::PnpmfileFlags {
+            ignore: self.ignore_pnpmfile,
+            local: self.pnpmfile.clone(),
+            global: self.global_pnpmfile.clone(),
+        };
+        flags.resolve(cwd, &self.cli_flags)
     }
 
     /// Construct with the given frozen mode and all other flags at their

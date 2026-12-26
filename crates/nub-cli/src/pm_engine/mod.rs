@@ -95,8 +95,8 @@ use aube_util::home::NpmrcHome;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{
-    AddConvention, Allow, AllowedSources, CheckoutSettings, NamelessMembers, PeerHoisting,
-    TagStandIn, WorkspaceMembership,
+    AddConvention, Allow, AllowedSources, CheckoutSettings, LockfilePlace, NamelessMembers,
+    PeerHoisting, TagStandIn, WorkspaceMembership,
 };
 
 /// Serializes tests that touch the process-global engine state — the
@@ -643,12 +643,22 @@ pub(crate) fn run_node_gyp_bootstrap(args: &[String]) -> Result<i32> {
     }
 }
 
+/// Where `lockfileDir` moves the lockfile of the project at `dir`. An engine session sets
+/// [`EngineContext::lockfile_place`](aube_util::EngineContext), and this is for the commands
+/// that have none.
+fn moved_lockfile(dir: &Path) -> Option<LockfilePlace> {
+    aube::lockfile_place(dir).filter(|place| matches!(place, LockfilePlace::Moved { .. }))
+}
+
 /// The env document of the `pnpm-lock.yaml` of the project at `dir`, which records the
 /// pinned pnpm. Only this leading document is read.
 fn pnpm_env_lockfile(dir: &Path) -> Option<aube_lockfile::pnpm::EnvLockfile> {
-    // `lockfileDir` can keep the lockfile elsewhere.
+    // `lockfileDir` can keep the lockfile elsewhere, and no session has said so yet.
     ensure_engine_config_policy();
-    let dir = aube::commands::install::lockfile_dir(dir, &[]);
+    let dir = match moved_lockfile(dir) {
+        Some(LockfilePlace::Moved { dir, .. }) => dir,
+        _ => dir.to_path_buf(),
+    };
     let file = std::fs::File::open(dir.join("pnpm-lock.yaml")).ok()?;
     let env = aube_lockfile::pnpm::read_env_document(file).ok()??;
     aube_lockfile::pnpm::EnvLockfile::parse(&env)
@@ -688,12 +698,10 @@ pub(crate) fn record_pnpm_package_manager_pin(
     target: Option<&str>,
 ) -> Result<Option<String>> {
     let session = engine_session_quiet(Some(root))?;
-    let lockfile_dir = aube::commands::install::lockfile_dir(root, &[]);
     session
         .runtime
         .block_on(aube::package_manager_pin::record_pnpm_env_lockfile(
             root,
-            &lockfile_dir,
             target,
             aube_registry::NetworkMode::Online,
         ))
@@ -1139,7 +1147,7 @@ fn engine_session_inner(
     aube_util::update_engine_context(move |c| {
         c.project_config_settings = scoped;
         // Not before the settings above, which decide it.
-        c.kept_lockfile_dir = Some(aube::kept_lockfile_dir);
+        c.lockfile_place = Some(aube::lockfile_place);
     });
     // `runtimeOnFail`, new in pnpm 11, is read here and not as a setting: Nub doesn't
     // act on it, but it decides which runtimes pnpm's lockfile holds. Nub itself
@@ -2897,7 +2905,7 @@ fn resolve_identity_walk_up(
     let mut yarn_config_root = None;
     for _ in 0..16 {
         let level = if speaks_for_project(&dir, cwd) {
-            aube_lockfile::resolve_project_lockfile_kind(&dir)
+            resolve_level(&dir)
         } else {
             Ok(ResolvedLockfileKind::Fresh)
         };
@@ -2947,6 +2955,23 @@ fn resolve_identity_walk_up(
         dir,
         fresh: true,
     }))
+}
+
+/// The package manager that the project in `dir` belongs to. If `lockfileDir` keeps the
+/// lockfile that it declares elsewhere, another one in the project isn't in its place.
+fn resolve_level(
+    dir: &Path,
+) -> std::result::Result<aube_lockfile::ResolvedLockfileKind, aube_lockfile::Error> {
+    use aube_lockfile::{Error, ResolvedLockfileKind};
+    let resolved = aube_lockfile::resolve_project_lockfile_kind(dir);
+    if let Err(Error::DeclarationMismatch { expected, .. }) = &resolved
+        && *expected == LockfileKind::Pnpm.filename()
+        && let Some(LockfilePlace::Moved { dir, .. }) = moved_lockfile(dir)
+        && dir.join(expected).is_file()
+    {
+        return Ok(ResolvedLockfileKind::DeclaredFresh(LockfileKind::Pnpm));
+    }
+    resolved
 }
 
 /// Whether `dir`, reached walking up from `cwd`, can speak for a project's
@@ -3307,12 +3332,13 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         _ => None,
     };
     // Both install the peers that are missing and refuse a lockfile without them. pnpm's
-    // other peer settings are read: the lockfiles they lead to are accepted.
+    // other peer settings are read: the lockfiles they lead to are accepted. And both look
+    // for their lockfile in the project.
     let pnpm_only_settings: &[&str] = match &surface {
         ConfigSurface::NonPnpmCompat {
             role: "npm" | "bun",
             ..
-        } => &["autoInstallPeers"],
+        } => &["autoInstallPeers", "lockfileDir"],
         _ => &[],
     };
     aube_util::update_engine_context(|c| {
@@ -3339,6 +3365,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.patches_record_path = !pnpm_v11_incumbent;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
+        c.lockfile_dir_moves_named_pnpmfiles = !pnpm_12_or_newer;
         c.list_covers_workspace = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.

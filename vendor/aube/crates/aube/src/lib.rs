@@ -35,7 +35,7 @@ mod tool_shims;
 mod update_check;
 mod version;
 
-pub use state::{kept_lockfile_dir, unfinished_change_since};
+pub use state::{lockfile_place, unfinished_change_since};
 
 use crate::diagnostic::IntoDiagnostic;
 use argv::{extract_config_overrides, lift_per_subcommand_flags, rewrite_multicall_argv};

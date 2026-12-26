@@ -46,7 +46,7 @@ pub use identity::{
 // counterpart to `Embedder`).
 pub use engine_context::{
     AddConvention, Allow, AllowedSources, BundledPackageExtensions, CandidatePeers,
-    CheckoutSettings, CliSupportedArchitectures, EngineContext, ExtensionDialect,
+    CheckoutSettings, CliSupportedArchitectures, EngineContext, ExtensionDialect, LockfilePlace,
     ManifestExtensions, NamelessMembers, OverridesHome, PNPM_MANIFEST_SETTINGS, PeerHoisting,
     PendingNode, PnpmRelease, PnpmYamlWriter, RootPathPeers, ScriptShell, TagStandIn,
     WorkspaceMembership, WorkspaceNpmrc, engine_context, pnpm_yaml_since, set_engine_context,

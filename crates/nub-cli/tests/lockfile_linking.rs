@@ -19166,6 +19166,311 @@ fn every_command_that_rewrites_the_lockfile_runs_the_pnpmfiles_hooks() {
     project.nub(&["install", "--frozen-lockfile"]);
 }
 
+/// pnpm keeps the pnpmfile with the lockfile, so `lockfileDir` moves the default one, and
+/// until pnpm 12 one that the project names. The check of an unchanged tree watches the
+/// file that runs.
+#[test]
+fn lockfile_dir_moves_the_pnpmfile() {
+    let hooked = ["hooked@1.0.0", "hooked@2.0.0", "hooked@3.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    });
+    let registry = Registry::start(&hooked);
+    let hook = |version: &str| {
+        format!(
+            "module.exports = {{ hooks: {{ readPackage(pkg) {{
+              if (pkg.name === 'app') pkg.dependencies = {{ hooked: '{version}' }}
+              return pkg
+            }} }} }}\n"
+        )
+    };
+    let flags = ["--pnpmfile", "hooks.cjs", "--global-pnpmfile", "global.cjs"];
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        for (file, setting) in [
+            (".pnpmfile.cjs", ""),
+            ("hooks.cjs", "pnpmfile: ./hooks.cjs\n"),
+        ] {
+            let project = registry.project();
+            project.depend(manager, &[]);
+            project.write(
+                "pnpm-workspace.yaml",
+                &format!("lockfileDir: ./locks\n{setting}"),
+            );
+            let moved = format!("locks/{file}");
+            project.write(file, &hook("1.0.0"));
+            project.write(&moved, &hook("2.0.0"));
+            let (runs, version, unused) = match setting.is_empty() || manager < "pnpm@12" {
+                true => (&*moved, "2.0.0", file),
+                false => (file, "1.0.0", &*moved),
+            };
+            let locks = |version: &str| {
+                let lockfile = project.read("locks/pnpm-lock.yaml");
+                let key = format!("hooked@{version}:");
+                assert!(lockfile.contains(&key), "{manager}, {file}:\n{lockfile}");
+            };
+            project.nub_outside_ci(&["install"]);
+            locks(version);
+            project.write(unused, "throw new Error('this one is not looked for')\n");
+            let again = project.nub_outside_ci(&["install"]);
+            let up_to_date = again.contains("Already up to date");
+            assert!(up_to_date, "{manager}, {file}:\n{again}");
+            project.write(runs, &hook("3.0.0"));
+            project.nub_outside_ci(&["install"]);
+            locks("3.0.0");
+        }
+
+        let project = registry.project();
+        project.depend(manager, &[]);
+        project.write("pnpm-workspace.yaml", "lockfileDir: ./locks\n");
+        let runs = if manager < "pnpm@12" { "locks/" } else { "" };
+        project.write(&format!("{runs}hooks.cjs"), &hook("1.0.0"));
+        project.write(
+            &format!("{runs}global.cjs"),
+            "module.exports = { hooks: { preResolution(context) {
+              require('fs').writeFileSync('lockfile-dir', context.lockfileDir)
+            } } }\n",
+        );
+        project.nub_outside_ci(&[&["install"][..], &flags].concat());
+        assert!(
+            project
+                .read("locks/pnpm-lock.yaml")
+                .contains("hooked@1.0.0"),
+            "{manager}"
+        );
+        let told = PathBuf::from(project.read("lockfile-dir"));
+        assert_eq!(told.file_name().unwrap(), "locks", "{manager}: {told:?}");
+    }
+}
+
+/// Every path in a lockfile that `lockfileDir` moved starts at that folder, as pnpm has it,
+/// and each command reads and writes that one file.
+#[test]
+fn lockfile_dir_moves_the_lockfile_of_every_command() {
+    let specs = [
+        "dep@1.0.0",
+        "dep@1.1.0",
+        "other@1.0.0",
+        "packed@1.0.0",
+        "pnpm@12.30.1",
+    ];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let packed = registry.root.join("src/packed@1.0.0/package.tgz");
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        for is_beside in [false, true] {
+            let own = json!({ "dependencies": { "dep": "^1.0.0", "folder": "file:./folder",
+                "linked": "link:./linked", "needs": "file:./needs", "packed": "file:./packed.tgz" } });
+            let a = json!({ "dependencies": { "b": "workspace:*", "own": "file:./own" } });
+            let app = registry.workspace(manager, &own, &[("a", a), ("b", json!({}))]);
+            for (folder, fields) in [
+                (
+                    "folder",
+                    json!({ "dependencies": { "inner": "file:./inner" } }),
+                ),
+                ("folder/inner", json!({})),
+                ("linked", json!({})),
+                ("needs", json!({ "peerDependencies": { "folder": "*" } })),
+                ("packages/a/own", json!({})),
+            ] {
+                let mut manifest = fields;
+                manifest["name"] = folder.rsplit('/').next().into();
+                manifest["version"] = "1.0.0".into();
+                app.write(&format!("{folder}/package.json"), &manifest.to_string());
+            }
+            std::fs::copy(&packed, app.dir.join("packed.tgz")).unwrap();
+            app.write(
+                "patches/dep.patch",
+                "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+patched\n",
+            );
+            let name = app.dir.file_name().unwrap().to_str().unwrap();
+            let (dir, at) = match is_beside {
+                true => (format!("../locks-of-{name}"), format!("../{name}")),
+                false => ("locks".to_string(), "..".to_string()),
+            };
+            let yaml = app.read("pnpm-workspace.yaml")
+                + &format!("lockfileDir: {dir}\npatchedDependencies:\n  dep: patches/dep.patch\n");
+            app.write("pnpm-workspace.yaml", &yaml);
+
+            app.nub_outside_ci(&["install"]);
+            let file = format!("{dir}/pnpm-lock.yaml");
+            let lockfile = app.read(&file);
+            let mut expected = vec![
+                format!("\n  {at}:\n    dependencies:\n"),
+                format!("\n  {at}/packages/a:\n    dependencies:\n"),
+                format!("specifier: file:./folder\n        version: file:{at}/folder\n"),
+                format!("version: file:{at}/needs(folder@file:{at}/folder)\n"),
+                format!("version: file:{at}/packages/a/own\n"),
+                format!("\n  folder@file:{at}/folder:\n    resolution: {{directory: {at}/folder,"),
+                format!("tarball: file:{at}/packed.tgz}}"),
+                format!("inner: file:{at}/folder/inner\n"),
+                // An importer's link starts at the importer.
+                "version: link:linked\n".to_string(),
+                "version: link:../b\n".to_string(),
+            ];
+            if manager.starts_with("pnpm@10") {
+                expected.push(format!("path: {at}/patches/dep.patch\n"));
+            }
+            for expected in expected {
+                let holds = lockfile.contains(&expected);
+                assert!(holds, "{manager}: no {expected:?} in\n{lockfile}");
+            }
+
+            for project in [&app, &app.member("a")] {
+                let again = project.nub_outside_ci(&["install"]);
+                assert!(again.contains("Already up to date"), "{manager}:\n{again}");
+            }
+            std::fs::remove_dir_all(app.dir.join("node_modules")).unwrap();
+            app.nub(&["install", "--frozen-lockfile"]);
+            assert!(app.dir.join("node_modules/dep/patched.txt").exists());
+            assert_eq!(app.read(&file), lockfile, "{manager}, {dir}");
+            assert!(app.nub(&["why", "inner"]).contains("folder"));
+
+            for (args, has_other) in [
+                (&["update"][..], false),
+                (&["dedupe"], false),
+                (&["add", "-w", "other@1.0.0"], true),
+                (&["update", "dep"], true),
+                (&["remove", "-w", "other"], false),
+            ] {
+                app.nub_outside_ci(args);
+                let lockfile = app.read(&file);
+                let other = lockfile.contains("other@1.0.0:");
+                assert_eq!(other, has_other, "{manager}, {args:?}:\n{lockfile}");
+                let member = format!("\n  {at}/packages/a:\n");
+                assert!(lockfile.contains(&member), "{args:?}:\n{lockfile}");
+                assert!(!app.dir.join("pnpm-lock.yaml").exists(), "{args:?}");
+            }
+        }
+    }
+}
+
+/// Two projects that `lockfileDir` points at one lockfile aren't a workspace, and a command
+/// in one of them would drop the other's entries.
+#[test]
+fn a_lockfile_that_lockfile_dir_shares_keeps_its_first_project() {
+    let registry = Registry::start(&["dep@1.0.0", "other@1.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    for first in ["first", "."] {
+        let folder = registry.project();
+        let [first, second] = [first, "second"].map(|name| {
+            let project = Project {
+                dir: folder.dir.join(name),
+                home: folder.home.clone(),
+            };
+            project.depend("pnpm@11.29.1", &["dep"]);
+            project.write(".npmrc", &folder.read(".npmrc"));
+            project
+        });
+        if first.dir != folder.dir.join(".") {
+            first.write("pnpm-workspace.yaml", "lockfileDir: ..\n");
+        }
+        first.nub_outside_ci(&["install"]);
+        let lockfile = folder.read("pnpm-lock.yaml");
+        second.write("pnpm-workspace.yaml", "lockfileDir: ..\n");
+        for args in [
+            &["install"][..],
+            &["install", "--no-frozen-lockfile"],
+            &["install", "--lockfile-only"],
+            &["add", "other"],
+            &["remove", "dep"],
+            &["update"],
+            &["dedupe"],
+        ] {
+            let out = second.command(args).env("CI", "false").output().unwrap();
+            let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
+            assert!(!out.status.success(), "{args:?}:\n{stderr}");
+            assert!(stderr.contains("other projects"), "{args:?}:\n{stderr}");
+            assert_eq!(folder.read("pnpm-lock.yaml"), lockfile, "{args:?}");
+        }
+    }
+}
+
+/// `nub import` runs before the project has a lockfile of pnpm's.
+#[test]
+fn import_writes_the_lockfile_that_lockfile_dir_moves() {
+    let registry = two_releases_of_each();
+    let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1", nub] {
+        let (project, _) = registry.locked_behind("package-lock.json", "npm@11.0.0", &["direct"]);
+        project.depend(manager, &["direct"]);
+        match manager == nub {
+            true => project.configure("lockfile-dir=./locks"),
+            false => project.write("pnpm-workspace.yaml", "lockfileDir: ./locks\n"),
+        }
+        for args in [&["import"][..], &["import", "--force"]] {
+            project.nub(args);
+            assert_eq!(project.lockfiles(), ["package-lock.json"], "{manager}");
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.installed("direct"), "1.0.0", "{manager}");
+    }
+}
+
+/// npm and Bun have no such setting and look for the lockfile in the project.
+#[test]
+fn lockfile_dir_moves_nothing_that_npm_or_bun_reads() {
+    let registry = Registry::start(&[Package {
+        spec: "dep@1.0.0",
+        ..Default::default()
+    }]);
+    for (manager, file) in [
+        ("npm@11.6.0", "package-lock.json"),
+        ("bun@1.3.0", "bun.lock"),
+        (concat!("nub@", env!("CARGO_PKG_VERSION")), "locks/nub.lock"),
+    ] {
+        let project = registry.project();
+        project.depend(manager, &["dep"]);
+        project.write(
+            ".npmrc",
+            &(project.read(".npmrc") + "lockfile-dir=./locks\n"),
+        );
+        project.nub_outside_ci(&["install"]);
+        let lockfile = project.read(file);
+        project.nub_outside_ci(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.read(file), lockfile, "{manager}");
+        let moved = project.dir.join("locks").exists();
+        assert_eq!(moved, manager.starts_with("nub"), "{manager}");
+    }
+}
+
+/// A command in a project of a workspace runs the workspace's pnpmfile, also one that a
+/// flag names.
+#[test]
+fn a_command_in_a_member_takes_a_pnpmfile_from_the_workspaces_folder() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "dep@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "hooked@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let depends = json!({ "dependencies": { "dep": "^1.0.0" } });
+    for args in [&["install"][..], &["update"], &["update", "dep"]] {
+        let project = registry.workspace("pnpm@11.29.1", &json!({}), &[("a", depends.clone())]);
+        project.write(
+            "hooks.cjs",
+            "module.exports = { hooks: { readPackage(pkg) {
+              if (pkg.name === 'dep') pkg.dependencies = { hooked: '1.0.0' }
+              return pkg
+            } } }\n",
+        );
+        let member = Project {
+            dir: project.dir.join("packages/a"),
+            home: project.home.clone(),
+        };
+        member.nub_outside_ci(&[args, &["--pnpmfile", "hooks.cjs"]].concat());
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(lockfile.contains("hooked@1.0.0:"), "{args:?}:\n{lockfile}");
+    }
+}
+
 /// `pnpm-workspace.yaml` sits at the workspace root alone, and what it says
 /// holds for a command in a member too.
 #[test]

@@ -18,7 +18,7 @@
 use crate::io::parse_one;
 use crate::{
     DirectDep, Error, LockfileGraph, LockfileKind, ParseOptions, detect_existing_lockfile_kind,
-    lockfile_to_read, pnpm, read_lockfile,
+    lockfile_to_read, on_disk, pnpm, read_lockfile,
 };
 use aube_util::named_registry::plain_version;
 use std::collections::BTreeMap;
@@ -57,7 +57,7 @@ pub fn merge_branch_lockfiles(
     }
 
     let base_path = project_dir.join(format!("{stem}.{ext}"));
-    let mut merged = if base_path.exists() {
+    let mut merged = if on_disk(&base_path).exists() {
         or_empty(pnpm::parse(&base_path))?
     } else {
         LockfileGraph::default()
@@ -83,7 +83,7 @@ pub fn merge_branch_lockfiles(
     pnpm::write(&base_path, &merged, manifest)?;
 
     for path in &report.merged_files {
-        if let Err(err) = std::fs::remove_file(path) {
+        if let Err(err) = std::fs::remove_file(on_disk(path)) {
             // Non-fatal: the merged graph is already written. Surface
             // a warning so the user can clean up manually if needed.
             tracing::warn!(
@@ -182,9 +182,10 @@ fn merge_target(project_dir: &Path) -> (&'static str, &'static str) {
     }
 }
 
-/// The branch lockfiles `<stem>.<branch>.<extension>` in `project_dir`, sorted.
+/// The branch lockfiles `<stem>.<branch>.<extension>` of `project_dir`, sorted.
 fn discover_branch_lockfiles(project_dir: &Path, (stem, ext): (&str, &str)) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(project_dir) else {
+    let base = project_dir.join(format!("{stem}.{ext}"));
+    let Some(Ok(entries)) = on_disk(&base).parent().map(std::fs::read_dir) else {
         return Vec::new();
     };
     let is_branch_file = |name: &str| {
@@ -195,7 +196,7 @@ fn discover_branch_lockfiles(project_dir: &Path, (stem, ext): (&str, &str)) -> V
     let mut out: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_name().to_str().is_some_and(is_branch_file))
-        .map(|entry| entry.path())
+        .map(|entry| project_dir.join(entry.file_name()))
         .collect();
     out.sort();
     out

@@ -7,13 +7,13 @@ mod edit;
 mod extensions;
 pub mod graph_hash;
 mod io;
-mod kept;
 mod kept_links;
 pub mod merge;
 pub mod npm;
 mod override_blocks;
 mod override_match;
 pub mod patch_groups;
+mod place;
 pub mod pnpm;
 mod project_links;
 mod projects;
@@ -40,11 +40,11 @@ pub use io::{
     write_lockfile, write_lockfile_as, write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
-pub use kept::{kept_lockfile_dir, on_disk};
 pub use merge::{MergeReport, merge_branch_lockfiles, merge_conflicted_lockfile};
 pub use override_blocks::{
     Projects, linked_directories, project_blocks, project_ident, without_peers,
 };
+pub use place::{kept_lockfile_dir, on_disk};
 pub use project_links::{LinkChecks, ProjectChecks};
 pub use projects::{ProjectFold, locked_key};
 pub use recorded_projects::{EditedLockfile, project_label};

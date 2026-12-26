@@ -155,6 +155,16 @@ pub enum CheckoutSettings {
     SetAndRegistry,
 }
 
+/// Where the lockfile of a project is that doesn't have it in its own folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockfilePlace {
+    /// In this folder of `node_modules`, as the project has `lockfile=false`.
+    Kept(PathBuf),
+    /// In the folder that `lockfileDir` names, where the paths in it start. A project that is
+    /// `alone` has no workspace.
+    Moved { dir: PathBuf, alone: bool },
+}
+
 /// What becomes of a workspace member whose `package.json` has no name, or an empty one
 /// (measured on npm 11 and 12, pnpm 10 to 12, and Bun 1.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -401,10 +411,10 @@ pub struct EngineContext {
     /// What becomes of a workspace member without a name.
     pub nameless_members: NamelessMembers,
 
-    /// The folder that keeps the lockfile of a project that turned its own off, and
-    /// `None` for a project that has it on. `None` as a whole (default): without a
-    /// lockfile an install records no versions, and the next one picks them again.
-    pub kept_lockfile_dir: Option<fn(&Path) -> Option<PathBuf>>,
+    /// Where the lockfile of a project is that doesn't have it in its own folder. `None`
+    /// as a whole (default): every project does, and one without a lockfile records no
+    /// versions, so the next install picks them again.
+    pub lockfile_place: Option<fn(&Path) -> Option<LockfilePlace>>,
 
     /// Whether an install checks the versions its lockfile holds against a
     /// `minimumReleaseAge` that the project or the user set, as pnpm 11 and 12
@@ -508,7 +518,7 @@ pub struct EngineContext {
     pub npmrc_settings_allowlist: bool,
 
     /// pnpm's settings that no file and no variable sets in this project, by name: its
-    /// package manager has no such setting and refuses the lockfile that comes out.
+    /// package manager has no such setting and can't use the lockfile that comes out.
     pub pnpm_only_settings: &'static [&'static str],
 
     /// Whether a trusted `.npmrc` expands `${VAR}` as pnpm 11 does: an unset
@@ -574,6 +584,11 @@ pub struct EngineContext {
     /// global, and leaves it out; an embedder mirroring a pnpm 9 or 10
     /// incumbent sets it `false`.
     pub global_pnpmfile_duplicate_hashed: bool,
+
+    /// Whether `lockfileDir` moves the pnpmfiles a project names, as it always moves
+    /// the default one. pnpm 12 looks for those in the project's folder; an embedder
+    /// mirroring it sets it `false`.
+    pub lockfile_dir_moves_named_pnpmfiles: bool,
 
     /// Whether `list` at the root of a workspace covers every project, as in pnpm 11
     /// and later. pnpm 10 lists the root alone; an embedder mirroring a pnpm 9 or 10
@@ -1037,7 +1052,7 @@ impl Default for EngineContext {
             plain_ranges: PlainRanges::Members,
             member_pick: MemberPick::Member,
             nameless_members: NamelessMembers::Kept,
-            kept_lockfile_dir: None,
+            lockfile_place: None,
             checks_locked_versions: false,
             ci_freezes_preferred_lockfile: false,
             vendor_variables_mean_ci: false,
@@ -1060,6 +1075,7 @@ impl Default for EngineContext {
             ignored_pnpmfile_keeps_checksum: true,
             patches_record_path: true,
             global_pnpmfile_duplicate_hashed: true,
+            lockfile_dir_moves_named_pnpmfiles: true,
             list_covers_workspace: true,
             frozen_accepts_local_drift: false,
             bun_compares_folders: true,
