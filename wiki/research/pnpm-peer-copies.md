@@ -204,6 +204,8 @@ A lockfile that npm, Bun or Yarn wrote says where its packages go, so none of pn
 
 Bun before 1.4 kept an optional peer when the dependency that brought it went away, for as long as a package could use it. Bun 1.4 and 1.5 drop it at that moment, but keep such an entry where a lockfile already has one. Of 944 `bun.lock` files in public repositories, 75 do, `jiti` and `rollup` most often. Without an edge an install leaves such a package out, and the next write drops its entry. The same goes for a project's own optional peer: Bun 1.3 and 1.5 install one the lockfile holds, and keep it through an `add`, at the locked version whatever range the project has for it. One that only `peerDependenciesMeta` names counts too, and one that doesn't run on the machine is left out. So its entry counts as an optional dependency of the project that declares the peer. Of the others only pnpm installs a project's optional peer, and only one with a range, so a conversion to any other lockfile leaves it out.
 
+Such a peer can come from a folder, an archive, a repository, or a URL as well. In Bun 1.3.14 the root's stays through an `add`, while a member's goes once the member's own dependencies change. Bun 1.5.0 kept an archive in both. No manifest names that archive any more, and the two read its path from different places: Bun 1.3.14 from the folder of the member that has the peer, and Bun 1.5.0 from the root. Nub's reader looks in the root and then in the member's folder, and a resolve leaves a member's archive out, because no spelling suits both.
+
 The tools disagree most when the root has a version out of range. With `react` 17 in the root and a member whose package peers on `react` 18, where the graph also holds 18, that package loads:
 
 | Package manager | A required peer | An optional peer |
@@ -278,5 +280,6 @@ Revision history.
 - 2026-12-23 — Added how a copy of an injected project is resolved, and when it becomes a link.
 - 2026-12-23 — Added that a package doesn't provide the database's peers to a package that it has as a peer itself.
 - 2026-12-23 — Added a provider that is a project of the workspace, and a package that is reached another way than in the lockfile.
+- 2026-12-23 — Added where a peer that only a `bun.lock` leads to can come from, and where Bun looks for an archive.
 - 2026-12-23 — Added which of its own peers a project gets from each package manager, and that a conversion adds them.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.

@@ -1,5 +1,6 @@
+use crate::local_source::importer_specifier;
 use crate::{ResolveTask, Unlocked};
-use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph, SectionPrecedence};
+use aube_lockfile::{DepType, DirectDep, LocalSource, LockfileGraph, SectionPrecedence};
 use aube_manifest::PackageJson;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -117,8 +118,19 @@ pub(super) fn kept_optional_peers(
                 continue;
             }
             let package = locked.packages.get(&row.dep_path);
-            let package = package.filter(|it| it.local_source.is_none() && !moves(&row.name));
-            let asked = package.map_or_else(|| range.to_string(), LockedPackage::exact_range);
+            let asked = match package.filter(|_| !moves(&row.name)) {
+                Some(package) => match &package.local_source {
+                    None => package.exact_range(),
+                    // The range finds the workspace's own project again.
+                    Some(LocalSource::Link(_)) => range.to_string(),
+                    // The lockfile's path starts at the root, whose spelling stays.
+                    Some(source) if importer == "." => source.specifier(),
+                    // Bun 1.3 looks for it in the member's folder, 1.5 in the root.
+                    Some(LocalSource::Tarball(_)) => continue,
+                    Some(source) => importer_specifier(&source.specifier(), importer),
+                },
+                None => range.to_string(),
+            };
             let mut task =
                 ResolveTask::root(row.name.clone(), asked, DepType::Optional, importer.clone());
             task.original_specifier = Some(range.to_string());

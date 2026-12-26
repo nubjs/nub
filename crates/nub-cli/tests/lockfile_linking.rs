@@ -9651,6 +9651,77 @@ fn a_switch_adds_the_own_peers_that_the_new_package_manager_installs() {
     assert!(project.read("pnpm-lock.yaml").contains("host@1.0.0"));
 }
 
+/// A kept peer can be a folder or an archive in the project. The registry's package of that
+/// name is another one. A member's archive isn't written again: Bun 1.3 reads its path from
+/// the member's folder and Bun 1.5 from the root.
+#[test]
+fn a_bun_project_keeps_an_optional_peer_from_a_folder_or_an_archive() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[package("peer@2.0.0"), package("other@1.0.0")]);
+    for (importer, source, keeps) in [
+        ("", "./peer.tgz", true),
+        ("", "./peer", true),
+        ("a/", "../peer", true),
+        ("a/", "../peer.tgz", false),
+    ] {
+        let case = format!("{importer:?}, {source}");
+        let project = registry.project();
+        // Each project sees only what it has a row for.
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker=isolated\n"));
+        project.write(
+            "peer/package.json",
+            r#"{ "name": "peer", "version": "1.0.0" }"#,
+        );
+        let tar = scratch::command("tar")
+            .args(["-czf", "peer.tgz", "peer"])
+            .current_dir(&project.dir)
+            .status();
+        assert!(tar.expect("spawn tar").success());
+        let root = r#"{ "name": "root", "workspaces": ["a"], "packageManager": "bun@1.3.14" }"#;
+        project.write("package.json", root);
+        let mut manifest = json!({
+            "name": "app", "packageManager": "bun@1.3.14",
+            "devDependencies": { "peer": format!("file:{source}") },
+            "peerDependenciesMeta": { "peer": { "optional": true } },
+        });
+        let declared = format!("{importer}package.json");
+        project.write(&declared, &manifest.to_string());
+        project.nub(&["install"]);
+
+        // What Bun writes once the dependency that brought the peer is gone.
+        let lock = project.read("bun.lock");
+        let without = lock
+            .lines()
+            .filter(|line| !line.contains(r#""peer": "file:"#));
+        let without = without.collect::<Vec<_>>().join("\n") + "\n";
+        project.write("bun.lock", &without);
+        manifest["devDependencies"] = json!({});
+        project.write(&declared, &manifest.to_string());
+        let asking = project.dir.join(importer);
+        let peer = asking.join("node_modules/peer");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        let _ = std::fs::remove_dir_all(asking.join("node_modules"));
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(version_at(&peer), "1.0.0", "{case}");
+
+        project.nub(&["-C", asking.to_str().unwrap(), "add", "other"]);
+        let entry = |lock: &str| {
+            let mut lines = lock.lines();
+            lines
+                .find(|it| it.contains(r#"["peer@"#))
+                .map(str::to_string)
+        };
+        let kept = entry(&without).filter(|_| keeps);
+        let lock = project.read("bun.lock");
+        assert_eq!(entry(&lock), kept, "{case}:\n{lock}");
+        assert_eq!(peer.exists(), keeps, "{case}");
+    }
+}
+
 /// Bun leaves out what is made for another system although it is required, and what only
 /// that needs. The lockfile keeps it for the systems it runs on, and `check` doesn't miss
 /// it. Bun doesn't know where a folder runs, and installs it.
