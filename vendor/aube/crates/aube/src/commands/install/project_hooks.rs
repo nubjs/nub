@@ -29,9 +29,9 @@ pub(crate) struct ProjectHooks<'a> {
 
 impl ProjectHooks<'_> {
     /// Run the scripts of `projects`, one project at a time in the given (dependency) order,
-    /// a linearization of pnpm's topological scheduling. npm builds linked members before
-    /// the root's scripts, so its stages take the root last. One that exits non-zero fails
-    /// the run at once, as in pnpm.
+    /// a linearization of pnpm's topological scheduling. npm's `install` takes the root
+    /// after the linked members, and its `rebuild` before them. One that exits non-zero
+    /// fails the run at once, as in pnpm.
     ///
     /// With scripts off, this records the projects that have any instead, for `rebuild` to
     /// make up for. One stays recorded until all that an install runs for it have run.
@@ -67,8 +67,10 @@ impl ProjectHooks<'_> {
         }
 
         let mut projects: Vec<_> = projects.iter().collect();
-        if matches!(self.stages, ProjectStages::Npm | ProjectStages::NpmRebuild) {
-            projects.sort_by_key(|(importer_path, _)| importer_path == ".");
+        match self.stages {
+            ProjectStages::Npm => projects.sort_by_key(|(importer, _)| importer == "."),
+            ProjectStages::NpmRebuild => projects.sort_by_key(|(importer, _)| importer != "."),
+            ProjectStages::Install | ProjectStages::InstallSome | ProjectStages::PnpmRebuild => {}
         }
         // A hook can build the directory that later projects link to, and with it
         // the bins that their own hooks run.

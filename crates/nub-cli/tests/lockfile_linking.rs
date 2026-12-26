@@ -37190,7 +37190,8 @@ fn what_ran(project: &Project, args: &str, env: &[(&str, &str)]) -> (bool, Strin
 }
 
 /// As measured with each release, except that pnpm up to 11 builds the packages of the root alone
-/// in the root of a workspace. npm runs the root's scripts first.
+/// in the root of a workspace. npm runs the root's scripts beside the builds, and those of the
+/// other projects after both.
 #[test]
 fn rebuild_runs_the_projects_own_scripts_as_the_declared_manager_does() {
     let registry = packages_that_note_their_builds();
@@ -37217,8 +37218,8 @@ fn rebuild_runs_the_projects_own_scripts_as_the_declared_manager_does() {
         ("packages/a", "rebuild", "native other"),
     ];
     let npm_11 = [
-        ("", "rebuild", "native other z:O a:PRIO app:PIO"),
-        ("packages/a", "rebuild", "native other z:O a:PRIO app:PIO"),
+        ("", "rebuild", "native other app:PIO z:O a:PRIO"),
+        ("packages/a", "rebuild", "native other app:PIO z:O a:PRIO"),
         ("", "rebuild native", "native"),
         ("", "rebuild --config.ignore-scripts=true", "native other"),
         // What npm's `rebuild` doesn't run is still pending.
