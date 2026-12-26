@@ -89,6 +89,7 @@ pub mod whoami;
 pub mod why;
 
 mod auto_install;
+mod browser;
 mod catalog_discovery;
 mod catalog_saving;
 mod dep_filter;
