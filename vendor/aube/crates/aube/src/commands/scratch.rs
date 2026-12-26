@@ -1,6 +1,7 @@
 //! What a project that a command makes for itself takes from the user's: the one of a `dlx`,
 //! and the one that node-gyp is installed in.
 
+use super::npmrc::write_npmrc;
 use crate::diagnostic::IntoDiagnostic;
 use aube_registry::config::inherited_npmrc_value;
 use aube_settings::Heir;
@@ -56,22 +57,7 @@ fn take_npmrc(root: &std::path::Path, scratch_dir: &std::path::Path) -> miette::
             body.push('\n');
         }
     }
-    let npmrc = scratch_dir.join(".npmrc");
-    aube_util::fs_atomic::atomic_write_with_permissions(&npmrc, body.as_bytes(), owner_only())
-        .into_diagnostic()
-        .wrap_err("failed to write the scratch .npmrc")?;
-    Ok(())
-}
-
-/// For a file that can hold the project's logins.
-fn owner_only() -> Option<std::fs::Permissions> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(std::fs::Permissions::from_mode(0o600))
-    }
-    #[cfg(not(unix))]
-    None
+    write_npmrc(&scratch_dir.join(".npmrc"), &body)
 }
 
 /// The workspace-file half of [`take_project_config`]. The catalogs come along
