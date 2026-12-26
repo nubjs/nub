@@ -896,7 +896,7 @@ async fn write_fix_lockfile_update(
         let members = aube_workspace::find_workspace_packages(cwd)
             .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
-        projects.extend(super::member_manifests(cwd, &members)?.0);
+        projects.extend(super::member_manifests(cwd, &members)?);
     }
     let mut resolved = projects.clone();
     for (importer, project) in resolved.iter_mut().filter(|_| raise_pins) {
@@ -910,16 +910,11 @@ async fn write_fix_lockfile_update(
     } else {
         super::load_manifest_or_default(&root)?
     };
-    let (project_versions, project_dirs) = super::update::workspace_members(cwd)?;
-    let mut project_paths = BTreeMap::new();
-    for (name, dir) in project_dirs {
-        project_paths.insert(name, super::workspace_importer_path(cwd, &dir)?);
-    }
+    let members = super::update::workspace_members(cwd)?;
     let workspace_catalogs = super::load_workspace_catalogs(cwd)?;
     let kind = super::lockfile_kind_for_write(cwd)?;
     let resolver = super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
         .with_project_root(cwd.to_path_buf())
-        .with_workspace_member_importers(project_paths)
         .with_vulnerable_ranges(vulnerable_ranges.clone());
     let pnpmfile_flags = crate::pnpmfile::PnpmfileFlags::default();
     let (mut resolver, hooks) = super::ResolveHooks::attach(
@@ -931,7 +926,7 @@ async fn write_fix_lockfile_update(
     )
     .await?;
     let mut new_graph = resolver
-        .resolve_workspace(&resolved, Some(graph), &project_versions)
+        .resolve_workspace(&resolved, Some(graph), &members)
         .await
         .map_err(miette::Report::new)
         .wrap_err("failed to resolve audit fixes")?;

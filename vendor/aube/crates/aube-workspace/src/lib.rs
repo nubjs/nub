@@ -6,6 +6,7 @@
 //! dependencies.
 
 pub mod graph;
+pub mod members;
 pub mod selector;
 pub mod topo;
 
@@ -18,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 pub use aube_manifest::workspace::{
     WorkspaceConfig, matches_member_patterns, relative_key, yarn_1_patterns,
 };
+pub use members::{Member, Members};
 pub use selector::{EffectiveFilter, ProjectSelector, RootSelection, SelectOptions};
 
 /// Whether workspace globs may select packages outside the workspace root.

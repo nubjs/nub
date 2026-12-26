@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::diagnostic::IntoDiagnostic;
@@ -107,11 +106,6 @@ pub(crate) fn dep_closure_from(
     out
 }
 
-pub(crate) type MemberManifests = (
-    Vec<(String, aube_manifest::PackageJson)>,
-    HashMap<String, String>,
-);
-
 /// The `manifest` of the workspace member in `dir` as the project's package manager takes
 /// it, which is about one without a name: see [`aube_util::NamelessMembers`]. `None`
 /// where that one is no member.
@@ -135,34 +129,26 @@ pub(crate) fn named_member(
 }
 
 /// Each workspace member's manifest under its importer key, the `/`-separated
-/// form the lockfile records on every platform, and each member's version.
+/// form the lockfile records on every platform.
 pub(crate) fn member_manifests(
     cwd: &Path,
     workspace_packages: &[PathBuf],
-) -> miette::Result<MemberManifests> {
+) -> miette::Result<Vec<(String, aube_manifest::PackageJson)>> {
     let mut manifests = Vec::new();
-    let mut versions = HashMap::new();
     for pkg_dir in workspace_packages {
-        let mut pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
+        let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
             .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
         // `packages: ["."]` names the root, which the caller has already.
         let importer = workspace_importer_path(cwd, pkg_dir)?;
-        if importer != "." {
-            match named_member(pkg_dir, pkg_manifest) {
-                Some(named) => pkg_manifest = named,
-                None => continue,
-            }
+        if importer == "." {
+            continue;
         }
-        if let Some(name) = &pkg_manifest.name {
-            let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
-            versions.insert(name.clone(), version.to_string());
-        }
-        if importer != "." {
-            manifests.push((importer, pkg_manifest));
+        if let Some(named) = named_member(pkg_dir, pkg_manifest) {
+            manifests.push((importer, named));
         }
     }
-    Ok((manifests, versions))
+    Ok(manifests)
 }
 
 /// Restore `cwd` after a filtered-workspace loop and fold any restore

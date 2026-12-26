@@ -8,7 +8,8 @@ use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
 use aube_registry::{Packument, RegistryPackage};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use aube_workspace::Members;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex};
 
 /// A package with the given optional peers and dependencies.
@@ -81,7 +82,7 @@ async fn relock(
     );
     let locked = locked.map(as_pnpm_locks);
     resolver
-        .resolve_workspace(&manifests, locked.as_ref(), &HashMap::new())
+        .resolve_workspace(&manifests, locked.as_ref(), &Members::default())
         .await
         .expect("resolve failed")
 }
@@ -924,7 +925,7 @@ async fn a_lockfile_keeps_a_database_peer_while_its_target_stays() {
                 ("packages/b".to_string(), manifest(&[("backend", "1.0.0")])),
             ],
             Some(&locked_optional_edge()),
-            &HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -1989,7 +1990,6 @@ async fn a_link_to_a_project_goes_with_the_project_that_depended_on_it() {
         version: Some("2.0.0".to_string()),
         ..Default::default()
     };
-    let members = HashMap::from([("backend".to_string(), "2.0.0".to_string())]);
     for (optional, own, auto_install, expected) in [
         (true, &[("backend", "^1.0.0")][..], true, Some("1.1.0")),
         (true, &[("backend", "^1.0.0")], false, Some("1.1.0")),
@@ -2025,6 +2025,7 @@ async fn a_link_to_a_project_goes_with_the_project_that_depended_on_it() {
                     ("packages/a".to_string(), manifest(deps)),
                     ("packages/backend".to_string(), member.clone()),
                 ];
+                let members = Members::new(&projects, ".");
                 let graph = resolver.resolve_workspace(&projects, locked.as_ref(), &members);
                 locked = Some(as_pnpm_locks(graph.await.expect("resolve failed")));
             }
@@ -2544,7 +2545,7 @@ async fn cores_in_a_workspace(
     let manifests: Vec<(String, PackageJson)> = (projects.iter().copied().chain([core]))
         .map(|(path, json)| (path.to_string(), serde_json::from_str(json).unwrap()))
         .collect();
-    let versions = HashMap::from([("core".to_string(), "2.0.0".to_string())]);
+    let members = Members::new(&manifests, ".");
 
     let mut resolver = resolver(packuments)
         .with_peer_hoisting(rules)
@@ -2553,7 +2554,7 @@ async fn cores_in_a_workspace(
     let mut last = None;
     // The second time from what the first one locked.
     for _ in 0..2 {
-        let resolved = resolver.resolve_workspace(&manifests, locked.as_ref(), &versions);
+        let resolved = resolver.resolve_workspace(&manifests, locked.as_ref(), &members);
         let mut graph = resolved.await.unwrap();
         for (importer, deps) in &graph.importers {
             let names: BTreeSet<_> = deps.iter().map(|dep| &dep.name).collect();

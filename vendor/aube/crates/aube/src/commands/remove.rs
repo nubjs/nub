@@ -287,7 +287,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // pipeline, the same way `add` chains into `install::run` after mutating
     // the manifest. The pipeline is the only path that seeds the resolver
     // with the local workspace packages (`discover_workspace_plan` →
-    // `resolve_workspace` with `ws_package_versions`), so a sibling dep
+    // `resolve_workspace` with its `members`), so a sibling dep
     // declared `workspace:*` resolves to its local copy instead of being
     // looked up on the registry. Resolving standalone here passes a single
     // `.` importer and an empty workspace map, which makes any surviving

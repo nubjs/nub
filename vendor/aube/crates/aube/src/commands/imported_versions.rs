@@ -11,7 +11,7 @@ use aube_resolver::{MinimumReleaseAge, TrustRules, Unlocked};
 use aube_settings::{ResolveCtx, resolved};
 use aube_util::pkg::{MemberPick, PlainRanges};
 use miette::Context;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -68,17 +68,9 @@ pub async fn replace_refused_versions(
     let folders = aube_workspace::find_workspace_packages(root)
         .map_err(miette::Report::new)
         .wrap_err("failed to discover workspace packages")?;
-    let (members, mut versions) = super::member_manifests(root, &folders)?;
-    if let Some(name) = &manifest.name {
-        let version = manifest.version.as_deref().unwrap_or("0.0.0");
-        versions.insert(name.clone(), version.to_string());
-    }
     let mut manifests = vec![(".".to_string(), manifest.clone())];
-    manifests.extend(members);
-    let importers = manifests
-        .iter()
-        .filter_map(|(importer, manifest)| Some((manifest.name.clone()?, importer.clone())));
-    let importers: BTreeMap<_, _> = importers.collect();
+    manifests.extend(super::member_manifests(root, &folders)?);
+    let members = aube_workspace::Members::new(&manifests, ".");
     let catalogs = super::load_workspace_catalogs(root)?;
     let per_project = install::per_project_lockfile_root(root).is_some();
 
@@ -104,14 +96,13 @@ pub async fn replace_refused_versions(
                 .with_minimum_release_age(limit.clone())
                 .with_plain_ranges(PlainRanges::ProjectsDeep)
                 .with_member_pick(MemberPick::Member)
-                .with_preferred_versions(&locked)
-                .with_workspace_member_importers(importers.clone());
+                .with_preferred_versions(&locked);
         let unlocked: Unlocked = Arc::new(move |name, _| names.contains(name));
         for (importer, _) in &projects {
             resolver = resolver.with_unlocked(importer.clone(), unlocked.clone());
         }
         let mut picked = resolver
-            .resolve_workspace(&projects, Some(&locked), &versions)
+            .resolve_workspace(&projects, Some(&locked), &members)
             .await
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies")?;

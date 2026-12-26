@@ -7,7 +7,7 @@ use crate::tests::make_packument;
 use aube_lockfile::LockfileGraph;
 use aube_registry::{Packument, VersionMetadata};
 use aube_util::{EngineContext, VersionWeights};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 const RELEASES: [&str; 8] = [
     "10.34.10", "11.0.0", "11.27.1", "11.28.0", "11.29.1", "12.0.0", "12.7.0", "12.30.1",
@@ -1028,7 +1028,11 @@ async fn resolve(
         graph
     });
     resolver
-        .resolve_workspace(&manifests, locked.as_ref(), &HashMap::new())
+        .resolve_workspace(
+            &manifests,
+            locked.as_ref(),
+            &aube_workspace::Members::default(),
+        )
         .await
         .unwrap()
 }
@@ -1304,9 +1308,7 @@ async fn a_version_that_another_package_has_is_not_right_for_every_dependency() 
             .resolve_workspace(
                 &manifests,
                 None,
-                &[("util".to_string(), "1.3.0".to_string())]
-                    .into_iter()
-                    .collect(),
+                &aube_workspace::Members::new(&manifests, "."),
             )
             .await
             .unwrap();
@@ -1332,7 +1334,8 @@ async fn a_version_that_another_package_has_is_not_right_for_every_dependency() 
         }
         let refused = change(&|name, meta| {
             if name == "util" && meta.version != "1.2.0" {
-                meta.approver = Some(serde_json::json!({ "name": "release-manager" }));
+                meta.npm_user.get_or_insert_default().approver =
+                    Some(serde_json::json!({ "name": "release-manager" }));
             }
         });
         let locked = fresh(registry()).await;

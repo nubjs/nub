@@ -9,6 +9,7 @@ use aube_lockfile::{
 };
 use aube_manifest::PackageJson;
 use aube_util::overrides::{OverrideRule, OverrideSelection, Segment, compile};
+use aube_workspace::Members;
 use std::collections::BTreeMap;
 
 /// A dependency in a lockfile: who asks for it, with what range, and what it got.
@@ -218,7 +219,7 @@ impl Resolver {
 
         let keeps_values = matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm);
         let precedence = SectionPrecedence::of(kind);
-        let blocks = self.project_blocks(projects);
+        let blocks = self.project_blocks(projects, &Members::new(projects, "."));
         for (path, manifest) in projects {
             let (none, ignored) = Default::default();
             let blocks = blocks.get(path).unwrap_or(&none);

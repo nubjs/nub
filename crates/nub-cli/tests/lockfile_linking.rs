@@ -14867,13 +14867,15 @@ fn a_range_without_a_row_is_a_link_only_where_an_install_links_it() {
         ..Default::default()
     }));
     let cases = [
-        ("", "c"),
-        ("", "top"),
-        ("linkWorkspacePackages: true\n", "c"),
-        ("linkWorkspacePackages: true\n", "top"),
-        ("linkWorkspacePackages: false\n", "c"),
+        ("", "c@1.0.0", "top@1.0.0"),
+        ("", "top@1.0.0", "top@1.0.0"),
+        ("linkWorkspacePackages: true\n", "c@1.0.0", "top@1.0.0"),
+        ("linkWorkspacePackages: true\n", "top@1.0.0", "top@1.0.0"),
+        ("linkWorkspacePackages: true\n", "c@1.0.0", "c@2.0.0"),
+        ("linkWorkspacePackages: true\n", "c@2.0.0", "top@1.0.0"),
+        ("linkWorkspacePackages: false\n", "c@1.0.0", "top@1.0.0"),
     ];
-    for (shared, (setting, name)) in [true, false]
+    for (shared, (setting, asked, root)) in [true, false]
         .into_iter()
         .flat_map(|shared| cases.map(|case| (shared, case)))
     {
@@ -14885,14 +14887,13 @@ fn a_range_without_a_row_is_a_link_only_where_an_install_links_it() {
         for dir in ["packages/a", "packages/c"] {
             std::fs::create_dir_all(project.dir.join(dir)).unwrap();
         }
-        project.write(
-            "package.json",
-            r#"{ "name": "top", "version": "1.0.0", "packageManager": "pnpm@11.0.0" }"#,
-        );
-        project.write(
-            "packages/c/package.json",
-            r#"{ "name": "c", "version": "1.0.0" }"#,
-        );
+        let (name, its_version) = split(asked);
+        let (root_name, version) = split(root);
+        let manifest = json!({ "name": root_name, "version": version,
+            "packageManager": "pnpm@11.0.0" });
+        project.write("package.json", &manifest.to_string());
+        let c = json!({ "name": "c", "version": if name == "c" { its_version } else { "1.0.0" } });
+        project.write("packages/c/package.json", &c.to_string());
         project.write(
             "pnpm-workspace.yaml",
             &format!(
@@ -14923,9 +14924,10 @@ fn a_range_without_a_row_is_a_link_only_where_an_install_links_it() {
             .success();
         // pnpm takes the published package with `false`, whatever the project's version.
         let expected = links && !setting.contains("false");
-        let case = format!("{setting:?} {name}, shared: {shared}, links: {links}");
+        let case = format!("{setting:?} {asked} in {root}, shared: {shared}, links: {links}");
         assert_eq!(accepted, expected, "{case}");
-        assert!(expected || !setting.contains("true"), "{case}");
+        let meets = its_version == "1.0.0";
+        assert!(expected || !(setting.contains("true") && meets), "{case}");
     }
 }
 
@@ -20823,7 +20825,7 @@ fn packages_of_npm_projects() -> Registry {
         package("s@2.0.0", &["t@1.1.0"]),
         loads("t@1.0.0", &["td@1.0.0"], "module.exports = '1.0.0';"),
         loads("t@1.1.0", &["td@2.0.0"], "module.exports = '1.1.0';"),
-        package("t@2.0.0", &[]),
+        loads("t@2.0.0", &[], "module.exports = '2.0.0';"),
         package("td@1.0.0", &[]),
         package("td@2.0.0", &[]),
         Package {
@@ -20866,7 +20868,9 @@ impl Registry {
         let entry_of = |dir: &str| {
             let manifest = project.read(&format!("{dir}package.json"));
             let mut entry: Map<String, Value> = serde_json::from_str(&manifest).unwrap();
-            entry.retain(|field, _| !["packageManager", "private"].contains(&field.as_str()));
+            entry.retain(|field, _| {
+                !["overrides", "packageManager", "private"].contains(&field.as_str())
+            });
             entry
         };
         let mut packages = Map::from_iter([(String::new(), entry_of("").into())]);
@@ -20953,6 +20957,16 @@ fn npm_places(places: &str) -> impl Iterator<Item = (String, &str, &str)> {
 fn a_new_package_leaves_the_rest_of_an_npm_lockfile_alone() {
     let registry = packages_of_npm_projects();
     let depends = |specs: &[&str]| json!({ "dependencies": ranges(specs) });
+    let overridden = |overrides| {
+        let mut root = depends(&["m@1.0.0", "n@1.0.0"]);
+        root["overrides"] = overrides;
+        root
+    };
+    let overridden_beside_w = |overrides| {
+        let mut root = overridden(overrides);
+        root["dependencies"]["w"] = "2.0.0".into();
+        root
+    };
     for (root, places) in [
         // Each copy of `w` finds another `u`.
         (
@@ -20993,6 +21007,30 @@ fn a_new_package_leaves_the_rest_of_an_npm_lockfile_alone() {
         (
             depends(&["native@1.0.0"]),
             "native@1.0.0 optional:wasm@1.0.0",
+        ),
+        // The override came later, and it admits every version that is there.
+        (
+            overridden(json!({ "u": "^1.0.0" })),
+            "m@1.0.0 n@1.0.0 n/u@1.1.0 u@1.0.0 w@1.0.0",
+        ),
+        // This one could give `w` another `u`, but it isn't for the version that is there.
+        (
+            overridden(json!({ "u@1.2.0": "1.1.0" })),
+            "m@1.0.0 n@1.0.0 n/u@1.1.0 u@1.0.0 w@1.0.0",
+        ),
+        // An override below one package leaves the copies of the other alone.
+        (
+            overridden_beside_w(json!({ "n": { "u": "2.0.0" } })),
+            "m@1.0.0 m/w@1.0.0 n@1.0.0 n/u@2.0.0 n/w@1.0.0 u@1.0.0 w@2.0.0",
+        ),
+        (
+            overridden_beside_w(json!({ "m": { "u": "2.0.0" } })),
+            "m@1.0.0 m/w@1.0.0 n@1.0.0 n/u@1.1.0 n/w@1.0.0 u@2.0.0 w@2.0.0",
+        ),
+        // Two of them meet at `w`, and npm took the one of `m`, which comes first.
+        (
+            overridden(json!({ "n": { "u": "1.2.0" }, "m": { "u": "1.0.0" } })),
+            "m@1.0.0 n@1.0.0 n/u@1.2.0 u@1.0.0 w@1.0.0",
         ),
     ] {
         let project = registry.npm_project(&root, &[], places);
@@ -21125,8 +21163,9 @@ fn a_copy_in_an_npm_lockfile_takes_part_in_a_change() {
             ("u", "1.1.0"),
             // `m` and `n` keep both versions, so the second one changes nothing but a copy.
             [
-                (json!({ "w@1.0.0": { "u": "1.2.0" } }), "1.2.0"),
-                (json!({ "w@1.0.0": { "u": "1.0.0" } }), "1.0.0"),
+                (json!({ "w@1.0.0": { "u": "1.2.0" } }), ["1.2.0"; 2]),
+                (json!({ "w@1.0.0": { "u": "1.0.0" } }), ["1.0.0"; 2]),
+                (json!({ "n": { "u": "1.2.0" } }), ["1.0.0", "1.2.0"]),
             ],
         ),
         (
@@ -21136,16 +21175,17 @@ fn a_copy_in_an_npm_lockfile_takes_part_in_a_change() {
             ["1.1.0", "1.0.0"],
             ("t", "1.1.0"),
             [
-                (json!({ "v@1.0.0": { "t": "1.1.0" } }), "1.1.0"),
-                (json!({ "v@1.0.0": { "t": "1.0.0" } }), "1.0.0"),
+                (json!({ "v@1.0.0": { "t": "1.1.0" } }), ["1.1.0"; 2]),
+                (json!({ "v@1.0.0": { "t": "1.0.0" } }), ["1.0.0"; 2]),
+                (json!({ "l": { "t": "2.0.0" } }), ["1.1.0", "2.0.0"]),
             ],
         ),
     ] {
         let names = [dependencies[0], dependencies[1]].map(|spec| split(spec).0);
-        let update = (&["update", updated][..], json!({}), moved);
+        let update = (&["update", updated][..], json!({}), [moved; 2]);
         let installs =
-            overridden.map(|(overrides, version)| (&["install"][..], overrides, version));
-        for (command, overrides, version) in [update].into_iter().chain(installs) {
+            overridden.map(|(overrides, versions)| (&["install"][..], overrides, versions));
+        for (command, overrides, versions) in [update].into_iter().chain(installs) {
             let mut root = json!({ "dependencies": ranges(&dependencies) });
             let project = registry.npm_project(&root, &[], places);
             let npmrc = project.read(".npmrc");
@@ -21158,10 +21198,10 @@ fn a_copy_in_an_npm_lockfile_takes_part_in_a_change() {
             project.write("package.json", &root.to_string());
             project.nub_outside_ci(command);
             let after = names.map(|name| project.load(name));
-            assert_eq!(after, [version; 2], "{command:?} of {places}");
+            assert_eq!(after, versions, "{command:?} of {places}");
             project.nub(&["install", "--frozen-lockfile"]);
             let after = names.map(|name| project.load(name));
-            assert_eq!(after, [version; 2], "{command:?} of {places}, frozen");
+            assert_eq!(after, versions, "{command:?} of {places}, frozen");
         }
     }
 
@@ -22346,7 +22386,8 @@ fn an_import_replaces_the_versions_that_the_projects_limits_refuse() {
 }
 
 /// npm links the projects of a workspace by plain ranges, which pnpm asks a registry for.
-/// They stay linked where a version makes way for another.
+/// They stay linked where a version makes way for another, and the root counts only where
+/// no other project has its name.
 #[test]
 fn an_import_replaces_a_refused_version_in_each_projects_lockfile() {
     let release = |spec, published| Package {
@@ -22360,11 +22401,12 @@ fn an_import_replaces_a_refused_version_in_each_projects_lockfile() {
         release("still@1.0.0", ""),
         release("still@1.1.0", ""),
     ]);
-    for shared in [true, false] {
+    for (shared, root_name) in [(true, "app"), (false, "app"), (true, "b")] {
         let a = json!({ "dependencies": { "b": "1.0.0", "tool": "^1.0.0" } });
         let b = json!({ "dependencies": { "still": "^1.0.0" } });
         let members = [("a", a.clone()), ("b", b.clone())];
-        let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+        let root = json!({ "name": root_name, "version": "2.0.0" });
+        let project = registry.workspace("pnpm@11.29.1", &root, &members);
         let yaml = project.read("pnpm-workspace.yaml");
         let shares = format!("sharedWorkspaceLockfile: {shared}\n");
         project.write("pnpm-workspace.yaml", &(yaml + ONE_DAY + &shares));
@@ -22388,7 +22430,7 @@ fn an_import_replaces_a_refused_version_in_each_projects_lockfile() {
             "packages/a": member("a", &a),
             "packages/b": member("b", &b),
         });
-        let lockfile = json!({ "name": "app", "version": "1.0.0", "lockfileVersion": 3,
+        let lockfile = json!({ "name": root_name, "version": "2.0.0", "lockfileVersion": 3,
             "requires": true, "packages": packages });
         project.write("package-lock.json", &lockfile.to_string());
 
@@ -22398,7 +22440,8 @@ fn an_import_replaces_a_refused_version_in_each_projects_lockfile() {
             true => [read(""), read("")],
             false => [read("packages/a/"), read("packages/b/")],
         };
-        assert!(a.contains("version: link:../b"), "shared: {shared}\n{a}");
+        let links = a.contains("version: link:../b");
+        assert!(links, "{root_name}, shared: {shared}\n{a}");
         assert!(
             a.contains("\n  tool@1.0.0:") && !a.contains("tool@1.1.0"),
             "{a}"
@@ -26934,10 +26977,10 @@ fn an_install_takes_a_lockfile_that_bun_left_a_project_out_of() {
     }
 }
 
-/// The check goes by what the projects declare. `npm ci` also refuses a lockfile for what is
-/// below them.
+/// `npm ci` compares every package that the root leads to with the overrides. Below a workspace
+/// package, it compares only what that one declares itself.
 #[test]
-fn a_frozen_npm_install_refuses_an_override_that_a_projects_own_dependency_lacks() {
+fn a_frozen_npm_install_refuses_a_version_that_an_override_rules_out() {
     let registry = Registry::start(&[
         Package {
             spec: "mid@1.0.0",
@@ -26952,24 +26995,20 @@ fn a_frozen_npm_install_refuses_an_override_that_a_projects_own_dependency_lacks
             spec: "deep@1.1.0",
             ..Default::default()
         },
-        Package {
-            spec: "gone@1.0.0",
-            ..Default::default()
-        },
     ]);
-    let written = json!({ "mid": "^1.0.0", "gone": "^1.0.0" });
-    let own = json!({ "mid": "^1.0.0", "gone": "^1.0.0", "deep": "^1.0.0" });
+    let none = json!({});
+    let mid = json!({ "mid": "^1.0.0" });
+    let own = json!({ "mid": "^1.0.0", "deep": "^1.0.0" });
+    let deep = json!({ "deep": "1.0.0" });
+    let nested = json!({ "mid": { "deep": "1.0.0" } });
     for (in_root, in_member, overrides, asked_in) in [
-        (&written, &written, json!({ "deep": "1.0.0" }), None),
-        (&own, &written, json!({ "mid": { "deep": "1.0.0" } }), None),
-        (&own, &written, json!({ "deep": "^1.1.0" }), None),
-        (
-            &own,
-            &written,
-            json!({ "deep": "1.0.0" }),
-            Some("the root project"),
-        ),
-        (&written, &own, json!({ "deep": "1.0.0" }), Some("member")),
+        (&none, &mid, &deep, None),
+        (&none, &mid, &nested, None),
+        (&own, &mid, &json!({ "deep": "^1.1.0" }), None),
+        (&own, &mid, &deep, Some("the root project")),
+        (&none, &own, &deep, Some("member")),
+        (&mid, &none, &deep, Some("mid@1.0.0")),
+        (&own, &none, &nested, Some("mid@1.0.0")),
     ] {
         let case = format!("{in_root} {in_member} {overrides}");
         let project = registry.project();
@@ -26980,9 +27019,9 @@ fn a_frozen_npm_install_refuses_an_override_that_a_projects_own_dependency_lacks
             project.write("package.json", &root.to_string());
             project.write("member/package.json", &member.to_string());
         };
-        write(&json!({}));
+        write(&none);
         project.nub_outside_ci(&["install"]);
-        write(&overrides);
+        write(overrides);
         if let Some(owner) = asked_in {
             let refusal = project.nub_fails(&["ci"]);
             let refusal = refusal.replace(['│', '\n'], " ");
@@ -26995,6 +27034,100 @@ fn a_frozen_npm_install_refuses_an_override_that_a_projects_own_dependency_lacks
         }
         project.nub_outside_ci(&["install"]);
         project.nub(&["ci"]);
+    }
+}
+
+/// `npm ci` takes a lockfile where a package has a wrong copy and a right one is above it. It
+/// installs the right one if that is newer and fits all who find the other. Else it installs
+/// what is locked, and so it does with one that is too new. Measured on npm 11.21 and 12.2.
+#[test]
+fn a_frozen_npm_install_gives_a_package_the_copy_that_npm_ci_does() {
+    let loads = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        loads("u@1.0.0", &[], "module.exports = '1.0.0';"),
+        loads("u@1.1.0", &[], "module.exports = '1.1.0';"),
+        loads("u@2.0.0", &[], "module.exports = '2.0.0';"),
+        loads("any@1.0.0", &["u@^1.0.0"], "module.exports = require('u');"),
+        loads("new@1.0.0", &["u@1.1.0"], "module.exports = require('u');"),
+        loads("old@1.0.0", &["u@1.0.0"], "module.exports = require('u');"),
+        loads(
+            "both@1.0.0",
+            &["u@1.1.0", "old@1.0.0"],
+            "module.exports = require('u') + ' ' + require('old');",
+        ),
+    ]);
+    let pinned = json!({ "u": "1.1.0" });
+    for (dependencies, overrides, places, loaded) in [
+        (["new", "u"], json!({}), "new new/u@1.0.0 u@1.1.0", "1.1.0"),
+        (["any", "u"], pinned, "any any/u@1.0.0 u@1.1.0", "1.1.0"),
+        (
+            ["both", "u"],
+            json!({}),
+            "both both/old both/u@1.0.0 u@1.1.0",
+            "1.0.0 1.0.0",
+        ),
+        (["new", "u"], json!({}), "new new/u@2.0.0 u@1.1.0", "2.0.0"),
+        (
+            ["new", "old"],
+            json!({}),
+            "new new/u@2.0.0 old old/u@1.0.0",
+            "2.0.0",
+        ),
+        (
+            ["new", "old"],
+            json!({}),
+            "new new/u@1.0.0 old old/u@1.0.0",
+            "",
+        ),
+        (["new", "u"], json!({}), "new new/u@2.0.0 u@1.0.0", ""),
+    ] {
+        let case = format!("{places} {overrides}");
+        let places = places.split(' ').map(|place| match place.contains('@') {
+            true => place.to_string(),
+            false => format!("{place}@1.0.0"),
+        });
+        let places = places.collect::<Vec<_>>().join(" ");
+        let own = dependencies.map(|name| match name {
+            "u" if places.ends_with(" u@1.0.0") => (name, "1.0.0"),
+            "u" => (name, "1.1.0"),
+            _ => (name, "1.0.0"),
+        });
+        let root = json!({ "dependencies": BTreeMap::from(own), "overrides": overrides });
+        let removal = ["remove", dependencies[1]];
+        for (linker, repair) in [("isolated", &["install"][..]), ("hoisted", &removal[..])] {
+            let project = registry.npm_project(&root, &[], &places);
+            project.write(
+                ".npmrc",
+                &format!("{}\nnode-linker={linker}\n", project.read(".npmrc")),
+            );
+            let locked = project.read("package-lock.json");
+            if loaded.is_empty() {
+                let refusal = project.nub_fails(&["ci"]);
+                assert!(
+                    refusal.contains("new@1.0.0 asks for u"),
+                    "{case}: {refusal}"
+                );
+                continue;
+            }
+            project.nub_outside_ci(&["install", "--frozen-lockfile"]);
+            assert_eq!(project.load(dependencies[0]), loaded, "{case}, {linker}");
+            assert_eq!(project.read("package-lock.json"), locked, "{case}");
+            // A plain install repairs the file, and it doesn't take the installed packages for
+            // up to date. So does a removal.
+            project.nub_outside_ci(repair);
+            assert_ne!(project.read("package-lock.json"), locked, "{case}");
+            project.nub(&["ci"]);
+            let repaired = project.load(dependencies[0]);
+            assert!(
+                repaired.starts_with("1.1.0"),
+                "{case}, {repair:?}: {repaired}"
+            );
+        }
     }
 }
 

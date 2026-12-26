@@ -29,7 +29,7 @@ mod source;
 mod write;
 
 pub use bundle::read_bundle;
-pub use copies::NpmCopy;
+pub use copies::{JudgedFinds, NpmCopy, NpmPackage, NpmTree};
 pub(crate) use install_tree::reached;
 pub use install_tree::{InstallSlot, install_tree};
 use layout::is_folder;
@@ -37,6 +37,7 @@ pub(crate) use layout::{
     canonical_child, canonical_key_from_dep_path, check_edges, dep_path_tail, dep_value_as_version,
 };
 pub use linked_peers::link_peers;
+pub use place::location;
 pub(crate) use read::parse_str;
 pub use read::{marks_peers, parse, parse_for_projects, records_extensions, unlinked_members};
 pub(crate) use source::local_git_source_from_resolved;

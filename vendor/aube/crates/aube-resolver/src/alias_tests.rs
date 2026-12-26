@@ -8,7 +8,7 @@ use crate::tests::make_packument;
 use aube_lockfile::LockfileGraph;
 use aube_manifest::PackageJson;
 use aube_util::overrides::OverrideSelection;
-use std::collections::HashMap;
+use aube_workspace::Members;
 
 type Projects<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
 
@@ -73,7 +73,7 @@ async fn resolve(
         graph
     });
     let mut graph = registry(rules, overrides)
-        .resolve_workspace(&manifests, locked.as_ref(), &HashMap::new())
+        .resolve_workspace(&manifests, locked.as_ref(), &Members::default())
         .await
         .unwrap();
     // Only pnpm's lockfile has an override's value in place of the manifest's range.
@@ -467,7 +467,7 @@ async fn an_alias_is_held_to_the_advisories_of_its_own_package() {
                 registry(PeerHoisting::Npm, &[]).with_vulnerable_ranges(ranges.into());
             let projects = [("a", &[ALIAS]), ("b", &[(user, "1.0.0")])];
             let manifests = projects.map(|(path, deps)| (path.to_string(), manifest(deps)));
-            let members = HashMap::new();
+            let members = Members::default();
             let graph = resolver.resolve_workspace(&manifests, None, &members);
             let installed = installed(&graph.await.unwrap());
             assert_eq!(installed, expected, "{user}, {vulnerable}");

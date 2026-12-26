@@ -1,6 +1,7 @@
 use super::*;
 use aube_registry::{Dist, Packument, VersionMetadata};
 use aube_util::overrides::Above;
+use aube_workspace::Members;
 use miette::Diagnostic;
 
 /// With the rule of Nub's own limit for undated versions.
@@ -5939,19 +5940,13 @@ async fn a_peer_a_workspace_member_satisfies_links_to_the_member() {
     web.dependencies
         .insert("react".to_string(), "workspace:*".to_string());
 
+    let projects = [
+        (".".to_string(), PackageJson::default()),
+        ("packages/react".to_string(), react),
+        ("packages/web".to_string(), web),
+    ];
     let graph = resolver
-        .resolve_workspace(
-            &[
-                (".".to_string(), PackageJson::default()),
-                ("packages/react".to_string(), react),
-                ("packages/web".to_string(), web),
-            ],
-            None,
-            &std::collections::HashMap::from([
-                ("react".to_string(), "18.2.0".to_string()),
-                ("web".to_string(), "0.0.0".to_string()),
-            ]),
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect("resolve failed");
 
@@ -5998,19 +5993,13 @@ async fn an_alias_keyed_like_a_member_is_the_package_it_names() {
     web.dependencies
         .insert("ui".to_string(), "npm:other@^1.0.0".to_string());
 
+    let projects = [
+        (".".to_string(), PackageJson::default()),
+        ("packages/ui".to_string(), member("ui")),
+        ("packages/web".to_string(), web),
+    ];
     let graph = resolver
-        .resolve_workspace(
-            &[
-                (".".to_string(), PackageJson::default()),
-                ("packages/ui".to_string(), member("ui")),
-                ("packages/web".to_string(), web),
-            ],
-            None,
-            &std::collections::HashMap::from([
-                ("ui".to_string(), "1.0.0".to_string()),
-                ("web".to_string(), "1.0.0".to_string()),
-            ]),
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect("resolve failed");
 
@@ -6072,19 +6061,13 @@ async fn resolve_member_beside_registry_copy(react_spec: &str) -> LockfileGraph 
         ..PackageJson::default()
     };
 
+    let projects = [
+        (".".to_string(), PackageJson::default()),
+        ("packages/react".to_string(), react),
+        ("packages/web".to_string(), web),
+    ];
     resolver
-        .resolve_workspace(
-            &[
-                (".".to_string(), PackageJson::default()),
-                ("packages/react".to_string(), react),
-                ("packages/web".to_string(), web),
-            ],
-            None,
-            &std::collections::HashMap::from([
-                ("react".to_string(), "18.2.0".to_string()),
-                ("web".to_string(), "0.0.0".to_string()),
-            ]),
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect("resolve failed")
 }
@@ -6148,19 +6131,13 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
             version: Some("18.2.0".to_string()),
             ..PackageJson::default()
         };
+        let projects = [
+            (".".to_string(), PackageJson::default()),
+            ("packages/react".to_string(), react),
+            ("packages/web".to_string(), web),
+        ];
         let graph = resolver
-            .resolve_workspace(
-                &[
-                    (".".to_string(), PackageJson::default()),
-                    ("packages/react".to_string(), react),
-                    ("packages/web".to_string(), web),
-                ],
-                None,
-                &std::collections::HashMap::from([
-                    ("react".to_string(), "18.2.0".to_string()),
-                    ("web".to_string(), "0.0.0".to_string()),
-                ]),
-            )
+            .resolve_workspace(&projects, None, &Members::new(&projects, "."))
             .await
             .expect("resolve failed");
         let entry = crate::PackageExtension {
@@ -6337,7 +6314,7 @@ async fn importer_peer_dependencies_are_seeded_as_direct_deps() {
         .resolve_workspace(
             &[(".".to_string(), root), ("packages/ui".to_string(), ui)],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6375,7 +6352,7 @@ async fn auto_install_peers_false_skips_importer_peer_dependencies() {
         .resolve_workspace(
             &[("packages/ui".to_string(), ui)],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6411,7 +6388,7 @@ async fn importer_optional_peer_dependencies_are_not_seeded() {
         .resolve_workspace(
             &[("packages/ui".to_string(), ui)],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6445,7 +6422,7 @@ async fn importer_peer_dependencies_do_not_duplicate_declared_deps() {
         .resolve_workspace(
             &[("packages/ui".to_string(), ui)],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6483,7 +6460,7 @@ async fn importer_peer_dependencies_resolve_per_importer_range() {
                 ("packages/two".to_string(), two),
             ],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -7637,18 +7614,12 @@ async fn workspace_link_transitive_from_registry_parent_is_not_blocked_as_exotic
         ..Default::default()
     };
 
-    let mut workspace_packages = std::collections::HashMap::new();
-    workspace_packages.insert("vue".to_string(), "3.5.38".to_string());
-
+    let projects = [
+        (".".to_string(), root),
+        ("packages/vue".to_string(), vue_member),
+    ];
     let graph = resolver
-        .resolve_workspace(
-            &[
-                (".".to_string(), root),
-                ("packages/vue".to_string(), vue_member),
-            ],
-            Some(&existing),
-            &workspace_packages,
-        )
+        .resolve_workspace(&projects, Some(&existing), &Members::new(&projects, "."))
         .await
         .expect("workspace link peer must not be blocked as an exotic subdep");
 
@@ -7704,20 +7675,12 @@ async fn a_registry_packages_dependency_named_like_a_member_comes_from_the_regis
         version: Some("1.0.0".to_string()),
         ..Default::default()
     };
-    let workspace_packages = std::collections::HashMap::from([
-        ("app".to_string(), "0.0.0".to_string()),
-        ("child".to_string(), "1.0.0".to_string()),
-    ]);
-
+    let projects = [
+        ("packages/app".to_string(), app),
+        ("packages/child".to_string(), member),
+    ];
     let graph = resolver
-        .resolve_workspace(
-            &[
-                ("packages/app".to_string(), app),
-                ("packages/child".to_string(), member),
-            ],
-            None,
-            &workspace_packages,
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .unwrap();
 
@@ -7737,9 +7700,7 @@ async fn a_plain_range_links_the_projects_its_setting_names() {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
-        let mut resolver = Resolver::new(client)
-            .with_plain_ranges(plain_ranges)
-            .with_workspace_root_name(Some(root_name.to_string()));
+        let mut resolver = Resolver::new(client).with_plain_ranges(plain_ranges);
         for name in ["top", "member"] {
             let packument = make_packument(name, &["2.0.0", "2.1.0"], "2.1.0");
             resolver
@@ -7761,13 +7722,9 @@ async fn a_plain_range_links_the_projects_its_setting_names() {
             ),
             ("packages/member", manifest("member", "member", "^2.0.0")),
         ];
-        let versions = importers
-            .iter()
-            .map(|(_, it)| (it.name.clone().unwrap(), "2.1.0".to_string()))
-            .collect();
         let manifests = importers.map(|(dir, it)| (dir.to_string(), it));
         let graph = resolver
-            .resolve_workspace(&manifests, None, &versions)
+            .resolve_workspace(&manifests, None, &Members::new(&manifests, "."))
             .await
             .unwrap();
         manifests.map(|(dir, _)| {
@@ -7822,15 +7779,9 @@ async fn a_local_packages_dependency_on_a_member_lands_on_the_member() {
         version: Some("1.0.0".to_string()),
         ..Default::default()
     };
-    let workspace_packages =
-        std::collections::HashMap::from([("lib".to_string(), "1.0.0".to_string())]);
-
+    let projects = [(".".to_string(), root), ("packages/lib".to_string(), lib)];
     let graph = resolver
-        .resolve_workspace(
-            &[(".".to_string(), root), ("packages/lib".to_string(), lib)],
-            None,
-            &workspace_packages,
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect("the member is on disk, so the registry is never asked");
 
@@ -7907,15 +7858,9 @@ async fn workspace_member_named_by_a_top_level_directory_binds_to_the_member() {
         ..Default::default()
     };
 
-    let mut workspace_packages = std::collections::HashMap::new();
-    workspace_packages.insert("@eval/plugin".to_string(), "0.3.0".to_string());
-
+    let projects = [(".".to_string(), root), ("plugin".to_string(), member)];
     let graph = resolver
-        .resolve_workspace(
-            &[(".".to_string(), root), ("plugin".to_string(), member)],
-            None,
-            &workspace_packages,
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect(
             "a workspace: tail naming a top-level member directory must not go to the registry",
@@ -8765,7 +8710,7 @@ async fn npm_scopes_no_override_to_the_root_project() {
             ("packages/member".to_string(), project("member")),
         ];
         let graph = resolver
-            .resolve_workspace(&manifests, None, &std::collections::HashMap::new())
+            .resolve_workspace(&manifests, None, &Members::default())
             .await
             .unwrap();
         for (importer, version) in [(".", root), ("packages/member", "7.6.0")] {
@@ -8821,7 +8766,6 @@ async fn resolve_projects(
     existing: Option<&aube_lockfile::LockfileGraph>,
 ) -> aube_lockfile::LockfileGraph {
     let mut manifests = Vec::new();
-    let mut members = std::collections::HashMap::new();
     for (name, dependencies) in projects {
         let manifest = PackageJson {
             name: Some(name.to_string()),
@@ -8832,12 +8776,11 @@ async fn resolve_projects(
         if manifests.is_empty() {
             manifests.push((".".to_string(), manifest));
         } else {
-            members.insert(name.to_string(), "1.0.0".to_string());
             manifests.push((format!("packages/{name}"), manifest));
         }
     }
     resolver
-        .resolve_workspace(&manifests, existing, &members)
+        .resolve_workspace(&manifests, existing, &Members::new(&manifests, "."))
         .await
         .unwrap()
 }
@@ -12227,15 +12170,12 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
             .with_project_root(project.path().to_path_buf())
             .with_npm_links(true)
             .with_section_precedence(aube_lockfile::SectionPrecedence::Npm);
+        let projects = [
+            (".".to_string(), serde_json::from_str(root).unwrap()),
+            ("packages/a".to_string(), member.clone()),
+        ];
         let graph = resolver
-            .resolve_workspace(
-                &[
-                    (".".to_string(), serde_json::from_str(root).unwrap()),
-                    ("packages/a".to_string(), member.clone()),
-                ],
-                None,
-                &std::collections::HashMap::from([("a".to_string(), "1.0.0".to_string())]),
-            )
+            .resolve_workspace(&projects, None, &Members::new(&projects, "."))
             .await
             .unwrap_or_else(|err| panic!("{root}: {err}"));
 
@@ -12317,7 +12257,7 @@ async fn an_npm_root_that_its_workspace_lists_links_itself() {
             .with_project_root(project.path().to_path_buf())
             .with_npm_links(true)
             .with_section_precedence(aube_lockfile::SectionPrecedence::Npm)
-            .resolve_workspace(&manifests, None, &Default::default())
+            .resolve_workspace(&manifests, None, &Members::new(&manifests, "."))
             .await
             .unwrap_or_else(|err| panic!("{root}: {err}"));
         let mut found: Vec<_> = graph.importers["."]

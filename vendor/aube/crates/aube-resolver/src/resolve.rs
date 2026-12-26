@@ -3,12 +3,13 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
-use crate::asked::can_stand_for;
+use crate::asked::Overrides;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::manifest_rewrite::rewrite_projects;
 use crate::peer_context::{PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers};
 use crate::semver_util::version_satisfies;
 use crate::{Error, FxHashMap, PeerContextOptions, Resolver, catalog, hoist_auto_installed_peers};
+use aube_lockfile::npm::JudgedFinds;
 use aube_lockfile::{
     DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
     without_peers,
@@ -17,7 +18,8 @@ use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
 use aube_util::pkg::MemberPick;
 use aube_util::{CandidatePeers, PeerHoisting};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use aube_workspace::{Member, Members};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 impl Resolver {
@@ -67,55 +69,29 @@ impl Resolver {
         manifest: &PackageJson,
         existing: Option<&LockfileGraph>,
     ) -> Result<LockfileGraph, Error> {
-        self.resolve_workspace(
-            &[(".".to_string(), manifest.clone())],
-            existing,
-            &HashMap::new(),
-        )
-        .await
+        let manifests = [(".".to_string(), manifest.clone())];
+        self.resolve_workspace(&manifests, existing, &Members::default())
+            .await
     }
 
     /// Resolve all dependencies for a workspace (multiple importers).
     ///
     /// `manifests` is a list of (importer_path, PackageJson) — e.g. (".", root), ("packages/app", app).
-    /// `workspace_packages` maps package name → version. Used both for
-    /// explicit `workspace:` protocol resolution and for a bare semver range
-    /// that a member meets, where [`Self::with_plain_ranges`] links those.
+    /// `members` are the projects of the whole workspace, also where `manifests` are a part of
+    /// it, as in an update of one project. A `workspace:` range leads to those, and a bare semver
+    /// range that one meets, where [`Self::with_plain_ranges`] links it.
     pub async fn resolve_workspace(
         &mut self,
         manifests: &[(String, PackageJson)],
         existing: Option<&LockfileGraph>,
-        workspace_packages: &HashMap<String, String>,
+        members: &Members,
     ) -> Result<LockfileGraph, Error> {
-        // The `file:` directories found below are linked where they are
-        // declared, so only the caller's importers are members.
-        self.workspace_members = self
-            .workspace_member_importers
-            .iter()
-            .map(|(name, path)| (name.clone(), path.clone()))
-            .chain(
-                manifests
-                    .iter()
-                    .filter_map(|(path, manifest)| Some((manifest.name.clone()?, path.clone()))),
-            )
-            .filter(|(_, path)| path != ".")
-            .collect();
-        // npm links the root too where `workspaces` lists it.
-        let root = manifests.iter().find(|(path, _)| path == ".");
-        if self.section_precedence == SectionPrecedence::Npm
-            && let Some((path, root)) = root
-            && let Some(name) = &root.name
-            && root.workspaces.as_ref().is_some_and(|it| it.lists_root())
-        {
-            let members = &mut self.workspace_members;
-            members.entry(name.clone()).or_insert_with(|| path.clone());
-        }
         let with_linked;
         let manifests = if self.npm_links {
             let found = crate::npm_linked_directories(
                 &self.project_root,
                 manifests,
-                &self.workspace_members,
+                members,
                 self.linked_manifest_reader(),
             );
             self.linked_directories = found.links;
@@ -136,7 +112,7 @@ impl Resolver {
         let manifests = rewritten.as_deref().unwrap_or(manifests);
         let respelled = existing.and_then(|it| crate::named_registry::by_address(it, &self.client));
         let existing = respelled.as_ref().or(existing);
-        let others = self.projects_to_copy(manifests);
+        let others = self.projects_to_copy(manifests, members);
         let with_others;
         let around = if others.is_empty() {
             as_written
@@ -147,7 +123,7 @@ impl Resolver {
         let workspace = driver::Workspace {
             manifests: around,
             locked: existing,
-            packages: workspace_packages,
+            members,
         };
         if let Some(locked) = existing
             && self.lockfile_per_project
@@ -168,7 +144,11 @@ impl Resolver {
 
     /// The workspace projects beside `resolved`, where one of those can have a copy of
     /// them: an update hands over only the projects it changes.
-    fn projects_to_copy(&self, resolved: &[(String, PackageJson)]) -> Vec<(String, PackageJson)> {
+    fn projects_to_copy(
+        &self,
+        resolved: &[(String, PackageJson)],
+        members: &Members,
+    ) -> Vec<(String, PackageJson)> {
         let asks = |manifest: &PackageJson| {
             let optional = manifest.optional_dependencies.values().map(String::as_str);
             let mut specs = manifest
@@ -184,8 +164,8 @@ impl Resolver {
         if !copies {
             return Vec::new();
         }
-        self.workspace_member_importers
-            .values()
+        let paths = members.iter().map(|(_, member)| &member.importer);
+        paths
             .filter(|path| resolved.iter().all(|(known, _)| known != *path))
             .filter_map(|path| {
                 let manifest = self.project_root.join(path).join("package.json");
@@ -236,41 +216,34 @@ impl Resolver {
     /// name that `pnpm.overrides` targets, wherever, since the override may
     /// rewrite the spec into one of the above and we can't cheaply tell
     /// ahead of time.
-    fn is_prefetchable(
-        &self,
-        name: &str,
-        range: &str,
-        workspace_packages: &HashMap<String, String>,
-    ) -> bool {
+    fn is_prefetchable(&self, name: &str, range: &str, members: &Members) -> bool {
         let workspace_hit = (self.member_pick == MemberPick::Member || self.prefer_members)
-            && self.links_plain_range(name)
-            && workspace_packages
-                .get(name)
-                .is_some_and(|ws_v| version_satisfies(ws_v, range));
+            && members.get(name).is_some_and(|member| {
+                self.links_plain_range(member) && version_satisfies(&member.version, range)
+            });
         !range.contains(':')
             && !is_non_registry_specifier(range)
             && !self.override_rules.iter().any(|it| it.target.name == name)
             && !workspace_hit
     }
 
-    /// Whether a plain range that the project `name` meets links it.
-    pub(crate) fn links_plain_range(&self, name: &str) -> bool {
-        // The root is often named as the package that the workspace is for.
-        let root = self.workspace_root_name.as_deref() == Some(name)
-            && !self.workspace_members.contains_key(name);
-        self.plain_ranges.link(root)
+    /// Whether a plain range that `member` meets links it.
+    pub(crate) fn links_plain_range(&self, member: &Member) -> bool {
+        self.plain_ranges.link(member.is_root)
     }
 
     /// Whether an override decides `name`, for which the project at `path` asks
-    /// for `spec`.
+    /// for `spec`, in the workspace of `members`.
     pub fn override_decides(
         &self,
+        members: &Members,
         path: &str,
         manifest: &PackageJson,
         name: &str,
         spec: &str,
     ) -> bool {
-        let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
+        let project = [(path.to_string(), manifest.clone())];
+        let mut blocks = self.project_blocks(&project, members);
         let blocks = blocks.remove(path).unwrap_or_default();
         self.override_of((path, manifest), &blocks, name, spec)
             .is_some()
@@ -294,6 +267,14 @@ impl Resolver {
             .pick(&self.override_rules, name, spec, range, above)
     }
 
+    pub(crate) fn overrides_in_effect(&self) -> Overrides<'_> {
+        Overrides {
+            rules: &self.override_rules,
+            selection: self.override_selection,
+            root: &self.project_root,
+        }
+    }
+
     /// What pnpm records as the specifier of a dependency of the project at
     /// `importer` that an override gave `range`.
     pub(crate) fn override_specifier(&self, range: &str, importer: &str) -> String {
@@ -315,18 +296,19 @@ impl Resolver {
     pub(crate) fn project_blocks(
         &self,
         projects: &[(String, PackageJson)],
+        members: &Members,
     ) -> BTreeMap<String, Blocks> {
         if self.override_rules.iter().all(|rule| rule.block.is_empty()) {
             return BTreeMap::new();
         }
-        let members: BTreeSet<&String> = self.workspace_members.values().collect();
+        let members: BTreeSet<&String> = members.iter().map(|(_, it)| &it.importer).collect();
         // A linked directory is no member, which a range could stand for.
         let mut manifests: Vec<_> = projects
             .iter()
             .filter(|(path, _)| !self.linked_directories.contains(path) || members.contains(path))
             .cloned()
             .collect();
-        for path in self.workspace_member_importers.values() {
+        for path in members {
             if manifests.iter().any(|(known, _)| known == path) {
                 continue;
             }
@@ -399,6 +381,7 @@ impl Resolver {
         picked_peers: &PickedPeers,
         registries_in_keys: bool,
         existing: Option<&LockfileGraph>,
+        judged: &JudgedFinds<'_>,
     ) -> Result<LockfileGraph, Error> {
         let registries = self.client.named_registries();
         let by_address = aube_lockfile::keys_go_by_address(registries_in_keys);
@@ -468,20 +451,13 @@ impl Resolver {
             canonical.merge_registries();
         }
         if let Some(existing) = existing.filter(|_| !self.lockfile_per_project) {
-            canonical.keep_tree(existing, |package, name, locked| {
+            canonical.keep_tree(existing, judged, |package, name| {
                 let above = [(package.name.clone(), package.version.clone())];
                 let mut unlocked = self.unlocked.values();
-                let rules = self.override_rules.iter();
-                let mut wanted = rules
-                    .filter(|rule| rule.target.name == name)
-                    .filter_map(|rule| rule.replacement.as_deref());
-                // One that npm left alone can be out of range.
                 let is_peer = !package.is_own_dependency(name);
                 !package.ships(name)
                     && (is_peer && self.peers_unlocked
-                        || unlocked.any(|unlocked| unlocked(name, &[]) || unlocked(name, &above))
-                        || wanted
-                            .any(|wanted| !can_stand_for(locked, wanted, Some(&self.project_root))))
+                        || unlocked.any(|unlocked| unlocked(name, &[]) || unlocked(name, &above)))
             });
         }
 

@@ -3,6 +3,7 @@ use crate::{ResolveTask, Unlocked};
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockfileGraph, SectionPrecedence};
 use aube_manifest::PackageJson;
 use aube_util::name_match::NamePatternSet;
+use aube_workspace::Members;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Seed the BFS queue with direct deps from every importer manifest, each
@@ -17,7 +18,7 @@ pub(super) fn seed_direct_deps(
     manifests: &[(String, PackageJson)],
     ignored_optional_dependencies: &BTreeSet<String>,
     precedence: SectionPrecedence,
-    workspace_members: &BTreeMap<String, String>,
+    members: &Members,
     installs_peer: impl Fn(&str, &PackageJson, &str) -> bool,
     queue: &mut VecDeque<ResolveTask>,
     importers: &mut BTreeMap<String, Vec<DirectDep>>,
@@ -39,7 +40,7 @@ pub(super) fn seed_direct_deps(
             );
         }
         let links_members = importer_path == "." && precedence == SectionPrecedence::Npm;
-        let member = move |name: &str| workspace_members.get(name).filter(|_| links_members);
+        let member = move |name: &str| members.at_npm_root(name).filter(|_| links_members);
         let mut linked_members = BTreeSet::new();
         for aube_lockfile::Declaration {
             name,
@@ -55,20 +56,20 @@ pub(super) fn seed_direct_deps(
             let mut task =
                 ResolveTask::root(name.clone(), range.clone(), dep_type, importer_path.clone());
             // npm's link to a member ignores the specifier.
-            if let Some(path) = member(name.as_str()) {
-                task.range = format!("link:{path}");
+            if let Some(member) = member(name) {
+                task.range = format!("link:{}", member.importer);
                 linked_members.insert(name.as_str());
             }
             queue.push_back(task);
         }
         if links_members {
-            for (name, path) in workspace_members {
-                if linked_members.contains(name.as_str()) {
+            for (name, member) in members.iter() {
+                if !member.at_npm_root || linked_members.contains(name) {
                     continue;
                 }
                 let mut task = ResolveTask::root(
-                    name.clone(),
-                    format!("link:{path}"),
+                    name.to_string(),
+                    format!("link:{}", member.importer),
                     DepType::Production,
                     importer_path.clone(),
                 );

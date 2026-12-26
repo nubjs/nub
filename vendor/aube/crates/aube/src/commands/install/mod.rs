@@ -1112,8 +1112,11 @@ async fn run_inner(
     let mut manifest_reads = workspace_plan.manifest_reads;
     manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
     let left_out = workspace_plan.left_out;
-    let ws_package_versions = workspace_plan.ws_package_versions;
-    let ws_dirs = workspace_plan.ws_dirs;
+    let members = workspace_plan.members;
+    let ws_dirs: BTreeMap<String, std::path::PathBuf> = members
+        .iter()
+        .map(|(name, it)| (name.to_string(), importer_project_dir(&cwd, &it.importer)))
+        .collect();
     let lifecycle_manifests = workspace_plan.lifecycle_manifests;
     let default_trust_enabled = aube_settings::resolved::default_trust(&settings_ctx);
     // The setting's env and `.npmrc` sources, not only the CLI flag, decide
@@ -1576,7 +1579,7 @@ async fn run_inner(
             global_pnpmfile: opts.global_pnpmfile.as_deref(),
             pnpmfile: opts.pnpmfile.as_deref(),
             minimum_release_age_override: opts.minimum_release_age_override,
-            ws_package_versions: &ws_package_versions,
+            members: &members,
             write_lockfile: !opts.dry_run,
             prog_ref,
         })
@@ -3109,7 +3112,7 @@ async fn run_inner(
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
             let resolve_result = if has_workspace {
                 resolver
-                    .resolve_workspace(&manifests, resolve_start.graph, &ws_package_versions)
+                    .resolve_workspace(&manifests, resolve_start.graph, &members)
                     .await
             } else {
                 resolver.resolve(&manifest, resolve_start.graph).await

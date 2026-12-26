@@ -1189,8 +1189,8 @@ impl Linker {
                     //
                     // Gate on the resolver's decision, not just the
                     // name match. The resolver omits a `LockedPackage`
-                    // entry for workspace-resolved siblings (the
-                    // `workspace_packages` branch in resolve.rs only
+                    // entry for workspace-resolved siblings
+                    // (`link_member` in resolve/driver.rs only
                     // pushes a `DirectDep`, never inserts into
                     // `resolved`), so a `dep_path` with no package
                     // entry means "resolver picked the sibling". When

@@ -1,7 +1,8 @@
 use crate::commands::workspace_importer_path;
 use aube_lockfile::{ParseOptions, ProjectFold};
+use aube_workspace::{Member, Members};
 use miette::Context;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(super) struct WorkspaceInstallPlan {
@@ -15,8 +16,7 @@ pub(super) struct WorkspaceInstallPlan {
     /// The importer paths of the members the project's package manager leaves out
     /// ([`aube_util::NamelessMembers::LeftOut`]).
     pub left_out: Vec<String>,
-    pub ws_package_versions: HashMap<String, String>,
-    pub ws_dirs: BTreeMap<String, PathBuf>,
+    pub members: Members,
     pub lifecycle_manifests: Vec<(String, aube_manifest::PackageJson)>,
 }
 
@@ -44,19 +44,7 @@ pub(super) fn discover_workspace_plan(
 
     let mut manifests = vec![(".".to_string(), root_manifest.clone())];
     let mut manifest_reads = BTreeMap::new();
-    let mut ws_package_versions = HashMap::new();
-    let mut ws_dirs = BTreeMap::new();
     let mut left_out = Vec::new();
-
-    // Include the root package itself as a workspace target so
-    // sub-packages can use `workspace:*` to depend on it. The
-    // directory entry is needed for the linker to create symlinks
-    // into child packages' node_modules.
-    if let Some(ref name) = root_manifest.name {
-        let version = root_manifest.version.as_deref().unwrap_or("0.0.0");
-        ws_package_versions.insert(name.clone(), version.to_string());
-        ws_dirs.insert(name.clone(), cwd.to_path_buf());
-    }
 
     if has_workspace {
         let project_name = root_manifest.name.as_deref().unwrap_or("(unnamed)");
@@ -103,14 +91,8 @@ pub(super) fn discover_workspace_plan(
                     }
                 }
             }
-            if let Some(ref name) = pkg_manifest.name {
-                // pnpm accepts workspace members without versions. Use
-                // "0.0.0" so workspace protocol and bare `*` links can
-                // still resolve locally while specific ranges fail when
-                // they should.
+            if let Some(name) = &pkg_manifest.name {
                 let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
-                ws_package_versions.insert(name.clone(), version.to_string());
-                ws_dirs.insert(name.clone(), pkg_dir.clone());
                 tracing::debug!("  {name}@{version} ({rel_path})");
             }
 
@@ -139,11 +121,10 @@ pub(super) fn discover_workspace_plan(
         has_workspace,
         is_workspace_project,
         link_all_workspace_importers,
+        members: Members::new(&manifests, "."),
         manifests,
         manifest_reads,
         left_out,
-        ws_package_versions,
-        ws_dirs,
         lifecycle_manifests,
     })
 }
@@ -311,15 +292,8 @@ pub(crate) fn project_lockfile_graph(
 ) -> Option<aube_lockfile::LockfileGraph> {
     let mut subset = graph.subset_to_importer(importer_path, |_| true)?;
     keep_own_catalog_entries(&mut subset);
-    let projects = workspace_manifests
-        .iter()
-        .filter_map(|(path, manifest)| {
-            let name = manifest.name.as_deref()?;
-            let version = manifest.version.as_deref().unwrap_or("0.0.0");
-            Some((format!("{name}@{version}"), PathBuf::from(path)))
-        })
-        .collect();
-    link_projects(&mut subset, workspace_root, &projects);
+    let members = Members::new(workspace_manifests, ".");
+    link_projects(&mut subset, workspace_root, &members);
     if importer_path != "." {
         subset.rebase_local_paths(|path| root_to_member(workspace_root, importer_path, path));
     }
@@ -351,21 +325,18 @@ fn keep_own_catalog_entries(graph: &mut aube_lockfile::LockfileGraph) {
 /// The resolver leaves such a dependency under the project's `name@version`, which
 /// the shared-lockfile writer matches against the importers it writes. A lockfile
 /// with one importer has nothing to match, and would record a registry version.
-/// `projects` maps that `name@version`, with `0.0.0` for a versionless project, to
-/// the folder, relative to `base` as the graph's own paths are.
-fn link_projects(
-    graph: &mut aube_lockfile::LockfileGraph,
-    base: &Path,
-    projects: &BTreeMap<String, PathBuf>,
-) {
+/// The paths of `members` are relative to `base`, as the graph's own are.
+fn link_projects(graph: &mut aube_lockfile::LockfileGraph, base: &Path, members: &Members) {
     for dep in graph.importers.values_mut().flatten() {
         if graph.packages.contains_key(&dep.dep_path) {
             continue;
         }
-        let Some(dir) = projects.get(&dep.dep_path) else {
+        let of_its_version = |it: &&Member| dep.dep_path == format!("{}@{}", dep.name, it.version);
+        let Some(member) = members.get(&dep.name).filter(of_its_version) else {
             continue;
         };
-        let local = aube_lockfile::LocalSource::Link(dir.clone());
+        let dir = &member.importer;
+        let local = aube_lockfile::LocalSource::Link(PathBuf::from(dir));
         dep.dep_path = local.dep_path(&dep.name);
         // `package-lock.json` has an entry for the project, with what its
         // `package.json` says.
@@ -407,7 +378,11 @@ pub(crate) fn link_workspace_projects(
     {
         return Ok(());
     }
-    link_projects(graph, project_dir, &workspace_projects(project_dir)?);
+    link_projects(
+        graph,
+        project_dir,
+        &crate::commands::update::workspace_members(project_dir)?,
+    );
     Ok(())
 }
 
@@ -420,21 +395,10 @@ pub(crate) fn link_projects_of_update(
 ) -> miette::Result<()> {
     let mut deps = graph.importers.values().flatten();
     if deps.any(|dep| !graph.packages.contains_key(&dep.dep_path)) {
-        link_projects(graph, workspace_root, &workspace_projects(workspace_root)?);
+        let members = crate::commands::update::workspace_members(workspace_root)?;
+        link_projects(graph, workspace_root, &members);
     }
     Ok(())
-}
-
-/// The projects of the workspace `project_dir` is in, as [`link_projects`] takes
-/// them, with their folders relative to `project_dir`.
-fn workspace_projects(project_dir: &Path) -> miette::Result<BTreeMap<String, PathBuf>> {
-    let (versions, dirs) = crate::commands::update::workspace_members(project_dir)?;
-    let mut projects = BTreeMap::new();
-    for (name, dir) in &dirs {
-        let path = workspace_importer_path(project_dir, dir)?;
-        projects.insert(format!("{name}@{}", versions[name]), PathBuf::from(path));
-    }
-    Ok(projects)
 }
 
 /// A member's per-project lockfile, moved into the workspace-root frame the

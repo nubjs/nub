@@ -26,13 +26,8 @@ pub(super) async fn resolve_folders_and_peers(
     project_dir: &Path,
     manifest: &PackageJson,
 ) -> miette::Result<()> {
-    let (versions, dirs) = crate::commands::update::workspace_members(project_dir)?;
-    let mut members = BTreeMap::new();
-    for (name, dir) in dirs {
-        let path = crate::commands::workspace_importer_path(project_dir, &dir)?;
-        members.insert(name, path);
-    }
-    let is_member = |path: &str| members.values().any(|member| member == path);
+    let members = crate::commands::update::workspace_members(project_dir)?;
+    let is_member = |path: &str| members.iter().any(|(_, member)| member.importer == path);
     // npm's links to a folder inside the project, each with its own dependencies.
     let linked = graph.file_link_importers().into_iter();
     let linked: BTreeSet<String> = linked
@@ -119,8 +114,7 @@ pub(super) async fn resolve_folders_and_peers(
     let resolved = crate::commands::build_resolver(project_dir, manifest, catalogs, None, target)?
         // The pass that binds the peers afterwards leaves out what `target` doesn't allow.
         .with_root_path_peers(aube_util::RootPathPeers::Copy)
-        .with_workspace_member_importers(members)
-        .resolve_workspace(&projects, Some(&*graph), &versions)
+        .resolve_workspace(&projects, Some(&*graph), &members)
         .await;
     let resolved = match resolved.map_err(miette::Report::new) {
         // Without a peer the lockfile is still what it was.
