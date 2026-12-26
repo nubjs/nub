@@ -1646,6 +1646,16 @@ pub(crate) fn scope_config_to_pin(root: &Path) -> Result<()> {
     apply_config_scope(None, root, ConfigScopeNoise::Silent)
 }
 
+/// Whether the package manager of the project at `root` applies its `resolutions`.
+fn reads_resolutions(root: &Path) -> bool {
+    let detected = resolve_project_identity(root, IdentityStrictness::Lenient).unwrap_or(None);
+    let role = active_role(detected.as_ref(), root);
+    let version = nub_core::pm::resolve::declared_pm_version(root, role.display());
+    let major = version.and_then(|version| parse_major_minor(&version).0);
+    cached_aube_manifest(&root.join("package.json"))
+        .is_some_and(|manifest| config_scope::reads_resolutions(role, major, &manifest))
+}
+
 /// [`apply_config_scope`] for the `pnpm-lock.yaml` that `nub import` writes. pnpm's is
 /// the config it goes with, unless the project is pinned to Nub: the lockfile being
 /// read still makes it a project of the package manager it leaves. The defaults are

@@ -1,10 +1,12 @@
 //! What a lockfile converted from another package manager's records of the project's
-//! overrides.
+//! dependencies and overrides.
 
 use crate::Resolver;
 use crate::local_source::{is_declared_source, is_non_registry_specifier};
 use crate::semver_util::version_satisfies;
-use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, LockfileKind, SectionPrecedence};
+use aube_lockfile::{
+    DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind, SectionPrecedence,
+};
 use aube_manifest::PackageJson;
 use aube_util::overrides::{OverrideRule, OverrideSelection, Segment, compile};
 use std::collections::BTreeMap;
@@ -121,6 +123,61 @@ impl Resolver {
         reached && edges.iter().all(answered)
     }
 
+    /// Give each dependency of `projects` in `graph`, read from another format, the one row
+    /// that a lockfile of `kind` has for it, from the section that its package manager
+    /// installs. A `bun.lock` has a row for each section that declares the dependency, npm
+    /// prefers another one than pnpm, and takes the root's link to a project for a
+    /// production dependency whatever declares it.
+    ///
+    /// The version of one section stays if it fits the range of the other. Otherwise the row
+    /// does, and a frozen install refuses the lockfile.
+    pub fn record_sections(
+        &self,
+        graph: &mut LockfileGraph,
+        kind: LockfileKind,
+        projects: &[(String, PackageJson)],
+    ) {
+        // The writer of a `bun.lock` goes by the manifests.
+        if kind == LockfileKind::Bun {
+            return;
+        }
+        let precedence = SectionPrecedence::of(kind);
+        for (path, manifest) in projects {
+            let Some(mut deps) = graph.importers.remove(path) else {
+                continue;
+            };
+            let ignored = Default::default();
+            let precedence = precedence.for_importer(path);
+            // The writer of npm's lockfile installs every project in every mode, whatever
+            // section the root's link to it is from.
+            let declared =
+                aube_lockfile::declared_dependencies(manifest, &ignored, precedence, |_| false);
+            let declared: BTreeMap<_, _> = declared.map(|it| (it.name, it)).collect();
+            let is_installed = |dep: &DirectDep| {
+                let declared = declared.get(&dep.name);
+                declared.is_some_and(|it| it.dep_type == dep.dep_type)
+            };
+            deps.sort_by_key(|dep| (dep.name.clone(), !is_installed(dep)));
+            deps.dedup_by(|dep, kept| dep.name == kept.name);
+            for dep in deps.iter_mut().filter(|dep| !is_installed(dep)) {
+                let Some(declared) = declared.get(&dep.name) else {
+                    continue;
+                };
+                let catalog = self.resolve_catalog_spec(&dep.name, declared.range);
+                let catalog = catalog.ok().flatten();
+                let range = catalog.as_ref().map_or(declared.range, |(_, range)| range);
+                let locked = graph.packages.get(&dep.dep_path);
+                if dep.specifier.as_ref().is_none_or(|it| it == declared.range)
+                    || locked.is_some_and(|locked| self.answers(graph, locked, range))
+                {
+                    dep.dep_type = declared.dep_type;
+                    dep.specifier = Some(declared.range.clone());
+                }
+            }
+            graph.importers.insert(path.clone(), deps);
+        }
+    }
+
     /// Record in `graph`, read from another format for one of `kind`, the overrides in
     /// force now, those of `projects`' new package manager.
     ///
@@ -131,7 +188,8 @@ impl Resolver {
     ///
     /// pnpm's format has an override's value as the specifier of a direct dependency it
     /// decides, every other what the project declares. One that is neither shows that
-    /// the lockfile was out of date before, and stays.
+    /// the lockfile was out of date before, and stays. So does the value of an override
+    /// that is still in force, whatever version is locked.
     pub fn record_overrides(
         &self,
         graph: &mut LockfileGraph,
@@ -172,18 +230,17 @@ impl Resolver {
             let mut deps = graph.importers.remove(path).unwrap_or_default();
             for dep in &mut deps {
                 let declared = declared.get(&dep.name).copied();
-                if let Some(range) = declared {
-                    // A lockfile of Yarn 2 and later is read without one.
-                    dep.specifier.get_or_insert_with(|| range.clone());
-                }
-                let declared = declared.or_else(|| manifest.peer_dependencies.get(&dep.name));
-                let Some((declared, specifier)) = declared.zip(dep.specifier.as_mut()) else {
+                let Some(declared) = declared.or_else(|| manifest.peer_dependencies.get(&dep.name))
+                else {
                     continue;
                 };
+                // A lockfile of Yarn 2 and later is read without one.
+                let specifier = dep.specifier.get_or_insert_with(|| declared.clone());
+                let recorded = specifier.clone();
                 // Whichever pnpm wrote it.
                 let records = |value: &str| {
                     let mut all = OverrideSelection::ALL.iter();
-                    all.any(|pnpm| pnpm.records(specifier, value, path))
+                    all.any(|pnpm| pnpm.records(&recorded, value, path))
                 };
                 let is_value = |rule: &OverrideRule| {
                     let value = rule.replacement.as_deref();
@@ -200,7 +257,8 @@ impl Resolver {
                     let catalog = self.resolve_catalog_spec(&dep.name, value).ok().flatten();
                     let range = catalog.as_ref().map_or(value, |(_, range)| range);
                     let locked = graph.packages.get(&dep.dep_path);
-                    if locked.is_some_and(|locked| self.answers(graph, locked, range)) {
+                    let stays = recorded != *declared && records(value);
+                    if stays || locked.is_some_and(|locked| self.answers(graph, locked, range)) {
                         *specifier = self.override_specifier(range, path);
                     }
                 }

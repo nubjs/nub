@@ -79,7 +79,7 @@ impl ProjectChecks {
 }
 
 /// The project that a dependency asks for.
-struct Asked<'a> {
+pub(crate) struct Asked<'a> {
     name: &'a str,
     range: &'a str,
     /// With `workspace:`.
@@ -227,7 +227,11 @@ impl LockfileGraph {
     }
 
     /// `None` for a path, and for a tag, which says nothing about the version.
-    fn asked_project<'a>(&'a self, dependency: &'a str, spec: &'a str) -> Option<Asked<'a>> {
+    pub(crate) fn asked_project<'a>(
+        &'a self,
+        dependency: &'a str,
+        spec: &'a str,
+    ) -> Option<Asked<'a>> {
         let entry = self.catalog_specifier(dependency, spec);
         let spec = entry.unwrap_or(spec);
         let (name, range, workspace) = match parse_workspace_spec(spec) {

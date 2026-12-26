@@ -11085,14 +11085,15 @@ fn switch_pm(
                     crate::pm_engine::use_nub::nest_bun_catalogs(obj);
                 })?;
             }
-            if crate::pm_engine::use_nub::respell_resolutions_for_pnpm(&root)? {
-                println!("  package.json: resolutions written without `npm:` before a range");
+            let settings = settings.expect("read for pnpm");
+            for line in settings.settle_resolutions(&root, &version)? {
+                println!("  {line}");
             }
             for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
                 println!("  {line}");
             }
             let mut moved = SettingsMove::read(&root, &version)?;
-            moved.settle(&root, settings.expect("read for pnpm"));
+            moved.settle(&root, settings);
             for line in moved.write(&root)? {
                 println!("  {line}");
             }
@@ -11125,11 +11126,17 @@ fn switch_pm(
     if name == "pnpm" {
         // pnpm 11+ refuses a frozen install of a lockfile that does not record
         // the pinned pnpm, and every alignment above writes only the project
-        // document. A failure (offline) leaves it to the next install.
+        // document. An older one may not even read a lockfile that does. A failure
+        // (offline) leaves it to the next install.
+        let recorded_pnpm = || crate::pm_engine::pnpm_lockfile_version(&root);
+        let had_one = recorded_pnpm().is_some();
         match crate::pm_engine::sync_pnpm_package_manager_pin(&root) {
             Ok(Some(recorded)) => println!(
                 "  pnpm-lock.yaml: packageManagerDependencies = pnpm@{recorded} (+integrity)"
             ),
+            Ok(None) if had_one && recorded_pnpm().is_none() => {
+                println!("  pnpm-lock.yaml: packageManagerDependencies removed");
+            }
             Ok(None) => {}
             Err(e) => eprintln!(
                 "nub: could not record pnpm@{version} in pnpm-lock.yaml: {e:#}\n\

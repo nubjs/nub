@@ -438,7 +438,7 @@ pub struct ResolutionSettings {
 }
 
 /// A direct dependency of a workspace importer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectDep {
     pub name: String,
     /// The dep_path key in the lockfile (e.g., "is-odd@3.0.1")

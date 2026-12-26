@@ -951,6 +951,25 @@ pub fn bun_selector(key: &str) -> Option<(Option<Segment>, Segment)> {
     Some((parent, target.read_as_bun(false)?))
 }
 
+/// `key` as pnpm writes it, which takes one parent at most and stops on a key with a
+/// second `>` or a `/`. Says too whether it means less there: pnpm has no form for the
+/// packages further below a parent. `None` for a key it can't write at all.
+pub fn pnpm_selector(key: &str) -> Option<(String, bool)> {
+    // The `/` in the address of a `file:` isn't Yarn's. No key of Yarn's has one.
+    if key.replace("npm:", "").contains(':') {
+        return Some((key.to_string(), false));
+    }
+    let (block, parents, target) = parse_key(key)?;
+    let holders = (block.into_iter()).flat_map(|holder| [holder, Segment::wildcard()]);
+    let above = holders.chain(parents).skip_while(Segment::is_wildcard);
+    let (further, named): (Vec<_>, Vec<_>) = above.partition(Segment::is_wildcard);
+    match &named[..] {
+        [] => Some((target.to_string(), false)),
+        [parent] => Some((format!("{parent}>{target}"), !further.is_empty())),
+        _ => None,
+    }
+}
+
 /// The package an override key targets, ancestor chains included
 /// (`parent>foo`, `**/foo` and `parent/foo@^1` all target `foo`).
 pub fn target_name(key: &str) -> Option<String> {
@@ -1458,6 +1477,30 @@ mod tests {
         let older = OverrideSelection::of_pnpm((11, 28, 6))[0];
         assert!(older.records("workspace:./ui", "workspace:./ui", "app"));
         assert!(!older.records("workspace:../ui", "workspace:./ui", "app"));
+    }
+
+    #[test]
+    fn pnpm_writes_a_target_and_at_most_one_parent() {
+        for (key, plain) in [
+            ("a", "a"),
+            ("@s/a@^1", "@s/a@^1"),
+            ("**/a", "a"),
+            ("**/@s/a", "@s/a"),
+            ("a/b", "a>b"),
+            ("@s/a@1.0.0/@s/b@^2", "@s/a@1.0.0>@s/b@^2"),
+            ("**/a/b", "a>b"),
+            ("a>b@>=1 <2", "a>b@>=1 <2"),
+            ("a@npm:c@^1", "a@npm:c@^1"),
+            ("a@file:./b/c", "a@file:./b/c"),
+        ] {
+            assert_eq!(pnpm_selector(key), Some((plain.into(), false)), "{key}");
+        }
+        for key in ["a/**/b", "**/a/**/b", "a>**>b"] {
+            assert_eq!(pnpm_selector(key), Some(("a>b".into(), true)), "{key}");
+        }
+        for key in ["a/b/c", "a>b>c", "a>**>b>**>c", "a>**>b/c", "//", ""] {
+            assert_eq!(pnpm_selector(key), None, "{key}");
+        }
     }
 
     #[test]

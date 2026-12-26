@@ -73,6 +73,13 @@ pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Resu
     crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Pnpm)
 }
 
+/// Whether `path` is pnpm's lockfile, and not one of Nub's own in the same format.
+fn is_pnpms(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("pnpm-lock.") && name.ends_with(".yaml"))
+}
+
 /// The text [`write`] puts in the file.
 pub(crate) fn render(
     path: &Path,
@@ -85,8 +92,11 @@ pub(crate) fn render(
         to_pnpm_yaml(&lockfile, writer).map_err(|e| Error::parse(path, e.to_string()))?;
     // The env document (pnpm 11+'s package-manager pin) belongs to the
     // package-manager sync, not to this writer: carry the one on disk
-    // across, as pnpm's `save_value_to_path` does.
-    if let Some(env) = super::env::preserved_env_document(path) {
+    // across, as pnpm's `save_value_to_path` does. Nub's own lockfile has none, so
+    // one that was renamed from pnpm's loses it here.
+    if is_pnpms(path)
+        && let Some(env) = super::env::preserved_env_document(path)
+    {
         yaml = super::env::compose_with_env_document(&env, &yaml);
     }
     Ok(yaml)
@@ -123,10 +133,7 @@ pub(super) fn build(
     manifest: &PackageJson,
 ) -> Result<Built, Error> {
     // `pnpm-lock.<branch>.yaml` under `gitBranchLockfile`.
-    let native_pnpm_aliases = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("pnpm-lock.") && name.ends_with(".yaml"));
+    let native_pnpm_aliases = is_pnpms(path);
     let plain = match graph.names_registries() {
         true => None,
         false => graph.without_registries(),
