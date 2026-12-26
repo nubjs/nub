@@ -1,9 +1,9 @@
 ---
 title: Package manager
-description: Nub's install engine — the commands, the package.json fields and settings that shape dependency resolution, install-time security checks, and compatibility with npm, pnpm, Bun, and Yarn projects.
+description: Nub's install engine. Covers the commands, the package.json fields and settings that shape dependency resolution, install-time security checks, and compatibility with npm, pnpm, Bun, and Yarn projects.
 ---
 
-Nub has its own install engine: it resolves the dependency graph, writes the lockfile, and links `node_modules`. Its CLI follows pnpm's, so the verbs and flags are the ones you already type.
+Nub has its own install engine. It resolves the dependency graph, writes the lockfile, and links `node_modules`. Its commands and flags follow pnpm's:
 
 ```bash
 nub install               # install what package.json declares
@@ -12,7 +12,7 @@ nub update --latest       # move ranges to the newest release
 nub dedupe                # collapse duplicate versions
 ```
 
-A project Nub owns gets a `nub.lock`. In a repo that already uses npm, pnpm, Yarn, or Bun, Nub installs with that tool's lockfile instead — see [lockfile compatibility](#lockfile-compatibility).
+A project Nub owns gets a `nub.lock`. In a repo that already uses npm, pnpm, Yarn, or Bun, Nub installs with that tool's lockfile instead (see [lockfile compatibility](#lockfile-compatibility)).
 
 ## CLI
 
@@ -32,11 +32,11 @@ nub ci                           # clean install from the lockfile
 nub ci -P                        # clean install, no devDependencies
 ```
 
-A frozen install (`--frozen-lockfile` and `nub ci`) follows the project's package manager, at its pinned version:
+A frozen install (`--frozen-lockfile` or `nub ci`) follows the rules of the project's package manager, at its pinned version:
 
-- In npm and Bun projects, a changed range in `package.json` passes when the locked version still satisfies it, as with `npm ci` and `bun install --frozen-lockfile`.
-- With `nub.lock`, `pnpm-lock.yaml`, or `package-lock.json`, a dependency change inside a `file:` package updates the lockfile on the next install. Frozen installs fail until it does. A project pinned to pnpm older than 11.28.7 passes frozen after a `package.json` change, as that pnpm does.
-- A `file:` tarball that no longer matches its recorded checksum is refused, whichever lockfile the project has.
+- **npm and Bun projects:** a changed range in `package.json` passes if the locked version still satisfies it, as with `npm ci` and `bun install --frozen-lockfile`.
+- **`file:` packages:** with `nub.lock`, `pnpm-lock.yaml`, or `package-lock.json`, a dependency change inside one updates the lockfile on the next install. Until then, a frozen install fails.
+- **`file:` tarballs:** a frozen install refuses one that no longer matches its recorded checksum, whichever lockfile the project has.
 
 In CI, `nub install` fails if the lockfile is out of date. To update it there anyway, pass `--no-frozen-lockfile`:
 
@@ -72,7 +72,7 @@ The accepted flags are pnpm's spellings:
 --libc <libc>
 ```
 
-Packages like `esbuild` and `rollup` ship one prebuilt binary per platform as optional dependencies, and an install picks the one matching the current machine. Pass `--os`, `--cpu`, or `--libc` to pick a different one, for example when building a Linux container image on a Mac:
+Packages such as `esbuild` and `rollup` ship one prebuilt binary per platform, as optional dependencies. An install picks the one for the current machine. To pick another, such as Linux binaries for a container image built on a Mac, pass `--os`, `--cpu`, or `--libc`:
 
 ```bash
 nub install --os linux --cpu x64        # Linux x64 binaries
@@ -81,7 +81,7 @@ nub install --os current,linux          # this machine and Linux
 nub install --os '*' --cpu '*'          # every platform variant
 ```
 
-Each flag is repeatable and takes a comma-separated list. A flag overrides `supportedArchitectures` for the axis it names, for that run only.
+Each flag is repeatable and takes a comma-separated list. It overrides `supportedArchitectures` for its own axis, for that run only.
 
 Three flags control output. Each works on every install-family command, before or after the verb:
 
@@ -139,7 +139,7 @@ nub remove -w <pkg>        # remove from the workspace root
 
 ### `nub update`
 
-Re-resolves direct and indirect dependencies within their ranges and raises each direct `^`/`~` range to the version it resolved. With `--latest`, it rewrites ranges to the newest release. A `catalog:` dependency's range is rewritten in the catalog that defines it, so every project using that entry moves together:
+Re-resolves direct and indirect dependencies within their ranges, and raises each direct `^`/`~` range to the version it resolved. With `--latest`, it rewrites ranges to the newest release. Either way, a `catalog:` range changes in the catalog that defines it, so every project using that entry moves together.
 
 ```bash
 nub update                 # up — refresh all deps within range
@@ -157,7 +157,7 @@ nub update -P              # production only
 nub update --lockfile-only # refresh the lockfile, leave node_modules alone
 ```
 
-In a workspace, `nub update` acts on the project you run it in, so at the workspace root it updates the root's own dependencies and every other project keeps its locked versions. To update a package a member declares, select the member with `--filter`, or pass `-r` to update it in every project that has it:
+In a workspace, `nub update` acts only on the project you run it in, even at the root. Every other project keeps its locked versions. To update a package a member declares, select the member with `--filter`, or pass `-r` to update it in every project that has it:
 
 ```bash
 nub --filter frontend update @sveltejs/kit
@@ -221,7 +221,7 @@ store        config        pkg
 publish      pack          dlx          create
 ```
 
-A scoped package is published to the registry of its scope, even when `--registry` names another one:
+Nub publishes a scoped package to its scope's registry, even if `--registry` names another one:
 
 ```ini title=".npmrc"
 @acme:registry=https://npm.example.com/
@@ -233,11 +233,11 @@ To take a version back from any registry, name the registry:
 nub unpublish @acme/ui@1.0.0 --registry https://npm.example.com/
 ```
 
-The [package meta-manager](/docs/pm), `nub pm`, is a separate tool. It fetches and runs the exact pnpm, npm, or Yarn release a project pins, as corepack does.
+The [package meta-manager](/docs/pm), `nub pm`, is a separate tool. It fetches and runs the exact pnpm, npm, or Yarn release a project pins, as Corepack does.
 
 ## Global installs
 
-Passing `-g` installs a package for your user rather than a project, and links its executables onto your `PATH`:
+Passing `-g` installs a package for your user, not a project, and links its executables onto your `PATH`:
 
 ```bash
 nub add -g cowsay          # or: nub install -g cowsay
@@ -263,11 +263,11 @@ Point it elsewhere with a setting:
 nub config set --global global-bin-dir ~/bin
 ```
 
-Run `nub bin -g` to print the directory in use, and `nub root -g` for where the packages live.
+To print the directory in use, run `nub bin -g`. To see where the packages live, run `nub root -g`.
 
 ### PATH setup
 
-Most Linux distributions already put `~/.local/bin` on `PATH`; macOS does not. When the directory is missing from `PATH` after a global install, Nub adds it to your shell profile and says so:
+Most Linux distributions already put `~/.local/bin` on `PATH`, but macOS doesn't. If the directory isn't on `PATH` after a global install, Nub adds it to your shell profile and says so:
 
 ```console
 $ nub add -g cowsay
@@ -276,11 +276,11 @@ Linked 2 bins into /Users/you/.local/bin
   Restart your shell, or source that file, to pick it up.
 ```
 
-Nub writes the line once, under a `# nub global bin` marker, for bash, zsh, and fish. When it cannot write a profile, it prints the line to add by hand.
+Nub writes the line once, under a `# nub global bin` marker, for bash, zsh, and fish. On Windows, or if it can't write a profile, it tells you what to add.
 
 ### Name collisions
 
-The executable directory is shared, so a name may already be taken. Nub replaces an entry only when it created that entry itself; otherwise it keeps your file and says what it skipped:
+The executable directory is shared, so a name may already be taken. Nub replaces an entry only if Nub created it. Otherwise, it keeps your file and says what it skipped:
 
 ```console
 $ nub add -g cowsay
@@ -290,11 +290,11 @@ exists and was not created by this tool; remove it to link cowsay
 
 ## Resolution
 
-Resolution decides which version of each package ends up in the graph. Every field below lives in `package.json`.
+Every field below lives in `package.json`.
 
 ### `overrides`
 
-Force one version of a package everywhere in the graph. A selector is a bare name, a name with a range, a path for a direct dependency, a nested object for any depth below a package, or `$name` to reuse your own dependency's range.
+Force one version of a package everywhere in the graph. Use `$name` as the version to reuse your own dependency's range. A selector can be a bare name, a name with a range, a path for a direct dependency, or a nested object for any depth below a package:
 
 ```json title="package.json"
 {
@@ -308,7 +308,7 @@ Force one version of a package everywhere in the graph. A selector is a bare nam
 }
 ```
 
-When several selectors match a dependency, only one applies: nested objects first, then parent paths, then the narrowest range (any range beats a bare name), then first declared. In a pnpm, npm, or Bun project, precedence follows that package manager instead (for pnpm, the pinned version).
+If several selectors match a dependency, only one applies. The order is nested objects, then parent paths, then the narrowest range (any range beats a bare name), then the first declared. In a project another package manager owns, precedence follows that tool instead (for pnpm, the pinned version).
 
 <Callout>
 Read the [full docs](https://pnpm.io/settings/dependency-resolution#overrides) on pnpm.io.
@@ -316,7 +316,7 @@ Read the [full docs](https://pnpm.io/settings/dependency-resolution#overrides) o
 
 ### `resolutions`
 
-The same pins in Yarn's spelling, with the same selectors. When both fields pin a package, `overrides` wins.
+The same pins in Yarn's spelling, with the same selectors except nested objects. If both fields use one selector, `overrides` wins.
 
 ```json title="package.json"
 {
@@ -332,7 +332,7 @@ Read the [full docs](https://yarnpkg.com/configuration/manifest#resolutions) on 
 
 ### `packageExtensions`
 
-Patch a dependency's own manifest at resolve time, adding to its `dependencies`, `optionalDependencies`, `peerDependencies`, or `peerDependenciesMeta`. Use it when a published package declares a peer it doesn't need, or omits one it does. An extension only adds what is missing and never replaces a declared range.
+Patch a dependency's own manifest at resolve time. Use it when a published package declares a peer it doesn't need, or omits one it does. An extension can add to `dependencies`, `optionalDependencies`, `peerDependencies`, or `peerDependenciesMeta`. It only adds what's missing, and never replaces a declared range.
 
 ```json title="package.json"
 {
@@ -350,9 +350,9 @@ Patch a dependency's own manifest at resolve time, adding to its `dependencies`,
 Read the [full docs](https://pnpm.io/settings/dependency-resolution#packageextensions) on pnpm.io.
 </Callout>
 
-The top-level field applies in a Nub-owned project. A pnpm project uses `pnpm.packageExtensions`, and a Yarn project uses `packageExtensions` in `.yarnrc.yml`.
+The top-level field applies in a Nub-owned project. A pnpm project uses `pnpm.packageExtensions` up to pnpm 10, and `packageExtensions` in `pnpm-workspace.yaml` from pnpm 11. A Yarn project uses `packageExtensions` in `.yarnrc.yml`.
 
-Nub also applies a bundled database of these repairs, so most undeclared dependencies resolve with no configuration. It covers what Nub's phantom detector finds across the 10,000 most-downloaded packages on npm, plus every rule from Yarn's curated database. It ships separately as [@nubjs/extensions](https://www.npmjs.com/package/@nubjs/extensions) for other tools to read.
+Nub also applies a bundled database of these repairs, so most undeclared dependencies resolve with no configuration. It covers what Nub's phantom detector finds across the 10,000 most-downloaded packages on npm, plus every rule from Yarn's curated database. Other tools can read it as [@nubjs/extensions](https://www.npmjs.com/package/@nubjs/extensions). To turn it off:
 
 ```ini title=".npmrc"
 # resolve every manifest exactly as published, repairing nothing
@@ -361,7 +361,7 @@ ignore-compatibility-db=true
 
 ### `patchedDependencies`
 
-Apply a patch file to a package's contents, keyed by name and version. `nub patch <pkg>@<version>` opens an editable copy of the package, and `nub patch-commit` writes the patch and this entry. Patching the same package again starts from its patched files, and the commit rewrites the patch with all of the changes. A key that matches no installed package fails the install, or warns in a Bun project as Bun does.
+Apply a patch file to a package's contents, keyed by name and version. To open an editable copy of the package, run `nub patch <pkg>@<version>`. Then `nub patch-commit` writes the patch and this entry. Patching the same package again starts from its patched files, and the commit rewrites the patch with all the changes. A key that matches no installed package fails the install, or warns in a Bun project, as Bun does.
 
 ```json title="package.json"
 {
@@ -393,7 +393,7 @@ Read the [full docs](https://docs.npmjs.com/cli/v11/configuring-npm/package-json
 
 ### `workspaces.catalog`
 
-Name a version once and let every member reference it. The default catalog is `catalog:`, and a named catalog is `catalog:<name>`. A reference to an undefined entry fails the install.
+Name a version once, and let every member reference it. The default catalog is `catalog:`, and a named one is `catalog:<name>`. A reference to an undefined entry fails the install.
 
 ```json title="package.json"
 {
@@ -413,12 +413,12 @@ Name a version once and let every member reference it. The default catalog is `c
 ```
 
 <Callout>
-Read the [full docs](https://pnpm.io/catalogs) on pnpm.io. The `catalog:` syntax matches pnpm's; the definitions live in `package.json` rather than `pnpm-workspace.yaml`.
+Read the [full docs](https://pnpm.io/catalogs) on pnpm.io. The `catalog:` syntax matches pnpm's. The definitions live in `package.json`, not `pnpm-workspace.yaml`.
 </Callout>
 
 ### `allowScripts`
 
-Which dependencies may run install scripts — see [lifecycle scripts](#lifecycle-scripts). The field applies in every project, whichever tool owns it. A registry dependency is keyed by name and anything else by its full specifier, a git dependency also by its repository (see [git dependencies](#git-dependencies)), and a `false` beats any allow:
+Which dependencies may run install scripts (see [lifecycle scripts](#lifecycle-scripts)). The field applies in every project, whichever tool owns it. A registry dependency is keyed by its name or `name@version`, and anything else by its full specifier. A git dependency can also be keyed by its repository (see [git dependencies](#git-dependencies)). A `false` beats any allow:
 
 ```json title="package.json"
 {
@@ -431,12 +431,12 @@ Which dependencies may run install scripts — see [lifecycle scripts](#lifecycl
 ```
 
 <Callout>
-Version 12 of npm gates its own install scripts on this same field, so one map covers both tools. Read npm's [approve-scripts docs](https://docs.npmjs.com/cli/v12/commands/npm-approve-scripts).
+Version 12 of npm gates its own install scripts on this same field, so one map covers both tools' registry packages. Read npm's [approve-scripts docs](https://docs.npmjs.com/cli/v12/commands/npm-approve-scripts).
 </Callout>
 
 ### `dependenciesMeta`
 
-Per-dependency flags. Setting `injected` copies a workspace dependency instead of linking it, and `built: false` denies that package's install scripts.
+Per-dependency flags. Set `injected` to copy a workspace dependency instead of linking it, and `built: false` to deny a package's install scripts:
 
 ```json title="package.json"
 {
@@ -487,7 +487,7 @@ Read the [full docs](https://pnpm.io/settings/dependency-resolution#alloweddepre
 
 ### `engines`
 
-The Node and package-manager versions the project requires. Nub provisions the Node named here, and `engineStrict` decides whether a mismatch warns or fails. In Bun and Yarn 2+ projects it only warns, since neither tool checks the field.
+The Node and package-manager versions the project requires. Nub provisions the Node named here. The `engineStrict` setting decides whether a mismatch warns or fails. In Bun and Yarn 2+ projects, a mismatch only warns, because neither tool checks the field.
 
 ```json title="package.json"
 {
@@ -503,7 +503,7 @@ Read the [full docs](https://pnpm.io/package_json#engines) on pnpm.io.
 
 ## Settings
 
-Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc` and `npm_config_*` environment variables. In a pnpm project, `pnpm-workspace.yaml` can set everything but auth, and it wins. On pnpm 11 and 12, `.npmrc` counts only for registries and auth. The setting names are pnpm's:
+Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc` and `npm_config_*` environment variables. In a pnpm project, `pnpm-workspace.yaml` can set everything but auth, TLS, proxies, and layout, and it beats `.npmrc`. On pnpm 11 and later, `.npmrc` counts only for registry, auth, network, and layout settings, so put the rest in `pnpm-workspace.yaml`. The setting names are pnpm's:
 
 | Key | Reference |
 |---|---|
@@ -527,23 +527,23 @@ Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc`
 | `engineStrict` | [pnpm.io](https://pnpm.io/settings/cli#enginestrict) |
 | `registries`, `namedRegistries` | [pnpm.io](https://pnpm.io/settings/dependency-resolution#registries) |
 
-Nub's own config file, `nub.jsonc`, adds four [install fields](/docs/config#install). The layout fields `linker` and `publicHoist` apply in every project. The cooling-window fields `minimumReleaseAge` and `minimumReleaseAgeExclude` apply only when Nub owns the project.
+Nub's own config file, `nub.jsonc`, adds four [install fields](/docs/config#install). The layout fields, `linker` and `publicHoist`, apply in every project. The cooling-window fields, `minimumReleaseAge` and `minimumReleaseAgeExclude`, apply only if Nub owns the project.
 
 ## Layout
 
-The default `node_modules` layout is isolated under every incumbent: direct dependencies sit at the top level, and everything else links from a virtual store. A project that relies on undeclared (phantom) dependencies can switch to npm's flat layout:
+The default `node_modules` layout is isolated, whichever package manager owns the project. Direct dependencies sit at the top level, and everything else links from a virtual store. If a project relies on undeclared (phantom) dependencies, switch to npm's flat layout:
 
 ```ini title=".npmrc"
 node-linker=hoisted
 ```
 
-The `--node-linker hoisted` flag does the same for one command, and [`install.linker`](/docs/config#installlinker) sets it in `nub.jsonc`. When an undeclared package fails to resolve at runtime, Nub's error names it and points at this setting.
+The `--node-linker hoisted` flag does the same for one command. In `nub.jsonc`, the field is [`install.linker`](/docs/config#installlinker). If an undeclared package fails to resolve at runtime, Nub's error names it and points at this setting.
 
 [Store and layout](/docs/install/virtual-store) covers the shared store, the hoisting settings, and where Nub keeps packages on disk.
 
 ## Lifecycle scripts
 
-Dependencies can declare `preinstall`, `install`, and `postinstall` scripts. Nub denies them by default, and you allow the packages that may build:
+Dependencies can declare `preinstall`, `install`, and `postinstall` scripts. Nub denies them by default. You allow the packages that may build:
 
 ```bash
 nub approve-builds                # approve packages, then build them
@@ -552,18 +552,16 @@ nub rebuild                       # re-run already-approved scripts
 nub install --ignore-scripts      # skip project and dependency scripts
 ```
 
-Approving builds runs the approved packages' scripts in the same invocation, as pnpm does. No follow-up install is needed.
+In any project, permission comes from the [`allowScripts`](#allowscripts) field. A project owned by another package manager can also use that tool's own field:
 
-Permission comes from the [`allowScripts`](#allowscripts) field in any project. A project owned by another package manager can also use that tool's own field:
-
-- pnpm: `pnpm.onlyBuiltDependencies`, `pnpm.allowBuilds`
+- pnpm: `onlyBuiltDependencies`, `allowBuilds`
 - Bun: `trustedDependencies`
 
-`dangerouslyAllowAllBuilds=true` runs every build script except the ones denied.
+To run every build script except the denied ones, set `dangerouslyAllowAllBuilds=true`.
 
 ### Unapproved build scripts
 
-An install that meets a build script nobody has approved fails with `ERR_NUB_IGNORED_BUILDS`, as pnpm does. It fails last, once `node_modules` is linked and the approved builds and your project's own scripts have run, so the only step left is the decision:
+An install that meets a build script nobody has approved fails with `ERR_NUB_IGNORED_BUILDS`, as in pnpm 11 and later. It fails last, after `node_modules` is linked and approved builds and your project's own scripts have run. Only the decision is left:
 
 ```console wide
 # captured: nub 0.9.7 dev build, core-js@3.40.0 — no allowScripts entry
@@ -578,13 +576,19 @@ ERR_NUB_IGNORED_BUILDS
         build scripts, or set `strictDepBuilds=false` to install without them.
 ```
 
-Approve the package with `nub approve-builds`, or deny it to keep it skipped: `nub approve-builds '!<pkg>'` and `nub add --allow-build='!<pkg>'` both record `false`. `--allow-build` will not approve a package the project already denies; change that entry instead. To skip unapproved builds with a warning rather than fail, set `strictDepBuilds=false` in `.npmrc`. Global installs and `nubx` never fail on one.
+You can:
 
-`nub rebuild <pkg>` re-runs an approved package's build. Naming a package there does not approve it.
+- **Approve it:** run `nub approve-builds`.
+- **Deny it, so it stays skipped:** `nub approve-builds '!<pkg>'` and `nub add --allow-build='!<pkg>'` both record `false`. An existing `false` outranks `--allow-build`, so change the entry instead.
+- **Only warn:** set `strictDepBuilds=false` in `.npmrc`. Unapproved builds are still skipped.
+
+Global installs and `nubx` never fail on an unapproved build.
+
+To re-run an approved package's build, use `nub rebuild <pkg>`. Naming a package there doesn't approve it.
 
 ### Git dependencies
 
-A dependency installed from git is source, not a published build. When it has a `prepare` script, Nub builds it before linking it: it installs the checkout's own dependencies, runs `prepare`, and links what the package would publish. That build runs only when `allowScripts` names the dependency's source, as in pnpm:
+A dependency installed from git is source, not a published build. If it has a `prepare` script, Nub builds it before linking it. Nub installs the checkout's own dependencies, runs `prepare`, and links what the package would publish. That build runs only if `allowScripts` names the dependency's source, as in pnpm:
 
 ```json title="package.json"
 {
@@ -594,18 +598,24 @@ A dependency installed from git is source, not a published build. When it has a 
 }
 ```
 
-A `<name>@git+<repository>` key approves every commit of that repository, and a key ending in `#<commit>` approves that commit alone. A bare package name never approves a git dependency. A git dependency that needs building and is not listed fails the install with `ERR_NUB_GIT_DEP_PREPARE_NOT_ALLOWED`, which prints the key to add. One set to `false` installs unbuilt, as every git dependency does under `--ignore-scripts`.
+What a key approves:
+
+- A `<name>@git+<repository>` key approves every commit of that repository.
+- The same key ending in `#<commit>` approves that commit alone.
+- A bare package name never approves a git dependency.
+
+If a git dependency needs building and isn't listed, the install fails with `ERR_NUB_GIT_DEP_PREPARE_NOT_ALLOWED`, which prints the key to add. A git dependency set to `false` installs unbuilt, as every one does under `--ignore-scripts`.
 
 ### Your project's own hooks
 
-Hooks in your own `package.json` need no approval. They run in the root and in every workspace member, in pnpm's order, once dependencies are linked:
+Hooks in your own `package.json` need no approval. They run once dependencies are linked, in the root and in every workspace member, in pnpm's order:
 
 ```text
 preinstall → install → postinstall
   → preprepare → prepare → postprepare
 ```
 
-Members run in dependency order, each after the members it depends on. The root's `preinstall` runs first, before anything is resolved, so a guard such as `npx only-allow pnpm` can stop the install. With `--filter`, only the root and the selected members run their hooks.
+Members run in dependency order, each after the members it depends on. The root's `preinstall` is the exception. It runs first, before anything is resolved, so a guard such as `npx only-allow pnpm` can stop the install. With `--filter`, only the root and the selected members run their hooks.
 
 | Command | Hooks |
 | --- | --- |
@@ -615,7 +625,7 @@ Members run in dependency order, each after the members it depends on. The root'
 | `nub add <pkg>` in a workspace | `preinstall`, `install`, `postinstall`, in the root and the project you add to |
 | `nub add <pkg>` in a single project, `nub update <pkg>`, `nub rebuild` | none |
 
-Pass `--ignore-scripts` to skip them for one command, or disable project hooks and dependency builds in `.npmrc`:
+To skip hooks and dependency builds for one command, pass `--ignore-scripts`. To skip them on every install, set it in `.npmrc`:
 
 ```ini title=".npmrc"
 ignore-scripts=true
@@ -625,7 +635,7 @@ Override it for one run with `--ignore-scripts=false`.
 
 ### Build failures
 
-A failed build fails the install. The exception is a package reachable only through `optionalDependencies`: its failure is reported and the install continues, as in npm and pnpm.
+A failed build fails the install, unless the package is reachable only through `optionalDependencies`. Then Nub reports the failure and continues, as npm and pnpm do:
 
 ```console
 # captured: nub 0.7.5, optfail@1.0.0 postinstall exits 3, allowScripts set
@@ -638,19 +648,19 @@ optionalDependencies:
 + optfail@1.0.0
 ```
 
-A package that anything depends on through a normal dependency is required, even if another package depends on it optionally. The warning appears only on the install that ran the build. Run `nub rebuild <pkg>` to try the build again.
+The warning appears only on the install that ran the build. To try the build again, run `nub rebuild <pkg>`.
 
 ### Default-trust floor
 
-A curated set of well-known packages, such as `esbuild`, may build without approval. All three gates must hold:
+A curated set of well-known packages, such as `esbuild`, may build without approval, if all three gates hold:
 
 | Gate | Requirement |
 |---|---|
-| **Registry provenance** | Resolved from a registry. Git, file, link, tarball, and npm-alias specifiers never qualify. |
+| **Registry provenance** | Resolved from a registry. Git, file, link, and tarball specifiers never qualify. An npm alias counts as the package it points to. |
 | **Advisory vetting** | The [advisory check](#advisory-gate) ran against this graph, or the graph came from an already-checked lockfile (a frozen install, `nub ci`, a teammate's clone). |
-| **Cooling window** | The version is older than the [cooling window](#cooling-window). An unknown publish time fails the gate for a newly resolved version; a version kept from the existing lockfile passes it, unless the project [checks its lockfile](#locked-versions). |
+| **Cooling window** | The version is older than the [cooling window](#cooling-window). An unknown publish time fails the gate for a newly resolved version. A version kept from the existing lockfile passes it, unless the project [checks its lockfile](#locked-versions). |
 
-Explicit decisions outrank the floor: a package you approve always builds, and an explicit denial always wins.
+Explicit decisions outrank the floor. A package you approve always builds, and an explicit denial always wins.
 
 A fresh resolve or an existing lockfile gives the floor what it needs:
 
@@ -662,7 +672,7 @@ dependencies:
 + esbuild@0.21.5
 ```
 
-When a gate fails, the package is an [unapproved build](#unapproved-build-scripts) like any other. Exempting `esbuild` from a long cooling window lets it resolve, but the floor still checks the window, so it fails closed:
+If a gate fails, the package is an [unapproved build](#unapproved-build-scripts) like any other. Exempting `esbuild` from a long cooling window lets it resolve, but the floor still checks the window, so its build stays unapproved:
 
 ```console wide
 # captured: nub 0.9.7 dev build, esbuild@0.21.5, fresh resolve —
@@ -680,13 +690,13 @@ ERR_NUB_IGNORED_BUILDS
 
 ## Supply-chain checks
 
-Three checks apply when Nub resolves a new version: a minimum age, a malware advisory lookup, and a comparison of publishing evidence. A pnpm project can have its [locked versions](#locked-versions) checked too.
+Nub runs three checks when it resolves a new version: a minimum age, a malware advisory lookup, and a comparison of publishing evidence. In a pnpm project, it can check [locked versions](#locked-versions) too.
 
 ### Cooling window
 
-A registry version must be older than `minimumReleaseAge`, 24 hours by default, before Nub installs it. When nothing in the range is old enough, the install fails.
+A registry version must be older than `minimumReleaseAge`, 24 hours by default, before Nub installs it. If nothing in the range is old enough, the install fails.
 
-Adding a package without naming a version resolves to the newest release that clears the window:
+Without a named version, `nub add` picks the newest release that clears the window:
 
 ```console
 $ nub add some-tool
@@ -708,7 +718,7 @@ $ nub add some-tool --minimum-release-age-exclude=some-tool # exempt one
 
 The duration takes a unit (`s`, `m`, `h`, `d`, or `w`), and a bare number means minutes, as in pnpm. Both flags work on every command that installs, including [`nubx`](/docs/nubx).
 
-The exclude flag replaces the configured `minimumReleaseAgeExclude` for that run, as in pnpm. Name every package you still need:
+The exclude flag replaces the configured `minimumReleaseAgeExclude` for that run, as in pnpm, so name every package you still need:
 
 ```console
 $ nub add some-tool --minimum-release-age-exclude='@internal/*' \
@@ -731,7 +741,7 @@ Publish dates come from the registry's `time` metadata:
 | No per-version dates, document older than the window | Allowed |
 | No per-version dates, document newer than the window | Blocked |
 
-Some private mirrors and older Verdaccio releases publish no dates at all, so they fall under the last row. That refusal is `ERR_NUB_RELEASE_AGE_MISSING_TIME`, and `nub outdated` warns about it on stderr:
+Some private mirrors and older Verdaccio releases publish no dates at all, so they fall under the last row. Nub refuses those versions with `ERR_NUB_RELEASE_AGE_MISSING_TIME`, and `nub outdated` warns about it on stderr:
 
 ```console
 $ nub outdated
@@ -747,21 +757,21 @@ minimumReleaseAgeExclude=internal-pkg   # exempt one (comma-separated)
 minimumReleaseAge=0                     # turn the window off
 ```
 
-Nub also reads pnpm's `minimumReleaseAgeStrict=false`. That setting counts an undateable version as clearing the window, so the window looks enforced but is not. Prefer `minimumReleaseAge=0`.
+Nub also reads pnpm's `minimumReleaseAgeStrict=false`. That setting lets through a version with no date, or one that's too new if nothing older fits, so the window looks enforced but isn't. Prefer `minimumReleaseAge=0`.
 
 ### Advisory gate
 
-On a fresh resolve, Nub checks the graph against OSV `MAL-*` advisories at `api.osv.dev`. A confirmed hit aborts the install with `ERR_NUB_MALICIOUS_PACKAGE`. When osv.dev is unreachable, the check warns and the install proceeds. To fail instead:
+On a fresh resolve, Nub checks the graph against OSV `MAL-*` advisories at `api.osv.dev`. A confirmed hit stops the install with `ERR_NUB_MALICIOUS_PACKAGE`. If osv.dev is unreachable, Nub warns and the install continues. To fail instead:
 
 ```ini title=".npmrc"
 advisoryCheck=required
 ```
 
-A frozen reinstall (`nub ci`, `--frozen-lockfile`, a teammate's clone) reuses the vetting recorded when the lockfile was written. The age and evidence of its versions are checked again only in projects that [check their lockfile](#locked-versions).
+A frozen reinstall (`nub ci`, `--frozen-lockfile`, a teammate's clone) reuses the vetting recorded when the lockfile was written. Nub checks the age and evidence of its versions again only in projects that [check their lockfile](#locked-versions).
 
 ### New names
 
-`nub add` questions a name you typed before it adds a public npm package. In a terminal it asks you to confirm, and without one it refuses:
+The `nub add` command questions a name you typed before it adds a public npm package. In a terminal, it asks you to confirm. Without one, it refuses:
 
 | Check | Refuses when | Error | Flag for one run |
 | --- | --- | --- | --- |
@@ -769,7 +779,7 @@ A frozen reinstall (`nub ci`, `--frozen-lockfile`, a teammate's clone) reuses th
 | New name | The name was first published within `minimumPackageAge`, 30 days by default | `ERR_NUB_NEW_PACKAGE_NAME` | `--allow-new-name` |
 | Low downloads | The package has fewer than `lowDownloadThreshold` weekly downloads, 1,000 by default | `ERR_NUB_LOW_DOWNLOAD_PACKAGE` | `--allow-low-downloads` |
 
-`--allow-low-downloads` also clears the other two checks. Packages already in the lockfile are exempt, and `nub install`, `nub ci` and `nubx` skip these checks.
+The `--allow-low-downloads` flag also clears the other two checks. Packages already in the lockfile are exempt. A bare `nub install`, `nub ci`, and `nubx` skip these checks.
 
 To keep a package allowed, list it in `.npmrc`. Entries are comma-separated globs:
 
@@ -777,11 +787,11 @@ To keep a package allowed, list it in `.npmrc`. Entries are comma-separated glob
 allowedUnpopularPackages=reylo,@reylosql/*
 ```
 
-A project that keeps its pnpm settings in `pnpm-workspace.yaml` can list it there instead. The advisory gate still applies to every package on the list.
+If your pnpm settings are in `pnpm-workspace.yaml`, you can list the package there instead. The advisory gate still applies to every package on the list.
 
 ### Trust downgrades
 
-Nub compares a version's trust evidence with earlier releases of the same package: OIDC provenance, a trusted publisher, a staged-publish approval. A version with weaker evidence than an earlier-published version is refused. A pipeline that suddenly publishes without its usual attestation is a common sign of a stolen token.
+Nub compares a version's trust evidence with earlier releases of the same package: OIDC provenance, a trusted publisher, or a staged-publish approval. It refuses a version with weaker evidence than an earlier-published one. A pipeline that suddenly publishes without its usual attestation is a common sign of a stolen token.
 
 Nub then takes the best version in the range that still carries the evidence, and names what it skipped:
 
@@ -794,9 +804,9 @@ WARN skipped fastq@1.20.2 (trustPolicy=no-downgrade): earlier published
      code=WARN_NUB_TRUST_DOWNGRADE_SKIPPED
 ```
 
-The substitute always satisfies the declared range. When no version in the range clears the check, the install stops with `ERR_NUB_TRUST_DOWNGRADE`. An install from an up-to-date lockfile trusts its recorded versions, unless the project [checks its lockfile](#locked-versions).
+The substitute always satisfies the declared range. If no version in the range clears the check, the install stops with `ERR_NUB_TRUST_DOWNGRADE`. An install from an up-to-date lockfile trusts its recorded versions, unless the project [checks its lockfile](#locked-versions).
 
-A maintenance release on an older major, published after a newer major adopted provenance, can trip the check. Versions older than 14 days are exempt. Adjust the check in `.npmrc`:
+A maintenance release on an older major can trip the check, if it was published after a newer major adopted provenance. Versions older than 14 days are exempt. To adjust the check, use `.npmrc`:
 
 ```ini title=".npmrc"
 trustPolicyIgnoreAfter=20160        # exemption, minutes (default 14d)
@@ -806,7 +816,7 @@ trustPolicy=off                     # disable the check entirely
 
 ### Locked versions
 
-A pnpm 11 or 12 project that sets `minimumReleaseAge` or `trustPolicy: no-downgrade` has the versions in its lockfile checked too, as pnpm does:
+In a pnpm 11 or 12 project that sets `minimumReleaseAge` or `trustPolicy: no-downgrade`, Nub checks the versions in the lockfile too, as pnpm does:
 
 ```yaml title="pnpm-workspace.yaml"
 minimumReleaseAge: 1440
@@ -826,13 +836,13 @@ ERR_NUB_MINIMUM_RELEASE_AGE_VIOLATION
         true` to install the lockfile without this check
 ```
 
-Pass `--trust-lockfile` to skip the check for one run. A version that passed once isn't checked again on the same machine.
+To skip the check for one run, pass `--trust-lockfile`. A version that passed once isn't checked again on the same machine.
 
-With `trustPolicy: no-downgrade` set, a pnpm project gets the comparison of its own pnpm major. Only its `trustPolicyExclude` and `trustPolicyIgnoreAfter` exempt a version, and the 14 days don't apply.
+With `trustPolicy: no-downgrade`, a pnpm project gets its own pnpm major's comparison. Only `trustPolicyExclude` and `trustPolicyIgnoreAfter` exempt a version, and the 14 days don't apply.
 
 ## Lockfile compatibility
 
-In a repo that already uses npm, pnpm, Yarn, or Bun, Nub installs as that package manager: same lockfile format, same config files, same manifest fields. It writes no `nub.lock` there. Nub identifies the incumbent from, in order:
+In a repo that already uses npm, pnpm, Yarn, or Bun, Nub installs as that package manager, with the same lockfile format, config files, and manifest fields. Nub finds the incumbent from, in order:
 
 - `packageManager`
 - `devEngines.packageManager`
@@ -851,12 +861,12 @@ In a workspace, Nub reads these at the root, from any member.
 An install that leaves the graph unchanged leaves the lockfile untouched.
 
 <Callout title="Optional">
-The installer is optional. Keep running `npm`, `pnpm`, `yarn`, or `bun` as you do today, and use Nub for everything else — running files, scripts, and binaries.
+The installer is optional. Keep running `npm`, `pnpm`, `yarn`, or `bun` as you do today, and use Nub to run files, scripts, and binaries.
 </Callout>
 
 ### Config it reads
 
-Under each incumbent, Nub reads that tool's branded config and no other's. It reads `.npmrc` and `npm_config_*` under every incumbent. Hover a partial chip for the breakdown; each incumbent's page has the full table.
+Under each incumbent, Nub reads that tool's branded config and no other's. It reads `.npmrc` and `npm_config_*` under all of them. Hover a partial chip for the breakdown.
 
 <PmSupport
   rows={[
@@ -867,14 +877,14 @@ Under each incumbent, Nub reads that tool's branded config and no other's. It re
         {
           code: 'package-lock.json',
           ok: true,
-          note: 'v1 / v2 / v3 read; legacy v1 git/file: deps need a re-lock.',
+          note: 'v1 / v2 / v3 read.',
         },
         { code: 'npm-shrinkwrap.json', ok: true },
         { code: '.npmrc', ok: true },
         { code: 'overrides', ok: true },
         { code: 'workspaces', ok: true },
         { code: 'engines / os / cpu / libc', ok: true },
-        { code: 'npm_config_*', ok: true, note: 'Registry-client keys only.' },
+        { code: 'npm_config_*', ok: true },
       ],
     },
     {
@@ -970,7 +980,7 @@ Under each incumbent, Nub reads that tool's branded config and no other's. It re
   ]}
 />
 
-A field the incumbent would ignore, Nub ignores too, and it says which field it skipped. In a pnpm project, a top-level `overrides` block changes nothing, because pnpm 10 reads `resolutions` and `pnpm.overrides`, and later versions read `pnpm-workspace.yaml`:
+If the incumbent ignores a field, Nub does too, and says which one it skipped. In a pnpm project, a top-level `overrides` block changes nothing, because pnpm 10 reads `resolutions` and `pnpm.overrides`, and later versions read `pnpm-workspace.yaml`:
 
 ```console
 # captured: nub 0.7.2, pnpm project with a top-level overrides block
@@ -981,11 +991,11 @@ dependencies:
 + is-odd@3.0.1
 ```
 
-Declaring the same pin in both fields stays silent. A Nub-owned project reads no tool's branded config, including `pnpm.*` fields, `pnpm-workspace.yaml`, and `.pnpmfile.cjs`. To keep pnpm hooks or pnpm workspace config active, keep the project pnpm-owned or run `nub pm use pnpm`.
+If the field that counts has the same pin, Nub says nothing. A Nub-owned project reads no tool's branded config, including `pnpm.*` fields, `pnpm-workspace.yaml`, and `.pnpmfile.cjs`. To keep pnpm hooks or pnpm workspace config active, keep the project pnpm-owned, or run `nub pm use pnpm`.
 
 ### Layout settings
 
-Nub does not read layout settings from an incumbent's branded config. It reads the rest of that config (registries, auth, resolution settings, overrides) as usual.
+Nub doesn't read layout settings from an incumbent's branded config. It reads the rest as usual.
 
 | Package manager | Its own layout settings | Under Nub |
 |---|---|---|
@@ -994,16 +1004,16 @@ Nub does not read layout settings from an incumbent's branded config. It reads t
 | **Yarn** | `nodeLinker`, `nmHoistingLimits`, `nmMode` | Not read. Plug'n'Play is refused before any write, because Nub installs a `node_modules` tree |
 | **Bun** | `linker`, under `[install]` in `bunfig.toml` | Not read |
 
-Set layout with [`install.linker` and `install.publicHoist` in `nub.jsonc`](/docs/config#install), their `.npmrc` spellings, or command-line flags. These work under every incumbent. Nub warns when it finds a branded layout setting.
+Set the layout with [`install.linker` and `install.publicHoist` in `nub.jsonc`](/docs/config#install), their `.npmrc` spellings, or command-line flags. They work under every incumbent. If a project sets a branded layout, the install header says where to set it instead.
 
 ### Switching to Nub
 
-You can switch an existing project to Nub explicitly, or let Nub claim a fresh one:
+You can switch an existing project to Nub, or let Nub claim a fresh one:
 
-- Running `nub pm use nub` migrates pnpm workspace config into the neutral `package.json` fields, aligns the manifest, and converts any existing lockfile to `nub.lock`.
-- In a project no other package manager has set up, the first `nub install`, `nub add`, `nub remove`, or `nub update` writes `nub.lock` and declares Nub as the package manager.
+- **An existing project:** `nub pm use nub` migrates pnpm workspace config into the neutral `package.json` fields, aligns the manifest, and converts any existing lockfile to `nub.lock`.
+- **A project no other package manager has set up:** the first `nub install`, `nub add`, `nub remove`, or `nub update` writes `nub.lock` and declares Nub as the package manager.
 
-Either way, Nub records itself with a range rather than an exact pin. The caret is a floor, and `"onFail": "ignore"` means nothing enforces it:
+Either way, Nub records itself with a range, not an exact pin. The caret is a floor, and `"onFail": "ignore"` means nothing enforces it:
 
 ```json title="package.json"
 {
@@ -1017,7 +1027,7 @@ Either way, Nub records itself with a range rather than an exact pin. The caret 
 }
 ```
 
-To pin an exact version that corepack can see, run `nub pm use nub@<version>`. Config that a Nub-owned project no longer reads produces a warning:
+To pin an exact version that Corepack can see, run `nub pm use nub@<version>`. Nub warns about leftover config that a Nub-owned project doesn't read:
 
 ```console
 # captured: Nub-owned project (nub.lock) with a stray pnpm-workspace.yaml
@@ -1028,7 +1038,7 @@ nub: pnpm-workspace.yaml is not read under nub identity — migrate it
 
 ### Conflicting signals
 
-When the signals disagree, Nub stops rather than guess. Two lockfiles for different managers are an error unless a declaration names one of them:
+If the signals disagree, Nub stops instead of guessing. Two lockfiles for different managers are an error, unless a declaration names one of them:
 
 ```console
 $ nub install
@@ -1040,9 +1050,9 @@ Error: ERR_NUB_LOCKFILE_AMBIGUOUS
         manager
 ```
 
-A hosted builder that runs its own install beside your committed lockfile is a common cause. See [Cloudflare](/docs/deployment/cloudflare) for the build-level fix. In a Nub-owned project, `nub.lock` beside a foreign lockfile is the same error.
+A common cause is a hosted builder that runs its own install beside your committed lockfile (the [Cloudflare page](/docs/deployment/cloudflare) has the fix).
 
-A declaration whose lockfile is missing is also an error:
+Declaring one manager when only another's lockfile exists is also an error:
 
 ```console
 $ nub install   # packageManager: "pnpm@9.0.0"

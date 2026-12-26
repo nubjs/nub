@@ -3,7 +3,7 @@ title: pnpm
 description: When pnpm owns a project, Nub reads and writes its version 9 lockfile and honors pnpm's workspace file, package.json settings, and pnpmfile hooks.
 ---
 
-Nub mirrors pnpm most closely: the CLI, the isolated `node_modules` layout, and the lockfile. When pnpm is the incumbent — a `packageManager: "pnpm@…"` field or an existing `pnpm-lock.yaml` — Nub reads and writes `pnpm-lock.yaml` and honors pnpm's config.
+Nub mirrors pnpm most closely: the CLI, the isolated `node_modules` layout, and the lockfile. If pnpm owns the project (a `packageManager: "pnpm@…"` field or an existing `pnpm-lock.yaml`), Nub reads and writes `pnpm-lock.yaml` and follows pnpm's config.
 
 ## Commands
 
@@ -83,9 +83,9 @@ Lockfile is up to date, resolution step is skipped
 
 The round-trip holds in both directions, including workspaces with `catalog:` and `workspace:` entries.
 
-A project that pins pnpm 11 or later (`devEngines.packageManager`, or a `packageManager` field naming pnpm 12+) gets a second section in `pnpm-lock.yaml`: a leading YAML document whose `packageManagerDependencies` records the pinned pnpm's packages and integrities. pnpm's `--frozen-lockfile` fails without it. Nub writes that document the way pnpm does, and keeps an existing one unchanged when it rewrites the lockfile.
+If a project pins pnpm 11 or later in `devEngines.packageManager`, or pnpm 12 or later in `packageManager`, its `pnpm-lock.yaml` gets a second section. A YAML document at the top records the pinned pnpm's packages and integrities, under `packageManagerDependencies`. Without it, pnpm's `--frozen-lockfile` fails. Nub writes that document as pnpm does, and keeps an existing one unchanged when it rewrites the lockfile.
 
-Nub declines the older v6 (pnpm 8) and v5.4 (pnpm 7) formats up front and leaves `node_modules` and the lockfile untouched:
+Nub declines the older v6 (pnpm 8) and v5.4 (pnpm 7) formats up front, and leaves `node_modules` and the lockfile untouched:
 
 ```console
 # captured: nub 0.0.44 on a lockfileVersion: '6.0' lockfile
@@ -96,11 +96,11 @@ Error: ERR_NUB_LOCKFILE_UNSUPPORTED_FORMAT
   help: Re-lock under pnpm 9+ (`pnpm install`), then `nub install`.
 ```
 
-Run `pnpm install` once under pnpm 9 or later to upgrade the lockfile, then `nub install`.
+To upgrade the lockfile, run `pnpm install` once under pnpm 9 or later. Then run `nub install`.
 
 ## `pnpm-workspace.yaml`
 
-Nub reads the workspace's packages, its catalogs, and pnpm's settings for registries, the network, saving, scripts, and builds. Layout keys are [not read](#install-behavior), and a committed file can't set a proxy or turn off TLS checks.
+Nub reads the workspace's packages, its catalogs, and pnpm's settings for registries, the network, saving, scripts, and builds. It doesn't read [layout keys](#install-behavior). A committed file can't set a proxy or turn off TLS checks.
 
 ```yaml title="pnpm-workspace.yaml"
 packages:
@@ -133,7 +133,7 @@ nub add work:@work/constants
 
 The `gh:` alias points at GitHub Packages and `npmjs:` at the public registry. Auth comes from the matching `//host/:_authToken=` entry in `.npmrc`.
 
-From pnpm 11.23 on, the alias can also be the `prefix` of an entry in `registries`:
+From pnpm 11.23, the alias can also be the `prefix` of an entry in `registries`:
 
 ```yaml title="pnpm-workspace.yaml"
 registries:
@@ -141,9 +141,9 @@ registries:
     prefix: work
 ```
 
-Both settings can live in pnpm's global `config.yaml` too, from pnpm 11 on.
+From pnpm 11, both settings can also live in pnpm's global `config.yaml`.
 
-Projects on pnpm 11.20 or later get the alias in their lockfile. Packages of the same name from two registries stay apart:
+On pnpm 11.20 or later, the lockfile records the alias, so packages of the same name from two registries stay apart:
 
 ```yaml title="pnpm-lock.yaml"
 packages:
@@ -160,7 +160,7 @@ allowBuilds:
 
 ## `package.json`
 
-In a project on pnpm 10 or earlier, or one that pins no version, Nub reads pnpm's settings from the `pnpm` object:
+On pnpm 10 or earlier, or with no pinned version, Nub reads pnpm's settings from the `pnpm` object:
 
 - `pnpm.overrides` — version pins, written to the lockfile
 - `pnpm.packageExtensions` — dependency metadata repairs
@@ -168,7 +168,7 @@ In a project on pnpm 10 or earlier, or one that pins no version, Nub reads pnpm'
 - `pnpm.onlyBuiltDependencies`, `pnpm.allowBuilds`, `pnpm.ignoredBuiltDependencies`, `pnpm.neverBuiltDependencies` — [build-script policy](#install-behavior)
 - `pnpm.supportedArchitectures` — which platforms' optional dependencies install
 
-Top-level `resolutions` applies too. Top-level `overrides` is npm and Bun's field, so Nub ignores it with a warning.
+Top-level `resolutions` applies too. Top-level `overrides` is npm and Bun's field, so Nub ignores it and warns.
 
 ```json title="package.json"
 {
@@ -176,9 +176,9 @@ Top-level `resolutions` applies too. Top-level `overrides` is npm and Bun's fiel
 }
 ```
 
-These settings can also live in `pnpm-workspace.yaml`. When both files define the same one, `package.json` replaces it as a whole, as in pnpm. Only the build-script lists count from both.
+These settings can also live in `pnpm-workspace.yaml`. If both files set the same one, `package.json` replaces it as a whole, as in pnpm. Only the build-script lists count from both.
 
-A project that pins pnpm 11 or 12 keeps these settings in `pnpm-workspace.yaml` alone. Nub ignores `pnpm` and `resolutions` in its `package.json`, and says what to move:
+If a project pins pnpm 11 or 12, these settings live in `pnpm-workspace.yaml` alone. Nub ignores `pnpm` and `resolutions` in its `package.json`, and says what to move:
 
 ```text wide
 nub: `pnpm` ignored — this project uses pnpm 11, which doesn't apply it. move `overrides` to `pnpm-workspace.yaml`.
@@ -186,7 +186,7 @@ nub: `pnpm` ignored — this project uses pnpm 11, which doesn't apply it. move 
 
 The build-script lists still count there, so approvals from an earlier Nub keep working. New approvals and patches go to `pnpm-workspace.yaml`.
 
-Running `nub pm use nub` moves the project to Nub and migrates these pins to the top-level `overrides` and `patchedDependencies` fields.
+To move the project to Nub, run `nub pm use nub`. It migrates these pins to the top-level `overrides` and `patchedDependencies` fields.
 
 ## `.pnpmfile.cjs`
 
@@ -194,11 +194,11 @@ Nub runs the `readPackage`, `preResolution`, and `afterAllResolved` hooks from `
 
 - Dependency-map edits from `readPackage` apply.
 - Edits to a package's `dependencies` and `peerDependencies` from `afterAllResolved` apply.
-- The `preResolution` hook is read-only. It receives pnpm's lockfile object, but Nub runs it out of process, so edits to that object are reported and discarded.
+- The `preResolution` hook is read-only. It receives pnpm's lockfile object, but Nub runs it out of process, so Nub reports and discards edits to that object.
 
-Adding importers or packages, identity rewrites, `updateConfig` hooks, and config-dependency pnpmfiles are not supported.
+Nub doesn't support adding importers or packages, identity rewrites, `updateConfig` hooks, or config-dependency pnpmfiles.
 
-Under an npm, Yarn, or Bun incumbent, a stray pnpmfile is ignored with a warning. An explicit `--pnpmfile <path>` always loads.
+An explicit `--pnpmfile <path>` always loads. In an npm, Yarn, or Bun project, Nub ignores a stray pnpmfile and warns:
 
 ```console
 $ nub install
@@ -209,22 +209,22 @@ nub: `.pnpmfile.cjs` ignored — this project uses npm, which doesn't
 
 ## Install behavior
 
-The default `node_modules` layout is isolated, pnpm's symlink-into-a-virtual-store scheme. The `--node-linker hoisted` flag gives the flat npm-style layout.
+The default `node_modules` layout is isolated, as in pnpm: symlinks into a virtual store. For npm's flat layout, pass `--node-linker hoisted`.
 
-Nub does not read `nodeLinker` or the hoisting keys from `pnpm-workspace.yaml` or pnpm's global `config.yaml`. Set layout with [`install.linker` and `install.publicHoist` in `nub.jsonc`](/docs/config#install), their `.npmrc` spellings, or command-line flags, under every pnpm major.
+Nub doesn't read `nodeLinker` or the hoisting keys from `pnpm-workspace.yaml` or pnpm's global `config.yaml`. On every pnpm major, set the layout with [`install.linker` and `install.publicHoist` in `nub.jsonc`](/docs/config#install), their `.npmrc` spellings, or command-line flags.
 
 <Callout>
 Read the [full docs](https://pnpm.io/settings/node-modules#nodelinker) on pnpm.io.
 </Callout>
 
-Dependency build scripts are skipped by default, and an install that skips one fails with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts), as pnpm 11 and later do (`strictDepBuilds`). A package builds when it is listed in `pnpm.onlyBuiltDependencies` or `pnpm.allowBuilds`, or when the [default-trust floor](/docs/install#default-trust-floor) admits it. Running `nub approve-builds` adds the entry and builds the package in the same invocation.
+Nub skips dependency build scripts by default. An install that skips one fails with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts), as in pnpm 11 and later (`strictDepBuilds`). A package builds if it's in `onlyBuiltDependencies` or `allowBuilds`, or if the [default-trust floor](/docs/install#default-trust-floor) admits it. Running `nub approve-builds` adds the entry and builds the package.
 
-A package in `pnpm.neverBuiltDependencies` never builds, whatever allows it. A package in `pnpm.ignoredBuiltDependencies` isn't covered by the default-trust floor, but an approval still lets it build.
+A package in `neverBuiltDependencies` never builds, whatever allows it. One in `ignoredBuiltDependencies` isn't covered by the default-trust floor, but still builds if you approve it.
 
 ## Gaps
 
 - **No `deploy` or `sbom`.** Both commands fail with an unsupported-command error.
-- **No `pnp` linker.** A `pnp` value in `.npmrc`, `nub.jsonc`, or `--node-linker` is refused:
+- **No `pnp` linker.** Nub refuses a `pnp` value in `.npmrc`, `nub.jsonc`, or `--node-linker`:
 
   ```console
   $ nub install                                                    # ❌

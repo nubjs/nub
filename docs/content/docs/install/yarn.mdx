@@ -3,7 +3,7 @@ title: Yarn
 description: Nub installs and runs Yarn projects from their lockfile, Classic or Berry, but never writes it.
 ---
 
-Yarn is supported read-only. Install and run work, and any command that would rewrite `yarn.lock` refuses before it touches anything:
+Yarn is supported read-only. Install and run work. Any command that would rewrite `yarn.lock` refuses before it touches anything:
 
 ```console
 $ nub add lodash
@@ -32,7 +32,7 @@ Error: nub add: refusing to modify yarn.lock —
     { feature: <><code>portal:</code> / <code>patch:</code></>, status: 'yes' },
     // ── Workspaces ────────────────────────────────────────────────────
     { feature: <><code>workspaces</code></>, status: 'yes' },
-    { feature: <>workspace selectors</>, status: 'partial', note: 'No git-since ([ref]) selector.' },
+    { feature: <>workspace selectors</>, status: 'yes' },
     // ── Config files ──────────────────────────────────────────────────
     { feature: <code>.npmrc</code>, status: 'yes' },
     { feature: <code>.yarnrc.yml</code>, status: 'partial', note: 'Per-host proxies and nodeLinker are not read; PnP installs are refused.' },
@@ -70,9 +70,9 @@ nub update          # → yarn upgrade
 nub dedupe          # → yarn dedupe
 ```
 
-An `install` or `ci` that would write `yarn.lock` refuses the same way. Run `yarn install` in these cases:
+On Yarn 2 and later, the update command is `yarn up`. An `install` or `ci` that would write `yarn.lock` refuses too. Run `yarn install` in these cases:
 
-- **No `yarn.lock` yet** — Yarn is declared in `packageManager` or `devEngines.packageManager`, or `.yarnrc.yml` sits beside `package.json`. With only `.yarnrc.yml` and no committed `yarnPath`, run `yarn set version stable` before `yarn install` so Yarn doesn't default to 1.x. Run `nub pm use nub` to switch the project to Nub instead.
+- **No `yarn.lock` yet** — Yarn is declared in `packageManager` or `devEngines.packageManager`, or a `.yarnrc.yml` sits beside `package.json`. With only a `.yarnrc.yml` and no committed `yarnPath`, run `yarn set version stable` first, so Yarn doesn't default to 1.x. To switch the project to Nub instead, run `nub pm use nub`.
 - **Out-of-date lockfile** — `yarn.lock` no longer satisfies `package.json`.
 - **Rewrite flags** — `--force`, `--fix-lockfile`, `--no-frozen-lockfile`, or `--lockfile-only`.
 
@@ -84,12 +84,12 @@ Imported 2 packages from yarn.lock to pnpm-lock.yaml
 ```
 
 <Callout title="Pinning Yarn is a separate command">
-The [meta-manager](/docs/pm#nub-pm-use) command `nub pm use yarn` pins Yarn in `packageManager`. Pinning classic Yarn converts a foreign lockfile to a classic `yarn.lock`, while pinning Berry (`nub pm use yarn@4`) keeps an existing `yarn.lock` and converts nothing. The install engine on this page never rewrites an existing `yarn.lock`.
+The [meta-manager](/docs/pm#nub-pm-use) command `nub pm use yarn` pins Yarn in `packageManager`. Pinning classic Yarn converts a foreign lockfile to a classic `yarn.lock`. Pinning Berry (`nub pm use yarn@4`) keeps an existing `yarn.lock` and converts nothing.
 </Callout>
 
 ## `.yarnrc.yml`
 
-Nub reads the registry, auth, TLS, and proxy settings from `.yarnrc.yml`, plus `packageExtensions`:
+Registries and their auth come from `.yarnrc.yml`:
 
 ```yaml title=".yarnrc.yml"
 npmRegistryServer: https://registry.internal/
@@ -102,15 +102,20 @@ npmRegistries:
     npmAuthIdent: "user:pass"
 ```
 
-- `npmRegistryServer` — the default registry; under `npmScopes.<scope>`, a scoped one
-- `npmAuthToken`, `npmAuthIdent` — auth for a known registry, including `npmRegistries` entries; under `npmScopes`, only when that scope has its own unique registry
-- `httpsCaFilePath` — the CA file; under `networkSettings.<host>`, a per-host CA
-- `httpProxy`, `httpsProxy`, `enableStrictSsl` — proxy and strict SSL
+Nub reads these keys:
+
+- `npmRegistryServer` — the default registry. Under `npmScopes.<scope>`, a scoped one.
+- `npmAuthToken`, `npmAuthIdent` — auth for a known registry, including `npmRegistries` entries. Under `npmScopes`, only if that scope has its own unique registry. A project file can't use `${VAR}` here.
+- `httpsCaFilePath` — the CA file. Under `networkSettings.<host>`, a per-host CA.
+- `httpProxy`, `httpsProxy`, `enableStrictSsl` — proxy and strict SSL. A project file can't set a proxy or turn strict SSL off.
 - `packageExtensions` — dependency and peer metadata added to resolved packages
+- `catalog`, `catalogs` — the ranges behind `catalog:`
+- `enableImmutableInstalls: true`, `immutablePatterns` — a frozen install
+- `enableScripts: false`, `enableNetwork: false` — no dependency builds, and an offline install
 
 The matching `YARN_*` environment variables (registry, auth token and ident, CA, proxy, strict SSL) outrank `.yarnrc.yml`.
 
-Nub reads the global `~/.yarnrc.yml` plus project `.yarnrc.yml` files from the workspace root down to the current directory. Nearer files win.
+Nub reads the global `~/.yarnrc.yml` plus project `.yarnrc.yml` files from the filesystem root down to the current directory. Nearer files win.
 
 <Callout>
 Read the [full docs](https://yarnpkg.com/configuration/yarnrc) on yarnpkg.com.
@@ -118,7 +123,7 @@ Read the [full docs](https://yarnpkg.com/configuration/yarnrc) on yarnpkg.com.
 
 ## `.yarnrc`
 
-Classic Yarn's `.yarnrc` is read for its registry and auth keys, which are already npmrc-shaped:
+Nub reads classic Yarn's `.yarnrc` for its registry and auth keys, which are already npmrc-shaped:
 
 ```text title=".yarnrc"
 registry "https://registry.internal/"
@@ -126,11 +131,11 @@ registry "https://registry.internal/"
 "//npm.myorg.dev/:_authToken" "<token>"
 ```
 
-Discovery matches classic Yarn: the global `~/.yarnrc` plus project `.yarnrc` files from the filesystem root down to the current directory, nearer files winning. Only the default registry, scoped registries, and `_authToken` / `_auth` entries are read.
+Nub reads the global `~/.yarnrc`, plus project `.yarnrc` files from the filesystem root down to the current directory. Nearer files win. It reads only the default registry, scoped registries, and `_authToken` / `_auth` entries.
 
 ## `package.json`
 
-Nub applies top-level `resolutions` the way Yarn does. Top-level `overrides` is npm and Bun's field, and Yarn ignores it, so Nub does too. Put pins in `resolutions`.
+Nub applies top-level `resolutions` as Yarn does. Top-level `overrides` is npm and Bun's field. Yarn ignores it, so Nub does too. Put pins in `resolutions`.
 
 The `dependenciesMeta.*.built` field gates which packages run build scripts.
 
@@ -140,7 +145,7 @@ Read the [full docs](https://yarnpkg.com/configuration/manifest#resolutions) on 
 
 ## Install behavior
 
-Yarn's `nodeLinker`, `nmHoistingLimits`, `nmMode`, and `YARN_NODE_LINKER` do not select the layout Nub installs. Set layout with [`install.linker` in `nub.jsonc`](/docs/config#installlinker), `node-linker` in `.npmrc`, or `--node-linker` for one command:
+Yarn's `nodeLinker`, `nmHoistingLimits`, `nmMode`, and `YARN_NODE_LINKER` don't change the layout Nub installs. Set the layout with [`install.linker` in `nub.jsonc`](/docs/config#installlinker), `--node-linker` for one command, or `node-linker` in `.npmrc`:
 
 ```ini title=".npmrc"
 node-linker=hoisted
@@ -150,14 +155,14 @@ node-linker=hoisted
 Read the [full docs](https://yarnpkg.com/configuration/yarnrc#nodeLinker) on yarnpkg.com.
 </Callout>
 
-Plug'n'Play is refused, because Nub installs a `node_modules` tree. Yarn Berry defaults to PnP when `nodeLinker` is absent, so both `nub install` and `nub ci` abort before writing anything, with `ERR_NUB_PNP_UNSUPPORTED`. Set `nodeLinker: node-modules` to install with Nub.
+Nub refuses Plug'n'Play, because Nub installs a `node_modules` tree. Yarn Berry defaults to PnP if `nodeLinker` is absent, so `nub install` and `nub ci` stop with `ERR_NUB_PNP_UNSUPPORTED` before writing anything. To install with Nub, set `nodeLinker: node-modules`.
 
-A project Yarn already installed in PnP mode still runs under Nub: `nub <file>`, `nub run`, and `nubx` honor `.pnp.cjs`. Install with `yarn`, run with `nub`. See [Plug'n'Play resolution](/docs/runtime/resolution#yarn-plugnplay).
+A project Yarn already installed in PnP mode still runs under Nub. The `nub <file>`, `nub run`, and `nubx` commands honor `.pnp.cjs`. Install with `yarn`, run with `nub`. See [Plug'n'Play resolution](/docs/runtime/resolution#yarn-plugnplay).
 
 ## Gaps
 
-- **No lockfile writes.** Commands that change the dependency graph run with `yarn`.
+- **No lockfile writes.** Run commands that change the dependency graph with `yarn`.
 - **No Plug'n'Play installs.** Install with Yarn, or set `nodeLinker: node-modules`.
-- **Per-host `networkSettings` proxies** are not read. The proxy Nub applies is process-wide.
-- **Scoped and map-shaped `YARN_*` variables** are not translated.
-- **Other `.yarnrc.yml` and `.yarnrc` keys** — constraints, plugins, patch-folder config, cache layout, `network-timeout`, `save-prefix`, and the rest — are ignored.
+- **Per-host `networkSettings` proxies** aren't read. The proxy Nub applies is process-wide.
+- **Scoped and map-shaped `YARN_*` variables** aren't translated.
+- **Other `.yarnrc.yml` and `.yarnrc` keys** are ignored, such as constraints, plugins, patch-folder config, cache layout, `network-timeout`, and `save-prefix`.
