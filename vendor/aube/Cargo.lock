@@ -428,6 +428,7 @@ dependencies = [
  "blake3",
  "bytes",
  "flate2",
+ "futures-util",
  "miette",
  "node-semver",
  "proptest",
