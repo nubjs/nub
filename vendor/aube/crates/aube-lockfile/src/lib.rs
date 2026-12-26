@@ -28,7 +28,9 @@ pub use detect::{
     declared_version_for, existing_lockfiles, family as lockfile_family,
     resolve_project_lockfile_kind,
 };
-pub use drift::{DriftStatus, effective_overrides, may_admit};
+pub use drift::{
+    DriftStatus, effective_overrides, may_admit, overrides_with_catalogs, spell_out_overrides,
+};
 pub use edit::Changes;
 pub use extensions::{AppliedExtension, npm_package_extensions_hash};
 pub use io::{
@@ -60,7 +62,7 @@ pub use source::{
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
 use aube_util::name_match::NamePatternSet;
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{OverrideMap, Section};
 use aube_util::pkg::PlainRanges;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -462,6 +464,16 @@ pub enum DepType {
     Production,
     Dev,
     Optional,
+}
+
+impl From<DepType> for Section {
+    fn from(section: DepType) -> Self {
+        match section {
+            DepType::Production => Self::Prod,
+            DepType::Dev => Self::Dev,
+            DepType::Optional => Self::Optional,
+        }
+    }
 }
 
 /// Which section a name declared in several of a project's dependency
@@ -1240,6 +1252,17 @@ impl LockedPackage {
             && !self.declared_dependencies.contains_key(name)
     }
 
+    /// The section of the package's manifest that has its edge to `name`.
+    pub fn section_of(&self, name: &str) -> Section {
+        if self.peer_dependencies.contains_key(name) && !self.is_own_dependency(name) {
+            Section::Peer
+        } else if self.optional_dependencies.contains_key(name) {
+            Section::Optional
+        } else {
+            Section::Prod
+        }
+    }
+
     /// Whether the package itself depends on `name`, for an edge that may be there for
     /// one of its peers. A pnpm lockfile records no declarations, but it has an optional
     /// peer among the optional dependencies. It tells nothing about a required one,
@@ -1605,6 +1628,36 @@ mod locked_package_tests {
             applied_extension: None,
             npm_patch: None,
         }
+    }
+
+    #[test]
+    fn a_dependency_has_the_section_that_its_package_has_it_in() {
+        let names = |names: &[&str]| -> BTreeMap<String, String> {
+            let names = names.iter().map(|name| (name.to_string(), "1.0.0".into()));
+            names.collect()
+        };
+        let optional = PeerDepMeta { optional: true };
+        let mut package = LockedPackage {
+            dependencies: names(&["plain", "maybe", "peer", "either"]),
+            optional_dependencies: names(&["maybe"]),
+            peer_dependencies: names(&["peer", "either"]),
+            peer_dependencies_meta: BTreeMap::from([("either".to_string(), optional)]),
+            ..Default::default()
+        };
+        // An optional peer that the package has among its dependencies is one of them.
+        let expected = [
+            ("plain", Section::Prod),
+            ("maybe", Section::Optional),
+            ("peer", Section::Peer),
+            ("either", Section::Prod),
+        ];
+        for (name, section) in expected {
+            assert_eq!(package.section_of(name), section, "{name}");
+        }
+        package.declared_dependencies_known = true;
+        assert_eq!(package.section_of("either"), Section::Peer);
+        package.declared_dependencies = names(&["either"]);
+        assert_eq!(package.section_of("either"), Section::Prod);
     }
 
     #[test]

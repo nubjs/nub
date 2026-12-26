@@ -19,7 +19,7 @@ use aube_lockfile::{
     without_peers,
 };
 use aube_manifest::PackageJson;
-use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, Section};
 use aube_util::pkg::MemberPick;
 use aube_util::{CandidatePeers, PeerHoisting};
 use aube_workspace::{Member, Members};
@@ -240,7 +240,7 @@ impl Resolver {
             });
         !range.contains(':')
             && !is_non_registry_specifier(range)
-            && !self.override_rules.iter().any(|it| it.target.name == name)
+            && !self.override_rules.iter().any(|it| it.target.names(name))
             && !workspace_hit
     }
 
@@ -280,8 +280,16 @@ impl Resolver {
         let importer = aube_lockfile::project_ident(path, manifest, self.override_selection);
         let parents = importer.as_slice();
         let above = Above { parents, blocks };
+        let sections = [
+            Section::Optional,
+            Section::Prod,
+            Section::Dev,
+            Section::Peer,
+        ];
+        let section = manifest.first_with(name, sections);
+        let declared = Declared::new(name, spec, section).with_range(range);
         self.override_selection
-            .pick(&self.override_rules, name, spec, range, above)
+            .pick(&self.override_rules, declared, above)
     }
 
     pub(crate) fn overrides_in_effect(&self) -> Overrides<'_> {
@@ -347,34 +355,9 @@ impl Resolver {
         )
     }
 
-    /// The overrides a lockfile records: pnpm stores catalog-expanded values in
-    /// its header, not the raw `catalog:` references. Every valid selector is
-    /// resolved, so even an override that matched nothing in this graph is
-    /// serialized in the same canonical form. Invalid or missing catalog
-    /// references stay raw; a matching task reports the catalog diagnostic
-    /// during resolve.
+    /// The overrides as a lockfile records them.
     pub(crate) fn recorded_overrides(&self) -> OverrideMap {
-        let mut recorded = self.overrides.clone();
-        for rule in &self.override_rules {
-            let Some(catalog_name) = rule
-                .replacement
-                .as_deref()
-                .and_then(|value| value.strip_prefix("catalog:"))
-                .map(|name| if name.is_empty() { "default" } else { name })
-            else {
-                continue;
-            };
-            let Some(real_range) = self
-                .catalogs
-                .get(catalog_name)
-                .and_then(|catalog| catalog.get(&rule.target.name))
-                .filter(|range| !aube_util::pkg::is_catalog_spec(range))
-            else {
-                continue;
-            };
-            recorded.insert(rule.raw_key.clone(), real_range.clone());
-        }
-        recorded
+        aube_lockfile::overrides_with_catalogs(&self.overrides, &self.catalogs)
     }
 
     /// Build the final `LockfileGraph` from accumulated resolver state.

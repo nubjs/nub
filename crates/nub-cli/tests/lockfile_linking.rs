@@ -28817,6 +28817,112 @@ fn an_override_of_a_peer_does_what_it_does_in_the_projects_pnpm() {
     }
 }
 
+/// `core@` gives its version to the ranges that admit it in pnpm 11.13 and later, and is
+/// `core` to the older ones and to npm. pnpm 12.17 brought patterns and sections.
+#[test]
+fn an_override_is_read_as_the_projects_package_manager_reads_its_key() {
+    const VERSION: &str = "module.exports = require('./package.json').version;";
+    const OF_CORE: &str = "module.exports = require('core');";
+    let core = ["core@1.0.0", "core@1.1.0", "core@1.2.0", "core@2.0.0"].map(|spec| Package {
+        spec,
+        source: VERSION,
+        ..Default::default()
+    });
+    let mut packages = Vec::from(core);
+    packages.extend([
+        Package {
+            spec: "low@1.0.0",
+            dependencies: &["core@^1.0.0"],
+            source: OF_CORE,
+            ..Default::default()
+        },
+        Package {
+            spec: "high@1.0.0",
+            dependencies: &["core@^2.0.0"],
+            source: OF_CORE,
+            ..Default::default()
+        },
+        Package {
+            spec: "maybe@1.0.0",
+            optional: &["core@^1.0.0"],
+            source: OF_CORE,
+            ..Default::default()
+        },
+    ]);
+    let registry = Registry::start(&packages);
+    let set_up = |manager: &str, key: &str| {
+        let project = registry.project();
+        let mut manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": manager,
+            "dependencies": { "low": "1.0.0", "high": "1.0.0", "maybe": "1.0.0" } });
+        if manager.starts_with("pnpm") {
+            let overrides = format!("packages: [.]\noverrides:\n  '{key}': 1.1.0\n");
+            project.write("pnpm-workspace.yaml", &overrides);
+        } else {
+            manifest["overrides"] = json!({ key: "1.1.0" });
+        }
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+    for (manager, lockfile, key, expected) in [
+        (
+            "pnpm@10.34.10",
+            "pnpm-lock.yaml",
+            "core@",
+            "1.1.0 1.1.0 1.1.0",
+        ),
+        (
+            "pnpm@11.13.0",
+            "pnpm-lock.yaml",
+            "core@",
+            "1.1.0 2.0.0 1.1.0",
+        ),
+        (
+            "pnpm@12.30.1",
+            "pnpm-lock.yaml",
+            "core@",
+            "1.1.0 2.0.0 1.1.0",
+        ),
+        ("nub@0.12.0", "nub.lock", "core@", "1.1.0 2.0.0 1.1.0"),
+        (
+            "npm@11.21.3",
+            "package-lock.json",
+            "core@",
+            "1.1.0 1.1.0 1.1.0",
+        ),
+        ("bun@1.5.0", "bun.lock", "core@", "1.2.0 2.0.0 1.2.0"),
+        ("pnpm@12.16.1", "pnpm-lock.yaml", "co*", "1.2.0 2.0.0 1.2.0"),
+        ("pnpm@12.30.1", "pnpm-lock.yaml", "co*", "1.1.0 1.1.0 1.1.0"),
+        (
+            "pnpm@12.30.1",
+            "pnpm-lock.yaml",
+            "core:optional",
+            "1.2.0 2.0.0 1.1.0",
+        ),
+    ] {
+        let case = format!("{key} in {manager}");
+        let project = set_up(manager, key);
+        let loaded = || {
+            ["low", "high", "maybe"]
+                .map(|name| project.load(name))
+                .join(" ")
+        };
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(loaded(), expected, "{case}");
+        let locked = project.read(lockfile);
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(loaded(), expected, "{case}, frozen");
+        assert_eq!(project.read(lockfile), locked, "{case}");
+    }
+
+    for (manager, is_refused) in [("pnpm@11.12.0", false), ("pnpm@12.30.1", true)] {
+        let out = set_up(manager, "low>core@").run(&["install", "--no-frozen-lockfile"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(!out.status.success(), is_refused, "{manager}: {stderr}");
+        let names_it = stderr.contains("ERR_NUB_INVALID_OVERRIDE");
+        assert_eq!(names_it, is_refused, "{manager}: {stderr}");
+    }
+}
+
 /// A file of pnpm's makes a project pnpm's before it has a lockfile, for the settings that
 /// count and for what its scripts are told. Without one the project is Nub's, also where it
 /// names a package manager that Nub doesn't know.

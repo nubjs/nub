@@ -447,9 +447,11 @@ pub(crate) fn workspace_linking(
         (overrides, plain_ranges(ctx))
     });
     manifest.resolve_override_refs(&mut overrides);
+    let catalogs = super::discover_catalogs(workspace_root)?;
+    let overrides = aube_lockfile::spell_out_overrides(overrides, &catalogs);
     let engine = aube_util::engine_context();
     Ok(aube_workspace::graph::Linking {
-        catalogs: super::discover_catalogs(workspace_root)?,
+        catalogs,
         plain_ranges,
         overrides: aube_workspace::graph::Overrides {
             rules: aube_util::overrides::compile(&overrides),

@@ -6,7 +6,7 @@ use crate::{
 };
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::CatalogMap;
-use aube_util::overrides::{Above, Blocks};
+use aube_util::overrides::{Above, Blocks, Declared};
 use aube_util::path::normalize_lexical;
 use aube_util::pkg::PlainRanges;
 use aube_workspace::Members;
@@ -209,8 +209,8 @@ fn add_links(graph: &mut LockfileGraph, projects: Projects<'_>, plain_ranges: Pl
         for crate::Declaration {
             name,
             range: specifier,
+            section,
             dep_type,
-            ..
         } in declared
         {
             if deps.iter().any(|dep| dep.name == *name) {
@@ -225,9 +225,10 @@ fn add_links(graph: &mut LockfileGraph, projects: Projects<'_>, plain_ranges: Pl
                     &outside
                 },
             };
+            let asked = Declared::new(name, specifier, Some(section.into())).with_range(range);
             let replacement = selections
                 .iter()
-                .find_map(|it| it.pick(&overrides, name, specifier, range, above));
+                .find_map(|it| it.pick(&overrides, asked, above));
             // An override's path starts at the root, a manifest's at its project.
             let (target, specifier) = if let Some(value) = replacement {
                 let Some(path) = value.strip_prefix("link:") else {

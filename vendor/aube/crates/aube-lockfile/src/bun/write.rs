@@ -4,7 +4,7 @@ use super::projects::{self, Projects, ROOT};
 use crate::npm::canonical_key_from_dep_path;
 use crate::recorded_projects::ChangedField;
 use crate::{BunPlace, DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
-use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
+use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target};
 use aube_util::path::normalize_dep_path;
 use aube_util::url::without_credentials;
 use serde_json::{Value, json};
@@ -534,7 +534,7 @@ pub(crate) fn render(
         {
             let declaring = projects.declaring(segs);
             let overriding = (graph.overrides.iter())
-                .filter(|(key, _)| target_name(key).is_some_and(|name| name == pkg.name))
+                .filter(|(key, _)| target(key).is_some_and(|target| target.names(&pkg.name)))
                 .map(|(_, spec)| spec.as_str());
             // bun's local tuple has no registry slot, and a registry-shaped
             // entry sends bun to the registry for a package that is not there.

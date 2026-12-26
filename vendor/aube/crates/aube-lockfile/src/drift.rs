@@ -3,10 +3,12 @@ use crate::{
     DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, Projects, SectionPrecedence,
     dep_type_label,
 };
-use aube_manifest::catalogs::catalog_range;
+use aube_manifest::catalogs::{CatalogMap, catalog_range};
 use aube_util::name_match::NamePatternSet;
-use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideRule, target_name};
-use aube_util::pkg::{NpmSpec, is_path_spec, parse_npm_spec};
+use aube_util::overrides::{
+    Above, Blocks, Declared, OverrideMap, OverrideRule, Section, Segment, target,
+};
+use aube_util::pkg::{NpmSpec, catalog_name, is_catalog_spec, is_path_spec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the check of one project takes from the workspace around it.
@@ -563,7 +565,7 @@ impl LockfileGraph {
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
-        let locked = resolve_catalog_refs_in_overrides(&self.overrides, workspace_catalogs);
+        let locked = overrides_with_catalogs(&self.overrides, workspace_catalogs);
         overrides_drift_reason(&locked, effective).or_else(|| {
             let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
             effective_ignored.extend(workspace_ignored_optional.iter().cloned());
@@ -1070,9 +1072,10 @@ impl LockfileGraph {
         let records_peer_override = |name: &str, recorded: &str| {
             matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
                 && manifest.peer_dependencies.get(name).is_some_and(|range| {
+                    let declared = Declared::new(name, range, Some(Section::Peer));
                     selections.iter().any(|selection| {
                         selection
-                            .pick(override_rules, name, range, range, above)
+                            .pick(override_rules, declared, above)
                             .is_some_and(|value| selection.records(recorded, value, importer_path))
                     })
                 })
@@ -1172,8 +1175,13 @@ impl LockfileGraph {
             // What the project's pnpm records for this dependency when an
             // override replaces it, for each way it may have selected one.
             let range = catalog_range(spec, name, workspace.catalogs).unwrap_or(spec);
+            let declared_in = match installed.contains_key(name.as_str()) {
+                true => Section::from(section),
+                false => Section::Peer,
+            };
+            let declared = Declared::new(name, spec, Some(declared_in)).with_range(range);
             let mut overridden = selections.iter().map(|selection| {
-                let value = selection.pick(override_rules, name, spec, range, above);
+                let value = selection.pick(override_rules, declared, above);
                 (selection, value)
             });
             // A lockfile written under another selection may keep a declaration
@@ -1481,12 +1489,15 @@ impl LockfileGraph {
     /// without that override takes nothing the range excludes. One that `overrides`
     /// still names keeps its range.
     pub fn pin_excluded_versions(&mut self) {
-        let targets = self.overrides.keys().filter_map(|key| target_name(key));
-        let overridden: BTreeSet<String> = targets.collect();
+        let overridden: Vec<Segment> = self
+            .overrides
+            .keys()
+            .filter_map(|key| target(key))
+            .collect();
         let mut pins = Vec::new();
         for (key, package) in &self.packages {
             for (name, range) in &package.declared_dependencies {
-                if overridden.contains(name) {
+                if overridden.iter().any(|target| target.names(name)) {
                     continue;
                 }
                 let locked = self.dependency(package, name);
@@ -1516,7 +1527,7 @@ impl LockfileGraph {
         catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
         let rules = aube_util::overrides::compile(overrides);
-        let overridden = |name: &str| rules.iter().any(|rule| rule.target.name == name);
+        let overridden = |name: &str| rules.iter().any(|rule| rule.target.names(name));
         let mut rows = manifests.iter().flat_map(|(path, manifest)| {
             let deps = self.importers.get(path).into_iter().flatten();
             deps.map(move |dep| (path, manifest, dep))
@@ -1655,7 +1666,7 @@ fn url_of_dependency<'a>(
 ) -> Option<&'a str> {
     let mut about_name = rules
         .iter()
-        .filter(|rule| rule.target.name == name)
+        .filter(|rule| rule.target.names(name))
         .peekable();
     let source = if about_name.peek().is_none() {
         range
@@ -1666,9 +1677,8 @@ fn url_of_dependency<'a>(
             parents: &[(owner.0.to_string(), owner.1.to_string())],
             blocks: &Blocks::default(),
         };
-        selection
-            .pick(rules, name, spec, range, above)
-            .unwrap_or(range)
+        let declared = Declared::new(name, spec, None).with_range(range);
+        selection.pick(rules, declared, above).unwrap_or(range)
     };
     LocalSource::looks_like_remote_tarball_url(source).then_some(source)
 }
@@ -1696,31 +1706,51 @@ pub fn effective_overrides(
         overrides.insert(k.clone(), v.clone());
     }
     manifest.resolve_override_refs(&mut overrides);
-    resolve_catalog_refs_in_overrides(&overrides, workspace_catalogs)
+    let overrides = spell_out_overrides(overrides, workspace_catalogs);
+    overrides_with_catalogs(&overrides, workspace_catalogs)
 }
 
-/// Rewrite `catalog:` / `catalog:<name>` override values to the catalog's
-/// resolved range. pnpm writes resolved override values into the lockfile
-/// and compares against the resolved form on re-install, so both sides
-/// of the drift check have to see the catalog-substituted map — otherwise
-/// a `"lodash": "catalog:"` workspace-yaml override reads as stale against
-/// a lockfile that recorded `"lodash": "4.17.21"`. Unresolvable references
-/// (missing catalog or missing entry) pass through untouched; the caller
-/// would have errored at resolve time if this ever reached a real install,
-/// so a drift-mismatch here is fine.
-fn resolve_catalog_refs_in_overrides(
-    overrides: &OverrideMap,
-    workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-) -> OverrideMap {
-    overrides
-        .iter()
-        .map(|(k, v)| {
-            let resolved = target_name(k)
-                .and_then(|package_name| catalog_range(v, &package_name, workspace_catalogs))
-                .unwrap_or(v);
-            (k.clone(), resolved.to_string())
-        })
-        .collect()
+/// `overrides` with one for each package in a catalog in place of a pattern that takes its
+/// versions from there, such as `"@acme/*": "catalog:"`, as pnpm records them. One that
+/// is declared by its name stands, and so does a pattern that finds none. A key that ends in
+/// an `@` gets the version itself, for that decides what it applies to.
+pub fn spell_out_overrides(overrides: OverrideMap, catalogs: &CatalogMap) -> OverrideMap {
+    let mut spelled_out = OverrideMap::new();
+    for (key, value) in overrides {
+        let entries = catalog_name(&value).and_then(|catalog| catalogs.get(catalog));
+        let target = entries.and_then(|_| target(&key));
+        let converges = target.as_ref().filter(|target| target.converges());
+        let version = converges.and_then(|target| entries?.get(&target.name));
+        let value = version.cloned().unwrap_or(value);
+        let pattern = target.filter(Segment::is_pattern);
+        let at = (pattern.as_ref()).and_then(|pattern| key.rfind(&pattern.to_string()));
+        let mut found = Vec::new();
+        if let Some(((entries, pattern), at)) = entries.zip(pattern).zip(at) {
+            let (before, after) = (&key[..at], &key[at + pattern.name.len()..]);
+            let names = entries.keys().filter(|name| pattern.names(name));
+            found.extend(names.map(|name| format!("{before}{name}{after}")));
+        }
+        if found.is_empty() {
+            spelled_out.insert(key, value);
+            continue;
+        }
+        for key in found {
+            spelled_out.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+    spelled_out
+}
+
+/// `overrides` with what the catalogs have in place of each `catalog:` value, which is how
+/// a lockfile records them, also one that no dependency meets. A reference that leads
+/// nowhere, or to another one, stays: the resolve of a dependency that needs it says so.
+pub fn overrides_with_catalogs(overrides: &OverrideMap, catalogs: &CatalogMap) -> OverrideMap {
+    let with_catalogs = overrides.iter().map(|(key, value)| {
+        let entry = target(key).and_then(|it| catalog_range(value, &it.name, catalogs));
+        let entry = entry.filter(|range| !is_catalog_spec(range));
+        (key.clone(), entry.unwrap_or(value).to_string())
+    });
+    with_catalogs.collect()
 }
 
 /// Compare two override maps and return a human-readable reason
@@ -2771,7 +2801,7 @@ mod drift_tests {
         )]);
 
         assert_eq!(
-            resolve_catalog_refs_in_overrides(&overrides, &catalogs),
+            overrides_with_catalogs(&overrides, &catalogs),
             OverrideMap::from([
                 ("parent/lodash@>=4.0.0".to_string(), "4.17.21".to_string(),),
                 ("parent/@scope/pkg@>1.0.0".to_string(), "2.0.0".to_string(),),
@@ -4883,6 +4913,55 @@ mod unasked_version_tests {
             graph.overrides.clear();
             graph.pin_excluded_versions();
             assert_eq!(pinned(&graph), expected, "{range}");
+        }
+    }
+
+    /// As pnpm 12.30 records them. A pattern without an entry of its catalog stays.
+    #[test]
+    fn an_override_that_goes_by_a_catalog_is_spelled_out_where_its_key_needs_it() {
+        let map = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let entries = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            entries.collect()
+        };
+        let default = map(&[("@acme/ui", "1.0.0"), ("leaf", "1.1.0"), ("leap", "1.2.0")]);
+        let catalogs = BTreeMap::from([
+            ("default".to_string(), default),
+            ("old".to_string(), map(&[("leaf", "1.0.0")])),
+        ]);
+        type Rules<'a> = &'a [(&'a str, &'a str)];
+        let expected: &[(Rules, Rules)] = &[
+            (
+                &[("lea*", "catalog:")],
+                &[("leaf", "catalog:"), ("leap", "catalog:")],
+            ),
+            (&[("lea*", "catalog:old")], &[("leaf", "catalog:old")]),
+            (&[("@*/*", "catalog:")], &[("@acme/ui", "catalog:")]),
+            (
+                &[("mi*>*f@^1.0.0:prod", "catalog:")],
+                &[("mi*>leaf@^1.0.0:prod", "catalog:")],
+            ),
+            (
+                &[("leap", "1.0.0"), ("lea*", "catalog:")],
+                &[("leap", "1.0.0"), ("leaf", "catalog:")],
+            ),
+            (
+                &[("lea*", "catalog:"), ("leap", "1.0.0")],
+                &[("leaf", "catalog:"), ("leap", "1.0.0")],
+            ),
+            (&[("none*", "catalog:")], &[("none*", "catalog:")]),
+            (&[("lea*", "1.0.0")], &[("lea*", "1.0.0")]),
+            (&[("mi*>leaf", "catalog:")], &[("mi*>leaf", "catalog:")]),
+            (&[("leaf@", "catalog:")], &[("leaf@", "1.1.0")]),
+        ];
+        // An override that is declared before another one goes first.
+        let ordered = |rules: Rules| -> OverrideMap {
+            let rules = rules.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            rules.collect()
+        };
+        for (declared, recorded) in expected {
+            let (declared, recorded) = (ordered(declared), ordered(recorded));
+            let got = spell_out_overrides(declared.clone(), &catalogs);
+            assert_eq!(got, recorded, "{declared:?}");
         }
     }
 

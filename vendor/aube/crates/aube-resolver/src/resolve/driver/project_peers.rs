@@ -18,7 +18,7 @@ use crate::semver_util::{PublishTimes, peer_version_range, version_satisfies};
 use crate::{Error, FxHashMap, ResolveTask};
 use aube_lockfile::{DepType, LockedPackage};
 use aube_util::named_registry::plain_version;
-use aube_util::overrides::{Above, Blocks};
+use aube_util::overrides::{Above, Blocks, Declared};
 use aube_util::pkg::PlainRanges;
 use aube_util::{NarrowsPeers, VersionWeights};
 use std::borrow::Cow;
@@ -296,7 +296,7 @@ impl ResolveDriver<'_> {
             let range = self.narrowed_range(&peer, &needed, &optional);
             let range = range.or_else(common).filter(|range| {
                 (self.aligns_locked_peers() || by[0].iter().all(is_parked))
-                    && !self.is_overridden(&peer, range)
+                    && !self.is_overridden(&peer, range, &Blocks::default())
             });
             let open = range.map(|range| {
                 let recalls = !self.is_freed(&peer, true);
@@ -370,15 +370,17 @@ impl ResolveDriver<'_> {
     }
 
     /// Whether an override says what pnpm installs for a missing `peer`, whatever the tree and
-    /// the lockfile have. No manifest declares that, so one for a parent doesn't count.
-    pub(super) fn is_overridden(&self, peer: &str, range: &str) -> bool {
+    /// the lockfile have. No manifest declares that, so one for a parent or a section doesn't
+    /// count.
+    pub(super) fn is_overridden(&self, peer: &str, range: &str, blocks: &Blocks) -> bool {
+        let undeclared = Declared::new(peer, range, None);
         let above = Above {
             parents: &[],
-            blocks: &Blocks::default(),
+            blocks,
         };
         self.resolver.peer_hoisting.is_pnpm()
             && aube_util::engine_context().pnpm_reaches((11, 18, 0))
-            && self.enter_override(peer, range, above).0.is_some()
+            && self.enter_override(undeclared, above).0.is_some()
     }
 
     /// The highest version in `range` of those `recorded` for the `peer` of a project, as long

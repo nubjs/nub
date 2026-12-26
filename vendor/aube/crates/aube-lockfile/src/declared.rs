@@ -16,7 +16,7 @@ use crate::{
 };
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::catalog_range;
-use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, Section};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -115,9 +115,11 @@ impl LockfileGraph {
                     continue;
                 }
                 let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
+                let declared_in = section.map_or(Section::Peer, Section::from);
+                let declared = Declared::new(name, spec, Some(declared_in)).with_range(range);
                 let overridden = selections
                     .iter()
-                    .find_map(|it| Some((it, it.pick(&rules, name, spec, range, above)?)));
+                    .find_map(|it| Some((it, it.pick(&rules, declared, above)?)));
                 // Where a path starts.
                 let (range, folder) = match overridden {
                     Some((it, value)) if it.starts_at_root(value) => (value, "."),

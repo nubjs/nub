@@ -103,7 +103,7 @@ impl LockfileGraph {
             return DriftStatus::Fresh;
         }
         let rules = aube_util::overrides::compile(overrides);
-        let overridden = |name: &str| rules.iter().any(|rule| rule.target.name == name);
+        let overridden = |name: &str| rules.iter().any(|rule| rule.target.names(name));
         let mut by_folder = BTreeMap::new();
         for (path, manifest) in projects.manifests {
             by_folder.insert(linked_dir(path, manifest), manifest);

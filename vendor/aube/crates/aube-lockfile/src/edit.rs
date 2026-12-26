@@ -13,7 +13,7 @@ use crate::{DepType, DirectDep, LockedPackage, LockfileGraph, LockfileKind, Proj
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::catalog_range;
 use aube_util::LockfileEdits;
-use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideRule};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, OverrideRule};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -188,7 +188,7 @@ impl<'a> Edit<'a> {
         for declaration in &declared {
             let (name, range) = (declaration.name, declaration.range);
             let section = declaration.dep_type;
-            let is_overridden = self.is_overridden(importer, manifest, name, range);
+            let is_overridden = self.is_overridden(importer, manifest, declaration);
             let Some(row) = rows.iter_mut().find(|row| row.name == *name) else {
                 // An override may have taken it away, which the check knows.
                 if !is_overridden && !self.is_skipped(importer, name, range) {
@@ -327,10 +327,10 @@ impl<'a> Edit<'a> {
         &self,
         importer: &str,
         manifest: &PackageJson,
-        name: &str,
-        spec: &str,
+        declaration: &Declaration<'_>,
     ) -> bool {
-        if self.rules.iter().all(|rule| rule.target.name != name) {
+        let (name, spec) = (declaration.name, declaration.range);
+        if !self.rules.iter().any(|rule| rule.target.names(name)) {
             return false;
         }
         let selections = aube_util::engine_context().override_selections;
@@ -340,10 +340,11 @@ impl<'a> Edit<'a> {
             blocks: &Blocks::default(),
         };
         let range = catalog_range(spec, name, self.changes.catalogs).unwrap_or(spec);
-        selections.iter().any(|selection| {
-            let value = selection.pick(&self.rules, name, spec, range, above);
-            value.is_some()
-        })
+        let declared = Declared::new(name, spec, Some(declaration.section.into()));
+        let declared = declared.with_range(range);
+        selections
+            .iter()
+            .any(|selection| selection.pick(&self.rules, declared, above).is_some())
     }
 
     /// Whether the lockfile records it as an optional dependency left out on purpose.

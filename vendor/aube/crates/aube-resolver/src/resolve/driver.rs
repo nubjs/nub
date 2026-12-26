@@ -32,7 +32,7 @@ use super::fetch::{FetchKey, FetchScheduler, FetchSource, PackumentNeed, TrustHi
 use super::seed::{kept_optional_peers, seed_direct_deps};
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::allowed_sources::SourceNotAllowedDetails;
-use crate::asked::{Declared, can_stand_for};
+use crate::asked::{self, can_stand_for};
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::drop_unresolved;
 use crate::local_source::{
@@ -74,7 +74,7 @@ use aube_registry::{NetworkMode, RegistryPackage};
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::name_match::NamePatternSet;
 use aube_util::named_registry::{is_registry_alias, plain_version, split_registry_version};
-use aube_util::overrides::{Above, Blocks};
+use aube_util::overrides::{Above, Blocks, Declared, Section};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{
     MemberPick, NpmSpec, PlainRanges, WorkspaceSpec, parse_npm_spec, parse_workspace_spec,
@@ -448,19 +448,28 @@ impl<'a> ResolveDriver<'a> {
             }
             _ => Vec::new(),
         };
+        let importer_blocks = resolver.project_blocks(workspace.manifests, workspace.members);
+        // A dependency that an override takes away provides no peer.
+        let mut rules = resolver.override_rules.iter();
+        let removes = rules.any(|rule| rule.replacement.as_deref() == Some("-"));
+        let is_removed = |importer: &str, manifest: &PackageJson, name: &str, spec: &str| {
+            let blocks = importer_blocks.get(importer).cloned().unwrap_or_default();
+            let given = resolver.override_of((importer, manifest), &blocks, name, spec);
+            given == Some("-")
+        };
         let importer_declared_dep_names: BTreeMap<String, BTreeSet<String>> = manifests
             .iter()
             .map(|(importer_path, manifest)| {
-                let mut names: BTreeSet<String> = manifest
-                    .dependencies
-                    .keys()
-                    .chain(manifest.dev_dependencies.keys())
-                    .chain(manifest.optional_dependencies.keys())
-                    .cloned()
-                    .collect();
-                let peers = manifest.peer_dependencies.keys();
-                let peers = peers.filter(|peer| installs_peer(importer_path, manifest, peer));
-                names.extend(peers.cloned());
+                let peers = manifest.peer_dependencies.iter();
+                let peers = peers.filter(|(peer, _)| installs_peer(importer_path, manifest, peer));
+                let declared = (manifest.dependencies.iter())
+                    .chain(&manifest.dev_dependencies)
+                    .chain(&manifest.optional_dependencies)
+                    .chain(peers);
+                let declared = declared.filter(|(name, spec)| {
+                    !removes || !is_removed(importer_path, manifest, name, spec)
+                });
+                let mut names: BTreeSet<String> = declared.map(|(name, _)| name.clone()).collect();
                 let kept = kept_peers.iter();
                 let kept = kept.filter(|task| task.importer == *importer_path);
                 names.extend(kept.map(|task| task.name.clone()));
@@ -604,7 +613,6 @@ impl<'a> ResolveDriver<'a> {
                 Some((path.clone(), ident))
             })
             .collect();
-        let importer_blocks = resolver.project_blocks(workspace.manifests, workspace.members);
         let frees = weights.is_some_and(|it| it.frees_overridden != FreesOverridden::Nothing);
         let recorded = resolver.recorded_lockfile.clone();
         let locked = existing.or(recorded.as_deref()).filter(|_| frees);
@@ -810,7 +818,8 @@ impl<'a> ResolveDriver<'a> {
         let mut wanted: Vec<(RegistryPackage, String)> = Vec::new();
         let names_registries = !self.resolver.client.named_registries().is_empty();
         if names_registries {
-            for rule in &self.resolver.override_rules {
+            let rules = self.resolver.override_rules.iter();
+            for rule in rules.filter(|rule| !rule.target.is_pattern()) {
                 let name = &rule.target.name;
                 let spec = rule.replacement.as_deref();
                 let spec = spec.and_then(|spec| self.expand_catalog(name, spec));
@@ -886,11 +895,10 @@ impl<'a> ResolveDriver<'a> {
         let declared = self.expand_catalog(&task.name, &task.range)?;
         let importer = self.importer_idents.get(&task.importer);
         let blocks = self.importer_blocks.get(&task.importer);
+        let section = Some(task.section());
         let picked = self.resolver.override_selection.pick(
             &self.resolver.override_rules,
-            &task.name,
-            &task.range,
-            &declared,
+            Declared::new(&task.name, &task.range, section).with_range(&declared),
             Above {
                 parents: importer.map_or(&[][..], std::slice::from_ref),
                 blocks: blocks.unwrap_or(&Blocks::default()),
@@ -1254,12 +1262,8 @@ impl<'a> ResolveDriver<'a> {
                 // satisfying version; a peer nothing satisfies (or one whose
                 // range is a `catalog:`/`npm:` spec that fails the semver check)
                 // falls through to `process_task` via `queue`, which applies
-                // the catalog/alias/override rewrites. We deliberately do NOT
-                // pre-apply overrides to the reuse path: pnpm applies a
-                // `parent>child` override to a real dependency edge (which
-                // seeds `resolved_versions`, so the peer already reuses the
-                // overridden version) but NOT to a peer edge, so reusing the
-                // raw range here matches pnpm — verified empirically.
+                // the catalog/alias/override rewrites (those of the package's
+                // own peer range came first, in `park_peer`).
                 if self.deferred_auto_peers.is_empty() {
                     if self.pick_project_peers().await? {
                         continue;
@@ -2663,8 +2667,11 @@ impl<'a> ResolveDriver<'a> {
             let meta = version_meta.peer_dependencies_meta.get(name);
             meta.is_some_and(|meta| meta.optional)
         };
+        // An override can have removed the peer and left the dependency.
+        let listed = &self.resolved[&dep_path].peer_dependencies;
         let replaced = |name: &str| {
             version_meta.peer_dependencies.contains_key(name)
+                && listed.contains_key(name)
                 && !version_meta.optional_dependencies.contains_key(name)
                 && self.installs_peer_instead(is_optional_peer(name))
         };
@@ -2691,15 +2698,20 @@ impl<'a> ResolveDriver<'a> {
             blocks: &task.blocks,
         };
         // Not what an override of the project replaces, or the lockfile has.
+        let optional = version_meta.optional_dependencies.iter();
         let refused: BTreeSet<&String> = (version_meta.dependencies.iter())
-            .chain(&version_meta.optional_dependencies)
-            .filter(|(name, range)| is_own_link(name, range) || self.is_exotic(range))
-            .filter(|(name, range)| self.enter_override(name, range, above).0.is_none())
-            .filter(|(name, range)| {
+            .map(|dep| (dep, Section::Prod))
+            .chain(optional.map(|dep| (dep, Section::Optional)))
+            .filter(|((name, range), _)| is_own_link(name, range) || self.is_exotic(range))
+            .filter(|((name, range), section)| {
+                let declared = Declared::new(name, range, Some(*section));
+                self.enter_override(declared, above).0.is_none()
+            })
+            .filter(|((name, range), _)| {
                 self.held_source(&task.importer, &dep_path, name, range, &child_ancestors)
                     .is_none()
             })
-            .map(|(name, _)| name)
+            .map(|((name, _), _)| name)
             .collect();
         for (dep_name, dep_range) in &version_meta.dependencies {
             if bundled_names.contains(dep_name) || !own_deps.contains(dep_name.as_str()) {
@@ -3336,9 +3348,11 @@ impl<'a> ResolveDriver<'a> {
                     let meta = peer_dependencies_meta.get(name);
                     meta.is_some_and(|meta| meta.optional)
                 };
+                let listed = &self.resolved[&dep_path].peer_dependencies;
                 target_deps.retain(|name, _| {
                     let optional = is_optional_peer(name);
                     !peer_dependencies.contains_key(name)
+                        || !listed.contains_key(name)
                         || bundled.contains(name)
                         || !self.installs_peer_instead(optional)
                 });
@@ -3369,9 +3383,10 @@ impl<'a> ResolveDriver<'a> {
                         self.held_source(importer, &dep_path, &child_name, &child_range, above)
                             .is_some()
                     };
+                    let child = Declared::new(&child_name, &child_range, Some(Section::Optional));
                     if children_guarded
                         && is_non_registry_specifier(&child_range)
-                        && (self.enter_override(&child_name, &child_range, above).0).is_none()
+                        && self.enter_override(child, above).0.is_none()
                         && !is_held()
                     {
                         tracing::warn!(
@@ -3450,12 +3465,25 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
-    /// Give each peer the range that its override does. One that gives no range, such as
-    /// an alias or a tag, picks what is installed for the peer and leaves the range alone.
-    ///
-    /// The range is only for the lockfile, and for the versions the package takes: what
-    /// is installed for the peer comes from the range the package declares, so that no
-    /// second override applies to the first one's result.
+    /// The range that a package asks for its peer in once it is overridden, or `None` if the
+    /// peer is removed. A value that is no range, such as an alias or a tag, leaves it alone.
+    fn overridden_peer(&self, name: &str, declared: &str, above: Above<'_>) -> Option<String> {
+        let peer = Declared::new(name, declared, Some(Section::Peer));
+        let Some(value) = self.enter_override(peer, above).0 else {
+            return Some(declared.to_string());
+        };
+        let value = self
+            .expand_catalog(name, value)
+            .unwrap_or_else(|| value.to_string());
+        let range = if gives_peer_range(&value) {
+            value.as_str()
+        } else {
+            declared
+        };
+        (value != "-").then(|| range.to_string())
+    }
+
+    /// Give each peer the range that its override does.
     fn override_peers(
         &self,
         ranges: &mut BTreeMap<String, String>,
@@ -3470,24 +3498,17 @@ impl<'a> ResolveDriver<'a> {
         let removes_meta = engine.pnpm_has_change((28, 0), (7, 0));
         let removes_meta_only = engine.pnpm_has_change((28, 6), (11, 0));
         for (name, declared) in std::mem::take(ranges) {
-            let Some(value) = self.enter_override(&name, &declared, above).0 else {
-                ranges.insert(name, declared);
-                continue;
-            };
-            let catalog = self.resolver.resolve_catalog_spec(&name, value);
-            let catalog = catalog.ok().flatten();
-            let value = catalog.map_or_else(|| value.to_string(), |(_, range)| range);
-            if value == "-" {
-                if removes_meta {
-                    meta.remove(&name);
-                }
-            } else {
-                let given = gives_peer_range(&value);
-                ranges.insert(name, if given { value } else { declared });
+            if let Some(range) = self.overridden_peer(&name, &declared, above) {
+                ranges.insert(name, range);
+            } else if removes_meta {
+                meta.remove(&name);
             }
         }
         if removes_meta_only {
-            let removed = |name: &str| self.enter_override(name, "*", above).0 == Some("-");
+            let removed = |name: &str| {
+                let peer = Declared::new(name, "*", Some(Section::Peer));
+                self.enter_override(peer, above).0 == Some("-")
+            };
             meta.retain(|name, _| ranges.contains_key(name) || !removed(name));
         }
     }
@@ -3618,7 +3639,7 @@ impl<'a> ResolveDriver<'a> {
             // (see `deferred_auto_peers` / the drain in `bfs_loop`), so the
             // peer reuses an already-resolved version instead of racing the
             // hard deps and pulling in a registry-highest major.
-            self.parked_peers.push(ResolveTask {
+            self.park_peer(ResolveTask {
                 auto_peer: true,
                 ..ResolveTask::transitive(
                     dep_name.clone(),
@@ -3633,8 +3654,24 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Park a missing peer. pnpm looks for it in the range that the package has after its
+    /// override, the one that the lockfile lists.
+    fn park_peer(&mut self, mut peer: ResolveTask) {
+        if self.resolver.peer_hoisting.is_pnpm() && !self.resolver.override_rules.is_empty() {
+            let above = Above {
+                parents: &self.parents_in_selectors(&peer),
+                blocks: &peer.blocks,
+            };
+            let Some(range) = self.overridden_peer(&peer.name, &peer.range, above) else {
+                return;
+            };
+            peer.range = range;
+        }
+        self.parked_peers.push(peer);
+    }
+
     /// Park the peer of `edge`, whose provider is gone, as that of a package that isn't
-    /// locked.
+    /// locked. Its `range` is overridden already.
     fn park_lost_peer(&mut self, edge: ResolveTask, range: String) {
         let Some(parent) = edge.parent else {
             return;
@@ -3735,26 +3772,24 @@ impl<'a> ResolveDriver<'a> {
                 let blocks = self.importer_blocks.get(&task.importer);
                 task.blocks = blocks.cloned().unwrap_or_default();
             }
+            // What pnpm installs for a package's peer is declared nowhere. So no override for
+            // one parent or section goes for it, and until 11.18 none did.
+            let is_undeclared = task.auto_peer && self.resolver.peer_hoisting.is_pnpm();
+            let (section, parents) = match is_undeclared {
+                true => (None, Cow::default()),
+                false => (Some(task.section()), self.parents_in_selectors(task)),
+            };
             let (picked, below) = self.resolver.override_selection.enter(
                 &self.resolver.override_rules,
-                &task.name,
-                &task.range,
-                range,
+                Declared::new(&task.name, &task.range, section).with_range(range),
                 Above {
-                    parents: &self.parents_in_selectors(task),
+                    parents: &parents,
                     blocks: &task.blocks,
                 },
             );
             task.blocks = below;
-            // Until 11.18 pnpm applied overrides only to what a manifest declares. One
-            // that gives a peer no range then went to a dependency that the peer replaced.
-            let reaches_peer = |value: &&str| {
-                !task.auto_peer
-                    || *value == "-"
-                    || gives_peer_range(value)
-                    || aube_util::engine_context().pnpm_reaches((11, 18, 0))
-            };
-            picked.filter(reaches_peer).map(str::to_string)
+            let reaches = !is_undeclared || aube_util::engine_context().pnpm_reaches((11, 18, 0));
+            picked.filter(|_| reaches).map(str::to_string)
         };
         match picked {
             // pnpm's removal marker: the dep edge is dropped, before `-` can
@@ -4844,6 +4879,7 @@ impl<'a> ResolveDriver<'a> {
             importer: &task.importer,
             parent,
             name: &task.name,
+            section: Some(task.section()),
             range: &task.range,
             overridden: task.range_from_override,
             overrides: &self.recorded_override_rules,
@@ -5024,10 +5060,11 @@ impl<'a> ResolveDriver<'a> {
         unlocked: &BTreeMap<String, Option<String>>,
     ) -> Option<Vec<(&'a String, ReusedEdge)>> {
         let frames = override_rule::ancestor_frames(above.parents);
-        let changed = |name: &str| {
+        let changed = |name: &str, section: Option<Section>| {
             let (now, before) = (&self.recorded_override_rules, &self.previous_override_rules);
-            let claiming =
-                |rule: &&override_rule::OverrideRule| rule.claims(name, &frames, above.blocks);
+            let claiming = |rule: &&override_rule::OverrideRule| {
+                rule.claims(name, section, &frames, above.blocks)
+            };
             let mut here = now.iter().filter(claiming);
             !here.clone().eq(before.iter().filter(claiming))
                 || here.any(|rule| !rule.block.is_empty())
@@ -5038,11 +5075,25 @@ impl<'a> ResolveDriver<'a> {
             .then_some(&locked_pkg.declared_dependencies);
         // A removal leaves no edge to find once its override is gone.
         let restores_a_dependency = self.previous_override_rules.iter().any(|rule| {
-            let name = &rule.target.name;
+            let is_restored = |name: &String| {
+                let is_there = match rule.section {
+                    Some(Section::Peer) => locked_pkg.peer_dependencies.contains_key(name),
+                    _ => locked_pkg.dependencies.contains_key(name),
+                };
+                !is_there && changed(name, rule.section)
+            };
             rule.replacement.as_deref() == Some("-")
-                && !locked_pkg.dependencies.contains_key(name)
-                && declared.is_none_or(|declared| declared.contains_key(name))
-                && changed(name)
+                && match declared {
+                    Some(declared) => {
+                        let mut names = declared.keys().filter(|name| rule.target.names(name));
+                        names.any(is_restored)
+                    }
+                    // Nothing tells the names that a pattern took away.
+                    None if rule.target.is_pattern() => {
+                        self.recorded_override_rules != self.previous_override_rules
+                    }
+                    None => is_restored(&rule.target.name),
+                }
         });
         // Nor does an optional peer that nothing provides, and the range recorded for a peer
         // is what its override gives.
@@ -5050,7 +5101,7 @@ impl<'a> ResolveDriver<'a> {
             && locked_pkg
                 .peer_dependencies
                 .keys()
-                .any(|name| changed(name));
+                .any(|name| changed(name, Some(Section::Peer)));
         if restores_a_dependency || moves_a_peer || self.leads_to_abandoned(locked_pkg) {
             return None;
         }
@@ -5085,10 +5136,11 @@ impl<'a> ResolveDriver<'a> {
                     .and_then(|rest| rest.strip_prefix('@'))
                     .unwrap_or(edge);
                 let edge = edge.split('(').next().unwrap_or(edge);
+                let section = Some(locked_pkg.section_of(name));
                 let peer = self.recorded_binding(locked_pkg, name, edge);
                 let edge = match declared {
                     Some(_) => self.reused_declared_edge(locked_pkg, name, edge, above),
-                    None if changed(name) => None,
+                    None if changed(name, section) => None,
                     // Bound to another locked version, or to whatever the path has.
                     None if peer.as_ref().is_some_and(|peer| !peer.is_kept()) => {
                         let bound = match &peer {
@@ -5098,7 +5150,8 @@ impl<'a> ResolveDriver<'a> {
                         let rules = &self.resolver.override_rules;
                         let selection = self.resolver.override_selection;
                         let version = plain_version(bound);
-                        let below = selection.enter_installed(rules, name, version, above);
+                        let below =
+                            selection.enter_installed(rules, (name, section), version, above);
                         below.map(|below| self.reused_edge(name, edge, Some(below)))
                     }
                     None => self.reused_undeclared_edge(locked_pkg, name, edge, above),
@@ -5551,7 +5604,7 @@ impl<'a> ResolveDriver<'a> {
         let held = without_peers(&locked_pkg.dep_path);
         self.previous_override_rules
             .iter()
-            .filter(|rule| rule.target.name == name)
+            .filter(|rule| rule.target.names(name))
             .filter_map(|rule| self.previously_below.get(&rule.block.last()?.name))
             .any(|below| below.contains(held))
     }
@@ -5566,18 +5619,16 @@ impl<'a> ResolveDriver<'a> {
         above: Above<'_>,
     ) -> Option<ReusedEdge> {
         let foreign_source = edge_names_a_source(edge) && self.members.get(name).is_none();
+        let section = Some(locked_pkg.section_of(name));
         let Some(declared) = locked_pkg.declared_dependencies.get(name) else {
-            return (!foreign_source || self.enter_override(name, edge, above).0.is_some())
+            let asked = Declared::new(name, edge, section);
+            return (!foreign_source || self.enter_override(asked, above).0.is_some())
                 .then(|| self.reused_edge(name, edge, None));
         };
-        let (picked, below) = self.enter_override(name, declared, above);
-        let previous = self.resolver.override_selection.pick(
-            &self.previous_override_rules,
-            name,
-            declared,
-            declared,
-            above,
-        );
+        let asked = Declared::new(name, declared, section);
+        let (picked, below) = self.enter_override(asked, above);
+        let selection = self.resolver.override_selection;
+        let previous = selection.pick(&self.previous_override_rules, asked, above);
         let package = self.locked_index.alias_target(name, edge).unwrap_or(name);
         let npm = self.resolver.peer_hoisting == PeerHoisting::Npm;
         let held = || self.existing?.dependency(locked_pkg, name);
@@ -5635,7 +5686,7 @@ impl<'a> ResolveDriver<'a> {
         range: &str,
         above: Above<'_>,
     ) -> bool {
-        let declared = Declared {
+        let declared = asked::Declared {
             name,
             range,
             is_peer: false,
@@ -5657,9 +5708,10 @@ impl<'a> ResolveDriver<'a> {
             Some((alias, version)) => (Some(alias), version),
             None => (None, edge),
         };
+        let section = Some(locked_pkg.section_of(name));
         let below = self.resolver.override_selection.enter_installed(
             &self.resolver.override_rules,
-            name,
+            (name, section),
             version,
             above,
         )?;
@@ -5667,7 +5719,7 @@ impl<'a> ResolveDriver<'a> {
         let mut claiming = self
             .recorded_override_rules
             .iter()
-            .filter(|rule| rule.claims(name, &frames, above.blocks))
+            .filter(|rule| rule.claims(name, section, &frames, above.blocks))
             .filter_map(|rule| rule.replacement.as_deref())
             .peekable();
         if edge_names_a_source(edge) {
@@ -5723,12 +5775,11 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
-    /// The value the override that applies to `name` gives it, and the nested
+    /// The value the override that applies to `declared` gives it, and the nested
     /// ones in force below; see [`override_rule::OverrideSelection::enter`].
-    fn enter_override(&self, name: &str, range: &str, above: Above<'_>) -> (Option<&str>, Blocks) {
-        let rules = &self.resolver.override_rules;
+    fn enter_override(&self, declared: Declared<'_>, above: Above<'_>) -> (Option<&str>, Blocks) {
         let selection = self.resolver.override_selection;
-        selection.enter(rules, name, range, range, above)
+        selection.enter(&self.resolver.override_rules, declared, above)
     }
 
     /// The manifest that `package` published at `version`, as a fresh resolve rewrites it.
@@ -5866,7 +5917,8 @@ impl<'a> ResolveDriver<'a> {
             blocks: &task.blocks,
         };
         let selection = self.resolver.override_selection;
-        selection.pick(rules, &task.name, declared, range, above)
+        let declared = Declared::new(&task.name, declared, Some(task.section()));
+        selection.pick(rules, declared.with_range(range), above)
     }
 
     /// Whether a locked package is the one that `task` asks for, and from the registry it
@@ -6102,7 +6154,7 @@ impl<'a> ResolveDriver<'a> {
         if self.try_root_peer(&task) {
             return Ok(());
         }
-        let is_overridden = self.is_overridden(&task.name, &task.range);
+        let is_overridden = self.is_overridden(&task.name, &task.range, &task.blocks);
         let picked = self.highest_picked(&task).filter(|_| !is_overridden);
         if let Some(provider) = picked {
             self.link_to_existing_version(&task, &provider);
@@ -6111,7 +6163,8 @@ impl<'a> ResolveDriver<'a> {
         if !is_overridden && self.try_peer_reuse(&mut task) {
             return Ok(());
         }
-        if let Some(member) = self.named_member(&task) {
+        let named = (!is_overridden).then(|| self.named_member(&task)).flatten();
+        if let Some(member) = named {
             return self.link_member(task, &member).await;
         }
         self.queue.push_back(task);
@@ -6302,11 +6355,11 @@ fn root_path_names(resolver: &Resolver, manifests: &[(String, PackageJson)]) -> 
     }
     let paths =
         |rule: &&override_rule::OverrideRule| rule.replacement.as_deref().is_some_and(names_a_path);
-    let overridden = resolver.override_rules.iter().filter(paths);
-    let overridden: BTreeSet<&String> = overridden.map(|rule| &rule.target.name).collect();
+    let paths: Vec<_> = resolver.override_rules.iter().filter(paths).collect();
+    let is_overridden = |name: &str| paths.iter().any(|rule| rule.target.names(name));
     let is_everyones = |name: &str| {
-        let value = resolver.overrides.get(name);
-        value.is_some_and(|value| names_a_path(value))
+        let mut paths = paths.iter();
+        paths.any(|rule| rule.gives_everywhere() && rule.target.names(name))
     };
     let root = manifests.iter().filter(|(path, _)| path == ".");
     root.flat_map(|(_, root)| {
@@ -6317,7 +6370,7 @@ fn root_path_names(resolver: &Resolver, manifests: &[(String, PackageJson)]) -> 
         ];
         sections.into_iter().flatten()
     })
-    .filter(|(name, declared)| names_a_path(declared) || overridden.contains(name))
+    .filter(|(name, declared)| names_a_path(declared) || is_overridden(name))
     .map(|(name, _)| name)
     .filter(|name| !is_everyones(name.as_str()))
     .cloned()

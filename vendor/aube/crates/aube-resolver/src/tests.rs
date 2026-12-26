@@ -1,6 +1,6 @@
 use super::*;
 use aube_registry::{Dist, Packument, VersionMetadata};
-use aube_util::overrides::Above;
+use aube_util::overrides::{Above, Section};
 use aube_workspace::Members;
 use miette::Diagnostic;
 
@@ -778,7 +778,10 @@ fn a_range_keyed_override_leaves_an_aliased_dependency_alone() {
         parents: &[],
         blocks: &Blocks::default(),
     };
-    let pick = |spec| OverrideSelection::CURRENT.pick(&rules, "immer", spec, spec, above);
+    let pick = |spec| {
+        let declared = override_rule::Declared::new("immer", spec, None);
+        OverrideSelection::CURRENT.pick(&rules, declared, above)
+    };
     assert_eq!(pick("npm:@descript/immer@6.0.9-patched.1"), None);
     assert_eq!(pick("npm:@descript/immer@8.0.0"), None);
     assert_eq!(pick("^8.0.0"), Some("11.1.4"));
@@ -8647,6 +8650,11 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
         (&[("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")], "6.3.1"),
         // A project is the parent of its own dependencies.
         (&[("semver", "7.7.0"), ("app>semver", "7.6.0")], "7.6.0"),
+        (&[("semver@", "7.5.0")], "7.5.0"),
+        (&[("semver@", "6.3.1")], "^7.0.0"),
+        (&[("semve*", "6.3.1")], "6.3.1"),
+        (&[("a*>semver:prod", "6.3.1")], "6.3.1"),
+        (&[("semver:optional", "6.3.1")], "^7.0.0"),
     ] {
         let overrides: OverrideMap = overrides
             .iter()
@@ -8679,6 +8687,81 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
             graph.check_drift(&manifest, &overrides, &[], &BTreeMap::new()),
             aube_lockfile::DriftStatus::Fresh,
             "{overrides:?}"
+        );
+    }
+}
+
+// `blockExoticSubdeps` refuses a dependency, and leaves an optional one out.
+#[tokio::test]
+async fn an_override_lets_an_exotic_dependency_of_its_own_section_in() {
+    for (declared, key, expected) in [
+        (Section::Prod, "child:prod", Some("1.0.0")),
+        (Section::Prod, "child:optional", None),
+        (Section::Optional, "child:prod", Some("-")),
+        (Section::Optional, "child:optional", Some("1.0.0")),
+    ] {
+        let mut parent = make_packument("parent", &["1.0.0"], "1.0.0");
+        let meta = parent.versions.get_mut("1.0.0").unwrap();
+        let section = match declared {
+            Section::Optional => &mut meta.optional_dependencies,
+            _ => &mut meta.dependencies,
+        };
+        section.insert("child".into(), "github:acme/child".into());
+        let client = aube_registry::client::RegistryClient::new("http://127.0.0.1:0");
+        let overrides = OverrideMap::from([(key.to_string(), "1.0.0".to_string())]);
+        let mut resolver = Resolver::new(Arc::new(client)).with_overrides(overrides);
+        for packument in [parent, make_packument("child", &["1.0.0"], "1.0.0")] {
+            let name = RegistryPackage::configured(&packument.name);
+            resolver.cache.insert(name, packument);
+        }
+        let mut manifest = PackageJson::default();
+        manifest
+            .dependencies
+            .insert("parent".into(), "1.0.0".into());
+        let got = match resolver.resolve(&manifest, None).await {
+            Ok(graph) => {
+                let child = graph.packages["parent@1.0.0"].dependencies.get("child");
+                Some(child.map_or("-".to_string(), String::clone))
+            }
+            Err(Error::BlockedExoticSubdep(_)) => None,
+            Err(error) => panic!("{declared:?}, {key}: {error:?}"),
+        };
+        assert_eq!(got.as_deref(), expected, "{declared:?}, {key}");
+    }
+}
+
+// pnpm installs the optional declaration of a name that is in `dependencies` too.
+#[tokio::test]
+async fn an_override_for_one_section_goes_by_where_a_project_declares_the_name() {
+    const TWICE: &[&str] = &["optionalDependencies", "dependencies"];
+    for (sections, key, recorded) in [
+        (TWICE, "semver:optional", "6.3.1"),
+        (TWICE, "semver:prod", "^7.0.0"),
+        (&["devDependencies"], "semver:prod", "^7.0.0"),
+        (&["devDependencies"], "semver", "6.3.1"),
+    ] {
+        let mut manifest = serde_json::json!({ "name": "app" });
+        for section in sections {
+            manifest[section] = serde_json::json!({ "semver": "^7.0.0" });
+        }
+        let manifest: PackageJson = serde_json::from_value(manifest).unwrap();
+        let overrides = OverrideMap::from([(key.to_string(), "6.3.1".to_string())]);
+        let client = aube_registry::client::RegistryClient::new("http://127.0.0.1:0");
+        let resolver = Resolver::new(Arc::new(client)).with_overrides(overrides.clone());
+        let mut resolver = resolver.with_auto_install_peers(true);
+        resolver.cache.insert(
+            RegistryPackage::configured("semver"),
+            make_packument("semver", &["6.3.1", "7.7.0"], "7.7.0"),
+        );
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+        let direct = &graph.importers["."][0];
+        let case = format!("{key}, in {sections:?}");
+        let kind = aube_lockfile::LockfileKind::Pnpm;
+        assert_eq!(direct.specifier.as_deref(), Some(recorded), "{case}");
+        assert_eq!(
+            graph.check_drift_for_kind(&manifest, &overrides, &[], &BTreeMap::new(), kind),
+            aube_lockfile::DriftStatus::Fresh,
+            "{case}"
         );
     }
 }

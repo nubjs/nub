@@ -824,6 +824,27 @@ const BESIDE_A_HIGHER_ONE: &[Changed] = &[
         ..UNCHANGED
     },
     Changed {
+        name: "an override comes that a pattern in its name keeps out of the lockfile",
+        also: &[("leaf", "^1.0.0")],
+        overrides: [&[], &[("le*", "1.0.0")]],
+        expected: "0 1 1 1 1 1",
+        ..UNCHANGED
+    },
+    Changed {
+        name: "an override comes that a pattern in its parent keeps out",
+        also: &[("leaf", "^1.0.0")],
+        overrides: [&[], &[("else*>leaf", "1.0.0")]],
+        expected: "0 1 1 1 1 1",
+        ..UNCHANGED
+    },
+    Changed {
+        name: "an override comes that its section keeps out",
+        also: &[("leaf", "^1.0.0")],
+        overrides: [&[], &[("leaf:prod", "1.0.0")]],
+        expected: "0 1 1 1 1 1",
+        ..UNCHANGED
+    },
+    Changed {
         name: "a catalog goes to a version that another package has",
         also: &[("leaf", "catalog:"), ("has-leaf", "1.0.0")],
         leaf: ["1.0.0", "1.1.0"],
@@ -1736,6 +1757,264 @@ pub(super) fn overrides(rules: &[(&str, &str)]) -> aube_util::overrides::Overrid
     rules
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
+}
+
+/// What an override gave stays once the override goes, as long as the range that a package
+/// declares admits it. Some releases of pnpm ask for the dependency anew if the override named
+/// it and nothing else.
+#[tokio::test]
+async fn an_override_that_goes_frees_what_its_plain_name_gave_as_in_pnpm() {
+    let releases = ["10.34.10", "11.29.1", "12.0.0", "12.16.1", "12.30.1"];
+    let projects = [("a", vec![WANTS])];
+    for (key, expected) in [
+        ("util", "1 2 1 2 2"),
+        ("util@", "1 1 1 1 1"),
+        ("util@^1.0.0", "1 1 1 1 1"),
+        ("util:prod", "1 1 1 1 1"),
+        ("ut*", "1 1 1 1 1"),
+        ("*", "1 1 1 1 1"),
+        ("wants>util", "1 1 1 1 1"),
+        ("wa*>util", "1 1 1 1 1"),
+    ] {
+        let over = overrides(&[(key, "1.1.0")]);
+        let mut got = Vec::new();
+        for pnpm in releases {
+            let resolver = resolver_of(pnpm, false, registry()).with_overrides(over.clone());
+            let mut locked = resolve(resolver, &projects, None).await;
+            locked.overrides = over.clone();
+            assert_eq!(
+                minor_at(&locked, "a", &["wants", "util"]),
+                "1",
+                "{key}, {pnpm}"
+            );
+            let installed = install(pnpm, &projects, Some(&locked)).await;
+            got.push(minor_at(&installed, "a", &["wants", "util"]));
+        }
+        assert_eq!(got.join(" "), expected, "{key}, for {releases:?}");
+    }
+}
+
+/// What an override gives to a dependency, an optional one, a required peer, an optional peer,
+/// a dependency that is a required peer too, and a peer of a project: the minor versions of a
+/// fresh install, and those where the lockfile has 1.1.0 for all of them and the override
+/// comes. Once one that removes something goes, everything is back.
+#[tokio::test]
+async fn an_override_reaches_the_dependencies_that_its_key_names_as_in_pnpm() {
+    const PACKAGES: [&str; 5] = ["wants", "may-want", "needs", "hosts", "both"];
+    let mut packuments = registry();
+    let mut may_want = make_packument("may-want", &["1.0.0"], "1.0.0");
+    let meta = may_want.versions.get_mut("1.0.0").unwrap();
+    let on_util = ("util".to_string(), "^1.0.0".to_string());
+    meta.optional_dependencies.extend([on_util.clone()]);
+    let mut both = required_peer("both", "util", "^1.0.0");
+    let meta = both.versions.get_mut("1.0.0").unwrap();
+    meta.dependencies.extend([on_util]);
+    packuments.extend([("may-want".into(), may_want), ("both".into(), both)]);
+
+    let all = PACKAGES.map(|name| (name, "1.0.0"));
+    let projects = [("a", all.to_vec()), ("b", vec![("peer:util", "^1.0.0")])];
+    let util = ("util", "1.1.0");
+    let with_util = [("a", [&all[..], &[util]].concat()), ("b", vec![util])];
+    let package = |graph: &LockfileGraph, name: &str| {
+        let mut packages = graph.packages.values().filter(|pkg| pkg.name == name);
+        packages.next().unwrap().clone()
+    };
+    let minors = |graph: &LockfileGraph| {
+        let of_package = |name| package(graph, name).dependencies.get("util").cloned();
+        let mut own = graph.importers["b"].iter();
+        let own = own.find(|dep| dep.name == "util");
+        let own = own.map(|dep| graph.packages[&dep.dep_path].version.clone());
+        let versions = PACKAGES.into_iter().map(of_package).chain([own]);
+        let minors = versions.map(|version| {
+            let minor = version.map(|version| version.split('.').nth(1).unwrap().to_string());
+            minor.unwrap_or("-".to_string())
+        });
+        minors.collect::<Vec<_>>().join(" ")
+    };
+    for (key, value, fresh, late) in [
+        ("util", "1.0.0", "0 0 0 0 0 0", "0 0 0 0 0 0"),
+        ("util@", "1.0.0", "0 0 0 0 0 0", "0 0 0 0 0 0"),
+        ("util@^1.0.0", "1.0.0", "0 0 0 0 0 0", "0 0 0 0 0 0"),
+        ("ut*", "1.0.0", "0 0 0 0 0 0", "0 0 0 0 0 0"),
+        ("util:prod", "1.0.0", "0 2 2 2 2 2", "0 1 1 1 1 1"),
+        ("util:optional", "1.0.0", "2 0 2 2 2 2", "1 0 1 1 1 1"),
+        ("util:peer", "1.0.0", "2 2 0 0 0 0", "1 1 0 0 0 0"),
+        ("wants>util", "1.0.0", "0 2 2 2 2 2", "0 1 1 1 1 1"),
+        ("wants>ut*", "1.0.0", "0 2 2 2 2 2", "0 1 1 1 1 1"),
+        ("wa*>util", "1.0.0", "0 2 2 2 2 2", "0 1 1 1 1 1"),
+        (
+            "may-want>util:optional",
+            "1.0.0",
+            "2 0 2 2 2 2",
+            "1 0 1 1 1 1",
+        ),
+        ("may-want>util:prod", "1.0.0", "2 2 2 2 2 2", "1 1 1 1 1 1"),
+        ("util", "-", "- - - - - -", "- - - - - -"),
+        ("ut*", "-", "- - - - - -", "- - - - - -"),
+        ("util:prod", "-", "- 2 2 2 2 2", "- 1 1 1 1 1"),
+        ("util:optional", "-", "2 - 2 2 2 2", "1 - 1 1 1 1"),
+        ("util:peer", "-", "2 2 - - 2 -", "1 1 - - 1 -"),
+    ] {
+        for pnpm in ["11.13.0", "11.29.1", "12.0.0", "12.16.1", "12.30.1"] {
+            // An optional peer kept its place there without a range.
+            if (key, value, pnpm) == ("util", "-", "12.0.0") {
+                continue;
+            }
+            let resolver = || resolver_of(pnpm, false, packuments.clone());
+            let overridden = || resolver().with_overrides(overrides(&[(key, value)]));
+            let mut given = resolve(overridden(), &projects, None).await;
+            // The last one is a project's own peer, which no key for a section is for yet.
+            let seen = |all: &str| match key.starts_with("util:") {
+                true => all.rsplit_once(' ').unwrap().0.to_string(),
+                false => all.to_string(),
+            };
+            let case = format!("{key}: {value}, {pnpm}");
+            assert_eq!(seen(&minors(&given)), seen(fresh), "{case}");
+            let range = package(&given, "needs").peer_dependencies;
+            let locked = resolve(resolver(), &with_util, None).await;
+            let locked = resolve(resolver(), &projects, Some(&locked)).await;
+            assert_eq!(minors(&locked), "1 1 1 1 1 1", "{pnpm}");
+            let changed = resolve(overridden(), &projects, Some(&locked)).await;
+            let case = format!("{key}: {value} comes, {pnpm}");
+            assert_eq!(seen(&minors(&changed)), seen(late), "{case}");
+            assert_eq!(
+                package(&changed, "needs").peer_dependencies,
+                range,
+                "{case}"
+            );
+            if value == "-" {
+                given.overrides = overrides(&[(key, value)]);
+                let restored = resolve(resolver(), &projects, Some(&given)).await;
+                let case = format!("{key}: {value} goes, {pnpm}");
+                assert_eq!(minors(&restored), "2 2 2 2 2 2", "{case}");
+            }
+        }
+    }
+}
+
+/// What an override takes away is missing. The project that had it installs it for the packages
+/// that need it, and a folder with a dependency that is a peer, too, goes on with the first.
+#[tokio::test]
+async fn an_override_that_removes_one_section_leaves_the_others_to_be_installed() {
+    let removes = |key| overrides(&[(key, "-")]);
+    let util = ("util", "^1.0.0");
+    let folder = tempfile::tempdir().unwrap();
+    let manifest = r#"{
+        "name": "kit",
+        "version": "1.0.0",
+        "dependencies": { "util": "^1.0.0" },
+        "peerDependencies": { "util": "^1.0.0" }
+    }"#;
+    std::fs::create_dir(folder.path().join("kit")).unwrap();
+    std::fs::write(folder.path().join("kit/package.json"), manifest).unwrap();
+    for pnpm in ["12.17.0", "12.30.1"] {
+        let resolver = resolver_of(pnpm, false, registry()).with_overrides(removes("util:prod"));
+        let projects = [("a", vec![util, ("needs", "1.0.0")])];
+        let graph = resolve(resolver, &projects, None).await;
+        let own: Vec<&str> = graph.importers["a"].iter().map(|dep| &*dep.name).collect();
+        assert_eq!(own, ["needs"], "{pnpm}");
+        assert_eq!(minor_at(&graph, "a", &["needs", "util"]), "2", "{pnpm}");
+
+        let resolver = resolver_of(pnpm, false, registry()).with_overrides(removes("util:peer"));
+        let resolver = resolver.with_project_root(folder.path().to_path_buf());
+        let graph = resolve(resolver, &[(".", vec![("kit", "file:./kit")])], None).await;
+        assert_eq!(minor_at(&graph, ".", &["kit", "util"]), "2", "{pnpm}");
+        let kit = graph
+            .packages
+            .values()
+            .find(|package| package.name == "kit");
+        assert!(kit.unwrap().peer_dependencies.is_empty(), "{pnpm}");
+
+        // One that is named in `peerDependenciesMeta` alone is a peer, too.
+        for (key, is_left) in [
+            ("util:peer", false),
+            ("ut*:peer", false),
+            ("util:prod", true),
+        ] {
+            let mut names_util = required_peer("names-util", "util", "*");
+            let meta = names_util.versions.get_mut("1.0.0").unwrap();
+            meta.peer_dependencies.clear();
+            let optional = aube_registry::PeerDepMeta { optional: true };
+            meta.peer_dependencies_meta.insert("util".into(), optional);
+            let registry = [("names-util".to_string(), names_util)];
+            let resolver = resolver_of(pnpm, false, registry).with_overrides(removes(key));
+            let projects = [("a", vec![("names-util", "1.0.0")])];
+            let graph = resolve(resolver, &projects, None).await;
+            let listed = &graph.packages["names-util@1.0.0"].peer_dependencies;
+            assert_eq!(listed.contains_key("util"), is_left, "{key}, {pnpm}");
+        }
+    }
+}
+
+/// pnpm installs something for a missing peer that no manifest declares. An override for the
+/// package with the peer, or for peers, changes the range alone. One for the name gives what is
+/// installed, whatever the tree and the lockfile have.
+#[tokio::test]
+async fn an_override_for_a_name_alone_gives_what_is_installed_for_a_missing_peer() {
+    let installed = |graph: &LockfileGraph| {
+        let needs = graph.packages.values().find(|pkg| pkg.name == "needs");
+        let Some(tail) = needs.unwrap().dependencies.get("util") else {
+            return "nothing".to_string();
+        };
+        let util = &graph.packages[&format!("util@{tail}")];
+        format!("{}@{}", util.registry_name(), util.version)
+    };
+    // While `wants` keeps the locked version alive, only some releases leave it.
+    const VARIES: &str = "";
+    for (rules, fresh, late) in [
+        (&[("needs>util", "1.0.0")][..], "util@1.0.0", "util@1.0.0"),
+        (
+            &[("needs>util", "npm:leaf@1.0.0")],
+            "util@1.2.0",
+            "util@1.1.0",
+        ),
+        (
+            &[("util:peer", "npm:leaf@1.0.0")],
+            "util@1.2.0",
+            "util@1.1.0",
+        ),
+        (&[("util", "npm:leaf@1.0.0")], "leaf@1.0.0", "leaf@1.0.0"),
+        (
+            &[("util", "1.1.0"), ("needs>util", "1.0.0")],
+            "util@1.1.0",
+            "util@1.1.0",
+        ),
+        (
+            &[("util@", "1.1.0"), ("needs>util", ">=1.0.0")],
+            "util@1.1.0",
+            "util@1.1.0",
+        ),
+        (
+            &[("util", "npm:leaf@1.0.0"), ("wants>util", "1.1.0")],
+            "leaf@1.0.0",
+            VARIES,
+        ),
+        (
+            &[("util", "-"), ("needs>util", "1.0.0")],
+            "nothing",
+            "nothing",
+        ),
+    ] {
+        for pnpm in ["11.29.1", "12.16.1", "12.30.1"] {
+            for others in [&[][..], &[WANTS]] {
+                let all = [&[("needs", "1.0.0")], others].concat();
+                let projects = [("a", all.clone())];
+                let with_util = [("a", [&all[..], &[("util", "1.1.0")]].concat())];
+                let resolver = || resolver_of(pnpm, false, registry());
+                let overridden = || resolver().with_overrides(overrides(rules));
+                let case = format!("{rules:?} beside {others:?}, {pnpm}");
+                let given = resolve(overridden(), &projects, None).await;
+                assert_eq!(installed(&given), fresh, "{case}");
+                let locked = resolve(resolver(), &with_util, None).await;
+                let locked = resolve(resolver(), &projects, Some(&locked)).await;
+                assert_eq!(installed(&locked), "util@1.1.0", "{pnpm}");
+                let given = resolve(overridden(), &projects, Some(&locked)).await;
+                if late != VARIES {
+                    assert_eq!(installed(&given), late, "{case}, over a lockfile");
+                }
+            }
+        }
+    }
 }
 
 /// `hook` keeps both peers, so neither is hoisted anew for it. `both` would get the `util` of

@@ -8,13 +8,14 @@ use aube_lockfile::{
     DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind, SectionPrecedence,
 };
 use aube_manifest::PackageJson;
-use aube_util::overrides::{OverrideRule, OverrideSelection, Segment, compile};
+use aube_util::overrides::{Declared, OverrideRule, OverrideSelection, Section, Segment, compile};
 use aube_workspace::Members;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A dependency in a lockfile: who asks for it, with what range, and what it got.
 struct Edge<'a> {
     asker: (&'a str, &'a str),
+    section: Section,
     range: Option<&'a str>,
     locked: &'a LockedPackage,
 }
@@ -30,6 +31,7 @@ fn edges_to<'a>(
     let packages = askers.filter_map(|asker| {
         Some(Edge {
             asker: (&asker.name, &asker.version),
+            section: asker.section_of(name),
             range: asker.declared_dependencies.get(name).map(String::as_str),
             locked: graph.dependency(asker, name)?,
         })
@@ -41,6 +43,7 @@ fn edges_to<'a>(
         deps.filter(|dep| dep.name == name).filter_map(move |dep| {
             Some(Edge {
                 asker: (project, version),
+                section: dep.dep_type.into(),
                 range: dep.specifier.as_deref(),
                 locked: graph.packages.get(&dep.dep_path)?,
             })
@@ -71,17 +74,15 @@ impl Resolver {
         graph.may_be_pick(locked, value)
     }
 
-    /// Whether `graph` locks what `rules`, the overrides of one package, pick.
+    /// Whether `graph` locks what `rules`, the overrides of the package `name`, pick.
     fn follows(
         &self,
         graph: &LockfileGraph,
         projects: &[(String, PackageJson)],
+        name: &str,
         rules: &[&OverrideRule],
     ) -> bool {
-        let Some(rule) = rules.first() else {
-            return true;
-        };
-        let edges = edges_to(graph, projects, &rule.target.name);
+        let edges = edges_to(graph, projects, name);
         let within = |segment: &Segment, version: &str| {
             let range = segment.version_req.as_deref();
             range.is_none_or(|range| version_satisfies(version, range))
@@ -97,9 +98,14 @@ impl Resolver {
             rule.parents.first().filter(|it| !it.is_wildcard())
         }
         let claims = |rule: &OverrideRule, edge: &Edge| {
-            parent(rule).is_none_or(|it| it.name == edge.asker.0 && within(it, edge.asker.1))
+            let section = Some(edge.section);
+            parent(rule).is_none_or(|it| it.names(edge.asker.0) && within(it, edge.asker.1))
+                && rule.names(name, section)
                 && match edge.range {
-                    Some(range) => self.override_selection.claims(rule, range),
+                    Some(range) => {
+                        let declared = Declared::new(name, range, section);
+                        self.override_selection.claims(rule, declared)
+                    }
                     None => within(&rule.target, &edge.locked.version),
                 }
         };
@@ -199,18 +205,21 @@ impl Resolver {
     ) -> Vec<String> {
         let mut recorded = self.recorded_overrides();
         let rules = compile(&recorded);
-        let mut by_target: BTreeMap<&str, Vec<&OverrideRule>> = BTreeMap::new();
-        for rule in &rules {
-            by_target.entry(&rule.target.name).or_default().push(rule);
-        }
         let before = compile(&graph.overrides);
-        by_target.retain(|name, rules| {
-            let had = before.iter().filter(|rule| rule.target.name == *name);
-            !had.eq(rules.iter().copied()) && !self.follows(graph, projects, rules)
-        });
+        let locked = graph.packages.values();
+        let names: BTreeSet<&String> = locked.map(|package| &package.name).collect();
+        let unmet: Vec<&String> = names
+            .into_iter()
+            .filter(|name| {
+                let of_name = |rule: &&OverrideRule| rule.target.names(name);
+                let now: Vec<_> = rules.iter().filter(of_name).collect();
+                let had = before.iter().filter(of_name);
+                !had.eq(now.iter().copied()) && !self.follows(graph, projects, name, &now)
+            })
+            .collect();
         let unmet: Vec<String> = rules
             .iter()
-            .filter(|rule| by_target.contains_key(rule.target.name.as_str()))
+            .filter(|rule| unmet.iter().any(|name| rule.target.names(name)))
             .map(|rule| rule.raw_key.clone())
             .filter(|key| !key.is_empty())
             .collect();
@@ -245,7 +254,7 @@ impl Resolver {
                 };
                 let is_value = |rule: &OverrideRule| {
                     let value = rule.replacement.as_deref();
-                    rule.target.name == dep.name && value.is_some_and(records)
+                    rule.target.names(&dep.name) && value.is_some_and(records)
                 };
                 if before.iter().any(is_value) {
                     specifier.clone_from(declared);
@@ -342,7 +351,8 @@ mod tests {
             let raw = raw.map(|(selector, value)| (selector.to_string(), value.to_string()));
             let rules = compile(&raw.collect());
             let of_target: Vec<_> = rules.iter().filter(|it| !it.raw_key.is_empty()).collect();
-            let got = resolver.follows(&graph, &[], &of_target);
+            let name = &of_target[0].target.name;
+            let got = resolver.follows(&graph, &[], name, &of_target);
             assert_eq!(got, expected, "{overrides:?}");
         }
     }

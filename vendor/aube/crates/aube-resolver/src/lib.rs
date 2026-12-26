@@ -128,7 +128,7 @@ use aube_lockfile::DepType;
 use aube_registry::client::RegistryClient;
 use aube_registry::{NamedRegistry, Packument, RegistryPackage};
 use aube_util::named_registry::split_registry_version;
-use aube_util::overrides::{Blocks, OverrideMap};
+use aube_util::overrides::{Blocks, OverrideMap, Section};
 use aube_util::{PeerHoisting, RootPathPeers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -451,6 +451,14 @@ impl ResolveTask {
     /// through this accessor so alias handling stays localized.
     fn registry_name(&self) -> &str {
         self.real_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The section that declares it.
+    fn section(&self) -> Section {
+        match self.auto_peer {
+            true => Section::Peer,
+            false => self.dep_type.into(),
+        }
     }
 
     /// The package that a registry is asked for.

@@ -7,9 +7,8 @@ use crate::{Error, ExoticSubdepDetails, PackageExtension};
 use aube_lockfile::pnpm::linked_dir;
 use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
-use aube_util::overrides::target_name;
+use aube_util::overrides::{Segment, target};
 use aube_util::url::without_login;
-use std::collections::BTreeSet;
 
 /// Refuse a lockfile in which a package that isn't on this disk depends on an archive, a
 /// repository, or a folder that belongs to none of `projects`. This is what
@@ -24,10 +23,10 @@ pub fn refuse_locked_exotic_subdeps(
     extensions: &[PackageExtension],
     trusted: bool,
 ) -> Result<(), Error> {
-    let overridden: BTreeSet<String> = graph
+    let overridden: Vec<Segment> = graph
         .overrides
         .keys()
-        .filter_map(|key| target_name(key))
+        .filter_map(|key| target(key))
         .collect();
     let is_project = |dir: &str| {
         let mut projects = projects.iter();
@@ -54,7 +53,7 @@ pub fn refuse_locked_exotic_subdeps(
         for (name, edge) in &package.dependencies {
             if !edge_names_a_source(edge)
                 || package.peer_dependencies.contains_key(name)
-                || overridden.contains(name)
+                || overridden.iter().any(|target| target.names(name))
             {
                 continue;
             }

@@ -8,6 +8,7 @@
 //! - yarn wildcard / ancestor: `**/foo`, `parent/foo`, `@scope/parent/foo`
 //! - npm nesting, `{"foo": {"bar": "1"}}` as the manifest layer writes it:
 //!   `foo>**>bar`, whose `foo` is a *block* that holds the rule
+//! - pnpm's newer ones, for which see [`KeySyntax`]: `foo@`, `@scope/*`, `foo:prod`
 //!
 //! Invalid or unparseable keys are silently dropped at parse time so
 //! the resolver hot loop never has to deal with them.
@@ -36,6 +37,8 @@ pub struct OverrideRule {
     pub block: Vec<Segment>,
     pub parents: Vec<Segment>,
     pub target: Segment,
+    /// The only section it goes for, if it names one.
+    pub section: Option<Section>,
     /// `None` for a package that holds an object and is itself left alone.
     pub replacement: Option<String>,
     /// The raw selector key, preserved for debug tracing / error
@@ -44,14 +47,79 @@ pub struct OverrideRule {
     pub raw_key: String,
 }
 
+/// The section of a manifest that declares a dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Prod,
+    Dev,
+    Optional,
+    Peer,
+}
+
+/// A dependency that an override may go for.
+#[derive(Debug, Clone, Copy)]
+pub struct Declared<'a> {
+    pub name: &'a str,
+    pub spec: &'a str,
+    /// `spec`, or for a `catalog:` reference the catalog's range.
+    pub range: &'a str,
+    /// `None` where that isn't known. No override for one section goes for it then.
+    pub section: Option<Section>,
+}
+
+impl<'a> Declared<'a> {
+    pub fn new(name: &'a str, spec: &'a str, section: Option<Section>) -> Self {
+        Self {
+            name,
+            spec,
+            range: spec,
+            section,
+        }
+    }
+
+    pub fn with_range(self, range: &'a str) -> Self {
+        Self { range, ..self }
+    }
+}
+
+/// How the project's package manager reads a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySyntax {
+    pub empty_range: EmptyRange,
+    /// `*` stands for any part of a name, and `:prod`, `:optional`, or `:peer` behind a
+    /// target for the one section that it goes for. To the others such a key is no name.
+    pub patterns: bool,
+}
+
+impl KeySyntax {
+    /// The current pnpm.
+    pub const CURRENT: Self = Self {
+        empty_range: EmptyRange::Admitting,
+        patterns: true,
+    };
+}
+
+/// What `foo@` stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyRange {
+    Nothing,
+    /// The same as `foo`.
+    Absent,
+    /// Every range of `foo` that admits the replacement, unless another override applies.
+    Admitting,
+}
+
 /// One parsed segment of a selector — a package name plus an optional
 /// semver range. The `**` wildcard is represented by an empty `name`;
 /// matching treats it as "absorb any number of ancestors" (including
-/// zero) during parent-chain evaluation.
+/// zero) during parent-chain evaluation. A `*` in a name stands for any
+/// text, and an empty range is [`EmptyRange::Admitting`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Segment {
     pub name: String,
     pub version_req: Option<String>,
+    /// Every key is asked about every dependency, so this isn't looked for each time.
+    is_pattern: bool,
 }
 
 impl Segment {
@@ -59,7 +127,16 @@ impl Segment {
     const HOLDS_NOTHING: Self = Self {
         name: String::new(),
         version_req: None,
+        is_pattern: false,
     };
+
+    fn new(name: String, version_req: Option<&str>) -> Self {
+        Self {
+            is_pattern: name.contains('*'),
+            version_req: version_req.map(str::to_string),
+            name,
+        }
+    }
 
     /// Bun's reading of `parent` or `child` in `parent>child`. A parent is matched by
     /// its installed version, so its range names no alias or `catalog:`.
@@ -77,20 +154,43 @@ impl Segment {
     }
 
     fn wildcard() -> Self {
-        Segment {
-            name: String::new(),
-            version_req: None,
-        }
+        Self::new(String::new(), None)
     }
 
     pub fn is_wildcard(&self) -> bool {
         self.name.is_empty()
     }
 
-    /// Whether `broad` claims every version this segment does. A range npm
-    /// cannot parse covers only the same text.
+    pub fn is_pattern(&self) -> bool {
+        self.is_pattern
+    }
+
+    /// Whether the key ends in an `@`; see [`OverrideRule::converges`].
+    pub fn converges(&self) -> bool {
+        self.version_req.as_deref() == Some("")
+    }
+
+    pub fn names(&self, package: &str) -> bool {
+        if !self.is_pattern {
+            return self.name == package;
+        }
+        let mut parts = self.name.split('*');
+        let first = parts.next().unwrap_or_default();
+        let last = parts.next_back().unwrap_or_default();
+        let rest = package.strip_prefix(first);
+        let Some(mut rest) = rest.and_then(|rest| rest.strip_suffix(last)) else {
+            return false;
+        };
+        parts.all(|part| {
+            let found = rest.split_once(part);
+            found.map(|(_, after)| rest = after).is_some()
+        })
+    }
+
+    /// Whether `broad`, which names the same package, claims every version this segment
+    /// does. A range npm cannot parse covers only the same text.
     fn covered_by(&self, broad: &Segment) -> bool {
-        self.name == broad.name
+        (self.name == broad.name || self.is_pattern() || broad.is_pattern())
             && match (&self.version_req, &broad.version_req) {
                 (_, None) => true,
                 (None, Some(_)) => false,
@@ -123,10 +223,7 @@ impl Segment {
             _ => spec,
         };
         let version_req = self.version_req.as_deref().map(plain);
-        let segment = Segment {
-            name: self.name.clone(),
-            version_req: version_req.map(str::to_string),
-        };
+        let segment = Segment::new(self.name.clone(), version_req);
         segment.claims_range(plain(declared))
     }
 
@@ -178,18 +275,57 @@ impl std::fmt::Display for Segment {
 }
 
 impl OverrideRule {
-    /// Whether the selector names `name` under `ancestors` and `blocks`,
+    /// Whether the selector names `name` in `section` under `ancestors` and `blocks`,
     /// whatever range the dependency declares.
-    pub fn claims(&self, name: &str, ancestors: &[AncestorFrame<'_>], blocks: &Blocks) -> bool {
+    pub fn claims(
+        &self,
+        name: &str,
+        section: Option<Section>,
+        ancestors: &[AncestorFrame<'_>],
+        blocks: &Blocks,
+    ) -> bool {
         blocks
             .each()
-            .any(|block| self.claims_in(name, ancestors, block))
+            .any(|block| self.claims_in(name, section, ancestors, block))
     }
 
-    fn claims_in(&self, name: &str, ancestors: &[AncestorFrame<'_>], block: &[Segment]) -> bool {
-        self.target.name == name
+    fn claims_in(
+        &self,
+        name: &str,
+        section: Option<Section>,
+        ancestors: &[AncestorFrame<'_>],
+        block: &[Segment],
+    ) -> bool {
+        self.names(name, section)
             && block.starts_with(&self.block)
             && match_parent_chain(&self.parents, ancestors)
+    }
+
+    /// Whether a dependency on `name` in `section` is one it can go for.
+    pub fn names(&self, name: &str, section: Option<Section>) -> bool {
+        self.target.names(name) && (self.section.is_none() || self.section == section)
+    }
+
+    /// Whether it gives its version only to the ranges that admit it, and only where no
+    /// other override applies.
+    pub fn converges(&self) -> bool {
+        self.target.converges()
+    }
+
+    /// Whether it goes for every dependency on what it names.
+    pub fn gives_everywhere(&self) -> bool {
+        self.block.is_empty()
+            && self.parents.is_empty()
+            && self.section.is_none()
+            && self.target.version_req.is_none()
+    }
+
+    /// Only a plain range can admit a version, and `""` admits all.
+    fn converges_on(&self, spec: &str) -> bool {
+        self.replacement
+            .as_deref()
+            .zip(aube_semver::Range::parse(spec))
+            .is_some_and(|(version, range)| range.satisfies_str(version))
     }
 
     /// The block below a dependency this rule decides: the one its package
@@ -279,9 +415,19 @@ pub struct Above<'a> {
 /// of `OverrideRule`s, in declaration order. Keys that don't parse are
 /// logged at trace level and dropped.
 pub fn compile(raw: &OverrideMap) -> Vec<OverrideRule> {
+    compile_as(raw, crate::engine_context().override_keys())
+}
+
+fn compile_as(raw: &OverrideMap, syntax: KeySyntax) -> Vec<OverrideRule> {
     let mut out: Vec<OverrideRule> = Vec::with_capacity(raw.len());
     for (k, v) in raw {
-        let Some((block, parents, target)) = parse_key(k) else {
+        let Some(Key {
+            block,
+            parents,
+            target,
+            section,
+        }) = Key::parse(k, syntax)
+        else {
             tracing::trace!("ignoring unparseable override selector {k:?}");
             continue;
         };
@@ -299,6 +445,7 @@ pub fn compile(raw: &OverrideMap) -> Vec<OverrideRule> {
                     block: block[..depth].to_vec(),
                     parents: Vec::new(),
                     target: holder.clone(),
+                    section: None,
                     replacement: range.cloned(),
                     raw_key: String::new(),
                 });
@@ -308,13 +455,14 @@ pub fn compile(raw: &OverrideMap) -> Vec<OverrideRule> {
             block,
             parents,
             target,
+            section,
             replacement: Some(v.clone()),
             raw_key: k.clone(),
         };
         let added = |other: &&mut OverrideRule| {
             other.raw_key.is_empty()
-                && (&other.block, &other.parents, &other.target)
-                    == (&rule.block, &rule.parents, &rule.target)
+                && (&other.block, &other.parents, &other.target, other.section)
+                    == (&rule.block, &rule.parents, &rule.target, rule.section)
         };
         match out.iter_mut().find(added) {
             Some(added) => *added = rule,
@@ -324,17 +472,102 @@ pub fn compile(raw: &OverrideMap) -> Vec<OverrideRule> {
     out
 }
 
-/// Parse one selector key into (block, parents, target).
-fn parse_key(key: &str) -> Option<(Vec<Segment>, Vec<Segment>, Segment)> {
-    let (block, key) = match key.rsplit_once(">**>") {
-        Some((holders, key)) => {
-            let holders = holders.split(">**>").map(parse_segment);
-            (holders.collect::<Option<_>>()?, key)
+/// A selector key, taken apart.
+struct Key {
+    block: Vec<Segment>,
+    parents: Vec<Segment>,
+    target: Segment,
+    section: Option<Section>,
+}
+
+impl Key {
+    fn parse(key: &str, syntax: KeySyntax) -> Option<Self> {
+        let (block, key) = match key.rsplit_once(">**>") {
+            Some((holders, key)) => {
+                let holder = |holder| {
+                    let mut holder = parse_segment(holder)?;
+                    holder.version_req.take_if(|range| range.is_empty());
+                    Some(holder)
+                };
+                let holders = holders.split(">**>").map(holder);
+                (holders.collect::<Option<_>>()?, key)
+            }
+            None => (Vec::new(), key),
+        };
+        let (key, section) = syntax.split_section(key);
+        let (parents, mut target) = parse_selector(key)?;
+        if target.is_wildcard() {
+            target.name = "**".to_string();
         }
-        None => (Vec::new(), key),
-    };
-    let (parents, target) = parse_selector(key)?;
-    Some((block, parents, target))
+        let has_pattern = (block.iter().chain(&parents).chain([&target])).any(Segment::is_pattern);
+        if has_pattern && !syntax.patterns {
+            return None;
+        }
+        if target.converges() {
+            match syntax.empty_range {
+                EmptyRange::Absent => target.version_req = None,
+                EmptyRange::Admitting
+                    if !target.is_pattern()
+                        && section.is_none()
+                        && parents.is_empty()
+                        && block.is_empty() => {}
+                _ => return None,
+            }
+        }
+        Some(Self {
+            block,
+            parents,
+            target,
+            section,
+        })
+    }
+}
+
+impl KeySyntax {
+    /// Take the section off the end of a selector.
+    fn split_section(self, key: &str) -> (&str, Option<Section>) {
+        if !self.patterns {
+            return (key, None);
+        }
+        let sections = [
+            (":prod", Section::Prod),
+            (":optional", Section::Optional),
+            (":peer", Section::Peer),
+        ];
+        let mut found = (sections.into_iter())
+            .filter_map(|(end, section)| Some((key.strip_suffix(end)?, Some(section))));
+        found.next().unwrap_or((key, None))
+    }
+}
+
+/// What is wrong with an override for `foo@`, as pnpm finds it: such a key names one package
+/// alone, and its value is a version. Catalogs are already resolved. [`compile`] drops a key
+/// that names more.
+pub fn misused_empty_range(overrides: &OverrideMap) -> Option<String> {
+    misused_empty_range_as(overrides, crate::engine_context().override_keys())
+}
+
+fn misused_empty_range_as(overrides: &OverrideMap, syntax: KeySyntax) -> Option<String> {
+    let mut overrides = overrides.iter();
+    overrides.find_map(|(key, value)| {
+        if syntax.empty_range != EmptyRange::Admitting {
+            return None;
+        }
+        let (selector, section) = syntax.split_section(key);
+        let (parents, target) = parse_selector(selector)?;
+        if !target.converges() {
+            return None;
+        }
+        let is_pattern = syntax.patterns && target.is_pattern();
+        if is_pattern || section.is_some() || !parents.is_empty() {
+            return Some(format!(
+                "override {key:?} can't be used: a name that ends in \"@\" takes no parent, \
+                 \"*\", or section"
+            ));
+        }
+        (aube_semver::Version::parse(value).is_none())
+            .then(|| format!("override {key:?} needs an exact version, not {value:?}"))
+    })
 }
 
 fn parse_selector(key: &str) -> Option<(Vec<Segment>, Segment)> {
@@ -349,12 +582,7 @@ fn parse_selector(key: &str) -> Option<(Vec<Segment>, Segment)> {
     for seg in &raw_segments {
         segments.push(parse_segment(seg)?);
     }
-    // The target must be a real package name; `**` as the target is
-    // nonsense and yarn doesn't allow it.
-    let target = segments.pop().unwrap();
-    if target.is_wildcard() {
-        return None;
-    }
+    let target = segments.pop()?;
     Some((segments, target))
 }
 
@@ -453,34 +681,23 @@ fn parse_segment(seg: &str) -> Option<Segment> {
         if let Some(at) = rest.find('@') {
             let pkg_tail = &rest[..at];
             let req = &rest[at + 1..];
-            if pkg_tail.is_empty() || req.is_empty() {
+            if pkg_tail.is_empty() {
                 return None;
             }
-            Some(Segment {
-                name: format!("@{}/{}", &after_at[..slash], pkg_tail),
-                version_req: Some(req.to_string()),
-            })
+            let name = format!("@{}/{}", &after_at[..slash], pkg_tail);
+            Some(Segment::new(name, Some(req)))
         } else {
-            Some(Segment {
-                name: format!("@{after_at}"),
-                version_req: None,
-            })
+            Some(Segment::new(format!("@{after_at}"), None))
         }
     } else if let Some(at) = seg.find('@') {
         let name = &seg[..at];
         let req = &seg[at + 1..];
-        if name.is_empty() || req.is_empty() {
+        if name.is_empty() {
             return None;
         }
-        Some(Segment {
-            name: name.to_string(),
-            version_req: Some(req.to_string()),
-        })
+        Some(Segment::new(name.to_string(), Some(req)))
     } else {
-        Some(Segment {
-            name: seg.to_string(),
-            version_req: None,
-        })
+        Some(Segment::new(seg.to_string(), None))
     }
 }
 
@@ -526,7 +743,7 @@ fn match_from_right(parents: &[Segment], anc: &[AncestorFrame<'_>]) -> bool {
     let Some((frame, head)) = anc.split_last() else {
         return false;
     };
-    if last.name != frame.name {
+    if !last.names(frame.name) {
         return false;
     }
     if let Some(ref req) = last.version_req
@@ -559,7 +776,9 @@ pub fn ancestor_frames(ancestors: &[(String, String)]) -> Vec<AncestorFrame<'_>>
 
 /// Which override applies when several match one dependency. Under every order
 /// a rule in an inner block goes ahead of one further out, and then one that
-/// names parents ahead of one that does not.
+/// names parents ahead of one that does not. Next, a name goes ahead of a
+/// pattern, for a parent first, and a rule for one section ahead of the rest.
+/// One that converges is the last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionOrder {
     /// The first declared, as npm and Yarn pick.
@@ -748,9 +967,15 @@ impl OverrideSelection {
         }
     }
 
-    /// Whether `rule`, whose target is the dependency's name, claims the range that
-    /// is `declared` for it.
-    pub fn claims(self, rule: &OverrideRule, declared: &str) -> bool {
+    /// Whether `rule`, which names the dependency, claims the range that is declared for it.
+    pub fn claims(self, rule: &OverrideRule, declared: Declared<'_>) -> bool {
+        if rule.converges() {
+            return rule.converges_on(declared.spec);
+        }
+        let declared = match self.catalog_ranges {
+            true => declared.range,
+            false => declared.spec,
+        };
         match self.ranges {
             RangeMatching::Npm if !crate::pkg::is_catalog_spec(declared) => {
                 rule.target.claims_range_as_npm(declared)
@@ -764,17 +989,14 @@ impl OverrideSelection {
         }
     }
 
-    /// The replacement for a dependency `name` declared as `spec`. `range` is
-    /// `spec`, or for a `catalog:` reference the catalog's range.
+    /// The replacement for a dependency.
     pub fn pick<'a>(
         self,
         rules: &'a [OverrideRule],
-        name: &str,
-        spec: &str,
-        range: &str,
+        declared: Declared<'_>,
         above: Above<'_>,
     ) -> Option<&'a str> {
-        self.enter(rules, name, spec, range, above).0
+        self.enter(rules, declared, above).0
     }
 
     /// What [`Self::pick`] gives, with the blocks in force below the dependency.
@@ -782,12 +1004,10 @@ impl OverrideSelection {
     pub fn enter<'a>(
         self,
         rules: &'a [OverrideRule],
-        name: &str,
-        spec: &str,
-        range: &str,
+        declared: Declared<'_>,
         above: Above<'_>,
     ) -> (Option<&'a str>, Blocks) {
-        let (rule, below) = self.enter_rule(rules, name, spec, range, above);
+        let (rule, below) = self.enter_rule(rules, declared, above);
         (rule.and_then(|rule| rule.replacement.as_deref()), below)
     }
 
@@ -795,15 +1015,12 @@ impl OverrideSelection {
     pub fn enter_rule<'a>(
         self,
         rules: &'a [OverrideRule],
-        name: &str,
-        spec: &str,
-        range: &str,
+        declared: Declared<'_>,
         above: Above<'_>,
     ) -> (Option<&'a OverrideRule>, Blocks) {
-        let declared = if self.catalog_ranges { range } else { spec };
-        let claims = |rule: &OverrideRule| self.claims(rule, declared);
         let below = |rule: &OverrideRule| rule.block_below(rules);
-        let (rule, below) = self.decide(rules, name, above, claims, below);
+        let (rule, below) = self.decide(rules, declared, above, below);
+        let spec = declared.spec;
         let directory = crate::pkg::is_link_spec(spec)
             || crate::pkg::is_file_spec(spec)
             || crate::pkg::is_workspace_spec(spec);
@@ -824,7 +1041,6 @@ impl OverrideSelection {
         if rules.iter().all(|rule| rule.block.is_empty()) {
             return Blocks::NONE;
         }
-        let claims = |rule: &OverrideRule| self.claims(rule, range);
         let below = |rule: &OverrideRule| {
             let mut below = rule.block_below(rules);
             if below == rule.block {
@@ -832,7 +1048,8 @@ impl OverrideSelection {
             }
             below
         };
-        self.decide(rules, name, above, claims, below).1
+        let declared = Declared::new(name, range, None);
+        self.decide(rules, declared, above, below).1
     }
 
     /// The blocks in force below a package of which a lockfile holds only the
@@ -842,17 +1059,13 @@ impl OverrideSelection {
     pub fn enter_installed(
         self,
         rules: &[OverrideRule],
-        name: &str,
+        (name, section): (&str, Option<Section>),
         installed: &str,
         above: Above<'_>,
     ) -> Option<Blocks> {
         let version = installed.rsplit('@').next().unwrap_or(installed);
         let frames = ancestor_frames(above.parents);
         let always = |rule: &OverrideRule| rule.target.version_req.is_none();
-        let in_key = |rule: &OverrideRule| {
-            let key = rule.target.version_req.as_ref();
-            key.is_none_or(|key| version_in_req(version, key))
-        };
         let gives = |rule: &OverrideRule| {
             let value = rule.replacement.as_deref();
             value.is_none_or(|value| {
@@ -860,15 +1073,20 @@ impl OverrideSelection {
                 aube_semver::parse_range(value).is_err() || version_in_req(version, value)
             })
         };
+        // The empty range of one that converges holds no version.
+        let in_key = |rule: &OverrideRule| {
+            let key = rule.target.version_req.as_deref();
+            key.is_none_or(|key| version_in_req(version, key))
+        };
         let mut below = Vec::new();
         for block in above.blocks.each() {
             let decides = |claims: &dyn Fn(&OverrideRule) -> bool| {
-                self.deciding(rules, name, &frames, block, claims)
+                self.deciding(rules, (name, section), &frames, block, claims)
             };
             // Either the declared range holds the version, and so meets every key
             // that does, or a rule that gives this version claimed another range.
             let declared = decides(&in_key);
-            let named = rules.iter().filter(|rule| rule.target.name == name);
+            let named = rules.iter().filter(|rule| rule.target.names(name));
             let moved = named.filter(|rule| {
                 let claims = |other: &OverrideRule| std::ptr::eq(other, *rule) || always(other);
                 let decided = decides(&claims);
@@ -890,19 +1108,20 @@ impl OverrideSelection {
     fn decide<'a>(
         self,
         rules: &'a [OverrideRule],
-        name: &str,
+        declared: Declared<'_>,
         above: Above<'_>,
-        claims: impl Fn(&OverrideRule) -> bool,
         block_below: impl Fn(&OverrideRule) -> Vec<Segment>,
     ) -> (Option<&'a OverrideRule>, Blocks) {
-        if rules.iter().all(|rule| rule.target.name != name) {
+        if !rules.iter().any(|rule| rule.target.names(declared.name)) {
             return (None, above.blocks.clone());
         }
+        let named = (declared.name, declared.section);
+        let claims = |rule: &OverrideRule| self.claims(rule, declared);
         let frames = ancestor_frames(above.parents);
         let mut decided: Vec<&OverrideRule> = Vec::new();
         let mut below = Vec::new();
         for block in above.blocks.each() {
-            let rule = self.deciding(rules, name, &frames, block, &claims);
+            let rule = self.deciding(rules, named, &frames, block, &claims);
             below.push(rule.map_or_else(|| block.to_vec(), &block_below));
             decided.extend(rule);
         }
@@ -913,17 +1132,27 @@ impl OverrideSelection {
         (first, Blocks::new(below))
     }
 
-    /// The rule that decides `name` in `block`, of those that claim its range.
+    /// The rule that decides `name` of `section` in `block`, of those that claim its range.
     fn deciding<'a>(
         self,
         rules: &'a [OverrideRule],
-        name: &str,
+        (name, section): (&str, Option<Section>),
         frames: &[AncestorFrame<'_>],
         block: &[Segment],
         claims: &dyn Fn(&OverrideRule) -> bool,
     ) -> Option<&'a OverrideRule> {
-        let rank = |rule: &OverrideRule| (rule.block.len(), rule.named_parents().count());
-        let claiming = |rule: &&OverrideRule| rule.claims_in(name, frames, block) && claims(rule);
+        let rank = |rule: &OverrideRule| {
+            (
+                rule.block.len(),
+                !rule.converges(),
+                rule.named_parents().count(),
+                !rule.parents.iter().any(Segment::is_pattern),
+                !rule.target.is_pattern(),
+                rule.section.is_some(),
+            )
+        };
+        let claiming =
+            |rule: &&OverrideRule| rule.claims_in(name, section, frames, block) && claims(rule);
         let mut matching: Vec<_> = rules.iter().filter(claiming).collect();
         let first = matching.iter().map(|rule| rank(rule)).max();
         matching.retain(|rule| Some(rank(rule)) == first);
@@ -990,6 +1219,9 @@ impl SelectionOrder {
 /// Yarn's `**` in a key with pnpm's `>`.
 pub fn bun_selector(key: &str) -> Option<(Option<Segment>, Segment)> {
     let (mut parents, target) = parse_selector(key)?;
+    if target.is_wildcard() || parents.iter().chain([&target]).any(Segment::converges) {
+        return None;
+    }
     if split_arrows(key)?.len() == 1 {
         parents.retain(|parent| !parent.is_wildcard());
     }
@@ -1009,7 +1241,13 @@ pub fn pnpm_selector(key: &str) -> Option<(String, bool)> {
     if key.replace("npm:", "").contains(':') {
         return Some((key.to_string(), false));
     }
-    let (block, parents, target) = parse_key(key)?;
+    let syntax = crate::engine_context().override_keys();
+    let Key {
+        block,
+        parents,
+        target,
+        ..
+    } = Key::parse(key, syntax)?;
     let holders = (block.into_iter()).flat_map(|holder| [holder, Segment::wildcard()]);
     let above = holders.chain(parents).skip_while(Segment::is_wildcard);
     let (further, named): (Vec<_>, Vec<_>) = above.partition(Segment::is_wildcard);
@@ -1022,8 +1260,9 @@ pub fn pnpm_selector(key: &str) -> Option<(String, bool)> {
 
 /// The package an override key targets, ancestor chains included
 /// (`parent>foo`, `**/foo` and `parent/foo@^1` all target `foo`).
-pub fn target_name(key: &str) -> Option<String> {
-    parse_key(key).map(|(_, _, target)| target.name)
+pub fn target(key: &str) -> Option<Segment> {
+    let syntax = crate::engine_context().override_keys();
+    Key::parse(key, syntax).map(|key| key.target)
 }
 
 #[cfg(test)]
@@ -1042,7 +1281,11 @@ mod tests {
         declared: &str,
         ancestors: &[AncestorFrame<'_>],
     ) -> bool {
-        rule.claims(name, ancestors, &Blocks::default()) && rule.target.claims_range(declared)
+        rule.claims(name, None, ancestors, &Blocks::default()) && rule.target.claims_range(declared)
+    }
+
+    fn asked<'a>(name: &'a str, spec: &'a str) -> Declared<'a> {
+        Declared::new(name, spec, None)
     }
 
     fn below(parents: &[(String, String)]) -> Above<'_> {
@@ -1312,9 +1555,7 @@ mod tests {
                 assert_eq!(
                     OverrideSelection::of_pnpm(release)[0].pick(
                         &rules,
-                        "semver",
-                        spec,
-                        range,
+                        asked("semver", spec).with_range(range),
                         below(&parent)
                     ),
                     want[column],
@@ -1346,9 +1587,286 @@ mod tests {
         );
         let picks: Vec<_> = OverrideSelection::of_pnpm((10, 34, 4))
             .iter()
-            .map(|selection| selection.pick(&rules, "semver", "^7", "^7", below(&[])))
+            .map(|selection| selection.pick(&rules, asked("semver", "^7"), below(&[])))
             .collect();
         assert_eq!(picks, [Some("narrow"), Some("bare")]);
+    }
+
+    #[test]
+    fn a_name_that_ends_in_an_at_sign_takes_a_version_and_nothing_else() {
+        let misuse = |key: &str, value: &str, syntax| {
+            misused_empty_range_as(&[(key.to_string(), value.to_string())].into(), syntax)
+        };
+        let before_patterns = KeySyntax {
+            patterns: false,
+            ..KeySyntax::CURRENT
+        };
+        for (key, value) in [
+            ("leaf@", "1.1.0"),
+            ("leaf@", "v1.1.0"),
+            ("leaf@", "1.1.0+x"),
+            ("@acme/leaf@", "1.1.0"),
+            ("leaf", "^1.1.0"),
+            ("leaf@^1.0.0:prod", "^1.1.0"),
+            ("mid@>leaf", "^1.1.0"),
+        ] {
+            assert_eq!(
+                misuse(key, value, KeySyntax::CURRENT),
+                None,
+                "{key}: {value}"
+            );
+        }
+        for value in [
+            "=1.1.0",
+            "^1.1.0",
+            "1.1",
+            "latest",
+            "-",
+            "npm:leap@1.1.0",
+            "",
+        ] {
+            for syntax in [KeySyntax::CURRENT, before_patterns] {
+                let message = misuse("leaf@", value, syntax).unwrap();
+                assert!(message.ends_with(&format!("not {value:?}")), "{message}");
+            }
+        }
+        for (key, before) in [("mid>leaf@", true), ("lea*@", false)] {
+            let is_refused = misuse(key, "1.1.0", before_patterns).is_some();
+            assert_eq!(is_refused, before, "{key} up to pnpm 12.16");
+        }
+        for key in ["mid>leaf@", "mid>**>leaf@", "lea*@", "leaf@:prod"] {
+            assert!(misuse(key, "1.1.0", KeySyntax::CURRENT).is_some(), "{key}");
+            let raw = OverrideMap::from([(key.to_string(), "1.1.0".to_string())]);
+            let mut rules = compile_as(&raw, KeySyntax::CURRENT).into_iter();
+            assert!(rules.all(|rule| rule.raw_key.is_empty()), "{key}");
+        }
+        for empty_range in [EmptyRange::Absent, EmptyRange::Nothing] {
+            let syntax = KeySyntax {
+                empty_range,
+                patterns: false,
+            };
+            assert_eq!(misuse("mid>leaf@", "^1.1.0", syntax), None);
+        }
+    }
+
+    /// What each package manager installs for a dependency of `mid`, measured with pnpm
+    /// 10.34.10, 11.12.0, 11.13.0, 11.29.1, 12.0.0, 12.16.1, 12.17.0, and 12.28.0 to 12.30.1,
+    /// npm 10.9.4 and 11.21.3, and Bun 1.4.2.
+    #[test]
+    fn each_package_manager_reads_the_keys_it_knows() {
+        use Section::{Dev, Optional, Peer, Prod};
+        const NAME: (&str, &str) = ("leaf", "name");
+        const RANGE: (&str, &str) = ("leaf@^1.0.0", "range");
+        const SAME: (&str, &str) = ("leaf@", "1.1.0");
+        const PATTERN: (&str, &str) = ("lea*", "pattern");
+        const ALL: (&str, &str) = ("*", "all");
+        const PROD: (&str, &str) = ("leaf:prod", "prod");
+        const PROD_RANGE: (&str, &str) = ("leaf@^1.0.0:prod", "prod range");
+        const PROD_PATTERN: (&str, &str) = ("lea*:prod", "prod pattern");
+        const OPTIONAL: (&str, &str) = ("leaf:optional", "optional");
+        const PEER: (&str, &str) = ("leaf:peer", "peer");
+        const PARENT: (&str, &str) = ("mid>leaf", "parent");
+        const OF_PATTERN: (&str, &str) = ("mi*>leaf", "of pattern");
+        const PARENT_PATTERN: (&str, &str) = ("mid>lea*", "parent, pattern");
+        const PATTERNS: (&str, &str) = ("*>*", "patterns");
+        const SAME_1: Option<&str> = Some("1.1.0");
+        type Row<'a> = (
+            (&'a str, Section),
+            &'a [(&'a str, &'a str)],
+            [Option<&'a str>; 5],
+        );
+        // Columns: pnpm to 11.12, 11.13 on and 12.0 to 12.16, 12.17 on, npm, and Bun. To npm, what
+        // follows an `@` and is no range is a tag, and a key with a tag claims every range.
+        let known = |value| [None, None, Some(value), None, None];
+        let rows: &[Row] = &[
+            (
+                ("^1.0.0", Prod),
+                &[SAME],
+                [SAME_1, SAME_1, SAME_1, SAME_1, None],
+            ),
+            (
+                ("1.1.0", Dev),
+                &[SAME],
+                [SAME_1, SAME_1, SAME_1, SAME_1, None],
+            ),
+            (("", Prod), &[SAME], [SAME_1, SAME_1, SAME_1, SAME_1, None]),
+            (("*", Peer), &[SAME], [SAME_1, SAME_1, SAME_1, SAME_1, None]),
+            (
+                ("^2.0.0", Prod),
+                &[SAME],
+                [SAME_1, None, None, SAME_1, None],
+            ),
+            (
+                ("latest", Prod),
+                &[SAME],
+                [SAME_1, None, None, SAME_1, None],
+            ),
+            (
+                ("npm:leaf@^1.0.0", Prod),
+                &[SAME],
+                [SAME_1, None, None, SAME_1, None],
+            ),
+            (
+                ("catalog:", Prod),
+                &[SAME],
+                [SAME_1, None, None, SAME_1, None],
+            ),
+            (
+                ("^1.0.0", Prod),
+                &[SAME, NAME],
+                [
+                    Some("name"),
+                    Some("name"),
+                    Some("name"),
+                    SAME_1,
+                    Some("name"),
+                ],
+            ),
+            (
+                ("^1.0.0", Prod),
+                &[SAME, RANGE],
+                [
+                    Some("range"),
+                    Some("range"),
+                    Some("range"),
+                    SAME_1,
+                    Some("range"),
+                ],
+            ),
+            (
+                ("^1.0.0", Prod),
+                &[SAME, PATTERN],
+                [SAME_1, SAME_1, Some("pattern"), SAME_1, None],
+            ),
+            (
+                ("^1.0.0", Prod),
+                &[SAME, PROD],
+                [SAME_1, SAME_1, Some("prod"), SAME_1, None],
+            ),
+            (
+                ("^1.0.0", Prod),
+                &[("mid>leaf@", "1.1.0")],
+                [SAME_1, None, None, SAME_1, None],
+            ),
+            (("^1.0.0", Prod), &[("lea*@", "1.1.0")], [None; 5]),
+            (
+                ("^1.0.0", Prod),
+                &[("leaf@:prod", "1.1.0")],
+                [None, None, None, SAME_1, None],
+            ),
+            (("^1.0.0", Prod), &[PATTERN], known("pattern")),
+            (("workspace:*", Dev), &[ALL], known("all")),
+            (("^1.0.0", Prod), &[("*eaf", "end")], known("end")),
+            (("^1.0.0", Prod), &[("l*f", "middle")], known("middle")),
+            (("^1.0.0", Prod), &[("l*e*f", "parts")], known("parts")),
+            (
+                ("^1.0.0", Prod),
+                &[("leaf*", "nothing more")],
+                known("nothing more"),
+            ),
+            (("^1.0.0", Prod), &[("l*p", "other")], [None; 5]),
+            (("^1.0.0", Prod), &[("l*a*e*f", "order")], [None; 5]),
+            (("^1.0.0", Prod), &[("!leap", "other")], [None; 5]),
+            (("^1.0.0", Prod), &[("lea*@^1.0.0", "both")], known("both")),
+            (("^2.0.0", Prod), &[("lea*@^1.0.0", "both")], [None; 5]),
+            (("^1.0.0", Prod), &[PATTERN, NAME], [Some("name"); 5]),
+            (("^1.0.0", Prod), &[PATTERN, ALL], known("pattern")),
+            (("^1.0.0", Prod), &[ALL, PATTERN], known("all")),
+            (
+                ("^1.0.0", Prod),
+                &[PATTERN, ("le*@^1.0.0", "narrower")],
+                known("narrower"),
+            ),
+            (("^1.0.0", Prod), &[PROD], known("prod")),
+            (
+                ("^1.0.0", Prod),
+                &[PROD_RANGE],
+                [None, None, Some("prod range"), Some("prod range"), None],
+            ),
+            (("^1.0.0", Prod), &[OPTIONAL, PEER], [None; 5]),
+            (("^1.0.0", Dev), &[PROD, OPTIONAL, PEER], [None; 5]),
+            (
+                ("^1.0.0", Optional),
+                &[PROD, OPTIONAL, PEER],
+                known("optional"),
+            ),
+            (("^1.0.0", Peer), &[PROD, OPTIONAL, PEER], known("peer")),
+            (
+                ("^1.0.0", Prod),
+                &[RANGE, PROD],
+                [
+                    Some("range"),
+                    Some("range"),
+                    Some("prod"),
+                    Some("range"),
+                    Some("range"),
+                ],
+            ),
+            (("^1.0.0", Prod), &[PROD_PATTERN, NAME], [Some("name"); 5]),
+            (
+                ("^1.0.0", Prod),
+                &[PROD_PATTERN, PATTERN],
+                known("prod pattern"),
+            ),
+            (
+                ("^1.0.0", Prod),
+                &[NAME, PATTERNS],
+                [
+                    Some("name"),
+                    Some("name"),
+                    Some("patterns"),
+                    Some("name"),
+                    Some("name"),
+                ],
+            ),
+            (("^1.0.0", Prod), &[OF_PATTERN, PARENT], [Some("parent"); 5]),
+            (
+                ("^1.0.0", Prod),
+                &[OF_PATTERN, PARENT_PATTERN],
+                known("parent, pattern"),
+            ),
+            (
+                ("^1.0.0", Prod),
+                &[PATTERNS, OF_PATTERN],
+                known("of pattern"),
+            ),
+        ];
+        let engine = |selection, pnpm: &str| crate::EngineContext {
+            override_selections: selection,
+            declared_pnpm: aube_semver::Range::parse(pnpm),
+            ..Default::default()
+        };
+        let mut engines: Vec<_> = [
+            (0, "10.34.10"),
+            (0, "11.12.0"),
+            (1, "11.13.0"),
+            (1, "11.29.1"),
+            (1, "12.0.0"),
+            (1, "12.16.1"),
+            (2, "12.17.0"),
+            (2, "12.30.1"),
+        ]
+        .map(|(column, pnpm)| {
+            let release: Vec<u64> = pnpm.split('.').map(|it| it.parse().unwrap()).collect();
+            let selection = OverrideSelection::of_pnpm((release[0], release[1], release[2]));
+            (column, engine(selection, pnpm), pnpm)
+        })
+        .into();
+        engines.push((3, engine(&[OverrideSelection::NPM], "*"), "npm"));
+        engines.push((4, engine(&[OverrideSelection::BUN], "*"), "Bun"));
+        let parent = [("mid".to_string(), "1.0.0".to_string())];
+        for ((spec, section), overrides, want) in rows {
+            let raw = overrides.iter();
+            let raw = raw.map(|(key, value)| (key.to_string(), value.to_string()));
+            let raw: OverrideMap = raw.collect();
+            for (column, engine, name) in &engines {
+                let rules = compile_as(&raw, engine.override_keys());
+                let range = if *spec == "catalog:" { "^1.0.0" } else { spec };
+                let declared = Declared::new("leaf", spec, Some(*section)).with_range(range);
+                let picked = engine.override_selections[0].pick(&rules, declared, below(&parent));
+                assert_eq!(picked, want[*column], "{name}, {section:?} {spec}, {raw:?}");
+            }
+        }
     }
 
     #[test]
@@ -1383,7 +1901,8 @@ mod tests {
         ] {
             let rules = compile(&overrides.map(|(k, v)| (k.into(), v.into())).into());
             let range = if spec == "catalog:" { "^7" } else { spec };
-            let pick = |by: OverrideSelection| by.pick(&rules, "semver", spec, range, below(&[]));
+            let declared = asked("semver", spec).with_range(range);
+            let pick = |by: OverrideSelection| by.pick(&rules, declared, below(&[]));
             assert_eq!(
                 pick(OverrideSelection::NPM),
                 npm,
@@ -1418,7 +1937,7 @@ mod tests {
             (OverrideSelection::NUB, "npm:other@^7.5.3", None),
             (OverrideSelection::CURRENT, "^7.5.3", None),
         ] {
-            let pick = selection.pick(&rules, "semver", declared, declared, below(&[]));
+            let pick = selection.pick(&rules, asked("semver", declared), below(&[]));
             assert_eq!(pick, picked, "{selection:?}, {declared}");
         }
     }
@@ -1433,7 +1952,7 @@ mod tests {
             (OverrideSelection::BUN, Some("2")),
         ] {
             let parents = selection.named_parents(&above, Some("real"));
-            let pick = selection.pick(&rules, "child", "^1", "^1", below(&parents));
+            let pick = selection.pick(&rules, asked("child", "^1"), below(&parents));
             assert_eq!(pick, picked, "{selection:?}");
         }
         for (selection, by_name) in [
@@ -1473,7 +1992,7 @@ mod tests {
         ] {
             let rules = compile(&overrides);
             let picked =
-                OverrideSelection::BUN.pick(&rules, "semver", "^7.5.0", "^7.5.0", below(&above));
+                OverrideSelection::BUN.pick(&rules, asked("semver", "^7.5.0"), below(&above));
             assert_eq!(picked, Some(expected));
             overrides.retain(|_, value| value != expected);
         }
@@ -1554,14 +2073,15 @@ mod tests {
     }
 
     #[test]
-    fn target_name_reads_through_ancestor_chains() {
-        assert_eq!(target_name("parent>foo").as_deref(), Some("foo"));
-        assert_eq!(target_name("**/foo").as_deref(), Some("foo"));
+    fn a_target_is_read_through_ancestor_chains() {
+        let name = |key| target(key).map(|target| target.name);
+        assert_eq!(name("parent>foo").as_deref(), Some("foo"));
+        assert_eq!(name("**/foo").as_deref(), Some("foo"));
         assert_eq!(
-            target_name("parent/@scope/foo@>1.0.0").as_deref(),
+            name("parent/@scope/foo@>1.0.0").as_deref(),
             Some("@scope/foo")
         );
-        assert_eq!(target_name("foo>**"), None);
+        assert_eq!(name("foo>**").as_deref(), Some("**"));
     }
 
     #[test]
@@ -1677,7 +2197,7 @@ mod tests {
                         blocks: &blocks,
                     };
                     blocks = OverrideSelection::NPM
-                        .enter(&rules, name, range, range, above)
+                        .enter(&rules, asked(name, range), above)
                         .1;
                 }
                 met = met.join(&blocks);
@@ -1687,7 +2207,7 @@ mod tests {
                 blocks: &met,
             };
             OverrideSelection::NPM
-                .pick(&rules, "leaf", "^1", "^1", above)
+                .pick(&rules, asked("leaf", "^1"), above)
                 .map(str::to_string)
         };
         let both = [("a>**>b>**>leaf", "ab"), ("b>**>a>**>leaf", "ba")];
@@ -1767,6 +2287,9 @@ mod tests {
             (&[("a@1>**>b", "1"), ("a", "1.5.0")], "1.5.0", None),
             (&[("a", "1.5.0"), ("a@1>**>b", "1")], "1.5.0", Some(false)),
             (elsewhere, "1.2.0", Some(false)),
+            (&[("a@", "1.5.0"), ("b>**>c", "1")], "1.5.0", Some(false)),
+            (&[("a@", "1.5.0"), ("b>**>c", "1")], "1.2.0", Some(false)),
+            (&[("a@>**>b", "1")], "1.5.0", Some(true)),
         ] {
             let raw = overrides
                 .iter()
@@ -1776,7 +2299,8 @@ mod tests {
                 blocks: &Blocks::default(),
             };
             let rules = compile(&raw.collect());
-            let below = OverrideSelection::NPM.enter_installed(&rules, "a", installed, above);
+            let below =
+                OverrideSelection::NPM.enter_installed(&rules, ("a", None), installed, above);
             let entered = below.map(|blocks| blocks != Blocks::default());
             assert_eq!(entered, enters, "{overrides:?}, {installed}");
         }
@@ -1806,6 +2330,13 @@ mod tests {
             compiled(&[("a@^1>**>c", "3")]),
             [one(0, "a", Some("^1")), one(1, "c", Some("3"))]
         );
+        // One with an empty range is the bare name.
+        for key in ["a@>**>c", "a>**>c"] {
+            assert_eq!(
+                compiled(&[(key, "3")]),
+                [one(0, "a", None), one(1, "c", Some("3"))]
+            );
+        }
         // Where that is a directory, it stays, and what is below it is overridden.
         let raw = OverrideMap::from([("a@1>**>c".to_string(), "3".to_string())]);
         let rules = compile(&raw);
@@ -1815,13 +2346,13 @@ mod tests {
         };
         let npm = OverrideSelection::NPM;
         for (declared, value) in [("^1.2.0", Some("1")), ("link:a", None), ("^2.0.0", None)] {
-            let (picked, below) = npm.enter(&rules, "a", declared, declared, outside);
+            let (picked, below) = npm.enter(&rules, asked("a", declared), outside);
             assert_eq!(picked, value, "{declared}");
             let below = Above {
                 blocks: &below,
                 ..outside
             };
-            let held = npm.pick(&rules, "c", "*", "*", below).is_some();
+            let held = npm.pick(&rules, asked("c", "*"), below).is_some();
             assert_eq!(held, declared != "^2.0.0", "{declared}");
         }
     }

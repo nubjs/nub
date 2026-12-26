@@ -11,7 +11,9 @@ use crate::local_source::{is_declared_source, is_non_registry_specifier};
 use crate::{FxHashMap, FxHashSet};
 use aube_lockfile::npm::{JudgedFinds, NpmTree, location};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, Projects, SectionPrecedence};
-use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideRule, OverrideSelection, compile};
+use aube_util::overrides::{
+    self, Above, Blocks, OverrideMap, OverrideRule, OverrideSelection, compile,
+};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use std::cell::LazyCell;
@@ -52,7 +54,8 @@ impl<'r> Overrides<'r> {
             range,
             is_peer,
         } = declared;
-        let (rule, below) = (self.selection).enter_rule(self.rules, name, range, range, above);
+        let asked = overrides::Declared::new(name, range, None);
+        let (rule, below) = (self.selection).enter_rule(self.rules, asked, above);
         let value = rule.and_then(|rule| Some((rule, rule.replacement.as_deref()?)));
         let Some((rule, value)) = value else {
             let wanted = !is_peer && !can_stand_for(locked, range, None);
@@ -71,7 +74,7 @@ impl<'r> Overrides<'r> {
 
     /// Whether an override of `name`, wherever it is in force, rules out `locked`.
     pub(crate) fn can_rule_out(&self, name: &str, locked: &LockedPackage) -> bool {
-        let rules = self.rules.iter().filter(|rule| rule.target.name == name);
+        let rules = self.rules.iter().filter(|rule| rule.target.names(name));
         let mut wanted = rules.filter_map(|rule| rule.replacement.as_deref());
         wanted.any(|wanted| !can_stand_for(locked, wanted, Some(self.root)))
     }
@@ -343,9 +346,10 @@ impl<'g> Places<'_, 'g> {
             rules, selection, ..
         } = self.overrides;
         let blocks: Vec<Blocks> = place.blocks.apart().collect();
+        let asked = overrides::Declared::new(name, range, None);
         let picked = blocks
             .iter()
-            .filter_map(|one| selection.pick(rules, name, range, range, place.above(one)));
+            .filter_map(|one| selection.pick(rules, asked, place.above(one)));
         let ranges: Vec<_> = picked
             .filter_map(|value| aube_semver::parse_range(value).ok())
             .collect();
