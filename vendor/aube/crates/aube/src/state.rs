@@ -650,8 +650,12 @@ fn links_outdated(
         return true;
     }
     // 9: the copy that a project had of another one was made beside the lockfile, and
-    // had that one's peers.
-    revision < 9 && has_copies_beside_the_lockfile(project_dir)
+    // had that one's peers. And a package whose build this project allows has a new path,
+    // and a new build, since its scripts could run on another Node than the one it was
+    // filed under.
+    revision < 9
+        && (has_copies_beside_the_lockfile(project_dir)
+            || read_build_keys(project_dir).is_none_or(|keys| keys.names_any()))
 }
 
 /// Whether the virtual store has a copy of a workspace project from before the lockfile
@@ -3582,7 +3586,7 @@ mod tests {
         package_json_reads, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
         read_state, read_state_startup_snapshot, relative_path_or_original,
         release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
-        write_hoisted_placements, write_linked_graph, write_state,
+        write_build_keys, write_hoisted_placements, write_linked_graph, write_state,
     };
     use aube_registry::RegistryPackage;
     use aube_util::NamedRegistries;
@@ -3895,14 +3899,20 @@ mod tests {
     /// A tree linked before the compatibility repairs from a format without peer
     /// contexts must be linked again, one in the shared store before the optional
     /// peer fallback, with or without a root lockfile, one of projects that each
-    /// have a lockfile, and one whose lockfile names a package inside a git
-    /// repository; any other project-local tree from a format that records peer
-    /// contexts must not be.
+    /// have a lockfile, one whose lockfile names a package inside a git repository, and
+    /// one with a package whose build it allows; any other project-local tree from a
+    /// format that records peer contexts must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
         use aube_lockfile::LockfileKind;
         let project_dir = temp_project_dir("links-revision");
+        let builds = |project_dir: &Path, packages: &str| {
+            let keys = format!(r#"{{"engine":"","packages":{packages},"source_scripts":true}}"#);
+            let keys = serde_json::from_str(&keys).expect("keys should parse");
+            write_build_keys(project_dir, &keys).expect("keys should write");
+        };
+        builds(&project_dir, "[]");
         let mut layout: InstallLayoutState =
             serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
                 .expect("a state from before the field");
@@ -3985,6 +3995,7 @@ mod tests {
         layout.links_revision = 5;
         assert!(!outdated(kind, &layout));
         let projects = temp_project_dir("links-revision-projects");
+        builds(&projects, "[]");
         let settings = "packages: [packages/*]\nsharedWorkspaceLockfile: false\n";
         std::fs::write(projects.join("pnpm-workspace.yaml"), settings)
             .expect("settings should write");
@@ -3993,6 +4004,20 @@ mod tests {
         };
         assert!(each_locked(kind, &layout));
         assert!(each_locked(None, &layout));
+
+        // Revision 9 changed only packages whose build the project allows.
+        layout.links_revision = 8;
+        assert!(!outdated(kind, &layout));
+        builds(&project_dir, r#"["a@1.0.0"]"#);
+        assert!(outdated(kind, &layout));
+        let recorded_none = temp_project_dir("links-revision-no-keys");
+        assert!(links_outdated(
+            &recorded_none,
+            kind,
+            &layout,
+            || false,
+            &member_lockfiles
+        ));
 
         layout.links_revision = LINKS_REVISION;
         assert!(!asks(&layout));

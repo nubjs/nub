@@ -2422,6 +2422,29 @@ fn lifecycle_node_anchor(cwd: &Path) -> PathBuf {
     install_root(cwd).unwrap_or_else(|| cwd.to_path_buf())
 }
 
+/// What a dependency's script needs for its `node`, a shim that looks for the pin from
+/// the script's own folder, to end up at the pin of the project at `anchor`.
+fn installed_for(anchor: &Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    use nub_core::node::discovery::{INSTALLED_FOR_ENV, pin_folder};
+    vec![(INSTALLED_FOR_ENV.into(), pin_folder(anchor).into())]
+}
+
+/// The Node of a pin that isn't downloaded yet, for the engine. A range or an alias could
+/// come out at more than one major, so its builds go by its text, which never reads as a
+/// version. The next install finds the Node and builds for its major.
+fn pending_node(pin: &str) -> aube_util::PendingNode {
+    use nub_core::node::version::VersionPin;
+    let part = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
+    let (version, engine) = match pin.parse() {
+        Ok(VersionPin::Exact(version)) => (Some(version.to_string()), version.to_string()),
+        Ok(VersionPin::Major(major) | VersionPin::MajorMinor(major, _)) => {
+            (None, major.to_string())
+        }
+        _ => (None, pin.chars().map(part).collect()),
+    };
+    aube_util::PendingNode { version, engine }
+}
+
 /// Install nub's runtime augmentation onto the engine's lifecycle-script spawn
 /// env (via aube's generic [`aube::set_script_settings`] overlay), so dependency
 /// build scripts run under the project's provisioned + augmented Node — the same
@@ -2431,11 +2454,12 @@ fn lifecycle_node_anchor(cwd: &Path) -> PathBuf {
 /// engine either way. Called once per command from [`engine_session`].
 fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     use nub_core::node::discovery::DiscoveryError;
-    use nub_core::node::version::VersionPin;
-    if RoutedLifecycle::current().node_from_path {
-        return apply_lifecycle_path_node(cwd);
-    }
     let anchor = lifecycle_node_anchor(cwd);
+    let dep_env = installed_for(&anchor);
+    aube_util::update_engine_context(|c| c.dep_env = dep_env);
+    if RoutedLifecycle::current().node_from_path {
+        return apply_lifecycle_path_node(&anchor);
+    }
     // The project's Node — pin-aware (`.nvmrc`/`.node-version`/`engines`), NOT
     // the ambient PATH node. This resolved version drives flag injection and its
     // path pins npm_node_execpath. Mirrors build_script_command's discovery.
@@ -2448,8 +2472,8 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     // two majors silently share one store entry. Deliberately left unset when
     // discovery FAILS: build scripts then fall back to a bare `node`, so the
     // PATH probe is the honest answer and a fabricated version would not be.
-    // A pin that isn't downloaded yet is still what the project will run on, so
-    // the `engines` checks take that.
+    // A pin that isn't downloaded yet is still what the project and the scripts will
+    // run on, so the `engines` checks and the builds take that.
     match &discovered {
         Ok(node) => {
             let version = node.version.to_string();
@@ -2459,13 +2483,8 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
             });
         }
         Err(DiscoveryError::PinnedNotFound { pin, .. }) => {
-            let version = match pin.parse() {
-                Ok(VersionPin::Exact(version)) => Some(version.to_string()),
-                _ => None,
-            };
-            aube_util::update_engine_context(|c| {
-                c.pending_node = Some(aube_util::PendingNode { version });
-            });
+            let node = pending_node(pin);
+            aube_util::update_engine_context(|c| c.pending_node = Some(node));
         }
         Err(_) => {}
     }
@@ -2554,10 +2573,10 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
 /// it does under npm on that machine — so what is recorded is what the shim
 /// resolves, never the real binary the shim hides. An unsatisfied pin then
 /// records nothing, and the engine's own probe through the shim is the truth.
-fn apply_lifecycle_path_node(cwd: &Path) -> Result<()> {
+fn apply_lifecycle_path_node(anchor: &Path) -> Result<()> {
     use nub_core::node::discovery;
     let node = if discovery::shell_node_is_nub_shim() {
-        discovery::discover_node(&lifecycle_node_anchor(cwd))
+        discovery::discover_node(anchor)
     } else {
         discovery::discover_shell_node()
     };
@@ -6748,6 +6767,21 @@ mod tests {
              Node discovery anywhere but the root keys the ABI caches to a Node the \
              install state never saw"
         );
+    }
+
+    #[test]
+    fn a_pin_that_is_not_downloaded_yet_names_what_its_builds_are_for() {
+        for (pin, version, engine) in [
+            ("24.11.0", Some("24.11.0"), "24.11.0"),
+            ("v24", None, "24"),
+            ("24.11", None, "24"),
+            (">=22 <25", None, "--22--25"),
+            ("lts/krypton", None, "lts-krypton"),
+        ] {
+            let node = pending_node(pin);
+            assert_eq!(node.version.as_deref(), version, "{pin}");
+            assert_eq!(node.engine, engine, "{pin}");
+        }
     }
 
     #[test]

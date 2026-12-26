@@ -36,6 +36,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 pub struct PendingNode {
     /// `None` for a range: it names no one version until it is downloaded.
     pub version: Option<String>,
+    /// What stands for its version in the name builds are filed under
+    /// (`<os>-<arch>-node<major>`).
+    pub engine: String,
 }
 
 /// Command-line platform selection, one entry per axis.
@@ -690,6 +693,10 @@ pub struct EngineContext {
     /// empty = behavior-preserving.
     pub env_overlay: Vec<(OsString, OsString)>,
 
+    /// Like [`env_overlay`](Self::env_overlay), but only for the scripts of
+    /// dependencies, not for those of the root project and its members.
+    pub dep_env: Vec<(OsString, OsString)>,
+
     /// A directory holding a resolvable `node`, supplied by an embedder that
     /// owns Node provisioning itself (`Embedder::runtime_switching = false`) and
     /// therefore leaves aube's runtime resolver inert. When the resolver
@@ -728,9 +735,9 @@ pub struct EngineContext {
     pub runtime_node_version: Option<String>,
 
     /// The Node the project pins, while this machine doesn't have it yet.
-    /// `engines` are checked against it rather than against the Node on `PATH`,
-    /// which the project won't run on. `None` (default) when there is no such
-    /// pin.
+    /// `engines` are checked against it, and builds are filed under it, rather than
+    /// the Node on `PATH`, which neither the project nor a script runs on: the first
+    /// `node` of a script downloads it. `None` (default) when there is no such pin.
     pub pending_node: Option<PendingNode>,
 
     /// Replacement lifecycle `npm_config_user_agent` product token. `None`
@@ -977,6 +984,7 @@ impl Default for EngineContext {
             cli_supported_architectures: CliSupportedArchitectures::default(),
             path_prepends: Vec::new(),
             env_overlay: Vec::new(),
+            dep_env: Vec::new(),
             runtime_node_dir: None,
             runtime_node_bin: None,
             runtime_node_version: None,
@@ -1213,6 +1221,7 @@ mod tests {
         assert!(ctx.project_config_settings.is_empty());
         assert!(ctx.path_prepends.is_empty());
         assert!(ctx.env_overlay.is_empty());
+        assert!(ctx.dep_env.is_empty());
         assert_eq!(ctx.runtime_node_dir, None);
         assert_eq!(ctx.runtime_node_bin, None);
         assert_eq!(ctx.runtime_node_version, None);

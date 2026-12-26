@@ -570,6 +570,10 @@ impl BuildKeys {
         self
     }
 
+    pub(crate) fn names_any(&self) -> bool {
+        !self.packages.is_empty()
+    }
+
     /// Whether the package has the path the engine of `node_version` builds it on.
     pub(crate) fn covers(&self, dep_path: &str, node_version: Option<&str>) -> bool {
         self.engine == aube_lockfile::graph_hash::engine_name(node_version).0
