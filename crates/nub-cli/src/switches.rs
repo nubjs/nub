@@ -143,6 +143,10 @@ pub(crate) fn take_settings(
     {
         crate::pm_engine::ignore_workspace();
     }
+    let named = |(name, _): &&(String, String)| name == "node-options";
+    if let Some((_, options)) = settings.iter().rfind(named) {
+        crate::cli::hand_on_node_options(options);
+    }
     aube_settings::add_global_cli_overrides(settings);
     Ok(words)
 }

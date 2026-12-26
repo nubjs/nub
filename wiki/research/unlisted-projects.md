@@ -81,6 +81,7 @@ Measured on 2026-12-25 with pnpm 10.34.10, 11.29.1, and 12.30.1, which agree unl
 - No `pnpm-workspace.yaml` is read, not even one in the project itself. Overrides, catalogs, and build approvals in it don't count.
 - A `workspace:` dependency can't be resolved.
 - `run -r` runs the script in that project alone.
+- `run` and `exec` find the project's own programs, and none that only the root has.
 - At the root, a frozen install leaves the lockfile as it is. Where one resolves, pnpm 10, 11, and 12.0 keep the other projects in the lockfile, and 12.30.1 takes them out. The next install of the workspace adds them again.
 - It's an option of the command line. As a setting, `ignoreWorkspace` does nothing.
 
@@ -95,7 +96,7 @@ Nub installs the project that the declared package manager would, by its release
 - A Yarn 4 project is refused, as Yarn does.
 - In a Yarn 4 project, an install covers the projects that a project lists. It starts from the outermost workspace, or from the nearest one with a `yarn.lock`. `nub pm use` refuses a switch to a package manager that would leave them out.
 - An entry in a Yarn 4 lockfile for a workspace that nothing lists counts for nothing, so a frozen install refuses the lockfile if something depends on it.
-- Only package-manager commands follow this rule. A script run in an unlisted project still gets the workspace's commands, `nub.jsonc`, and Node version. With a `pnpm-workspace.yaml` in the project, it finds only the project's own commands.
+- Only package-manager commands follow this rule. A script run in an unlisted project still gets the workspace's commands, `nub.jsonc`, and Node version. With a `pnpm-workspace.yaml` in the project, or with `--ignore-workspace`, it finds only the project's own commands.
 
 The rule is `WorkspaceRule` in `vendor/aube/crates/aube-manifest/src/workspace.rs`, and `packages_matching_in_turn` in `vendor/aube/crates/aube-workspace/src/lib.rs` finds what the projects list. The settings an unlisted project keeps are listed in `vendor/aube/crates/aube-settings/src/inherit.rs`.
 
