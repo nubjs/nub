@@ -2707,6 +2707,7 @@ pub(crate) async fn with_later_npm_fields(
     let unread =
         fill_from_every_manifest(&mut graph, target, &sources, client, project_dir, set).await?;
     warn_of_unread_manifests(&unread);
+    graph.bind_npm_peers();
     graph.npm_header.lockfile_version = Some(3);
     Ok(Some(graph))
 }

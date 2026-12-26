@@ -4806,8 +4806,8 @@ fn an_offline_install_finds_the_host_binding_of_an_old_yarn_lockfile() {
 
 /// npm 5 and 6 recorded no platform, no `engines`, and no peers in their lockfile. npm 7 and
 /// later ask the registry for them, and so does an install: it takes only the host's binding,
-/// leaves out what this Node is too old for, and links the peer. The lockfile that an `add` or
-/// an `update` writes then has them, and each package stays where it was.
+/// leaves out what this Node is too old for, and links the peer. The lockfile that an `add`, a
+/// `remove`, or an `update` writes then has them, and each package stays where it was.
 #[test]
 fn a_lockfile_of_npm_6_installs_only_what_fits_the_host() {
     let mut packages = tool_and_bindings();
@@ -4840,6 +4840,10 @@ fn a_lockfile_of_npm_6_installs_only_what_fits_the_host() {
             ..Default::default()
         },
         Package {
+            spec: "gone@1.0.0",
+            ..Default::default()
+        },
+        Package {
             spec: "added@1.0.0",
             ..Default::default()
         },
@@ -4862,7 +4866,7 @@ fn a_lockfile_of_npm_6_installs_only_what_fits_the_host() {
         if !package.optional.is_empty() {
             entry["requires"] = ranges(package.optional).into();
         }
-        if !["host", "plugin", "tool"].contains(&name) {
+        if !["gone", "host", "plugin", "tool"].contains(&name) {
             entry["optional"] = true.into();
         }
         (name.to_string(), entry)
@@ -4876,7 +4880,8 @@ fn a_lockfile_of_npm_6_installs_only_what_fits_the_host() {
         "dependencies": entries,
     });
     let lock = lock.to_string();
-    let dependencies = json!({ "host": "1.0.0", "plugin": "1.0.0", "tool": "1.0.0" });
+    let dependencies =
+        json!({ "gone": "1.0.0", "host": "1.0.0", "plugin": "1.0.0", "tool": "1.0.0" });
 
     // `--no-optional` first, because the two installs share a store.
     for (args, expected) in [
@@ -4928,9 +4933,13 @@ fn a_lockfile_of_npm_6_installs_only_what_fits_the_host() {
         &["add", "added@1.0.0"],
         &["add", "added@1.0.0", "--lockfile-only"],
         &["update", "host"],
+        &["remove", "gone"],
+        // The peer of `plugin`, which npm 7 and later install for it.
+        &["remove", "host"],
     ] {
         let project = registry.project();
-        let ranges = json!({ "host": "^1.0.0", "plugin": "1.0.0", "tool": "1.0.0" });
+        let ranges =
+            json!({ "gone": "1.0.0", "host": "^1.0.0", "plugin": "1.0.0", "tool": "1.0.0" });
         project.depend_on("npm@10.9.4", ranges);
         project.write("package-lock.json", &lock);
         registry.asked();
@@ -4941,15 +4950,19 @@ fn a_lockfile_of_npm_6_installs_only_what_fits_the_host() {
         let written: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
         assert_eq!(written["lockfileVersion"], 3, "{args:?}");
         let entry = |at: &str| &written["packages"][format!("node_modules/{at}")];
+        assert_eq!(entry("gone").is_object(), args != ["remove", "gone"]);
         for package in packages.iter().filter(|it| !is_new(it)) {
             let entry = match split(package.spec).0 {
+                "gone" => continue,
                 "extra" => entry("plugin/node_modules/extra"),
                 name => entry(name),
             };
             assert!(entry.is_object(), "{args:?}, {}: {written}", package.spec);
             let is_known = !is_offline || package.spec == host_binding();
-            let has_os = !package.os.is_empty() && is_known;
-            assert_eq!(entry["os"].is_array(), has_os, "{args:?}: {entry}");
+            for (field, list) in [("os", package.os), ("libc", package.libc)] {
+                let has = !list.is_empty() && is_known;
+                assert_eq!(entry[field].is_array(), has, "{args:?}, {field}: {entry}");
+            }
         }
         assert_eq!(entry("plugin")["peerDependencies"]["host"], "^1.0.0");
         let engines = &entry("future")["engines"];
@@ -4966,6 +4979,17 @@ fn a_lockfile_of_npm_6_installs_only_what_fits_the_host() {
             "1.0.0"
         };
         assert_eq!(entry("host")["version"], host, "{args:?}");
+        if !is_offline {
+            std::fs::remove_dir_all(project.dir.join("node_modules")).ok();
+            project.nub(&["ci"]);
+            let installed = installed_bindings(&project);
+            assert_eq!(installed, [host_binding()], "ci after {args:?}");
+            assert_eq!(
+                project.load("plugin"),
+                "plugin of host",
+                "ci after {args:?}"
+            );
+        }
     }
 }
 
