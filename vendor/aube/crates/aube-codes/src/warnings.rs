@@ -21,6 +21,7 @@ pub const WARN_AUBE_IGNORED_BUILD_SCRIPTS: &str = "WARN_AUBE_IGNORED_BUILD_SCRIP
 pub const WARN_AUBE_DEFAULT_TRUST_BUILDS: &str = "WARN_AUBE_DEFAULT_TRUST_BUILDS";
 #[rustfmt::skip] pub const WARN_AUBE_BUILD_NOT_ATTEMPTED: &str = "WARN_AUBE_BUILD_NOT_ATTEMPTED";
 #[rustfmt::skip] pub const WARN_AUBE_OPTIONAL_BUILD_FAILED: &str = "WARN_AUBE_OPTIONAL_BUILD_FAILED";
+pub const WARN_AUBE_EARLIER_BUILD_KEPT: &str = "WARN_AUBE_EARLIER_BUILD_KEPT";
 #[rustfmt::skip] pub const WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED: &str = "WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED";
 pub const WARN_AUBE_DEPRECATED_PACKAGE: &str = "WARN_AUBE_DEPRECATED_PACKAGE";
 pub const WARN_AUBE_DEPRECATED_PACKAGE_SUMMARY: &str = "WARN_AUBE_DEPRECATED_PACKAGE_SUMMARY";
@@ -256,6 +257,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_OPTIONAL_BUILD_FAILED,
         category: category::INSTALL_LIFECYCLE,
         description: "A package reachable only through `optionalDependencies` failed to build. The install continues without it (npm and pnpm both treat an optional build failure as non-fatal). Anything importing it at runtime will fail — declare it a regular dependency if it is actually required. Emitted by the install that runs the build: a later up-to-date install skips the package and does not repeat this, so run `aube rebuild <pkg>` to attempt the build again.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_EARLIER_BUILD_KEPT,
+        category: category::INSTALL_LIFECYCLE,
+        description: "A dependency's build scripts failed where a build by an earlier version of aube exists. That version could run them on another Node than the project's, so its builds are made again once. The install keeps the earlier build and goes on, and the next one tries again. The warning goes away once the scripts have run, for example with network access.",
         exit_code: None,
     },
     CodeMeta {

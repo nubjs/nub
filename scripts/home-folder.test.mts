@@ -16,9 +16,10 @@ const repo = fileURLToPath(new URL("..", import.meta.url));
 // `file: line` of what names the variable and looks nothing up.
 const ALLOWED: Record<string, string> = {
   'crates/nub-launcher/src/cache.rs: label: "HOME",': "what an error calls the folder",
-  'vendor/aube/crates/aube-scripts/src/lib.rs: "HOME",': "a variable that a jailed script gets",
-  'vendor/aube/crates/aube-scripts/src/lib.rs: "PATH" | "HOME" | "npm_lifecycle_event" | "npm_package_name" | "npm_package_version"':
-    "the variables that the jail sets itself",
+  'vendor/aube/crates/aube-scripts/src/jail_env.rs: "HOME",': "a variable that the jail sets itself",
+  'vendor/aube/crates/aube-scripts/src/jail_env.rs: "HOMEDRIVE",': "a variable that a jailed script gets",
+  'vendor/aube/crates/aube-scripts/src/jail_env.rs: "HOMEPATH",': "a variable that a jailed script gets",
+  'vendor/aube/crates/aube-scripts/src/jail_env.rs: "USERPROFILE",': "a variable that a jailed script gets",
 };
 
 const LOOKUP = /"(?:HOME|USERPROFILE|HOMEDRIVE|HOMEPATH)"|\bhome_dir\b/;

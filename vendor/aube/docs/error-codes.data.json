@@ -795,6 +795,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_EARLIER_BUILD_KEPT",
+      "category": "Install lifecycle",
+      "description": "A dependency's build scripts failed where a build by an earlier version of aube exists. That version could run them on another Node than the project's, so its builds are made again once. The install keeps the earlier build and goes on, and the next one tries again. The warning goes away once the scripts have run, for example with network access.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED",
       "category": "Install lifecycle",
       "description": "Jailed builds were requested but node-gyp could not be prepared for them (a jailed script cannot bootstrap it itself). The install continues: builds that don't use node-gyp are unaffected, and one that does will fail with node-gyp's own error.",

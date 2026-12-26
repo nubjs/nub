@@ -308,11 +308,15 @@ pub struct PinResult {
 }
 
 /// Resolve the directory `pin` writes into:
-///   1. workspace root (a `package.json#workspaces` / `pnpm-workspace.yaml` root
+///   1. the workspace project the cwd is in, if it has a Node of its own;
+///   2. else workspace root (a `package.json#workspaces` / `pnpm-workspace.yaml` root
 ///      above the cwd) — Node version is repo-wide;
-///   2. else the nearest `package.json` dir (the project boundary);
-///   3. else the cwd (loose scripts).
+///   3. else the nearest `package.json` dir (the project boundary);
+///   4. else the cwd (loose scripts).
 fn pin_target_dir(cwd: &Path) -> PathBuf {
+    if let Some(project) = discovery::project_with_own_node(cwd) {
+        return project.root;
+    }
     match crate::workspace::detect::detect_project(cwd) {
         Some(project) => project.workspace_root.unwrap_or(project.root),
         None => cwd.to_path_buf(),
@@ -403,7 +407,7 @@ fn pin_dev_engines(spec: &str, dir: &Path) -> Result<PinResult> {
         Ok(_) => spec.to_string(),
         Err(_) => bail!("nub node pin: \"{spec}\" is not a valid Node version or range"),
     };
-    let path = crate::pm::resolve::edit_root_manifest(dir, |obj| {
+    let path = crate::pm::resolve::edit_manifest_at(dir, |obj| {
         let Some(runtime) = obj.get_mut("devEngines").and_then(|d| d.get_mut("runtime")) else {
             return;
         };
@@ -608,6 +612,19 @@ mod tests {
             !member.join(".node-version").exists(),
             "no per-member pin is written"
         );
+
+        // A Node of the member's own is what it runs on, so that is what moves.
+        let own = r#"{"devEngines":{"runtime":{"name":"node","version":"22.14.0"}}}"#;
+        std::fs::write(member.join("package.json"), own).unwrap();
+        let result = pin("24.4.1", &member).expect("pin writes");
+        assert_eq!(
+            result.path.file_name(),
+            Some(std::ffi::OsStr::new("package.json"))
+        );
+        let (raw, ..) = discovery::resolve_pin_chain(&member).unwrap().pin.unwrap();
+        assert_eq!(raw, "24.4.1");
+        let (raw, ..) = discovery::resolve_pin_chain(&root).unwrap().pin.unwrap();
+        assert_eq!(raw, "lts");
     }
 
     #[test]

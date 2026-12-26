@@ -109,7 +109,13 @@ fn command(request: &Request) -> std::io::Result<tokio::process::Command> {
     stdin.write_all(&serde_json::to_vec(request)?)?;
     stdin.rewind()?;
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    let requester = super::lifecycle_node_anchor(&request.requester.node_from);
     command
+        .envs(super::installed_for(&requester))
+        .env(
+            nub_core::node::discovery::GIT_CHECKOUT_ENV,
+            &request.checkout.dir,
+        )
         .arg(VERB)
         .args(super::output::in_effect())
         .stdin(std::process::Stdio::from(stdin));

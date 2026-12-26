@@ -56,11 +56,15 @@ When a project carries several pins at once, Nub picks the most specific signal.
 4. `.tool-versions` `nodejs` line (asdf/mise, polyglot — one tool among many).
 5. `package.json` `engines.node` (range, often advisory rather than pin).
 
+In a workspace both `package.json` fields come from the root, so a monorepo pins its Node once. One exception: a project whose own `devEngines.runtime` has a `node` entry with a version runs on that one. pnpm reads the field in every project too, and installs the Node for that project's scripts alone. A project's own `engines.node` says which versions the package supports, so it pins nothing there. The exception isn't for packages in `node_modules`. An install still builds the workspace's one `node_modules` with the root's Node.
+
 The gradient is specificity of intent: a deliberately-added Node-specific pin file outranks the polyglot asdf/mise file. A project carrying only `.tool-versions`, the common asdf/mise case, never hits the conflict.
 
 Above all five sits an explicit binary, which names a path rather than a version and so bypasses the chain entirely: the `NODE_EXECUTABLE` environment variable, else a `nodeExecutable` field in `nub.jsonc`. Its version is still detected, so the support floor and the tier split apply to it as to any pin.
 
 A `nub.jsonc` value is a path, or a `$(command)` whose standard output is the path. The command runs through the platform shell, and a non-zero exit stops the run rather than falling back to the chain. The two forms anchor differently: a relative path against the file that declared it, a command's output against the directory the command ran in.
+
+A folder in `node_modules` pins nothing: a package's pin files are for its own CI, and its `engines` tell what it supports. [[crates/nub-core/src/node/discovery.rs#pin_folder]] looks from the project around `node_modules` instead. No folder above a package in the shared store is the project's, so an install names the project to each dependency's script in `__NUB_INSTALLED_FOR`. The checkout of a git dependency, whose `prepare` runs before its files are in `node_modules`, counts the same. That way a script runs on the Node its build is filed under.
 
 Nub reads no `volta.node` field and no `mise.toml`. Volta and mise participate through the shell `PATH`, which the discovery probe consults first, or through an explicit `nodeExecutable` command — `$(mise which node)` delegates to the manager without Nub carrying per-manager knowledge of its layout.
 
@@ -318,4 +322,6 @@ Every revision to this document, with the date and what changed.
 - 2026-12-21 — Ranges are read by npm's grammar everywhere, through one type; recorded the comma form and where a prerelease counts.
 - 2026-12-22 — Recorded that an install leaves out an optional dependency whose `engines.node` the active Node doesn't meet, and which Node answers before a pinned one is downloaded.
 - 2026-12-22 — Recorded which system libraries each Node build links, and how a version this machine cannot start is passed over or refused.
+- 2026-12-23 — Recorded that pins and `engines` inside `node_modules` don't count, and how a dependency's script finds the project's pin from the shared store.
+- 2026-12-23 — Recorded whose `package.json` counts in a workspace, with the exception for a project that has a `devEngines.runtime` of its own.
 - 2026-12-24 — Recorded for which package managers `engine-strict` stops an install.

@@ -89,6 +89,8 @@ pub struct ScriptSettings {
     /// runtime-specific field. Default-empty = behavior-preserving: a stock
     /// aube spawns exactly as before.
     pub env_overlay: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Like [`Self::env_overlay`], but only for the scripts of dependencies.
+    pub dep_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// Embedder-supplied PATH entries prepended (in order, ahead of the
     /// existing PATH) to every lifecycle spawn. Counterpart to `env_overlay`
     /// for the one variable whose composition aube already owns: an embedder
@@ -1788,6 +1790,8 @@ mod script_output_tests {
 /// `&[]` — their transitive bins are already hoisted into the
 /// project-level `.bin`.
 ///
+/// `env` is set over everything but the manifest's own variables.
+///
 /// Inherits stdio from the parent so the user sees script output live, unless
 /// an embedding host installed a [`ScriptOutputReporter`].
 /// Returns Err on non-zero exit so install fails fast if a lifecycle
@@ -1801,6 +1805,7 @@ pub async fn run_script(
     script_name: &str,
     script_cmd: &str,
     extra_bin_dirs: &[&Path],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
     jail: Option<&ScriptJail>,
 ) -> Result<(), Error> {
     // Per-script diag span. Tags the package name (when present) and the
@@ -1887,6 +1892,7 @@ pub async fn run_script(
         // `apply_jail_env` after clearing the environment.
         cmd.env("AUBE_NODE_GYP_PROJECT_DIR", project_root);
     }
+    cmd.envs(env.iter().map(|(key, value)| (key, value)));
 
     // npm-compat manifest env, applied last so it survives the jail's
     // `env_clear`: name/version/json plus the deep-flattened
@@ -1996,6 +2002,7 @@ pub async fn run_member_hook(
         name,
         script_cmd,
         &extra,
+        &[],
         None,
     )
     .await?;
@@ -2036,6 +2043,7 @@ pub async fn run_root_script_by_name(
         manifest,
         name,
         script_cmd,
+        &[],
         &[],
         None,
     )
@@ -2330,6 +2338,7 @@ pub async fn run_dep_hook(
         name,
         script_cmd,
         &bin_dirs,
+        &script_settings_state().settings.dep_env,
         jail,
     )
     .await?;

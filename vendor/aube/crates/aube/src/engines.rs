@@ -97,7 +97,9 @@ pub fn resolve_node_version(override_: Option<&str>) -> Option<String> {
 /// 1. the resolved runtime context's version — the Node scripts will run on;
 /// 2. otherwise the version an embedder provisioned
 ///    ([`EngineContext::runtime_node_version`]) — the same, for a host that
-///    owns provisioning itself and so leaves the resolver inert;
+///    owns provisioning itself and so leaves the resolver inert — or, while the
+///    pinned Node is still to be downloaded, what stands for it
+///    ([`EngineContext::pending_node`]);
 /// 3. otherwise the memoized `node --version` probe.
 ///
 /// Deliberately NOT the `.npmrc` `node-version` override: that knob is
@@ -107,24 +109,40 @@ pub fn resolve_node_version(override_: Option<&str>) -> Option<String> {
 /// meant to win — the `engines.node` check.
 ///
 /// [`EngineContext::runtime_node_version`]: aube_util::EngineContext::runtime_node_version
+/// [`EngineContext::pending_node`]: aube_util::EngineContext::pending_node
 pub fn build_node_version() -> Option<String> {
-    if let Some(rt) = crate::runtime::current()
-        && let Some(v) = &rt.version
-    {
-        return Some(v.clone());
+    let context = aube_util::engine_context();
+    match &context.pending_node {
+        Some(node) if resolved_node_version().is_none() => Some(node.engine.clone()),
+        _ => present_node_version(),
     }
-    if let Some(v) = &aube_util::engine_context().runtime_node_version {
-        return Some(v.clone());
-    }
-    resolve_node_version(None)
+}
+
+fn resolved_node_version() -> Option<String> {
+    crate::runtime::current()?.version.clone()
+}
+
+/// [`build_node_version`] without a pinned Node that is still to be downloaded.
+fn present_node_version() -> Option<String> {
+    resolved_node_version()
+        .or_else(|| aube_util::engine_context().runtime_node_version.clone())
+        .or_else(|| resolve_node_version(None))
+}
+
+/// The name that builds were filed under before
+/// [`engine_name`](aube_lockfile::graph_hash::engine_name) had a number. It didn't know
+/// of a pinned Node still to be downloaded, and took the one on `PATH`.
+pub fn engine_name_before() -> String {
+    use aube_lockfile::graph_hash::{engine_name_default, platform_name};
+    present_node_version().map_or_else(platform_name, |version| engine_name_default(&version).0)
 }
 
 /// The Node version for the `engines.node` check: the `node-version` override
 /// wins (validation-only knob, pnpm semantics), then a pinned Node still to be
 /// downloaded, else [`build_node_version`]. `None` is a Node nobody can name
 /// yet, and nothing is checked against it. Do NOT use this to key an
-/// ABI-sensitive cache — neither of the first two is the Node a build runs on
-/// now. That is [`build_node_version`]'s job.
+/// ABI-sensitive cache: the override is not the Node a build runs on. That is
+/// [`build_node_version`]'s job.
 pub fn effective_node_version(override_: Option<&str>) -> Option<String> {
     if override_.is_some() {
         return resolve_node_version(override_);
@@ -831,6 +849,28 @@ mod tests {
         );
     }
 
+    /// Runs `check` with what an embedder says about its Node. Every test shares it.
+    fn with_embedder_node(
+        runtime: &str,
+        pending: Option<aube_util::PendingNode>,
+        check: impl FnOnce(),
+    ) {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = aube_util::engine_context();
+        aube_util::update_engine_context(|c| {
+            c.runtime_node_version = Some(runtime.into());
+            c.pending_node = pending;
+        });
+        check();
+        aube_util::update_engine_context(|c| {
+            c.runtime_node_version = before.runtime_node_version.clone();
+            c.pending_node = before.pending_node.clone();
+        });
+    }
+
     #[test]
     fn embedder_node_version_outranks_probe_but_not_override() {
         // An embedder that owns Node provisioning leaves aube's resolver inert,
@@ -838,19 +878,18 @@ mod tests {
         // PATH probe — and the GVS engine fingerprint keyed off it then names a
         // different node than the one lifecycle scripts build against. The
         // `.npmrc` `node-version` knob still outranks it (pnpm semantics).
-        let prev = aube_util::engine_context().runtime_node_version.clone();
-        aube_util::update_engine_context(|c| c.runtime_node_version = Some("18.19.0".into()));
-        assert_eq!(
-            effective_node_version(None).as_deref(),
-            Some("18.19.0"),
-            "the embedder's provisioned version must win over the PATH probe"
-        );
-        assert_eq!(
-            effective_node_version(Some("v20.11.0")).as_deref(),
-            Some("20.11.0"),
-            "an explicit `node-version` override must still win"
-        );
-        aube_util::update_engine_context(|c| c.runtime_node_version = prev);
+        with_embedder_node("18.19.0", None, || {
+            assert_eq!(
+                effective_node_version(None).as_deref(),
+                Some("18.19.0"),
+                "the embedder's provisioned version must win over the PATH probe"
+            );
+            assert_eq!(
+                effective_node_version(Some("v20.11.0")).as_deref(),
+                Some("20.11.0"),
+                "an explicit `node-version` override must still win"
+            );
+        });
     }
 
     #[test]
@@ -860,19 +899,33 @@ mod tests {
         // the `.npmrc` `node-version` knob, which is validation-only and never
         // switches the runtime. `effective_node_version` still honors the
         // override for the `engines.node` check.
-        let prev = aube_util::engine_context().runtime_node_version.clone();
-        aube_util::update_engine_context(|c| c.runtime_node_version = Some("22.15.0".into()));
-        assert_eq!(
-            build_node_version().as_deref(),
-            Some("22.15.0"),
-            "the build version is the provisioned Node, regardless of any override"
-        );
-        assert_eq!(
-            effective_node_version(Some("v18.19.0")).as_deref(),
-            Some("18.19.0"),
-            "the validation path still honors the override — the split is intentional"
-        );
-        aube_util::update_engine_context(|c| c.runtime_node_version = prev);
+        with_embedder_node("22.15.0", None, || {
+            assert_eq!(
+                build_node_version().as_deref(),
+                Some("22.15.0"),
+                "the build version is the provisioned Node, regardless of any override"
+            );
+            assert_eq!(
+                effective_node_version(Some("v18.19.0")).as_deref(),
+                Some("18.19.0"),
+                "the validation path still honors the override — the split is intentional"
+            );
+        });
+    }
+
+    /// The first script downloads the pinned Node and runs on it, so its build must not
+    /// be filed under the one that is on `PATH` before that.
+    #[test]
+    fn a_build_is_filed_under_the_pinned_node_before_it_is_downloaded() {
+        let pending = aube_util::PendingNode {
+            version: None,
+            engine: "24".into(),
+        };
+        with_embedder_node("26.15.1", Some(pending), || {
+            assert_eq!(build_node_version().as_deref(), Some("24"));
+            let before = engine_name_before();
+            assert!(before.ends_with("-node26"), "{before}");
+        });
     }
 
     #[test]

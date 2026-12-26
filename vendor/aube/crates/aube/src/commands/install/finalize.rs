@@ -118,9 +118,7 @@ fn dep_build_policy_hash(
 ) -> String {
     let policy = build_policy.fingerprint();
     let floor = default_trust_floor.fingerprint();
-    let engine = node_version.map_or_else(aube_lockfile::graph_hash::platform_name, |v| {
-        aube_lockfile::graph_hash::engine_name_default(v).0
-    });
+    let engine = aube_lockfile::graph_hash::engine_name(node_version).0;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"dep-build-policy-v2");
     hasher.update(&(policy.len() as u64).to_le_bytes());

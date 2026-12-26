@@ -1211,40 +1211,71 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                     .unwrap_or_default();
                 let jail = job.jail.as_ref();
                 let _jail_home_cleanup = jail.map(aube_scripts::ScriptJailHomeCleanup::new);
-                let mut ran_here = 0usize;
-                for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {
-                    let did_run = aube_scripts::run_dep_hook(
-                        &job.package_dir,
-                        &project_dir,
-                        &modules_dir_name,
-                        &job.manifest,
-                        hook,
-                        &tool_dirs,
-                        jail,
-                    )
-                    .await
-                    // `wrap_err`, never `miette!("{e}")`: the typed
-                    // `aube_scripts::Error` has to stay reachable for
-                    // `exit_code_for_report` to hand the script's own exit code
-                    // to the process.
-                    .wrap_err_with(|| {
-                        format!(
-                            "lifecycle script {} failed for {}@{}",
-                            hook.script_name(),
-                            job.name,
-                            job.version
+                let run_hooks = async {
+                    let mut ran_here = 0usize;
+                    for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {
+                        let did_run = aube_scripts::run_dep_hook(
+                            &job.package_dir,
+                            &project_dir,
+                            &modules_dir_name,
+                            &job.manifest,
+                            hook,
+                            &tool_dirs,
+                            jail,
                         )
-                    })?;
-                    if did_run {
-                        tracing::debug!(
-                            "ran {} for {}@{}",
-                            hook.script_name(),
-                            job.name,
-                            job.version
-                        );
-                        ran_here += 1;
+                        .await
+                        // `wrap_err`, never `miette!("{e}")`: the typed
+                        // `aube_scripts::Error` has to stay reachable for
+                        // `exit_code_for_report` to hand the script's own exit code
+                        // to the process.
+                        .wrap_err_with(|| {
+                            format!(
+                                "lifecycle script {} failed for {}@{}",
+                                hook.script_name(),
+                                job.name,
+                                job.version
+                            )
+                        })?;
+                        if did_run {
+                            tracing::debug!(
+                                "ran {} for {}@{}",
+                                hook.script_name(),
+                                job.name,
+                                job.version
+                            );
+                            ran_here += 1;
+                        }
                     }
-                }
+                    Ok(ran_here)
+                };
+                let ran_here = match run_hooks.await {
+                    Ok(ran_here) => ran_here,
+                    Err(error) => {
+                        // `rebuild` was asked for the scripts, so their failure is its own.
+                        if runs_again {
+                            return Err(error);
+                        }
+                        let package_dir = job.package_dir.clone();
+                        let before = crate::engines::engine_name_before();
+                        let keep = move || cache_entry.keep_earlier_build(before, &package_dir);
+                        let kept = tokio::task::spawn_blocking(keep).await;
+                        if !matches!(kept, Ok(Ok(true))) {
+                            tracing::debug!("no earlier build of {spec} to keep: {kept:?}");
+                            return Err(error);
+                        }
+                        tracing::warn!(
+                            code = aube_codes::warnings::WARN_AUBE_EARLIER_BUILD_KEPT,
+                            "{spec} couldn't be built again, so it keeps the build that an earlier version of {} made, which may be for another Node. The next `{}` tries again: {error:#}",
+                            aube_util::embedder().name,
+                            aube_util::cmd("install"),
+                        );
+                        return Ok(DepLifecycleOutcome {
+                            package_contents_changed: true,
+                            unbuilt: vec![job.source_key.clone().unwrap_or(spec)],
+                            ..Default::default()
+                        });
+                    }
+                };
                 if ran_here > 0 {
                     // A dep build writes its output in place — `node-gyp` emits
                     // `build/Release/*.node` right here — and those inodes are

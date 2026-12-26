@@ -374,6 +374,18 @@ fn the_flag_reaches_a_git_dependency_prepare() {
     assert!(ran(&env, &["--ignore-scripts=false"]), "the flag wins");
 }
 
+/// What `prepare` builds is loaded by the project, so it runs on the project's Node
+/// whatever the checkout pins for its own work.
+#[test]
+fn a_git_dependency_is_prepared_on_the_projects_node() {
+    for via in [Via::Clone, Via::Archive] {
+        let app = Project::new("git-node", None, &[]);
+        let env = add_git_dependency(&app, via, &[(".node-version", "1.0.0\n")]);
+        let (ran, text) = app.run(&["install"], &refs(&env));
+        assert!(ran.contains(&"prepare".to_string()), "{via:?}: {text}");
+    }
+}
+
 /// A checkout whose own `.npmrc` turns scripts off skips its `prepare`, which
 /// leaves a project that is up to date for the next plain install and not for
 /// one whose `--ignore-scripts=false` would run it.
