@@ -16,10 +16,11 @@
 //! seed, the flag gate, vite<8.1 detection) lives in the embedder; aube owns
 //! only the neutral seam and the graph primitive ([`LockfileGraph::importer_closure`]).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::OnceLock;
 
 use aube_lockfile::LockfileGraph;
+use aube_store::PackageIndex;
 
 /// Match one package-name pattern using the linker's existing `glob` primitive.
 /// Invalid glob syntax falls back to a literal comparison, so adding wildcard
@@ -100,11 +101,16 @@ pub struct DiskMaterializePlan {
 }
 
 /// A hook that expands a disk-materialize seed, and the packages that the project
-/// patches, into a graph-aware plan. `Send + Sync` because it is stored in a
-/// process-global consulted from the install pipeline; `'static` because it
-/// outlives any single install.
+/// patches, into a graph-aware plan. It gets the indexes that the install has read,
+/// by dep path. `Send + Sync` because it is stored in a process-global consulted
+/// from the install pipeline; `'static` because it outlives any single install.
 pub type DmExpandHook = Box<
-    dyn Fn(&LockfileGraph, &[String], &BTreeSet<String>) -> DiskMaterializePlan
+    dyn Fn(
+            &LockfileGraph,
+            &BTreeMap<String, PackageIndex>,
+            &[String],
+            &BTreeSet<String>,
+        ) -> DiskMaterializePlan
         + Send
         + Sync
         + 'static,
@@ -126,11 +132,12 @@ pub fn set_disk_materialize_expand_hook(hook: DmExpandHook) {
 /// installed — standalone aube, every test — the plan is these names verbatim.
 pub fn expand_disk_materialize(
     graph: &LockfileGraph,
+    indices: &BTreeMap<String, PackageIndex>,
     seed: &[String],
     patched: &BTreeSet<String>,
 ) -> DiskMaterializePlan {
     match DM_EXPAND_HOOK.get() {
-        Some(hook) => hook(graph, seed, patched),
+        Some(hook) => hook(graph, indices, seed, patched),
         None => DiskMaterializePlan {
             names: seed.iter().chain(patched).cloned().collect(),
         },

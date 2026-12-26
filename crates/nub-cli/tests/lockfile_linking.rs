@@ -1167,6 +1167,44 @@ fn a_peer_named_only_in_peer_dependencies_meta_is_linked() {
     }
 }
 
+/// A package that loads one it doesn't declare finds it from the project's folder
+/// alone. Nub sees that in its files, also if the lockfile has no hash for it.
+#[test]
+fn an_undeclared_import_works_in_the_shared_store() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "host@1.0.0",
+            source: "module.exports = require('guest');",
+            ..Default::default()
+        },
+        Package {
+            spec: "guest@1.0.0",
+            source: "module.exports = 'guest';",
+            ..Default::default()
+        },
+    ]);
+    let specs = ["host@1.0.0", "guest@1.0.0"];
+    let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(&specs) });
+    for hashes in [true, false] {
+        let lockfile = registry.lockfile(LockfileKind::Npm, &specs, &specs);
+        let mut lockfile: Value = serde_json::from_str(&lockfile).unwrap();
+        for package in lockfile["packages"].as_object_mut().unwrap().values_mut() {
+            if !hashes {
+                package.as_object_mut().unwrap().shift_remove("integrity");
+            }
+        }
+        let project = registry.project();
+        project.write("package.json", &manifest.to_string());
+        project.write("package-lock.json", &lockfile.to_string());
+        for from in ["the registry", "the store"] {
+            project.nub_shared_store(&["install", "--frozen-lockfile"]);
+            let found = project.load("host");
+            assert_eq!(found, "guest", "from {from}, with hashes: {hashes}");
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        }
+    }
+}
+
 /// A package in the global virtual store can't see the project's hidden
 /// hoist, which is where pnpm leaves it to find an optional peer none of its
 /// ancestors provide, as `debug` finds `supports-color`. It is linked to the
