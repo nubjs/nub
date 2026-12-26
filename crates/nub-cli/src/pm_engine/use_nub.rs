@@ -38,6 +38,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use super::builds_move::{BuildsField, BuildsMove};
 use super::present;
 use super::use_align::{Alignment, FilesBefore, NUB_LOCKFILE};
 
@@ -1078,6 +1079,35 @@ impl WorkspaceMove {
     }
 }
 
+/// The files with the settings of a pnpm project.
+pub(super) struct PnpmFiles {
+    manifest: Value,
+    yaml: Map<String, Value>,
+    /// Whether its pnpm reads settings from `package.json`.
+    reads_manifest: bool,
+}
+
+impl PnpmFiles {
+    /// The engine's brand preflight must already have run.
+    pub(super) fn read(root: &Path) -> Result<Self> {
+        let path = root.join("package.json");
+        Ok(Self {
+            manifest: nub_core::package_json::load(&path)
+                .with_context(|| format!("reading {}", path.display()))?,
+            yaml: read_workspace_yaml(root)?.unwrap_or_default(),
+            reads_manifest: aube_util::engine_context().pnpm_reads_manifest,
+        })
+    }
+
+    /// What pnpm takes for `field`, and whether that is in `pnpm-workspace.yaml`.
+    pub(super) fn get(&self, field: &str) -> Option<(&Value, bool)> {
+        let own = self.manifest.get("pnpm").and_then(|pnpm| pnpm.get(field));
+        // pnpm 10 leaves those in the workspace's file out then.
+        let own = own.filter(|_| self.reads_manifest);
+        Some((own.or_else(|| self.yaml.get(field))?, own.is_none()))
+    }
+}
+
 /// The rules of a pnpm project for the packages it gets, which Bun reads in fields of
 /// `package.json`. Bun's own migration from pnpm copies them there as well.
 pub(crate) struct RulesForBun {
@@ -1088,24 +1118,19 @@ pub(crate) struct RulesForBun {
 }
 
 impl RulesForBun {
-    /// As pnpm applies them. The engine's brand preflight must already have run.
+    /// As pnpm applies them.
     pub(crate) fn find(root: &Path) -> Result<Self> {
-        let path = root.join("package.json");
-        let manifest: Value = nub_core::package_json::load(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let yaml = read_workspace_yaml(root)?.unwrap_or_default();
-        let is_read = aube_util::engine_context().pnpm_reads_manifest;
+        let files = PnpmFiles::read(root)?;
         let of = |field: &'static str| {
-            let own = manifest.get("pnpm").and_then(|pnpm| pnpm.get(field));
-            // pnpm 10 leaves those in the workspace's file out then.
-            let own = own.filter(|_| is_read);
-            let rules = own.or_else(|| yaml.get(field))?.as_object()?;
-            (!rules.is_empty()).then(|| (field, rules.clone(), own.is_none()))
+            let (rules, in_yaml) = files.get(field)?;
+            let rules = rules.as_object()?;
+            (!rules.is_empty()).then(|| (field, rules.clone(), in_yaml))
         };
         let mut found: Vec<_> = (["overrides", "packageExtensions"].into_iter())
             .filter_map(of)
             .collect();
-        let resolutions = manifest.get("resolutions").and_then(Value::as_object);
+        let resolutions = files.manifest.get("resolutions");
+        let resolutions = resolutions.and_then(Value::as_object);
         let resolutions = resolutions.filter(|_| super::reads_resolutions(root));
         let overrides = found.iter_mut().find(|it| it.0 == "overrides");
         let has_resolutions = match resolutions.zip(overrides) {
@@ -1145,10 +1170,7 @@ impl RulesForBun {
             }
         })?;
         for (field, _, in_yaml) in &self.found {
-            let from = match in_yaml {
-                true => "pnpm-workspace.yaml".to_string(),
-                false => format!("pnpm.{field}"),
-            };
+            let from = place_in_pnpm(field, *in_yaml);
             let and = match self.has_resolutions && *field == "overrides" {
                 true => " and resolutions",
                 false => "",
@@ -1162,6 +1184,14 @@ impl RulesForBun {
     pub(crate) fn in_yaml(&self) -> impl Iterator<Item = &'static str> {
         let in_yaml = self.found.iter().filter(|it| it.2);
         in_yaml.map(|(field, _, _)| *field)
+    }
+}
+
+/// The file with a setting of pnpm's, and its name where that is `package.json`.
+pub(super) fn place_in_pnpm(field: &str, in_yaml: bool) -> String {
+    match in_yaml {
+        true => "pnpm-workspace.yaml".to_string(),
+        false => format!("pnpm.{field}"),
     }
 }
 
@@ -1269,6 +1299,10 @@ pub(crate) fn run_use_nub(
     // ── plan everything before writing anything (refuse-early) ──────────
     let alignment = Alignment::plan(root, "nub", false, before)?;
     let from_bun = aube_util::engine_context().read_bun_config;
+    // The migration below has those of a pnpm project.
+    let from_pnpm = aube_util::engine_context().read_branded_pnpm_config;
+    let builds = (!from_pnpm).then(|| BuildsMove::find(root, alignment.source()));
+    let builds = builds.transpose()?;
 
     let manifest: Value = nub_core::package_json::load(root.join("package.json"))
         .with_context(|| format!("reading {}", root.join("package.json").display()))?;
@@ -1361,6 +1395,9 @@ pub(crate) fn run_use_nub(
         println!("  package.json: pnpm namespace removed (unread under nub identity)");
     }
 
+    if let Some(builds) = builds {
+        builds.write(root, BuildsField::AllowScripts)?;
+    }
     alignment.write_patches(root, "nub")?;
     add_yarnrc_catalogs_to_manifest(root, false)?;
 

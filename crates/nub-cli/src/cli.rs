@@ -11009,6 +11009,7 @@ fn switch_pm(
     cwd: &Path,
     before: &mut crate::pm_engine::use_align::FilesBefore,
 ) -> Result<i32> {
+    use crate::pm_engine::builds_move::{BuildsField, BuildsMove};
     use crate::pm_engine::pnpm_settings::{SettingsBefore, SettingsMove};
     use crate::pm_engine::use_align::Alignment;
     use nub_core::pm::resolve;
@@ -11070,6 +11071,7 @@ fn switch_pm(
         .then(|| crate::pm_engine::use_nub::RulesForBun::find(&root))
         .transpose()?;
     // Read by the rules of the package manager the project has now.
+    let builds = BuildsMove::find(&root, alignment.source())?;
     let settings = (name == "pnpm").then(|| SettingsBefore::read(&root));
     let settings = settings.transpose()?;
 
@@ -11109,10 +11111,12 @@ fn switch_pm(
     if let Some(rules) = &rules {
         rules.write(&root)?;
     }
+    let builds_field = BuildsField::of(name, &version);
+    builds.write(&root, builds_field)?;
     if let Some(workspace) = &workspace {
         workspace.write_manifest(&root)?;
         // Yarn 2+ reads no `.npmrc`.
-        if name != "yarn" || resolve::yarn_range_major(&version) == Some(1) {
+        if builds_field != BuildsField::DependenciesMeta {
             workspace.write_npmrc(&root)?;
         }
     }

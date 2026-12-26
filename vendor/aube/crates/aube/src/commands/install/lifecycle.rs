@@ -391,7 +391,7 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
         // per-package deny — fold it into the same denylist as
         // `neverBuiltDependencies`. Neutral package.json field, so it
         // applies for every incumbent.
-        never_built.extend(manifest.dependencies_meta_built_false());
+        never_built.extend(manifest.dependencies_meta_built(false));
     }
     for (k, v) in workspace.allow_builds_raw() {
         merged

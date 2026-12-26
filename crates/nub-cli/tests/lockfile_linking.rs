@@ -10283,6 +10283,533 @@ fn a_switch_from_pnpm_to_bun_takes_the_overrides_along() {
     }
 }
 
+/// The settings of pnpm's say nothing to Nub in a project of another package manager, and
+/// `esbuild` is on Nub's list of packages that may build.
+#[test]
+fn a_build_that_pnpm_denies_stays_denied_after_a_switch() {
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let (ten, eleven) = ("pnpm@10.34.10", "pnpm@11.29.1");
+    let never = json!({ "neverBuiltDependencies": ["esbuild"] });
+    let none = json!({});
+    for target in ["npm@11.21.3", "yarn@1.22.22", "bun@1.5.0"] {
+        // Its projects share a store, where a package that was built stays built.
+        let registry = Registry::start(&[
+            Package {
+                spec: "esbuild@1.0.0",
+                postinstall: "require('fs').appendFileSync(process.env.BUILDS, 'esbuild ')",
+                ..Default::default()
+            },
+            manager(ten),
+            manager(eleven),
+            manager(target),
+        ]);
+        for (pnpm, own, yaml) in [
+            (
+                eleven,
+                &none,
+                json!({ "allowBuilds": { "esbuild": false, "addon": true } }),
+            ),
+            (
+                ten,
+                &none,
+                json!({ "ignoredBuiltDependencies": ["esbuild"] }),
+            ),
+            (ten, &never, json!({})),
+            (eleven, &none, json!({})),
+        ] {
+            let denies = own != &none || yaml != none;
+            let case = format!("{pnpm} to {target}: {own}, {yaml}");
+            let project = registry.project();
+            let package = json!({
+                "name": "app", "version": "1.0.0", "private": true, "packageManager": pnpm,
+                "dependencies": { "esbuild": "1.0.0" }, "pnpm": own,
+            });
+            project.write("package.json", &package.to_string());
+            if yaml != none {
+                project.write("pnpm-workspace.yaml", &yaml.to_string());
+            }
+            project.nub(&["install", "--lockfile-only"]);
+            let read = || -> Value { serde_json::from_str(&project.read("package.json")).unwrap() };
+            let built = || {
+                let (succeeded, ran, _, stderr) = builds_of(&project, &["ci"], None);
+                assert!(succeeded, "{case}: {stderr}");
+                ran
+            };
+
+            project.nub(&["pm", "use", target]);
+            let mut decided = denies.then(|| json!({ "esbuild": false }));
+            // Bun has a list for the approved ones.
+            if yaml["allowBuilds"]["addon"] == true && target != "bun@1.5.0" {
+                decided.as_mut().unwrap()["addon"] = json!(true);
+            }
+            assert_eq!(read().get("allowScripts"), decided.as_ref(), "{case}");
+            assert_eq!(built(), if denies { "" } else { "esbuild" }, "{case}");
+            if !denies {
+                continue;
+            }
+
+            project.nub(&["pm", "use", pnpm]);
+            assert_eq!(read().get("allowScripts"), None, "{case}");
+            assert_eq!(built(), "", "{case}, and back");
+            // pnpm 10 stops if it finds `allowBuilds` beside this one.
+            if own == &never {
+                assert_eq!(read()["pnpm"], never, "{case}");
+                assert!(!project.dir.join("pnpm-workspace.yaml").exists(), "{case}");
+            }
+        }
+    }
+}
+
+/// Bun trusts a package by its name, whatever the version, and one that the project has from
+/// elsewhere as well. pnpm can approve a single version, and approves no archive by name.
+/// Without a list, Bun goes by one of its own. Nub has one too, with `esbuild` on it, and builds
+/// what is there unless `allowScripts` denies it.
+#[test]
+fn a_switch_from_pnpm_to_bun_takes_the_approved_builds_along() {
+    let logs = |spec, postinstall| Package {
+        spec,
+        postinstall,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        logs(
+            "esbuild@1.0.0",
+            "require('fs').appendFileSync(process.env.BUILDS, 'esbuild ')",
+        ),
+        logs(
+            "addon@1.0.0",
+            "require('fs').appendFileSync(process.env.BUILDS, 'addon ')",
+        ),
+        manager("pnpm@10.34.10"),
+        manager("pnpm@11.29.1"),
+        manager("bun@1.5.0"),
+    ]);
+    let elsewhere = Registry::start(&[logs(
+        "tool@1.0.0",
+        "require('fs').appendFileSync(process.env.BUILDS, 'tool ')",
+    )]);
+    let archive = format!("{}{}", elsewhere.url, archive_path("tool", "1.0.0"));
+    let (ten, eleven) = ("pnpm@10.34.10", "pnpm@11.29.1");
+    let own = |list: Value| json!({ "pnpm": { "onlyBuiltDependencies": list } });
+    let allow = |builds: Value| json!({ "allowBuilds": builds });
+    let written = |list: Value| Some(list);
+    // The fields of `package.json`, `pnpm-workspace.yaml`, the list for Bun, what isn't in
+    // it, what an install in the Bun project builds, and whether nothing is left undecided.
+    for (pnpm, fields, yaml, list, left_out, builds) in [
+        // pnpm 10 goes by `package.json` if both have a list.
+        (
+            ten,
+            own(json!(["addon"])),
+            json!({ "onlyBuiltDependencies": ["esbuild"] }),
+            written(json!(["addon"])),
+            "",
+            None,
+        ),
+        (
+            ten,
+            json!({
+                "trustedDependencies": ["mine", "esbuild"],
+                "pnpm": { "onlyBuiltDependencies": ["addon"] },
+            }),
+            json!({ "ignoredBuiltDependencies": ["esbuild"] }),
+            written(json!(["mine", "addon"])),
+            "",
+            None,
+        ),
+        // It builds everything else then, and stops over any other setting for builds.
+        (
+            ten,
+            json!({ "pnpm": { "neverBuiltDependencies": ["esbuild"] } }),
+            json!({}),
+            written(json!([])),
+            "",
+            Some(("", false)),
+        ),
+        // pnpm 11 has no such list any more, and reads no settings from `package.json`.
+        (
+            eleven,
+            json!({ "pnpm": { "allowBuilds": { "addon": true } } }),
+            json!({ "onlyBuiltDependencies": ["addon"] }),
+            None,
+            "",
+            None,
+        ),
+        (eleven, json!({}), json!({}), None, "", None),
+        (
+            eleven,
+            json!({}),
+            allow(json!({ "addon": true, "esbuild": false, "tool": true })),
+            written(json!(["addon"])),
+            "`tool`",
+            Some(("addon", false)),
+        ),
+        (
+            eleven,
+            json!({}),
+            allow(json!({ "addon": false, "esbuild": false, "tool": false })),
+            written(json!([])),
+            "",
+            Some(("", true)),
+        ),
+        (
+            eleven,
+            json!({}),
+            allow(json!({ "addon@1.0.0": true, "esbuild": true, "esbuild@2.0.0": false })),
+            written(json!([])),
+            "`addon@1.0.0`, `esbuild`",
+            None,
+        ),
+    ] {
+        let project = registry.project();
+        let mut package = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": pnpm,
+            "dependencies": { "esbuild": "1.0.0", "addon": "1.0.0", "tool": archive },
+        });
+        let case = format!("{pnpm}: {fields}, {yaml}");
+        let fields = fields.as_object().unwrap().clone();
+        package.as_object_mut().unwrap().extend(fields);
+        project.write("package.json", &package.to_string());
+        project.write("pnpm-workspace.yaml", &yaml.to_string());
+        project.nub(&["install", "--lockfile-only"]);
+
+        let said = project.nub(&["pm", "use", "bun@1.5.0"]);
+        let package: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(package.get("trustedDependencies"), list.as_ref(), "{case}");
+        let says = |left_out: &str| {
+            let line = format!("trustedDependencies: left out {left_out}, as a name there");
+            said.contains(&line)
+        };
+        assert_eq!(says(left_out), !left_out.is_empty(), "{case}: {said}");
+        assert_eq!(said.matches("left out").count(), says(left_out) as usize);
+        let locked: String = project.read("bun.lock").split_whitespace().collect();
+        let locked = locked.replace(",]", "]");
+        // Bun's lockfile lists those that are installed.
+        let recorded = list.map(|list| match list == json!(["mine", "addon"]) {
+            true => json!(["addon"]),
+            false => list,
+        });
+        let recorded = recorded.map(|list| format!("\"trustedDependencies\":{list}"));
+        let has = recorded.as_ref().is_none_or(|it| locked.contains(it));
+        let has_one = locked.contains("trustedDependencies");
+        assert_eq!(
+            (has, has_one),
+            (true, recorded.is_some()),
+            "{case}: {locked}"
+        );
+
+        if let Some(builds) = builds {
+            let (succeeded, ran, _, stderr) = builds_of(&project, &["ci"], None);
+            assert_eq!((&*ran, succeeded), builds, "{case}: {stderr}");
+        }
+    }
+}
+
+/// Each package manager reads what a project decided about builds from a field of its own. An
+/// approval mustn't cover more in the next one: Bun has names alone, which go for every
+/// version, and Yarn 2 has names and exact versions. Either also builds a package from
+/// elsewhere, such as the archive `tool` here, that goes by an approved name.
+#[test]
+fn what_a_project_decided_about_builds_goes_along_in_every_switch() {
+    let logs = |spec, postinstall| Package {
+        spec,
+        postinstall,
+        ..Default::default()
+    };
+    let managers = [
+        "npm@11.21.3",
+        "pnpm@10.20.0",
+        "pnpm@11.29.1",
+        "bun@1.5.0",
+        "@yarnpkg/cli-dist@4.19.0",
+    ];
+    let elsewhere = Registry::start(&["tool@1.0.0", "addon@1.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let archive = |name| format!("{}{}", elsewhere.url, archive_path(name, "1.0.0"));
+    let (npm, bun, yarn) = ("npm@11.21.3", "bun@1.5.0", "yarn@4.19.0");
+    let (ten, eleven) = ("pnpm@10.20.0", "pnpm@11.29.1");
+    let built = |built: bool| json!({ "built": built });
+    let trusts = json!({ "trustedDependencies": ["addon"] });
+    let allows = json!({ "allowScripts": { "addon": true, "esbuild": false } });
+    let marks = json!({ "dependenciesMeta": {
+        "addon": { "built": true, "unplugged": true }, "esbuild": built(false),
+    } });
+    let source = format!("tool@{}", archive("tool"));
+    let denied_source = format!("addon@{}", archive("addon"));
+    let left_out = format!("dependenciesMeta: left out `{source}`, as an entry there approves");
+    // The package manager with the fields of `package.json` and `pnpm-workspace.yaml`, the next
+    // one, what else there is then, a line that says so, and what an install builds.
+    for (from, fields, to, added, line, builds) in [
+        (
+            bun,
+            trusts.clone(),
+            npm,
+            json!({ "allowScripts": { "addon": true } }),
+            "package.json: allowScripts written with the approved builds from trustedDependencies",
+            Some("addon esbuild"),
+        ),
+        (
+            bun,
+            trusts.clone(),
+            eleven,
+            json!({ "allowBuilds": { "addon": true } }),
+            "allowBuilds written with the approved builds from trustedDependencies",
+            Some("addon esbuild"),
+        ),
+        (
+            bun,
+            trusts.clone(),
+            ten,
+            json!({ "onlyBuiltDependencies": ["addon"] }),
+            "allowBuilds written as onlyBuiltDependencies",
+            None,
+        ),
+        (
+            bun,
+            trusts.clone(),
+            "nub",
+            json!({ "allowScripts": { "addon": true } }),
+            "package.json: allowScripts written with the approved builds from trustedDependencies",
+            Some("addon esbuild"),
+        ),
+        // Bun compares the whole entry with a name, so it trusts no version.
+        (
+            bun,
+            json!({
+                "trustedDependencies": ["addon", "esbuild@1.0.0"],
+                "allowScripts": { "addon": false },
+            }),
+            npm,
+            json!({}),
+            "",
+            None,
+        ),
+        (
+            bun,
+            json!({ "trustedDependencies": [] }),
+            npm,
+            json!({}),
+            "",
+            None,
+        ),
+        (
+            npm,
+            allows.clone(),
+            bun,
+            json!({ "trustedDependencies": ["addon"] }),
+            "package.json: trustedDependencies written from allowScripts",
+            Some("addon"),
+        ),
+        (
+            npm,
+            json!({ "allowScripts": { "addon@1.0.0": true } }),
+            bun,
+            json!({ "trustedDependencies": [] }),
+            "trustedDependencies: left out `addon@1.0.0`, as a name there approves",
+            Some("addon esbuild"),
+        ),
+        (
+            npm,
+            json!({ "allowScripts": {
+                "addon@1.0.0 || 2.0.0": true, "esbuild": false, "esbuild@1.0.0": true,
+                "tool": true, "@acme/*": false,
+            } }),
+            yarn,
+            json!({ "dependenciesMeta": {
+                "addon@1.0.0": built(true), "addon@2.0.0": built(true), "esbuild": built(false),
+            } }),
+            "dependenciesMeta: left out `tool`, as an entry there approves every source",
+            None,
+        ),
+        (
+            eleven,
+            json!({ "allowBuilds": {
+                "addon": true, "addon@2.0.0": false, "@acme/*": false, source.clone(): true,
+                denied_source.clone(): false,
+            } }),
+            yarn,
+            json!({
+                "dependenciesMeta": { "addon": built(true), "addon@2.0.0": built(false) },
+                "allowScripts": { "@acme/*": false, denied_source: false },
+            }),
+            &*left_out,
+            None,
+        ),
+        // The range is for a registry, and the lockfile knows better.
+        (
+            eleven,
+            json!({
+                "allowBuilds": { "addon": true }, "overrides": { "addon": archive("addon") },
+            }),
+            bun,
+            json!({ "trustedDependencies": [] }),
+            "trustedDependencies: left out `addon`, as a name there approves",
+            None,
+        ),
+        (
+            ten,
+            json!({ "onlyBuiltDependencies": [] }),
+            bun,
+            json!({ "trustedDependencies": [] }),
+            "trustedDependencies = [], with no package approved by name in pnpm-workspace.yaml",
+            None,
+        ),
+        (
+            eleven,
+            json!({ "allowBuilds": { "addon@1.0.0": true, source.clone(): true } }),
+            npm,
+            json!({ "allowScripts": { "addon@1.0.0": true, source: true } }),
+            "package.json: allowScripts written with the approved builds from pnpm-workspace.yaml",
+            Some("addon esbuild"),
+        ),
+        (
+            yarn,
+            marks.clone(),
+            npm,
+            allows.clone(),
+            "allowScripts written with the approved and denied builds from dependenciesMeta",
+            Some("addon"),
+        ),
+        (
+            yarn,
+            marks.clone(),
+            eleven,
+            json!({ "allowBuilds": { "addon": true, "esbuild": false } }),
+            "allowBuilds written with the approved and denied builds from dependenciesMeta",
+            Some("addon"),
+        ),
+        (
+            yarn,
+            marks.clone(),
+            bun,
+            json!({ "trustedDependencies": ["addon"], "allowScripts": { "esbuild": false } }),
+            "package.json: allowScripts written with the denied builds from dependenciesMeta",
+            Some("addon"),
+        ),
+        (
+            yarn,
+            marks,
+            "nub",
+            allows,
+            "allowScripts written with the approved and denied builds from dependenciesMeta",
+            Some("addon"),
+        ),
+    ] {
+        let case = format!("{from} to {to}: {fields}");
+        // The projects of one share a store, where a package that was built stays built.
+        let mut packages = vec![
+            logs(
+                "esbuild@1.0.0",
+                "require('fs').appendFileSync(process.env.BUILDS, 'esbuild ')",
+            ),
+            logs(
+                "addon@1.0.0",
+                "require('fs').appendFileSync(process.env.BUILDS, 'addon ')",
+            ),
+        ];
+        packages.extend(managers.map(|spec| Package {
+            spec,
+            runs: true,
+            ..Default::default()
+        }));
+        let registry = Registry::start(&packages);
+        let project = registry.project();
+        let specs = ["esbuild@1.0.0", "addon@1.0.0"];
+        let mut package = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": from,
+            "dependencies": ranges(&specs),
+        });
+        let from_pnpm = from == ten || from == eleven;
+        match from_pnpm {
+            true => project.write("pnpm-workspace.yaml", &fields.to_string()),
+            false => {
+                let fields = fields.as_object().unwrap().clone();
+                package.as_object_mut().unwrap().extend(fields);
+            }
+        }
+        if from == yarn {
+            // Nub doesn't create the lockfile of Yarn 2.
+            project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+            let lockfile = registry.lockfile(LockfileKind::YarnBerry, &specs, &specs);
+            project.write("yarn.lock", &lockfile);
+            project.write("package.json", &package.to_string());
+        } else {
+            package["dependencies"]["tool"] = json!(archive("tool"));
+            project.write("package.json", &package.to_string());
+            project.nub(&["install", "--lockfile-only"]);
+        }
+        if to == yarn {
+            // No lockfile is converted to the format of Yarn 2.
+            let lockfile = if from == npm {
+                "package-lock.json"
+            } else {
+                "pnpm-lock.yaml"
+            };
+            std::fs::remove_file(project.dir.join(lockfile)).unwrap();
+        }
+
+        let said = project.nub(&["pm", "use", to]);
+        assert!(said.contains(line), "{case}: {said}");
+        assert!(
+            !line.is_empty() || !said.contains("builds from"),
+            "{case}: {said}"
+        );
+        let mut fields_now: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        if to == ten || to == eleven {
+            let yaml = serde_yaml::from_str(&project.read("pnpm-workspace.yaml")).unwrap();
+            let Value::Object(yaml) = yaml else {
+                panic!("{case}: {yaml}")
+            };
+            fields_now.as_object_mut().unwrap().extend(yaml);
+        }
+        let mut expected = if from_pnpm { json!({}) } else { fields };
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(added.as_object().unwrap().clone());
+        for field in [
+            "allowScripts",
+            "allowBuilds",
+            "onlyBuiltDependencies",
+            "trustedDependencies",
+            "dependenciesMeta",
+        ] {
+            assert_eq!(
+                fields_now.get(field),
+                expected.get(field),
+                "{case}, {field}: {said}"
+            );
+        }
+
+        if let Some(builds) = builds {
+            let (_, ran, _, stderr) = builds_of(&project, &["ci"], None);
+            assert_eq!(ran, builds, "{case}: {stderr}");
+        }
+    }
+
+    // Bun goes by the lists of all projects in a workspace.
+    let registry = Registry::start(&managers.map(|spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    }));
+    let project = registry.workspace(bun, &json!({}), &[("a", trusts)]);
+    project.nub(&["install", "--lockfile-only"]);
+    project.nub(&["pm", "use", npm]);
+    let package: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+    assert_eq!(package["allowScripts"], json!({ "addon": true }));
+}
+
 /// pnpm keeps a package that only an optional peer leads to by now. Bun keeps one as well,
 /// but not if another package depends on it, such as `helper` on `tool` here: its frozen
 /// install refuses a lockfile that has them.
@@ -10995,6 +11522,34 @@ fn a_default_trusted_build_the_yarn_1_fill_resolves_runs() {
             assert_eq!(builds, "esbuild esbuild ", "{stderr}");
         }
     }
+}
+
+/// Runs `nub`, and returns whether it succeeded, the names it logged to `$BUILDS`, those of
+/// the packages it says it left unbuilt, and its stderr.
+fn builds_of(
+    project: &Project,
+    args: &[&str],
+    variable: Option<(&str, &str)>,
+) -> (bool, String, String, String) {
+    let log = project.dir.join("builds.log");
+    let _ = std::fs::remove_file(&log);
+    let mut command = project.command(args);
+    let out = command.env("CI", "true").env("BUILDS", &log).envs(variable);
+    let out = out.output().unwrap();
+    let builds = std::fs::read_to_string(&log).unwrap_or_default();
+    let mut builds: Vec<&str> = builds.split_whitespace().collect();
+    builds.sort_unstable();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let said = one_line(&stderr);
+    let left_out = said
+        .split_once("gnored build scripts")
+        .unwrap_or_default()
+        .1;
+    let left_out = left_out.split("Run `").next().unwrap();
+    let mut names = vec!["addon", "esbuild"];
+    names.retain(|name| left_out.contains(&format!("{name}@1.0.0")));
+    let succeeded = out.status.success();
+    (succeeded, builds.join(" "), names.join(" "), stderr)
 }
 
 /// What the Yarn 1 fill vets is what the install reaches, as a fresh resolve
