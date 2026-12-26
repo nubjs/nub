@@ -37,6 +37,7 @@ pub const WARN_AUBE_DELTA_INVALIDATE_FAILED: &str = "WARN_AUBE_DELTA_INVALIDATE_
 pub const WARN_AUBE_GVS_INCOMPATIBLE: &str = "WARN_AUBE_GVS_INCOMPATIBLE";
 pub const WARN_AUBE_GVS_MODE_CHANGED: &str = "WARN_AUBE_GVS_MODE_CHANGED";
 pub const WARN_AUBE_GVS_CROSS_VOLUME: &str = "WARN_AUBE_GVS_CROSS_VOLUME";
+pub const WARN_AUBE_FOLDER_LINKS_UNSUPPORTED: &str = "WARN_AUBE_FOLDER_LINKS_UNSUPPORTED";
 #[rustfmt::skip] pub const WARN_AUBE_QUARANTINE_STRIP_FAILED: &str = "WARN_AUBE_QUARANTINE_STRIP_FAILED";
 pub const WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED: &str = "WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED";
 
@@ -354,6 +355,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_GVS_CROSS_VOLUME,
         category: category::INSTALL_LIFECYCLE,
         description: "The global virtual store (`globalVirtualStoreDir`, by default under `cacheDir`) and `storeDir` are on different volumes, so linking falls back to per-file copy.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_FOLDER_LINKS_UNSUPPORTED,
+        category: category::INSTALL_LIFECYCLE,
+        description: "Links between folders don't work on this drive, so packages are installed in a layout that needs none: flat, or in the project where only the shared store is out of reach.",
         exit_code: None,
     },
     CodeMeta {

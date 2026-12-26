@@ -90,6 +90,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[npm-config-user-agent]] — what the user-agent string carries, and the scaffolder gap it opens
 - [[nub-field-write-vs-detection]] — whether a version range in the manifest survives five package-manager detectors
 - [[package-json-byte-order-mark]] — what each package manager does with a manifest that starts with a byte order mark
+- [[folder-links]] — which disks and shares refuse a link to a folder, and what an install does there
 - [[windows-home-folder]] — which of `HOME`, `USERPROFILE` and the account's folder each package manager takes
 
 ## Environment files

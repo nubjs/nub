@@ -2074,6 +2074,12 @@ impl LockfileGraph {
         self.packages.get(dep_path)
     }
 
+    /// Whether `dep` is npm's link at the root to a project that the root doesn't depend on.
+    /// npm links every project there, and the row of such a one has no specifier.
+    pub fn links_undeclared_project(&self, dep: &DirectDep) -> bool {
+        dep.specifier.is_none() && !self.npm_tree.is_empty()
+    }
+
     /// Whether the graph has the package a lockfile keeps under `locked`, or one of the
     /// entries it was split into ([`locked_key`]).
     pub fn holds(&self, locked: &str) -> bool {

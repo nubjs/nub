@@ -9,6 +9,15 @@ pub enum Error {
     #[error("failed to link {0} -> {1}: {2}")]
     #[diagnostic(code(ERR_AUBE_LINK_FAILED))]
     Link(PathBuf, PathBuf, String),
+    #[error(
+        "`{name}` can only be installed as a link to {}, and links don't work in this folder",
+        target.display()
+    )]
+    #[diagnostic(
+        code(ERR_AUBE_FOLDER_LINKS_UNSUPPORTED),
+        help("Move the project to a local disk whose file system has links.")
+    )]
+    NoFolderLinks { name: String, target: PathBuf },
     #[error("failed to apply patch for {0}: {1}")]
     #[diagnostic(code(ERR_AUBE_PATCH_FAILED))]
     Patch(String, String),

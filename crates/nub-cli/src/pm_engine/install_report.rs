@@ -62,6 +62,10 @@ pub(super) enum Source {
     /// from their own config — nothing in it asked, and the trigger is a
     /// transitive fact about something they depend on.
     IncompatiblePackage(String),
+    /// See [`FolderLinks::InProject`].
+    NoLinksToStore,
+    /// See [`FolderLinks::Nowhere`].
+    NoFolderLinks,
 }
 
 /// Whether a raw setting string is the engine's idea of true.
@@ -147,6 +151,8 @@ impl fmt::Display for Source {
                 "global virtual store auto-disabled in {} projects",
                 toolchain_display_name(name)
             ),
+            Source::NoLinksToStore => f.write_str("links to the shared store don't work"),
+            Source::NoFolderLinks => f.write_str("links don't work in this folder"),
         }
     }
 }
@@ -206,6 +212,18 @@ pub(super) struct SourceIndex {
     /// always. Reading it once at `load`, where every other tier is also
     /// snapshotted, makes the layout decision a pure function of this struct.
     ci: bool,
+    folder_links: FolderLinks,
+}
+
+/// Where the folder links of the isolated layout work. If they don't, the engine makes
+/// another layout, unless somebody chose this one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderLinks {
+    Everywhere,
+    /// Not to the shared store, which leaves a store in the project.
+    InProject,
+    /// Which leaves the flat layout.
+    Nowhere,
 }
 
 impl SourceIndex {
@@ -264,7 +282,7 @@ impl SourceIndex {
             })
         });
         let context = aube_util::engine_context();
-        Self {
+        let mut index = Self {
             cli: cli.to_vec(),
             env: aube_settings::values::capture_env(),
             workspace_yaml,
@@ -280,7 +298,51 @@ impl SourceIndex {
                 context.read_bun_config,
             ),
             ci: aube_util::env::is_ci(),
+            folder_links: FolderLinks::Everywhere,
             project_config: context.project_config_settings.clone(),
+        };
+        index.folder_links = index.find_folder_links(cwd);
+        index
+    }
+
+    /// Asks the drive only when the answer can matter: the layout is one of links, and
+    /// the last install left no package that is there by one.
+    fn find_folder_links(&self, cwd: &Path) -> FolderLinks {
+        let chosen = |setting| {
+            self.resolve(setting)
+                .filter(|(_, source)| *source != Some(Source::Default))
+        };
+        let (layout, _) = layout_row(self);
+        let shared = layout == "global-virtual-store";
+        if layout == "hoisted" || shared && chosen("enableGlobalVirtualStore").is_some() {
+            return FolderLinks::Everywhere;
+        }
+        let modules = cwd.join("node_modules");
+        let virtual_store = self
+            .resolve("virtualStoreDir")
+            .map_or_else(|| modules.clone(), |(dir, _)| cwd.join(dir));
+        let linked = std::fs::read_dir(virtual_store).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let is_package =
+                    !name.as_encoded_bytes().starts_with(b".") && name != "node_modules";
+                let by_link = || entry.file_type().is_ok_and(|it| it.is_symlink());
+                is_package && (!shared || by_link())
+            })
+        });
+        let work = |to: &Path| aube_linker::sys::probe_dir_links(&modules, to).unwrap_or(false);
+        if linked || shared && work(&aube::commands::global_virtual_store_dir(cwd)) {
+            FolderLinks::Everywhere
+        } else if work(&modules) {
+            if shared {
+                FolderLinks::InProject
+            } else {
+                FolderLinks::Everywhere
+            }
+        } else if chosen("nodeLinker").is_some() {
+            FolderLinks::Everywhere
+        } else {
+            FolderLinks::Nowhere
         }
     }
 
@@ -632,6 +694,9 @@ fn layout_row(index: &SourceIndex) -> (String, Option<Source>) {
     if linker != "isolated" {
         return (linker, linker_source);
     }
+    if index.folder_links == FolderLinks::Nowhere {
+        return ("hoisted".to_string(), Some(Source::NoFolderLinks));
+    }
     // Then the four routes to a project-local store, in the order the engine
     // settles them; the first that fires owns both the word and the note.
     if let Some((shared, source)) = index.resolve("enableGlobalVirtualStore") {
@@ -649,6 +714,9 @@ fn layout_row(index: &SourceIndex) -> (String, Option<Source>) {
     }
     match gvs_incompatible_package(index) {
         Some(name) => isolated(Some(Source::IncompatiblePackage(name))),
+        None if index.folder_links == FolderLinks::InProject => {
+            isolated(Some(Source::NoLinksToStore))
+        }
         None => ("global-virtual-store".to_string(), None),
     }
 }
@@ -975,6 +1043,7 @@ mod tests {
             declared_packages: Vec::new(),
             branded_layout_ignored: false,
             ci: false,
+            folder_links: FolderLinks::Everywhere,
         }
     }
 
@@ -1173,6 +1242,29 @@ mod tests {
             layout_row(&in_ci),
             ("isolated".to_string(), Some(Source::Ci))
         );
+
+        for (folder_links, ci, layout, why) in [
+            (
+                FolderLinks::Nowhere,
+                false,
+                "hoisted",
+                Source::NoFolderLinks,
+            ),
+            (FolderLinks::Nowhere, true, "hoisted", Source::NoFolderLinks),
+            (
+                FolderLinks::InProject,
+                false,
+                "isolated",
+                Source::NoLinksToStore,
+            ),
+        ] {
+            let on_drive = SourceIndex {
+                folder_links,
+                ci,
+                ..empty_index()
+            };
+            assert_eq!(layout_row(&on_drive), (layout.to_string(), Some(why)));
+        }
     }
 
     /// The tiers this module reads are raw text, and the engine's `parse_bool`

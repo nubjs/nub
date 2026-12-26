@@ -53,6 +53,8 @@
 //! `cmd-shim`, and it avoids the need for Developer Mode or admin
 //! rights entirely.
 
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -120,6 +122,129 @@ fn rename_over(staged: &Path, path: &Path) -> io::Result<()> {
         return placed;
     }
     rename_with_retry(staged, path)
+}
+
+/// Whether an install into the folder `from` can use folder links there, and to a
+/// store at `to`. Neither has to be there yet.
+///
+/// Many drives have no links: exFAT, FAT32, most shares, and the shared folders of
+/// a virtual machine. On a Windows share a junction can be made and still lead
+/// nowhere, since the server looks for its target on its own disks. So this makes
+/// some and looks through them.
+pub fn dir_links_work(from: &Path, to: &Path) -> bool {
+    let works = probe_dir_links(from, to);
+    #[cfg(windows)]
+    let works = works.or_else(|error| {
+        // A virus scanner can get in the way once.
+        if is_retriable_link_error(&error) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            return probe_dir_links(from, to);
+        }
+        Err(error)
+    });
+    works.unwrap_or(false)
+}
+
+/// One try of [`dir_links_work`]. True too where a folder can't be made, so that
+/// whoever writes there next reports that.
+pub fn probe_dir_links(from: &Path, to: &Path) -> io::Result<bool> {
+    let probe = |dir: &Path| {
+        let name = format!(".{}-links-", aube_util::prog());
+        let there = dir.ancestors().find(|it| it.is_dir()).unwrap_or(dir);
+        tempfile::Builder::new().prefix(&name).tempdir_in(there)
+    };
+    let (Ok(store), Ok(project)) = (probe(to), probe(from)) else {
+        return Ok(true);
+    };
+    let target = store.path().join("target");
+    if std::fs::create_dir_all(target.join("inside")).is_err() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    use junction::create as make;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as make;
+    // The way to a package, from its end: in the store, to there, and in the project.
+    let links = [
+        store.path().join("link"),
+        project.path().join("entry"),
+        project.path().join("link"),
+    ];
+    let made = (links.iter()).try_fold(&target, |target, link| make(target, link).map(|()| link));
+    let works = made.map(|link| link.join("inside").is_dir());
+    for link in &links {
+        let _ = aube_util::fs::remove_link(link);
+    }
+    works
+}
+
+/// What `graph` depends on that only a link can bring in, by name: a `link:` folder, with
+/// its path, and another project, which may have no package here.
+pub(crate) fn needed_links(graph: &LockfileGraph) -> impl Iterator<Item = (&str, Option<&Path>)> {
+    let folder = move |dep_path: &str| match graph.packages.get(dep_path) {
+        None => Some(None),
+        Some(pkg) => match &pkg.local_source {
+            Some(LocalSource::Link(folder)) => Some(Some(folder.as_path())),
+            _ => None,
+        },
+    };
+    let rows = graph.importers.values().flatten();
+    let of_projects = rows
+        .filter(move |dep| !graph.links_undeclared_project(dep))
+        .filter_map(move |dep| Some((dep.name.as_str(), folder(&dep.dep_path)?)));
+
+    let is_link = |pkg: &&LockedPackage| matches!(pkg.local_source, Some(LocalSource::Link(_)));
+    let links = graph.packages.values().filter(is_link);
+    let links: BTreeSet<&str> = links.map(|pkg| pkg.name.as_str()).collect();
+    let packages = graph.packages.values().filter(move |pkg| !is_link(pkg));
+    let edges = packages.flat_map(|pkg| &pkg.dependencies);
+    let of_packages = edges
+        .filter(move |(name, _)| links.contains(name.as_str()))
+        .filter_map(move |(name, tail)| {
+            Some((name.as_str(), folder(&graph.edge_target(name, tail)?)?))
+        });
+    of_projects.chain(of_packages)
+}
+
+/// Refuse early what the flat layout of `graph` needs a link for, in a folder where links
+/// don't work. [`link_folder`] has the last word.
+pub fn check_folder_links(
+    root_dir: &Path,
+    graph: &LockfileGraph,
+    workspace_dirs: &BTreeMap<String, PathBuf>,
+) -> Result<(), crate::Error> {
+    let mut targets = needed_links(graph).filter_map(|(name, folder)| {
+        let target = match folder {
+            Some(folder) => root_dir.join(folder),
+            None => workspace_dirs.get(name)?.clone(),
+        };
+        Some((name, target))
+    });
+    match targets.find(|(_, target)| target.is_dir()) {
+        Some((name, target)) if !dir_links_work(root_dir, root_dir) => {
+            let name = name.to_string();
+            Err(crate::Error::NoFolderLinks { name, target })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Link `link` to `target`, a folder that nothing but a link can bring in.
+pub(crate) fn link_folder(name: &str, target: &Path, link: &Path) -> Result<(), crate::Error> {
+    let parent = link.parent().unwrap_or(link);
+    let relative = pathdiff::diff_paths(target, parent).unwrap_or_else(|| target.to_path_buf());
+    let made = create_dir_link(&relative, link);
+    if made.is_ok() && (link.exists() || !target.exists()) {
+        return Ok(());
+    }
+    if !dir_links_work(parent, parent) {
+        let _ = aube_util::fs::remove_link(link);
+        return Err(crate::Error::NoFolderLinks {
+            name: name.to_string(),
+            target: target.to_path_buf(),
+        });
+    }
+    made.map_err(|error| crate::Error::Io(link.to_path_buf(), error))
 }
 
 fn create_dir_link_once(target: &Path, link: &Path) -> io::Result<()> {
@@ -268,9 +393,17 @@ pub fn create_bin_shim(
             }
         } else {
             let link_target = symlink_bin_target(link_parent, target);
-            create_or_replace(&link_path, |path| {
+            let linked = create_or_replace(&link_path, |path| {
                 std::os::unix::fs::symlink(&link_target, path)
-            })?;
+            });
+            if linked.is_err() {
+                // A drive without links holds a script.
+                let script = BinShimOptions {
+                    prefer_symlinked_executables: Some(false),
+                    ..opts
+                };
+                return create_bin_shim(bin_dir, name, target, script);
+            }
             use std::os::unix::fs::PermissionsExt;
             if target.exists() {
                 let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));

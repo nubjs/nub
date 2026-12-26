@@ -722,11 +722,7 @@ impl Linker {
                         mkdirp(parent)?;
                     }
                     try_remove_entry(&link_path);
-                    let link_parent = link_path.parent().unwrap_or(&nm);
-                    let target =
-                        pathdiff::diff_paths(ws_dir, link_parent).unwrap_or(ws_dir.clone());
-                    sys::create_dir_link(&target, &link_path)
-                        .map_err(|e| Error::Io(link_path.clone(), e))?;
+                    sys::link_folder(&dep.name, ws_dir, &link_path)?;
                     stats.top_level_linked += 1;
                 }
             }

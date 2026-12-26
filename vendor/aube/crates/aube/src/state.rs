@@ -2848,7 +2848,7 @@ impl InstallLayoutState {
             };
             let entries = deps
                 .iter()
-                .map(|dep| {
+                .filter_map(|dep| {
                     let importer_entry = importer_dir.join(layout.modules_dir_name).join(&dep.name);
                     // A workspace-wide hoist may satisfy this direct edge from
                     // an ancestor node_modules. Record the first placement Node
@@ -2866,7 +2866,12 @@ impl InstallLayoutState {
                             })
                         })
                         .unwrap_or(importer_entry);
-                    relative_path_or_original(&entry, project_dir)
+                    // The linker leaves this one out where links don't work.
+                    let optional = layout.graph.links_undeclared_project(dep);
+                    if optional && entry.symlink_metadata().is_err() {
+                        return None;
+                    }
+                    Some(relative_path_or_original(&entry, project_dir))
                 })
                 .collect();
             direct_entries.insert(importer.clone(), entries);

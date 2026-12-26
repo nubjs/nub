@@ -215,7 +215,17 @@ fn compatibility_metadata_is_current(
     let aube_dir = super::super::resolve_virtual_store_dir_for_cwd(cwd);
     let mut legacy_vite_patches_current = true;
     let expected = match layout.linker {
-        state::InstallLayoutMode::Hoisted => Some(aube_dir),
+        state::InstallLayoutMode::Hoisted => {
+            if super::super::with_settings_ctx_and_cli(
+                cwd,
+                &opts.cli_flags,
+                super::gvs::chose_isolated,
+            ) {
+                tracing::debug!("install warm path skipped: the tree is flat, not isolated");
+                return false;
+            }
+            Some(aube_dir)
+        }
         state::InstallLayoutMode::Isolated => {
             let files = super::super::FileSources::load(cwd);
             let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
