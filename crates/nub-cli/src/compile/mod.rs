@@ -225,6 +225,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     } else {
         version_management::resolve_pin_for_platform(&pin, os, arch, musl, &cache_root)?
     };
+    let requirement = target_requirement(&gate_version, &target);
     opts.bundle.target_node = Some((
         gate_version.0.major,
         gate_version.0.minor,
@@ -785,6 +786,13 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // still be repainting over the rows it is supposed to hand off to.
     drop(live);
 
+    if let Some((headline, body)) = requirement {
+        warn(
+            &headline,
+            &body.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
     let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let facts = BuildFacts {
         size,
@@ -823,6 +831,37 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     };
     report_resolved_build(&out_path, &facts, &runtime_summary, &target);
     Ok(0)
+}
+
+/// What the machine that runs the artifact must have installed before its Node starts.
+///
+/// Said here because it can't always be said there: a single executable IS that Node, so
+/// the system's loader ends it before anything of ours runs. `version` is the floor
+/// under `--smol`, where a range that reaches an older line leaves the launcher a Node
+/// that starts.
+fn target_requirement(
+    version: &NodeVersion,
+    target: &TargetPlatform,
+) -> Option<(String, Vec<String>)> {
+    if target.os != TargetOs::Linux || target.musl {
+        return None;
+    }
+    let needed = nub_core::node::startup::requirement(version)?;
+    let mut body = vec!["Install it on the machine that runs this executable:".to_string()];
+    for (distributions, command) in needed.commands {
+        body.push(format!("{distributions}: {command}"));
+    }
+    body.push(format!(
+        "Or compile with --target {}, which doesn't need it.",
+        needed.other_line
+    ));
+    Some((
+        format!(
+            "Node {} needs {}, which most Linux images don't have",
+            version.0.major, needed.library
+        ),
+        body,
+    ))
 }
 
 /// The runtime row, split where its two tiers are.
@@ -4021,6 +4060,29 @@ mod tests {
         reject_missing_output_parent(Path::new("app")).expect("a bare filename is accepted");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_glibc_linux_target_is_told_what_its_node_needs() {
+        let told = |major, triple: &str| {
+            target_requirement(
+                &NodeVersion::new(major, 0, 0),
+                &TargetPlatform::parse(triple).unwrap(),
+            )
+        };
+        for triple in ["linux-x64", "linux-arm64"] {
+            let (headline, body) = told(26, triple).unwrap();
+            assert!(
+                headline.starts_with("Node 26 needs libatomic.so.1"),
+                "{headline}"
+            );
+            assert!(body.iter().any(|line| line.contains("libatomic1")));
+            assert!(body.last().unwrap().contains("--target 24"));
+            assert!(told(24, triple).is_none());
+        }
+        for triple in ["linux-x64-musl", "darwin-arm64", "win32-x64"] {
+            assert!(told(26, triple).is_none(), "{triple}");
+        }
     }
 
     /// `--icon` is checked before anything expensive runs, and by CONTENT rather
