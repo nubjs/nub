@@ -152,6 +152,16 @@ where
     de.deserialize_any(V)
 }
 
+/// A packument's `time`. An empty string dates nothing, as in pnpm.
+fn publish_times<'de, D>(de: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut times = non_string_tolerant_map(de)?;
+    times.retain(|_, time| !time.is_empty());
+    Ok(times)
+}
+
 pub mod client;
 pub mod config;
 pub mod jsr;
@@ -177,9 +187,9 @@ pub use package::RegistryPackage;
 /// the required one, and pnpm marks any name `optionalDependencies` lists as
 /// optional. Publishers that list their platform bindings in both maps
 /// (`typescript@7.1.1-rc` lists all 21 in both) would otherwise turn a binding
-/// the registry lacks into a fatal required edge. Every path that derives a
-/// package's edges runs this, after anything that can add an entry
-/// (`packageExtensions`, a `readPackage` hook).
+/// the registry lacks into a fatal required edge. Every reader of a published
+/// manifest runs this. `aube_resolver`'s manifest rewrites do the same for what an
+/// extension or a `readPackage` hook adds.
 pub fn drop_optional_overlap(
     dependencies: &mut BTreeMap<String, String>,
     optional_dependencies: &BTreeMap<String, String>,
@@ -194,7 +204,7 @@ pub fn drop_optional_overlap(
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Packument {
     pub name: String,
-    #[serde(default, deserialize_with = "tolerant_string")]
+    #[serde(default, deserialize_with = "non_empty_string")]
     pub modified: Option<String>,
     #[serde(default)]
     pub versions: BTreeMap<String, VersionMetadata>,
@@ -212,7 +222,7 @@ pub struct Packument {
     /// resolver round-trips it into the lockfile's top-level `time:`
     /// block — matching pnpm's `publishedAt` wiring — and, in
     /// time-based mode, uses it to derive the publish-date cutoff.
-    #[serde(default, deserialize_with = "non_string_tolerant_map")]
+    #[serde(default, deserialize_with = "publish_times")]
     pub time: BTreeMap<String, String>,
 }
 
@@ -230,8 +240,7 @@ pub fn dates_all_versions<'a>(
     time: &BTreeMap<String, String>,
     versions: impl IntoIterator<Item = &'a String>,
 ) -> bool {
-    let has_time = |version| time.get(version).is_some_and(|time| !time.is_empty());
-    dates_versions(time) && versions.into_iter().all(has_time)
+    dates_versions(time) && versions.into_iter().all(|it| time.contains_key(it))
 }
 
 /// The subset of a full packument needed to enforce publish-time and
@@ -242,7 +251,7 @@ pub fn dates_all_versions<'a>(
 /// its compact on-disk cache (`trust-history-v2/`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PackumentTrustHistory {
-    #[serde(default, deserialize_with = "non_string_tolerant_map")]
+    #[serde(default, deserialize_with = "publish_times")]
     pub time: BTreeMap<String, String>,
     #[serde(default)]
     pub versions: BTreeMap<String, VersionTrustMetadata>,
@@ -304,7 +313,7 @@ impl<'de> Visitor<'de> for ExactVersionPackumentVisitor<'_> {
                     history = decoded.1;
                 }
                 "time" => {
-                    time = access.next_value::<TolerantStringMap>()?.0;
+                    time = access.next_value::<TolerantPublishTimes>()?.0;
                 }
                 _ => {
                     access.next_value::<IgnoredAny>()?;
@@ -381,15 +390,11 @@ impl<'de> Visitor<'de> for ExactVersionMapVisitor<'_> {
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct TolerantStringMap(
-    #[serde(deserialize_with = "non_string_tolerant_map")] BTreeMap<String, String>,
-);
+struct TolerantPublishTimes(#[serde(deserialize_with = "publish_times")] BTreeMap<String, String>);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionTrustMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approver: Option<serde_json::Value>,
     #[serde(
         default,
         rename = "_npmUser",
@@ -495,17 +500,15 @@ pub struct VersionMetadata {
     /// registry's `hasInstallScript` there.
     #[serde(skip)]
     pub has_prepare_script: bool,
+    /// `version` stands in for one that a non-registry package's manifest doesn't have.
+    #[serde(skip)]
+    pub version_missing: bool,
     /// Deprecation message from the registry, if this version is deprecated.
-    #[serde(default, deserialize_with = "deprecated_string")]
+    #[serde(default, deserialize_with = "non_empty_string")]
     pub deprecated: Option<String>,
-    /// npm staged-publish approval metadata. When present, the
-    /// resolver treats it as the strongest trust evidence because the
-    /// publish went through a registry-side approval flow.
-    #[serde(default)]
-    pub approver: Option<serde_json::Value>,
     /// `_npmUser` block from the packument, when present. The
-    /// trust-policy check reads `_npmUser.trustedPublisher` as the
-    /// strongest trust-evidence signal (npm's "trusted publishers"
+    /// trust-policy check reads who approved a staged publish there, and
+    /// `_npmUser.trustedPublisher` (npm's "trusted publishers"
     /// feature, OIDC-backed). Some old packuments emit `_npmUser` as
     /// a `"name <email>"` string rather than an object — that shape
     /// degrades to `None` instead of failing the whole packument.
@@ -592,12 +595,26 @@ struct VersionMetadataRaw {
         deserialize_with = "declares_install_script"
     )]
     declares_install_script: bool,
-    #[serde(default, deserialize_with = "deprecated_string")]
+    #[serde(default, deserialize_with = "non_empty_string")]
     deprecated: Option<String>,
-    #[serde(default)]
-    approver: Option<serde_json::Value>,
     #[serde(default, rename = "_npmUser", deserialize_with = "npm_user_tolerant")]
     npm_user: Option<NpmUser>,
+}
+
+/// A manifest as a `readPackage` hook returns it. A name that the hook left in both
+/// dependency sections is still in both, where [`VersionMetadata`] drops one of them.
+#[derive(Debug, Deserialize)]
+#[serde(from = "VersionMetadataRaw")]
+pub struct HookedManifest(pub VersionMetadata);
+
+impl From<VersionMetadataRaw> for HookedManifest {
+    fn from(raw: VersionMetadataRaw) -> Self {
+        let dependencies = raw.dependencies.clone();
+        Self(VersionMetadata {
+            dependencies,
+            ..raw.into()
+        })
+    }
 }
 
 impl From<VersionMetadataRaw> for VersionMetadata {
@@ -629,14 +646,22 @@ impl From<VersionMetadataRaw> for VersionMetadata {
             bin_dir: raw.bin_dir,
             has_install_script: raw.has_install_script || raw.declares_install_script,
             has_prepare_script: false,
+            version_missing: false,
             deprecated: raw.deprecated,
-            approver: raw.approver,
             npm_user: raw.npm_user,
         }
     }
 }
 
 impl VersionMetadata {
+    /// Take what a lockfile records and npm's abbreviated packument leaves out from `own`,
+    /// the document that the registry has of this version alone.
+    pub(crate) fn complete(&mut self, own: Self) {
+        self.libc = own.libc;
+        self.license = own.license;
+        self.npm_only = own.npm_only;
+    }
+
     /// The `bundledDependencies` names, in the order the manifest declares
     /// them, which npm's and pnpm's lockfiles copy.
     pub fn bundled_names(&self) -> Vec<String> {
@@ -719,6 +744,7 @@ impl VersionMetadata {
                 .map(str::to_string),
             has_install_script,
             has_prepare_script,
+            version_missing: manifest.version.is_none(),
             deprecated: extra("deprecated")
                 .and_then(Value::as_str)
                 .filter(|message| !message.is_empty())
@@ -732,7 +758,6 @@ impl VersionMetadata {
             engines: manifest.engines,
             // What only a registry serves.
             dist: None,
-            approver: None,
             npm_user: None,
         }
     }
@@ -967,20 +992,9 @@ where
     Ok(b)
 }
 
-/// A string when the registry sends one, `None` for every other shape.
-/// Backs the packument's top-level `modified`, whose only reader is the
-/// publish-age fallback in `aube-resolver`'s `semver_util` — and that
-/// reader treats `None` as "no publish time known", the conservative
-/// side of the age gate.
-fn tolerant_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let MaybeString(maybe) = MaybeString::deserialize(de)?;
-    Ok(maybe)
-}
-
-fn deprecated_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
+/// A string when the registry sends one, `None` for an empty one and every other
+/// shape. A `modified` of `None` proves no version's age.
+fn non_empty_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1232,6 +1246,11 @@ pub enum Error {
     #[error("offline: {0} is not available in the local cache")]
     #[diagnostic(code(ERR_AUBE_OFFLINE))]
     Offline(String),
+    /// Not asked for, since the registry kept asking for fewer requests. See
+    /// [`RegistryClient::fetch_single_version_metadata`].
+    #[error("the registry asks for fewer requests, so {0} was not asked for")]
+    #[diagnostic(code(ERR_AUBE_REGISTRY_ERROR))]
+    Busy(String),
     /// The caller passed a package name that does not match the npm
     /// name grammar. Returned eagerly (before any I/O) so a hostile
     /// packument or manifest cannot use the cache-path builder as an
@@ -1239,6 +1258,17 @@ pub enum Error {
     #[error("invalid package name: {0:?}")]
     #[diagnostic(code(ERR_AUBE_INVALID_PACKAGE_NAME))]
     InvalidName(String),
+}
+
+impl Error {
+    /// Whether the registry works and only lacks this package, or refuses it.
+    pub fn is_about_one_package(&self) -> bool {
+        match self {
+            Self::NotFound(_) | Self::Forbidden { .. } => true,
+            Self::Http(error) => error.status() == Some(reqwest::StatusCode::FORBIDDEN),
+            _ => false,
+        }
+    }
 }
 
 /// Render a [`reqwest::Error`] for display with any embedded registry
@@ -1261,6 +1291,11 @@ fn render_locator(locator: &str) -> String {
     } else {
         format!(" — {locator}")
     }
+}
+
+/// Whether a registry that answers so has too much to do right now.
+fn is_backpressure(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
 }
 
 fn redact_http_error(e: &reqwest::Error) -> String {
@@ -1319,6 +1354,25 @@ impl Error {
         }
     }
 
+    /// True when the registry answered that it doesn't have what it was asked for.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Error::NotFound(_) | Error::VersionNotFound(..) => true,
+            Error::Http(e) => e.status().is_some_and(|status| status == 404),
+            _ => false,
+        }
+    }
+
+    /// True when a registry that was asked for the document of one version may have none, so
+    /// that its packument, which can be thousands of times larger, is worth asking for.
+    /// Registries say so in many ways, a 400, a 404 and a 405 among them. One that didn't
+    /// answer, or that has too much to do, didn't say so.
+    pub fn may_lack_version_documents(&self) -> bool {
+        !matches!(self, Error::Offline(_) | Error::Busy(_))
+            && !self.is_unreachable()
+            && !self.is_throttle()
+    }
+
     /// True when the error represents an upstream backpressure
     /// signal worth feeding into [`aube_util::adaptive::AdaptiveLimit::record_throttle`].
     /// HTTP 429 / 502 / 503 / 504 and request timeouts qualify.
@@ -1332,10 +1386,7 @@ impl Error {
                 if e.is_timeout() {
                     return true;
                 }
-                matches!(
-                    e.status().map(|s| s.as_u16()),
-                    Some(429) | Some(502) | Some(503) | Some(504)
-                )
+                e.status().is_some_and(is_backpressure)
             }
             Error::RegistryWrite { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
             _ => false,
@@ -1436,7 +1487,7 @@ mod tests {
                     "name":"platform-package",
                     "version":"1.0.0",
                     "dependencies":{"discarded":"1"},
-                    "approver":{"name":"release-manager"}
+                    "_npmUser":{"approver":{"name":"release-manager"}}
                 },
                 "2.0.0":{
                     "name":"platform-package",
@@ -1570,12 +1621,13 @@ mod tests {
             r#"{
                 "name":"x",
                 "version":"1.0.0",
-                "approver":{"name":"release-manager"}
+                "_npmUser":{"name":"ci","approver":{"name":"release-manager"}}
             }"#,
         );
         assert_eq!(
-            v.approver
+            v.npm_user
                 .as_ref()
+                .and_then(|user| user.approver.as_ref())
                 .and_then(|a| a.get("name"))
                 .and_then(serde_json::Value::as_str),
             Some("release-manager")
@@ -1637,8 +1689,8 @@ mod tests {
             bin_dir: None,
             has_install_script: false,
             has_prepare_script: false,
+            version_missing: false,
             deprecated: None,
-            approver: None,
             npm_user: None,
         };
         let json = serde_json::to_string(&v).unwrap();
@@ -1865,6 +1917,14 @@ mod tests {
         );
         assert_eq!(p.time.len(), 1);
         assert!(p.time.contains_key("1.0.0"));
+    }
+
+    /// It sorts before every other time, so it would pass each age limit.
+    #[test]
+    fn an_empty_publish_time_counts_as_none() {
+        let json = r#"{"name": "pkg", "modified": "", "time": {"1.0.0": "", "modified": ""}}"#;
+        let packument = parse_packument(json);
+        assert_eq!((packument.modified, packument.time.len()), (None, 0));
     }
 
     #[test]

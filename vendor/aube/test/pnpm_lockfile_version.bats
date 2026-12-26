@@ -53,9 +53,9 @@ assert_output_unwrapped() {
 
 	run aube install
 	assert_failure
-	assert_output --partial "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION"
+	assert_output --partial "ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT"
 	assert_output_unwrapped "lockfileVersion 6.0"
-	assert_output_unwrapped "npx pnpm@latest install"
+	assert_output_unwrapped "Re-lock under pnpm 9+"
 	# The failure must be total: nothing linked, no install state left
 	# behind that a later run would treat as fresh.
 	run test -e node_modules/is-odd
@@ -90,7 +90,7 @@ assert_output_unwrapped() {
 
 	run aube install
 	assert_failure
-	assert_output --partial "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION"
+	assert_output --partial "ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT"
 	assert_output_unwrapped "lockfileVersion 5.4"
 }
 
@@ -149,7 +149,7 @@ assert_output_unwrapped() {
 
 	run aube install
 	assert_failure
-	assert_output --partial "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION"
+	assert_output --partial "ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT"
 	assert_output_unwrapped "pre-v9 pnpm layout"
 	run test -e node_modules/is-odd
 	assert_failure
@@ -180,7 +180,7 @@ assert_output_unwrapped() {
 
 	run aube install
 	assert_failure
-	assert_output --partial "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION"
+	assert_output --partial "ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT"
 	assert_output_unwrapped "root-level \`dependencies:\` block"
 	run test -e node_modules/linked
 	assert_failure
@@ -210,7 +210,7 @@ assert_output_unwrapped() {
 
 	run aube install
 	assert_failure
-	assert_output --partial "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION"
+	assert_output --partial "ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT"
 }
 
 # Deleting the unreadable lockfile is the documented escape hatch — it

@@ -44,8 +44,11 @@ function scan(file: string, source: string): Found[] {
 /** The same for the JavaScript that ships, where a `shell` option and `exec` are a line for `cmd` too. */
 function scanScript(file: string, source: string): Found[] {
   const code = source.replace(/^[ \t]*\/\/.*$/gm, "");
+  // `.exec(` is a regular expression's too, so it counts on what the file calls the module.
+  const names = [...code.matchAll(/(?:import\s+(?:\*\s*as\s+)?|\b(?:const|let|var)\s+)(\w+)\s*(?:from|=)[^;\n]*["'](?:node:)?child_process["']/g)].map((m) => `\\b${m[1]}`);
+  const exec = new RegExp(`(?:${[...names, `child_process["']\\)`].join("|")})\\.exec\\(`, "g");
   // A line that is one string has nothing in it from outside.
-  return [...code.matchAll(/\bwindowsVerbatimArguments\b|\bshell:(?!\s*false)|(?<![.\w])exec\(|\bexecSync\((?!\s*(?:"[^"]*"|'[^']*')\s*[,)])|["'`](?:[^"'`\n]*\s)?\/[ck](?=[\s"'`])/gi)].map((m) => {
+  return [...code.matchAll(exec), ...code.matchAll(/\bwindowsVerbatimArguments\b|\bshell:(?!\s*false)|(?<![.\w])exec\(|\bexecSync\((?!\s*(?:"[^"]*"|'[^']*')\s*[,)])|["'`](?:[^"'`\n]*\s)?\/[ck](?=[\s"'`])/gi)].map((m) => {
     const owner = [...code.slice(0, m.index).matchAll(/^(?:export )?(?:async )?function (\w+)|^(?:export )?const (\w+) = (?:async )?\(/gm)].at(-1);
     return { key: `${file}: ${owner?.[1] ?? owner?.[2] ?? ""}`, at: `${file}:${line(code, m.index)}: ${m[0]}` };
   });
@@ -72,10 +75,11 @@ void test("the scan sees the ways to start cmd (instrument check)", () => {
   assert.equal(scan("x.rs", `#[cfg(test)]\nmod tests { fn f() { Command::new("cmd"); } }`).length, 0);
   assert.equal(scan("x.rs", `fn outer() { fn inner() { Command::new("cmd"); } }`)[0]!.key, "x.rs: inner");
 
-  for (const body of [`spawn(shell, ["/d", "/s", "/c", line]);`, `spawn(line, { shell: true });`, "execSync(`npm view ${name}`);", `exec(line);`]) {
+  for (const body of [`spawn(shell, ["/d", "/s", "/c", line]);`, `spawn(line, { shell: true });`, "execSync(`npm view ${name}`);", `exec(line);`,
+    `import * as cp from "node:child_process";\ncp.exec(line);`, `const childProcess = require("child_process");\nchildProcess.exec(line);`, `require("node:child_process").exec(line);`]) {
     assert.equal(scanScript("x.mjs", body).length, 1, body);
   }
-  for (const body of [`execSync("ldd --version 2>&1", {});`, `const m = PATTERN.exec(text);`, `spawn(node, args, { shell: false });`]) {
+  for (const body of [`execSync("ldd --version 2>&1", {});`, `const m = PATTERN.exec(text);`, `import { spawn } from "node:child_process";\nPATTERN.exec(text);`, `spawn(node, args, { shell: false });`]) {
     assert.equal(scanScript("x.mjs", body).length, 0, body);
   }
 

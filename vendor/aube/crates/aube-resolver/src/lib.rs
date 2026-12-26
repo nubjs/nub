@@ -1,3 +1,5 @@
+mod allowed_sources;
+mod asked;
 mod builder;
 mod catalog;
 mod conversion;
@@ -7,6 +9,7 @@ mod git_workspace;
 mod local_drift;
 mod local_source;
 mod locked_commits;
+mod locked_subdeps;
 mod locked_versions;
 mod named_registry;
 mod npm_links;
@@ -17,43 +20,55 @@ mod npm_links;
 pub mod locked_index;
 #[cfg(not(feature = "bench"))]
 pub(crate) mod locked_index;
+mod manifest_rewrite;
 pub use aube_util::overrides as override_rule;
 mod package_ext;
 mod peer_context;
 pub mod platform;
-mod primer;
+mod popular_names;
+mod recorded_extensions;
 mod resolve;
 mod semver_util;
 mod trust;
 mod types;
+mod unfetched;
 mod workspace_spec;
 
+pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse_new_source};
+pub use asked::{AtNpmCi, MissingOptional, Unasked, missing_optionals, unasked_dependency};
+pub use conversion::read_locked_source;
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
-    AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
-    WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
+    AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails,
+    RootPathPeerDetails, UndatedDetails, WorkspacePkgNotFoundDetails,
+    WorkspaceVersionMismatchDetails,
 };
 pub use git_workspace::{GitWorkspaceDetails, refuse_locked_git_workspace_names};
-pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
-pub use local_source::{
-    LocalManifest, fetch_bun_archive, fetch_tarball_package_json, is_non_registry_specifier,
-    read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+pub use local_drift::{
+    LocalArchives, LocalDependencyContext, LocalManifests, local_dependency_drift,
 };
-pub use locked_versions::{LockedCheck, LockedFindings, LockedVersion};
-pub use named_registry::misplaced_packages;
+pub use local_source::{
+    LocalManifest, fetch_bun_archive, fetch_git_package_name, fetch_tarball_package_json,
+    is_non_registry_specifier, read_local_manifest, read_tarball_package_json,
+    resolve_exec_script_path,
+};
+pub use locked_subdeps::refuse_locked_exotic_subdeps;
+pub use locked_versions::{
+    LISTED, LockedCheck, LockedFindings, LockedVersion, listed, warn_undated,
+};
+pub use manifest_rewrite::{rewrite_dependency, rewrite_projects};
+pub use named_registry::{archived_version, misplaced_packages};
 pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
 pub use package_ext::{is_deprecation_allowed, unapplied_extension};
 pub use peer_context::{
     AutoInstalledPeers, DatabasePeers, PeerContextOptions, UnmetPeer, apply_peer_contexts,
-    detect_unmet_peers, hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
-    remove_auto_installed_peers, resolve_lockfile_peers,
+    detect_unmet_peers, hoist_auto_installed_peers, lends_own_paths, peer_pass_for_import,
+    remove_auto_installed_peers, repair_lockfile_peers, resolve_lockfile_peers,
 };
 pub use platform::{OptionalFilter, SupportedArchitectures, is_supported};
-pub use primer::{
-    PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
-    prune_cache as prune_primer_cache,
-};
-pub use resolve::apply_read_package_to_importers;
+pub use popular_names::popular_package_names;
+pub use recorded_extensions::RecordedExtensions;
+pub use resolve::set_manifest_fields;
 pub use semver_util::{
     AgeGateCause, PickResult, is_newer, peer_version_range, pick_direct_version,
     pick_version_for_add,
@@ -65,9 +80,11 @@ pub use trust::{
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
-    AgeLimit, DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, Picks, ReadPackageHook,
-    ResolutionMode, ResolvedPackage,
+    AgeLimit, DependencyPolicy, ExtensionReach, InjectedProjects, LockedReads, MinimumReleaseAge,
+    PackageExtension, Pick, Picks, ReadPackageHook, ResolutionMode, ResolvedPackage,
+    UndatedVersions,
 };
+pub use unfetched::{AddedLater, Unfetched, UnfetchedOptionals, leave_out_unfetched};
 
 pub const YARN_EXEC_WRAPPER: &str = r#"
 const env = JSON.parse(process.env.AUBE_YARN_EXEC_ENV);
@@ -97,22 +114,20 @@ use error::{
 #[cfg(test)]
 use local_source::{dep_path_for, should_block_exotic_subdep};
 #[cfg(test)]
-use package_ext::{
-    apply_package_extensions, apply_package_extensions_to_deps, package_selector_matches,
-};
+use package_ext::{apply_package_extensions, package_selector_matches};
 #[cfg(test)]
-use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix};
+use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix, hoist_missing_peers};
 #[cfg(test)]
-use semver_util::{pick_version, strip_alias_prefix, version_satisfies};
+use semver_util::{strip_alias_prefix, version_satisfies};
 #[cfg(test)]
 use types::format_iso8601_utc;
 
 use aube_lockfile::DepType;
 use aube_registry::client::RegistryClient;
 use aube_registry::{NamedRegistry, Packument, RegistryPackage};
-use aube_util::PeerHoisting;
 use aube_util::named_registry::split_registry_version;
-use aube_util::overrides::{Blocks, OverrideMap};
+use aube_util::overrides::{Blocks, OverrideMap, Section};
+use aube_util::{PeerHoisting, RootPathPeers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -195,18 +210,6 @@ pub struct Resolver {
     /// target directory. Defaults to the current working directory;
     /// callers set it via `with_project_root`.
     project_root: PathBuf,
-    /// Workspace member `name` → importer path, for a caller that
-    /// resolves a SUBSET of the workspace's manifests. The driver
-    /// otherwise derives this map from the `manifests` slice, which is
-    /// only complete when the caller passes every member — true for
-    /// install, false for an `update` scoped to one member. Without it
-    /// a `workspace:<name>@<range>` alias naming some *other* member
-    /// cannot find that member's directory. Manifest-derived entries
-    /// are overlaid on top, so a caller passing the full set is
-    /// unaffected.
-    workspace_member_importers: BTreeMap<String, String>,
-    /// See [`Resolver::with_workspace_root_name`].
-    workspace_root_name: Option<String>,
     /// When true, resolver-time `exec:` generators are blocked the
     /// same way fetch-time execution is blocked.
     ignore_scripts: bool,
@@ -231,18 +234,27 @@ pub struct Resolver {
     dependency_policy: DependencyPolicy,
     /// See [`Resolver::with_highest_locked_version`].
     highest_locked_version: bool,
-    /// See [`Resolver::with_missing_integrity_read`].
-    missing_integrity_read: bool,
+    /// See [`Resolver::with_archives_by_version`].
+    archives_by_version: bool,
+    /// See [`Resolver::with_locked_tags`].
+    locked_tags: bool,
+    locked_reads: LockedReads,
+    /// See [`Resolver::with_peers_unlocked`].
+    peers_unlocked: bool,
     /// See [`Resolver::with_preferred_versions`].
     preferred_versions: BTreeMap<String, Vec<String>>,
     /// Whether a lockfile that only its versions are read from has registries in its keys.
     registries_in_keys: bool,
+    /// See [`Resolver::with_recorded_lockfile`].
+    recorded_lockfile: Option<Arc<aube_lockfile::LockfileGraph>>,
     /// See [`Resolver::with_kept_versions`].
     kept_versions: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_manifest_preferences`].
     manifest_specifiers: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_highest_preferred_version`].
     highest_preferred_version: bool,
+    /// See [`Resolver::with_version_weights`].
+    version_weights: Option<aube_util::VersionWeights>,
     /// See [`Resolver::with_locked_commits`].
     locked_commits: locked_commits::LockedCommits,
     /// See [`Resolver::with_npm_links`].
@@ -258,11 +270,6 @@ pub struct Resolver {
     linked_manifest_reader: Option<LinkedManifestReader>,
     /// See [`Resolver::with_unlocked`].
     unlocked: BTreeMap<String, Unlocked>,
-    /// Each workspace member's name and directory. An npm root links a
-    /// member's name to the member, whatever section declares it and with
-    /// whatever specifier. Set by each resolve from its importers and
-    /// `workspace_member_importers`.
-    workspace_members: BTreeMap<String, String>,
     /// Advisory ranges to avoid when resolving audit fixes. The map is
     /// keyed by registry package name and values are npm semver ranges
     /// from `vulnerable_versions`. When a clean satisfying version
@@ -314,11 +321,15 @@ pub struct Resolver {
     dedupe_peers: bool,
     /// See [`Self::with_recorded_settings`].
     recorded_settings: aube_lockfile::LockfileSettings,
+    /// See [`Self::with_injected_projects`].
+    injected_projects: Option<InjectedProjects>,
     /// See [`PeerContextOptions::hoisting`]. Under [`PeerHoisting::Pnpm10`], a
     /// lockfile package that may hold a peer named only in `peerDependenciesMeta`
     /// also goes back to its packument, since a lockfile records one like a
     /// declared `*` peer.
     peer_hoisting: PeerHoisting,
+    /// See [`PeerContextOptions::root_path_peers`].
+    root_path_peers: RootPathPeers,
     /// pnpm's `resolve-peers-from-workspace-root`. When true (pnpm's
     /// default), an importer's unresolved peer can be satisfied by a
     /// dependency declared in the root importer's `package.json`, even
@@ -330,6 +341,9 @@ pub struct Resolver {
     /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so each
     /// finds its peers in that alone, and one that locked other versions keeps them.
     lockfile_per_project: bool,
+    unfetched_optionals: UnfetchedOptionals,
+    /// See [`Resolver::with_overridden_projects`].
+    overrides_projects: bool,
     /// pnpm's `registry-supports-time-field`. When true, the resolver
     /// trusts the abbreviated (corgi) packument to carry the `time:`
     /// map and keeps using the cheap `fetch_packument_cached` path
@@ -343,18 +357,15 @@ pub struct Resolver {
     registry_supports_time_field: bool,
     /// See [`Resolver::with_full_metadata`].
     full_metadata: bool,
-    /// Use the bundled metadata primer even when the configured
-    /// registry is not npmjs.org. Intended for npm-compatible mirrors
-    /// and controlled benchmarks; tarball URLs are rewritten to the
-    /// active registry before cache seeding so installs still fetch
-    /// package bytes from the configured source.
-    force_metadata_primer: bool,
     pub(crate) packument_network_concurrency: Option<usize>,
 }
 
 pub(crate) struct ResolveTask {
     pub(crate) name: String,
     pub(crate) range: String,
+    /// The range that the version in `range` stands in for, which counts again where the
+    /// release age or the trust policy refuses that version.
+    declared: Option<String>,
     dep_type: DepType,
     is_root: bool,
     /// The parent dep_path, for wiring up transitive dep references
@@ -417,6 +428,9 @@ pub(crate) struct ResolveTask {
     pub(crate) override_decided: bool,
     /// A peer that nothing provides, which `autoInstallPeers` installs.
     auto_peer: bool,
+    /// `range` is the version that the lockfile has for this dependency of a package that
+    /// stays.
+    is_locked: bool,
     /// The one of the project's `namedRegistries` that is asked, by its name in keys.
     registry: Option<Arc<NamedRegistry>>,
     /// The specifier names that registry, so no member stands in. A plain one can lead to
@@ -431,6 +445,14 @@ impl ResolveTask {
     /// through this accessor so alias handling stays localized.
     fn registry_name(&self) -> &str {
         self.real_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The section that declares it.
+    fn section(&self) -> Section {
+        match self.auto_peer {
+            true => Section::Peer,
+            false => self.dep_type.into(),
+        }
     }
 
     /// The package that a registry is asked for.
@@ -483,6 +505,12 @@ impl ResolveTask {
     fn look_up(&mut self, package: &aube_lockfile::LockedPackage) {
         self.range = package.version.clone();
         self.real_name = Some(package.registry_name().to_string());
+        self.declared = None;
+    }
+
+    fn stand_in(&mut self, version: String) {
+        let declared = std::mem::replace(&mut self.range, version);
+        self.declared.get_or_insert(declared);
     }
 
     fn lockfile_specifier(&self) -> Option<String> {
@@ -501,6 +529,7 @@ impl ResolveTask {
         Self {
             name,
             range,
+            declared: None,
             dep_type,
             is_root: true,
             parent: None,
@@ -513,6 +542,7 @@ impl ResolveTask {
             range_from_override: false,
             override_decided: false,
             auto_peer: false,
+            is_locked: false,
             registry: None,
             names_registry: false,
         }
@@ -533,6 +563,7 @@ impl ResolveTask {
         Self {
             name,
             range,
+            declared: None,
             dep_type,
             is_root: false,
             parent: Some(parent),
@@ -545,6 +576,7 @@ impl ResolveTask {
             range_from_override: false,
             override_decided: false,
             auto_peer: false,
+            is_locked: false,
             registry: None,
             names_registry: false,
         }
@@ -561,4 +593,16 @@ mod alias_tests;
 mod remote_tarball_tests;
 
 #[cfg(test)]
+mod npm_peer_tests;
+
+#[cfg(test)]
 mod optional_peer_tests;
+
+#[cfg(test)]
+mod project_peer_tests;
+
+#[cfg(test)]
+mod root_path_tests;
+
+#[cfg(test)]
+mod version_choice_tests;

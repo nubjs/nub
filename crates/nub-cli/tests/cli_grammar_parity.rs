@@ -124,6 +124,10 @@ fn install_family_grammar_accepts_documented_forms() {
             (&["install", "--prod"], "pnpm --prod"),
             (&["install", "-D"], "pnpm -D / --dev (dev only)"),
             (&["install", "--ignore-scripts"], "pnpm --ignore-scripts"),
+            (
+                &["install", "--shamefully-hoist"],
+                "pnpm --shamefully-hoist",
+            ),
             // The pnpmfile trio (`pnpm install --help`, `installing/commands/src/install.ts`).
             // Naming a path is also the remedy nub's own "pnpmfile ignored"
             // warning offers a non-pnpm-incumbent project, so a missing flag
@@ -186,6 +190,10 @@ fn install_family_grammar_accepts_documented_forms() {
             (&["install", "express", "--save-dev"], "pnpm --save-dev"),
             (&["install", "express", "-e"], "pnpm -e / --save-exact"),
             (&["install", "express", "--save-exact"], "pnpm --save-exact"),
+            (
+                &["install", "express", "--save-prefix", "~"],
+                "pnpm --save-prefix",
+            ),
             (&["install", "express", "-o"], "pnpm -o / --save-optional"),
             (
                 &["install", "express", "--save-optional"],
@@ -411,6 +419,9 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "--save-dev"], "pnpm --save-dev"),
             (&["add", "foo", "-E"], "pnpm -E / --save-exact"),
             (&["add", "foo", "--save-exact"], "pnpm --save-exact"),
+            (&["add", "--save-prefix", "~", "foo"], "pnpm --save-prefix"),
+            (&["add", "foo", "--save-prefix="], "pnpm --save-prefix"),
+            (&["add", "foo", "--tilde"], "pnpm --tilde"),
             (&["add", "foo", "-O"], "pnpm -O / --save-optional"),
             (&["add", "foo", "--save-optional"], "pnpm --save-optional"),
             (&["add", "foo", "--save-peer"], "pnpm --save-peer"),
@@ -422,6 +433,8 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "-g"], "pnpm -g / --global"),
             (&["add", "foo", "--global"], "pnpm --global"),
             (&["add", "foo", "-w"], "pnpm -w (add to workspace root)"),
+            (&["add", "foo", "--workspace-root"], "pnpm --workspace-root"),
+            (&["add", "foo", "--workspace"], "pnpm --workspace"),
             (&["add", "foo", "-r"], "pnpm -r"),
             (&["add", "foo", "-F", "bar"], "pnpm -F <pattern>"),
             (&["add", "foo", "--ignore-scripts"], "pnpm --ignore-scripts"),
@@ -473,7 +486,20 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["un", "foo"], "pnpm un (alias)"),
             (&["remove", "foo", "-g"], "pnpm remove -g"),
             (&["remove", "foo", "-D"], "remove from devDependencies"),
+            (&["remove", "foo", "-w"], "pnpm -w"),
+            (
+                &["remove", "foo", "--workspace-root"],
+                "pnpm --workspace-root",
+            ),
+            (
+                &["remove", "foo", "--workspace"],
+                "Nub's earlier name for -w",
+            ),
             (&["remove", "foo", "-r"], "pnpm -r remove"),
+            (
+                &["remove", "foo", "--lockfile-only"],
+                "pnpm remove --lockfile-only",
+            ),
             (&["remove", "foo", "--offline"], "pnpm 12 remove --offline"),
             (
                 &["remove", "foo", "--prefer-offline"],
@@ -488,6 +514,9 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["update", "-L"], "pnpm -L / --latest"),
             (&["update", "-i"], "pnpm -i (interactive)"),
             (&["update", "-r"], "pnpm -r update"),
+            (&["update", "-w"], "pnpm -w"),
+            (&["update", "--workspace-root"], "pnpm --workspace-root"),
+            (&["update", "foo", "--workspace"], "pnpm --workspace"),
             (&["update", "--offline"], "pnpm update --offline"),
             (
                 &["update", "--prefer-offline"],
@@ -508,6 +537,10 @@ fn engine_misc_verbs_grammar_accepts_documented_forms() {
             (
                 &["dedupe", "--prefer-offline"],
                 "pnpm dedupe --prefer-offline",
+            ),
+            (
+                &["dedupe", "--ignore-scripts"],
+                "pnpm dedupe --ignore-scripts",
             ),
             (&["link", "foo"], "pnpm link <dir>"),
             (&["unlink", "foo"], "pnpm unlink"),

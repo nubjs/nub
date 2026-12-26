@@ -102,6 +102,7 @@ fn collect_directory_fingerprints(
             .map_err(|e| Error::Tar(format!("metadata {}: {e}", path.display())))?;
         fingerprint_file(path, rel, &metadata, hash_content)
     };
+    let source = &aube_util::path::with_literal_names(source);
     let mut entries = Vec::new();
     if source.is_file() {
         entries.push(fingerprint(source, String::new())?);
@@ -114,6 +115,11 @@ fn collect_directory_fingerprints(
     Ok(entries)
 }
 
+/// What is no file of a local package, in whichever directory of it.
+fn is_passed_over(name: &str) -> bool {
+    matches!(name, ".git" | "node_modules") || aube_util::fs_atomic::is_own_sibling(name)
+}
+
 fn collect_directory_fingerprints_recursive(
     base: &Path,
     current: &Path,
@@ -124,14 +130,12 @@ fn collect_directory_fingerprints_recursive(
         .map_err(|e| Error::Tar(format!("read_dir {}: {e}", current.display())))?;
     for entry in dir_entries {
         let entry = entry.map_err(|e| Error::Tar(format!("read_dir entry: {e}")))?;
+        if is_passed_over(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         let file_type = entry
             .file_type()
             .map_err(|e| Error::Tar(format!("file_type: {e}")))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if matches!(name.as_ref(), ".git" | "node_modules") {
-            continue;
-        }
         let path = entry.path();
         if file_type.is_dir() {
             collect_directory_fingerprints_recursive(base, &path, hash_content, entries)?;
@@ -193,10 +197,11 @@ fn fingerprint_file(
 impl Store {
     /// Import every file under a directory into the store, producing a
     /// `PackageIndex` keyed by paths relative to `dir`. Used by `file:`
-    /// deps pointing at an on-disk package directory. Common noise
-    /// (`.git`, `node_modules`) is skipped so local packages don't drag
+    /// deps pointing at an on-disk package directory. What
+    /// [`is_passed_over`] is skipped so local packages don't drag
     /// the target's own installed deps into the virtual store.
     pub fn import_directory(&self, dir: &Path) -> Result<PackageIndex, Error> {
+        let dir = &aube_util::path::with_literal_names(dir);
         let mut index = PackageIndex::default();
         self.import_directory_recursive(dir, dir, &mut index)?;
         Ok(index)
@@ -213,14 +218,12 @@ impl Store {
         for entry in entries {
             let entry =
                 entry.map_err(|e| Error::Tar(format!("read_dir {}: {e}", current.display())))?;
+            if is_passed_over(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             let file_type = entry
                 .file_type()
                 .map_err(|e| Error::Tar(format!("file_type: {e}")))?;
-            let name_os = entry.file_name();
-            let name_str = name_os.to_string_lossy();
-            if matches!(name_str.as_ref(), ".git" | "node_modules") {
-                continue;
-            }
             let path = entry.path();
             if file_type.is_dir() {
                 self.import_directory_recursive(base, &path, index)?;
@@ -620,6 +623,10 @@ pub(crate) fn archive_has_links(archive: &[u8]) -> Result<bool, Error> {
 /// component, and NUL bytes. Non-UTF-8 paths are also rejected because
 /// the stored index is a JSON map keyed by string.
 ///
+/// A name that Windows can't store is no reason to refuse a package: npm,
+/// pnpm, Yarn and Bun install it under a changed name. See
+/// [`aube_util::path::windows_file_name`].
+///
 /// `Ok(None)` means the entry stripped down to the wrapper itself
 /// and should be skipped by the caller.
 ///
@@ -684,55 +691,15 @@ pub(crate) fn normalize_tar_entry_path(raw: &Path) -> Result<Option<String>, Err
                         "tarball entry path contains a malformed component: {raw:?}"
                     )));
                 }
-                // Windows-only filename restrictions. Gated to
-                // cfg(windows) so Unix hosts keep tarballs with
-                // valid-on-Linux names like `CON.js` or `foo.`.
-                // Rejecting those cross-platform would regress real
-                // Linux installs for a hazard that only hits
-                // Windows users. Windows users get the checks they
-                // need, portability of a package to Windows is the
-                // publisher's problem to validate.
-                #[cfg(windows)]
-                {
-                    // `:` is an alternate data stream separator on
-                    // NTFS and is rejected by Windows path creation.
-                    if s.contains(':') {
-                        return Err(Error::Tar(format!(
-                            "tarball entry path contains a malformed component: {raw:?}"
-                        )));
-                    }
-                    // NTFS reserved device names. `CON`, `con.txt`,
-                    // `CON.tar.gz` all resolve to the console
-                    // device. Writing one either fails with
-                    // ERROR_INVALID_NAME or gets silently consumed
-                    // by the device driver and hangs the writer.
-                    if is_windows_reserved_name(s) {
-                        return Err(Error::Tar(format!(
-                            "tarball entry path contains a Windows reserved device name: {raw:?}"
-                        )));
-                    }
-                    // NTFS strips trailing `.` and trailing space
-                    // on create so `foo` and `foo.` alias. Reject
-                    // both rather than sort out aliasing at
-                    // materialize time.
-                    if s.ends_with('.') || s.ends_with(' ') {
-                        return Err(Error::Tar(format!(
-                            "tarball entry path has a trailing dot or space which Windows strips: {raw:?}"
-                        )));
-                    }
-                    // Control chars 0x01..0x1F invalid on NTFS.
-                    // Reject the whole tarball instead of hitting
-                    // per-file create errors mid-extract.
-                    if s.bytes().any(|b| b < 0x20) {
-                        return Err(Error::Tar(format!(
-                            "tarball entry path contains control characters: {raw:?}"
-                        )));
-                    }
-                }
+                let s = if cfg!(windows) {
+                    aube_util::path::windows_file_name(s)
+                } else {
+                    s.into()
+                };
                 if !out.is_empty() {
                     out.push('/');
                 }
-                out.push_str(s);
+                out.push_str(&s);
             }
             Component::ParentDir => {
                 return Err(Error::Tar(format!(
@@ -760,42 +727,6 @@ pub(crate) fn normalize_tar_entry_path(raw: &Path) -> Result<Option<String>, Err
     } else {
         Ok(Some(out))
     }
-}
-
-/// Check if a tarball path component matches a Windows reserved
-/// device name. Compare case-insensitively on the stem only.
-/// `CON`, `Con`, `con`, `con.txt`, `CON.tar.gz` all resolve to the
-/// same DOS device on NTFS. Only base name matters, the extension
-/// is irrelevant to the device lookup.
-#[cfg(windows)]
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split_once('.').map(|(a, _)| a).unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
 }
 
 /// Hard ceiling on the per-entry `Vec::with_capacity` hint. 64 KiB
@@ -917,6 +848,12 @@ mod directory_fingerprint_tests {
             metadata_hash,
             directory_metadata_fingerprint(&source, &bundled).unwrap()
         );
+
+        // An install is writing a lockfile there.
+        let writing = aube_util::fs_atomic::sibling_tempdir(&source.join("pnpm-lock.yaml"));
+        std::fs::write(writing, b"lockfileVersion: ").unwrap();
+        let hashes = directory_fingerprints(&source, &bundled).unwrap();
+        assert_eq!(hashes, (content_hash.clone(), metadata_hash.clone()));
 
         let before_content = content_hash;
         std::fs::write(source.join("lib/index.js"), b"module.exports = 'v2';\n").unwrap();

@@ -60,10 +60,10 @@ const NODE_SHIM_MARKER: &str = "# nub node shim";
 const NODE_SHIM_DIR_MARKER: &str = "nub/node-shim";
 
 /// The name the shim intercepts.
-const NODE: &str = "node";
+pub(crate) const NODE: &str = "node";
 
 /// The `<data dir>/nub/<leaf>` basename for this shim family.
-const NODE_SHIM_LEAF: &str = "node-shim";
+pub(crate) const NODE_SHIM_LEAF: &str = "node-shim";
 
 /// [`NODE_SHIM_LEAF`] for callers outside this crate (the CLI's migration path).
 pub const NODE_SHIM_LEAF_PUBLIC: &str = NODE_SHIM_LEAF;
@@ -90,8 +90,8 @@ pub fn remove_node_path_block() -> Result<Vec<PathBuf>> {
 /// Data, never cache: a shim the user opted into must not vanish when a cache is
 /// cleared, which is why this is `XDG_DATA_HOME` and not `XDG_CACHE_HOME`.
 pub fn node_shim_dir() -> Result<PathBuf> {
-    let home =
-        dirs_next::home_dir().context("cannot locate the home directory for the node shim")?;
+    let home = crate::home::account_home()
+        .context("cannot locate the home directory for the node shim")?;
     Ok(crate::pm::shim::resolve_shim_dir(
         &home,
         crate::pm::shim::xdg_data_home().as_deref(),
@@ -159,8 +159,8 @@ pub(crate) fn is_node_shim_dir_shape(dir: &Path) -> bool {
 
 /// `nub node shim`: hardlink the running nub as `node` in [`node_shim_dir`] and
 /// return the entry for the CLI to report; [`add_node_path_block`] wires PATH
-/// separately. Idempotent — re-running re-links, which is how the shim is
-/// refreshed after `nub upgrade` (same story as the PM shims).
+/// separately. Idempotent — re-running re-links. After an update the link follows by
+/// itself ([`crate::pm::shim_origin`]).
 pub fn install_node_shim(nub_binary: &Path) -> Result<InstalledShim> {
     let dir = node_shim_dir()?;
     let mut report = shim::install_named_shims(&dir, &[NODE], nub_binary)?;
@@ -189,7 +189,7 @@ pub fn node_path_line() -> String {
 /// touched: the sweep may clear a dir that is not the one resolving now, and
 /// reporting [`node_shim_dir`] instead would print a path nothing happened to.
 pub fn remove_node_shim() -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let home = dirs_next::home_dir().context("cannot locate the home directory")?;
+    let home = crate::home::account_home().context("cannot locate the home directory")?;
     // Sweep every candidate root, not just the one resolving now: a shim
     // installed under XDG_DATA_HOME and unshimmed from a shell without that
     // variable would otherwise be left on disk with its PATH line stripped.

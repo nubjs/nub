@@ -1,5 +1,5 @@
-use crate::{DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
-use std::collections::{BTreeMap, VecDeque};
+use crate::{Error, LocalSource, LockedPackage, LockfileGraph};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Resolve a transitive dep name from the perspective of a package at
@@ -31,6 +31,17 @@ pub(super) fn resolve_nested_by(
     dep_name: &str,
     holds: impl Fn(&str) -> bool,
 ) -> Option<String> {
+    find_nested(pkg_install_path, dep_name, |path| {
+        holds(path).then(|| std::mem::take(path))
+    })
+}
+
+/// What `at` has for the first install path on that walk that it has something for.
+pub(super) fn find_nested<T>(
+    pkg_install_path: &str,
+    dep_name: &str,
+    at: impl Fn(&mut String) -> Option<T>,
+) -> Option<T> {
     const SEGMENT: &str = "/node_modules/";
     let mut base = pkg_install_path;
     let mut candidate = String::with_capacity(base.len() + SEGMENT.len() + dep_name.len());
@@ -43,8 +54,8 @@ pub(super) fn resolve_nested_by(
             SEGMENT
         });
         candidate.push_str(dep_name);
-        if holds(&candidate) {
-            return Some(candidate);
+        if let Some(found) = at(&mut candidate) {
+            return Some(found);
         }
         if base.is_empty() {
             return None;
@@ -116,195 +127,12 @@ pub(crate) fn dep_path_tail<'a>(name: &str, dep_path: &'a str) -> &'a str {
         })
 }
 
-/// Build a hoist + nest tree from a flat [`LockfileGraph`]-derived
-/// `canonical` map. Returned keys are segment lists — an empty list
-/// is the root importer; `["foo"]` is the hoisted top-level `foo`;
-/// `["foo", "bar"]` is a nested `bar` living under `foo` when the
-/// version conflict forced it off the top.
-///
-/// The bun writer's layout. The npm writer places as Arborist does
-/// instead (`place.rs`). Yarn v1 has no nesting and doesn't use this
-/// function.
-///
-/// Algorithm:
-///   1. Place each root direct dep at `[name]`.
-///   2. BFS: for each placed node, walk its declared deps. For every
-///      child, search the ancestor chain for an existing entry —
-///      nearest-ancestor first. If an ancestor already carries the
-///      right version, the child resolves through that and needs no
-///      new entry. If an ancestor has the *wrong* version (or we
-///      reach the root empty-handed), try hoisting to `[child]`;
-///      if that slot is occupied by a different version, nest at
-///      `[...parent, child]`.
-///   3. Cycles terminate because each segment-list is placed at most once.
-///
-/// Two versions that depend on each other in turn (`a@1` on `b@1`, that on `a@2`, on
-/// `b@2`, on `a@1`) would nest forever, and a tree without links can't hold them: they
-/// are an error for the file at `path`.
-pub(crate) fn build_hoist_tree(
-    path: &Path,
-    canonical: &BTreeMap<String, &LockedPackage>,
-    roots: &[DirectDep],
-) -> Result<BTreeMap<Vec<String>, String>, Error> {
-    let mut placed: BTreeMap<Vec<String>, String> = BTreeMap::new();
-    let mut queue: VecDeque<(Vec<String>, String)> = VecDeque::new();
-
-    for dep in roots {
-        let key = canonical_key_from_dep_path(&dep.dep_path);
-        if !canonical.contains_key(&key) {
-            continue;
-        }
-        let segs = vec![dep.name.clone()];
-        if placed.insert(segs.clone(), key.clone()).is_none() {
-            queue.push_back((segs, key));
-        }
-    }
-
-    while let Some((parent_segs, parent_key)) = queue.pop_front() {
-        let Some(pkg) = canonical.get(&parent_key).copied() else {
-            continue;
-        };
-        let above = (1..=parent_segs.len()).filter_map(|depth| placed.get(&parent_segs[..depth]));
-        let above: Vec<&str> = above.map(String::as_str).collect();
-        if let Some(cycle) = repeated_round(&above) {
-            return Err(Error::DependencyCycle {
-                path: path.to_path_buf(),
-                cycle: [cycle, &cycle[..1]].concat().join(" > "),
-            });
-        }
-        // What `bun.lock` has of the package's tarball is beneath it from the start.
-        for bundled in &pkg.bun_bundled {
-            let segs = [parent_segs.as_slice(), &bundled.path].concat();
-            placed.insert(segs, bundled.package.clone());
-        }
-        let mut child_entries: Vec<(String, String)> = Vec::new();
-        for (child_name, child_value) in &pkg.dependencies {
-            if pkg.ships(child_name) {
-                continue;
-            }
-            if let Some(child_key) = canonical_child(canonical, child_name, child_value) {
-                child_entries.push((child_name.clone(), child_key));
-            }
-        }
-
-        for (child_name, child_key) in child_entries {
-            let mut hit = ancestor_resolution(&parent_segs, &child_name, &child_key, &placed);
-            // Bun never hoists a folder that it copies: whatever depends on one has it right
-            // below. Only a peer is met from above, and so is the folder inside itself.
-            let is_copied = |child: &&LockedPackage| {
-                matches!(child.local_source, Some(LocalSource::Directory(_)))
-            };
-            let is_inside_itself = || {
-                (0..parent_segs.len()).any(|at| {
-                    parent_segs[at] == child_name
-                        && placed.get(&parent_segs[..=at]) == Some(&child_key)
-                })
-            };
-            if canonical.get(&child_key).is_some_and(is_copied)
-                && pkg.declares_dependency(&child_name)
-                && !is_inside_itself()
-            {
-                hit = AncestorHit::Shadowed;
-            }
-            match hit {
-                AncestorHit::Match => continue,
-                AncestorHit::Shadowed => {
-                    // An intermediate ancestor carries a *different*
-                    // version of `child_name`, which shadows anything
-                    // at root. Node's runtime walk would stop at the
-                    // ancestor and resolve the wrong version, so we
-                    // must place a new entry directly inside the
-                    // parent's own `node_modules` to short-circuit
-                    // the shadow. Never fall through to the root-slot
-                    // logic here, even if root happens to already
-                    // carry the right version.
-                    let mut nested = parent_segs.clone();
-                    nested.push(child_name.clone());
-                    if placed.insert(nested.clone(), child_key.clone()).is_none() {
-                        queue.push_back((nested, child_key));
-                    }
-                }
-                AncestorHit::Miss => {
-                    // Ancestor chain is empty (including root). Hoist.
-                    // Today the walk guarantees the root slot is empty
-                    // when we get here, so `.is_none()` always holds —
-                    // but match the `Shadowed` branch's insert-guard
-                    // pattern exactly so a future change to when Miss
-                    // is returned can't silently introduce duplicate
-                    // queue entries or an unguarded overwrite.
-                    let root_slot = vec![child_name.clone()];
-                    if placed
-                        .insert(root_slot.clone(), child_key.clone())
-                        .is_none()
-                    {
-                        queue.push_back((root_slot, child_key));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(placed)
-}
-
-/// The packages at the end of `above`, each nested in the one before, that are there
-/// twice in a row. What each of them sees of the others is settled after one round, so
-/// the third would be the same, and every other after it.
-fn repeated_round<'a, 'k>(above: &'a [&'k str]) -> Option<&'a [&'k str]> {
-    (1..=above.len() / 2).find_map(|length| {
-        let (rest, last) = above.split_at(above.len() - length);
-        rest.ends_with(last).then_some(last)
-    })
-}
-
 /// Whether a package is a folder rather than something to fetch.
 pub(super) fn is_folder(source: &Option<LocalSource>) -> bool {
     matches!(
         source,
         Some(LocalSource::Link(_) | LocalSource::Directory(_))
     )
-}
-
-/// Three-way result of an ancestor-chain lookup. Differentiating
-/// `Miss` (nothing anywhere — safe to hoist) from `Shadowed` (a
-/// wrong-version ancestor blocks hoisting and forces a nested
-/// placement) is load-bearing: conflating them caused a real bug
-/// where an intermediate ancestor carrying the wrong version would
-/// silently shadow a correct root entry at runtime.
-enum AncestorHit {
-    Match,
-    Shadowed,
-    Miss,
-}
-
-/// Walk the ancestor chain of `parent_segs` nearest-first looking
-/// for an entry named `child_name`, and classify the first hit
-/// against `child_key`. `Match` iff the nearest hit equals
-/// `child_key`; `Shadowed` iff it's a different version; `Miss` iff
-/// the entire chain (including root) is empty.
-fn ancestor_resolution(
-    parent_segs: &[String],
-    child_name: &str,
-    child_key: &str,
-    placed: &BTreeMap<Vec<String>, String>,
-) -> AncestorHit {
-    // Candidate layering, nearest first:
-    //   parent_segs + [child]
-    //   parent_segs[..-1] + [child]
-    //   ...
-    //   [child]  (root)
-    for i in (0..=parent_segs.len()).rev() {
-        let mut candidate: Vec<String> = parent_segs[..i].to_vec();
-        candidate.push(child_name.to_string());
-        if let Some(existing) = placed.get(&candidate) {
-            return if existing == child_key {
-                AncestorHit::Match
-            } else {
-                AncestorHit::Shadowed
-            };
-        }
-    }
-    AncestorHit::Miss
 }
 
 /// Strip any peer-context suffix from a dep_path tail, returning just

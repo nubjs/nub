@@ -31,7 +31,8 @@
 //! `remove -g` / `list -g` walk the hash symlinks in `<pkg_dir>` to find
 //! installed packages.
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,10 +51,7 @@ pub struct GlobalLayout {
 
 impl GlobalLayout {
     pub fn resolve() -> miette::Result<Self> {
-        let pkg_dir = resolve_pkg_dir()?;
-        let _ = FIRST_RESOLVED_PKG_DIR.set(pkg_dir.clone());
-        let legacy_subdir = format!("global-{}", aube_util::embedder().name);
-        warn_on_legacy_global_dir(&pkg_dir, &legacy_subdir);
+        let pkg_dir = pkg_dir()?;
         let cwd = std::env::current_dir().unwrap_or_default();
 
         // `bin_dir` and `pkg_dir` are independent, and now resolve from
@@ -73,8 +71,8 @@ impl GlobalLayout {
     /// [`Self::resolve`] for a command that changes the global layout (`add`,
     /// `remove`, `update`, `approve-builds` with `-g`). Both directories are
     /// persistent user locations, the bin dir on PATH, so the host guard
-    /// refuses them outside temp in a test or development build. Read-only
-    /// commands (`list -g`, `bin -g`, `root -g`) keep [`Self::resolve`].
+    /// refuses them outside temp in a test or development build. `bin -g` keeps
+    /// [`Self::resolve`], and a command that only reads the packages [`pkg_dir`].
     pub fn resolve_for_write() -> miette::Result<Self> {
         let layout = Self::resolve()?;
         for (dir, what) in [
@@ -86,6 +84,17 @@ impl GlobalLayout {
         }
         Ok(layout)
     }
+}
+
+/// [`GlobalLayout::pkg_dir`] for a command that has no use for the bin directory
+/// (`root`, `list`, `outdated` and `ignored-builds` with `-g`). The packages can be
+/// found where that one can't, on Windows without a home folder.
+pub fn pkg_dir() -> miette::Result<PathBuf> {
+    let pkg_dir = resolve_pkg_dir()?;
+    let _ = FIRST_RESOLVED_PKG_DIR.set(pkg_dir.clone());
+    let legacy_subdir = format!("global-{}", aube_util::embedder().name);
+    warn_on_legacy_global_dir(&pkg_dir, &legacy_subdir);
+    Ok(pkg_dir)
 }
 
 /// [`GlobalLayout::pkg_dir`]: a `global` leaf under the resolved root,
@@ -106,7 +115,7 @@ fn resolve_pkg_dir() -> miette::Result<PathBuf> {
 /// directory, whose user config they come from, so a global command finds the
 /// same directory from wherever it runs.
 fn global_setting_base() -> PathBuf {
-    aube_util::env::home_dir().unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    aube_util::home::shell_home().unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
 /// [`GlobalLayout::pkg_dir`] as this process first resolved it, so the check
@@ -166,7 +175,7 @@ fn data_root() -> miette::Result<PathBuf> {
     // than failing outright, again mirroring `store_dir`.
     let data_home = match aube_util::env::xdg_data_home() {
         Some(xdg) => xdg,
-        None => aube_util::env::home_dir()
+        None => aube_util::home::shell_home()
             .ok_or_else(|| miette!("HOME is not set; can't locate global directory"))?
             .join(".local/share"),
     };
@@ -211,7 +220,7 @@ fn default_bin_dir() -> miette::Result<PathBuf> {
     {
         return Ok(parent.join("bin"));
     }
-    let home = aube_util::env::home_dir()
+    let home = aube_util::home::shell_home()
         .ok_or_else(|| miette!("HOME is not set; can't locate the global bin directory"))?;
     Ok(home.join(".local/bin"))
 }
@@ -256,7 +265,7 @@ fn legacy_home_candidates() -> Vec<PathBuf> {
             out.push(PathBuf::from(local).join("pnpm"));
         }
     } else if cfg!(target_os = "macos")
-        && let Some(home) = aube_util::env::home_dir()
+        && let Some(home) = aube_util::home::shell_home()
     {
         out.push(home.join("Library/pnpm"));
     }
@@ -264,7 +273,7 @@ fn legacy_home_candidates() -> Vec<PathBuf> {
         match aube_util::env::xdg_data_home() {
             Some(xdg) => out.push(xdg.join("pnpm")),
             None => {
-                if let Some(home) = aube_util::env::home_dir() {
+                if let Some(home) = aube_util::home::shell_home() {
                     out.push(home.join(".local/share/pnpm"));
                 }
             }

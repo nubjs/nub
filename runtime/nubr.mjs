@@ -311,17 +311,49 @@ function childSafeModes(argv) {
 // classified ourselves, or the caller's verbatim argv when it opened with a
 // flag. Only the preload is inserted.
 function runFile(args) {
-  const child = spawn(process.execPath, ["--import", REGISTER_URL, ...args], {
-    stdio: "inherit",
-  });
+  const argv = ["--import", REGISTER_URL, ...args];
+  const child = process.channel
+    ? spawnWithChannel(argv)
+    : spawn(process.execPath, argv, { stdio: "inherit" });
   child.on("exit", (code, signal) => {
-    if (signal) process.kill(process.pid, signal);
-    else process.exit(code ?? 1);
+    const end = () => {
+      if (signal) process.kill(process.pid, signal);
+      else process.exit(code ?? 1);
+    };
+    // The file's last messages can still be on their way.
+    if (process.connected) process.once("disconnect", end);
+    else end();
   });
   child.on("error", (err) => {
     process.stderr.write(`nubr: could not start Node: ${err.message}\n`);
     process.exit(1);
   });
+}
+
+// Whoever started this process with a message channel means the file. Node took that channel
+// for this process, so the file gets one of its own, and the messages go through here.
+function spawnWithChannel(argv) {
+  const child = spawn(process.execPath, argv, {
+    stdio: ["inherit", "inherit", "inherit", "ipc"],
+    // Holds whatever the outer channel can, whichever way that one is set.
+    serialization: "advanced",
+  });
+  const passOn = (from, to) => {
+    let open = 1; // The channel itself, and each message on its way.
+    const done = () => {
+      open -= 1;
+      if (open === 0 && to.connected) to.disconnect();
+    };
+    from.on("message", (message, handle) => {
+      if (!to.connected) return;
+      open += 1;
+      to.send(message, handle, done);
+    });
+    from.on("disconnect", done);
+  };
+  passOn(process, child);
+  passOn(child, process);
+  return child;
 }
 
 async function main() {

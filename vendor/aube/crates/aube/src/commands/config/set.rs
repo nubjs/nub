@@ -3,6 +3,7 @@ use super::{
 };
 use aube_settings::meta as settings_meta;
 use miette::miette;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct SetArgs {
@@ -35,55 +36,32 @@ pub fn run(args: SetArgs) -> miette::Result<()> {
     set_value(&args.key, &args.value, args.effective_location(), true)
 }
 
-/// Write a NON-auth scalar setting to the project workspace yaml,
-/// FORCE-creating the file if it doesn't exist yet.
+/// Write the setting that `key` names to the workspace yaml an install run from `dir`
+/// reads, and return that file. For a host that finds the setting's home there: unlike
+/// [`set_value`], which takes to a yaml that exists, this one creates it, as pnpm does.
 ///
-/// This is the embedder seam for a host (nub) that, under a pnpm
-/// incumbent, wants `config set <scalar>` to land in `pnpm-workspace.yaml`
-/// for round-trip fidelity with pnpm — which always writes the workspace
-/// yaml even when none exists yet, unlike [`set_value`]'s project-scope
-/// path (step 5), which only diverts to a workspace yaml that already
-/// exists on disk and otherwise falls back to `config.toml`.
-///
-/// `key` is a canonical setting name or `.npmrc`/yaml alias. Returns
-/// `Ok(Some(path))` with the file written when the setting has a
-/// top-level workspace-yaml key; `Ok(None)` when it has no workspace-yaml
-/// mapping (the caller routes such keys elsewhere, e.g. the project
-/// `.npmrc`). Object-typed (map) settings are rejected — they need
-/// structural edits, not a scalar write — mirroring [`set_value`] step 3.
-///
-/// The workspace-yaml target name is resolved by
-/// [`aube_manifest::workspace::workspace_yaml_target`], which under a
-/// pnpm incumbent (the only context an embedder calls this in) is
-/// `pnpm-workspace.yaml`. The typed value coercion and comment-preserving
-/// write reuse [`aube_config::set_workspace_yaml_value`], so this is the
-/// same on-disk result step 5 produces for an existing yaml.
-pub fn set_project_scalar_to_workspace_yaml(
-    key: &str,
-    value: &str,
-) -> miette::Result<Option<std::path::PathBuf>> {
-    // The same refusal [`set_value`] opens with. This seam is a SECOND entry to
-    // the write path, taken instead of that one under a pnpm incumbent, so a
-    // guard on only one of them leaves the key writable through the other.
-    if let Some(meta) = settings_meta::unsupported_for_key(key) {
-        return Err(reject_unsupported_setting(key, meta));
-    }
-    // Object-typed (map) settings can't be written as a single scalar.
-    if let Some(meta) = setting_for_key(key)
-        && meta.type_ == "object"
-    {
-        return Err(reject_aube_map_key(key, meta));
-    }
-    let Some(meta) = aube_config::is_aube_config_key(key) else {
-        return Ok(None);
+/// A setting without a key in the yaml is an error, and so is a map (`allowBuilds`),
+/// which takes more than one value.
+pub fn set_in_workspace_yaml(dir: &Path, key: &str, value: &str) -> miette::Result<PathBuf> {
+    let home = aube_config::is_aube_config_key(key)
+        .and_then(|meta| Some((meta, aube_config::preferred_workspace_yaml_key(meta)?)));
+    let Some((meta, yaml_key)) = home else {
+        return Err(miette!("`{key}` can't be set in the workspace yaml"));
     };
-    let Some(yaml_key) = aube_config::preferred_workspace_yaml_key(meta) else {
-        return Ok(None);
-    };
-    let cwd = crate::dirs::project_root_or_cwd()?;
-    let path = aube_manifest::workspace::workspace_yaml_target(&cwd);
+    let path = aube_manifest::workspace::workspace_yaml_target(&super::workspace_yaml_dir(dir));
     aube_config::set_workspace_yaml_value(&path, meta, yaml_key, value)?;
-    Ok(Some(path))
+    Ok(path)
+}
+
+/// Write `key` to the `.npmrc` at `path` in place of the setting's other spellings. The
+/// file ends up readable by its owner alone, since it may hold credentials.
+pub fn set_in_npmrc(path: &Path, key: &str, value: &str) -> miette::Result<()> {
+    let mut edit = NpmrcEdit::load(path)?;
+    for alias in resolve_aliases(key).iter().filter(|alias| *alias != key) {
+        edit.remove(alias);
+    }
+    edit.set(key, value);
+    edit.save(path)
 }
 
 pub(super) fn set_value(
@@ -248,14 +226,7 @@ fn write_npmrc(key: &str, value: &str, location: Location, report: bool) -> miet
     let aliases = resolve_aliases(key);
     let write_key = preferred_write_key(key, &aliases);
     let path = location.path()?;
-    let mut edit = NpmrcEdit::load(&path)?;
-    for alias in &aliases {
-        if alias != &write_key {
-            edit.remove(alias);
-        }
-    }
-    edit.set(&write_key, value);
-    edit.save(&path)?;
+    set_in_npmrc(&path, &write_key, value)?;
     if report {
         if super::is_protected_key(&write_key) {
             eprintln!("set {}=(protected) ({})", write_key, path.display());
@@ -337,7 +308,7 @@ fn reject_aube_map_key(key: &str, meta: &aube_settings::meta::SettingMeta) -> mi
 /// aube settings, unknowns never get workspace-yaml fallback — yaml
 /// has no schema for arbitrary keys, and routing there would leak
 /// random scalars into a file other tools read.
-fn unknown_aube_config_target(location: Location) -> miette::Result<std::path::PathBuf> {
+fn unknown_aube_config_target(location: Location) -> miette::Result<PathBuf> {
     match location {
         Location::User => aube_config::user_config_write_path(),
         Location::Project => {
@@ -355,7 +326,7 @@ fn unknown_aube_config_target(location: Location) -> miette::Result<std::path::P
 fn aube_config_target(
     location: Location,
     meta: &aube_settings::meta::SettingMeta,
-) -> miette::Result<std::path::PathBuf> {
+) -> miette::Result<PathBuf> {
     match location {
         Location::User => aube_config::user_config_write_path(),
         Location::Project => {

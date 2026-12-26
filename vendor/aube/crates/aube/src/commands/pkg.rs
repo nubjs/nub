@@ -164,10 +164,10 @@ fn pkg_fix(manifest_path: &std::path::Path) -> miette::Result<()> {
     super::update_manifest_json_object(manifest_path, |obj| {
         // name/version must be strings.
         if obj.get("name").is_some_and(|v| !v.is_string()) {
-            obj.remove("name");
+            obj.shift_remove("name");
         }
         if obj.get("version").is_some_and(|v| !v.is_string()) {
-            obj.remove("version");
+            obj.shift_remove("version");
         }
         // Dep sections and scripts must be plain objects.
         for field in [
@@ -178,7 +178,7 @@ fn pkg_fix(manifest_path: &std::path::Path) -> miette::Result<()> {
             "scripts",
         ] {
             if obj.get(field).is_some_and(|v| !v.is_object()) {
-                obj.remove(field);
+                obj.shift_remove(field);
             }
         }
         // bin must be a string or an object.
@@ -186,7 +186,7 @@ fn pkg_fix(manifest_path: &std::path::Path) -> miette::Result<()> {
             .get("bin")
             .is_some_and(|v| !v.is_string() && !v.is_object())
         {
-            obj.remove("bin");
+            obj.shift_remove("bin");
         }
         Ok(())
     })
@@ -242,17 +242,19 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_nested_keys() {
+    fn delete_leaves_the_other_keys_in_their_order() {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_manifest(
             tmp.path(),
-            "{\n  \"scripts\": {\n    \"test\": \"vitest\",\n    \"build\": \"tsc\"\n  }\n}\n",
+            r#"{"type":"module","scripts":{"test":"vitest","build":"tsc","lint":"oxlint"},"name":"x","main":"x.js"}"#,
         );
-        pkg_delete(&path, &["scripts.test".to_string()]).unwrap();
+        pkg_delete(&path, &["scripts.test".into(), "type".into()]).unwrap();
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(written["scripts"].get("test").is_none());
-        assert_eq!(written["scripts"]["build"], "tsc");
+        assert_eq!(
+            written.to_string(),
+            r#"{"scripts":{"build":"tsc","lint":"oxlint"},"name":"x","main":"x.js"}"#
+        );
     }
 
     #[test]

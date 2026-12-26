@@ -37,7 +37,7 @@
 //!   selector flags (`--filter`/`-F`, `-r`/`--recursive`, `--filter-prod`,
 //!   `--fail-if-no-match`, `--include-workspace-root`) at the verb level,
 //!   mirroring aube's global flags + its `compute_effective_filter`.
-//! - `login`/`logout` mutate the user's `~/.npmrc` (auth tokens / scoped
+//! - `login`/`logout` mutate the user's `.npmrc` (auth tokens / scoped
 //!   registries); registries and tokens always come from `.npmrc`, never
 //!   hardcoded. Upstream's `$AUBE_AUTH_TOKEN` escape hatch reads through
 //!   the env-families seam, so it is invisible under nub (brand boundary:
@@ -198,7 +198,9 @@ macro_rules! verb_cli {
                     return Parsed::Exit(0);
                 }
                 set_display_name(bin);
-                let args = match crate::switches::normalize(Self::command(), args, &[]) {
+                let args = crate::switches::normalize(Self::command(), args, &[])
+                    .and_then(|args| crate::switches::take_settings(Self::command(), args, &[]));
+                let args = match args {
                     Ok(args) => args,
                     Err(message) => {
                         eprint_page(Some(crate::switches::usage_error(&message)));
@@ -335,7 +337,7 @@ pub(crate) fn run_verb(
     use aube::commands as cmd;
     match spec.canonical {
         "publish" => run_publish(typed, args),
-        "pack" => run_wired!(PackCli, typed, args, cmd::pack::run),
+        "pack" => run_pack(typed, args),
         "version" => run_wired!(VersionCli, typed, args, cmd::version::run),
         "deprecate" => run_wired!(DeprecateCli, typed, args, cmd::deprecate::run),
         "undeprecate" => run_wired!(UndeprecateCli, typed, args, cmd::undeprecate::run),
@@ -352,9 +354,24 @@ pub(crate) fn run_verb(
     }
 }
 
-plain_verb_cli! {
+verb_cli! {
     /// Create the tarball `nub publish` would upload.
-    PackCli, "nub pack", aube::commands::pack::PackArgs
+    PackCli, "nub pack", {
+        #[usage(flatten)]
+        args: aube::commands::pack::PackArgs,
+        #[usage(flatten)]
+        filter: super::WorkspaceFilterFlags,
+    }
+}
+
+fn run_pack(typed: &str, args: &[String]) -> Result<i32> {
+    match PackCli::parse_argv(&format!("nub {typed}"), args) {
+        Parsed::Ok(cli) => {
+            let filter = cli.filter.effective_filter();
+            run_engine(cli.args, |args| aube::commands::pack::run(args, filter))
+        }
+        Parsed::Exit(code) => Ok(code),
+    }
 }
 plain_verb_cli! {
     /// Change the package's version, then commit and tag it.
@@ -373,11 +390,11 @@ plain_verb_cli! {
     UnpublishCli, "nub unpublish", aube::commands::unpublish::UnpublishArgs
 }
 plain_verb_cli! {
-    /// Save a registry access token to your `~/.npmrc`.
+    /// Save a registry access token to your user `.npmrc`.
     LoginCli, "nub login", aube::commands::login::LoginArgs
 }
 plain_verb_cli! {
-    /// Remove a registry access token from your `~/.npmrc`.
+    /// Remove a registry access token from your user `.npmrc`.
     LogoutCli, "nub logout", aube::commands::logout::LogoutArgs
 }
 plain_verb_cli! {

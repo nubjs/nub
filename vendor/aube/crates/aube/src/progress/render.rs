@@ -365,10 +365,9 @@ fn transfer_rate(snap: Snap) -> Option<u64> {
 /// session is enough to flag the regression for diagnosis.
 static OVERFLOW_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// Defensive clamp: numerator can never exceed denominator. The two
-/// known sources of overrun (the catch-up bookkeeping bug and
-/// streamed-then-pruned packages) are fixed at their roots, but if a
-/// new code path regresses we want the display to stay sane and the
+/// Defensive clamp: numerator can never exceed denominator. `set_total`
+/// sees to that when the total goes down, but if a new code path
+/// regresses we want the display to stay sane and the
 /// `WARN_AUBE_PROGRESS_OVERFLOW` warning to fire — once.
 fn clamped_completed(snap: Snap) -> usize {
     let raw = snap.reused + snap.downloaded;

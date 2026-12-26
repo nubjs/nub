@@ -1,7 +1,7 @@
 //! How old a version must be before a command picks it: `minimumReleaseAge`, and in an
 //! npm project npm's own `min-release-age` and `before` as well.
 
-use aube_resolver::{AgeLimit, MinimumReleaseAge, PackageVersionPolicy};
+use aube_resolver::{AgeLimit, MinimumReleaseAge, PackageVersionPolicy, UndatedVersions};
 use aube_settings::{ResolveCtx, resolved, values::empty_yaml_map};
 use jiff::{Timestamp, civil, tz::TimeZone};
 use miette::miette;
@@ -45,7 +45,48 @@ pub(crate) fn resolve(
         limit,
         exclude,
         strict,
+        undated: undated_under(ctx, Some(limit)),
     }))
+}
+
+/// What becomes of a version that its registry doesn't date, under the settings of the
+/// project.
+pub(super) fn undated_versions(ctx: &ResolveCtx<'_>) -> UndatedVersions {
+    undated_under(ctx, set_by_somebody(ctx).ok().flatten())
+}
+
+/// A limit keeps the rule of the tool that it belongs to. Nub's own admits no version of
+/// unknown age.
+fn undated_under(ctx: &ResolveCtx<'_>, limit: Option<AgeLimit>) -> UndatedVersions {
+    if aube_util::engine_context().checks_locked_versions {
+        return UndatedVersions::ByPackage {
+            pass: admits_undated(ctx),
+        };
+    }
+    let takes_undated = match limit {
+        Some(AgeLimit::Days(_) | AgeLimit::Before(_)) => true,
+        Some(AgeLimit::Minutes(minutes)) => is_in_bunfig(minutes),
+        None => false,
+    };
+    if takes_undated && admits_undated(ctx) {
+        UndatedVersions::Passed
+    } else {
+        UndatedVersions::Refused
+    }
+}
+
+/// Whether a limit whose tool takes undated versions does so here.
+pub(super) fn admits_undated(ctx: &ResolveCtx<'_>) -> bool {
+    resolved::minimum_release_age_ignore_missing_time(ctx) && !resolved::paranoid(ctx)
+}
+
+/// Whether the limit is that of a `bunfig.toml`, which the settings hold as a line of
+/// `.npmrc`.
+fn is_in_bunfig(minutes: u64) -> bool {
+    let engine = aube_util::engine_context();
+    let project = engine.synthetic_project_npmrc_entries.iter();
+    let mut lines = project.chain(&engine.synthetic_user_npmrc_entries);
+    lines.any(|(key, value)| key == "minimumReleaseAge" && value.parse() == Ok(minutes))
 }
 
 /// The limit that a setting holds, without the default for a project that has none.

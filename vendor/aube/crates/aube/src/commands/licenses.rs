@@ -6,8 +6,9 @@
 //! no project lock.
 
 use super::DepFilter;
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockfileGraph;
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

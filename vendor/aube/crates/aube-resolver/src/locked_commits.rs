@@ -6,10 +6,10 @@
 //! lets it go or it asks for something else.
 
 use crate::local_source::{
-    git_source, same_git_request, same_repository, source_matches_declaration,
+    git_source, is_same_source, same_git_package, same_git_request, source_matches_declaration,
 };
-use crate::override_rule::{self, Above, OverrideRule};
-use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, git_commits_match, without_peers};
+use crate::override_rule::{self, Above, OverrideRule, Section};
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, without_peers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -32,20 +32,49 @@ struct Dependent {
 }
 
 impl Dependent {
-    /// Whether this is `pkg`, a git one perhaps `at_any_commit`. A git package counts by
-    /// its repository and directory: npm's and Bun's lockfiles give it another source,
-    /// and so another key, than a resolve does.
+    /// Whether this is `pkg`, a git one perhaps `at_any_commit`.
     fn is(&self, pkg: &LockedPackage, at_any_commit: bool) -> bool {
-        let git = |source: &Option<LocalSource>| source.as_ref().and_then(git_source);
-        match (git(&self.source), git(&pkg.local_source)) {
-            (Some(held), Some(now)) => {
-                same_repository(&held.url, &now.url)
-                    && held.subpath == now.subpath
-                    && (at_any_commit || git_commits_match(&held.resolved, &now.resolved))
-            }
+        match (&self.source, &pkg.local_source) {
+            (Some(held), Some(now)) => is_same_source(held, now, at_any_commit),
             _ => self.key == without_peers(&pkg.dep_path),
         }
     }
+}
+
+/// Whether two sources are the same files: one commit, or one archive. The address stands for
+/// an archive that Bun or npm locked without a checksum, as it does in an install.
+pub(crate) fn same_files(a: &LocalSource, b: &LocalSource) -> bool {
+    same_git_package(a, b, false).unwrap_or_else(|| match (a, b) {
+        (LocalSource::RemoteTarball(a), LocalSource::RemoteTarball(b)) => {
+            let unknown = a.integrity.is_empty() || b.integrity.is_empty();
+            a.url == b.url && (unknown || a.integrity == b.integrity)
+        }
+        _ => a == b,
+    })
+}
+
+/// Whether the lockfile's `held` is the package that this resolve has as `now`.
+pub(crate) fn same_package(held: &LockedPackage, now: &LockedPackage) -> bool {
+    let dependent = Dependent {
+        key: without_peers(&held.dep_path).to_string(),
+        source: held.local_source.clone(),
+    };
+    dependent.is(now, false)
+}
+
+/// Whether a dependency on `range` asks for `held`, a commit or an archive, which the lockfile
+/// has for one on `asked`. pnpm's lockfile doesn't say that for a package's dependency, whose
+/// version stands for it.
+pub(crate) fn asks_for_held(held: &LocalSource, asked: Option<&String>, range: &str) -> bool {
+    let is_fixed = match held {
+        LocalSource::Git(git) => !git.resolved.is_empty(),
+        LocalSource::RemoteTarball(_) => true,
+        _ => false,
+    };
+    let asks_the_same = |asked: &String| asked == range || same_git_request(asked, range);
+    is_fixed
+        && (range == held.specifier()
+            || source_matches_declaration(held, range) && asked.is_none_or(asks_the_same))
 }
 
 struct LockedCommit {
@@ -73,6 +102,7 @@ pub(crate) struct GitDependency<'a> {
     /// The package that has it; `None` for a direct dependency.
     pub parent: Option<&'a LockedPackage>,
     pub name: &'a str,
+    pub section: Option<Section>,
     pub range: &'a str,
     /// Whether an override wrote `range`.
     pub overridden: bool,
@@ -166,7 +196,8 @@ impl LockedCommits {
         };
         let same_request = |asked: &String| same_git_request(asked, now.range);
         let frames = override_rule::ancestor_frames(now.above.parents);
-        let claims = |rule: &&OverrideRule| rule.claims(now.name, &frames, now.above.blocks);
+        let claims =
+            |rule: &&OverrideRule| rule.claims(now.name, now.section, &frames, now.above.blocks);
         let same = match &self.overrides {
             Some(then)
                 if !then
@@ -269,6 +300,7 @@ mod tests {
                 importer,
                 parent: None,
                 name: "tool",
+                section: None,
                 range,
                 overridden: false,
                 overrides: &[],
@@ -292,6 +324,48 @@ mod tests {
             assert!(!keeps(".", other), "{other}");
         }
         assert!(!keeps("packages/b", "acme/tool#main"), "a new project");
+    }
+
+    /// Only pnpm's lockfile lacks what the dependent asked for, and there the dependent's
+    /// version stands for it.
+    #[test]
+    fn a_held_source_is_asked_for_by_the_same_specifier() {
+        let held = from_github("child").local_source.unwrap();
+        let asks = |asked: Option<&str>, range: &str| {
+            asks_for_held(&held, asked.map(str::to_string).as_ref(), range)
+        };
+        let (main, dev) = ("acme/child#main", "acme/child#dev");
+        assert!(asks(Some(main), main));
+        assert!(asks(
+            Some(main),
+            "git+https://github.com/acme/child.git#main"
+        ));
+        assert!(
+            asks(Some(main), &held.specifier()),
+            "an edge of the lockfile"
+        );
+        assert!(asks(None, main));
+        assert!(!asks(Some(main), dev));
+        assert!(!asks(Some(main), "acme/fork#main"));
+        assert!(!asks(None, "acme/fork#main"));
+        assert!(!asks(Some(main), "^1.0.0"));
+    }
+
+    #[test]
+    fn an_archive_without_a_checksum_is_known_by_its_address() {
+        let archive = |url: &str, integrity: &str| {
+            LocalSource::RemoteTarball(RemoteTarballSource {
+                url: url.to_string(),
+                integrity: integrity.to_string(),
+                git_hosted: false,
+            })
+        };
+        let (here, there) = ("https://example.com/a.tgz", "https://example.com/b.tgz");
+        let held = archive(here, "sha512-a");
+        assert!(same_files(&held, &archive(here, "sha512-a")));
+        assert!(same_files(&held, &archive(here, "")));
+        assert!(!same_files(&held, &archive(here, "sha512-b")));
+        assert!(!same_files(&held, &archive(there, "")));
     }
 
     /// npm's lockfile holds a GitHub package as a repository, and Bun's with an
@@ -325,6 +399,7 @@ mod tests {
                 importer: ".",
                 parent: Some(&from_github("parent")),
                 name: "child",
+                section: None,
                 range: "acme/child#main",
                 overridden: false,
                 overrides: &[],
@@ -355,6 +430,7 @@ mod tests {
                 importer: ".",
                 parent: Some(&parent()),
                 name: "child",
+                section: None,
                 range: range.map_or("acme/child#main", |(_, to)| to),
                 overridden: range.is_some(),
                 overrides: &overrides,

@@ -20,7 +20,8 @@
 //! the printed hint keeps that flow explicit instead.
 
 use super::ignored_builds::IgnoredEntry;
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -449,7 +450,7 @@ fn print_suspicion_summary(ignored: &[IgnoredEntry]) {
     if flagged.is_empty() {
         return;
     }
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = nub_output::stderr().lock();
     let _ = writeln!(
         stderr,
         "⚠ {} package(s) have lifecycle scripts that matched dangerous-shape heuristics:",

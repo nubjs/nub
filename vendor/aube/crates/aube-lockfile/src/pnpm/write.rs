@@ -5,6 +5,7 @@ use super::dep_path::{
 use super::format::to_pnpm_yaml;
 use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
 use crate::patch_groups::PatchResolveError;
+use crate::place::Frame;
 use crate::{
     BundledDeclaration, DepType, Error, LocalSource, LockedPackage, LockfileGraph,
     LockfileSettings, link_from_importer,
@@ -73,6 +74,13 @@ pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Resu
     crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Pnpm)
 }
 
+/// Whether `path` is pnpm's lockfile, and not one of Nub's own in the same format.
+fn is_pnpms(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("pnpm-lock.") && name.ends_with(".yaml"))
+}
+
 /// The text [`write`] puts in the file.
 pub(crate) fn render(
     path: &Path,
@@ -85,8 +93,11 @@ pub(crate) fn render(
         to_pnpm_yaml(&lockfile, writer).map_err(|e| Error::parse(path, e.to_string()))?;
     // The env document (pnpm 11+'s package-manager pin) belongs to the
     // package-manager sync, not to this writer: carry the one on disk
-    // across, as pnpm's `save_value_to_path` does.
-    if let Some(env) = super::env::preserved_env_document(path) {
+    // across, as pnpm's `save_value_to_path` does. Nub's own lockfile has none, so
+    // one that was renamed from pnpm's loses it here.
+    if is_pnpms(path)
+        && let Some(env) = super::env::preserved_env_document(path)
+    {
         yaml = super::env::compose_with_env_document(&env, &yaml);
     }
     Ok(yaml)
@@ -123,10 +134,7 @@ pub(super) fn build(
     manifest: &PackageJson,
 ) -> Result<Built, Error> {
     // `pnpm-lock.<branch>.yaml` under `gitBranchLockfile`.
-    let native_pnpm_aliases = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("pnpm-lock.") && name.ends_with(".yaml"));
+    let native_pnpm_aliases = is_pnpms(path);
     let plain = match graph.names_registries() {
         true => None,
         false => graph.without_registries(),
@@ -147,6 +155,17 @@ pub(super) fn build(
     // importers' manifests (read best-effort from disk, same pattern
     // as the bun writer). Key: `name@version` → importer path.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // Every path but a project's `link:` starts where the file is.
+    let frame = Frame::writing(path);
+    let path_in_file = |path: &str| match &frame {
+        Some(frame) => frame.path(path),
+        None => path.to_string(),
+    };
+    let source_in_file = |local: &LocalSource| {
+        let source = local.pnpm_specifier();
+        let moved = frame.as_ref().and_then(|it| it.source(&source));
+        moved.unwrap_or(source)
+    };
     let mut workspace_member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: BTreeMap<&str, PackageJson> = BTreeMap::new();
     // `workspace:` reaches the root too.
@@ -253,7 +272,7 @@ pub(super) fn build(
             })?;
             let own = pkg.registry_name();
             let hash = dep_path_tail(key.split('(').next()?, &pkg.name);
-            let spec = format!("{own}@{}", local.pnpm_specifier());
+            let spec = format!("{own}@{}", source_in_file(local));
             Some([own, &pkg.name].map(|name| (format!("{name}@{hash}"), spec.clone())))
         })
         .flatten()
@@ -269,11 +288,11 @@ pub(super) fn build(
             let peers = key.find('(').map_or("", |i| &key[i..]);
             format!(
                 "{}{}",
-                local.pnpm_specifier(),
+                source_in_file(local),
                 rewrite_peer_suffix(peers, &peer_suffix_to_spec)
             )
         }
-        _ => local.pnpm_specifier(),
+        _ => source_in_file(local),
     };
     // An edge to a package keyed by a name the edge doesn't have says which:
     // `db: '@acme/database@file:packages/database'`.
@@ -291,7 +310,7 @@ pub(super) fn build(
     for (importer_path, deps) in &graph.importers {
         let field = |name: &str| {
             let fields = graph.workspace_extra_fields.get(importer_path)?;
-            fields.get(name).filter(|_| native_pnpm_aliases).cloned()
+            fields.get(name).cloned()
         };
         let mut importer = WritableImporter {
             dependencies_first,
@@ -325,7 +344,8 @@ pub(super) fn build(
             // a `workspace_link_dir` match (no package entry) or, on the
             // npm-reader path, as a `LocalSource::Link` package whose
             // target directory is itself a sibling importer. Drop either
-            // form on the root unless the root manifest declares it.
+            // form on the root unless the root manifest declares it, as a
+            // peer only where the install adds those.
             let links_to_sibling_importer = graph
                 .packages
                 .get(&dep.dep_path)
@@ -337,9 +357,9 @@ pub(super) fn build(
                 .is_some_and(|target| graph.importers.contains_key(target));
             if importer_path == "."
                 && (workspace_link_dir.is_some() || links_to_sibling_importer)
-                && !manifest.dependencies.contains_key(&dep.name)
-                && !manifest.dev_dependencies.contains_key(&dep.name)
-                && !manifest.optional_dependencies.contains_key(&dep.name)
+                && manifest.direct_dependency_range(&dep.name).is_none()
+                && !(graph.settings.auto_install_peers
+                    && manifest.peer_dependencies.contains_key(&dep.name))
             {
                 continue;
             }
@@ -497,7 +517,7 @@ pub(super) fn build(
             importer.skipped_optional_dependencies = Some(map);
         }
 
-        importers.insert(importer_path.clone(), importer);
+        importers.insert(path_in_file(importer_path), importer);
     }
 
     // pnpm v9 splits the lockfile into two sections:
@@ -538,7 +558,7 @@ pub(super) fn build(
             Some(LocalSource::Link(_)) | Some(LocalSource::Exec(_)) => continue,
             Some(local) => {
                 let name = key_name(pkg, native_pnpm_aliases);
-                format!("{name}@{}", local.pnpm_specifier())
+                format!("{name}@{}", source_in_file(local))
             }
             None => {
                 if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
@@ -618,11 +638,10 @@ pub(super) fn build(
                             .get(crate::EXTRA_PRESERVE_TARBALL_URL)
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false)
-                        || registry_tarball_url_is_not_derivable(
-                            pkg.registry_name(),
-                            &pkg.version,
-                            pkg.tarball_url.as_deref(),
-                        )
+                        || pkg.tarball_url.as_deref().is_some_and(|url| {
+                            let name = pkg.registry_name();
+                            crate::registry_tarball_url_is_not_derivable(name, &pkg.version, url)
+                        })
                 },
                 |is_told| !is_told,
             );
@@ -634,7 +653,7 @@ pub(super) fn build(
             Some(local @ LocalSource::Directory(_)) => Some(WritableResolution {
                 integrity: None,
                 git_hosted: false,
-                directory: Some(local.pnpm_path()),
+                directory: Some(path_in_file(&local.pnpm_path())),
                 tarball: None,
                 commit: None,
                 repo: None,
@@ -646,7 +665,7 @@ pub(super) fn build(
                 integrity: pkg.integrity.clone(),
                 git_hosted: false,
                 directory: None,
-                tarball: Some(format!("file:{}", local.pnpm_path())),
+                tarball: Some(source_in_file(local)),
                 commit: None,
                 repo: None,
                 type_: None,
@@ -657,7 +676,7 @@ pub(super) fn build(
             Some(local @ LocalSource::Portal(_)) => Some(WritableResolution {
                 integrity: None,
                 git_hosted: false,
-                directory: Some(local.pnpm_path()),
+                directory: Some(path_in_file(&local.pnpm_path())),
                 tarball: None,
                 commit: None,
                 repo: None,
@@ -773,11 +792,7 @@ pub(super) fn build(
                 cpu: pkg.cpu.declared().map(std::borrow::Cow::into_owned),
                 os: pkg.os.declared().map(std::borrow::Cow::into_owned),
                 libc: pkg.libc.declared().map(std::borrow::Cow::into_owned),
-                deprecated: pkg
-                    .extra_meta
-                    .get("deprecated")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                deprecated: pkg.deprecation().map(str::to_string),
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
@@ -1023,6 +1038,7 @@ pub(super) fn build(
     let lockfile = WritablePnpmLockfile {
         lockfile_version: "9.0".to_string(),
         settings: WritableSettings {
+            add_missing_peer_types: graph.settings.add_missing_peer_types,
             auto_dedupe: resolution.map(|s| s.auto_dedupe),
             dedupe_injected_deps: resolution.map(|s| s.dedupe_injected_deps),
             dedupe_peer_dependents: resolution.map(|s| s.dedupe_peer_dependents),
@@ -1095,13 +1111,15 @@ pub(super) fn build(
                                 (Some(hash), Some(path)) => {
                                     WritablePatchedDependency::HashAndPath {
                                         hash: hash.clone(),
-                                        path: path.clone(),
+                                        path: path_in_file(path),
                                     }
                                 }
                                 (Some(hash), None) => {
                                     WritablePatchedDependency::HashOnly { hash: hash.clone() }
                                 }
-                                (None, Some(path)) => WritablePatchedDependency::Bare(path.clone()),
+                                (None, Some(path)) => {
+                                    WritablePatchedDependency::Bare(path_in_file(path))
+                                }
                                 // Selector came from the union of both maps;
                                 // it must appear in at least one.
                                 (None, None) => unreachable!(
@@ -1135,23 +1153,6 @@ fn pnpm_repo(url: &str) -> String {
         Some(hosted) if url.starts_with("ssh://") => hosted.scp_url(),
         _ => url.to_string(),
     }
-}
-
-fn registry_tarball_url_is_not_derivable(
-    name: &str,
-    version: &str,
-    tarball_url: Option<&str>,
-) -> bool {
-    let Some(url) = tarball_url else {
-        return false;
-    };
-    let basename = name.rsplit('/').next().unwrap_or(name);
-    let expected_suffix = format!("/-/{basename}-{version}.tgz");
-    let path_only = url.split_once('?').map_or(url, |(path, _)| path);
-    let path_only = path_only
-        .split_once('#')
-        .map_or(path_only, |(path, _)| path);
-    !path_only.ends_with(&expected_suffix)
 }
 
 fn pruned_time_entries(
@@ -1271,6 +1272,9 @@ pub(super) struct WritablePnpmLockfile {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WritableSettings {
+    /// Written only when true, as pnpm writes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    add_missing_peer_types: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_dedupe: Option<bool>,
     auto_install_peers: bool,

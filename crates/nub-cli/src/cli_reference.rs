@@ -739,3 +739,115 @@ fn every_registered_word_is_documented_or_omitted() {
         .collect();
     assert!(missing.is_empty(), "undocumented commands: {missing:?}");
 }
+
+/// What the engine's `install` and `ci` take and Nub's don't: the commands, the options, and
+/// why they do without them.
+const LEFT_OUT: &[(&[&str], &[&str], &str)] = &[
+    (&["install"], &["--dry-run"], "no setting does it either"),
+    (
+        &["install"],
+        &[
+            "--merge-git-branch-lockfiles",
+            "--no-side-effects-cache",
+            "--no-verify-store-integrity",
+            "--public-hoist-pattern",
+            "--resolution-mode",
+            "--side-effects-cache",
+            "--verify-store-integrity",
+        ],
+        "a setting does the same",
+    ),
+    (
+        &["install", "ci"],
+        &[
+            "--disable-global-virtual-store",
+            "--disable-gvs",
+            "--enable-global-virtual-store",
+            "--enable-gvs",
+        ],
+        "a setting does the same, and no help names them",
+    ),
+    (
+        &["install"],
+        &["-w"],
+        "without packages, an install covers the whole workspace anyway",
+    ),
+    (
+        &["ci"],
+        &[
+            "--frozen-lockfile",
+            "--no-frozen-lockfile",
+            "--no-prefer-frozen-lockfile",
+            "--prefer-frozen-lockfile",
+        ],
+        "it's always frozen",
+    ),
+];
+
+/// `nub install` and `nub ci` have parsers of their own, so an option that only the engine
+/// gets is refused there and nothing else tells.
+#[test]
+fn install_and_ci_take_what_the_engines_do() {
+    #[derive(usage_rs::Cli)]
+    #[usage(name = "nub")]
+    #[allow(dead_code)]
+    struct Install {
+        #[usage(flatten)]
+        args: aube::commands::install::InstallArgs,
+    }
+    #[derive(usage_rs::Cli)]
+    #[usage(name = "nub")]
+    #[allow(dead_code)]
+    struct Ci {
+        #[usage(flatten)]
+        args: aube::commands::ci::CiArgs,
+    }
+    let nub = crate::cli::Cli::spec().root;
+    let globals = nub.flags.iter().filter(|flag| flag.flag.global);
+    let globals: Vec<String> = globals.flat_map(spellings).collect();
+    let mut problems = Vec::new();
+    for (command, engine) in [("install", Install::spec().root), ("ci", Ci::spec().root)] {
+        let ours = nub.subcommands.iter().find(|sub| sub.cmd.name == command);
+        let ours = ours.expect("the command is registered").flags.iter();
+        let ours: Vec<String> = ours.flat_map(spellings).chain(globals.clone()).collect();
+        let theirs: Vec<String> = engine.flags.iter().flat_map(spellings).collect();
+        let left_out = LEFT_OUT.iter().filter(|(of, ..)| of.contains(&command));
+        let left_out: Vec<&str> = left_out
+            .flat_map(|(_, options, _)| *options)
+            .copied()
+            .collect();
+        let refused = |option: &&String| {
+            !ours.contains(option)
+                && crate::setting_options::span(std::slice::from_ref(*option)).is_none()
+        };
+        for option in theirs.iter().filter(refused) {
+            if !left_out.contains(&option.as_str()) {
+                problems.push(format!(
+                    "the engine takes `{command} {option}` and `nub {command}` refuses it: add it \
+                     to the parser and hand it on, or list it in `LEFT_OUT` with the reason"
+                ));
+            }
+        }
+        for option in left_out {
+            let is_missing =
+                theirs.iter().any(|it| it == option) && !ours.iter().any(|it| it == option);
+            if !is_missing {
+                problems.push(format!(
+                    "`{command} {option}` is no longer left out: take it off `LEFT_OUT`"
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Every way to type `flag`, the hidden ones included.
+fn spellings(flag: &FlagMeta<'_>) -> Vec<String> {
+    let shorts = flag
+        .flag
+        .shorts
+        .iter()
+        .map(|short| format!("-{}", *short as char));
+    let longs = flag.flag.longs.iter().map(|long| format!("--{long}"));
+    shorts.chain(longs).collect()
+}

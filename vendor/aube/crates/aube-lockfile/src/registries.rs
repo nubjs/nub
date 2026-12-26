@@ -10,7 +10,7 @@
 use crate::pnpm::respell_reference;
 use crate::{LockedPackage, LockfileGraph};
 use aube_util::named_registry::split_registry_version;
-use aube_util::overrides::{Above, Blocks};
+use aube_util::overrides::{Above, Blocks, Declared};
 use aube_util::{NamedRegistries, NamedRegistry};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -173,7 +173,9 @@ impl LockfileGraph {
                     if parent.is_own_dependency(name)
                         && let Some(locked) = target.and_then(|key| self.packages.get(&key))
                         && let version = &locked.version
-                        && let Some(picked) = selection.pick(&rules, name, version, version, above)
+                        && let declared =
+                            Declared::new(name, version, Some(parent.section_of(name)))
+                        && let Some(picked) = selection.pick(&rules, declared, above)
                         && let Some((specifier, request)) = ask(name, picked)
                         && aube_semver::satisfies(version, &request.range)
                     {

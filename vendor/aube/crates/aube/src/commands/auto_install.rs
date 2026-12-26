@@ -1,6 +1,7 @@
 use std::future::Future;
 
-use miette::{IntoDiagnostic, WrapErr, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{WrapErr, miette};
 
 use super::install;
 

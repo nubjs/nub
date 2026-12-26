@@ -17,7 +17,9 @@
 //! `name@version` only for the linker apply, the graph-hash fold, and
 //! the `(patch_hash=…)` dep-path suffix.
 
-use std::collections::BTreeMap;
+use crate::{LocalSource, LockedPackage};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// Classification of a single `patchedDependencies` key. The `name` is
 /// the group a resolved version is matched against; borrows the source
@@ -102,10 +104,10 @@ fn split_name_selector(key: &str) -> Option<(&str, &str)> {
 /// trims to `*`, else `Range`; an invalid non-`*` selector errors; a
 /// bare/empty-selector key → `All`.
 ///
-/// One selector shape reaches further than pnpm's grammar: a
-/// `<protocol>:` tail. pnpm rejects it, bun accepts it, and a bun
-/// project in the wild uses it — opencode patches
-/// `ghostty-web@github:anomalyco/ghostty-web#83c0a07`. Bun does not
+/// One selector shape reaches further than pnpm's grammar: an address,
+/// either a `<protocol>:` tail or the path of an archive. pnpm rejects
+/// it, bun accepts it, and a bun project in the wild uses it — opencode
+/// patches `ghostty-web@github:anomalyco/ghostty-web#83c0a07`. Bun does not
 /// parse these keys at all: `Package.rs` hashes the whole key and
 /// `patchPackage.rs` looks a package up under `<name>@<resolution>`, so
 /// the key is an exact-match token over the package's resolved identity.
@@ -128,15 +130,14 @@ pub fn classify_patch_key(key: &str) -> Result<PatchKeyForm<'_>, InvalidPatchRan
     match classify_pnpm_patch_key(key) {
         Err(invalid) => {
             // Reached only once pnpm's own grammar has already rejected
-            // the selector, so no key that classifies today changes
-            // classification. A semver range cannot contain a `:`, so the
-            // two shapes cannot overlap either way, and the gate is a
-            // protocol TOKEN rather than the presence of a colon, so
-            // `foo@^^1:2` still errors.
+            // the selector, so no key of pnpm's changes classification.
+            // The gate is a protocol TOKEN rather than the presence of a
+            // colon, so `foo@^^1:2` still errors.
             let Some((name, selector)) = split_name_selector(key) else {
                 return Err(invalid);
             };
-            if crate::version_protocol(selector).is_some() {
+            let is_archive = LocalSource::path_looks_like_tarball(Path::new(selector));
+            if is_archive || crate::version_protocol(selector).is_some() {
                 return Ok(PatchKeyForm::Exact {
                     name,
                     version: selector,
@@ -207,6 +208,16 @@ impl Group<'_> {
             all: None,
         }
     }
+}
+
+/// The name by which a patch finds a package that is installed under another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchNames {
+    /// The package's own, as in pnpm and Bun. A key that names the alias finds nothing.
+    Registry,
+    /// The one of its folder, as in npm. A key that finds nothing so goes by the package's
+    /// own name: npm refuses it, and earlier versions of this tool wrote it.
+    Folder,
 }
 
 /// Declared `patchedDependencies` keys indexed by package name.
@@ -291,29 +302,41 @@ impl<'a> PatchGroups<'a> {
         Ok(group.all)
     }
 
-    /// Resolve a graph package by the name pnpm would match it under:
-    /// its REGISTRY name, never the folder it is installed as.
-    ///
-    /// pnpm keeps no separate node for an npm-aliased install —
-    /// `odd-alias: npm:is-odd@3.0.1` resolves to the `is-odd@3.0.1`
-    /// node, and `getPatchInfo(patchedDependencies, pkg.name,
-    /// pkg.version)` matches it on the resolved manifest name. So a key
-    /// declared against the registry name patches the alias too, and a
-    /// key naming the ALIAS matches nothing at all — no manifest is
-    /// named `odd-alias`. Aube keeps the alias as its own
-    /// `LockedPackage` because the linker needs it to place
-    /// `node_modules/<alias>`, so pnpm's rule has to be applied
-    /// explicitly here instead of falling out of the graph shape.
-    ///
-    /// A key only an alias name would match is dead config under this
-    /// rule; [`unused_patch_keys`] finds it — along with every other key
-    /// nothing matches — so a caller can refuse the install rather than
-    /// leave the user with a silently unapplied patch.
-    pub fn resolve_package(
+    /// The packages that have a patch, by dep path, each with the patch's key or the ranges
+    /// that both match it.
+    fn matches<'p>(
         &self,
-        pkg: &crate::LockedPackage,
-    ) -> Result<Option<&'a str>, PatchKeyConflict> {
-        self.resolve(pkg.registry_name(), &pkg.version)
+        packages: &'p BTreeMap<String, LockedPackage>,
+        names: PatchNames,
+    ) -> impl Iterator<
+        Item = (
+            &'p str,
+            &'p LockedPackage,
+            Result<&'a str, PatchKeyConflict>,
+        ),
+    > {
+        let by_folder = |pkg: &LockedPackage| self.resolve(&pkg.name, &pkg.version);
+        let taken: BTreeSet<&str> = match names {
+            PatchNames::Registry => BTreeSet::new(),
+            PatchNames::Folder => {
+                let keys = packages.values().filter_map(|pkg| by_folder(pkg).ok());
+                keys.flatten().collect()
+            }
+        };
+        packages.iter().filter_map(move |(dep_path, pkg)| {
+            let folder = match names {
+                PatchNames::Folder => by_folder(pkg).transpose(),
+                PatchNames::Registry => None,
+            };
+            let key = folder.or_else(|| {
+                let key = self
+                    .resolve(pkg.registry_name(), &pkg.version)
+                    .transpose()?;
+                let is_taken = key.as_ref().is_ok_and(|key| taken.contains(key));
+                (!is_taken).then_some(key)
+            });
+            Some((dep_path.as_str(), pkg, key?))
+        })
     }
 }
 
@@ -340,17 +363,16 @@ pub struct UnusedPatchKey<'a> {
 /// gate raises it.
 pub fn unused_patch_keys<'a>(
     source_keys: impl Iterator<Item = &'a str>,
-    packages: &BTreeMap<String, crate::LockedPackage>,
+    packages: &BTreeMap<String, LockedPackage>,
+    names: PatchNames,
 ) -> Result<Vec<UnusedPatchKey<'a>>, InvalidPatchRange> {
     let declared: Vec<&'a str> = source_keys.collect();
     let groups = PatchGroups::build(declared.iter().copied())?;
     if groups.is_empty() {
         return Ok(Vec::new());
     }
-    let matched: std::collections::BTreeSet<&str> = packages
-        .values()
-        .filter_map(|pkg| groups.resolve_package(pkg).ok().flatten())
-        .collect();
+    let matches = groups.matches(packages, names);
+    let matched: BTreeSet<&str> = matches.filter_map(|(_, _, key)| key.ok()).collect();
     let alias_spelling = |source_key: &str| -> Option<String> {
         packages.values().find_map(|pkg| {
             let registry_name = pkg.alias_of.as_deref()?;
@@ -387,19 +409,19 @@ impl From<InvalidPatchRange> for PatchResolveError {
 ///
 /// The declared keys may be exact, a range, `*`, or a bare name; each package gets
 /// the patch pnpm's `getPatchInfo` picks for it, the rule the linker, the graph
-/// hash and the drift check go by too. Registry packages only: pnpm's patch
-/// workflow targets registry versions, and git/file sources don't carry a
-/// comparable version selector. A selector without a recorded hash (bun.lock
-/// conversions, pnpm v8 lockfiles) gives nothing. One without a path is enough: the
-/// pnpm reader drops the paths, and leaving its hashes out of a re-emit would
-/// rewrite every patched package's identity.
+/// hash and the drift check go by too. A package from an archive or a git repository
+/// goes by the version in its manifest, and pnpm 11 and later refuse a frozen install
+/// without its hash. They don't patch a folder. A selector without a recorded hash
+/// (bun.lock conversions, pnpm v8 lockfiles) gives nothing. One without a path is
+/// enough: the pnpm reader drops the paths, and leaving its hashes out of a re-emit
+/// would rewrite every patched package's identity.
 pub fn patch_hashes(
     graph: &crate::LockfileGraph,
 ) -> Result<BTreeMap<&str, &str>, PatchResolveError> {
     let mut hashes = BTreeMap::new();
     // Deduped: a key present in both maps would double-push into a range group and
     // manufacture a false conflict.
-    let selectors: std::collections::BTreeSet<&str> = graph
+    let selectors: BTreeSet<&str> = graph
         .patched_dependency_hashes
         .keys()
         .chain(graph.patched_dependencies.keys())
@@ -409,15 +431,19 @@ pub fn patch_hashes(
         return Ok(hashes);
     }
     let groups = PatchGroups::build(selectors.into_iter())?;
-    for (dep_path, pkg) in &graph.packages {
-        if pkg.local_source.is_some() {
+    for (dep_path, pkg, key) in groups.matches(&graph.packages, PatchNames::Registry) {
+        let is_packed = matches!(
+            pkg.local_source,
+            None | Some(
+                LocalSource::Tarball(_) | LocalSource::RemoteTarball(_) | LocalSource::Git(_)
+            )
+        );
+        if !is_packed {
             continue;
         }
-        let selector = groups
-            .resolve_package(pkg)
-            .map_err(PatchResolveError::Conflict)?;
-        if let Some(hash) = selector.and_then(|it| graph.patched_dependency_hashes.get(it)) {
-            hashes.insert(dep_path.as_str(), hash.as_str());
+        let key = key.map_err(PatchResolveError::Conflict)?;
+        if let Some(hash) = graph.patched_dependency_hashes.get(key) {
+            hashes.insert(dep_path, hash.as_str());
         }
     }
     Ok(hashes)
@@ -432,24 +458,18 @@ pub fn patch_hashes(
 /// installed packages — the pre-resolution behavior for exact keys.
 pub fn resolve_patched_by_version<V: Clone>(
     source: &BTreeMap<String, V>,
-    packages: &BTreeMap<String, crate::LockedPackage>,
+    packages: &BTreeMap<String, LockedPackage>,
+    names: PatchNames,
 ) -> Result<BTreeMap<String, V>, PatchResolveError> {
     if source.is_empty() {
         return Ok(BTreeMap::new());
     }
     let groups = PatchGroups::build(source.keys().map(String::as_str))?;
     let mut out = BTreeMap::new();
-    for pkg in packages.values() {
-        let spec = pkg.spec_key();
-        if out.contains_key(&spec) {
-            continue;
-        }
-        if let Some(source_key) = groups
-            .resolve_package(pkg)
-            .map_err(PatchResolveError::Conflict)?
-            && let Some(value) = source.get(source_key)
-        {
-            out.insert(spec, value.clone());
+    for (_, pkg, key) in groups.matches(packages, names) {
+        let key = key.map_err(PatchResolveError::Conflict)?;
+        if let Some(value) = source.get(key) {
+            out.entry(pkg.spec_key()).or_insert_with(|| value.clone());
         }
     }
     Ok(out)
@@ -549,6 +569,14 @@ mod tests {
                 version: "file:./vendor/pkg",
             }
         );
+        // `bun patch` writes a local archive's path as `bun.lock` has it.
+        assert_eq!(
+            classify_patch_key("pkg@./vendor/pkg-1.0.0.tgz").unwrap(),
+            PatchKeyForm::Exact {
+                name: "pkg",
+                version: "./vendor/pkg-1.0.0.tgz",
+            }
+        );
         // The gate is a protocol TOKEN, not the presence of a colon, so a
         // typo stays an error rather than becoming a key that silently
         // matches nothing.
@@ -568,6 +596,7 @@ mod tests {
         // it.
         for key in [
             "is-positive@file:./vendor",
+            "is-positive@vendor/is-positive.tgz",
             "ghostty-web@github:anomalyco/ghostty-web#83c0a07",
         ] {
             assert!(classify_patch_key(key).is_ok(), "bun grammar takes {key:?}");
@@ -716,7 +745,8 @@ mod tests {
         ]
         .into();
 
-        let resolved = resolve_patched_by_version(&source, &packages).unwrap();
+        let resolved =
+            resolve_patched_by_version(&source, &packages, PatchNames::Registry).unwrap();
         assert_eq!(
             resolved.get("foo@1.0.0").map(String::as_str),
             Some("patches/foo.patch")
@@ -759,7 +789,8 @@ mod tests {
         )]
         .into();
 
-        let resolved = resolve_patched_by_version(&source, &packages).unwrap();
+        let resolved =
+            resolve_patched_by_version(&source, &packages, PatchNames::Registry).unwrap();
         // The alias entry is keyed by the ALIAS spec_key — what the
         // linker's `Patches` map and the graph-hash fold look up — not by
         // the registry name the selector was written against.
@@ -787,12 +818,17 @@ mod tests {
         // pnpm resolves on the registry name, so nothing is named
         // `odd-alias` and the key patches nothing.
         assert!(
-            resolve_patched_by_version(&source, &packages)
+            resolve_patched_by_version(&source, &packages, PatchNames::Registry)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            unused_patch_keys(source.keys().map(String::as_str), &packages).unwrap(),
+            unused_patch_keys(
+                source.keys().map(String::as_str),
+                &packages,
+                PatchNames::Registry
+            )
+            .unwrap(),
             vec![UnusedPatchKey {
                 source_key: "odd-alias@3.0.1",
                 registry_name_spelling: Some("is-odd@3.0.1".to_string()),
@@ -822,7 +858,12 @@ mod tests {
         .into();
 
         assert_eq!(
-            unused_patch_keys(source.keys().map(String::as_str), &packages).unwrap(),
+            unused_patch_keys(
+                source.keys().map(String::as_str),
+                &packages,
+                PatchNames::Registry
+            )
+            .unwrap(),
             vec![UnusedPatchKey {
                 source_key: "ghost@1.0.0",
                 registry_name_spelling: None,
@@ -840,7 +881,7 @@ mod tests {
         ]
         .into();
         assert!(matches!(
-            resolve_patched_by_version(&source, &packages),
+            resolve_patched_by_version(&source, &packages, PatchNames::Registry),
             Err(PatchResolveError::Conflict(_))
         ));
     }

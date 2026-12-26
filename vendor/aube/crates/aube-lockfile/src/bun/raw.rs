@@ -1,3 +1,4 @@
+use super::source::with_name;
 use crate::DepType;
 use aube_util::overrides::OverrideMap;
 use serde::Deserialize;
@@ -21,7 +22,7 @@ pub(super) struct RawBunLockfile {
     /// bun 1.1+ top-level `patchedDependencies:` block. Map of
     /// `pkg@version` selector → relative patch file path.
     #[serde(default, rename = "patchedDependencies")]
-    pub(super) patched_dependencies: BTreeMap<String, String>,
+    pub(super) patched_dependencies: serde_json::Map<String, serde_json::Value>,
     /// bun 1.1+ top-level `trustedDependencies:` — a package-name
     /// allowlist for lifecycle script execution.
     #[serde(default, rename = "trustedDependencies")]
@@ -33,6 +34,10 @@ pub(super) struct RawBunLockfile {
     /// bun 1.2+ named catalogs (`catalogs: { evens: { foo: "^2" } }`).
     #[serde(default)]
     pub(super) catalogs: BTreeMap<String, BTreeMap<String, String>>,
+    /// What the project's `packageExtensions` did, by `name@version`, from Bun 1.4.4 on. See
+    /// [`crate::AppliedExtension`].
+    #[serde(default, rename = "packageExtensions")]
+    pub(super) package_extensions: serde_json::Value,
     /// Unknown top-level fields preserved verbatim so a future bun
     /// bump (or anything hand-authored we don't model) round-trips
     /// without getting silently stripped.
@@ -95,7 +100,8 @@ impl RawBunWorkspace {
     /// The dependencies bun links into the workspace's `node_modules`. A
     /// required peer is one of them, so leaving it out would break the imports
     /// of it. A peer in `optionalPeers` is not: bun links it only when some
-    /// other dependency brings it, and then that one's specifier counts. A peer
+    /// other dependency brings it, and then that one's specifier counts, or when it
+    /// names a project, which the reader sees to. A peer
     /// that another section declares as well keeps that section's one row, and
     /// `LockfileGraph::required_peers` says that a production install has it too.
     pub(super) fn linked_dependencies(&self) -> Vec<(&str, &str, DepType)> {
@@ -184,8 +190,8 @@ impl BunEntry {
         let ident = arr
             .first()
             .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("package '{key}' has no ident string at position 0"))?
-            .to_string();
+            .ok_or_else(|| format!("package '{key}' has no ident string at position 0"))?;
+        let ident = with_name(key, ident);
 
         let mut meta = RawBunMeta::default();
         let mut integrity: Option<String> = None;

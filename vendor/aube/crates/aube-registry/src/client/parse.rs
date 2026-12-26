@@ -1,5 +1,42 @@
-use crate::Error;
+use crate::{Error, ExactVersionPackument, ExactVersionPackumentSeed};
 use serde::de::DeserializeSeed;
+
+/// What a response body is decoded into.
+///
+/// An async function is compiled in every crate that polls it, together with all the generic
+/// code it calls. This method isn't generic, so a packument's deserializer, 0.4 MB of machine
+/// code, is in the binary once and not once per crate.
+pub(super) trait ResponseBody: Sized {
+    fn decode(bytes: &[u8]) -> Result<Self, sonic_rs::Error>;
+}
+
+macro_rules! response_bodies {
+    ($($body:ty),+) => {
+        $(impl ResponseBody for $body {
+            fn decode(bytes: &[u8]) -> Result<Self, sonic_rs::Error> {
+                sonic_rs::from_slice(bytes)
+            }
+        })+
+    };
+}
+
+response_bodies!(
+    crate::Packument,
+    crate::PackumentTrustHistory,
+    crate::VersionMetadata,
+    serde_json::Value
+);
+
+/// Not generic, for the reason that [`ResponseBody`] gives.
+fn decode_exact_version(
+    bytes: &[u8],
+    version: &str,
+) -> Result<ExactVersionPackument, sonic_rs::Error> {
+    let mut deserializer = sonic_rs::Deserializer::from_slice(bytes);
+    let decoded = ExactVersionPackumentSeed { version }.deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(decoded)
+}
 
 /// Bytes of surrounding payload to quote on either side of a decode
 /// failure. Wide enough to carry the offending key and its value,
@@ -50,7 +87,7 @@ pub(super) async fn parse_full_response<T>(
     context: &str,
 ) -> Result<T, Error>
 where
-    T: serde::de::DeserializeOwned,
+    T: ResponseBody,
 {
     let body_t0 = std::time::Instant::now();
     let bytes = resp.bytes().await?;
@@ -70,7 +107,7 @@ where
     // and only collapsed into the same `Error::Io(InvalidData)` for
     // the user, so we keep the single-parser shape.
     let parse_t0 = std::time::Instant::now();
-    let result = sonic_rs::from_slice::<T>(&bytes).map_err(|e| Error::Decode {
+    let result = T::decode(&bytes).map_err(|e| Error::Decode {
         context: context.to_string(),
         locator: excerpt(&bytes, e.offset()),
         message: e.to_string(),
@@ -84,13 +121,10 @@ where
     result
 }
 
-pub(super) async fn parse_full_response_seed<S, T>(
+pub(super) async fn parse_exact_version(
     resp: reqwest::Response,
-    seed: S,
-) -> Result<T, Error>
-where
-    for<'de> S: DeserializeSeed<'de, Value = T>,
-{
+    version: &str,
+) -> Result<ExactVersionPackument, Error> {
     let body_t0 = std::time::Instant::now();
     let bytes = resp.bytes().await?;
     let body_size = bytes.len();
@@ -101,13 +135,7 @@ where
         || format!(r#"{{"bytes":{}}}"#, body_size),
     );
     let parse_t0 = std::time::Instant::now();
-    let mut deserializer = sonic_rs::Deserializer::from_slice(&bytes);
-    let result = seed
-        .deserialize(&mut deserializer)
-        .and_then(|value| {
-            deserializer.end()?;
-            Ok(value)
-        })
+    let result = decode_exact_version(&bytes, version)
         .map_err(|error| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)));
     aube_util::diag::event_lazy(
         aube_util::diag::Category::Registry,

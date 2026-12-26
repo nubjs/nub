@@ -1,7 +1,7 @@
 //! In-place editor for `.npmrc` files.
 //!
 //! `aube login` / `aube logout` need to set or remove single keys in the
-//! user's `~/.npmrc` without disturbing the rest of the file. The registry
+//! user's `.npmrc` without disturbing the rest of the file. The registry
 //! crate already has a *reader* (`NpmConfig::load`) which collapses the
 //! file into a typed struct — that's lossy for rewriting (comments,
 //! ordering, env-var placeholders all get thrown away). This module keeps
@@ -10,8 +10,9 @@
 //! Lines are read and written through [`aube_npmrc`], the same grammar every
 //! reader applies, so a value that holds `#`, `;` or `=` reads back as set.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub, registry_uri_key_pub};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::path::{Path, PathBuf};
 
 /// Re-export of [`registry_uri_key_pub`] under the name used elsewhere
@@ -144,7 +145,7 @@ impl NpmrcEdit {
     /// the final component when `path` is a symlink. Writes into a
     /// sibling temp file and `rename`s over the real target — on POSIX
     /// the rename is atomic, so a crash/OOM/disk-full mid-write leaves
-    /// the original `~/.npmrc` intact rather than truncated (which
+    /// the original file intact rather than truncated (which
     /// would silently wipe every stored auth token).
     pub fn save(&self, path: &Path) -> miette::Result<()> {
         // The user file holds settings and credentials for every project, so it
@@ -158,6 +159,7 @@ impl NpmrcEdit {
         aube_util::fs_atomic::atomic_write(&write_path, self.render().as_bytes())
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", write_path.display()))?;
+        aube_registry::config::reread_npmrc();
         // .npmrc commonly holds _authToken values. Default umask
         // leaves the file at 0644 after the rename, readable by every
         // other user on a shared host. Force 0600 so only the owner
@@ -211,32 +213,12 @@ pub fn resolve_registry(flag: Option<&str>, scope: Option<&str>) -> miette::Resu
     Ok(config.registry)
 }
 
-/// `~/.npmrc`, or an error if we can't locate the user's home directory.
-///
-/// Reads HOME first (every Unix, and POSIX-compat Windows toolchains
-/// that set it). Falls back to USERPROFILE on Windows since vanilla
-/// Windows does not set HOME. Old code was HOME-only, so `aube login`
-/// on a native Windows shell errored out with "$HOME is not set"
-/// instead of using C:\Users\<user>\.npmrc. Same issue would make
-/// `aube logout` fail and `aube config` never find the user file.
+/// The user's `.npmrc`, which is the one that the reader takes, or an error if we can't
+/// locate the user's home directory.
 pub fn user_npmrc_path() -> miette::Result<PathBuf> {
-    let home = read_home_env().ok_or_else(|| {
+    aube_registry::config::user_npmrc_path().ok_or_else(|| {
         miette!("could not locate home directory. set HOME or USERPROFILE to point at ~/.npmrc")
-    })?;
-    Ok(home.join(".npmrc"))
-}
-
-fn read_home_env() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("HOME") {
-        return Some(PathBuf::from(h));
-    }
-    #[cfg(windows)]
-    {
-        if let Some(p) = std::env::var_os("USERPROFILE") {
-            return Some(PathBuf::from(p));
-        }
-    }
-    None
+    })
 }
 
 #[cfg(test)]

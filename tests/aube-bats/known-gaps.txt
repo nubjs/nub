@@ -30,12 +30,6 @@ install.bats|aube install --network-concurrency caps tarball fetches|--network-c
 install.bats|aube install --lockfile-only conflicts with --frozen-lockfile|flag-conflict validation not wired
 ci.bats|aube clean-install is an alias for aube ci|clean-install alias not wired
 ci.bats|aube clean-install --enable-global-virtual-store overrides the CI default|clean-install alias not wired
-lockfile_dir.bats|aube install --lockfile-dir: writes lockfile to the named dir, not the project root|--lockfile-dir not wired
-lockfile_dir.bats|aube install --lockfile-dir: importer key is the project's relative path|--lockfile-dir not wired
-lockfile_dir.bats|aube install --lockfile-dir: creates the target directory if missing|--lockfile-dir not wired
-lockfile_dir.bats|aube install --lockfile-dir: refuses to write a lockfile already used by another project|--lockfile-dir not wired
-lockfile_dir.bats|aube install --lockfile-dir: refuses to clobber a parent dir that is itself a project|--lockfile-dir not wired
-lockfile_dir.bats|aube install --lockfile-dir: warm install reads the relocated lockfile|--lockfile-dir not wired
 
 # ── install --dry-run not wired (new 1.25.x resolution-preview surface) ─────
 install.bats|aube install --dry-run resolves without writing lockfile or node_modules|install --dry-run not wired

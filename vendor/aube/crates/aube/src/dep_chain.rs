@@ -40,6 +40,11 @@ pub async fn scope<F: Future>(future: F) -> F::Output {
     ACTIVE.scope(Arc::new(RwLock::new(None)), future).await
 }
 
+/// Whether an install waits for what runs here.
+pub(crate) fn is_inside_install() -> bool {
+    ACTIVE.try_with(|_| ()).is_ok()
+}
+
 /// Propagate the current install's dependency-chain slot into a spawned task.
 /// Out-of-band callers get an empty slot, preserving the no-context behavior.
 pub fn scope_current<F: Future>(future: F) -> impl Future<Output = F::Output> {

@@ -1,3 +1,4 @@
+use crate::git_workspace::GitWorkspaceDetails;
 use crate::locked_commits::HeldCommit;
 use crate::{Error, ResolveTask};
 use aube_lockfile::{
@@ -298,10 +299,13 @@ pub fn is_non_registry_specifier(s: &str) -> bool {
 /// so git compares by repository and commit. A branch or tag has no commit to compare,
 /// and the commit the lockfile pinned is what reuse is there to keep.
 pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> bool {
-    let Some(declared) = LocalSource::parse(declared, Path::new("")) else {
-        return false;
-    };
-    match (git_source(held), git_source(&declared)) {
+    let declared = LocalSource::parse(declared, Path::new(""));
+    declared.is_some_and(|declared| is_declared_source(held, &declared))
+}
+
+/// [`source_matches_declaration`] for one that is read.
+pub(crate) fn is_declared_source(held: &LocalSource, declared: &LocalSource) -> bool {
+    match (git_source(held), git_source(declared)) {
         (Some(held), Some(declared)) => {
             let names_a_commit = |git_ref: &&str| {
                 git_ref.len() >= 7 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
@@ -350,6 +354,29 @@ pub(crate) fn same_repository(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether the package a lockfile has from `held` is the one that comes from `now`, a git
+/// one perhaps `at_any_commit`. A git package counts by its repository and directory: npm's
+/// and Bun's lockfiles give it another source, and so another key, than a resolve does.
+pub(crate) fn is_same_source(held: &LocalSource, now: &LocalSource, at_any_commit: bool) -> bool {
+    // The key has each path in one spelling, and a URL without the archive's checksum.
+    let same_key = || held.dep_path("") == now.dep_path("");
+    same_git_package(held, now, at_any_commit).unwrap_or_else(same_key)
+}
+
+/// Whether two git sources are one package, or `None` unless they are git sources.
+pub(crate) fn same_git_package(
+    a: &LocalSource,
+    b: &LocalSource,
+    at_any_commit: bool,
+) -> Option<bool> {
+    let (a, b) = (git_source(a)?, git_source(b)?);
+    Some(
+        same_repository(&a.url, &b.url)
+            && a.subpath == b.subpath
+            && (at_any_commit || git_commits_match(&a.resolved, &b.resolved)),
+    )
+}
+
 /// Whether a lockfile edge holds a source rather than a registry version: a
 /// specifier, or the hashed tail of a local package's key (`file+<16 hex>`).
 pub(crate) fn edge_names_a_source(edge: &str) -> bool {
@@ -372,15 +399,20 @@ pub(crate) fn should_block_exotic_subdep(
             .parent
             .as_ref()
             .and_then(|parent| resolved.get(parent))
-            .is_some_and(|pkg| {
-                matches!(
-                    pkg.local_source,
-                    Some(LocalSource::Directory(_))
-                        | Some(LocalSource::Link(_))
-                        | Some(LocalSource::Portal(_))
-                        | Some(LocalSource::Exec(_))
-                )
-            })
+            .is_some_and(is_folder_or_script)
+}
+
+/// Whether `package` is on this disk, where it may depend on anything.
+pub(crate) fn is_folder_or_script(package: &LockedPackage) -> bool {
+    matches!(
+        package.local_source,
+        Some(
+            LocalSource::Directory(_)
+                | LocalSource::Link(_)
+                | LocalSource::Portal(_)
+                | LocalSource::Exec(_)
+        )
+    )
 }
 
 /// Pick the lockfile source representation for a *resolved* hosted-git
@@ -921,7 +953,7 @@ pub(crate) async fn resolve_git_source(
 /// Fetch a remote tarball URL, compute its sha512 integrity, and read
 /// the enclosed `package.json`. Returns a fully-populated
 /// `LocalSource::RemoteTarball` alongside the manifest the resolver's
-/// local-dep branch acts on.
+/// local-dep branch acts on. A hash that is known already is checked.
 pub(crate) async fn resolve_remote_tarball(
     name: &str,
     tarball: &aube_lockfile::RemoteTarballSource,
@@ -938,7 +970,12 @@ pub(crate) async fn resolve_remote_tarball(
         })?;
     let name_owned = name.to_string();
     let url = aube_util::url::redact_url(&tarball.url);
+    let pinned = Some(tarball.integrity.clone()).filter(|pinned| !pinned.is_empty());
     let (integrity, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+        if let Some(pinned) = pinned {
+            aube_store::verify_integrity(&bytes, &pinned)
+                .map_err(|e| Error::Registry(name_owned.clone(), format!("{url}: {e}")))?;
+        }
         let integrity = aube_store::sha512_integrity(&bytes);
 
         // Walk the tarball once to pull out the top-level
@@ -1010,6 +1047,26 @@ pub async fn fetch_tarball_package_json(
         .await
         .map_err(|e| failed(e.to_string()))?;
     read_tarball_package_json(&bytes).map_err(failed)
+}
+
+/// The name that the package in the repository `spec` leads to declares, for a command
+/// that needs it before the install. The install finds the checkout in the cache.
+pub async fn fetch_git_package_name(
+    spec: &str,
+    shallow_hosts: &[String],
+    client: &RegistryClient,
+) -> Result<Option<String>, Error> {
+    if let Some(details) = GitWorkspaceDetails::of(spec, "", &[]) {
+        return Err(Error::GitWorkspaceName(Box::new(details)));
+    }
+    let Some(LocalSource::Git(git)) = LocalSource::parse(spec, Path::new("")) else {
+        return Ok(None);
+    };
+    let shallow = aube_store::git_host_in_list(&git.url, shallow_hosts);
+    let shown = aube_util::url::redact_url(spec);
+    let (_, manifest, _) =
+        resolve_git_source(&shown, &git, None, shallow, client, |_| None).await?;
+    Ok(Some(manifest.name).filter(|name| !name.is_empty()))
 }
 
 async fn probe_remote_package_json(url: &str, client: &RegistryClient) -> Option<Vec<u8>> {

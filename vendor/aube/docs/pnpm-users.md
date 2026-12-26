@@ -97,10 +97,10 @@ aube creates `aube-workspace.yaml`.
 
 aube reads and writes `pnpm-lock.yaml` at **lockfile version 9** — the
 format shipped by pnpm v9 and later. Older pnpm lockfiles (versions 5.x and
-6.0, used by pnpm 8.x and earlier) are not supported and will cause aube
-to refuse the install with
-[`ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION`](/error-codes) (exit code
-`16`).
+6.0, used by pnpm 8.x and earlier) are not supported, and neither is pnpm
+12's optional v13 format. Any command that needs the lockfile fails with
+[`ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT`](/error-codes) (exit code `12`) and
+leaves it as it is.
 
 To upgrade an older pnpm lockfile, run a modern pnpm once to convert it:
 

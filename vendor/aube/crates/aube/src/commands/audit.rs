@@ -16,11 +16,12 @@
 
 use super::DepFilter;
 use super::specifier;
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
 use aube_registry::{Packument, RegistryPackage};
-use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
-use miette::{Context, IntoDiagnostic, miette};
+use aube_util::overrides::{self, Above, Blocks, Declared, OverrideMap, OverrideSelection};
+use miette::{Context, miette};
 use node_semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
@@ -675,7 +676,9 @@ async fn write_fix_overrides(
         let packument = client
             .fetch_packument_cached(&RegistryPackage::configured(&name), &cache_dir)
             .await
-            .map_err(|e| miette!("failed to fetch packument for {name}: {e}"))?;
+            .map_err(|e| {
+                super::install::fetch_failure(&e, format!("failed to fetch {name}: {e}"))
+            })?;
         let installed: Vec<_> = graph
             .packages
             .values()
@@ -784,7 +787,7 @@ fn overrides_declared_dependency(
     .filter_map(|section| section.get(name))
     .any(|spec| {
         OverrideSelection::NPM
-            .pick(&rules, name, spec, spec, above)
+            .pick(&rules, Declared::new(name, spec, None), above)
             .is_some_and(|fix| fix != spec)
     })
 }
@@ -859,7 +862,7 @@ fn drop_lowering(
     loop {
         let rules = overrides::compile(fixes);
         let lowered = requests.iter().find_map(|(range, version)| {
-            let fix = selection.pick(&rules, name, range, range, above)?;
+            let fix = selection.pick(&rules, Declared::new(name, range, None), above)?;
             (Version::parse(fix).ok()? < *version).then(|| (fix.to_string(), version.clone()))
         });
         let Some((fix, version)) = lowered else {
@@ -895,7 +898,7 @@ async fn write_fix_lockfile_update(
         let members = aube_workspace::find_workspace_packages(cwd)
             .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
-        projects.extend(super::member_manifests(cwd, &members)?.0);
+        projects.extend(super::member_manifests(cwd, &members)?);
     }
     let mut resolved = projects.clone();
     for (importer, project) in resolved.iter_mut().filter(|_| raise_pins) {
@@ -909,16 +912,14 @@ async fn write_fix_lockfile_update(
     } else {
         super::load_manifest_or_default(&root)?
     };
-    let (project_versions, project_dirs) = super::update::workspace_members(cwd)?;
-    let mut project_paths = BTreeMap::new();
-    for (name, dir) in project_dirs {
-        project_paths.insert(name, super::workspace_importer_path(cwd, &dir)?);
-    }
+    let members = super::update::workspace_members(cwd)?;
     let workspace_catalogs = super::load_workspace_catalogs(cwd)?;
     let kind = super::lockfile_kind_for_write(cwd)?;
+    let client = super::make_client(cwd);
+    let completed = super::install::with_later_npm_fields(Some(graph), &client, cwd).await?;
+    let graph = completed.as_ref().unwrap_or(graph);
     let resolver = super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
         .with_project_root(cwd.to_path_buf())
-        .with_workspace_member_importers(project_paths)
         .with_vulnerable_ranges(vulnerable_ranges.clone());
     let pnpmfile_flags = crate::pnpmfile::PnpmfileFlags::default();
     let (mut resolver, hooks) = super::ResolveHooks::attach(
@@ -930,10 +931,18 @@ async fn write_fix_lockfile_update(
     )
     .await?;
     let mut new_graph = resolver
-        .resolve_workspace(&resolved, Some(graph), &project_versions)
+        .resolve_workspace(&resolved, Some(graph), &members)
         .await
         .map_err(miette::Report::new)
         .wrap_err("failed to resolve audit fixes")?;
+    super::member_links::assert_members_linked(
+        cwd,
+        kind,
+        &resolved,
+        &new_graph,
+        Some(graph),
+        &Default::default(),
+    );
     hooks
         .finish(resolver, &root, &root_manifest, &mut new_graph)
         .await?;
@@ -1531,8 +1540,8 @@ mod tests {
                     bin_dir: None,
                     has_install_script: false,
                     has_prepare_script: false,
+                    version_missing: false,
                     deprecated: None,
-                    approver: None,
                     npm_user: None,
                 },
             );

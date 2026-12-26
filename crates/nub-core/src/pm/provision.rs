@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 
 use super::registry::{self, VersionDist};
 use super::resolve::PmPin;
+use crate::kept::{has_content, place};
 use crate::pm::extract::extract_tgz;
 use crate::tool_range::ToolRange;
 use crate::version_management::download;
@@ -231,7 +232,7 @@ pub fn provision_pm_announced(
 
     let final_dir = store_version_dir(&pm_store, &dist.version)?;
     let bin = final_dir.join("package").join(&dist.bin_subpath);
-    if bin.is_file() {
+    if has_content(&bin) {
         return Ok(ProvisionedPm {
             bin,
             version: dist.version,
@@ -241,10 +242,10 @@ pub fn provision_pm_announced(
     let _turn = crate::install_lock::install_turn(
         &pm_store,
         &dist.version,
-        || bin.is_file(),
+        || has_content(&bin),
         || crate::install_lock::say_waiting(&format!("{pm} {}", dist.version)),
     );
-    if bin.is_file() {
+    if has_content(&bin) {
         return Ok(ProvisionedPm {
             bin,
             version: dist.version,
@@ -331,7 +332,7 @@ pub fn provision_pm_from_tarball(
 
     // Cache hit on the exact resolved version → done, zero work (the warm re-pin
     // case: `use` on a version already in the store extracts nothing).
-    if bin.is_file() {
+    if has_content(&bin) {
         return Ok(ProvisionedPm {
             bin,
             version: dist.version.clone(),
@@ -437,7 +438,7 @@ fn cached_bin(pm_store: &Path, version: &str) -> Option<PathBuf> {
     let manifest: serde_json::Value =
         crate::package_json::load(pkg_dir.join("package.json")).ok()?;
     let bin = pkg_dir.join(registry::bin_subpath(&manifest)?);
-    bin.is_file().then_some(bin)
+    has_content(&bin).then_some(bin)
 }
 
 /// True when `version` of `pm` is already extracted and runnable in the store —
@@ -614,7 +615,7 @@ fn extract_and_place(
 
     let staging_bin = staging.join("package").join(&dist.bin_subpath);
     let final_bin = final_dir.join("package").join(&dist.bin_subpath);
-    if !staging_bin.is_file() {
+    if !has_content(&staging_bin) {
         bail!(
             "cannot install {pm} {}: the verified package is missing the expected launcher {}",
             dist.version,
@@ -630,116 +631,13 @@ fn extract_and_place(
         })?;
     }
 
-    if final_bin.is_file() {
-        return Ok(());
-    }
-    if final_dir.exists() {
-        return recover_incomplete_version(pm, dist, pm_store, final_dir, &staging);
-    }
-
-    #[cfg(test)]
-    run_before_initial_rename_test_hook(final_dir);
-
-    match std::fs::rename(&staging, final_dir) {
-        Ok(()) => require_launcher(pm, dist, &final_bin),
-        Err(_) if final_bin.is_file() => Ok(()),
-        Err(_) if final_dir.exists() => {
-            recover_incomplete_version(pm, dist, pm_store, final_dir, &staging)
-        }
-        Err(e) => Err(e).with_context(|| placement_context(pm, dist, final_dir)),
-    }
-}
-
-fn recover_incomplete_version(
-    pm: super::Pm,
-    dist: &VersionDist,
-    pm_store: &Path,
-    final_dir: &Path,
-    staging: &Path,
-) -> Result<()> {
-    let final_bin = final_dir.join("package").join(&dist.bin_subpath);
-    if final_bin.is_file() {
-        return Ok(());
-    }
-
-    let quarantine = match move_to_unique_quarantine(pm_store, final_dir, &dist.version) {
-        Ok(path) => path,
-        Err(_) if final_bin.is_file() => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let _quarantine_guard = WorkGuard(quarantine.clone());
-    match std::fs::rename(staging, final_dir) {
-        Ok(()) => require_launcher(pm, dist, &final_bin),
-        Err(_) if final_bin.is_file() => Ok(()),
-        Err(e) => Err(e).with_context(|| placement_context(pm, dist, final_dir)),
-    }
-}
-
-fn move_to_unique_quarantine(pm_store: &Path, final_dir: &Path, version: &str) -> Result<PathBuf> {
-    rename_to_unique_sibling(final_dir, || next_quarantine_path(pm_store, version)).with_context(
-        || {
-            format!(
-                "cannot quarantine incomplete package-manager cache entry {}",
-                final_dir.display()
-            )
-        },
-    )
-}
-
-fn require_launcher(pm: super::Pm, dist: &VersionDist, launcher: &Path) -> Result<()> {
-    if !launcher.is_file() {
-        bail!(
-            "installing {pm} {} did not produce the expected launcher {}",
+    place(&staging, final_dir, &work, || has_content(&final_bin)).with_context(|| {
+        format!(
+            "installing {pm} {} into {}",
             dist.version,
-            launcher.display()
-        );
-    }
-    Ok(())
-}
-
-fn placement_context(pm: super::Pm, dist: &VersionDist, final_dir: &Path) -> String {
-    format!(
-        "installing {pm} {} into {}",
-        dist.version,
-        final_dir.display()
-    )
-}
-
-fn rename_to_unique_sibling(
-    source: &Path,
-    mut next: impl FnMut() -> PathBuf,
-) -> std::io::Result<PathBuf> {
-    loop {
-        let candidate = next();
-        match std::fs::rename(source, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(_)
-                if std::fs::symlink_metadata(source).is_ok()
-                    && std::fs::symlink_metadata(&candidate).is_ok() =>
-            {
-                continue;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-fn next_quarantine_path(pm_store: &Path, version: &str) -> PathBuf {
-    pm_store.join(format!(".tmp-replaced-{version}-{}", crate::rand_suffix()))
-}
-
-#[cfg(test)]
-type BeforeInitialRenameHook = Box<dyn Fn(&Path) + Send>;
-
-#[cfg(test)]
-static BEFORE_INITIAL_RENAME_HOOK: std::sync::Mutex<Option<BeforeInitialRenameHook>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(test)]
-fn run_before_initial_rename_test_hook(final_dir: &Path) {
-    if let Some(hook) = BEFORE_INITIAL_RENAME_HOOK.lock().unwrap().as_ref() {
-        hook(final_dir);
-    }
+            final_dir.display()
+        )
+    })
 }
 
 /// The silent (no announce, no `Installed` line) extract+place for the
@@ -1547,11 +1445,11 @@ mod tests {
             .flatten()
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.starts_with(".tmp-place-") || name.starts_with(".tmp-replaced-"))
+            .filter(|name| name.starts_with(".tmp-"))
             .collect::<Vec<_>>();
         assert!(
             leftovers.is_empty(),
-            "placement work and quarantine dirs are cleaned: {leftovers:?}"
+            "placement work dirs are cleaned: {leftovers:?}"
         );
     }
 
@@ -1602,69 +1500,27 @@ mod tests {
         write_pnpm_tgz(&tgz);
         let dist = fake_pnpm_dist();
         let final_dir = store.join("pm/pnpm/9.12.0");
-        std::fs::create_dir_all(final_dir.join("package")).unwrap();
-        std::fs::write(final_dir.join("stale-sentinel"), "stale").unwrap();
-
-        let provisioned = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store)
-            .expect("a verified replacement repairs an incomplete version entry");
-        assert_eq!(
-            std::fs::read(&provisioned.bin).unwrap(),
-            FAKE_PNPM_LAUNCHER,
-            "the replacement launcher lands at the returned path"
-        );
-        assert!(
-            !final_dir.join("stale-sentinel").exists(),
-            "recovery replaces the whole version entry rather than merging trees"
-        );
-        assert_no_placement_debris(&store.join("pm/pnpm"));
-        let _ = std::fs::remove_dir_all(&store);
-    }
-
-    #[test]
-    fn placement_preserves_a_valid_concurrent_winner() {
-        let store = offline_store_with("from-tarball-winner", "0.0.0-unused");
-        let _ = std::fs::remove_dir_all(store.join("pm"));
-        let pm_store = store.join("pm/pnpm");
-        let final_dir = pm_store.join("9.12.0");
-        let winner_bin = final_dir.join("package/bin/pnpm.cjs");
-        assert!(!final_dir.exists());
-
-        let tgz = store.join("pnpm-9.12.0.tgz");
-        write_pnpm_tgz_with_launcher(&tgz, Some(b"candidate\n"));
-        let hook_target = final_dir.clone();
-        *BEFORE_INITIAL_RENAME_HOOK.lock().unwrap() = Some(Box::new(move |current| {
-            if current == hook_target.as_path() {
-                let winner = current.join("package/bin/pnpm.cjs");
-                std::fs::create_dir_all(winner.parent().unwrap()).unwrap();
-                std::fs::write(winner, b"winner\n").unwrap();
+        for launcher in [None, Some("")] {
+            let _ = std::fs::remove_dir_all(&final_dir);
+            std::fs::create_dir_all(final_dir.join("package/bin")).unwrap();
+            std::fs::write(final_dir.join("stale-sentinel"), "stale").unwrap();
+            if let Some(content) = launcher {
+                std::fs::write(final_dir.join("package/bin/pnpm.cjs"), content).unwrap();
             }
-        }));
-        let provisioned = provision_pm_from_tarball(Pm::Pnpm, &fake_pnpm_dist(), &tgz, &store);
-        *BEFORE_INITIAL_RENAME_HOOK.lock().unwrap() = None;
-        let provisioned = provisioned.expect("a valid concurrent winner is adopted");
 
-        assert_eq!(provisioned.bin, winner_bin);
-        assert_eq!(std::fs::read(&winner_bin).unwrap(), b"winner\n");
-        assert_no_placement_debris(&pm_store);
-        let _ = std::fs::remove_dir_all(&store);
-    }
-
-    #[test]
-    fn quarantine_rename_skips_a_stale_name_collision() {
-        let store = offline_store_with("quarantine-collision", "0.0.0-unused");
-        let source = store.join("9.12.0");
-        let stale_quarantine = store.join("stale-quarantine");
-        let fresh_quarantine = store.join("fresh-quarantine");
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(source.join("incumbent"), "incumbent").unwrap();
-        std::fs::create_dir_all(&stale_quarantine).unwrap();
-        std::fs::write(stale_quarantine.join("sentinel"), "stale").unwrap();
-        let mut candidates = [stale_quarantine.clone(), fresh_quarantine.clone()].into_iter();
-
-        let quarantine = rename_to_unique_sibling(&source, || candidates.next().unwrap()).unwrap();
-        assert_eq!(quarantine, fresh_quarantine);
-        assert!(fresh_quarantine.join("incumbent").is_file());
-        assert!(stale_quarantine.join("sentinel").is_file());
+            let provisioned = provision_pm_from_tarball(Pm::Pnpm, &dist, &tgz, &store)
+                .expect("a verified replacement repairs an incomplete version entry");
+            assert_eq!(
+                std::fs::read(&provisioned.bin).unwrap(),
+                FAKE_PNPM_LAUNCHER,
+                "the replacement launcher lands at the returned path, before it: {launcher:?}"
+            );
+            assert!(
+                !final_dir.join("stale-sentinel").exists(),
+                "recovery replaces the whole version entry rather than merging trees"
+            );
+            assert_no_placement_debris(&store.join("pm/pnpm"));
+        }
         let _ = std::fs::remove_dir_all(&store);
     }
 

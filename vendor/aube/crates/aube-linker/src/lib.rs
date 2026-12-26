@@ -32,13 +32,12 @@ pub use disk_materialize::{
     DiskMaterializePlan, PackageNameMatcher, expand_disk_materialize, package_name_matches,
     set_disk_materialize_expand_hook,
 };
-pub use error::Error;
+pub use error::{Error, still_open_help};
 pub use hoisted::{HoistedPlacements, ReusableHoisted};
 pub use link::build_nested_link_targets;
-pub use materialize::validate_package_link_name;
+pub use materialize::{build_marker_path, dep_link_path, validate_package_link_name};
 pub(crate) use materialize::{invalidate_stale_index_for_package, validate_index_key};
-pub use patches::Patches;
-pub use patches::{apply_multi_file_patch, copy_package_from_store};
+pub use patches::{Patch, PatchError, Patches, apply_multi_file_patch, copy_package_from_store};
 pub use pool::default_linker_parallelism;
 pub use quarantine::strip_quarantine_from_tree;
 pub use sweep::{
@@ -47,6 +46,7 @@ pub use sweep::{
 };
 pub(crate) use sweep::{
     shipped_by_linked_directories, sweep_stale_top_level_entries, try_remove_entry,
+    try_remove_store_entry,
 };
 #[cfg(windows)]
 pub use sys::win_shim_paths;
@@ -177,11 +177,9 @@ pub struct Linker {
     /// patterns in full, so passing `[]` or only-negation means
     /// "hoist nothing". Only consulted when `hoist == true`.
     hoist_pattern: NamePatterns,
-    /// pnpm's `hoist-workspace-packages`: when false, workspace
-    /// packages are not symlinked into the root `node_modules/`.
-    /// Other workspace packages can still resolve them through the
-    /// lockfile's workspace protocol, but plain `require('<ws-pkg>')`
-    /// from the root stops working. Default true.
+    /// pnpm's `hoist-workspace-packages`: when false, the hoist patterns
+    /// don't match workspace packages. The importers that depend on one
+    /// still get it. Default true.
     hoist_workspace_packages: bool,
     /// pnpm's `hoistingLimits` for `node-linker=hoisted`. Isolated
     /// linking ignores this setting because hidden/public hoisting is

@@ -6,6 +6,7 @@
 //! This test recovers that lint at `cargo test` time, for the whole table:
 //!
 //! - a setting is read through its generated `resolved::<name>` accessor, or
+//!   through `resolved::<name>_explicit`, which returns `None` for an unset one, or
 //! - `settings.toml` says who reads it instead, one `readBy` entry per declared
 //!   source, and the code each entry names is really there.
 //!
@@ -163,7 +164,8 @@ fn declared_sources(s: &SettingMeta) -> BTreeSet<&'static str> {
 fn reader_problems(s: &SettingMeta, corpus: &str, code_of: impl Fn(&str) -> String) -> Vec<String> {
     let accessor = snake_case(s.name);
     let name = s.name;
-    let has_caller = corpus_has_accessor_call(corpus, &accessor);
+    let has_caller = corpus_has_accessor_call(corpus, &accessor)
+        || corpus_has_accessor_call(corpus, &format!("{accessor}_explicit"));
     if s.read_by.is_empty() {
         return if has_caller {
             Vec::new()
@@ -255,6 +257,7 @@ fn the_audit_catches_a_setting_without_a_reader() {
     );
     assert!(problems(ALL, "", "read_it()").is_empty());
     assert!(problems(&[], "resolved::ignore_scripts(ctx)", "").is_empty());
+    assert!(problems(&[], "resolved::ignore_scripts_explicit(ctx)", "").is_empty());
 }
 
 /// Lock in the word-boundary behavior of `corpus_has_accessor_call`

@@ -1,0 +1,21 @@
+# Printing for nub and the vendored engine, which waits for a slow reader. nub-core
+# links it into the size-sensitive nub-launcher too, so it stays this small.
+#
+# SELF-CONTAINED MANIFEST (no `*.workspace = true`), for the reason given in
+# crates/nub-host-guard/Cargo.toml: nub-launcher and vendor/aube reach this crate
+# from workspaces of their own.
+[package]
+name = "nub-output"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/nubjs/nub"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

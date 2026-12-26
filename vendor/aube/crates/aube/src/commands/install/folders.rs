@@ -1,4 +1,5 @@
-//! The `file:` folders of a lockfile that is converted.
+//! What a lockfile that is converted has to have resolved again: the projects' `file:`
+//! folders, and their own peers.
 //!
 //! npm links such a folder, and installs its dependencies in it when it is inside the
 //! project. The others copy it, and its dependencies are like a package's. What one
@@ -6,28 +7,27 @@
 //! its version nor what a folder inside it depends on. So each is resolved again from
 //! its `package.json`, as the new package manager does it, with the versions the lockfile
 //! has.
+//!
+//! Yarn installs no peer of a project itself, npm and Bun only the required ones, and pnpm
+//! all of them. A frozen install refuses a lockfile that lacks one its package manager
+//! installs, so those are resolved too.
 
-use aube_lockfile::{LocalSource, LockfileGraph, LockfileKind};
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, LockfileKind};
 use aube_manifest::PackageJson;
 use miette::Context;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Put the `file:` folders that the projects of `graph` depend on into the form of
-/// `target`.
-pub(super) async fn resolve_folders(
+/// `target`, and add the peers of the projects that it installs.
+pub(super) async fn resolve_folders_and_peers(
     graph: &mut LockfileGraph,
     target: LockfileKind,
     project_dir: &Path,
     manifest: &PackageJson,
 ) -> miette::Result<()> {
-    let (versions, dirs) = crate::commands::update::workspace_members(project_dir)?;
-    let mut members = BTreeMap::new();
-    for (name, dir) in dirs {
-        let path = crate::commands::workspace_importer_path(project_dir, &dir)?;
-        members.insert(name, path);
-    }
-    let is_member = |path: &str| members.values().any(|member| member == path);
+    let members = crate::commands::update::workspace_members(project_dir)?;
+    let is_member = |path: &str| members.iter().any(|(_, member)| member.importer == path);
     // npm's links to a folder inside the project, each with its own dependencies.
     let linked = graph.file_link_importers().into_iter();
     let linked: BTreeSet<String> = linked
@@ -36,7 +36,9 @@ pub(super) async fn resolve_folders(
         .collect();
 
     let read = |dir: &Path| PackageJson::from_path(&dir.join("package.json")).ok();
-    let mut folders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut again: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut has_folders = false;
+    let installs_peers = !matches!(target, LockfileKind::Yarn | LockfileKind::YarnBerry);
     let mut projects = Vec::new();
     for importer in graph
         .importers
@@ -71,31 +73,63 @@ pub(super) async fn resolve_folders(
                 peers.extend(folder.peer_dependencies.into_keys());
             }
         }
+        has_folders |= !names.is_empty();
+        let declared = |name| sections.iter().any(|it| it.contains_key(name));
+        // Bun goes on installing an optional peer whatever range the project has now.
+        let locked = |name: &String, range: &str| {
+            let row = graph.importers[importer].iter().find(|it| it.name == *name);
+            let package = row.map(|row| graph.packages.get(&row.dep_path));
+            let from_registry = |it: &&LockedPackage| it.local_source.is_none();
+            package.is_some_and(|package| match package.filter(from_registry) {
+                Some(package) if own.peer_dependency_is_optional(name) => {
+                    aube_semver::satisfies(&package.version, range)
+                }
+                _ => true,
+            })
+        };
+        let lacking = own.peer_dependencies.iter().filter(|_| installs_peers);
+        let lacking = lacking.filter(|(name, range)| !declared(*name) && !locked(name, range));
+        let lacking: BTreeSet<String> = lacking.map(|(name, _)| name.clone()).collect();
         // The project's own versions of what a folder has for a peer go with it.
         let wanted = |name: &String, _: &mut String| names.contains(name) || peers.contains(name);
         own.dependencies.retain(wanted);
         own.dev_dependencies.retain(wanted);
         own.optional_dependencies.retain(wanted);
-        own.peer_dependencies.clear();
+        own.peer_dependencies
+            .retain(|name, _| lacking.contains(name));
         own.workspaces = None;
+        names.extend(lacking);
         if !names.is_empty() {
-            folders.insert(importer.clone(), names);
+            again.insert(importer.clone(), names);
         } else if importer != "." {
             continue;
         }
         projects.push((importer.clone(), own));
     }
-    if folders.is_empty() {
+    if again.is_empty() {
         return Ok(());
     }
 
     let catalogs = crate::commands::discover_catalogs(project_dir)?;
     let resolved = crate::commands::build_resolver(project_dir, manifest, catalogs, None, target)?
-        .with_workspace_member_importers(members)
-        .resolve_workspace(&projects, Some(&*graph), &versions)
-        .await
-        .map_err(miette::Report::new)
-        .wrap_err("failed to resolve what the `file:` dependencies of the project depend on")?;
+        // The pass that binds the peers afterwards leaves out what `target` doesn't allow.
+        .with_root_path_peers(aube_util::RootPathPeers::Copy)
+        .resolve_workspace(&projects, Some(&*graph), &members)
+        .await;
+    let resolved = match resolved.map_err(miette::Report::new) {
+        // Without a peer the lockfile is still what it was.
+        Err(error) if !has_folders => {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+                "the lockfile lacks peerDependencies of the project, because resolving them \
+                 failed: {error}. `{} --no-frozen-lockfile` adds them",
+                aube_util::cmd("install"),
+            );
+            return Ok(());
+        }
+        resolved => resolved
+            .wrap_err("failed to resolve what the `file:` dependencies of the project depend on")?,
+    };
 
     let reached = |graph: &LockfileGraph| -> BTreeSet<String> {
         graph.reached().packages.into_keys().collect()
@@ -107,7 +141,7 @@ pub(super) async fn resolve_folders(
             graph.importers.insert(importer, deps);
             continue;
         }
-        let (Some(names), Some(own)) = (folders.get(&importer), graph.importers.get_mut(&importer))
+        let (Some(names), Some(own)) = (again.get(&importer), graph.importers.get_mut(&importer))
         else {
             continue;
         };

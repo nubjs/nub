@@ -1,3 +1,6 @@
 disallowed-methods = [
   { path = "std::env::vars", reason = "panics on a name or value that is not UTF-8; use aube_util::env::utf8_vars, or std::env::vars_os" },
+  { path = "miette::IntoDiagnostic::into_diagnostic", reason = "drops the code of an error that has one, and its exit status; use aube::diagnostic::IntoDiagnostic, which refuses such an error" },
+  { path = "serde_json::Map::remove", reason = "puts the last field in the place of the one that goes; use shift_remove" },
+  { path = "yaml_serde::Mapping::remove", reason = "puts the last field in the place of the one that goes; use shift_remove" },
 ]

@@ -11,7 +11,11 @@ pub fn default_linker_parallelism() -> usize {
     // concurrency with ~6 idle cores; lifting the cap lets the
     // clonefile pass use them. 16 matches the non-macOS default and is
     // itself bounded by the effective CPU cap below.
-    let default_limit = 16;
+    //
+    // On Windows fewer are faster, because in NTFS more threads mostly wait
+    // for each other. An install that links 197,000 files took 51 s with 4,
+    // and 70 s with 16 at the start and 64 later (8 cores, NVMe).
+    let default_limit = if cfg!(windows) { 4 } else { 16 };
 
     // `effective_cpu_cap()` is `available_parallelism()` for standalone aube
     // (byte-for-byte unchanged) and the cgroup-CPU-quota budget under an embedder

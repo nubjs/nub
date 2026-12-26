@@ -162,6 +162,16 @@ fn workspace_modes_refuse_importer_modules_dir_symlink_to_importer() {
     }
 }
 
+/// `text` as a patch of `foo@1.0.0`, one that has to fit.
+fn patch_of_foo(text: &str) -> crate::Patches {
+    let patch = crate::Patch {
+        text: text.to_string(),
+        file: "patches/foo.patch".to_string(),
+        is_lenient: false,
+    };
+    [("foo@1.0.0".to_string(), patch)].into()
+}
+
 fn make_graph() -> LockfileGraph {
     let mut packages = BTreeMap::new();
 
@@ -384,16 +394,71 @@ fn precomputed_subdir_matches_recompute_with_graph_hashes() {
 }
 
 #[test]
+fn a_package_gets_the_other_version_of_itself_that_it_depends_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store/files"));
+    let index = |files: &[(&str, &str)]| {
+        let import = |(path, text): &(&str, &str)| {
+            let stored = store.import_bytes(text.as_bytes(), false).unwrap();
+            (path.to_string(), stored)
+        };
+        PackageIndex::from_iter(files.iter().map(import))
+    };
+    let mut graph = LockfileGraph::default();
+    let mut indices = BTreeMap::new();
+    // `kit` ships the version that it depends on.
+    for (name, shipped) in [
+        ("lib", None),
+        ("@acme/lib", None),
+        ("kit", Some(("node_modules/kit/index.js", "shipped"))),
+    ] {
+        for (version, dependency) in [("1.0.0", Some("1.1.0")), ("1.1.0", None)] {
+            let dep_path = format!("{name}@{version}");
+            let shipped = dependency.and(shipped);
+            let files: Vec<_> = [("index.js", version)].into_iter().chain(shipped).collect();
+            indices.insert(dep_path.clone(), index(&files));
+            let dependency = dependency.map(|version| (name.to_string(), version.to_string()));
+            let package = LockedPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                dependencies: dependency.into_iter().collect(),
+                dep_path: dep_path.clone(),
+                ..Default::default()
+            };
+            graph.packages.insert(dep_path, package);
+        }
+        let direct = DirectDep {
+            name: name.to_string(),
+            dep_path: format!("{name}@1.0.0"),
+            dep_type: DepType::Production,
+            specifier: None,
+        };
+        let importer = graph.importers.entry(".".to_string());
+        importer.or_default().push(direct);
+    }
+
+    for shared_store in [true, false] {
+        let project = dir.path().join(format!("project-{shared_store}"));
+        std::fs::create_dir_all(&project).unwrap();
+        let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, shared_store);
+        let own = |name: &str| project.join("node_modules").join(name).join("node_modules");
+        // The second time finds an entry without the link, as older versions left it.
+        for round in 0..2 {
+            linker.link_all(&project, &graph, &indices).unwrap();
+            for (name, found) in [("lib", "1.1.0"), ("@acme/lib", "1.1.0"), ("kit", "shipped")] {
+                let file = own(name).join(name).join("index.js");
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                assert_eq!(text, found, "{name}, {shared_store}, {round}");
+            }
+            std::fs::remove_dir_all(own("lib")).unwrap();
+        }
+    }
+}
+
+/// `react_ujs@3.3.0` depends on `react_ujs@^2.7.1`, and nothing installed that. There is no
+/// link to make then, and none that would get in the way of the package's own files.
+#[test]
 fn test_link_all_handles_self_referential_dep_at_different_version() {
-    // `react_ujs@3.3.0` (and other publish-script artifacts)
-    // declares its own name as a dep at a *different* version
-    // (`react_ujs: ^2.7.1`). The transitive-symlink pass would
-    // try to create a symlink at `node_modules/react_ujs`,
-    // which is exactly where the package's own files live —
-    // EEXIST. Skip self-name deps regardless of version so
-    // these install cleanly. `require('<self>')` from inside
-    // the package then resolves to its own files, matching how
-    // npm / pnpm / yarn end up after their hoisting passes.
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");
     std::fs::create_dir_all(&project_dir).unwrap();
@@ -411,8 +476,6 @@ fn test_link_all_handles_self_referential_dep_at_different_version() {
     indices.insert("react_ujs@3.3.0".to_string(), host_index);
 
     let mut host_deps = BTreeMap::new();
-    // Self-reference at a different version, the shape that
-    // triggered the EEXIST bug.
     host_deps.insert("react_ujs".to_string(), "^2.7.1".to_string());
 
     let mut packages = BTreeMap::new();
@@ -450,9 +513,11 @@ fn test_link_all_handles_self_referential_dep_at_different_version() {
         .link_all(&project_dir, &graph, &indices)
         .expect("install must succeed despite self-named dep");
     assert_eq!(stats.packages_linked, 1);
-    let host_index =
-        project_dir.join("node_modules/.aube/react_ujs@3.3.0/node_modules/react_ujs/index.js");
+    let host = project_dir.join("node_modules/.aube/react_ujs@3.3.0/node_modules/react_ujs");
+    let host_index = host.join("index.js");
     assert!(host_index.exists(), "host package files must be present");
+    let link = host.join("node_modules/react_ujs");
+    assert!(link.symlink_metadata().is_err(), "a link to nothing");
 }
 
 #[test]
@@ -1103,6 +1168,340 @@ fn a_selected_local_entry_follows_its_edges_across_installs() {
         .with_hoist(false)
         .with_project_local_dep_paths(["foo@1.0.0".to_string()]);
     assert_a_reused_entry_follows_its_edges(&linker, &store, dir.path());
+}
+
+#[test]
+fn a_copy_that_is_to_be_replaced_makes_way_for_a_new_one() {
+    type Layout = fn(Linker) -> Linker;
+    let layouts: [(&str, bool, Layout); 4] = [
+        ("own copies", false, |linker| linker),
+        ("shared store", true, |linker| linker),
+        ("ejected", true, |linker| {
+            linker.with_disk_materialize(&["foo".to_string()])
+        }),
+        ("kept in the project", true, |linker| {
+            linker.with_project_local_dep_paths(["foo@1.0.0".to_string()])
+        }),
+    ];
+    let cases = layouts.iter().flat_map(|layout| {
+        [(false, true), (true, true), (false, false), (true, false)].map(|case| (layout, case))
+    });
+    for (&(name, gvs, layout), (workspace, in_project)) in cases {
+        let what = format!("{name}, workspace: {workspace}, in the project too: {in_project}");
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (store, indices) = setup_store_with_files(dir.path());
+        let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs).with_hoist(false);
+        let linker = layout(linker);
+        let link = || {
+            let graph = make_graph();
+            if workspace {
+                linker.link_workspace(&project, &graph, &indices, &BTreeMap::new())
+            } else {
+                linker.link_all(&project, &graph, &indices)
+            }
+            .unwrap();
+        };
+        link();
+        let aube_dir = project.join("node_modules/.aube");
+        let mut stores = vec![store.virtual_store_dir()];
+        if in_project {
+            stores.push(aube_dir.clone());
+            store.set_project_copies(move || aube_store::entries_in(&aube_dir).collect());
+        }
+        let copies = stores.iter().flat_map(|dir| {
+            [("foo@1.0.0", "foo"), ("bar@2.0.0", "bar")]
+                .map(|(entry, name)| dir.join(format!("{entry}/node_modules/{name}/index.js")))
+        });
+        let copies: Vec<_> = copies.filter(|file| file.exists()).collect();
+        assert_eq!(copies.is_empty(), !gvs && !in_project, "{what}");
+        for file in &copies {
+            std::fs::write(file, "damaged").unwrap();
+        }
+
+        store.replace_copies("foo@1.0.0");
+        link();
+        for file in &copies {
+            let expected = match file.ends_with("foo/index.js") {
+                true => "module.exports = 'foo';",
+                false => "damaged",
+            };
+            let content = std::fs::read_to_string(file).unwrap();
+            assert_eq!(content, expected, "{what}: {}", file.display());
+            let entry = file.ancestors().nth(3).unwrap();
+            assert!(aube_store::copy_stays(entry), "{what}");
+        }
+    }
+}
+
+const FOO_PATCH: &str = "diff --git a/index.js b/index.js
+--- a/index.js
++++ b/index.js
+@@ -1 +1 @@
+-module.exports = 'foo';
+\\ No newline at end of file
++module.exports = 'patched';
+\\ No newline at end of file
+";
+
+/// The files of a copy aren't always the store's, so a look at those doesn't tell what happened
+/// to these.
+#[test]
+fn a_shared_copy_is_looked_at_once_after_the_first_start_of_the_machine() {
+    use std::time::{Duration, SystemTime};
+
+    const FOO: &str = "module.exports = 'foo';";
+    const PATCHED: &str = "module.exports = 'patched';";
+    let now = SystemTime::now();
+    let a_year = Duration::from_secs(365 * 86_400);
+    for (case, copied, content, stays) in [
+        ("whole", now - a_year, FOO, true),
+        ("empty", now - a_year, "", false),
+        ("from the future", now + a_year, "", false),
+        ("empty since the start", now, "", true),
+        ("built", now - a_year, "", true),
+        ("patched", now - a_year, PATCHED, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (store, indices) = setup_store_with_files(dir.path());
+        let patches = match case {
+            "patched" => patch_of_foo(FOO_PATCH),
+            _ => Default::default(),
+        };
+        let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+            .with_hoist(false)
+            .with_patches(patches);
+        let link = || {
+            linker.link_all(&project, &make_graph(), &indices).unwrap();
+            std::fs::remove_dir_all(project.join("node_modules")).unwrap();
+        };
+        link();
+        let entry = store.virtual_store_dir().join("foo@1.0.0");
+        let package = entry.join("node_modules/foo");
+        let file = package.join("index.js");
+        let key = aube_store::tree_key("foo@1.0.0", &indices["foo@1.0.0"]);
+        let in_tree = store.tree_path(&key).join("from the first install");
+        std::fs::create_dir_all(&in_tree).unwrap();
+        std::fs::write(&file, content).unwrap();
+        if case == "built" {
+            std::fs::write(crate::build_marker_path(&package, "foo"), "").unwrap();
+        }
+        aube_util::fs::set_date(&entry, copied).unwrap();
+
+        link();
+        let expected = if stays { content } else { FOO };
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected, "{case}");
+        assert_eq!(in_tree.exists(), stays, "{case}");
+
+        std::fs::write(&file, "").unwrap();
+        link();
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(content, "", "{case}: looked at twice");
+    }
+}
+
+/// While it lives, the entry can't be moved: on Windows because a file in it is open, elsewhere
+/// because the linker is told so.
+struct Held {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(not(windows))]
+    entry: PathBuf,
+}
+
+impl Held {
+    #[cfg(windows)]
+    fn new(entry: PathBuf) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let file = entry.join("node_modules/foo/package.json");
+        let mut options = std::fs::OpenOptions::new();
+        let _file = options.read(true).share_mode(FILE_SHARE_READ).open(file);
+        let _file = _file.unwrap();
+        Self { _file }
+    }
+
+    #[cfg(not(windows))]
+    fn new(entry: PathBuf) -> Self {
+        Self::with(entry, std::io::ErrorKind::PermissionDenied)
+    }
+
+    #[cfg(not(windows))]
+    fn with(entry: PathBuf, error: std::io::ErrorKind) -> Self {
+        let mut unmovable = crate::materialize::UNMOVABLE.lock().unwrap();
+        unmovable.push((entry.clone(), error));
+        Self { entry }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut unmovable = crate::materialize::UNMOVABLE.lock().unwrap();
+        unmovable.retain(|(entry, _)| *entry != self.entry);
+    }
+}
+
+/// A project whose copies are in the shared store with `gvs`, else its own, linked once: how
+/// to link it again, its store, and its entry of `foo`.
+fn linked(root: &Path, gvs: bool) -> (impl Fn() -> Result<LinkStats, Error>, Store, PathBuf) {
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let (store, indices) = setup_store_with_files(root);
+    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs).with_hoist(false);
+    let aube_dir = project.join("node_modules/.aube");
+    let link = move || linker.link_all(&project, &make_graph(), &indices);
+    link().unwrap();
+    let stores = if gvs {
+        store.virtual_store_dir()
+    } else {
+        aube_dir.clone()
+    };
+    store.set_project_copies(move || aube_store::entries_in(&aube_dir).collect());
+    (link, store, stores.join("foo@1.0.0"))
+}
+
+#[test]
+fn a_copy_that_cannot_be_replaced_stays_only_if_it_is_whole() {
+    type Change = fn(&Path);
+    let changes: [(&str, bool, Change); 5] = [
+        ("nothing", true, |_| {}),
+        ("a file of its build", true, |package| {
+            std::fs::create_dir(package.join("build")).unwrap();
+            std::fs::write(package.join("build/addon.node"), "built").unwrap();
+        }),
+        ("another content", false, |package| {
+            std::fs::write(package.join("index.js"), "damaged").unwrap();
+        }),
+        ("a lost file", false, |package| {
+            std::fs::remove_file(package.join("index.js")).unwrap();
+        }),
+        ("a link to another package", false, |package| {
+            let link = package.with_file_name("bar");
+            aube_store::remove_entry(&link).unwrap();
+            crate::sys::create_dir_link(package, &link).unwrap();
+        }),
+    ];
+    for (gvs, (what, is_whole, change)) in [false, true]
+        .into_iter()
+        .flat_map(|gvs| changes.map(|change| (gvs, change)))
+    {
+        let what = format!("{what}, shared: {gvs}");
+        let dir = tempfile::tempdir().unwrap();
+        let (link, store, entry) = linked(dir.path(), gvs);
+        let index_js = entry.join("node_modules/foo/index.js");
+        change(index_js.parent().unwrap());
+        let changed = std::fs::read(&index_js).ok();
+
+        store.replace_copies("foo@1.0.0");
+        let held = Held::new(entry.clone());
+        let linked = link();
+        assert_eq!(std::fs::read(&index_js).ok(), changed, "{what}");
+        assert_eq!(aube_store::copy_stays(&entry), is_whole, "{what}");
+        match linked {
+            Ok(_) => assert!(is_whole, "{what}"),
+            Err(Error::NotReplaced {
+                package,
+                path,
+                help,
+                ..
+            }) => {
+                assert!(!is_whole, "{what}");
+                assert_eq!((package.as_str(), path), ("foo@1.0.0", entry.clone()));
+                assert_eq!(help.is_some(), cfg!(windows));
+            }
+            Err(error) => panic!("{what}: {error}"),
+        }
+
+        drop(held);
+        link().unwrap();
+        let content = std::fs::read_to_string(&index_js).unwrap();
+        assert_eq!(content, "module.exports = 'foo';", "{what}");
+        assert!(aube_store::copy_stays(&entry), "{what}");
+    }
+}
+
+/// Each place that needs a name in the virtual store for something else frees it this way.
+#[cfg(unix)]
+#[test]
+fn an_entry_that_cannot_be_removed_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (stores, entry) = (dir.path(), dir.path().join("foo@1.0.0"));
+    std::fs::create_dir(&entry).unwrap();
+    let allow = |mode| {
+        std::fs::set_permissions(stores, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let clear = || crate::sweep::clear_store_entry(&entry, &make_graph().packages["foo@1.0.0"]);
+
+    allow(0o555);
+    let cleared = clear();
+    allow(0o755);
+    let refused = matches!(&cleared, Err(Error::NotReplaced { path, .. }) if *path == entry);
+    assert!(refused, "{cleared:?}");
+    clear().unwrap();
+    assert!(!entry.exists());
+    clear().unwrap();
+}
+
+/// A folder in the lower layer of a container image can't be renamed, but its files can go.
+#[cfg(not(windows))]
+#[test]
+fn a_damaged_copy_of_a_lower_layer_is_replaced() {
+    for gvs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, store, entry) = linked(dir.path(), gvs);
+        let index_js = entry.join("node_modules/foo/index.js");
+        std::fs::write(&index_js, "damaged").unwrap();
+        store.replace_copies("foo@1.0.0");
+        let _held = Held::with(entry.clone(), std::io::ErrorKind::CrossesDevices);
+        link().unwrap();
+        let content = std::fs::read_to_string(&index_js).unwrap();
+        assert_eq!(content, "module.exports = 'foo';", "shared: {gvs}");
+        assert!(aube_store::copy_stays(&entry), "shared: {gvs}");
+    }
+}
+
+/// The store finds the copies of a package by names that the linker gives them.
+#[test]
+fn the_copies_of_a_package_are_found_by_its_key_in_the_graph() {
+    let key = "@scope/package@1.0.0-beta.1+build";
+    let with_peers = format!("{key}(react@19.0.0)(react-dom@19.0.0(react@19.0.0))");
+    let upper = "JSONStream@1.3.5";
+    let dep_paths = [
+        key,
+        &with_peers,
+        upper,
+        "@scope/package@1.0.0",
+        "other@1.0.0",
+    ];
+    for max_length in [34, 40, 60, DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH] {
+        for of in [key, upper] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::at(dir.path().join("store/files"));
+            let entry = |dep_path: &str| {
+                let name = dep_path_to_filename(dep_path, max_length);
+                store.virtual_store_dir().join(name)
+            };
+            for dep_path in dep_paths {
+                std::fs::create_dir_all(entry(dep_path)).unwrap();
+            }
+
+            store.replace_copies(of);
+            for dep_path in dep_paths {
+                let replaced = !aube_store::copy_stays(&entry(dep_path));
+                if dep_path.starts_with(of) {
+                    assert!(replaced, "{dep_path} cut to {max_length}");
+                } else if max_length == DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH {
+                    assert!(!replaced, "{dep_path} is not {of}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -3519,6 +3918,117 @@ fn public_hoist_surfaces_workspace_members_in_the_root_modules_dir() {
     );
 }
 
+/// Whether `app` gets the project it depends on, and the root one that nobody does, with
+/// `hoist-workspace-packages=false`.
+fn projects_linked_without_hoisting(layout: NodeLinker) -> [bool; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    let projects = ["app", "lib", "other"].map(|name| {
+        let project = root.join("packages").join(name);
+        std::fs::create_dir_all(&project).unwrap();
+        (name.to_string(), project)
+    });
+    let (store, indices) = setup_store_with_files(dir.path());
+    let mut graph = make_graph();
+    // The resolver leaves the package of a project out.
+    let lib = DirectDep {
+        name: "lib".to_string(),
+        dep_path: "lib@1.0.0".to_string(),
+        dep_type: DepType::Production,
+        specifier: Some("workspace:*".to_string()),
+    };
+    graph.importers.insert("packages/app".into(), vec![lib]);
+
+    Linker::new(&store, LinkStrategy::Copy)
+        .with_node_linker(layout)
+        .with_public_hoist_pattern(&["*".to_string()])
+        .with_hoist_workspace_packages(false)
+        .link_workspace(&root, &graph, &indices, &projects.into())
+        .unwrap();
+    ["packages/app/node_modules/lib", "node_modules/other"].map(|link| root.join(link).exists())
+}
+
+#[test]
+fn a_project_gets_the_one_it_depends_on_if_none_is_hoisted() {
+    let linked = projects_linked_without_hoisting(NodeLinker::Isolated);
+    assert_eq!(linked, [true, false]);
+}
+
+#[test]
+fn a_project_gets_the_one_it_depends_on_if_none_is_hoisted_in_the_hoisted_layout() {
+    let linked = projects_linked_without_hoisting(NodeLinker::Hoisted);
+    assert_eq!(linked, [true, false]);
+}
+
+#[test]
+fn a_link_names_what_projects_depend_on_and_do_not_find() {
+    let row = |name: &str, specifier: Option<&str>| DirectDep {
+        name: name.to_string(),
+        dep_path: format!("{name}@1.0.0"),
+        dep_type: DepType::Production,
+        specifier: specifier.map(str::to_string),
+    };
+    for layout in [NodeLinker::Isolated, NodeLinker::Hoisted] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        for project in ["packages/app", "packages/lib"] {
+            std::fs::create_dir_all(root.join(project)).unwrap();
+        }
+        let projects = BTreeMap::from([("lib".to_string(), root.join("packages/lib"))]);
+        let (store, indices) = setup_store_with_files(dir.path());
+        let mut graph = make_graph();
+        let app = ["foo", "later", "lib", "gone"].map(|name| row(name, Some("^1.0.0")));
+        graph.importers.insert("packages/app".into(), app.into());
+        let later = LockedPackage {
+            name: "later".to_string(),
+            dep_path: "later@1.0.0".to_string(),
+            local_source: Some(aube_lockfile::LocalSource::Link("packages/later".into())),
+            ..Default::default()
+        };
+        graph.packages.insert(later.dep_path.clone(), later);
+
+        let linker = Linker::new(&store, LinkStrategy::Copy).with_node_linker(layout);
+        linker
+            .link_workspace(&root, &graph, &indices, &projects)
+            .unwrap();
+        // Found, but not by this link.
+        std::fs::create_dir_all(dir.path().join("node_modules/gone")).unwrap();
+        let gone = ("packages/app", "gone");
+        assert_eq!(linker.unlinked(&root, &graph), [gone]);
+
+        // One layout has a link for each project, to here. The other shares the root's package.
+        let foo = match layout {
+            NodeLinker::Isolated => "node_modules/.aube/foo@1.0.0",
+            NodeLinker::Hoisted => "node_modules/foo",
+        };
+        std::fs::remove_dir_all(root.join(foo)).unwrap();
+        let found = linker.unlinked(&root, &graph);
+        assert_eq!(found, [(".", "foo"), ("packages/app", "foo"), gone]);
+
+        std::fs::remove_dir_all(root.join("packages/app/node_modules")).unwrap();
+        graph.importers.remove(".");
+        graph
+            .importers
+            .insert("packages/app".into(), vec![row("lib", Some("^1.0.0"))]);
+        let linker = linker.with_hoist_workspace_packages(false);
+        let found = linker.unlinked(&root, &graph);
+        assert_eq!(found, [("packages/app", "lib")]);
+
+        // Nobody asked for these links.
+        graph.importers.remove("packages/app");
+        let of_npm = aube_lockfile::NpmNode::Link("packages/lib".into());
+        graph.npm_tree = [("node_modules/lib".to_string(), of_npm)].into();
+        graph.importers.insert(".".into(), vec![row("gone", None)]);
+        assert!(linker.unlinked(&root, &graph).is_empty());
+        graph
+            .importers
+            .insert(".".into(), vec![row("gone", Some("^1.0.0"))]);
+        assert_eq!(linker.unlinked(&root, &graph), [(".", "gone")]);
+        let linker = linker.with_virtual_store_only(true);
+        assert!(linker.unlinked(&root, &graph).is_empty());
+    }
+}
+
 // Under the global virtual store a disk-materialized or project-local package
 // is a real directory named by dep_path alone, so a changed patch never moved
 // it. The patch-change wipe used to run only without the global store, so
@@ -3526,15 +4036,6 @@ fn public_hoist_surfaces_workspace_members_in_the_root_modules_dir() {
 // patch as applied, and kept serving the old project-local bytes.
 #[test]
 fn patch_change_rewrites_project_local_entries_under_gvs() {
-    const PATCH: &str = "diff --git a/index.js b/index.js
---- a/index.js
-+++ b/index.js
-@@ -1 +1 @@
--module.exports = 'foo';
-\\ No newline at end of file
-+module.exports = 'patched';
-\\ No newline at end of file
-";
     for layout in ["disk-materialized", "project-local"] {
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("project");
@@ -3559,7 +4060,7 @@ fn patch_change_rewrites_project_local_entries_under_gvs() {
             linker.link_all(&project_dir, &graph, &indices).unwrap();
             std::fs::read_to_string(project_dir.join("node_modules/foo/index.js")).unwrap()
         };
-        let patched: crate::Patches = [("foo@1.0.0".to_string(), PATCH.to_string())].into();
+        let patched = patch_of_foo(FOO_PATCH);
 
         assert_eq!(link(Default::default(), "1111"), "module.exports = 'foo';");
         assert_eq!(
@@ -3608,7 +4109,7 @@ fn a_patch_reverted_after_a_failed_link_is_reverted_in_the_tree() {
         std::fs::remove_dir_all(store.trees_dir()).unwrap();
     }
     std::fs::remove_dir_all(nm.join(".aube/bar@2.0.0")).unwrap();
-    link([("foo@1.0.0".to_string(), patch.to_string())].into()).unwrap_err();
+    link(patch_of_foo(patch)).unwrap_err();
     assert_eq!(foo(), "module.exports = 'patched';");
 
     std::fs::rename(&hidden, bar).unwrap();
@@ -3628,7 +4129,7 @@ fn unversioned_applied_patches_record_is_not_trusted() {
     let (store, indices) = setup_store_with_files(dir.path());
     let graph = make_graph();
     let patch = "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'foo';\n\\ No newline at end of file\n+module.exports = 'patched';\n\\ No newline at end of file\n";
-    let patches: crate::Patches = [("foo@1.0.0".to_string(), patch.to_string())].into();
+    let patches = patch_of_foo(patch);
     let hash = crate::patches::current_patch_hashes(&patches)["foo@1.0.0"].clone();
     let nm = project_dir.join("node_modules");
     let sidecar = nm.join(crate::patches::applied_patches_sidecar_name());

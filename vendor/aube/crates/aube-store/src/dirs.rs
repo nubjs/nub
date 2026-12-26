@@ -11,7 +11,7 @@ pub fn cache_dir() -> Option<PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         return Some(PathBuf::from(local).join(ns));
     }
-    aube_util::env::home_dir().map(|h| h.join(".cache").join(ns))
+    aube_util::home::shell_home().map(|h| h.join(".cache").join(ns))
 }
 
 /// Global directory for linked packages.
@@ -35,7 +35,7 @@ pub fn store_dir() -> Option<PathBuf> {
     }
     let data_home = match aube_util::env::xdg_data_home() {
         Some(xdg) => xdg,
-        None => aube_util::env::home_dir()?.join(".local/share"),
+        None => aube_util::home::shell_home()?.join(".local/share"),
     };
     Some(data_home.join(ns).join("store/v1/files"))
 }

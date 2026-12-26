@@ -35,11 +35,12 @@ use crate::commands::pack::{
     BuiltArchive, Purpose, build_archive_with_package_json, tarball_filename,
 };
 use crate::commands::{LifecycleScripts, encode_package_name, ensure_registry_auth_for_package};
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
 use base64::Engine;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::Digest as _;

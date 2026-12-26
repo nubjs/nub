@@ -10933,6 +10933,80 @@ fn bareword_local_or_common_script_leads_with_the_run_hint() {
     );
 }
 
+/// Behind options of `run`, too, as in pnpm's `-r test`. A name that Node can load stays Node's:
+/// `-r` is its `--require`.
+#[test]
+fn a_script_behind_options_of_run_leads_with_the_run_hint() {
+    let dir = scratch::dir().join("app");
+    let write = |file: &str, text: &str| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let scripts = |name: &str| format!(r#"{{ "name": "{name}", "scripts": {{ "{name}": "" }} }}"#);
+    write(
+        "package.json",
+        r#"{ "name": "app", "workspaces": ["packages/*"],
+            "scripts": { "app": "", "e2e": "", "tap": "" } }"#,
+    );
+    write("packages/a/package.json", &scripts("unit"));
+    write("packages/b/package.json", &scripts("other"));
+    write("elsewhere/package.json", &scripts("solo"));
+    // Before 22.15, Node loads them once more in the thread of the loader.
+    let print =
+        |name: &str| format!("if (require('worker_threads').isMainThread) console.log('{name}')");
+    write("node_modules/tap/index.js", &print("tap"));
+    write("setup.js", &print("setup"));
+    write("app.js", "console.log('app')");
+    write("global/other/index.js", &print("other"));
+    let nub = |line: &str| {
+        let mut command = scratch::nub();
+        command.args(line.split(' ')).current_dir(&dir);
+        command.env("NODE_PATH", dir.join("global"));
+        let out = command.output().expect("spawn nub");
+        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
+        (text(&out.stdout), text(&out.stderr), out.status.success())
+    };
+
+    for (line, meant) in [
+        ("-r e2e", "nub -r run e2e"),
+        ("-r unit -- --watch", "nub -r run unit"),
+        ("--filter unit unit", "nub --filter unit run unit"),
+        (
+            "--silent --filter=./packages/* e2e",
+            "nub --silent '--filter=./packages/*' run e2e",
+        ),
+        ("-C elsewhere solo", "nub -C elsewhere run solo"),
+        ("--if-present e2e", "nub --if-present run e2e"),
+    ] {
+        let meant = meant.replace('\'', if cfg!(windows) { "\"" } else { "'" });
+        let (stdout, stderr, passes) = nub(line);
+        assert!(!passes && stdout.is_empty(), "nub {line}: {stdout}");
+        assert!(
+            stderr.contains(&format!("did you mean `{meant}`?")),
+            "nub {line}: {stderr}"
+        );
+    }
+    for (line, printed) in [
+        ("-r ./setup.js app.js", "setup\napp\n"),
+        ("-r tap app.js", "tap\napp\n"),
+        ("-r other app.js", "other\napp\n"),
+        ("-C development app", "app\n"),
+    ] {
+        assert_eq!(nub(line).0, printed, "nub {line}");
+    }
+    for line in ["-r unknown", "--inspect-port=0 e2e"] {
+        let (_, stderr, passes) = nub(line);
+        assert!(
+            !passes && !stderr.contains("did you mean"),
+            "nub {line}: {stderr}"
+        );
+    }
+    // Yarn's Plug'n'Play knows packages that no folder has.
+    write(".pnp.cjs", "");
+    assert!(!nub("-r e2e").1.contains("did you mean"));
+}
+
 /// Appended script args are escaped the way npm does (A42), so a multi-word arg
 /// stays one arg and shell metacharacters stay literal — not split, expanded, or
 /// re-parsed. Verified byte-identical to `npm run … --` with npm 11.9.0.
@@ -13470,8 +13544,9 @@ fn pm_cmd(dir: &Path, args: &[&str]) -> std::process::Output {
 }
 
 /// An unhashed pnpm 11 pin (the pair pnpm 11 reads silently) is checked on a
-/// cold download against the integrity `pnpm-lock.yaml` records, so a registry
-/// serving a different tarball with matching metadata is refused.
+/// cold download against the integrity `pnpm-lock.yaml` records, wherever
+/// `lockfileDir` keeps it, so a registry serving a different tarball with matching
+/// metadata is refused.
 #[cfg(unix)]
 #[test]
 fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
@@ -13483,9 +13558,14 @@ fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
     let registry =
         serve_registry_routes(|port| pm_registry_routes(port, vec![(release, tgz, sri)]));
     let sri = recorded_sri;
-    let which = |recorded: &str| {
+    let which = |recorded: &str, lockfile_dir: &str| {
         let dir = unique_test_cache();
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(lockfile_dir)).unwrap();
+        std::fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            format!("lockfileDir: ./{lockfile_dir}\n"),
+        )
+        .unwrap();
         std::fs::write(
             dir.join("package.json"),
             r#"{"packageManager":"pnpm@11.0.0","devEngines":{"packageManager":{"name":"pnpm","version":"11.0.0","onFail":"warn"}}}"#,
@@ -13493,7 +13573,7 @@ fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
         .unwrap();
         std::fs::write(dir.join(".npmrc"), format!("registry={registry}\n")).unwrap();
         std::fs::write(
-            dir.join("pnpm-lock.yaml"),
+            dir.join(lockfile_dir).join("pnpm-lock.yaml"),
             format!(
                 "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    \
                  packageManagerDependencies:\n      pnpm:\n        specifier: 11.0.0\n        \
@@ -13510,16 +13590,18 @@ fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
         )
     };
 
-    let (code, stderr) = which(&sri);
-    assert_eq!(code, Some(0), "the recorded tarball must install: {stderr}");
-
     let tampered = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
-    let (code, stderr) = which(tampered);
-    assert_ne!(code, Some(0));
-    assert!(
-        stderr.contains("against the integrity pnpm-lock.yaml records"),
-        "a tarball the lockfile doesn't record must be refused: {stderr}"
-    );
+    for lockfile_dir in ["", "locks"] {
+        let (code, stderr) = which(&sri, lockfile_dir);
+        assert_eq!(code, Some(0), "the recorded tarball must install: {stderr}");
+
+        let (code, stderr) = which(tampered, lockfile_dir);
+        assert_ne!(code, Some(0));
+        assert!(
+            stderr.contains("against the integrity pnpm-lock.yaml records"),
+            "a tarball the lockfile doesn't record must be refused: {stderr}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&work);
 }
 

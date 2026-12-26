@@ -78,6 +78,31 @@ The packages are merged before peers are resolved, so a peer suffix can't tell t
 
 A version that one registry gave comes before a newer one when another is asked for the same name, because pnpm weighs versions by name alone.
 
+## A switch to another package manager
+
+Only a pnpm project has names for registries. `nub pm use` stops for every other target, a project of Nub's own included, and changes nothing. It could rename the lockfile to `nub.lock`, but the next `nub add` would fail on `work:^1.0.0`.
+
+[[crates/nub-cli/src/pm_engine/use_align.rs#refuse_registry_names]] has the message. The ranges of the projects and of the catalogs count without a lockfile too; an override's and a published package's are read from the lockfile.
+
+A scope isn't affected, even where its registry has a name, because `.npmrc` can send it to the same address.
+
+## An archive by its address
+
+A project can depend on the address of an archive that is on its own registry, such as `https://registry.npmjs.org/tool/-/tool-1.0.0.tgz`. pnpm locks the package's version for that. The others lock the address.
+
+Measured with pnpm 10.34, 11.29, and 12.30, npm 11.21 and 12.2, Bun 1.3.14 and 1.5.0, and Yarn 1.22:
+
+| | The locked package | Beside a range that the version satisfies |
+| --- | --- | --- |
+| pnpm | `tool@1.0.0`, with the address only as the project's specifier | the same package |
+| npm | `resolved` has the address | the same entry |
+| Bun | `tool@https://…` | an entry of its own for the range |
+| Yarn 1 | an entry for the address | an entry of its own for the range |
+
+Bun installs from a lockfile with one entry for both, too, and `npm ci` from one without `resolved`.
+
+So a conversion writes the form of the new package manager ([[vendor/aube/crates/aube-lockfile/src/registry_archives.rs#LockfileGraph#lock_archives_by_address]], [[vendor/aube/crates/aube-lockfile/src/registry_archives.rs#LockfileGraph#lock_archives_by_version]]), with one entry for everybody who depends on that version. An address that an override has counts as well.
+
 ## Approving a build
 
 pnpm 12 reads a package's name in `allowBuilds` as the configured registry's package. One from a named registry is approved by its key, `tool@work:1.0.0`.
@@ -96,3 +121,5 @@ A denial by name holds for both in either major. Nub follows the major that the 
 Revision history.
 
 - 2026-12-22 — Initial publication.
+- 2026-12-23 — Added what a switch to another package manager does.
+- 2026-12-24 — Added how each package manager locks an archive on the registry.

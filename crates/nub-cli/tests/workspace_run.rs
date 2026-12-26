@@ -143,6 +143,47 @@ fn sequential_and_parallel_schedule_a_lone_packages_own_scripts() {
     );
 }
 
+/// `--include-workspace-root` adds the root to a run across the workspace and starts
+/// none itself, as in pnpm and npm.
+#[test]
+fn include_workspace_root_counts_only_in_a_recursive_run() {
+    let root = script_workspace("include-root");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"e2e-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"scripts":{"dev":"echo DEV:root"}}"#,
+    );
+    let api = root.join("packages/api");
+    let ran = |dir: &Path, args: &[&str]| {
+        let (stdout, stderr, code) = run_nub(dir, args);
+        assert_eq!(code, 0, "{args:?}\n{stdout}{stderr}");
+        let lines = stdout.lines();
+        let mut ran: Vec<_> = lines.filter_map(|line| line.split("DEV:").nth(1)).collect();
+        ran.sort_unstable();
+        ran.join(" ")
+    };
+    let alone = ["run", "--include-workspace-root", "dev"];
+    assert_eq!(ran(&root, &alone), "root");
+    assert_eq!(ran(&api, &alone), "api");
+    let across = ["run", "-r", "--include-workspace-root", "dev"];
+    assert_eq!(ran(&api, &across), "api root web");
+
+    #[cfg(unix)]
+    {
+        for (package, name) in [(&root, "root"), (&api, "api")] {
+            let bin = package.join("node_modules/.bin/who");
+            write(&bin, "");
+            let script = format!("#!/bin/sh\necho DEV:{name}\n");
+            nub_core::test_support::write_executable(&bin, &script);
+        }
+        assert_eq!(
+            ran(&api, &["exec", "--include-workspace-root", "who"]),
+            "api"
+        );
+        let across = ["exec", "-r", "--include-workspace-root", "who"];
+        assert_eq!(ran(&api, &across), "api root root root");
+    }
+}
+
 #[test]
 fn recursive_run_discovers_object_form_workspace_packages() {
     let root = tmp_workspace("object-form");
@@ -170,19 +211,45 @@ fn recursive_run_discovers_object_form_workspace_packages() {
 }
 
 #[test]
-fn recursive_run_with_no_matching_script_anywhere_notifies_and_exits_zero() {
+fn a_script_that_no_selected_project_has_is_an_error() {
     let root = script_workspace("none-have-it");
-    let (stdout, stderr, code) = run_nub(&root, &["run", "-r", "absent-everywhere"]);
-    // pnpm 10.x prints "None of the selected packages has a ..." on stdout and
-    // exits 0 — it's informational, not a failure.
-    assert_eq!(
-        code, 0,
-        "all-missing recursive run matches pnpm's exit 0\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains("None of the selected packages has a \"absent-everywhere\" script"),
-        "the pnpm-style notice must print on stdout, got stdout: {stdout}"
-    );
+    let manifest = std::fs::read_to_string(root.join("package.json")).unwrap();
+    let with_root: &[&str] = &["-r", "--include-workspace-root"];
+    // Before 10.28.1, pnpm only failed where every project was asked.
+    for (manager, fails) in [
+        ("", true),
+        ("npm@11.6.2", true),
+        ("bun@1.4.2", true),
+        ("pnpm@10.28.0", false),
+        ("pnpm@10.28.1", true),
+        ("pnpm@12.30.1", true),
+    ] {
+        let mut json: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        if !manager.is_empty() {
+            json["packageManager"] = manager.into();
+        }
+        write(&root.join("package.json"), &json.to_string());
+        if manager.starts_with("pnpm") {
+            write(
+                &root.join("pnpm-workspace.yaml"),
+                "packages: ['packages/*']\n",
+            );
+        }
+        for (options, script, fails, which) in [
+            (&["-r"][..], "absent", fails, "selected packages"),
+            (&["--filter", "api"], "absent", fails, "selected packages"),
+            (with_root, "absent", true, "packages"),
+            (&["-r", "--if-present"], "absent", false, ""),
+            (&["-r"], "test", false, ""),
+        ] {
+            let (stdout, stderr, code) = run_nub(&root, &[&["run"], options, &[script]].concat());
+            let why = format!("{manager} {options:?} {script}: {stdout}{stderr}");
+            assert_eq!(code, i32::from(fails), "{why}");
+            let text = if fails { &stderr } else { &stdout };
+            let said = format!("None of the {which} has a \"{script}\" script");
+            assert_eq!(text.contains(&said), !which.is_empty(), "{why}");
+        }
+    }
 }
 
 #[test]
@@ -828,4 +895,48 @@ fn run_script_finds_bin_created_mid_run() {
         stdout.contains("IT-WORKS"),
         "the mid-run-created tool must run and print its output\n{combined}"
     );
+}
+
+/// Node switches the pipe it inherits to non-blocking, for every process that shares it. A
+/// write that finds no room then fails instead of waiting.
+#[cfg(unix)]
+#[test]
+fn output_waits_for_a_reader_that_falls_behind() {
+    use std::io::{Read, Write};
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let root = script_workspace("slow-reader");
+    for (args, to_stderr) in [
+        (&["run"][..], false),
+        (&["run", "missing"], true),
+        (&["-r", "--workspace-concurrency=1", "run", "build"], false),
+    ] {
+        let (stdout, stderr, code) = run_nub(&root, args);
+        let expected = if to_stderr { stderr } else { stdout };
+        assert!(!expected.is_empty(), "{args:?} prints nothing there");
+
+        let (mut full, mut reader) = UnixStream::pair().unwrap();
+        full.set_nonblocking(true).unwrap();
+        let mut before = 0;
+        while let Ok(written) = full.write(&[b'.'; 1024]) {
+            before += written;
+        }
+        let mut nub = scratch::nub();
+        nub.args(args).current_dir(&root);
+        let output = OwnedFd::from(full);
+        if to_stderr {
+            nub.stdout(std::process::Stdio::null()).stderr(output);
+        } else {
+            nub.stdout(output).stderr(std::process::Stdio::null());
+        }
+        let mut child = nub.spawn().unwrap();
+        // Holds the writing end too.
+        drop(nub);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).unwrap();
+        let printed = String::from_utf8_lossy(&read[before..]);
+        assert_eq!(printed, expected, "{args:?}");
+        assert_eq!(child.wait().unwrap().code(), Some(code), "{args:?}");
+    }
 }

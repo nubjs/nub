@@ -6,7 +6,8 @@
 //! and surrounding formatting are preserved — we only rewrite the string
 //! value that follows the `"version"` key.
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use node_semver::{Identifier, Version};
 use std::path::Path;
 use std::process::Command;

@@ -12,6 +12,9 @@
 //! [`start`] lets one begin only when the one before is through. Linux says so a moment
 //! before it closes nub's files in the new process, so [`start`] also tries again.
 //!
+//! On Windows a program gets nothing of nub's but its stdio, whatever nub was given, since
+//! `Command` can't hand over more. [`start_with_given`] can.
+//!
 //! Every launch that can overlap another one goes through [`start`] or [`output`], and
 //! through [`only`] if nub does not know the program to be brief.
 
@@ -24,6 +27,8 @@ use std::time::Duration;
 pub fn remember() {
     #[cfg(target_os = "macos")]
     macos::given();
+    #[cfg(windows)]
+    windows::remember();
 }
 
 /// Give the program of `cmd` only the files nub was started with, besides its stdio.
@@ -48,6 +53,18 @@ pub fn start<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
             started => return started,
         }
     }
+}
+
+/// Whether a program can have files from nub besides its stdio.
+#[cfg(windows)]
+pub fn any_given() -> bool {
+    windows::given().is_some()
+}
+
+/// [`windows::start`], for a launch that can overlap another one.
+#[cfg(windows)]
+pub fn start_with_given(cmd: &Command) -> Option<Child> {
+    start(|| Ok(windows::start(cmd))).ok().flatten()
 }
 
 /// Who still writes the file after half a second isn't a program that is starting.
@@ -84,6 +101,11 @@ mod tests {
         assert!(out.unwrap().status.success());
     }
 }
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{Child, console_flags, let_go};
 
 #[cfg(target_os = "macos")]
 pub use macos::each_open_file;

@@ -31,6 +31,7 @@ pub mod global;
 pub(crate) mod gvs_registry;
 pub mod ignored_builds;
 pub mod import;
+pub mod imported_versions;
 pub mod init;
 pub mod inject;
 pub mod install;
@@ -41,6 +42,8 @@ pub mod list;
 pub(crate) mod locked_versions;
 pub mod login;
 pub mod logout;
+pub(crate) mod member_links;
+mod member_versions;
 pub mod node;
 pub mod npm_fallback;
 pub mod npmrc;
@@ -65,11 +68,13 @@ pub mod recursive;
 pub(crate) mod release_age;
 pub mod remove;
 pub mod restart;
+mod rollback;
 pub mod root;
 pub mod run;
 pub mod run_output;
 pub mod runtime;
 pub mod sbom;
+mod scratch;
 pub mod search;
 pub mod security_scanner;
 pub mod set_script;
@@ -164,8 +169,8 @@ pub use script_settings::{ignore_scripts_flag, lifecycle_scripts_off};
 pub(crate) use settings_context::{
     FileSources, GlobalOutputFlags, NamedRequests, ResolveHooks, build_resolver,
     chained_frozen_mode, default_lockfile_kind, ensure_registry_auth_for_package,
-    expand_setting_path, global_frozen_override, global_network_mode, global_output_flags,
-    global_virtual_store_dir, global_virtual_store_dir_with_ctx, global_virtual_store_flags,
+    expand_setting_path, fetch_packuments, global_frozen_override, global_network_mode,
+    global_output_flags, global_virtual_store_dir_with_ctx, global_virtual_store_flags,
     has_embedder_store_override, load_npm_config, locked_package, lockfile_kind_for_write,
     lockfile_kind_for_write_with_ctx, make_client, make_writing_client, metadata_cache_anchor,
     misplaced_packages, open_store, open_store_for_maintenance,
@@ -179,17 +184,19 @@ pub(crate) use settings_context::{
     scope_embedder_install_overrides, set_fetch_cli_overrides, set_global_frozen_override,
     set_global_network_mode, set_global_output_flags, set_global_virtual_store_flags,
     set_registry_override, set_skip_auto_install_on_package_manager_mismatch,
-    skip_auto_install_on_package_manager_mismatch, store_v1_dir, store_v1_dirs, with_settings_ctx,
-    with_settings_ctx_and_cli, with_user_settings_ctx, workspace_yaml_settings,
+    skip_auto_install_on_package_manager_mismatch, store_v1_dir, store_v1_dirs, tree_is_hoisted,
+    with_settings_ctx, with_settings_ctx_and_cli, with_user_settings_ctx, workspace_yaml_settings,
 };
 pub use settings_context::{
-    StoreV1Dirs, required_scripts, resolved_project_store_dir, resolved_project_store_v1_dirs,
+    StoreV1Dirs, global_virtual_store_dir, required_scripts, resolved_project_store_dir,
+    resolved_project_store_v1_dirs,
 };
 pub(crate) use workspace_helpers::{
     NoMatchReport, collect_dep_closure, dep_closure_from, find_workspace_root,
-    finish_filtered_workspace, hoisted_workspace_members, load_graph, lockfile_project_dir,
-    member_manifests, no_projects_matched, plain_ranges, prepare_resolved_graph_for_lockfile_write,
-    record_tarball_urls, retarget_cwd, root_hoist_rules, select_projects,
-    select_workspace_packages, workspace_importer_path, workspace_linking, write_and_log_lockfile,
+    finish_filtered_workspace, hoisted_workspace_members, link_workspace_packages, load_graph,
+    lockfile_project_dir, member_manifests, named_member, no_projects_matched, plain_ranges,
+    prepare_resolved_graph_for_lockfile_write, record_tarball_urls, retarget_cwd, root_hoist_rules,
+    select_projects, select_workspace_packages, workspace_importer_path, workspace_linking,
+    write_and_log_lockfile,
 };
 pub use workspace_helpers::{empty_selection_noop, select_workspace};

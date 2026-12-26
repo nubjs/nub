@@ -188,6 +188,7 @@ pub(crate) fn configure_script_settings(
                 .or_else(aube_runtime::node_on_path),
             extra_env: crate::runtime::embedder_extra_env(),
             env_overlay: overlay.env_overlay.clone(),
+            dep_env: overlay.dep_env.clone(),
             path_prepends: overlay.path_prepends.clone(),
             command: command.map(str::to_string),
             // `npm_config_node_gyp` parity: hand every lifecycle script a

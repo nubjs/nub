@@ -13,9 +13,9 @@ name: Verb dispatch (one-binary platform package)
 #            carrier of the verb. Also the dash leg: `exec -a` is unavailable there,
 #            which is the whole reason the verb moved into an env var.
 #   Windows  the POSIX heal is a no-op here, so the FIRST call goes through the Node
-#            launcher with the verb on `opts.env`; that call also drops a hardlinked
-#            `nub.exe` beside npm's shims (healWindowsBinDir) so PATHEXT reaches the
-#            binary directly afterwards. Nothing exercised either before: until these
+#            launcher with the verb on `opts.env`; that call also puts the alias
+#            program beside npm's shims as `nub.exe` (healWindowsBinDir), so cmd.exe
+#            skips Node afterwards. Nothing exercised either before: until these
 #            changes Windows got a correctly-named `nubx.exe` and needed no verb
 #            plumbing, and launcher.yml still excludes Windows for that stale reason.
 #
@@ -31,6 +31,7 @@ on:
     # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
     types: [labeled]
     paths:
+      - crates/nub-alias/**
       - crates/nub-cli/**
       - npm/nub/**
       - tests/verb-dispatch/**
@@ -41,6 +42,7 @@ on:
   push:
     branches: [main]
     paths:
+      - crates/nub-alias/**
       - crates/nub-cli/**
       - npm/nub/**
       - tests/verb-dispatch/**
@@ -159,9 +161,13 @@ jobs:
       - name: Real global install + dispatch + A/B timing
         shell: bash
         run: |
-          BIN="target/release/nub"
-          [ "${{ matrix.os }}" = "windows-latest" ] && BIN="target/release/nub.exe"
-          node tests/verb-dispatch/win-e2e.mjs "$BIN" npm/nub /tmp/launch-old.js
+          BIN="target/release/nub"; ALIAS=""
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            BIN="target/release/nub.exe"
+            (cd crates/nub-alias && cargo build --locked --release)
+            ALIAS="crates/nub-alias/target/release/nub-alias.exe"
+          fi
+          node tests/verb-dispatch/win-e2e.mjs "$BIN" npm/nub /tmp/launch-old.js $ALIAS
 
       # What each launcher mechanism is actually WORTH, measured before any of them is
       # engineered. The headline question: npm's cmd-shim emits a DIRECT invocation in

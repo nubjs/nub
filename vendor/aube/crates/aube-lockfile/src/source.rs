@@ -339,6 +339,21 @@ impl LocalSource {
         }
     }
 
+    /// The source that `spec` names in the folder `declared_from`, with the path that a
+    /// lockfile of the project at `project_root` has for it. [`Self::parse`] keeps the path as
+    /// it is spelled, and that one compares with nothing in a lockfile.
+    pub fn declared(spec: &str, declared_from: &Path, project_root: &Path) -> Option<Self> {
+        let source = Self::parse(spec, declared_from)?;
+        Some(source.rebase(declared_from, project_root))
+    }
+
+    /// Whether this one, from a lockfile, has the path of `asked`, which is from
+    /// [`Self::declared`]. Nub up to 0.11.8 recorded an absolute path as it was written.
+    pub fn has_path_of(&self, asked: &Self, project_root: &Path) -> bool {
+        let here = self.rebase(project_root, project_root);
+        here.path().is_some() && asked.path().is_some() && here.pnpm_path() == asked.pnpm_path()
+    }
+
     /// Internal FS-safe dep_path used as the key in
     /// `LockfileGraph.packages` and as the `.aube/` subdir name.
     ///
@@ -643,7 +658,7 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
 }
 
 /// `user@host:path` as the `ssh://user@host/path` it is short for, on any host.
-fn scp_as_ssh_url(address: &str) -> Option<String> {
+pub(crate) fn scp_as_ssh_url(address: &str) -> Option<String> {
     let (login, path) = address.split_once(':')?;
     login.contains('@').then(|| format!("ssh://{login}/{path}"))
 }
@@ -1238,6 +1253,34 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// The inverse of [`percent_decode`], as JavaScript's `querystring.escape`.
+pub(crate) fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => out.push(byte.into()),
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => out.push(byte.into()),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Whether the archive of `name` at `version` is somewhere else than where every
+/// registry has one by default, below its own address.
+pub fn registry_tarball_url_is_not_derivable(name: &str, version: &str, url: &str) -> bool {
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    !path.ends_with(&format!("/-/{basename}-{version}.tgz"))
+}
+
+/// Whether an archive is in another registry than npm's, which Yarn 1 has under a name of its
+/// own.
+pub fn is_outside_npm_registry(url: &str) -> bool {
+    aube_util::url::registry_host_key(url)
+        .is_some_and(|host| !["registry.npmjs.org", "registry.yarnpkg.com"].contains(&&*host))
 }
 
 /// `source` narrowed to the directory `spec` declares inside the repository.

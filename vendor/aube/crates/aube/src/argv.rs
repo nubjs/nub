@@ -234,7 +234,6 @@ fn npm_install_flag_takes_value(name: &str) -> bool {
             | "fetch-retry-maxtimeout"
             | "fetch-retry-mintimeout"
             | "fetch-timeout"
-            | "lockfile-dir"
             | "loglevel"
             | "network-concurrency"
             | "node-linker"

@@ -1,9 +1,10 @@
-use super::body::{check_body_cap, read_body_capped};
+use super::body::{check_body_cap, read_body_capped, retry_after_from};
 use super::cache::packument_full_cache_path;
+use super::retry_policy::{RetryCause, RetryPolicy};
 use super::{
     AUDIT_BODY_CAP, PACKUMENT_FULL_ACCEPT, RegistryClient, check_dist_tag_status,
-    dist_tag_root_url, dist_tag_url, forbidden_with_body, map_dist_tag_error, parse_full_response,
-    parse_full_response_seed,
+    dist_tag_root_url, dist_tag_url, forbidden_with_body, map_dist_tag_error, parse_exact_version,
+    parse_full_response,
 };
 use crate::{Error, NetworkMode, RegistryPackage};
 use serde::Deserialize;
@@ -130,8 +131,12 @@ impl RegistryClient {
     /// Fetch a single VersionMetadata via the per-version registry
     /// endpoint `{registry}/{name}/{version}`. Returns ~1-4 KiB JSON
     /// vs the full packument's 100 KiB-2 MiB, or tens of MiB with publish
-    /// times. Not every registry has the endpoint, so this tries once and
-    /// the caller falls back.
+    /// times. Not every registry has the endpoint, and a caller that has
+    /// another way takes it if [`Error::may_lack_version_documents`].
+    ///
+    /// Only a registry that has too much to do is asked again. After the last
+    /// retry it is asked for no other version's document either, since a caller
+    /// can do without one.
     pub async fn fetch_single_version_metadata(
         &self,
         package: &RegistryPackage,
@@ -145,11 +150,36 @@ impl RegistryClient {
         }
         let (packument_url, registry_url) = self.packument_url(package);
         let url = format!("{packument_url}/{version}");
-        let resp = self
-            .authed_get_for_package(&url, &registry_url, name)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
+        let label = format!("version metadata {name}@{version}");
+        let _in_flight = crate::slow_metadata::begin(&label, self.fetch_policy.warn_timeout_ms);
+        let retry = RetryPolicy::new(&self.fetch_policy, &label);
+        let busy = || self.busy_registries.lock().expect("no holder panics");
+        let mut attempt = 0;
+        let resp = loop {
+            if busy().contains(&registry_url) {
+                return Err(Error::Busy(format!("{name}@{version}")));
+            }
+            let resp = self
+                .authed_get_for_package(&url, &registry_url, name)
+                .header("Accept", "application/json")
+                .send()
+                .await?;
+            let status = resp.status();
+            if !crate::is_backpressure(status) {
+                break resp;
+            }
+            if attempt + 1 >= retry.max_attempts() {
+                busy().insert(registry_url);
+                break resp;
+            }
+            let wait = retry_after_from(&resp)
+                .unwrap_or_else(|| self.fetch_policy.backoff_for_attempt(attempt + 1));
+            let cause = RetryCause::Status(status.as_u16());
+            retry.warn_retry(cause, &format_args!("HTTP {status}"), attempt, wait);
+            drop(resp);
+            tokio::time::sleep(wait).await;
+            attempt += 1;
+        };
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(Error::NotFound(format!("{name}@{version}")));
         }
@@ -159,7 +189,7 @@ impl RegistryClient {
             self.fetch_policy.packument_max_bytes,
             "version-metadata",
         )?;
-        parse_full_response(resp, &format!("version metadata {name}@{version}")).await
+        parse_full_response(resp, &label).await
     }
 
     /// Fetch one exact release plus compact publish-time/trust history from a
@@ -190,7 +220,7 @@ impl RegistryClient {
             self.fetch_policy.packument_max_bytes,
             "packument-trust-history",
         )?;
-        parse_full_response_seed(resp, crate::ExactVersionPackumentSeed { version }).await
+        parse_exact_version(resp, version).await
     }
 
     /// Fetch the *full* (non-corgi) packument as raw JSON, bypassing the
