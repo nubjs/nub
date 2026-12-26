@@ -1555,7 +1555,7 @@ mod tests {
         original.save(&pkg, false).unwrap();
         let saved = original.path().unwrap();
         let last_month = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
-        aube_util::fs::set_dir_date(&saved, last_month).unwrap();
+        aube_util::fs::set_date(&saved, last_month).unwrap();
         assert_eq!(cached_builds(&cache).len(), 1);
         assert!(cached_builds(&cache)[0].1 < last_month + std::time::Duration::from_secs(60));
 

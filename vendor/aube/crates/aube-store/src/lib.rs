@@ -5,6 +5,7 @@ pub mod dirs;
 
 mod cas;
 mod copies;
+mod first_look;
 mod git;
 mod index;
 mod integrity;
@@ -1899,6 +1900,56 @@ mod tests {
         assert!(find(Store::load_index) && find(Store::load_index_verified));
         assert!(!find(Store::load_index_with_contents));
         assert!(!find(Store::load_index), "the package has to be fetched");
+    }
+
+    /// Nothing but the date of an index says whether its files have outlived a start of the machine.
+    #[test]
+    fn all_files_are_looked_at_once_after_the_first_start_of_the_machine() {
+        use std::time::{Duration, SystemTime};
+
+        let now = SystemTime::now();
+        // Between the last shutdown and the start.
+        let before = aube_util::uptime::machine_start().unwrap() - Duration::from_secs(1);
+        let tomorrow = now + Duration::from_secs(86_400);
+        let set_date = |path: &Path, date| aube_util::fs::set_date(path, date).unwrap();
+        // Windows can leave a file its size without its content.
+        let zeros_will_do = aube_util::env::is_ci() || aube_util::uptime::is_written_out(now);
+        for (indexed, content, is_found, case) in [
+            (before, "b", true, "whole"),
+            (before, "", false, "empty"),
+            (before, "\0", zeros_will_do, "zeros"),
+            (now, "", true, "empty since the start"),
+            (tomorrow, "", false, "from the future"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::at(dir.path().join("own/files"));
+            let mut index = PackageIndex::default();
+            for name in ["a", "b"] {
+                let stored = store.import_bytes(name.as_bytes(), false).unwrap();
+                index.insert(name.to_string(), stored);
+            }
+            store.save_index("pkg", "1.0.0", None, &index).unwrap();
+            let load = |store: &Store| store.load_index("pkg", "1.0.0", None);
+            // The order of the files in the index says which one is always looked at.
+            let read = load(&store).unwrap();
+            let last = &read.values().last().unwrap().store_path;
+            if content != "b" {
+                std::fs::write(last, content).unwrap();
+            }
+            let path = store.index_path("pkg", "1.0.0", None).unwrap();
+            set_date(&path, indexed);
+
+            // A store that is only read from isn't changed, so it isn't looked into either.
+            let reader = Store::at(dir.path().join("other/files"))
+                .with_read_fallback(store.root().to_path_buf());
+            assert!(load(&reader).is_some(), "{case}");
+            assert_eq!(load(&store).is_some(), is_found, "{case}");
+            assert_eq!(path.exists(), is_found, "{case}");
+            if is_found {
+                std::fs::write(last, "").unwrap();
+                assert!(load(&store).is_some(), "{case}: looked at twice");
+            }
+        }
     }
 
     #[test]

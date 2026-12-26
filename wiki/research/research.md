@@ -97,6 +97,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[nub-field-write-vs-detection]] — whether a version range in the manifest survives five package-manager detectors
 - [[package-json-byte-order-mark]] — what each package manager does with a manifest that starts with a byte order mark
 - [[build-reuse]] — when each package manager runs an install script again, and which builds it takes from its cache
+- [[damaged-files]] — what a power cut leaves of an installed package, what an install looks at, and how it is put right
 - [[folder-links]] — which disks and shares refuse a link to a folder, and what an install does there
 - [[windows-file-names]] — what happens to `a:b.js`, `aux.js`, and `lib.` in a package on Windows
 - [[windows-home-folder]] — which of `HOME`, `USERPROFILE` and the account's folder each package manager takes

@@ -197,6 +197,9 @@ impl Store {
     /// fetched through a registry proxy that strips `dist.integrity`
     /// can still warm-install — an integrity-less setup is already a
     /// degraded mode the user opted into via `strict-store-integrity=false`.
+    ///
+    /// This looks at one of the package's files, and once at all of them
+    /// (see [`Self::outlived_a_start`]).
     pub fn load_index(
         &self,
         name: &str,
@@ -255,15 +258,24 @@ impl Store {
     ) -> Option<PackageIndex> {
         let index_path = self.index_path(name, version, integrity)?;
         let buf = xx::file::read(&index_path).ok()?;
+        // The index of a store that is only read from isn't this one's to change.
+        let is_own = index_path.starts_with(self.index_dir());
+        let is_whole = |index: &PackageIndex| {
+            let stored = index.values().map(|file| (&file.store_path, file));
+            look.finds_whole(index)
+                && (look != Look::FirstSize
+                    || !is_own
+                    || self.outlived_a_start(&index_path, || stored.collect()))
+        };
         // One that says nothing goes too: while it's there, the package counts
         // as one that the store has.
         let index: Option<PackageIndex> = sonic_rs::from_slice(&buf).ok();
-        let Some(index) = index.filter(|index| look.finds_whole(index)) else {
+        let Some(index) = index.filter(is_whole) else {
             trace!("cache stale: {name}@{version}");
             // A stale entry served by the read fallback is not ours to
             // delete; the re-fetch this miss triggers saves a fresh index
             // into this store, which then shadows it.
-            if index_path.starts_with(self.index_dir()) && self.prepare_for_write().is_ok() {
+            if is_own && self.prepare_for_write().is_ok() {
                 let _ = xx::file::remove_file(&index_path);
             }
             return None;

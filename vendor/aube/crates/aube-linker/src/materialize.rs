@@ -29,7 +29,20 @@ fn child_dep_path(graph: &LockfileGraph, name: &str, value: &str) -> String {
 /// The name has the embedder's in it, as somebody finds it in their `node_modules`.
 pub fn build_marker_path(package_dir: &Path, name: &str) -> PathBuf {
     let name = hex::encode(sha2::Sha256::digest(name));
-    package_dir.with_file_name(format!(".{}-side-effects-cache-{name}", aube_util::prog()))
+    package_dir.with_file_name(format!("{}{name}", build_marker_prefix()))
+}
+
+fn build_marker_prefix() -> String {
+    format!(".{}-side-effects-cache-", aube_util::prog())
+}
+
+/// Whether a build has worked on the package, or is at work on it. While it is, there is a copy
+/// from before, whose name starts as the marker's does.
+fn has_build(package_dir: &Path) -> bool {
+    let prefix = build_marker_prefix();
+    let beside = package_dir.parent().map(std::fs::read_dir);
+    let mut names = beside.into_iter().flatten().flatten().flatten();
+    names.any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
 }
 
 /// Where a package in the virtual store finds its dependency `name`, given the
@@ -418,7 +431,12 @@ impl Linker {
         let final_entry = self.virtual_store.join(subdir);
         let pkg_nm_dir = final_entry.join("node_modules").join(&pkg.name);
 
-        if pkg_nm_dir.exists() && copy_stays(&final_entry) {
+        let is_changed = || pkg.lookup_patch(&self.patches).is_some() || has_build(&pkg_nm_dir);
+        if pkg_nm_dir.exists()
+            && self
+                .store
+                .shared_copy_stays(&final_entry, &pkg_nm_dir, index, is_changed)
+        {
             self.reconcile_virtual_store_entry(dep_path, graph, pkg, nested_link_targets)?;
             trace!("virtual store hit: {dep_path}");
             stats.packages_cached += 1;

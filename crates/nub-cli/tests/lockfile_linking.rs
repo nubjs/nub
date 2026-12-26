@@ -7678,6 +7678,43 @@ fn a_forced_install_replaces_what_differs_from_the_published_package() {
     }
 }
 
+/// Every install looks at one file of a package, and a power cut can empty another one. What is
+/// kept of the package gets a date from before the start here, which is all that tells of it.
+#[test]
+fn an_install_after_a_start_replaces_what_a_power_cut_emptied() {
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(365 * 86_400);
+    let mut packages = installed_packages();
+    packages[0] = Package {
+        source: "module.exports = require('./more'); /* tool */\n",
+        files: &[("more.js", "module.exports = 'published'; /* more */\n")],
+        ..packages[0]
+    };
+    for layout in LAYOUTS {
+        for emptied in ["/* tool */\n", "/* more */\n"] {
+            let when = format!("({}, {emptied:?} emptied)", layout.0);
+            let registry = Registry::start(&packages);
+            let [project, other] = registry.installed_in([layout; 2]);
+            for file in project.installed_files() {
+                if std::fs::read(&file).unwrap().ends_with(emptied.as_bytes()) {
+                    std::fs::write(&file, "").unwrap();
+                }
+                let mut dirs = file.ancestors();
+                let index = file.iter().any(|part| part == "index").then_some(&*file);
+                let copy = dirs.find(|dir| dir.ends_with("node_modules"));
+                for kept in index.into_iter().chain(copy.and_then(Path::parent)) {
+                    aube_util::fs::set_date(kept, long_ago).unwrap();
+                }
+            }
+
+            for project in [project, other] {
+                project.lose_node_modules();
+                project.nub_with_ci(layout.1, &["install"]);
+                project.assert_published(&when);
+            }
+        }
+    }
+}
+
 /// An earlier version let `patch-package` write into the store. The patch is applied to the
 /// published package again, and no other project has it.
 #[test]
