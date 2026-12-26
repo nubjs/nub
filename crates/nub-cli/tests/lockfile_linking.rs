@@ -13892,17 +13892,15 @@ fn a_named_registry_may_hand_out_the_default_registrys_addresses() {
         assert!(project.dir.join("node_modules/tool/index.js").exists());
     }
 
-    // The next change of the file still has the address, though it looks like one that
-    // the package's name and version tell.
-    project.write("pnpm-lock.yaml", &lockfile);
-    project.nub_outside_ci(&["remove", "other"]);
-    let after = project.read("pnpm-lock.yaml");
+    // The next change of the file still has the address, even on npm's own host, where
+    // the package's name and version tell a plain key's.
     let (address, _) = address.split_once('}').unwrap();
+    let on_npm = "https://registry.npmjs.org/tool/-/tool-1.0.0.tgz";
+    project.write("pnpm-lock.yaml", &lockfile.replace(address, on_npm));
+    project.nub_outside_ci(&["remove", "other", "--offline"]);
+    let after = project.read("pnpm-lock.yaml");
     assert!(!after.contains("other"), "{after}");
-    assert!(
-        after.contains(&format!(", tarball: {address}}}")),
-        "{after}"
-    );
+    assert!(after.contains(&format!(", tarball: {on_npm}}}")), "{after}");
 }
 
 /// A project's `tool` from its own registry, a second one from another registry, and
@@ -14015,60 +14013,102 @@ fn one_name_and_version_can_come_from_three_registries() {
     }
 }
 
-/// Only a pnpm project can name a registry. Nub's own lockfile has the address of the
-/// archive, and one package for a name and version. No other package manager can read
-/// the range, so there is no switch to one.
+/// Only a pnpm project can name a registry. Nub could install the lockfile in a project
+/// of its own, but the next `nub add` would fail on the range.
 #[test]
-fn a_switch_from_pnpm_keeps_or_refuses_a_package_of_a_named_registry() {
-    let package = |spec, source| Package {
-        spec,
+fn a_switch_from_pnpm_refuses_a_package_of_a_named_registry() {
+    let tool = |source| Package {
+        spec: "tool@1.0.0",
         source,
         ..Default::default()
     };
     let public = Registry::start(&[
-        package("tool@1.5.0", "module.exports = 'public';"),
+        tool("module.exports = 'public';"),
         Package {
-            dependencies: &["tool@^1.5.0"],
-            ..package("wants@1.0.0", "module.exports = require('tool');")
+            spec: "wants@1.0.0",
+            dependencies: &["tool@^1.0.0"],
+            ..Default::default()
         },
-        package("tool@1.0.0", "module.exports = 'public';"),
         Package {
-            dependencies: &["tool@1.0.0"],
-            ..package("same@1.0.0", "module.exports = require('tool');")
+            spec: "asks@1.0.0",
+            dependencies: &["tool@work:^1.0.0"],
+            ..Default::default()
         },
     ]);
-    let own = Registry::start(&[package("tool@1.0.0", "module.exports = 'own';")]);
+    let own = Registry::start(&[tool("module.exports = 'own';")]);
+    let targets = ["npm@11.21.3", "bun@1.3.0", "yarn@1.22.22", "nub"];
+    let per_project = "sharedWorkspaceLockfile: false\n";
+    for (what, dependencies, yaml, lockfile) in [
+        ("a range", json!({ "tool": "work:^1.0.0" }), "", None),
+        (
+            "a catalog",
+            json!({ "tool": "catalog:" }),
+            "catalog: { tool: 'work:^1.0.0' }\n",
+            None,
+        ),
+        ("a range", json!({ "tool": "work:^1.0.0" }), "", Some(".")),
+        (
+            "an override",
+            json!({ "wants": "1.0.0" }),
+            "overrides: { tool: 'work:^1.0.0' }\n",
+            Some("."),
+        ),
+        (
+            "a package",
+            json!({ "asks": "1.0.0" }),
+            per_project,
+            Some("a"),
+        ),
+    ] {
+        let project = public.project();
+        let root = json!({ "name": "root", "packageManager": "pnpm@11.29.1" });
+        let member = json!({ "name": "a", "dependencies": dependencies });
+        project.write("package.json", &root.to_string());
+        project.write("a/package.json", &member.to_string());
+        let named = format!(
+            "packages: [a]\nnamedRegistries:\n  work: {}\n{yaml}",
+            own.url
+        );
+        project.write("pnpm-workspace.yaml", &named);
+        if let Some(dir) = lockfile {
+            project.nub(&["install", "--lockfile-only"]);
+            let lockfile = project.read(&format!("{dir}/pnpm-lock.yaml"));
+            assert!(lockfile.contains("tool@work:1.0.0"), "{what}:\n{lockfile}");
+        }
+        let files = || {
+            let dirs = [project.dir.clone(), project.dir.join("a")];
+            let entries = dirs.iter().flat_map(|dir| std::fs::read_dir(dir).unwrap());
+            let paths = entries.map(|entry| entry.unwrap().path());
+            let files = paths.filter(|path| path.is_file());
+            files
+                .map(|path| (path.clone(), std::fs::read_to_string(path).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = files();
+        for target in targets {
+            let case = format!("{what}, {lockfile:?}, {target}");
+            let said = one_line(&project.nub_fails(&["pm", "use", target]));
+            assert!(said.contains("`tool` from `work`"), "{case}:\n{said}");
+            assert!(
+                said.contains("the address of the archive"),
+                "{case}:\n{said}"
+            );
+            assert_eq!(files(), before, "{case}");
+        }
+    }
+
+    // The way out that the message names first.
     let project = public.project();
+    let address = format!("{}tool/-/tool-1.0.0.tgz", own.url);
     let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
-        "dependencies": { "tool": "work:^1.0.0", "wants": "1.0.0", "same": "1.0.0" } });
+        "dependencies": { "tool": address } });
     project.write("package.json", &manifest.to_string());
     let yaml = format!("namedRegistries:\n  work: {}\n", own.url);
     project.write("pnpm-workspace.yaml", &yaml);
-    project.nub(&["install", "--lockfile-only"]);
-    let files = ["package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"];
-    let before = files.map(|file| project.read(file));
-    for (target, lockfile) in [
-        ("npm@11.21.3", "package-lock.json"),
-        ("bun@1.3.0", "bun.lock"),
-        ("yarn@1.22.22", "yarn.lock"),
-    ] {
-        let said = one_line(&project.nub_fails(&["pm", "use", target]));
-        assert!(said.contains("`tool` from `work`"), "{target}:\n{said}");
-        assert_eq!(files.map(|file| project.read(file)), before, "{target}");
-        assert!(!project.dir.join(lockfile).exists(), "{target}");
-    }
-
-    let said = project.nub_outside_ci(&["pm", "use", "nub"]);
-    assert!(said.contains("WARN_NUB_NAMED_REGISTRIES_MERGED"), "{said}");
-    let converted = project.read("nub.lock");
-    let address = format!("{}tool/-/tool-1.0.0.tgz", own.url);
-    assert!(converted.contains(&address), "{converted}");
-    let named = converted.replace("work:^1.0.0", "").contains("work:");
-    assert!(!named, "{converted}");
-    project.nub(&["install", "--frozen-lockfile"]);
-    for (name, gets) in [("tool", "own"), ("wants", "public"), ("same", "own")] {
-        assert_eq!(project.load(name), gets, "{name}");
-    }
+    project.nub(&["install"]);
+    project.nub_outside_ci(&["pm", "use", "nub"]);
+    project.nub_outside_ci(&["add", "wants@1.0.0"]);
+    assert_eq!(project.load("tool"), "own");
 }
 
 /// pnpm sends a scope where its yaml says, whatever `.npmrc` has for it. The others don't
@@ -14348,6 +14388,7 @@ fn a_switch_from_pnpm_converts_a_scope_with_a_named_registry() {
         ("npm@11.21.3", "package-lock.json"),
         ("bun@1.3.0", "bun.lock"),
         ("yarn@1.22.22", "yarn.lock"),
+        ("nub", "nub.lock"),
     ] {
         let plain = r#"{ "name": "app", PNPM, "dependencies": { "@own/lib": "^1.0.0" } }"#;
         let plain = project(plain, &scope);
