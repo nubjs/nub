@@ -2541,14 +2541,13 @@ impl<'a> ResolveDriver<'a> {
                 continue;
             }
             if refused.contains(dep_name) {
-                return Err(Error::Registry(
-                    dep_name.clone(),
-                    format!(
-                        "uses exotic specifier \"{dep_range}\" which is blocked \
-                                 by blockExoticSubdeps (declared by {})",
-                        task.name
-                    ),
-                ));
+                return Err(Error::BlockedExoticSubdep(Box::new(ExoticSubdepDetails {
+                    name: dep_name.clone(),
+                    spec: dep_range.clone(),
+                    parent: dep_path.clone(),
+                    ancestors: child_ancestors.to_vec(),
+                    importer: task.importer.clone(),
+                })));
             }
             if !self.may_be_reused(dep_name)
                 && self.resolver.is_prefetchable(
