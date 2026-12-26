@@ -25,6 +25,7 @@ use nub_core::compile::{
     AppFile, ContainerFormat, Manifest, SUPPORTED_TRIPLES, Shape, TargetArch, TargetOs,
     TargetPlatform, encode_with_license,
 };
+use nub_core::kept;
 use nub_core::node::discovery;
 use nub_core::node::version::{NodeVersion, VersionPin};
 use nub_core::version_management::{self, NodeArch, NodeOs};
@@ -2833,29 +2834,7 @@ fn build_node_blob(
     let cached = cache_root
         .join("compile-node-blob")
         .join(format!("{sha}.zst"));
-    let blob = match std::fs::read(&cached) {
-        Ok(blob) => blob,
-        Err(_) => {
-            // Only on a cache MISS, which is the slow path. Worth a line of its own
-            // rather than a phase alone, because it names WHY this build is slower
-            // than the last one.
-            note(&format!(
-                "Compressing Node ({:.0} MB) with zstd-19 …",
-                bytes.len() as f64 / 1_000_000.0
-            ));
-            let blob = compress_node(&bytes).context("zstd-19 compressing Node")?;
-            // Written through a temporary so a killed compile cannot leave a
-            // truncated blob behind for the next one to read as complete.
-            if let Some(dir) = cached.parent() {
-                let _ = std::fs::create_dir_all(dir);
-                let tmp = cached.with_extension(format!("zst.{}.tmp", nub_core::rand_suffix()));
-                if std::fs::write(&tmp, &blob).is_err() || std::fs::rename(&tmp, &cached).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-            blob
-        }
-    };
+    let blob = compressed_node(&cached, &bytes)?;
     let license = zstd::encode_all(&license[..], 19).context("zstd-19 compressing Node LICENSE")?;
     Ok(EmbeddedNode {
         path: Some(node_bin),
@@ -2866,6 +2845,34 @@ fn build_node_blob(
         license,
         icu: icu.map(|l| l.join(",")).unwrap_or_default(),
     })
+}
+
+/// The Node in `bytes`, compressed, from `cached` if an earlier compile left it there.
+fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
+    if let Ok(blob) = std::fs::read(cached)
+        && !blob.is_empty()
+    {
+        return Ok(blob);
+    }
+    // Only on a cache MISS, which is the slow path. Worth a line of its own
+    // rather than a phase alone, because it names WHY this build is slower
+    // than the last one.
+    note(&format!(
+        "Compressing Node ({:.0} MB) with zstd-19 …",
+        bytes.len() as f64 / 1_000_000.0
+    ));
+    let blob = compress_node(bytes).context("zstd-19 compressing Node")?;
+    // Through a temporary file that is on the disk before it gets the name, so that
+    // neither a killed compile nor a power cut leaves a part of it to the next one.
+    if let Some(dir) = cached.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        let tmp = cached.with_extension(format!("zst.{}.tmp", nub_core::rand_suffix()));
+        let written = std::fs::write(&tmp, &blob).is_ok() && kept::sync_file(&tmp).is_ok();
+        if !written || std::fs::rename(&tmp, cached).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Ok(blob)
 }
 
 /// Zstd-19 over the whole Node binary, across every core. The frame does not depend on
@@ -4012,6 +4019,27 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_compressed_node_that_lost_its_content_is_made_again() {
+        let cached = fresh_dir("node-blob").join("kept").join("node.zst");
+        for before in [None, Some("")] {
+            if let Some(content) = before {
+                fs::write(&cached, content).unwrap();
+            }
+            let blob = compressed_node(&cached, b"node").unwrap();
+            assert_eq!(zstd::decode_all(&blob[..]).unwrap(), b"node");
+            assert_eq!(
+                fs::read(&cached).unwrap(),
+                blob,
+                "kept, before it: {before:?}"
+            );
+        }
+        fs::write(&cached, "the next compile takes it").unwrap();
+        let blob = compressed_node(&cached, b"node").unwrap();
+        assert_eq!(blob, b"the next compile takes it");
+        let _ = fs::remove_dir_all(cached.ancestors().nth(2).unwrap());
     }
 
     /// Only the two path-length codes may divert the probe to a copy. The

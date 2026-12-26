@@ -242,7 +242,12 @@ impl Registry {
             let text = manifest.to_string();
             let text = if pkg.marked { marked(&text) } else { text };
             std::fs::write(src.join("package.json"), text).unwrap();
-            std::fs::write(src.join("index.js"), pkg.source).unwrap();
+            // Nub takes a package manager with an empty launcher for a damaged one.
+            let source = match pkg.source {
+                "" if manifest.get("bin").is_some() => "\n",
+                source => source,
+            };
+            std::fs::write(src.join("index.js"), source).unwrap();
             for (path, text) in pkg.files {
                 let file = src.join(path);
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();

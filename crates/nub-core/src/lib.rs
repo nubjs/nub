@@ -14,6 +14,7 @@ pub mod compile;
 pub mod config_cache;
 pub mod incumbent;
 pub mod install_lock;
+pub mod kept;
 pub mod node;
 pub mod pm;
 pub mod pnp;
@@ -48,6 +49,14 @@ pub use nub_package_json as package_json;
 pub fn rand_suffix() -> u64 {
     use std::hash::{BuildHasher, RandomState};
     RandomState::new().hash_one(())
+}
+
+/// Whether this runs in CI: `CI` is set to anything but nothing, `0`, or `false`.
+pub fn is_ci() -> bool {
+    std::env::var("CI").is_ok_and(|value| {
+        let value = value.trim();
+        !(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
+    })
 }
 
 /// How long a killed run's staging directory stays before a later run removes

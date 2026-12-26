@@ -279,7 +279,7 @@ fn uninstall_with(version_spec: &str, store: &Path, live: Option<&Path>) -> Resu
     })?;
 
     let dir = store.join(version.to_string());
-    if !version_dir_has_node(&dir) {
+    if !dir.is_dir() {
         bail!("Node {version} is not in nub's cache (nothing to uninstall)");
     }
 
@@ -449,7 +449,7 @@ mod tests {
     fn plant(store: &Path, version: &str) {
         let bin = store.join(version).join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("node"), "").unwrap();
+        std::fs::write(bin.join("node"), "node").unwrap();
     }
 
     #[test]
@@ -524,6 +524,21 @@ mod tests {
             "the version dir is gone after uninstall"
         );
         assert!(store.join("20.11.0").exists(), "siblings are untouched");
+    }
+
+    /// Its `bin/node` is empty after a power cut, or gone.
+    #[test]
+    fn a_version_without_its_node_can_be_uninstalled() {
+        let store = tmpdir("uninstall-incomplete-store");
+        plant(&store, "22.13.0");
+        std::fs::write(store.join("22.13.0/bin/node"), "").unwrap();
+        std::fs::create_dir_all(store.join("20.11.0/lib")).unwrap();
+        assert!(cached_versions(&store).is_empty());
+
+        for version in ["22.13.0", "20.11.0"] {
+            uninstall_with(version, &store, None).unwrap();
+            assert!(!store.join(version).exists(), "{version}");
+        }
     }
 
     #[test]

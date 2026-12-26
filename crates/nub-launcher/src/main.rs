@@ -36,6 +36,7 @@ use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result, anyhow, bail};
 use nub_core::compile::{self, AppFile, Manifest, PayloadView, Shape, is_safe_relative_name};
+use nub_core::kept;
 use nub_core::node::{
     discovery, flags, spawn,
     startup::StartFailure,
@@ -1483,7 +1484,7 @@ fn acquire_embedded_node(
         .inspect_err(discard)?;
     phase("      node: decompressed + written");
     set_executable(&tmp_bin).inspect_err(discard)?;
-    sync_file(&tmp_bin).inspect_err(discard)?;
+    kept::sync_file(&tmp_bin).inspect_err(discard)?;
     phase("      node: chmod + fsync");
 
     publish_cache_dir(&tmp, &node_cache, |dir| {
@@ -2025,18 +2026,18 @@ fn best_node_in(dir: &NodeDir, target: &SmolTarget, triple: &str) -> NodeDirScan
     (None, candidates)
 }
 
-/// A half-extracted or permission-stripped `bin/node` in a tree nub does not own
+/// A half-extracted, empty, or permission-stripped `bin/node` in a tree nub does not own
 /// must lose to the next candidate rather than be selected and fail at spawn — the
 /// `noexec` remedy only covers paths under the launcher's own cache base, so a
 /// version manager's would surface as a bare "Permission denied".
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    kept::has_content(path) && fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 #[cfg(not(unix))]
 fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
+    kept::has_content(path)
 }
 
 /// Return a PATH candidate only when it meets the same policy as store scans.
@@ -2616,14 +2617,6 @@ fn write_file(dest: &Path, data: &[u8]) -> Result<()> {
         .with_context(|| format!("writing {}", dest.display()))
 }
 
-fn sync_file(path: &Path) -> Result<()> {
-    fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("flushing {} to disk", path.display()))
-}
-
 fn create_staging_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     let result = {
@@ -2721,112 +2714,9 @@ fn seal_cache_dir(tmp: &Path) -> Result<()> {
         .and_then(|file| file.sync_all())
         .with_context(|| format!("recording completion at {}", marker.display()))?;
     phase("    seal: marker written");
-    let out = sync_cache_tree(tmp);
+    let out = kept::sync_tree(tmp);
     phase("    seal: tree synced");
     out
-}
-
-/// Flush every file in a staged tree, then every directory in it.
-///
-/// The files go out CONCURRENTLY, and that is the whole point of this function's
-/// shape. `File::sync_all` is `fcntl(F_FULLFSYNC)` on macOS — a full device cache
-/// flush, not the `fsync(2)` it is on Linux — and this runs immediately after the
-/// extraction wrote the payload, so every one of those barriers waits on real
-/// dirty data. Serially, over a 2683-file payload, that measured **2661 ms**, and
-/// it was 64% of a cold start on an idle machine and 99% of one on a loaded one.
-/// Across eight threads the same barriers cost **161 ms**, because the device
-/// coalesces flushes that are in flight together.
-///
-/// Concurrency does not weaken anything: each thread opens its own handle on a
-/// distinct path, and every barrier still completes before the function returns.
-/// Dropping to plain `fsync(2)` would be faster still (46 ms) but would make macOS
-/// durability weaker than the code asks for, which is not a trade to make silently
-/// in a cache that a power loss should not be able to tear.
-///
-/// Directories are synced afterwards, on this thread and depth-first, so a child's
-/// entries are durable before the parent that names them.
-fn sync_cache_tree(dir: &Path) -> Result<()> {
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    collect_cache_tree(dir, &mut files, &mut dirs)?;
-
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min(files.len().max(1));
-    if workers > 1 {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let files = &files;
-        let next = &next;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(move || -> Result<()> {
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(path) = files.get(i) else {
-                                return Ok(());
-                            };
-                            sync_file(path)?;
-                        }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                // A panicking sync thread is not something to swallow: the tree
-                // would publish unflushed, which is exactly what this guards.
-                match handle.join() {
-                    Ok(result) => result?,
-                    Err(_) => bail!("a cache sync thread panicked"),
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        })?;
-    } else {
-        for path in &files {
-            sync_file(path)?;
-        }
-    }
-
-    for path in dirs.iter().rev() {
-        sync_directory(path)?;
-    }
-    Ok(())
-}
-
-/// Every file and directory under `dir`, deepest directory last, so the caller can
-/// walk `dirs` in reverse and reach a child before its parent.
-fn collect_cache_tree(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) -> Result<()> {
-    dirs.push(dir.to_path_buf());
-    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
-        let path = entry.path();
-        let ty = entry
-            .file_type()
-            .with_context(|| format!("reading {}", path.display()))?;
-        if ty.is_dir() {
-            collect_cache_tree(&path, files, dirs)?;
-        } else if ty.is_file() {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
-/// `File::open` can sync directories on Unix. Windows needs a directory handle
-/// opened with `FILE_FLAG_BACKUP_SEMANTICS`, which std does not expose; all files
-/// still flush there before the rename.
-#[cfg(unix)]
-fn sync_directory(dir: &Path) -> Result<()> {
-    fs::File::open(dir)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("flushing directory {}", dir.display()))
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_dir: &Path) -> Result<()> {
-    Ok(())
 }
 
 /// Seal, content-validate, and atomically publish a staged cache tree. A valid
@@ -2927,7 +2817,7 @@ where
     // cannot make an unmarked tree look ready. Best effort keeps the launcher
     // portable while making the normal Unix crash-consistency path durable.
     #[cfg(unix)]
-    let _ = sync_directory(parent);
+    let _ = kept::sync_folder(parent);
     Ok(())
 }
 
@@ -4093,57 +3983,6 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// `sync_cache_tree` hands its files to a pool of threads, so the thing that
-    /// can now be wrong is coverage: a file skipped by an off-by-one in the work
-    /// queue would publish unflushed and nothing else would notice. Drive it over
-    /// a nested tree with more files than workers and assert every one was
-    /// reachable, plus that it still succeeds when there is nothing to do.
-    #[test]
-    fn syncing_a_staged_tree_reaches_every_file() {
-        let base = fresh_cache_dir("sync-tree");
-        let mut expected: Vec<PathBuf> = Vec::new();
-        for dir in ["", "a", "a/b", "a/b/c", "d"] {
-            let at = if dir.is_empty() {
-                base.clone()
-            } else {
-                let at = base.join(dir);
-                create_staging_subdirs(&base, &at).unwrap();
-                at
-            };
-            for i in 0..7 {
-                let file = at.join(format!("f{i}"));
-                fs::write(&file, format!("{dir}/{i}").as_bytes()).unwrap();
-                expected.push(file);
-            }
-        }
-        // The walk is what decides coverage: whatever it misses is never handed to
-        // a worker and publishes unflushed, silently. Assert on the collected set
-        // rather than on the files still existing, which syncing could not change.
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        collect_cache_tree(&base, &mut files, &mut dirs).expect("the tree walks");
-        files.sort();
-        expected.sort();
-        assert_eq!(files, expected, "every staged file must reach a worker");
-        assert_eq!(
-            dirs.len(),
-            5,
-            "every directory must be synced, got {dirs:?}"
-        );
-        assert_eq!(
-            dirs[0], base,
-            "the root must come first so reversing reaches a child before its parent"
-        );
-
-        sync_cache_tree(&base).expect("a staged tree syncs");
-
-        let empty = fresh_cache_dir("sync-tree-empty");
-        sync_cache_tree(&empty).expect("a tree with no files still syncs its directory");
-
-        let _ = fs::remove_dir_all(&base);
-        let _ = fs::remove_dir_all(&empty);
-    }
-
     #[cfg(unix)]
     #[test]
     fn executable_caches_reject_symlinks_at_expected_files() {
@@ -4863,6 +4702,8 @@ mod tests {
         publish_cache_dir(&staged, &dest, smol_node_cache_is_ready).unwrap();
         assert!(completion_marker_is_ready(&dest));
         assert!(smol_node_cache_is_ready(&dest));
+        fs::write(node_in_version_dir(&dest), b"").unwrap();
+        assert!(!smol_node_cache_is_ready(&dest), "an empty Node is none");
         let _ = fs::remove_dir_all(&base);
     }
 
