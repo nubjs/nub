@@ -21090,18 +21090,39 @@ fn a_dependency_that_is_also_an_optional_peer_loads_as_the_projects_manager_has_
         }
     }
 
-    // The dependency is back when the project drops what provided the peer. It is a
-    // regular one, which an install without optional dependencies has too.
-    let project = registry.project();
-    for dependencies in [&["core@2.0.0", "formats@1.0.0"][..], &["formats@1.0.0"]] {
-        let manifest = json!({ "name": "app", "version": "1.0.0",
-            "packageManager": "pnpm@11.29.1", "dependencies": ranges(dependencies) });
-        project.write("package.json", &manifest.to_string());
-        project.nub_outside_ci(&["install"]);
+    // The dependency is back when the project drops what provided the peer, a package or
+    // another project. It is a regular one, which an install without optional dependencies
+    // has too.
+    for (provider, provided) in [("core@2.0.0", "peer"), ("core@workspace:*", "project")] {
+        let project = registry.project();
+        let root = r#"{ "name": "root", "packageManager": "pnpm@11.29.1" }"#;
+        project.write("package.json", root);
+        project.write("pnpm-workspace.yaml", "packages: [packages/*]\n");
+        let core = r#"{ "name": "core", "version": "2.0.0" }"#;
+        project.write("packages/core/package.json", core);
+        project.write("packages/core/index.js", "module.exports = 'project';");
+        let app = project.member("app");
+        for (dependencies, expected) in [
+            (&[provider, "formats@1.0.0"][..], provided),
+            (&["formats@1.0.0"], "own"),
+        ] {
+            let manifest = json!({ "name": "app", "dependencies": ranges(dependencies) });
+            app.write("package.json", &manifest.to_string());
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(
+                app.load("formats"),
+                expected,
+                "{dependencies:?} after {provider}"
+            );
+        }
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile", "--no-optional"]);
+        assert_eq!(
+            app.load("formats"),
+            "own",
+            "{provider}, without optional ones"
+        );
     }
-    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
-    project.nub(&["install", "--frozen-lockfile", "--no-optional"]);
-    assert_eq!(project.load("formats"), "own");
 }
 
 /// To pnpm a package behind an alias is the one it is, whoever has it. npm goes by the

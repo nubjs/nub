@@ -9,7 +9,7 @@
 
 use super::{AutoInstalledPeers, PeerContextOptions, canonical_tail};
 use crate::{FxHashMap, FxHashSet};
-use aube_lockfile::{DirectDep, LockedPackage, LockfileGraph, PeerDepMeta};
+use aube_lockfile::{DirectDep, LockedPackage, LockfileGraph, PeerDepMeta, resolve_dep_edge};
 use std::collections::BTreeMap;
 
 /// What becomes of a dependency whose package also declares it as a peer.
@@ -70,7 +70,8 @@ pub(crate) fn take_own_peers(
         }
     }
     if !undecided.is_empty() {
-        let replaced = peers_in_scope(graph, &undecided, auto_installed, options);
+        let (projects, packages) = (&graph.importers, &graph.packages);
+        let replaced = peers_in_scope(projects, packages, &undecided, auto_installed, options);
         let undecided = undecided
             .iter()
             .flat_map(|(key, names)| names.iter().map(move |name| (*key, *name)));
@@ -120,9 +121,11 @@ enum Level<'g> {
 ///
 /// pnpm resolves the dependencies of a package once for all projects, on the shallowest
 /// path to it, of those on the one from the first project, and then on the first by the
-/// names on the way (`compareChildrenResolutionOwners`).
-fn peers_in_scope<'g>(
-    graph: &'g LockfileGraph,
+/// names on the way (`compareChildrenResolutionOwners`). What a package has for its peer
+/// alone, as a lockfile records it, leads nowhere here.
+pub(crate) fn peers_in_scope<'g>(
+    projects: &'g BTreeMap<String, Vec<DirectDep>>,
+    packages: &'g BTreeMap<String, LockedPackage>,
     undecided: &FxHashMap<&'g str, Vec<&'g str>>,
     auto_installed: &AutoInstalledPeers,
     options: &PeerContextOptions,
@@ -142,7 +145,7 @@ fn peers_in_scope<'g>(
     // Each with the level above it.
     let mut levels: Vec<(Level<'g>, Option<usize>)> = Vec::new();
     let mut next: Vec<(usize, &'g str)> = Vec::new();
-    for (path, deps) in &graph.importers {
+    for (path, deps) in projects {
         let mut keys: Vec<&str> = deps.iter().map(|dep| dep.dep_path.as_str()).collect();
         keys.sort_unstable();
         next.extend(keys.into_iter().map(|key| (levels.len(), key)));
@@ -152,7 +155,7 @@ fn peers_in_scope<'g>(
     let mut reached: FxHashSet<&str> = FxHashSet::default();
     while !next.is_empty() {
         for (parent, key) in std::mem::take(&mut next) {
-            let Some(pkg) = graph.packages.get(key).filter(|_| reached.insert(key)) else {
+            let Some(pkg) = packages.get(key).filter(|_| reached.insert(key)) else {
                 continue;
             };
             for name in undecided.get(key).into_iter().flatten() {
@@ -168,8 +171,11 @@ fn peers_in_scope<'g>(
             let mut keys: Vec<&str> = pkg
                 .dependencies
                 .iter()
-                .filter_map(|(name, tail)| graph.edge_target(name, tail))
-                .filter_map(|key| graph.packages.get_key_value(&key))
+                .filter(|(name, _)| pkg.is_own_dependency(name))
+                .filter_map(|(name, tail)| {
+                    resolve_dep_edge(name, tail, |key| packages.contains_key(key))
+                })
+                .filter_map(|key| packages.get_key_value(&key))
                 .map(|(key, _)| key.as_str())
                 .collect();
             keys.sort_unstable();
