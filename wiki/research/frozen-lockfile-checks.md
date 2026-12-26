@@ -101,6 +101,25 @@ pnpm added its checks over several releases, and separately for `^1.0.0` and `wo
 
 An install that may write the lockfile resolves a plain range again and takes the registry's package, except in pnpm 12.0 to 12.18, which keep the link. For a version out of a `workspace:` range, Bun, pnpm 9, and pnpm from 12.15 fail. pnpm 10 to 12.14 link the project at any version.
 
+## When a project starts to fit
+
+The registry's package stays in the lockfile when a project of the workspace starts to fit the range: a new project, one with a new name, or one whose version moved into the range. A fresh install would link the project.
+
+Measured by changing the workspace after the lockfile was written, for a range such as `^3.0.0`. "Install" is one that may write the lockfile:
+
+| Package manager | A new project or name | A version that moved into the range |
+| --- | --- | --- |
+| npm 10.9 and 12.2 | frozen refuses a new project and links a new name, install links both | keeps the package |
+| Bun 1.5 | frozen refuses, install links it | frozen refuses, install links it |
+| Yarn 1.22 | links it | links it |
+| Yarn 4.9 | frozen refuses, install keeps the package | keeps the package |
+| pnpm 9.15, 10.34, 12.18, and 12.30 | keeps the package | keeps the package |
+
+- pnpm 11 only looks for a project at exactly the version in the lockfile, with `linkWorkspacePackages` on. An install links that one, and a frozen install refuses from 11.28 on. A range in `peerDependencies` or an alias under another name doesn't count.
+- Yarn 1 asks the workspace before `yarn.lock`, for the dependencies of an installed package as well. The range is the one in `resolutions` if that has the package. A stale entry stays in the file.
+- A range that a catalog holds keeps the registry's package in Bun and pnpm, and so does one that an override decides.
+- npm links a project for an installed package's dependency too, if the project is new.
+
 ## Dependencies a lockfile leaves out
 
 A package manager can leave a declared dependency out of its lockfile, and its own frozen install has to accept the result.
@@ -285,7 +304,8 @@ Nub applies the rule of the package manager a project uses, at the major it decl
 - **A project that Bun left out.** Bun before 1.4.4 doesn't list one if the root has the registry's package of its name, in a range that the project doesn't meet. It installs nothing for that project, and refuses a `bun.lock` that has both. So a frozen install takes the lockfile as it is ([[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#bun_leaves_out]]), with a warning if the project declares dependencies. Any other install adds a project that declares some, because Bun 1.4.4 and later list it.
 - **An override in an npm project** is compared with what the projects declare themselves. A package below that lacks one installs as it is locked, and the next plain install corrects it. `npm ci` refuses the lockfile if the root leads to that package.
 - **`yarn.lock`** is read with the catalogs and `packageExtensions` of `.yarnrc.yml`, because Yarn 4 records the ranges that result from them. Every range must then have an entry. The file says nothing about the extensions themselves, so an install that finds everything up to date also compares every `.yarnrc.yml` with what the last install read.
-- **The projects a lockfile links** are held against the ranges that lead to them, by [[vendor/aube/crates/aube-lockfile/src/project_links.rs#LockfileGraph#check_project_links]]. [[vendor/aube/crates/aube/src/commands/install/resolve.rs#link_checks]] has what each package manager compares. A frozen install refuses what the project's package manager refuses, and any other install resolves again. A project that declares no pnpm version keeps the link in a frozen install. One of Nub's own goes by what pnpm 12.19 compares, and by a catalog's range as well. For `yarn.lock` the reader decides: a workspace stands for a range only while its version is in it.
+- **The projects a lockfile links** are held against the ranges that lead to them, by [[vendor/aube/crates/aube-lockfile/src/project_links.rs#LockfileGraph#check_project_links]]. [[vendor/aube/crates/aube/src/commands/install/resolve.rs#link_checks]] has what each package manager compares. A frozen install refuses what the project's package manager refuses, and any other install resolves again. A project that declares no pnpm version keeps the link in a frozen install. One of Nub's own goes by what pnpm 12.19 compares, and by a catalog's range as well. For `yarn.lock` the reader decides: a workspace stands for a range only while its version is in it. In Yarn 1 it then comes before the file's own entry. In a pnpm 11 project the same check finds a workspace at the version that a range has locked from the registry.
+- **A registry package where the range takes a project of the workspace** is refused, before anything else is compared ([[vendor/aube/crates/aube/src/commands/install/resolve.rs#replaced_members]]). npm and Bun link every project at the top of their lockfiles. In `package-lock.json` only a project without that link counts. `npm ci` accepts a registry package in the `node_modules` of the project that asks for it, beside the link, because a release can move the linked project into the range later. Bun refuses that too, so in `bun.lock` the range decides. It decides also where a catalog or an override holds it, although `bun ci` passes then: a lockfile in which the registry package took the place of a link looks the same. In a project of Nub's own a range takes a project that fits it, so the range decides in `nub.lock` as well. pnpm 12 keeps the registry package there. But Nub's next plain install would link the project, and a frozen install shouldn't pass on something that this one replaces. Peers aren't compared in any of them. `npm ci` also accepts a registry package in the place of the link if it has the project's version, and links the project. Nub refuses that one. Any other install links the project again. `nub import` and `nub pm use` stop at a lockfile that the project's package manager refuses for this, because the formats they write don't record these links. pnpm keeps such a package by default, and npm beside its link. So after a switch from one of them to Nub or Bun a frozen install refuses the lockfile, and `nub pm use` names each project that the next plain install links.
 - **A `file:` archive** the install links has to match the checksum the lockfile holds for it, in every format but Yarn 4's, which keeps six digits of it. One that `--prod`, `--filter`, or the platform leaves out isn't compared.
 - **A copy that a package ships in its tarball** stays as it was published, so no format compares it with an override. npm and Bun mark the copy's entry, and only a marked one counts: a tarball can lack a package that its manifest lists, and beside the copy Bun can list, unmarked, a package that is installed for both. pnpm records the listed names alone, so there those count. [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockedPackage#ships]] answers for all three. npm installs nothing for a listed package that the tarball lacks. It leaves the dependency as it is, so the package loads the copy that something else brings, and that copy stays when `--omit=dev` leaves out what brings it. Nub installs and rewrites such a lockfile the same way. Where no lockfile links that copy to the package, as in pnpm's format, [[crates/nub-phantom-scan/src/manifest.rs#Manifest#of_tree]] counts the name as undeclared. So Nub puts the package into the project, where its import finds the copy, and not into the shared store.
 - **A Git package** is told by its commit. `package-lock.json` can have a hash beside one, of what npm packed itself, and npm skips the check there. pnpm writes none, and ignores one it finds. So Nub keeps a hash there only if an archive has it ([[vendor/aube/crates/aube-lockfile/src/source.rs#GitSource#is_hashed]]): Bun's, beside the first digits of a commit, and its own for a directory in a repository.
@@ -329,6 +349,9 @@ Revision history.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
 - 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
+- 2026-12-24 — Added a registry package in the place of a workspace's project.
+- 2026-12-24 — Added what each does when a project starts to fit a range that has the registry's package.
+- 2026-12-24 — A project of Nub's own no longer keeps a registry package where the range takes a project.
 - 2026-12-24 — Added the required peers that `package-lock.json` has below the package that needs them.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.

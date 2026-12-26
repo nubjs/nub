@@ -83,7 +83,7 @@ The workspace root comes first for a required peer. A member whose package requi
 
 pnpm 9 and 10 ignore the range in step 1 and take the highest version there is. For the packages a member depends on itself, Nub follows whichever major the project pins, and 11 when it pins none. Below them it always stays in range.
 
-A required peer is missing when some path from a project leads to the package with nothing above it that has the name. One project can lack what the next one has, so `take_missing_peers` on [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] decides it on the finished tree, for every project. In npm and Bun projects the first path to the package decides.
+A required peer is missing when some path from a project leads to the package with nothing above it that has the name. One project can lack what the next one has, so `take_missing_peers` on [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] decides it on the finished tree, for every project. In npm and Bun projects the first path to the package decides, except for a peer in a Bun workspace that names one of its projects.
 
 The root does not count as a provider while an optional peer is hoisted. In pnpm 11 the root's version is the one chosen when it satisfies every range (`getRootRange`), and pnpm 10 takes the highest in range whatever the root has. A root version out of range is bound only if nothing in the graph can be hoisted. A member with `vite` 8, which peers on `esbuild` 0.27 or 0.28, therefore binds the 0.28 that `tsx` brings, beside a root that depends on 0.25.
 
@@ -94,7 +94,7 @@ The root does not count as a provider while an optional peer is hoisted. In pnpm
 | `Pnpm11`, also for a project that pins no version | The root's version, else the highest in range | The root's version if in range, else the highest in range, else the root's |
 | `Pnpm10` | The root's version, else the highest there is | The highest in range, else the root's version |
 | `Npm` | The root's version if in range, else the highest in range | The same, else the root's version |
-| `Bun` | The root's version, else the highest in range | The same |
+| `Bun` | The root's version, else the workspace's project of that name, else the highest in range | The same |
 | `Placed` | The copy the lockfile recorded, else the highest there is | The copy the lockfile recorded, else the root's version |
 
 The whole sequence runs when either `auto-install-peers` or `dedupe-peer-dependents` is on. Step 2 needs `auto-install-peers`, and so does the graph-wide search for missing required peers behind step 1, which otherwise sees only the peers reported up from a package's own path.
@@ -217,6 +217,28 @@ The tools disagree most when the root has a version out of range. With `react` 1
 
 pnpm's rule for optional peers would therefore move them in a project Bun or Yarn installed, on a frozen install as well, and its rule for required ones would break npm's nesting in a fresh resolve.
 
+### A peer on the name of a workspace's project
+
+Bun counts the projects of a workspace among what its root has. A peer with the name of one takes that project at any version, ahead of a registry version in range, whether a project or an installed package has the peer and whether it is optional.
+
+Measured with `react` as a project at 17.0.0, beside a project that depends on `react-dom` 18.2.0, whose peer is `react` `^18.2.0`:
+
+| Who else depends on `react` | `react-dom` loads |
+| --- | --- |
+| Nobody | The project |
+| Another project, on `^18.0.0` | The project |
+| The same project, on `^18.0.0` | 18.3.1 |
+| The root, on 16.0.0 | 16.0.0 |
+
+- A dependency goes by its range as ever. Only a peer takes a project it doesn't accept.
+- Bun does compare a `workspace:` range, and stops the install when the project is out of it.
+- A peer on the root project's name gets the registry's package. If a member has that name too, it gets the member, and a project can link the root with `workspace:`.
+- `linkWorkspacePackages = false` in `bunfig.toml` keeps a dependency on a plain range from linking a project. It has no say over a peer or a `workspace:` range. With a `bun.lock` that has the link, Bun 1.5.0 keeps it, and Bun 1.2.23 and 1.4.0 resolve again.
+
+Bun 1.4.0 and 1.5.0 agree on all of this. Bun 1.1.45 and 1.2.23 give a peer the project too, in the third row as well. Bun 1.3.5 links nothing for such a peer in a new workspace.
+
+`bun_peer_range` on [[vendor/aube/crates/aube-manifest/src/lib.rs#PackageJson]] is the rule. The resolver asks it for the peers of projects and packages, and [[vendor/aube/crates/aube-workspace/src/graph.rs#ProjectGraph]] for the order that projects run in, so that a project's edge leads where its link does. A `bun.lock` has no row for an optional peer, so its reader links one that leads to a project.
+
 ## A project's own peers
 
 What a project itself has in `peerDependencies`, and in no other section, is installed by some package managers and not by others.
@@ -282,4 +304,6 @@ Revision history.
 - 2026-12-23 — Added a provider that is a project of the workspace, and a package that is reached another way than in the lockfile.
 - 2026-12-23 — Added where a peer that only a `bun.lock` leads to can come from, and where Bun looks for an archive.
 - 2026-12-23 — Added which of its own peers a project gets from each package manager, and that a conversion adds them.
+- 2026-12-24 — Added what a peer on the name of a project takes in a Bun workspace.
+- 2026-12-24 — Added what `linkWorkspacePackages = false` does to a `bun.lock` that has the link.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.

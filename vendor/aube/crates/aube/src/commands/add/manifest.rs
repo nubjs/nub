@@ -303,7 +303,8 @@ pub(super) async fn update_manifest_for_add(
             registry_supports_time_field,
             cache_dir,
             save_types,
-            aube_settings::resolved::link_workspace_packages(ctx),
+            crate::commands::link_workspace_packages(ctx)
+                .unwrap_or(aube_settings::resolved::LinkWorkspacePackages::False),
             aube_settings::resolved::prefer_workspace_packages(ctx),
             aube_settings::resolved::save_workspace_protocol(ctx),
             lowest_direct,

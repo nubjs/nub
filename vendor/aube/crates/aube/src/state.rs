@@ -617,6 +617,14 @@ fn links_outdated(
     if revision < 9 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
         return true;
     }
+    // 9: the lockfile of a workspace of Nub's own could have a registry's package for a
+    // member, which the next install corrects.
+    if revision < 9 && kind == Some(aube_lockfile::LockfileKind::Aube) {
+        let members = aube_workspace::find_workspace_packages(project_dir);
+        if members.is_ok_and(|members| !members.is_empty()) {
+            return true;
+        }
+    }
     // 5: a package that the project asks a named registry for could be the
     // configured registry's, and a member of an npm workspace a package.
     if revision < 5 && (asks_a_registry() || !members_installed_as_packages(project_dir).is_empty())

@@ -1,6 +1,6 @@
 //! Whether the projects that a lockfile links still are what the dependencies on them ask
-//! for. A link records a folder and no version, so the lockfile reads the same after the
-//! project in it changes.
+//! for, and whether it lacks a link. A link records a folder and no version, so the
+//! lockfile reads the same after the project in it changes.
 
 use crate::pnpm::linked_dir;
 use crate::{DirectDep, DriftStatus, LocalSource, LockfileGraph, Projects};
@@ -30,6 +30,9 @@ pub struct LinkChecks {
     pub gone: bool,
     /// The workspace doesn't list it.
     pub unlisted: bool,
+    /// Without a link: a plain range has the registry's package, at the version that the
+    /// project of its name is at.
+    pub unlinked: bool,
 }
 
 /// What of a project no longer fits the range.
@@ -48,6 +51,7 @@ impl LinkChecks {
         peer: ProjectChecks::ALL,
         gone: true,
         unlisted: true,
+        unlinked: true,
     };
 
     fn of(&self, asked: &Asked<'_>, by_root: bool, by_peer: bool) -> ProjectChecks {
@@ -87,7 +91,8 @@ struct Asked<'a> {
 impl LockfileGraph {
     /// Compare the project behind each link with what the dependency on it asks for. One
     /// that names a path takes whatever is there, and an override can put a project under
-    /// any name.
+    /// any name. The other way round, compare each package from the registry with the
+    /// project of its name.
     pub fn check_project_links(
         &self,
         projects: Projects<'_>,
@@ -104,9 +109,23 @@ impl LockfileGraph {
             by_folder.insert(linked_dir(path, manifest), manifest);
             by_folder.insert(path.clone(), manifest);
         }
+        // `None` for a name that two projects have.
+        let mut by_name = BTreeMap::new();
+        for project in projects.manifests.iter().filter(|_| checks.unlinked) {
+            if let Some(name) = project.1.name.as_deref() {
+                let known = by_name.contains_key(name);
+                by_name.insert(name, (!known).then_some(project));
+            }
+        }
         for importer in projects.manifests {
             for dep in self.importers.get(&importer.0).into_iter().flatten() {
-                let wrong = self.wrong_link(projects, &by_folder, importer, dep, checks);
+                let missed = || {
+                    let project = by_name.get(dep.name.as_str()).copied().flatten()?;
+                    self.missed_link(&importer.1, dep, project)
+                };
+                let wrong = self
+                    .wrong_link(projects, &by_folder, importer, dep, checks)
+                    .or_else(missed);
                 if let Some(reason) = wrong.filter(|_| !overridden(&dep.name)) {
                     let project = match importer.0.as_str() {
                         "." => String::new(),
@@ -136,6 +155,11 @@ impl LockfileGraph {
         let asked = self.asked_project(&dep.name, declared)?;
         let by_peer = manifest.direct_dependency_range(&dep.name).is_none();
         let project_checks = checks.of(&asked, importer == ".", by_peer);
+        // To Bun a peer is for what has its name, also where the range names another.
+        let is_named = |project: &PackageJson| {
+            let name = project.name.as_deref();
+            name == Some(asked.name) || by_peer && name == Some(&dep.name)
+        };
         let listed = by_folder.get(&link).copied();
         let read;
         let project = match listed {
@@ -152,12 +176,10 @@ impl LockfileGraph {
             Some(_) if checks.unlisted && listed.is_none() => {
                 "which the workspace doesn't list".to_string()
             }
-            Some(project) if project_checks.name && project.name.as_deref() != Some(asked.name) => {
-                match &project.name {
-                    Some(name) => format!("which is {name}"),
-                    None => "which has no name".to_string(),
-                }
-            }
+            Some(project) if project_checks.name && !is_named(project) => match &project.name {
+                Some(name) => format!("which is {name}"),
+                None => "which has no name".to_string(),
+            },
             Some(project) => {
                 let version = project.version.as_deref().unwrap_or("0.0.0");
                 let fits = admits(asked.range, asked.workspace, version) == Some(true);
@@ -171,6 +193,37 @@ impl LockfileGraph {
         Some(format!(
             "{name}: manifest says {declared}, lockfile has {link}, {what}"
         ))
+    }
+
+    /// `project` has the name that `dep` goes by. pnpm 11 compares the two, but not for a
+    /// peer or for a range that a catalog holds.
+    fn missed_link(
+        &self,
+        manifest: &PackageJson,
+        dep: &DirectDep,
+        (path, project): &(String, PackageJson),
+    ) -> Option<String> {
+        let locked = self.packages.get(&dep.dep_path)?;
+        let name = &dep.name;
+        manifest.direct_dependency_range(name)?;
+        let declared = dep.specifier.as_deref()?;
+        let asked = self.asked_project(name, declared)?;
+        let missed = locked.local_source.is_none()
+            && project.version.as_ref() == Some(&locked.version)
+            && !asked.workspace
+            && !asked.catalog
+            && asked.name == name;
+        missed.then(|| {
+            let locked = &locked.version;
+            let project = match path.as_str() {
+                "." => "the root project",
+                path => path,
+            };
+            format!(
+                "{name}: manifest says {declared}, lockfile has the registry's {locked}, \
+                 {project} is at that version"
+            )
+        })
     }
 
     /// `None` for a path, and for a tag, which says nothing about the version.
@@ -316,6 +369,12 @@ mod tests {
             let found = drift_of(by, spec, project.as_deref(), true, LinkChecks::ALL);
             assert_eq!(found, expected, "{spec}, {project:?}");
         }
+        // A peer can be for the project of its name while its range is another package's.
+        for (group, fits) in [("dependencies", false), ("peerDependencies", true)] {
+            let (by, leaf) = (("packages/b", group), at("1.0.0"));
+            let found = drift_of(by, "npm:fork@1", leaf.as_deref(), true, LinkChecks::ALL);
+            assert_eq!(found.is_empty(), fits, "{group}: {found}");
+        }
     }
 
     #[test]
@@ -375,6 +434,7 @@ mod tests {
                     peer: of("peer"),
                     gone: left_out != "gone",
                     unlisted: left_out != "unlisted",
+                    unlinked: true,
                 };
                 let missed = found_by.split(' ').any(|it| it == left_out);
                 let drift = drift_of(by, spec, project, listed, checks);
@@ -385,6 +445,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A range that has the registry's `leaf@1.2.0` in the lockfile.
+    #[test]
+    fn a_project_at_the_locked_version_takes_the_packages_place() {
+        let manifest = |json: &str| aube_manifest::parse_json(Path::new("p"), json.into()).unwrap();
+        let locked = |local_source| LockedPackage {
+            name: "leaf".to_string(),
+            version: "1.2.0".to_string(),
+            local_source,
+            ..Default::default()
+        };
+        let entry = CatalogEntry {
+            specifier: "^1.0.0".to_string(),
+            version: "1.2.0".to_string(),
+        };
+        let catalog = BTreeMap::from([("leaf".to_string(), entry)]);
+        let catalogs = BTreeMap::from([("default".to_string(), catalog)]);
+        let drift = |locked: LockedPackage,
+                     group: &str,
+                     (name, spec): (&str, &str),
+                     projects: &[(&str, &str)],
+                     checks| {
+            let b = format!(r#"{{"name":"b","{group}":{{"{name}":"{spec}"}}}}"#);
+            let mut manifests = vec![("packages/b".to_string(), manifest(&b))];
+            for (path, version) in projects {
+                let leaf = manifest(&format!(r#"{{"name":"leaf","version":"{version}"}}"#));
+                manifests.push((path.to_string(), leaf));
+            }
+            let dep = DirectDep {
+                name: name.to_string(),
+                dep_path: "leaf@1.2.0".to_string(),
+                dep_type: DepType::Production,
+                specifier: Some(spec.to_string()),
+            };
+            let graph = LockfileGraph {
+                importers: BTreeMap::from([("packages/b".to_string(), vec![dep])]),
+                packages: BTreeMap::from([("leaf@1.2.0".to_string(), locked)]),
+                catalogs: catalogs.clone(),
+                ..Default::default()
+            };
+            let projects = Projects::unlinked(&manifests);
+            match graph.check_project_links(projects, &OverrideMap::new(), checks) {
+                DriftStatus::Fresh => String::new(),
+                DriftStatus::Stale { reason } => reason,
+            }
+        };
+        let (deps, peers) = ("dependencies", "peerDependencies");
+        let leaf = ("packages/leaf", "1.2.0");
+        for (group, dependency, projects, project) in [
+            (deps, ("leaf", "^1.0.0"), &[leaf][..], "packages/leaf"),
+            ("devDependencies", ("leaf", "*"), &[leaf], "packages/leaf"),
+            (deps, ("leaf", "npm:leaf@1"), &[leaf], "packages/leaf"),
+            (
+                deps,
+                ("leaf", "1.2.0"),
+                &[(".", "1.2.0")],
+                "the root project",
+            ),
+            (deps, ("leaf", "^1.0.0"), &[("packages/leaf", "1.3.0")], ""),
+            (deps, ("leaf", "^1.0.0"), &[], ""),
+            (deps, ("leaf", "^1.0.0"), &[leaf, ("other", "1.2.0")], ""),
+            (deps, ("leaf", "catalog:"), &[leaf], ""),
+            (deps, ("leaf", "latest"), &[leaf], ""),
+            (deps, ("leaf", "npm:other@^1.0.0"), &[leaf], ""),
+            (deps, ("alias", "npm:leaf@^1.0.0"), &[leaf], ""),
+            (peers, ("leaf", "^1.0.0"), &[leaf], ""),
+        ] {
+            let (name, spec) = dependency;
+            let expected = match project {
+                "" => String::new(),
+                _ => format!(
+                    "packages/b: {name}: manifest says {spec}, lockfile has the registry's 1.2.0, \
+                     {project} is at that version"
+                ),
+            };
+            let of = |checks| drift(locked(None), group, dependency, projects, checks);
+            let case = format!("{group} {dependency:?} {projects:?}");
+            assert_eq!(of(LinkChecks::ALL), expected, "{case}");
+            let without = LinkChecks {
+                unlinked: false,
+                ..LinkChecks::ALL
+            };
+            assert_eq!(of(without), "", "{case}");
+        }
+        // `injectWorkspacePackages` puts a copy of the project there.
+        let injected = locked(Some(LocalSource::Directory("packages/leaf".into())));
+        let range = ("leaf", "^1.0.0");
+        assert_eq!(drift(injected, deps, range, &[leaf], LinkChecks::ALL), "");
     }
 
     /// `publishConfig.directory` puts the link into a folder of the project, which a build

@@ -283,9 +283,8 @@ pub(super) fn parse_classic_str(
     // a DirectDep whose `dep_path` (`name@version`) has NO entry in
     // `packages` — the convention the linker keys on to symlink the
     // sibling dir (`aube-linker` link.rs: `workspace_dirs.contains_key`
-    // && `!graph.packages.contains_key(dep_path)`). The real yarn.lock
-    // entry, when one exists (a member that is ALSO published), still
-    // wins via the `spec_to_dep_path` path checked first by the callers.
+    // && `!graph.packages.contains_key(dep_path)`). The callers ask for it
+    // only where yarn.lock has no entry for the range.
     let workspace_link = |name: &str, range: &str| -> Option<String> {
         let version = member_versions.get(name)?;
         let matches = match range
@@ -302,6 +301,24 @@ pub(super) fn parse_classic_str(
             None => super::version_satisfies(version, range),
         };
         matches.then(|| format!("{name}@{version}"))
+    };
+
+    // Yarn looks for a workspace before it asks the lockfile, and leaves a frozen one with
+    // an entry for a range that a workspace fits since. That one has a package of its own
+    // here, because the entry's can be at the same version. `resolutions` come first of all.
+    let rules = resolutions(manifest);
+    let member_before_entry = |name: &str, range: &str| -> Option<LockedPackage> {
+        let dir = member_dirs.get(name)?;
+        let (_, member) = member_manifests.iter().find(|(it, _)| it == dir)?;
+        let version = member.version.as_deref()?;
+        let mut rules = rules.iter().filter(|rule| rule.name == name);
+        let range = match (rules.next(), rules.next()) {
+            (None, _) => range,
+            (Some(rule), None) if rule.is_for_every_dependency() => rule.target,
+            _ => return None,
+        };
+        super::version_satisfies(version, range)
+            .then(|| super::workspace_link_package(name, Path::new(dir)))
     };
 
     // Second pass: resolve transitive dep references to dep_paths. An
@@ -323,19 +340,24 @@ pub(super) fn parse_classic_str(
             .chain(pkg.optional_dependencies.iter().map(|(n, s)| (n, s, true)))
         {
             let range = &raw_spec[name.len() + 1..];
-            let tail = if let Some(resolved_path) =
-                crate::resolve_dep_spec(raw_spec, optional, &spec_to_dep_path, &unsupported, path)?
-            {
-                crate::npm::dep_path_tail(name, &resolved_path).to_string()
-            } else if workspace_link(name, range).is_some()
+            // Yarn binds a published package's dependency to a workspace
+            // that satisfies it, and locks no entry for that.
+            let mut link = member_before_entry(name, range);
+            let locked =
+                crate::resolve_dep_spec(raw_spec, optional, &spec_to_dep_path, &unsupported, path)?;
+            if locked.is_none()
+                && link.is_none()
+                && workspace_link(name, range).is_some()
                 && let Some(dir) = member_dirs.get(name)
             {
-                // Yarn binds a published package's dependency to a workspace
-                // that satisfies it, and locks no entry for that.
-                let link = super::workspace_link_package(name, Path::new(dir));
+                link = Some(super::workspace_link_package(name, Path::new(dir)));
+            }
+            let tail = if let Some(link) = link {
                 let tail = crate::npm::dep_path_tail(name, &link.dep_path).to_string();
                 links.insert(link.dep_path.clone(), link);
                 tail
+            } else if let Some(resolved_path) = locked {
+                crate::npm::dep_path_tail(name, &resolved_path).to_string()
             } else {
                 // Keep the edge, pointing at nothing, as every reader does, so
                 // `check_required_entries` reports it. An optional one stays too:
@@ -357,17 +379,16 @@ pub(super) fn parse_classic_str(
             pkg.optional_dependencies = resolved_opts.remove(&dep_path).unwrap_or_default();
         }
     }
-    packages.extend(links);
 
     // Build direct deps from the manifest, cross-referencing against
     // spec_to_dep_path; falling back to a workspace-sibling link.
     let mut direct: Vec<DirectDep> = Vec::new();
-    let push_dep = |name: &str,
-                    range: &str,
-                    dep_type: DepType,
-                    importer: &str,
-                    into: &mut Vec<DirectDep>,
-                    skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
+    let mut push_dep = |name: &str,
+                        range: &str,
+                        dep_type: DepType,
+                        importer: &str,
+                        into: &mut Vec<DirectDep>,
+                        skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
      -> Result<(), Error> {
         let locked_range = super::classic_range(range, importer, project_dir);
         let mut spec = format!("{name}@{locked_range}");
@@ -383,9 +404,13 @@ pub(super) fn parse_classic_str(
         // `resolve_dep_spec`: `Some` when the spec resolves; `Err` for a
         // non-optional unsupported source (the eager fatal); `None` for a
         // genuine miss OR an optional unsupported source (warned inside).
-        if let Some(dep_path) =
+        if let Some(mut dep_path) =
             crate::resolve_dep_spec(&spec, optional, &spec_to_dep_path, &unsupported, path)?
         {
+            if let Some(link) = member_before_entry(name, range) {
+                dep_path.clone_from(&link.dep_path);
+                links.insert(link.dep_path.clone(), link);
+            }
             into.push(DirectDep {
                 name: name.to_string(),
                 dep_path,
@@ -456,6 +481,7 @@ pub(super) fn parse_classic_str(
         }
         importers.insert(member_dir.clone(), member_direct);
     }
+    packages.extend(links);
     // Peers last: a candidate has to be something the declared graph installs.
     let reached = super::reached(importers.values().flatten(), &packages);
     let peers: Vec<(String, Vec<DirectDep>)> = std::iter::once((".".to_string(), manifest))
@@ -740,6 +766,10 @@ struct Resolution<'a> {
 }
 
 impl Resolution<'_> {
+    fn is_for_every_dependency(&self) -> bool {
+        self.path.join("/") == format!("**/{}", self.name)
+    }
+
     /// Where in the path the package `name` leads from any place in `at`, and past its
     /// end where the path names that package.
     fn enter(&self, at: &BTreeSet<usize>, name: &str) -> BTreeSet<usize> {

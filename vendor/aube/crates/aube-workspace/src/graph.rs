@@ -31,6 +31,9 @@ pub struct Linking {
     pub catalogs: Catalogs,
     pub plain_ranges: PlainRanges,
     pub overrides: Overrides,
+    /// The root's manifest in a Bun workspace, whose projects take their peers from it:
+    /// see [`PackageJson::bun_peer_range`].
+    pub bun_root: Option<PackageJson>,
 }
 
 /// What an install replaces the spec of a dependency with. `ui: workspace:*`
@@ -87,6 +90,7 @@ impl ProjectGraph {
             .map(|(dir, manifest)| {
                 declared(manifest, sections)
                     .into_iter()
+                    .map(|(name, spec)| (name, siblings.peer_range(dir, manifest, name, spec)))
                     .filter_map(|(name, spec)| siblings.resolve(dir, manifest, name, spec))
                     .collect()
             })
@@ -170,6 +174,29 @@ impl<'a> Siblings<'a> {
                 .collect(),
             linking,
         }
+    }
+
+    /// `spec`, or what stands in for it if `manifest`, in `dir`, has `name` only as a peer.
+    fn peer_range<'s>(
+        &'s self,
+        dir: &Path,
+        manifest: &PackageJson,
+        name: &str,
+        spec: &'s str,
+    ) -> &'s str {
+        let root = self.linking.bun_root.as_ref();
+        let root = root.filter(|_| {
+            dir != self.linking.overrides.root && manifest.direct_dependency_range(name).is_none()
+        });
+        root.and_then(|root| root.bun_peer_range(name, spec, self.is_member(name)))
+            .unwrap_or(spec)
+    }
+
+    /// Whether a project besides the root is called `name`.
+    fn is_member(&self, name: &str) -> bool {
+        let projects = self.by_name.get(name).into_iter().flatten();
+        let mut dirs = projects.map(|&idx| self.projects[idx].0);
+        dirs.any(|dir| dir != self.linking.overrides.root)
     }
 
     /// The project a dependency that `manifest`, in `dir`, declares resolves to.
@@ -287,7 +314,9 @@ impl<'a> Siblings<'a> {
             aube_semver::Version::parse_loose(version)
         };
         let parsed = LazyCell::new(|| aube_semver::Range::parse_loose(range));
-        let root = (!workspace && !self.linking.plain_ranges.link(true))
+        // In a Bun workspace a member comes before the root of the same name.
+        let member_first = || self.linking.bun_root.is_some() && self.is_member(name);
+        let root = (!workspace && !self.linking.plain_ranges.link(true) || member_first())
             .then_some(&self.linking.overrides.root);
         let mut met = self.by_name.get(name)?.iter().copied().filter(|&idx| {
             if root.is_some_and(|root| self.projects[idx].0 == root) {

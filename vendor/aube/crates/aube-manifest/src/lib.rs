@@ -1179,6 +1179,27 @@ impl PackageJson {
             .map(String::as_str)
     }
 
+    /// The range that a peer `name` of a project or a package goes by in the Bun
+    /// workspace this is the root of, in place of its own `range`. Bun gives a peer
+    /// whatever the root has, in range or not, and counts the workspace's members among
+    /// that: `is_member` says that one has the name, the root itself aside. `None` where
+    /// `range` decides.
+    pub fn bun_peer_range(&self, name: &str, range: &str, is_member: bool) -> Option<&str> {
+        if range.starts_with("workspace:") {
+            return None;
+        }
+        // A path starts at the root, so another project can't go by it.
+        let is_path = |range: &&str| {
+            use aube_util::pkg::{WorkspaceSpec, is_path_spec, parse_workspace_spec};
+            ["file:", "link:"].iter().any(|it| range.starts_with(it))
+                || is_path_spec(range)
+                || matches!(parse_workspace_spec(range), Some(WorkspaceSpec::Path(_)))
+        };
+        self.direct_dependency_range(name)
+            .filter(|range| !is_path(range))
+            .or(is_member.then_some("workspace:*"))
+    }
+
     /// Resolve `$name` override values in place against this manifest's
     /// direct dependencies, per pnpm/npm's documented sibling-reference
     /// syntax. Entries whose `$name` target isn't declared in
@@ -2995,5 +3016,31 @@ ignoredOptionalDependencies:
             }"#,
         );
         assert_eq!(p.update_ignore_dependencies(), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_peer_in_a_bun_workspace_goes_by_what_the_root_has() {
+        let root = parse(
+            r#"{
+                "name": "root",
+                "dependencies": {"a": "^1.0.0", "b": "link:./b", "c": "workspace:./c"},
+                "devDependencies": {"d": "catalog:"}
+            }"#,
+        );
+        for (name, range, is_member, expected) in [
+            ("a", "^2.0.0", true, Some("^1.0.0")),
+            ("a", "^2.0.0", false, Some("^1.0.0")),
+            ("a", "workspace:^2.0.0", true, None),
+            ("b", "*", true, Some("workspace:*")),
+            ("b", "*", false, None),
+            ("c", "*", true, Some("workspace:*")),
+            ("d", "*", false, Some("catalog:")),
+            ("e", "^2.0.0", true, Some("workspace:*")),
+            ("e", "^2.0.0", false, None),
+            ("root", "*", false, None),
+        ] {
+            let found = root.bun_peer_range(name, range, is_member);
+            assert_eq!(found, expected, "{name}: {range}, a member: {is_member}");
+        }
     }
 }

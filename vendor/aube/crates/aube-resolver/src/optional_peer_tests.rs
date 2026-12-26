@@ -7,7 +7,7 @@ use crate::tests::make_packument;
 use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::{Packument, RegistryPackage};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
 /// A package with the given optional peers and dependencies.
@@ -2290,4 +2290,125 @@ async fn a_relock_reads_one_manifest_to_tell_a_peer_from_a_dependency() {
     }
     assert_eq!(*small.lock().unwrap(), ["/host/1.0.0"]);
     assert_eq!(*large.lock().unwrap(), ["/host/1.0.0", "/host"]);
+}
+
+/// What each `(project, package)` of `asked` has as `core` in a workspace whose own `core` is
+/// at 2.0.0: the project itself, or that package of it.
+async fn cores_in_a_workspace(
+    rules: PeerHoisting,
+    overrides: OverrideMap,
+    projects: &[(&str, &str)],
+    asked: &[(&str, &str)],
+) -> Vec<String> {
+    let core = make_packument("core", &["1.0.0", "1.1.0"], "1.1.0");
+    let plugin = required_peer("plugin", "core", "^1.0.0");
+    let packuments = [
+        ("core".to_string(), core),
+        ("plugin".to_string(), plugin),
+        pkg("addon", "1.0.0", &[("core", "^1.0.0")], &[]),
+    ];
+    let core = ("packages/core", r#"{"name":"core","version":"2.0.0"}"#);
+    let manifests: Vec<(String, PackageJson)> = (projects.iter().copied().chain([core]))
+        .map(|(path, json)| (path.to_string(), serde_json::from_str(json).unwrap()))
+        .collect();
+    let versions = HashMap::from([("core".to_string(), "2.0.0".to_string())]);
+
+    let mut resolver = resolver(packuments)
+        .with_peer_hoisting(rules)
+        .with_overrides(overrides);
+    let mut locked: Option<LockfileGraph> = None;
+    let mut last = None;
+    // The second time from what the first one locked.
+    for _ in 0..2 {
+        let resolved = resolver.resolve_workspace(&manifests, locked.as_ref(), &versions);
+        let mut graph = resolved.await.unwrap();
+        for (importer, deps) in &graph.importers {
+            let names: BTreeSet<_> = deps.iter().map(|dep| &dep.name).collect();
+            assert_eq!(names.len(), deps.len(), "{importer} of {projects:?}");
+        }
+        let answers: Vec<String> = asked
+            .iter()
+            .map(|(importer, package)| {
+                let path = if package.is_empty() {
+                    direct(&graph, importer, "core").map(str::to_string)
+                } else {
+                    let package = &graph.packages[direct(&graph, importer, package).unwrap()];
+                    let tail = package.dependencies.get("core");
+                    tail.map(|tail| dep_path_for("core", tail))
+                };
+                let Some(path) = path else {
+                    return "none".to_string();
+                };
+                match graph.packages.get(&path) {
+                    Some(core) if core.local_source.is_none() => core.version.clone(),
+                    Some(_) => "project".to_string(),
+                    // A project is no package where another one has it directly.
+                    None => path.replace("core@2.0.0", "project"),
+                }
+            })
+            .collect();
+        if let Some(last) = last.replace(answers.clone()) {
+            assert_eq!(answers, last, "{rules:?} {projects:?}");
+        }
+        graph.bun_lockfile_version = (rules == PeerHoisting::Bun).then_some(1);
+        locked = Some(graph);
+    }
+    last.unwrap()
+}
+
+/// Bun gives a peer what the root has of that name, in range or not, and the root of a
+/// workspace has each project. A dependency still goes by its range.
+#[tokio::test]
+async fn a_peer_in_a_bun_workspace_takes_the_project_of_its_name() {
+    let none = r#"{}"#;
+    let own = r#"{"peerDependencies":{"core":"^1.0.0"}}"#;
+    let own_optional = r#"{"peerDependencies":{"core":"^1.0.0"},
+        "peerDependenciesMeta":{"core":{"optional":true}}}"#;
+    let tag = r#"{"peerDependencies":{"core":"latest"}}"#;
+    let alias = r#"{"peerDependencies":{"core":"npm:other@^1.0.0"}}"#;
+    let plugin = r#"{"dependencies":{"plugin":"1.0.0"}}"#;
+    let addon = r#"{"dependencies":{"addon":"1.0.0"}}"#;
+    let both = r#"{"dependencies":{"core":"^1.0.0","plugin":"1.0.0"}}"#;
+    let old = r#"{"dependencies":{"core":"1.0.0"}}"#;
+    let link = r#"{"devDependencies":{"core":"workspace:*"}}"#;
+    let named = r#"{"name":"core","version":"1.0.0"}"#;
+    let (bun, npm) = (PeerHoisting::Bun, PeerHoisting::Npm);
+    for (rules, root, a, package, core) in [
+        (bun, none, own, "", "project"),
+        (bun, none, own_optional, "", "project"),
+        (bun, none, tag, "", "project"),
+        (bun, none, alias, "", "project"),
+        (bun, none, plugin, "plugin", "project"),
+        (bun, none, addon, "addon", "project"),
+        (bun, named, own, "", "project"),
+        (bun, named, plugin, "plugin", "project"),
+        (bun, link, own, "", "project"),
+        (bun, link, plugin, "plugin", "project"),
+        (bun, old, own, "", "1.0.0"),
+        (bun, old, own_optional, "", "none"),
+        (bun, old, plugin, "plugin", "1.0.0"),
+        (bun, none, both, "", "1.1.0"),
+        (bun, none, both, "plugin", "1.1.0"),
+        (npm, none, own, "", "1.1.0"),
+        (npm, none, own_optional, "", "none"),
+        (npm, none, plugin, "plugin", "1.1.0"),
+        (npm, none, addon, "addon", "none"),
+    ] {
+        let projects = [(".", root), ("packages/a", a)];
+        let asked = [("packages/a", package)];
+        let found = cores_in_a_workspace(rules, OverrideMap::new(), &projects, &asked).await;
+        assert_eq!(found, [core], "{rules:?}, root {root}, {a}");
+    }
+
+    // An override comes first, and the root's own peer goes by its range.
+    let version = OverrideMap::from([("core".to_string(), "1.0.0".to_string())]);
+    for (overrides, projects, core) in [
+        (version, vec![(".", none), ("packages/a", own)], "1.0.0"),
+        (OverrideMap::new(), vec![(".", own)], "1.1.0"),
+        (OverrideMap::new(), vec![(".", own_optional)], "none"),
+    ] {
+        let asked = [(projects.last().unwrap().0, "")];
+        let found = cores_in_a_workspace(bun, overrides, &projects, &asked).await;
+        assert_eq!(found, [core], "{projects:?}");
+    }
 }
