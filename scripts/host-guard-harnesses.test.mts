@@ -149,6 +149,11 @@ function unscratched(text: string): string[] {
   ].map(([line]) => line.trim());
 }
 
+/** The folder and file names in a Rust test that hold a value as `{:?}` prints it: in quotes, which Windows has in no name. */
+function quotedNames(text: string): string[] {
+  return [...text.matchAll(/\bjoin\(\s*&?format!\(\s*"[^"]*\{[^}"]*:\?\}/g)].map(([name]) => name.replace(/\s+/g, " "));
+}
+
 function rustTests(): string[] {
   const out: string[] = [];
   for (const crate of readdirSync(join(ROOT, "crates"))) {
@@ -309,4 +314,11 @@ void test("sandboxUserEnv checks where its root resolves before it creates anyth
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+void test("no Rust integration test names a file or a folder as Windows can't", () => {
+  assert.deepEqual(quotedNames('root.join(format!("home of {args:?}"))'), ['join(format!("home of {args:?}'], "instrument check");
+  assert.deepEqual(quotedNames('root.join(format!("home of {}", args[0])), "{args:?}"'), [], "instrument check");
+  const found = rustTests().flatMap((f) => quotedNames(readFileSync(join(ROOT, f), "utf8")).map((name) => `${f}: ${name}`));
+  assert.deepEqual(found, [], "print the value with {}, since {:?} puts quotes around a string");
 });
