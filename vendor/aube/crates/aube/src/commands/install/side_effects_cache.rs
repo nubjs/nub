@@ -23,7 +23,7 @@ fn content_hash_file(build: &std::path::Path) -> std::path::PathBuf {
 fn content_hash(build: &std::path::Path) -> miette::Result<String> {
     let mut hasher = blake3::Hasher::new();
     let mut files = Vec::new();
-    hash_dir_inner(build, build, false, &mut |part| {
+    hash_dir(build, false, &mut |part| {
         match part {
             HashPart::Bytes(bytes) => {
                 hasher.update(bytes);
@@ -789,7 +789,7 @@ fn write_side_effects_marker(
 
 fn hash_dir_for_side_effects_cache(package_dir: &std::path::Path) -> miette::Result<String> {
     let mut hasher = sha2::Sha512::new();
-    hash_dir_inner(package_dir, package_dir, true, &mut |part| {
+    hash_dir(package_dir, true, &mut |part| {
         match part {
             HashPart::Bytes(bytes) => hasher.update(bytes),
             HashPart::File(path) => hasher.update(read_for_hash(path)?),
@@ -809,6 +809,15 @@ fn read_for_hash(path: &std::path::Path) -> miette::Result<Vec<u8>> {
     std::fs::read(path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", path.display()))
+}
+
+fn hash_dir(
+    dir: &std::path::Path,
+    with_modes: bool,
+    hash: &mut dyn FnMut(HashPart) -> miette::Result<()>,
+) -> miette::Result<()> {
+    let dir = &aube_util::path::with_literal_names(dir);
+    hash_dir_inner(dir, dir, with_modes, hash)
 }
 
 fn hash_dir_inner(
@@ -890,6 +899,10 @@ pub(super) fn copy_dir(
     std::fs::create_dir_all(dst)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to create {}", dst.display()))?;
+    let (src, dst) = (
+        &aube_util::path::with_literal_names(src),
+        &aube_util::path::with_literal_names(dst),
+    );
     copy_dir_inner(src, src, dst, mode)
 }
 

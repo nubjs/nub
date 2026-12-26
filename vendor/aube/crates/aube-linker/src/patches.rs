@@ -324,6 +324,7 @@ pub fn copy_package_from_store(
     index: &aube_store::PackageIndex,
     dest: &Path,
 ) -> Result<(), String> {
+    let dest = aube_util::path::dir_for_files(dest, index.keys());
     for (rel, stored) in index {
         crate::validate_index_key(rel).map_err(|e| e.to_string())?;
         let target = dest.join(rel);
@@ -356,6 +357,7 @@ pub fn apply_multi_file_patch(pkg_dir: &Path, patch_text: &str) -> Result<(), St
     if sections.is_empty() {
         return Err("patch contained no parseable file sections".to_string());
     }
+    let pkg_dir = &*aube_util::path::with_literal_names(pkg_dir);
     for section in sections {
         let rel = section
             .rel_path

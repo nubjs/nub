@@ -206,14 +206,16 @@ pub async fn run(args: PatchCommitArgs) -> Result<()> {
 /// diff for every file that differs (including pure additions and
 /// deletions). The output is a single concatenated git-style patch.
 fn build_patch(state: &PatchState) -> Result<String> {
+    let [source_dir, user_dir] =
+        [&state.source_dir, &state.user_dir].map(|dir| aube_util::path::with_literal_names(dir));
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
-    collect_files(&state.source_dir, &state.source_dir, &mut files)?;
-    collect_files(&state.user_dir, &state.user_dir, &mut files)?;
+    collect_files(&source_dir, &source_dir, &mut files)?;
+    collect_files(&user_dir, &user_dir, &mut files)?;
 
     let mut out = String::new();
     for rel in files {
-        let src = state.source_dir.join(&rel);
-        let dst = state.user_dir.join(&rel);
+        let src = source_dir.join(&rel);
+        let dst = user_dir.join(&rel);
         let (Some(src_text), Some(dst_text)) = (read_or_empty(&src)?, read_or_empty(&dst)?) else {
             // Either side is binary — fall back to a byte comparison
             // and warn if it changed. We can't emit a unified diff for
@@ -353,6 +355,37 @@ fn strip_default_headers(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows opens the device `CON` for `con.js`, and `dot` for `dot.`.
+    #[test]
+    fn an_edit_in_a_file_that_windows_has_no_plain_name_for_is_in_the_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let [source_dir, user_dir] = ["source", "user"].map(|name| dir.path().join(name));
+        let write = |dir: &Path, text: &str| {
+            let dir = aube_util::path::with_literal_names(dir);
+            std::fs::create_dir_all(dir.join("dot.")).unwrap();
+            for file in ["con.js", "dot./index.js"] {
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+        };
+        write(&source_dir, "old\n");
+        write(&user_dir, "new\n");
+        let patch = build_patch(&PatchState {
+            name: "pkg".into(),
+            version: "1.0.0".into(),
+            project: None,
+            source_dir,
+            user_dir,
+            state_dir: dir.path().to_path_buf(),
+            owns_state_dir: true,
+            replaces_patch: true,
+        })
+        .unwrap();
+        for file in ["con.js", "dot./index.js"] {
+            let header = format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-old\n+new\n");
+            assert!(patch.contains(&header), "{patch}");
+        }
+    }
 
     #[test]
     fn whole_file_additions_and_deletions_carry_git_mode_headers_and_round_trip() {

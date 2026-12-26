@@ -2140,7 +2140,7 @@ pub fn has_dep_lifecycle_work(package_dir: &Path, manifest: &PackageJson) -> boo
 /// are still store-linked. The byte copy cost is bounded by the size of the one
 /// package, and only paid on hardlink filesystems.
 pub fn break_cas_hardlinks(package_dir: &Path) -> std::io::Result<()> {
-    let mut stack = vec![package_dir.to_path_buf()];
+    let mut stack = vec![aube_util::path::with_literal_names(package_dir).into_owned()];
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,

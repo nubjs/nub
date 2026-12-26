@@ -1102,9 +1102,10 @@ fn materialize_hoisted_node(
         // directory in one pass, then link each file.
         let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
         parents.insert(pkg_dir.clone());
+        let files_dir = aube_util::path::dir_for_files(&pkg_dir, index.keys());
         for rel_path in index.keys() {
             crate::validate_index_key(rel_path)?;
-            let target = pkg_dir.join(rel_path);
+            let target = files_dir.join(rel_path);
             if let Some(parent) = target.parent() {
                 parents.insert(parent.to_path_buf());
             }
@@ -1124,7 +1125,7 @@ fn materialize_hoisted_node(
         for (rel_path, stored) in index {
             // Key already validated in the parent-collection loop above;
             // the index is immutable between the two.
-            let target = pkg_dir.join(rel_path);
+            let target = files_dir.join(rel_path);
             if let Err(e) = linker.link_file_fresh(stored, rel_path, &target, pkg_dir_fd.as_ref()) {
                 if let Error::MissingStoreFile { .. } = &e {
                     crate::invalidate_stale_index_for_package(

@@ -139,7 +139,7 @@ fn is_transient_rename_error(err: &io::Error) -> bool {
     // unrelated errno that must not be treated as a retriable rename.
     #[cfg(windows)]
     {
-        return crate::sweep::is_transient_fs_error(err);
+        crate::sweep::is_transient_fs_error(err)
     }
     #[cfg(not(windows))]
     false
@@ -914,6 +914,7 @@ impl Linker {
         // create_dir_all that the set was deduplicating in the first
         // place.
         let mut parents: Vec<PathBuf> = Vec::with_capacity(index.len() / 4 + 4);
+        let files_dir = aube_util::path::dir_for_files(&pkg_nm_dir, index.keys());
         // The whole-dir clone already created `pkg_nm_dir` and every
         // per-file subdir under it, and `clonefile(2)` REQUIRES its
         // destination not pre-exist — so in the CloneDir case we must
@@ -931,7 +932,7 @@ impl Linker {
         for rel_path in index.keys() {
             validate_index_key(rel_path)?;
             if !used_clonedir {
-                let target = pkg_nm_dir.join(rel_path);
+                let target = files_dir.join(rel_path);
                 if let Some(parent) = target.parent() {
                     parents.push(parent.to_path_buf());
                 }
@@ -978,7 +979,7 @@ impl Linker {
             }
             // Key already validated in the parent-collection loop
             // above. The index is immutable between the two loops.
-            let target = pkg_nm_dir.join(rel_path);
+            let target = files_dir.join(rel_path);
 
             if let Err(e) = self.link_file_fresh(stored, rel_path, &target, pkg_nm_dir_fd.as_ref())
             {

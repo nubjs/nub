@@ -1222,9 +1222,10 @@ mod tests {
         let local = dir.path().join("local/v1/files");
         let warm = b"bytes the global store already holds";
         let seeded = Store::at(global.clone()).import_bytes(warm, false).unwrap();
-        let shard_dir = seeded.store_path.parent().unwrap().to_path_buf();
         // Lock the global shard the way a sandbox would: any create, temp
         // file, or marker aimed at it fails, so a write there cannot hide.
+        #[cfg(unix)]
+        let shard_dir = seeded.store_path.parent().unwrap().to_path_buf();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3028,6 +3029,31 @@ mod tests {
         assert_eq!(with_integrity.1, sha);
     }
 
+    /// Git itself can't check them out on Windows, but the archive has them.
+    #[test]
+    fn a_checkout_may_hold_files_that_windows_has_no_plain_name_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sha = "2222222222222222222222222222222222222222";
+        let names = ["lib/a:b.js", "lib/aux.js", "nul/index.js", "dot./index.js"];
+        let bytes = build_codeload_tarball("wrapper", &names.map(|name| (name, name.as_bytes())));
+        let url = "https://example.com/r.git";
+        let (dir, _) = extract_codeload_tarball_at(tmp.path(), &bytes, url, sha, None).unwrap();
+
+        let store = Store::at(tmp.path().join("files"));
+        store.ensure_shards_exist().unwrap();
+        let index = store.import_directory(&dir).unwrap();
+        for name in names {
+            let key = match cfg!(windows) {
+                true => name.replace(':', "\u{f03a}"),
+                false => name.to_string(),
+            };
+            let stored = index
+                .get(&key)
+                .unwrap_or_else(|| panic!("{key:?}: {index:?}"));
+            assert_eq!(std::fs::read(&stored.store_path).unwrap(), name.as_bytes());
+        }
+    }
+
     #[test]
     fn extract_codeload_tarball_rejects_unsafe_paths() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3158,9 +3184,9 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
+    /// Windows gets the name that npm and Bun give the file there.
     #[test]
-    fn test_import_tarball_accepts_posix_colon_filename() {
+    fn a_package_may_hold_a_name_that_windows_forbids() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("files"));
         store.ensure_shards_exist().unwrap();
@@ -3169,7 +3195,12 @@ mod tests {
             b"export {};",
         );
         let index = store.import_tarball(&tarball).unwrap();
-        assert!(index.contains_key("dist/__mocks__/package-json:version.d.ts"));
+        let name = if cfg!(windows) {
+            "dist/__mocks__/package-json\u{f03a}version.d.ts"
+        } else {
+            "dist/__mocks__/package-json:version.d.ts"
+        };
+        assert!(index.contains_key(name), "{:?}", index.keys());
     }
 
     #[test]
@@ -3363,13 +3394,6 @@ mod tests {
         // On unix `Path::components` leaves `a\b` as one Normal
         // component with a literal backslash inside. Reject.
         let err = normalize_tar_entry_path(Path::new("package/a\\..\\etc")).unwrap_err();
-        assert!(matches!(err, Error::Tar(_)));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn normalize_tar_entry_path_rejects_colon_on_windows() {
-        let err = normalize_tar_entry_path(Path::new("package/C:evil")).unwrap_err();
         assert!(matches!(err, Error::Tar(_)));
     }
 

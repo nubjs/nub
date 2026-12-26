@@ -34172,3 +34172,100 @@ fn a_flat_tree_and_a_run_of_a_package_go_without_an_archive_too() {
     flat.nub_outside_ci(&["install"]);
     assert_eq!(flat.load("tool"), "binary");
 }
+
+/// An archive of `odd@<version>` with a file at each of `paths`, which this system may have no
+/// name for. Its install script writes `built`.
+fn odd_archive(version: &str, paths: &[&str]) -> Vec<u8> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut archive = tar::Builder::new(gzip);
+    let manifest = json!({ "name": "odd", "version": version,
+        "scripts": { "postinstall": "node -e \"require('fs').writeFileSync('built','')\"" } });
+    let text = format!("module.exports = '{version}';");
+    let files = paths.iter().map(|path| (*path, text.clone()));
+    for (path, text) in files.chain([("package.json", manifest.to_string())]) {
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..8].copy_from_slice(b"package/");
+        header.as_old_mut().name[8..8 + path.len()].copy_from_slice(path.as_bytes());
+        header.set_size(text.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive.append(&header, text.as_bytes()).unwrap();
+    }
+    archive.into_inner().unwrap().finish().unwrap()
+}
+
+/// Windows has no `:` or `?` in a name, and it takes `aux.js` for a device and `dot.` for `dot`.
+/// npm, pnpm, Yarn and Bun install a package with such files there too.
+#[test]
+fn a_package_may_hold_files_that_windows_has_no_plain_name_for() {
+    const PATHS: [&str; 7] = [
+        "lib/a:b.js",
+        "lib/what?.js",
+        "lib/index.js:hidden",
+        "lib/aux.js",
+        "con.js",
+        "nul/index.js",
+        "dot./index.js",
+    ];
+    // Node is asked for the names as they are on the disk.
+    let load = "const at = process.platform === 'win32' ? (it) => it.replace(/[:?]/g, (c) => \
+        String.fromCharCode(0xf000 + c.charCodeAt())) : (it) => it; const fs = require('fs'); \
+        const dir = require('path').toNamespacedPath(fs.realpathSync('node_modules/odd')); \
+        console.log(process.argv.slice(1).map((it) => { try { return eval(fs.readFileSync( \
+        require('path').join(dir, at(it)), 'utf8')) } catch (e) { return e.code } }).join())";
+    let registry = Registry::start(&[]);
+    for (way, args) in [
+        ("shared", &["install"][..]),
+        ("isolated", &["install", "--node-linker", "isolated"]),
+        ("hoisted", &["install", "--node-linker", "hoisted"]),
+    ] {
+        let project = registry.project();
+        let npmrc = project.read(".npmrc");
+        project.write(
+            ".npmrc",
+            &format!("{npmrc}dangerouslyAllowAllBuilds=true\n"),
+        );
+        // `canonicalize` gives the path under which Windows takes a name as it is.
+        let place = |it: &str| std::fs::canonicalize(project.dir.join(it)).unwrap();
+        project.write("folder/package.json", r#"{"name": "folder"}"#);
+        std::fs::create_dir(place("folder").join("a.")).unwrap();
+        let in_folder = [["a.", "index.js"].iter().collect(), PathBuf::from("con.js")];
+        for file in &in_folder {
+            std::fs::write(place("folder").join(file), "whole").unwrap();
+        }
+        let depend = |version: &str| {
+            let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "pnpm@10.0.0",
+                "dependencies": { "odd": format!("file:odd-{version}.tgz"), "folder": "file:folder" } });
+            project.write("package.json", &manifest.to_string());
+        };
+        let files = |version: &str| {
+            let odd = odd_archive(version, &PATHS[..if version == "1.0.0" { 7 } else { 4 }]);
+            std::fs::write(project.dir.join(format!("odd-{version}.tgz")), odd).unwrap();
+            depend(version);
+            let said = project.nub_outside_ci(args);
+            let built = project.dir.join("node_modules/odd/built").exists();
+            assert!(built, "{way}: {said}");
+            for file in &in_folder {
+                let there = std::fs::read(place("node_modules/folder").join(file));
+                assert_eq!(there.unwrap(), b"whole", "{way}: {}", file.display());
+            }
+            let mut node = scratch::command("node");
+            node.args(["-e", load, "--"])
+                .args(PATHS)
+                .current_dir(&project.dir);
+            let out = node.output().expect("spawn node");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            format!("{}{stderr}", String::from_utf8_lossy(&out.stdout).trim())
+        };
+        assert_eq!(files("1.0.0"), ["1.0.0"; 7].join(","), "{way}");
+        // The package that it replaces leaves nothing behind.
+        let after = [&["2.0.0"; 4][..], &["ENOENT"; 3]].concat().join(",");
+        assert_eq!(files("2.0.0"), after, "{way}");
+        project.write(
+            "package.json",
+            r#"{"name": "app", "packageManager": "pnpm@10.0.0"}"#,
+        );
+        project.nub_outside_ci(args);
+        assert!(!project.dir.join("node_modules/odd").exists(), "{way}");
+    }
+}

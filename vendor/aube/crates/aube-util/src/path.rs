@@ -1,5 +1,6 @@
 //! Cross-crate path normalization helpers.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
@@ -154,9 +155,162 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// `name`, a file name from an archive, in the spelling that Windows can store.
+///
+/// Windows has no `:`, `?`, `*`, `"`, `<`, `>`, `|` or control character in a name. Each
+/// becomes its stand-in in the private use area, as in npm, Bun, Cygwin and WSL. That
+/// also keeps `index.js:x` from being a hidden stream of `index.js`.
+// @lat: [[research/windows-file-names#File names that Windows has no room for]]
+pub fn windows_file_name(name: &str) -> Cow<'_, str> {
+    let forbidden = |c: char| {
+        matches!(
+            c,
+            '\u{1}'..='\u{1f}' | ':' | '?' | '*' | '"' | '<' | '>' | '|'
+        )
+    };
+    if !name.contains(forbidden) {
+        return Cow::Borrowed(name);
+    }
+    let stored = |c| match char::from_u32(0xf000 + c as u32) {
+        Some(stand_in) if forbidden(c) => stand_in,
+        _ => c,
+    };
+    Cow::Owned(name.chars().map(stored).collect())
+}
+
+/// Whether Windows opens something else for `path`, which is relative and has forward
+/// slashes: the device `AUX` for `lib/aux.js`, and `lib` for `lib.`.
+fn windows_rewrites(path: &str) -> bool {
+    path.split('/').any(|name| {
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        let is = |device: &str| stem.eq_ignore_ascii_case(device);
+        let port = stem.split_at_checked(3).is_some_and(|(kind, number)| {
+            let mut number = number.chars();
+            ["com", "lpt"].iter().any(|k| kind.eq_ignore_ascii_case(k))
+                && matches!(
+                    number.next(),
+                    Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+                )
+                && number.next().is_none()
+        });
+        name.ends_with(['.', ' '])
+            || port
+            || ["con", "prn", "aux", "nul", "conin$", "conout$"]
+                .into_iter()
+                .any(is)
+    })
+}
+
+/// `dir` in the spelling under which Windows takes every name as it is (`\\?\C:\…`).
+///
+/// For code that walks the files of a package, which can be called `aux.js` or `lib.`.
+/// Other systems take every name as it is anyway.
+pub fn with_literal_names(dir: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Ok(full) = std::path::absolute(dir) {
+        use std::ffi::OsString;
+        use std::path::Prefix;
+
+        let mut parts = full.components();
+        let prefix = match parts.next() {
+            Some(Component::Prefix(prefix)) => Some(prefix.kind()),
+            _ => None,
+        };
+        match prefix {
+            Some(Prefix::Disk(_)) => {
+                let mut literal = OsString::from(r"\\?\");
+                literal.push(&full);
+                return Cow::Owned(literal.into());
+            }
+            Some(Prefix::UNC(server, share)) => {
+                let mut literal = OsString::from(r"\\?\UNC\");
+                literal.push(server);
+                literal.push(r"\");
+                literal.push(share);
+                literal.push(parts.as_path());
+                return Cow::Owned(literal.into());
+            }
+            _ => {}
+        }
+    }
+    Cow::Borrowed(dir)
+}
+
+/// The spelling of `dir` to write the files `names` under, which are relative and have
+/// forward slashes: [`with_literal_names`] where one of them needs it.
+pub fn dir_for_files<'a, 'n>(
+    dir: &'a Path,
+    names: impl IntoIterator<Item = &'n String>,
+) -> Cow<'a, Path> {
+    if cfg!(windows) && names.into_iter().any(|name| windows_rewrites(name)) {
+        with_literal_names(dir)
+    } else {
+        Cow::Borrowed(dir)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_windows_forbids_gets_the_stand_ins_of_npm_and_bun() {
+        assert_eq!(
+            windows_file_name("package-json:v.d.ts"),
+            "package-json\u{f03a}v.d.ts"
+        );
+        assert_eq!(
+            windows_file_name("\t\"*<>?|"),
+            "\u{f009}\u{f022}\u{f02a}\u{f03c}\u{f03e}\u{f03f}\u{f07c}"
+        );
+        assert!(matches!(
+            windows_file_name("größe [id] 100%.js"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn device_names_and_names_ending_in_a_dot_or_space_need_a_literal_path() {
+        for path in [
+            "aux",
+            "lib/aux.js",
+            "AUX/a.js",
+            "con.d.ts",
+            "nul .txt",
+            "com1.js",
+            "LPT9",
+            "com\u{b2}.js",
+            "conin$",
+            "lib./a.js",
+            "a ",
+        ] {
+            assert!(windows_rewrites(path), "{path}");
+        }
+        for path in [
+            "auxiliary.js",
+            "lib/com.js",
+            "com10.js",
+            "console.js",
+            "a.aux",
+            ".nul",
+            "x\u{b2}",
+        ] {
+            assert!(!windows_rewrites(path), "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_literal_path_keeps_the_place() {
+        for (dir, literal) in [
+            (r"C:\Users\me", r"\\?\C:\Users\me"),
+            ("C:/Users/me/../you", r"\\?\C:\Users\you"),
+            (r"\\server\share\app", r"\\?\UNC\server\share\app"),
+            (r"\\?\C:\Users\me", r"\\?\C:\Users\me"),
+        ] {
+            assert_eq!(with_literal_names(Path::new(dir)).as_os_str(), literal);
+        }
+    }
 
     #[test]
     fn lexical_normalization_collapses_internal_parent_dirs() {

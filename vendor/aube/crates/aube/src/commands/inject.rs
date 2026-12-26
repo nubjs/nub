@@ -15,6 +15,7 @@ use crate::state::FileMeta;
 use aube_linker::HoistedPlacements;
 use aube_lockfile::{LocalSource, LockfileGraph};
 use aube_manifest::PackageJson;
+use aube_util::path::with_literal_names;
 use miette::{Context, miette};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,7 +67,7 @@ impl ProjectCopies<'_> {
             let had = before.get(dir).into_iter().flat_map(|it| &it.files);
             for (_, gone) in had.filter(|(_, path)| !has.contains(path)) {
                 for place in &copied.places {
-                    super::remove_existing(&place.join(gone))?;
+                    super::remove_existing(&with_literal_names(place).join(gone))?;
                 }
             }
             copied.fill()?;
@@ -130,6 +131,7 @@ impl Copied {
     /// Make each of the files the copies' own.
     fn fill(&self) -> miette::Result<()> {
         for copy in &self.places {
+            let copy = with_literal_names(copy);
             for (from, path) in &self.files {
                 let to = copy.join(path);
                 if let Some(parent) = to.parent() {

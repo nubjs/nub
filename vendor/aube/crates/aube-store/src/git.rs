@@ -1184,6 +1184,7 @@ fn extract_into_cache(
         .keep();
 
     let extract_into = |target: &Path| -> Result<(), Error> {
+        let target = &*aube_util::path::with_literal_names(target);
         let gz = flate2::read::GzDecoder::new(bytes);
         let capped = CappedReader::new(gz, MAX_TARBALL_DECOMPRESSED_BYTES);
         let buffered = std::io::BufReader::with_capacity(256 * 1024, capped);
@@ -1214,21 +1215,27 @@ fn extract_into_cache(
             // if at depth >= 1 lop off the first component.
             let mut comps = raw_path.components();
             let _wrapper = comps.next();
-            let rel: PathBuf = comps.collect();
-            if rel.as_os_str().is_empty() {
-                continue;
-            }
             // Reject any path that would escape the target (`..`,
             // absolute) — `tar::Entry::unpack` does this internally
             // but we're materializing manually so it's our job.
-            for c in rel.components() {
-                use std::path::Component;
-                if !matches!(c, Component::Normal(_)) {
+            let mut rel = PathBuf::new();
+            for c in comps {
+                let std::path::Component::Normal(name) = c else {
                     return Err(Error::Tar(format!(
                         "tarball entry has unsafe path component: {}",
                         raw_path.display()
                     )));
+                };
+                match name.to_str() {
+                    // Before it joins a path, where Windows takes `a:b.js` for a drive.
+                    Some(name) if cfg!(windows) => {
+                        rel.push(&*aube_util::path::windows_file_name(name));
+                    }
+                    _ => rel.push(name),
                 }
+            }
+            if rel.as_os_str().is_empty() {
+                continue;
             }
             let dest = target.join(&rel);
             if entry_type.is_dir() {

@@ -287,19 +287,7 @@ pub(super) fn materialize_injections(
             let manifest = crate::commands::load_manifest(&inj.source_dir.join("package.json"))?;
             crate::commands::pack::collect_package_files(&inj.source_dir, &manifest)?
         };
-        for (src, rel) in &files {
-            let dst = inj.target_dir.join(rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .into_diagnostic()
-                    .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
-            }
-            std::fs::copy(src, &dst)
-                .into_diagnostic()
-                .wrap_err_with(|| {
-                    format!("failed to copy {} -> {}", src.display(), dst.display())
-                })?;
-        }
+        super::staging::copy_files(&files, &inj.target_dir)?;
     }
     Ok(())
 }

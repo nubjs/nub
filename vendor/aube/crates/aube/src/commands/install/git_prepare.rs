@@ -48,7 +48,8 @@ impl Drop for ScratchDir {
 /// modification times are carried over best-effort.
 fn prepare_scratch_copy(src: &std::path::Path, spec: &str) -> miette::Result<ScratchDir> {
     let scratch = new_scratch_dir(src, spec)?;
-    copy_checkout(src, scratch.path(), true)
+    let [src, dst] = [src, scratch.path()].map(aube_util::path::with_literal_names);
+    copy_checkout(&src, &dst, true)
         .map_err(|e| miette!("git dep {spec}: scratch copy failed: {e}"))?;
     Ok(scratch)
 }
@@ -58,6 +59,7 @@ fn prepare_scratch_copy(src: &std::path::Path, spec: &str) -> miette::Result<Scr
 /// archive's extracted checkout is no longer cached.
 fn scratch_from_index(index: &aube_store::PackageIndex, spec: &str) -> miette::Result<ScratchDir> {
     let scratch = new_scratch_dir(std::path::Path::new(spec), spec)?;
+    let dir = aube_util::path::dir_for_files(scratch.path(), index.keys());
     for (rel, file) in index {
         let rel = std::path::Path::new(rel);
         if !rel
@@ -69,7 +71,7 @@ fn scratch_from_index(index: &aube_store::PackageIndex, spec: &str) -> miette::R
                 rel.display()
             ));
         }
-        let to = scratch.path().join(rel);
+        let to = dir.join(rel);
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| miette!("git dep {spec}: create {}: {e}", parent.display()))?;
