@@ -666,6 +666,13 @@ pub(crate) fn satisfies_peer(version: &str, declared: &str) -> bool {
     version_satisfies(version, &peer_version_range(declared))
 }
 
+/// As [`satisfies_peer`], for which a prerelease counts as its release too, as it does for
+/// pnpm.
+pub(crate) fn satisfies_peer_or_its_release(version: &str, declared: &str) -> bool {
+    let release = version.split('-').next().unwrap_or(version);
+    satisfies_peer(version, declared) || satisfies_peer(release, declared)
+}
+
 /// npm / pnpm / yarn all treat an empty or whitespace-only version
 /// range as equivalent to `"*"` (match any). `node_semver` rejects it
 /// with `No valid ranges could be parsed`. Normalize here so the

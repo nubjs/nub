@@ -595,7 +595,7 @@ impl<'g> Binding<'g> {
                     .map_or(Identity::Place(provider), Identity::Copy)
             };
             scope.push((peer, provider));
-            identity.push((peer, id, self.outranks_own(provider)));
+            identity.push((peer, id, self.outranks_own(provider, place)));
         }
         let locked = locked.flatten();
         let key = (package, locked.map(|it| it.dep_path.as_str()), identity);
@@ -778,6 +778,7 @@ impl<'g> Binding<'g> {
     fn provider(&self, copy: CopyId, declared: &DeclaredPeer<'g>) -> Option<PlaceId> {
         let in_range =
             |place: &PlaceId| satisfies_peer(self.provided_version(*place), declared.range);
+        let place = self.copies[copy].place;
         let above = find(&self.copies[copy].scope, declared.peer);
         let own = self.own_dependency(copy, declared.peer);
         if declared.from_parent {
@@ -800,14 +801,14 @@ impl<'g> Binding<'g> {
             .filter(|_| !declared.optional)
             .map(|entry| self.copies[copy].first_place + entry);
         above
-            .filter(|place| in_range(place) || self.outranks_own(*place))
-            .or(root.filter(|place| {
+            .filter(|provider| in_range(provider) || self.outranks_own(*provider, place))
+            .or(root.filter(|root| {
                 let (rules, optional) = (self.hoisting, declared.optional);
                 let comes_first = match rules.is_pnpm() {
-                    true => rules.takes_root_first(optional, in_range(place)) && !suits_root(),
+                    true => rules.takes_root_first(optional, in_range(root)) && !suits_root(),
                     false => !optional,
                 };
-                comes_first && self.outranks_own(*place)
+                comes_first && self.outranks_own(*root, place)
             }))
             .or(held)
             .or(elsewhere.filter(|_| self.hoisting.is_pnpm_11() && above.is_some()))
@@ -819,9 +820,19 @@ impl<'g> Binding<'g> {
             .filter(|place| !declared.replaces_own || Some(*place) != own)
     }
 
-    /// Whether a provider comes before a package's own copy even out of range.
-    fn outranks_own(&self, place: PlaceId) -> bool {
-        self.hoisting.is_pnpm() && self.entry(place).depended_on
+    /// Whether a provider comes before the own copy of the package at `place` even out of
+    /// range. pnpm installs what a package has for a peer beside it, where it finds none of
+    /// the package's dependencies.
+    fn outranks_own(&self, provider: PlaceId, place: PlaceId) -> bool {
+        let is_beside = || {
+            let (Frame::Copy(owner), Frame::Copy(provides)) =
+                (self.places[place].frame, self.places[provider].frame)
+            else {
+                return false;
+            };
+            owner == provides && !self.entry(place).depended_on
+        };
+        self.hoisting.is_pnpm() && self.entry(provider).depended_on && !is_beside()
     }
 
     /// The version in a provider's manifest, whatever source the edge to it names.

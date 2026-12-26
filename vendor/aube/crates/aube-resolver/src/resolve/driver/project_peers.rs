@@ -47,6 +47,8 @@ struct OpenPeer {
     range: String,
     /// The version that the lockfile has for the project.
     recorded: Option<String>,
+    /// See [`ResolveDriver::come_later`].
+    late: BTreeSet<String>,
 }
 
 /// A peer that a project misses.
@@ -270,6 +272,7 @@ impl ResolveDriver<'_> {
         project: &str,
         missing: Vec<Missing>,
         round: usize,
+        tree: &Tree,
         parked: &[ResolveTask],
         recorded: Option<&RecordedPeers<'_>>,
     ) -> Vec<(String, Option<OpenPeer>)> {
@@ -307,11 +310,51 @@ impl ResolveDriver<'_> {
                 let recalls = !self.is_freed(&peer, true);
                 let recorded = recorded.as_deref().filter(|_| recalls);
                 let recorded = recorded.and_then(|it| self.recalled(it, &peer, &range));
-                OpenPeer { range, recorded }
+                let task = peer_of_project(project, &peer, &range);
+                let brought = self.highest_brought(&task, &BTreeSet::new());
+                let brought = brought.filter(|version| recorded.as_ref() != Some(version));
+                let late = brought.map(|_| self.come_later(project, &peer, round, tree));
+                OpenPeer {
+                    range,
+                    recorded,
+                    late: late.unwrap_or_default(),
+                }
             });
             (peer, open)
         });
         agreed.collect()
+    }
+
+    /// The versions of `peer` that only come with the peers that `project` misses in `round`,
+    /// or with later ones. pnpm doesn't have them yet when it picks one.
+    fn come_later(&self, project: &str, peer: &str, round: usize, tree: &Tree) -> BTreeSet<String> {
+        let rounds_of = |is_meant: &dyn Fn(&str) -> bool| {
+            let projects = self.importers.iter().filter(|(it, _)| is_meant(it));
+            let deps = projects.flat_map(|(_, deps)| deps);
+            let deps = deps.filter_map(|dep| tree.ids.get(&dep.dep_path).copied());
+            tree.rounds_from(deps, |_| false, false)
+        };
+        // With the last round of theirs that is there.
+        let projects = match self.picks_in_turn() {
+            false => vec![(rounds_of(&|_| true), round)],
+            true => vec![
+                (rounds_of(&|it| it < project), usize::MAX),
+                (rounds_of(&|it| it == project), round),
+                (rounds_of(&|it| it > project), 0),
+            ],
+        };
+        let versions = self.resolved_versions.get(peer).into_iter().flatten();
+        let late = versions.filter(|version| {
+            let Some(id) = tree.ids.get(&dep_path_for(peer, version)) else {
+                return false;
+            };
+            let mut rounds = projects
+                .iter()
+                .filter_map(|(rounds, last)| Some((rounds[*id]?, *last)))
+                .peekable();
+            rounds.peek().is_some() && rounds.all(|(round, last)| round > last)
+        });
+        late.cloned().collect()
     }
 
     /// Where pnpm looks at all projects together, find what they miss in the first round that
@@ -349,7 +392,8 @@ impl ResolveDriver<'_> {
         let recorded = self.resolver.recorded_peers(self.existing);
         let mut agreed = Vec::new();
         for (project, missing) in missing {
-            let of_project = self.agreed_in(project, missing, round, parked, recorded.as_ref());
+            let of_project =
+                self.agreed_in(project, missing, round, &tree, parked, recorded.as_ref());
             agreed.extend(of_project.into_iter().map(|it| (project.clone(), it)));
         }
         let mut opened: BTreeSet<String> = BTreeSet::new();
@@ -481,7 +525,7 @@ impl ResolveDriver<'_> {
             let parked: Vec<Missing> = missing
                 .extract_if(.., |missing| missing.asked_by.is_none())
                 .collect();
-            let agreed = self.agreed_in(project, missing, round, &[], recorded.as_ref());
+            let agreed = self.agreed_in(project, missing, round, &tree, &[], recorded.as_ref());
             let versions = agreed.iter().map(|(peer, open)| {
                 let open = open.as_ref()?;
                 self.version_there(project, peer, open)
@@ -595,10 +639,10 @@ impl ResolveDriver<'_> {
         let taken = self.highest_picked(task).filter(|_| self.picks_in_turn());
         let or_taken = |held: Option<String>| held.into_iter().chain(taken).reduce(higher);
         if self.is_unlocked(project, peer, &[]) {
-            return or_taken(self.highest_brought(task));
+            return or_taken(self.highest_brought(task, &missing.late));
         }
         let locked = self.highest_locked(peer, &missing.range);
-        let Some(brought) = or_taken(self.highest_brought(task)) else {
+        let Some(brought) = or_taken(self.highest_brought(task, &missing.late)) else {
             return missing.recorded.clone().or(locked);
         };
         let before = locked.filter(|locked| !self.provides_before(&brought, locked));

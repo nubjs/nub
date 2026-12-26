@@ -62,6 +62,7 @@ impl Resolver {
                     CandidatePeers::Needed
                 }
             },
+            hoisted_ask_alone: (self.version_weights).is_some_and(|it| it.hoisted_ask_alone),
         }
     }
 
