@@ -287,32 +287,16 @@ impl LockfileKind {
         }
     }
 
-    /// Whether an entry has to say where its archive is. Yarn 1 takes one that
-    /// doesn't for no entry at all, and picks a version afresh.
-    pub fn requires_tarball_url(self) -> bool {
+    /// Whether an entry says where its archive is, in Bun's only for a registry other than
+    /// npm's. npm does without, but Yarn 1 takes an entry that doesn't for none at all, and
+    /// picks a version afresh.
+    pub fn records_tarball_url(self) -> bool {
         match self {
-            LockfileKind::Yarn => true,
-            LockfileKind::Aube
-            | LockfileKind::Pnpm
-            | LockfileKind::Npm
-            | LockfileKind::NpmShrinkwrap
-            | LockfileKind::YarnBerry
-            | LockfileKind::Bun => false,
-        }
-    }
-
-    /// Whether the format records the integrity of a package's tarball. Yarn
-    /// 2+ records a checksum of the zip it repacks the tarball into, which
-    /// says nothing about the tarball.
-    pub fn records_integrity(self) -> bool {
-        match self {
-            LockfileKind::YarnBerry => false,
-            LockfileKind::Aube
-            | LockfileKind::Pnpm
-            | LockfileKind::Npm
+            LockfileKind::Npm
             | LockfileKind::NpmShrinkwrap
             | LockfileKind::Yarn
             | LockfileKind::Bun => true,
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::YarnBerry => false,
         }
     }
 }

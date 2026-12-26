@@ -971,7 +971,7 @@ pub(crate) fn parse_str(
         if local_source.is_none()
             && tarball_url
                 .as_deref()
-                .is_some_and(tarball_url_needs_preserve)
+                .is_some_and(crate::is_outside_npm_registry)
         {
             recorded.extra_meta.insert(
                 crate::EXTRA_PRESERVE_TARBALL_URL.to_string(),
@@ -1547,13 +1547,6 @@ pub(crate) fn parse_str(
     super::excluded_links::restore(&mut graph, project_dir, options.plain_ranges);
     graph.read_registries(&aube_util::engine_context().named_registries);
     Ok(graph)
-}
-
-fn tarball_url_needs_preserve(url: &str) -> bool {
-    let Some((host, _)) = super::http_url_host_and_path(url) else {
-        return false;
-    };
-    !matches!(host.as_str(), "registry.npmjs.org" | "registry.yarnpkg.com")
 }
 
 /// Convert a raw `variations` variant into the typed graph shape.

@@ -127,9 +127,17 @@ impl RegistryClient {
         self
     }
 
-    /// Ask once and no more, for an answer that the caller can do without.
-    pub fn without_retries(mut self) -> Self {
-        self.fetch_policy.retries = 0;
+    /// Ask again `retries` times at the most, and soon, for an answer that the caller can do
+    /// without.
+    pub fn with_quick_retries(mut self, retries: u32) -> Self {
+        let policy = &mut self.fetch_policy;
+        policy.retries = policy.retries.min(retries);
+        for timeout in [
+            &mut policy.retry_min_timeout_ms,
+            &mut policy.retry_max_timeout_ms,
+        ] {
+            *timeout = (*timeout).min(1000);
+        }
         self
     }
 

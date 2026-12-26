@@ -51,10 +51,10 @@ pub use recorded_projects::{EditedLockfile, project_label};
 pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registry_in_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,
-    names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
-    registry_tarball_url_is_not_derivable, resolve_dep_edge, shared_local_dep_path,
-    with_declared_subpath,
+    git_remote_urls, git_source_identity, git_workspace_name, is_outside_npm_registry,
+    names_absolute_path, names_git_subpath, parse_git_spec, parse_hosted_git,
+    parse_hosted_git_tarball, registry_tarball_url_is_not_derivable, resolve_dep_edge,
+    shared_local_dep_path, with_declared_subpath,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
@@ -1422,6 +1422,14 @@ impl LockedPackage {
         peers
     }
 
+    /// Why the package is deprecated. pnpm's lockfile and npm's have it in different fields
+    /// here, and a resolve fills both.
+    pub fn deprecation(&self) -> Option<&str> {
+        let recorded = self.extra_meta.get("deprecated");
+        let recorded = recorded.and_then(|reason| reason.as_str());
+        recorded.or(self.deprecated.as_deref())
+    }
+
     /// Whether the package's manifest declares `name` a dependency, of any
     /// kind but peer. Without declared ranges (a pnpm lockfile records pins)
     /// every edge counts.
@@ -2509,6 +2517,20 @@ impl LockfileGraph {
         }
     }
 
+    /// Whether the lockfile of `kind` that the graph was read from says as much of a package's
+    /// manifest as a `target` one does. A package manager goes by its own lockfile: npm and
+    /// Bun link no command and run no install script that theirs doesn't have, and pnpm links
+    /// no command. pnpm's own only says that there are some, Yarn 2 and later have no install
+    /// scripts, and Bun has no `engines`.
+    pub fn records_manifests_for(&self, kind: LockfileKind, target: LockfileKind) -> bool {
+        match target {
+            // Reads the manifest of each package that it has fetched.
+            LockfileKind::Yarn => true,
+            LockfileKind::Aube | LockfileKind::Pnpm if kind.records_peer_contexts() => true,
+            _ => kind.is_npm() && self.records_package_metadata(kind),
+        }
+    }
+
     /// The keys of the packages in [`Self::reached`].
     pub fn reached_keys(&self) -> std::collections::HashSet<String> {
         self.reached_by_rows(&self.importers)
@@ -2519,6 +2541,27 @@ impl LockfileGraph {
         let reached = self.reached_keys();
         self.packages
             .retain(|dep_path, _| reached.contains(dep_path));
+    }
+
+    /// Drop the edges to what a package has in its own tarball, and what only they reach. A
+    /// resolve makes none. npm's lockfile lists those copies without a hash, and in pnpm's
+    /// each package needs one.
+    pub fn unlink_shipped(&mut self) {
+        let mut is_changed = false;
+        for pkg in self.packages.values_mut() {
+            let edges = pkg
+                .dependencies
+                .keys()
+                .chain(pkg.optional_dependencies.keys());
+            let shipped: BTreeSet<String> = edges.filter(|it| pkg.ships(it)).cloned().collect();
+            pkg.dependencies.retain(|name, _| !shipped.contains(name));
+            pkg.optional_dependencies
+                .retain(|name, _| !shipped.contains(name));
+            is_changed |= !shipped.is_empty();
+        }
+        if is_changed {
+            self.retain_reached();
+        }
     }
 
     /// Every package the `importers` rows reach: by the graph's edges, and

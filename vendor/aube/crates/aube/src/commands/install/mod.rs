@@ -1420,7 +1420,7 @@ async fn run_inner(
 
     let resolver_for = |kind| {
         let client = make_client(&cwd).with_network_mode(opts.network_mode);
-        let client = client.without_retries();
+        let client = client.with_quick_retries(0);
         let inputs = ResolverConfigInputs {
             settings_ctx: &settings_ctx,
             workspace_config: &ws_config_shared,
