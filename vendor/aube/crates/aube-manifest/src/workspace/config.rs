@@ -284,8 +284,8 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub hoist_pattern: Option<Vec<String>>,
 
-    /// Whether workspace packages get symlinked into each importer's
-    /// `node_modules/`. Default true.
+    /// Whether the hoist patterns apply to workspace packages too.
+    /// Default true.
     #[serde(default)]
     pub hoist_workspace_packages: Option<bool>,
 

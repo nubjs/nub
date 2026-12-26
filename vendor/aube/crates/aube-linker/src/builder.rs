@@ -281,13 +281,9 @@ impl Linker {
         self
     }
 
-    /// Toggle pnpm's `hoist-workspace-packages`. When false, the
-    /// linker skips creating `node_modules/<ws-pkg>` symlinks for
-    /// workspace packages in every importer, including the root.
-    /// Cross-importer `workspace:` deps already resolve through the
-    /// lockfile, so only direct `require('<ws-pkg>')` from a package
-    /// that doesn't declare it stops working. Default true (pnpm
-    /// parity).
+    /// Toggle pnpm's `hoist-workspace-packages`. When false, only the
+    /// importers that depend on a workspace package get a
+    /// `node_modules/<ws-pkg>` symlink to it. Default true (pnpm parity).
     pub fn with_hoist_workspace_packages(mut self, on: bool) -> Self {
         self.hoist_workspace_packages = on;
         self

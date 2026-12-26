@@ -1004,17 +1004,17 @@ examples = [
 ]
 
 [hoistWorkspacePackages]
-description = "Symlink workspace packages into node_modules."
+description = "Hoist workspace packages to the root node_modules too."
 type = "bool"
 default = "true"
 docs = """
-Controls whether workspace packages get their own symlinks in each
-importer's `node_modules/`. When true (the default), every importer
-gets a `node_modules/<ws-pkg>` symlink to every workspace package it
-depends on, matching pnpm. When false, those symlinks are omitted —
-cross-importer `workspace:` dependencies still resolve through the
-lockfile, but a top-level `require('<ws-pkg>')` from a package that
-doesn't declare the workspace dep stops working.
+Controls whether `publicHoistPattern` and `shamefullyHoist` apply to
+workspace packages too. When true (the default), the ones they match
+get a symlink in the root's `node_modules/`, so a package can load
+them without a dependency on them. When false, they don't.
+
+An importer always gets a symlink to every workspace package it
+depends on.
 """
 sources.cli = []
 sources.env = ["npm_config_hoist_workspace_packages", "NPM_CONFIG_HOIST_WORKSPACE_PACKAGES", "AUBE_HOIST_WORKSPACE_PACKAGES"]

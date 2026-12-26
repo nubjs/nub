@@ -586,7 +586,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             return Err(miette::Report::new(error)).wrap_err(context);
         }
     };
-    let unlinked = linker.unlinked(cwd, graph_for_link, ws_dirs);
+    let unlinked = linker.unlinked(cwd, graph_for_link);
     if let Some(message) = unlinked_message(&unlinked) {
         debug_assert!(false, "{message}");
         tracing::warn!(

@@ -785,9 +785,9 @@ pub(crate) fn plan_workspace(
             };
             // A `link:` workspace sibling stays in the requiring member's
             // own `node_modules` (its target owns its deps; Node resolves
-            // through the live symlink), matching pnpm's hoistWorkspacePackages
-            // layout — do NOT hoist it to the shared root. A registry dep gets
-            // `floor = root` so it hoists workspace-wide.
+            // through the live symlink), matching pnpm's layout — do NOT hoist
+            // it to the shared root. A registry dep gets `floor = root` so it
+            // hoists workspace-wide.
             let floor =
                 if !*reachable || matches!(pkg.local_source.as_ref(), Some(LocalSource::Link(_))) {
                     *importer_idx
@@ -1563,8 +1563,8 @@ mod tests {
     fn workspace_link_sibling_stays_member_local() {
         // A `link:` workspace sibling must NOT hoist to the shared root: it
         // is symlinked into the requiring member's own `node_modules` (its
-        // target owns its deps), matching pnpm's hoistWorkspacePackages
-        // layout. A registry dep of the same member still hoists to root.
+        // target owns its deps), matching pnpm's layout. A registry dep of
+        // the same member still hoists to root.
         // Regression guard: an earlier revision hoisted `link:` siblings to
         // the workspace root, emptying the member's `node_modules` and
         // diverging from pnpm (issue #484 super-calendar: @super-calendar/*

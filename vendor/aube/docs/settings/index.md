@@ -52,7 +52,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`blockExoticSubdeps`](#setting-blockexoticsubdeps) | `bool` | Restrict transitive dependencies to trusted sources (registries, not git/tarball URLs). |
 | [`registries`](#setting-registries) | `object` | Registry URLs, including scoped registry overrides. |
 | [`hoist`](#setting-hoist) | `bool` | Hoist all dependencies to the hidden modules directory. |
-| [`hoistWorkspacePackages`](#setting-hoistworkspacepackages) | `bool` | Symlink workspace packages into node_modules. |
+| [`hoistWorkspacePackages`](#setting-hoistworkspacepackages) | `bool` | Hoist workspace packages to the root node_modules too. |
 | [`hoistingLimits`](#setting-hoistinglimits) | `"none" \| "workspaces" \| "dependencies"` | Limit how far dependencies are hoisted in `nodeLinker=hoisted` installs. |
 | [`hoistPattern`](#setting-hoistpattern) | `list<string>` | Packages to hoist to the hidden modules directory. |
 | [`publicHoistPattern`](#setting-publichoistpattern) | `list<string>` | Packages to hoist directly to the root node_modules. |
@@ -1021,7 +1021,7 @@ Examples:
 
 ### `hoistWorkspacePackages` {#setting-hoistworkspacepackages}
 
-Symlink workspace packages into node_modules.
+Hoist workspace packages to the root node_modules too.
 
 - Type: `bool`
 - Default: `true`
@@ -1029,13 +1029,13 @@ Symlink workspace packages into node_modules.
 - .npmrc keys: `hoist-workspace-packages`, `hoistWorkspacePackages`
 - Workspace YAML keys: `hoistWorkspacePackages`
 
-Controls whether workspace packages get their own symlinks in each
-importer's `node_modules/`. When true (the default), every importer
-gets a `node_modules/<ws-pkg>` symlink to every workspace package it
-depends on, matching pnpm. When false, those symlinks are omitted —
-cross-importer `workspace:` dependencies still resolve through the
-lockfile, but a top-level `require('<ws-pkg>')` from a package that
-doesn't declare the workspace dep stops working.
+Controls whether `publicHoistPattern` and `shamefullyHoist` apply to
+workspace packages too. When true (the default), the ones they match
+get a symlink in the root's `node_modules/`, so a package can load
+them without a dependency on them. When false, they don't.
+
+An importer always gets a symlink to every workspace package it
+depends on.
 
 ### `hoistingLimits` {#setting-hoistinglimits}
 
