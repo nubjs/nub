@@ -107,8 +107,8 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`dedupePeerDependents`](#setting-dedupepeerdependents) | `bool` | Deduplicate packages that have peer dependencies. |
 | [`dedupePeers`](#setting-dedupepeers) | `bool` | Leave the peers of peers out of the peer suffixes in the lockfile. |
 | [`autoDedupe`](#setting-autodedupe) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
-| [`dedupeInjectedDeps`](#setting-dedupeinjecteddeps) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
-| [`injectWorkspacePackages`](#setting-injectworkspacepackages) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
+| [`dedupeInjectedDeps`](#setting-dedupeinjecteddeps) | `bool` | Link a workspace project where a copy of it would load the same packages. |
+| [`injectWorkspacePackages`](#setting-injectworkspacepackages) | `bool` | Copy workspace projects into the projects that depend on them. |
 | [`strictPeerDependencies`](#setting-strictpeerdependencies) | `bool` | Fail if peer dependencies are missing or invalid. |
 | [`resolvePeersFromWorkspaceRoot`](#setting-resolvepeersfromworkspaceroot) | `bool` | Use root workspace dependencies for peer resolution. |
 | [`peerDependencyRules.ignoreMissing`](#setting-peerdependencyrules-ignoremissing) | `list<string>` | Suppress warnings for specific missing peer dependencies. |
@@ -2285,20 +2285,22 @@ on request. The value only goes into the lockfile, under
 
 ### `dedupeInjectedDeps` {#setting-dedupeinjecteddeps}
 
-Keep pnpm's record of this setting in the lockfile's header.
+Link a workspace project where a copy of it would load the same packages.
 
 - Type: `bool`
 - Default: `true`
 - Environment: `npm_config_dedupe_injected_deps`, `pnpm_config_dedupe_injected_deps`, `NPM_CONFIG_DEDUPE_INJECTED_DEPS`, `PNPM_CONFIG_DEDUPE_INJECTED_DEPS`, `AUBE_DEDUPE_INJECTED_DEPS`
 - Workspace YAML keys: `dedupeInjectedDeps`
 
-It decides which copies of workspace projects pnpm replaces with links.
-aube makes no copies. The value only goes into the lockfile, under
-`lockfile.includeResolutionSettings`.
+A project asks for a copy of another workspace project with
+`dependenciesMeta.<name>.injected` or `injectWorkspacePackages`. When
+true (the default), it gets a link where everything the copy depends
+on, peers included, comes out as in the project itself. Set to `false`
+to keep every copy.
 
 ### `injectWorkspacePackages` {#setting-injectworkspacepackages}
 
-Keep pnpm's record of this setting in the lockfile's header.
+Copy workspace projects into the projects that depend on them.
 
 - Type: `bool`
 - Default: `false`
@@ -2306,12 +2308,15 @@ Keep pnpm's record of this setting in the lockfile's header.
 - .npmrc keys: `inject-workspace-packages`, `injectWorkspacePackages`
 - Workspace YAML keys: `injectWorkspacePackages`
 
-pnpm gives a project a copy of another workspace project it depends on,
-where the two resolve their peers differently, and records the setting
-in the lockfile's header. aube always links workspace projects. It
-keeps the line when the lockfile holds no such copy, so that pnpm
-accepts the file, and otherwise drops it, so that pnpm adds its copies
-on the next install.
+A copy loads the peers of the project that depends on it. A link loads
+those of the project it leads to. This is
+`dependenciesMeta.<name>.injected` for every dependency on a workspace
+project. `dedupeInjectedDeps` still links the ones that would load the
+same packages either way.
+
+The lockfile records the setting and each copy. npm, Yarn and Bun
+lockfiles have no place for copies, so a project with one of those
+always gets links.
 
 ### `strictPeerDependencies` {#setting-strictpeerdependencies}
 

@@ -163,13 +163,28 @@ A pnpm lockfile writes a resolved peer among the dependencies, so an edge can al
 
 With `dependenciesMeta.<name>.injected` a project gets a copy of another project of the workspace instead of a link, so that the copy sees the peers of whoever asked for it.
 
-pnpm resolves such a copy like a package with peers. The lockfile has it as `file:ui(react@18.3.1)`, one for each set of peers, and as `link:../ui` where its peers come out the same as in the project itself (`dedupeInjectedDeps`). Nub locks a link in either case and makes the copy when it links `node_modules`.
+pnpm 10, 11 and 12 resolve such a copy like a package with peers, and Nub does the same in every project whose lockfile records peers. The lockfile has it as `file:ui(react@18.3.1)`, one for each set of peers. What it depends on goes by the project's own `package.json`, after overrides, `packageExtensions` and the pnpmfile. `injectWorkspacePackages` asks for a copy of every project, and a `file:` path to a project asks for one of it.
 
-A frozen install in pnpm compares the `dependenciesMeta` of each project with the lockfile, and a plain one resolves again only for a difference. With the field on record next to Nub's link, pnpm would therefore keep that link for good. [[vendor/aube/crates/aube-lockfile/src/pnpm/project_fields.rs]] leaves the field out where the linked project has peers of its own or is published from another directory, which pnpm always copies, and pnpm's next plain install adds the copy. It stays where pnpm chose the link itself.
+Most copies would load the same packages as the project itself, and `dedupeInjectedDeps`, which is on by default, makes those a link. [[vendor/aube/crates/aube-resolver/src/peer_context/copies.rs]] has the rule. Each dependency of the copy has to be a direct dependency of the project, as the same copy or as a larger one that has all it needs.
 
-A copy made before a project's own scripts ran lacks what `prepare` builds. pnpm 10, 11 and 12 fill it again right after the scripts of the project it was copied from, before the scripts of the projects that depend on it. [[vendor/aube/crates/aube/src/commands/inject.rs#apply_injected]] does the same, and then also makes the copy of a published directory that `prepare` has just created. The files of a copy are hard links to the project's own, in pnpm and in Nub, so a later build that writes to the same files reaches it at once. Files that a script adds or replaces reach it with the next install, or under pnpm's `syncInjectedDepsAfterScripts`, which Nub doesn't read.
+| `ui` | What the project that asks gets |
+| --- | --- |
+| Has no dependencies, or only ones without peers | A link |
+| Has `react` as a peer, and the same version for its own work | A link |
+| Has `react` as a peer, and another version for its own work | `file:ui(react@18.3.1)` |
+| Has a dependency with that peer | `file:ui(react@18.3.1)` |
+| Depends on another project of the workspace | `file:ui`: the lockfile writes that link in two ways, so it never counts as the same |
+| Is published from another directory | `file:ui/dist` |
 
-The same file handles `publishConfig.directory`. A link to such a project leads to that directory, and pnpm 10, 11 and 12 record it as `publishDirectory`. pnpm 11 and 12 also record `linkDirectory: false`, which turns it off.
+The link is made after the peers are bound and before equal copies are merged. A project that isn't resolved in this run, under `--filter`, is compared with what the lockfile has for it. With `sharedWorkspaceLockfile: false` every copy stays, because a project's own lockfile doesn't say what the others depend on.
+
+A frozen install in pnpm compares the `dependenciesMeta` of each project with the lockfile, and a plain one resolves again only for a difference. Nub writes the field in `pnpm-lock.yaml` as pnpm does, and in `nub.lock` for the injected dependencies alone. A frozen install takes a lockfile that has the field nowhere, since versions of Nub before the copies were locked wrote none.
+
+npm, Yarn and Bun have nothing like it. Their lockfiles couldn't say which peers a copy has, so their projects get links.
+
+[[vendor/aube/crates/aube/src/commands/inject.rs]] makes the files of a copy hard links to the project's own, as pnpm does, so a later build that writes to the same files reaches it at once. A copy made before a project's own scripts ran lacks what `prepare` builds. pnpm fills it again right after the scripts of the project it was copied from, before the scripts of the projects that depend on it, and so does Nub. A file that those scripts took away leaves the copy too. Files that a script adds or replaces later reach it with the next install, or under pnpm's `syncInjectedDepsAfterScripts`, which Nub doesn't read.
+
+[[vendor/aube/crates/aube-lockfile/src/pnpm/project_fields.rs]] handles `publishConfig.directory`. A link to such a project leads to that directory, and pnpm 10, 11 and 12 record it as `publishDirectory`. pnpm 11 and 12 also record `linkDirectory: false`, which turns it off.
 
 The directory is a build's output as a rule, so the first install often links one that isn't there. Its `package.json` names its commands. pnpm 10 links them on the first install after the build, pnpm 11 also before it from the project's own `package.json`, and pnpm 12 not at all. Nub does what pnpm 11 does. It links them again when a script of the install makes the directory, and on the next install when something else did.
 
@@ -233,10 +248,10 @@ Revision history.
 - 2026-12-22 — Added what happens to a name that is a package's own dependency and its peer.
 - 2026-12-22 — Added injected projects, and links to the directory a project is published from.
 - 2026-12-22 — Added the optional peers that only a `bun.lock` leads to.
-- 2026-12-23 — Added that pnpm never links an injected project that is published from another directory.
 - 2026-12-22 — Added the split of a package that only passes a peer on, and the order of naming and merging.
 - 2026-12-22 — Added when a package's own dependency provides its peer, when a required peer counts as missing, and copies on a peer cycle.
 - 2026-12-22 — Added the commands of a published directory that is built after it was linked.
+- 2026-12-23 — Added that pnpm never links an injected project that is published from another directory.
 - 2026-12-23 — Added when an injected copy is filled again.
 - 2026-12-23 — Added what stands for a key that two different copies share.
 - 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.
@@ -246,4 +261,5 @@ Revision history.
 - 2026-12-23 — Added what happens to a peer in the lockfile when what provided it goes.
 - 2026-12-23 — Added which version and which optional peers Bun keeps, and what a conversion does with them.
 - 2026-12-23 — The compatibility database's edges are added to the tree of every install and to no lockfile. The page had them added to the resolved graph, and so written into the lockfile.
+- 2026-12-23 — Added how a copy of an injected project is resolved, and when it becomes a link.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.

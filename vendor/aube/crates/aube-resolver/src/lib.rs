@@ -67,8 +67,8 @@ pub use trust::{
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
-    AgeLimit, DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, Picks, ReadPackageHook,
-    ResolutionMode, ResolvedPackage, UndatedVersions,
+    AgeLimit, DependencyPolicy, InjectedProjects, MinimumReleaseAge, PackageExtension, Pick, Picks,
+    ReadPackageHook, ResolutionMode, ResolvedPackage, UndatedVersions,
 };
 
 pub const YARN_EXEC_WRAPPER: &str = r#"
@@ -316,6 +316,8 @@ pub struct Resolver {
     dedupe_peers: bool,
     /// See [`Self::with_recorded_settings`].
     recorded_settings: aube_lockfile::LockfileSettings,
+    /// See [`Self::with_injected_projects`].
+    injected_projects: Option<InjectedProjects>,
     /// See [`PeerContextOptions::hoisting`]. Under [`PeerHoisting::Pnpm10`], a
     /// lockfile package that may hold a peer named only in `peerDependenciesMeta`
     /// also goes back to its packument, since a lockfile records one like a

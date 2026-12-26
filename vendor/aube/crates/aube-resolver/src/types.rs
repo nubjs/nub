@@ -389,6 +389,18 @@ impl ResolvedPackage {
     }
 }
 
+/// Whose dependencies on workspace projects are copies: pnpm's `injected` ones. A linked
+/// project loads the peers it has itself. A copy is a package, `ui@file:ui`, and binds
+/// its peers where it is installed.
+#[derive(Debug, Clone, Copy)]
+pub struct InjectedProjects {
+    /// `injectWorkspacePackages`: everybody's. Otherwise those that `dependenciesMeta`
+    /// marks as `injected`.
+    pub all: bool,
+    /// `dedupeInjectedDeps`: link the project after all where a copy would be the same.
+    pub dedupe: bool,
+}
+
 /// Which version-picking strategy the resolver uses for a workspace.
 /// Mirrors pnpm's `resolution-mode` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -301,7 +301,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         workspace_selection,
         lockfile_behind,
         locked_versions_checked,
-        mut injected_copies,
+        injected_copies,
         optional_engines,
         advisory_vetting_owed,
         dep_selection,
@@ -597,10 +597,25 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             }
             Ok(())
         };
+        let copies = inject::ProjectCopies {
+            root_dir: cwd,
+            graph: graph_for_link,
+            aube_dir,
+            virtual_store_dir_max_length,
+            placements: placements_ref,
+        };
         for (importer_path, importer_manifest) in projects {
             relink_built()?;
             let project_dir = importer_project_dir(cwd, importer_path);
             let hooks = project_stages.hooks(include_dev, importer_path == ".");
+            // Other projects can have a copy of this one, which lacks what the
+            // hooks build. Their own hooks come next and may load it.
+            let runs = |hook: &aube_scripts::LifecycleHook| {
+                importer_manifest.scripts.contains_key(hook.script_name())
+            };
+            let copied = (has_workspace && hooks.iter().any(runs))
+                .then(|| copies.of(Some(importer_path)))
+                .transpose()?;
             for &hook in hooks {
                 if hook == aube_scripts::LifecycleHook::PreInstall
                     && importer_path == "."
@@ -619,25 +634,8 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 )
                 .await?;
             }
-            // Other projects can have a copy of this one, which lacks what the
-            // hooks just built. Their own hooks come next and may load it.
-            let ran = |hook: &aube_scripts::LifecycleHook| {
-                importer_manifest.scripts.contains_key(hook.script_name())
-            };
-            if has_workspace
-                && matches!(node_linker, aube_linker::NodeLinker::Isolated)
-                && hooks.iter().any(ran)
-            {
-                injected_copies.extend(inject::apply_injected(
-                    cwd,
-                    modules_dir_name,
-                    aube_dir,
-                    virtual_store_dir_max_length,
-                    graph_for_link,
-                    manifests,
-                    ws_dirs,
-                    Some(importer_path),
-                )?);
+            if let Some(copied) = copied {
+                copies.fill_again(importer_path, &copied)?;
             }
         }
         relink_built()?;

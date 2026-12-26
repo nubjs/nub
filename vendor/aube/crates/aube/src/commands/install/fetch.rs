@@ -298,6 +298,10 @@ pub(super) async fn import_local_source(
         LocalSource::Directory(rel) | LocalSource::Portal(rel) => {
             let abs = project_root.join(rel);
             if !abs.is_dir() {
+                // The project's own scripts can still build it, and fill the copy then.
+                if super::project_published_from(&abs).is_some() {
+                    return Ok(Some(Default::default()));
+                }
                 return Err(miette!(
                     "local dependency {}: {} is not a directory{chain}",
                     local.specifier(),

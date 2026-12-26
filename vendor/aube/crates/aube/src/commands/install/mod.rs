@@ -2960,6 +2960,7 @@ async fn run_inner(
             if let Some((prior, _)) = lockfile_pre_parse.as_ref() {
                 graph.overlay_metadata_from(prior);
             }
+            graph.record_project_fields(&manifests, write_kind);
             // A pnpm lockfile's patchedDependencies block describes the
             // resolution that produced that lockfile; it is not authoritative
             // after manifest/workspace drift forced a fresh resolve. Replace
@@ -3426,8 +3427,9 @@ async fn run_inner(
                 // Scope to what the streaming skip above can have
                 // deferred: registry tarballs, local sources whose own
                 // manifest fails the host check (a required native
-                // `filter_graph` kept), and the ones whose scripts run as
-                // they are fetched. Every other local source
+                // `filter_graph` kept), the ones whose scripts run as
+                // they are fetched, and the copies of workspace projects,
+                // which a resolve settles last. Every other local source
                 // already ran its `import_local_source` + `inc_reused`
                 // up front; link-only deps legitimately leave no
                 // `indices` entry, so a plain `!indices.contains_key`
@@ -3438,6 +3440,7 @@ async fn run_inner(
                         && !skipped_by_selection(dep_path, pkg)
                         && (pkg.local_source.as_ref().is_none_or(|source| {
                             fetch_defer_scripts && runs_scripts_when_fetched(source)
+                                || matches!(source, aube_lockfile::LocalSource::Directory(_))
                         }) || !optional_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines))
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))

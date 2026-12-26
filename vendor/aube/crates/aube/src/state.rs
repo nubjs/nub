@@ -1,3 +1,4 @@
+use crate::commands::inject::is_current;
 use crate::commands::install::DepSelection;
 use crate::commands::pack;
 use aube_registry::RegistryPackage;
@@ -229,8 +230,8 @@ pub struct InstallState {
     /// an install that has to check them doesn't stop at an unchanged tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked_versions_checked: bool,
-    /// The copies of injected projects. What a project builds reaches its copies only
-    /// through an install, so the next one compares them.
+    /// The copies that projects have of one another. What a project builds reaches its
+    /// copies only through an install, so the next one compares them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub injected_copies: crate::commands::inject::Copies,
     /// Each `engines.node` range an optional dependency asked for, and whether
@@ -315,6 +316,9 @@ struct FreshnessState {
     /// See [`InstallState::locked_versions_checked`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     locked_versions_checked: bool,
+    /// See [`InstallState::injected_copies`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    injected_copies: crate::commands::inject::Copies,
     /// See [`InstallState::optional_engines`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     optional_engines: Option<BTreeMap<String, bool>>,
@@ -369,6 +373,7 @@ pub struct FileMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalDirectoryFingerprint {
+    /// Empty for the directory that a project is published from while it isn't there.
     pub content_hash: String,
     pub metadata_hash: String,
 }
@@ -470,6 +475,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection_recorded: state.workspace_selection_recorded,
             lockfile_behind: state.lockfile_behind,
             locked_versions_checked: state.locked_versions_checked,
+            injected_copies: state.injected_copies.clone(),
             optional_engines: state.optional_engines.clone(),
             local_archive_integrity: state.local_archive_integrity.clone(),
             git_prepare_forced: state.git_prepare_forced,
@@ -639,22 +645,21 @@ fn links_outdated(
     if revision < 7 && some_lockfile(project_dir, member_lockfiles, is_misread) {
         return true;
     }
-    // 8: the folder of a package from a named registry has the registry in its name. And
-    // the lockfile of an npm or Bun workspace could have a registry's package for a member,
-    // which the next install corrects. And a package that Yarn patched was always the
-    // registry's of its name.
-    use aube_lockfile::LockfileKind::{Bun, Npm, NpmShrinkwrap, YarnBerry};
-    let is_workspace = || {
-        let members = aube_workspace::find_workspace_packages(project_dir);
-        members.is_ok_and(|members| !members.is_empty())
-    };
-    revision < 8
-        && (asks_a_registry()
-            || matches!(kind, Some(Npm | NpmShrinkwrap | Bun)) && is_workspace()
-            || kind == Some(YarnBerry)
-                && some_lockfile(project_dir, member_lockfiles, |text| {
-                    aube_lockfile::yarn::names_patched_source(text)
-                }))
+    // 8: the folder of a package from a named registry has the registry in its name.
+    if revision < 8 && asks_a_registry() {
+        return true;
+    }
+    // 9: the copy that a project had of another one was made beside the lockfile, and
+    // had that one's peers.
+    revision < 9 && has_copies_beside_the_lockfile(project_dir)
+}
+
+/// Whether the virtual store has a copy of a workspace project from before the lockfile
+/// recorded them.
+fn has_copies_beside_the_lockfile(project_dir: &Path) -> bool {
+    let store = crate::commands::resolve_virtual_store_dir_for_cwd(project_dir);
+    let mut entries = std::fs::read_dir(store).into_iter().flatten().flatten();
+    entries.any(|entry| entry.file_name().to_string_lossy().contains("+inject_"))
 }
 
 /// Whether the project's lockfile [`names_a_registry`]. Taken for granted where
@@ -1101,6 +1106,15 @@ fn check_needs_install_compute(
     let mut refreshed_metadata = false;
     for (rel, stored) in local_directory_hashes {
         let path = project_dir.join(rel);
+        let copies = state.injected_copies.iter();
+        let mut copies = copies.filter(|(_, source)| source.as_path() == Path::new(rel));
+        let is_project = copies.clone().next().is_some();
+        let is_missing = stored.content_hash.is_empty() && !path.is_dir();
+        // Work on a project reaches its copies with the next install, and `aube patch`
+        // doesn't ask for one.
+        if is_missing || is_project && cli_flags.is_none() {
+            continue;
+        }
         let Ok(bundled) = local_bundled_files(&path) else {
             return Some(format!("local dependency {rel} is unreadable"));
         };
@@ -1118,6 +1132,14 @@ fn check_needs_install_compute(
         };
         match aube_store::directory_content_fingerprint(&path, &bundled) {
             Ok(current_hash) if current_hash == stored.content_hash => {
+                stored.metadata_hash = current_metadata;
+                refreshed_metadata = true;
+            }
+            Ok(current_hash)
+                if is_project
+                    && copies.all(|(copy, _)| is_current(&project_dir.join(copy), &path)) =>
+            {
+                stored.content_hash = current_hash;
                 stored.metadata_hash = current_metadata;
                 refreshed_metadata = true;
             }
@@ -1739,9 +1761,13 @@ fn collect_local_directory_hashes(
             continue;
         }
         let path = project_dir.join(rel);
-        let bundled = local_bundled_files(&path).map_err(std::io::Error::other)?;
-        let (content_hash, metadata_hash) =
-            aube_store::directory_fingerprints(&path, &bundled).map_err(std::io::Error::other)?;
+        let is_project = graph.project_at(&key).is_some();
+        let (content_hash, metadata_hash) = if is_project && !path.is_dir() {
+            Default::default()
+        } else {
+            let bundled = local_bundled_files(&path).map_err(std::io::Error::other)?;
+            aube_store::directory_fingerprints(&path, &bundled).map_err(std::io::Error::other)?
+        };
         hashes.insert(
             key,
             LocalDirectoryFingerprint {
@@ -1840,8 +1866,6 @@ pub struct StartupStateSnapshot {
     pub advisory_vetting_owed: bool,
     /// See [`InstallState::locked_versions_checked`].
     pub locked_versions_checked: bool,
-    /// See [`InstallState::injected_copies`].
-    pub injected_copies: crate::commands::inject::Copies,
 }
 
 pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSnapshot> {
@@ -1852,7 +1876,6 @@ pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSna
             .then_some(state.package_content_hashes.len()),
         advisory_vetting_owed: state.advisory_vetting_owed,
         locked_versions_checked: state.locked_versions_checked,
-        injected_copies: state.injected_copies,
     })
 }
 
@@ -4968,6 +4991,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -5055,6 +5079,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -5121,6 +5146,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -5448,6 +5474,7 @@ mod tests {
                 workspace_selection_recorded: true,
                 lockfile_behind: false,
                 locked_versions_checked: false,
+                injected_copies: BTreeMap::new(),
                 optional_engines: Some(BTreeMap::new()),
                 local_archive_integrity: Some(BTreeMap::new()),
                 git_prepare_forced: None,

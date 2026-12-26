@@ -1,7 +1,7 @@
 use crate::{
-    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, Picks, ReadPackageHook,
-    ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked, locked_commits,
-    override_rule,
+    DependencyPolicy, InjectedProjects, LinkedManifestReader, MinimumReleaseAge, Picks,
+    ReadPackageHook, ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked,
+    locked_commits, override_rule,
 };
 use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
@@ -79,6 +79,7 @@ impl Resolver {
             dedupe_peer_dependents: true,
             dedupe_peers: false,
             recorded_settings: Default::default(),
+            injected_projects: None,
             peer_hoisting: aube_util::engine_context().peer_hoisting,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
@@ -155,6 +156,7 @@ impl Resolver {
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
                 recorded_settings: Default::default(),
+                injected_projects: None,
                 peer_hoisting: aube_util::engine_context().peer_hoisting,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
@@ -294,6 +296,13 @@ impl Resolver {
     /// change nothing about a resolve here.
     pub fn with_recorded_settings(mut self, value: aube_lockfile::LockfileSettings) -> Self {
         self.recorded_settings = value;
+        self
+    }
+
+    /// Give projects copies of the workspace projects they depend on, as pnpm does for
+    /// its `injected` dependencies. By default every such dependency is a link.
+    pub fn with_injected_projects(mut self, value: Option<InjectedProjects>) -> Self {
+        self.injected_projects = value;
         self
     }
 

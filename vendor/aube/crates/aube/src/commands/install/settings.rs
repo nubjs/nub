@@ -1499,6 +1499,13 @@ pub(crate) fn configure_resolver(
     if cache_full_packuments {
         resolver = resolver.with_packument_full_cache(cache_dir.join("packuments-full-v1"));
     }
+    // A lockfile that doesn't name the peers of a package has no place for the copies.
+    let injected_projects = target_lockfile_kind
+        .is_none_or(aube_lockfile::LockfileKind::records_peer_contexts)
+        .then(|| aube_resolver::InjectedProjects {
+            all: aube_settings::resolved::inject_workspace_packages(settings_ctx),
+            dedupe: aube_settings::resolved::dedupe_injected_deps(settings_ctx),
+        });
     let mut resolver = resolver
         .with_auto_install_peers(auto_install_peers)
         .with_optional_importer_peers(
@@ -1511,6 +1518,7 @@ pub(crate) fn configure_resolver(
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)
         .with_recorded_settings(recorded_settings(settings_ctx))
+        .with_injected_projects(injected_projects)
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
         .with_lockfile_per_project(resolve_lockfile_per_project(settings_ctx))
         .with_registry_supports_time_field(registry_supports_time_field)

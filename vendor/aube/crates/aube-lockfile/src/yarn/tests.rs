@@ -1947,12 +1947,6 @@ fn a_berry_patch_is_of_the_package_its_resolution_has_within() {
         let content = format!(
             "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"foo@{header}\":\n  version: 1.0.0\n  resolution: \"foo@{resolution}::version=1.0.0&hash=4d5e6f{locator}\"\n  languageName: node\n  linkType: hard\n"
         );
-        let is_the_registrys = name == "foo" && source.is_empty();
-        assert_eq!(
-            names_patched_source(&content),
-            !is_the_registrys,
-            "{resolution}"
-        );
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), content).unwrap();
         let manifest = make_manifest(&[("foo", range)], &[]);

@@ -408,8 +408,11 @@ impl Alignment {
         if converts {
             refuse_unconvertible(root, target, &graph)?;
             // The registries that are left are the ones of a scope, which `target` reads.
-            let plain = graph.with_registries(|_| None);
-            alignment.source = Some(plain.unwrap_or(graph));
+            let mut graph = graph.with_registries(|_| None).unwrap_or(graph);
+            if !matches!(target, "pnpm" | "nub") {
+                graph.link_project_copies();
+            }
+            alignment.source = Some(graph);
         }
         Ok(alignment)
     }

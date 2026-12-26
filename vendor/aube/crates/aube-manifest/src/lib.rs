@@ -1046,14 +1046,9 @@ impl PackageJson {
     }
 
     /// Return the set of dependency names marked
-    /// `dependenciesMeta.<name>.injected = true`. When present, pnpm
-    /// installs a hard copy of the resolved package (typically a
-    /// workspace sibling) instead of a symlink, so the consumer sees
-    /// the packed form — peer deps resolve against the consumer's
-    /// tree rather than the source package's devDependencies. Aube's
-    /// injection step reads this set after linking and rewrites each
-    /// top-level symlink to point at a freshly materialized copy
-    /// under `.aube/<name>@<version>+inject_<hash>/node_modules/<name>`.
+    /// `dependenciesMeta.<name>.injected = true`. pnpm gives the project a
+    /// copy of such a workspace project instead of a link, so that its peers
+    /// resolve against the consumer's tree rather than its own.
     pub fn dependencies_meta_injected(&self) -> BTreeSet<String> {
         let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();

@@ -583,16 +583,18 @@ pub(crate) fn project_published_from(dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The directories that projects link to and that have no `package.json`: as a
-/// rule another project's output, before its build. Only that build says for sure
-/// which bins they have.
+/// The directories that projects link to, or have a copy of, and that have no
+/// `package.json`: as a rule another project's output, before its build. Only that
+/// build says for sure which bins they have.
 pub(crate) fn unbuilt_links(
     root_dir: &Path,
     graph: &aube_lockfile::LockfileGraph,
 ) -> BTreeSet<PathBuf> {
     let links = graph.importers.values().flatten().filter_map(|dep| {
         match graph.packages.get(&dep.dep_path)?.local_source.as_ref()? {
-            aube_lockfile::LocalSource::Link(dir) => Some(dir),
+            aube_lockfile::LocalSource::Link(dir) | aube_lockfile::LocalSource::Directory(dir) => {
+                Some(dir)
+            }
             _ => None,
         }
     });
