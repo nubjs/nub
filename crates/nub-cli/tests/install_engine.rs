@@ -1929,10 +1929,11 @@ fn a_jailed_build_gets_the_variables_that_programs_need() {
 }
 
 /// Nub keeps the Node that a project pins in the user's cache, which a script in the build
-/// jail can't find from its temporary home.
+/// jail can't find from its temporary home. node-gyp's cache is empty there too, and it
+/// has no network to fill it.
 #[cfg(unix)]
 #[test]
-fn a_jailed_build_runs_the_node_that_the_project_pins() {
+fn a_jailed_build_runs_the_node_that_the_project_pins_and_has_its_headers() {
     let dir = pm_tmpdir("jail-pinned-node");
     let write = |path: &str, text: &str| {
         let path = dir.join(path);
@@ -1951,19 +1952,37 @@ fn a_jailed_build_runs_the_node_that_the_project_pins() {
     write(".npmrc", "registry=http://127.0.0.1:1/\nfetch-retries=0\n");
     write(
         "dep/package.json",
-        r#"{"name":"dep","version":"1.0.0","scripts":{"postinstall":"node build.js"}}"#,
+        r#"{"name":"dep","version":"1.0.0","scripts":{"install":"node build.js","postinstall":"node node-gyp.js rebuild"}}"#,
     );
-    let bin = scratch::home().join(".cache/nub/node/24.0.0/bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    let node = scratch::home().join(".cache/nub/node/24.0.0");
+    std::fs::create_dir_all(node.join("bin")).unwrap();
+    std::fs::create_dir_all(node.join("include/node")).unwrap();
+    std::fs::write(
+        node.join("include/node/node_version.h"),
+        "#define NODE_MAJOR_VERSION 24\n#define NODE_MINOR_VERSION 0\n#define NODE_PATCH_VERSION 0\n",
+    )
+    .unwrap();
+    let gyp_cache = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
     nub_core::test_support::write_executable(
-        &bin.join("node"),
-        "#!/bin/sh\n[ \"$1\" = --version ] && echo v24.0.0 || echo \"$@\" > ran\n",
+        &node.join("bin/node"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo v24.0.0 && exit\necho \"$@\" >> ran\n\
+             cp -RL \"$HOME/{gyp_cache}/node-gyp/24.0.0\" headers 2>/dev/null\nexit 0\n"
+        ),
     );
 
     let (_, stderr, code) = run_install(&dir, &["install"]);
     assert_eq!(code, 0, "{stderr}");
-    let ran = std::fs::read_to_string(dir.join("node_modules/dep/ran")).unwrap_or_default();
+    let dep = dir.join("node_modules/dep");
+    let ran = std::fs::read_to_string(dep.join("ran")).unwrap_or_default();
     assert!(ran.contains("build.js"), "{ran:?}: {stderr}");
+    for file in ["installVersion", "include/node/node_version.h"] {
+        assert!(dep.join("headers").join(file).is_file(), "{file}: {stderr}");
+    }
 }
 
 /// A cold CI install must link only the optional platform variants it actually
