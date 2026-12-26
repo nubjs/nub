@@ -45,7 +45,9 @@ mod unfetched;
 mod unreviewed_builds;
 mod workspace;
 
-pub(crate) use resolve::{lacks_what_projects_ask, read_replaced_members, warn_replaced_members};
+pub(crate) use resolve::{
+    lacks_what_projects_ask, read_replaced_members, warn_replaced_members, with_later_npm_fields,
+};
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
 pub use crate::patches::refuse_yarn_patches;
@@ -2029,7 +2031,7 @@ async fn run_inner(
                 advisory_vetting_owed,
             );
             let mut missing = std::collections::BTreeSet::new();
-            if !kind.records_package_metadata() {
+            if !graph.records_package_metadata(kind) {
                 missing = resolve::fill_package_metadata_before_fetch(
                     &mut graph,
                     &make_client(&cwd).with_network_mode(opts.network_mode),
@@ -2492,6 +2494,8 @@ async fn run_inner(
                 .map(aube_lockfile::LockedPackage::registry_name);
             client.prewarm_connection(declared.chain(locked));
             let tarball_client = client.clone();
+            let completed = with_later_npm_fields(resolve_start.graph, &client, &cwd).await?;
+            let locked = completed.as_ref().or(resolve_start.graph);
 
             // Set up streaming resolver with disk-backed packument cache.
             // Resolver options are applied via `configure_resolver` so the
@@ -3111,10 +3115,10 @@ async fn run_inner(
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
             let resolve_result = if has_workspace {
                 resolver
-                    .resolve_workspace(&manifests, resolve_start.graph, &members)
+                    .resolve_workspace(&manifests, locked, &members)
                     .await
             } else {
-                resolver.resolve(&manifest, resolve_start.graph).await
+                resolver.resolve(&manifest, locked).await
             }
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies");
@@ -3132,7 +3136,7 @@ async fn run_inner(
                 write_kind,
                 &manifests,
                 &graph,
-                resolve_start.graph,
+                locked,
                 &opts.picks,
             );
             // Snapshot per-direct-dep packument facts before dropping the
@@ -3173,7 +3177,7 @@ async fn run_inner(
             // didn't change, which churns the lockfile diff against
             // formats (npm, bun) that preserve them.
             if let Some((prior, _)) = lockfile_pre_parse.as_ref() {
-                graph.overlay_metadata_from(prior);
+                graph.overlay_metadata_from(completed.as_ref().unwrap_or(prior));
             }
             graph.record_project_fields(&manifests, write_kind);
             // A pnpm lockfile's patchedDependencies block describes the

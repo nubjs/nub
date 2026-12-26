@@ -323,6 +323,8 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     super::control::check_cancelled()?;
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(network_mode));
+    let completed = with_later_npm_fields(start.graph, &client, cwd).await?;
+    let locked = completed.as_ref().or(start.graph);
     let pnpmfile_paths = pnpmfiles.ordered();
     // `preResolution` already ran in `install::run_inner`, ahead of the
     // `--lockfile-only` short-circuit that reaches this function — and
@@ -363,21 +365,14 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     .with_peers_unlocked(peers_unlocked)
     .with_picks(picks.clone());
     let mut graph = if has_workspace {
-        resolver
-            .resolve_workspace(manifests, start.graph, members)
-            .await
+        resolver.resolve_workspace(manifests, locked, members).await
     } else {
-        resolver.resolve(manifest, start.graph).await
+        resolver.resolve(manifest, locked).await
     }
     .map_err(miette::Report::new)
     .wrap_err("failed to resolve dependencies")?;
     crate::commands::member_links::assert_members_linked(
-        cwd,
-        write_kind,
-        manifests,
-        &graph,
-        start.graph,
-        picks,
+        cwd, write_kind, manifests, &graph, locked, picks,
     );
     drop(resolver);
     // Drain the readPackage stderr forwarders so every `ctx.log`
@@ -391,7 +386,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     // Same metadata carry-over as the main install branch: a rewrite must not
     // drop what the prior lockfile recorded and a packument does not repeat.
     if let Some((prior, _)) = lockfile_pre_parse {
-        graph.overlay_metadata_from(prior);
+        graph.overlay_metadata_from(completed.as_ref().unwrap_or(prior));
     }
     locked_gate.pass(Some(&graph)).await?;
     // Same patch-config recording as the main install branch — keeps
@@ -2172,14 +2167,16 @@ impl MissingOptionals<'_> {
     }
 }
 
-/// Set the manifest fields a yarn v1 lockfile doesn't record: `os`/`cpu`/`libc`
-/// and the peer dependencies.
+/// Set the manifest fields that a yarn v1 lockfile and npm's of version 1 don't record:
+/// `os`/`cpu`/`libc`, `engines`, and the peer dependencies.
 ///
 /// Yarn v1 reads all of these from each package's own manifest at install
-/// time. Without the platform fields `filter_graph` installs every variant
-/// of a native package (`@rolldown/binding-*`, `@esbuild/*`); without the
-/// peers the isolated layout links none of them, and `react-dom` can't find
-/// `react`.
+/// time, and npm fetches them. Without the platform fields `filter_graph` installs
+/// every variant of a native package (`@rolldown/binding-*`, `@esbuild/*`), and
+/// `fsevents` on Linux; without the peers the isolated layout links none of them,
+/// and `react-dom` can't find `react`.
+///
+/// npm's doesn't say either which dependencies of an optional package are optional.
 fn set_package_metadata(
     pkg: &mut aube_lockfile::LockedPackage,
     manifest: &aube_resolver::LocalManifest,
@@ -2187,6 +2184,11 @@ fn set_package_metadata(
     pkg.os = manifest.os.clone();
     pkg.cpu = manifest.cpu.clone();
     pkg.libc = manifest.libc.clone();
+    pkg.engines = manifest.engines.clone();
+    let optional = |name: &String| manifest.optional_dependencies.contains_key(name);
+    let edges = pkg.dependencies.iter().filter(|(name, _)| optional(name));
+    pkg.optional_dependencies
+        .extend(edges.map(|(name, edge)| (name.clone(), edge.clone())));
     pkg.peer_dependencies = manifest.peer_dependencies.clone();
     let peers = manifest.peer_dependencies_meta.iter();
     pkg.peer_dependencies_meta = peers
@@ -2276,6 +2278,61 @@ fn lacks_libc(meta: &aube_registry::VersionMetadata) -> bool {
     meta.libc.is_unset() && meta.os.as_slice().iter().any(|os| os == "linux")
 }
 
+/// `locked` with what npm's later lockfiles say of each package, if it was read from one of
+/// version 1. A resolve takes a locked package as it is, and what it writes is version 3,
+/// which claims to say where a package runs and which peers it needs.
+///
+/// Like npm, it asks the registry about all of them, so the new lockfile doesn't depend on
+/// the store. That is for what the registry can't tell, such as offline.
+pub(crate) async fn with_later_npm_fields(
+    locked: Option<&LockfileGraph>,
+    client: &aube_registry::client::RegistryClient,
+    project_dir: &Path,
+) -> miette::Result<Option<LockfileGraph>> {
+    let Some(locked) = locked.filter(|it| it.npm_header.lockfile_version == Some(1)) else {
+        return Ok(None);
+    };
+    let set = |pkg: &mut aube_lockfile::LockedPackage, manifest: &aube_resolver::LocalManifest| {
+        let bin_name = pkg.registry_name().to_string();
+        aube_resolver::set_manifest_fields(pkg, manifest, &bin_name);
+        set_package_metadata(pkg, manifest);
+        set_declared_ranges(pkg, manifest);
+    };
+    let mut graph = locked.clone();
+    let store = crate::commands::open_store_for_maintenance(project_dir)?;
+    let mut unread = fill_from_manifests_on_disk(&mut graph, &store, project_dir, set);
+    let registry = graph.packages.iter();
+    let registry = registry.filter(|(_, pkg)| pkg.local_source.is_none());
+    let registry: Vec<String> = registry.map(|(key, _)| key.clone()).collect();
+    let cache = crate::commands::packument_cache_dir_for_cwd(project_dir);
+    for_each_locked_version(
+        &mut graph,
+        registry,
+        client,
+        &cache,
+        |_| false,
+        |pkg, meta| {
+            if describes_locked_artifact(meta, pkg) {
+                set(pkg, meta);
+                unread.remove(&pkg.dep_path);
+            }
+        },
+    )
+    .await;
+    if !unread.is_empty() {
+        let unread: Vec<&str> = unread.iter().map(String::as_str).collect();
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+            "could not read the manifests of {} packages, so the new lockfile doesn't say where \
+             they run or which peers they need: {}",
+            unread.len(),
+            first_few(&unread),
+        );
+    }
+    graph.npm_header.lockfile_version = Some(3);
+    Ok(Some(graph))
+}
+
 /// Run `f` on each package of `keys` with the (cached) packument's entry for
 /// the version it is locked to, if there is one. The packument is npm's abbreviated one, and
 /// the entries that `wants_all` picks also have what that leaves out.
@@ -2349,18 +2406,24 @@ pub(super) async fn fill_package_metadata_before_fetch(
         lacks_libc(meta) && aube_resolver::is_supported(&meta.os, &meta.cpu, &[], supported)
     };
     let missing = fill_package_metadata_from_disk(graph, store, project_dir);
-    let optional = optional_targets(graph);
-    let optional: Vec<String> = missing.intersection(&optional).cloned().collect();
-    fill_from_registry_manifests(
-        graph,
-        optional,
-        client,
-        packument_cache_dir,
-        wants_all,
-        set_package_metadata,
-    )
-    .await;
-    missing
+    let mut asked = std::collections::BTreeSet::new();
+    // What a package says about its own dependencies can make more of them optional.
+    loop {
+        let mut optional = optional_targets(graph);
+        optional.retain(|key| missing.contains(key) && asked.insert(key.clone()));
+        if optional.is_empty() {
+            return missing;
+        }
+        fill_from_registry_manifests(
+            graph,
+            optional,
+            client,
+            packument_cache_dir,
+            wants_all,
+            set_package_metadata,
+        )
+        .await;
+    }
 }
 
 /// Resolves the dependencies that a lockfile of `kind` has no entry for, first against
@@ -2553,7 +2616,7 @@ pub async fn backfill_imported_graph(
     resolver_for(project_dir, target)?.record_sections(graph, target, &projects);
     record_overrides(graph, target, project_dir, project_dir)?;
     crate::patches::complete_recorded_patches(project_dir, graph, target);
-    if !kind.records_package_metadata() {
+    if !graph.records_package_metadata(kind) {
         let store = crate::commands::open_store_for_maintenance(project_dir)?;
         let missing = fill_package_metadata_from_disk(graph, &store, project_dir);
         let set = set_package_metadata;
@@ -2871,8 +2934,8 @@ fn optional_targets(graph: &LockfileGraph) -> std::collections::BTreeSet<String>
     targets
 }
 
-/// Drop the optional edges of a yarn v1 graph to packages an offline install
-/// can't get, with one warning, as npm and yarn skip an optional dependency
+/// Drop the optional edges of a graph without package metadata to packages an offline
+/// install can't get, with one warning, as npm and yarn skip an optional dependency
 /// they cannot get. A required path to one still fails. Returns whether any
 /// edge was dropped.
 pub(super) fn drop_unavailable_optionals(

@@ -70,6 +70,7 @@ pub use primer::{
     prune_cache as prune_primer_cache,
 };
 pub use recorded_extensions::RecordedExtensions;
+pub use resolve::set_manifest_fields;
 pub use semver_util::{
     AgeGateCause, PickResult, is_newer, peer_version_range, pick_direct_version,
     pick_version_for_add,

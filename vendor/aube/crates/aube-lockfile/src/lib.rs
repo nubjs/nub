@@ -2491,6 +2491,24 @@ impl LockfileGraph {
         self.filter_deps(|_| true)
     }
 
+    /// Whether the lockfile of `kind` that the graph was read from records each package's own
+    /// manifest fields: its `peerDependencies`, its `os`/`cpu`, and its `engines`. Without
+    /// them they have to come from the packages themselves. Exhaustive, so a new kind has to
+    /// answer.
+    pub fn records_package_metadata(&self, kind: LockfileKind) -> bool {
+        match kind {
+            LockfileKind::Yarn => false,
+            // Version 1 is from npm 5 and 6.
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+                self.npm_header.lockfile_version != Some(1)
+            }
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => true,
+        }
+    }
+
     /// The keys of the packages in [`Self::reached`].
     pub fn reached_keys(&self) -> std::collections::HashSet<String> {
         self.reached_by_rows(&self.importers)

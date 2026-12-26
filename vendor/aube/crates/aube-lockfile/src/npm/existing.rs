@@ -29,6 +29,10 @@ impl Existing {
             .ok()
             .and_then(|content| crate::parse_json(path, &content).ok())
             .unwrap_or_default();
+        if existing.version.unwrap_or(1) < 2 && !existing.dependencies.is_empty() {
+            existing.version = Some(1);
+            existing.packages = super::read::version_1_places(&existing.dependencies);
+        }
         super::read::normalize_install_path_prefixes(&mut existing.packages, |entry| {
             if !is_set(entry, "link") {
                 return None;
@@ -119,8 +123,9 @@ impl Existing {
         entry: &Entry,
         copies: &BTreeMap<String, Vec<&Entry>>,
     ) -> Option<Entry> {
-        // Version 4 has fields that go with others the writer doesn't know.
-        if self.version.is_some_and(|version| version > 3) {
+        // Version 4 has fields that go with others the writer doesn't know, and version 1
+        // lacks most of them.
+        if !matches!(self.version, Some(2 | 3)) {
             return None;
         }
         let recorded = self.packages.get(at)?;

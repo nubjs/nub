@@ -3,6 +3,7 @@ use crate::{
     UnlinkedMember,
 };
 use serde::Deserialize;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -1387,6 +1388,31 @@ fn lift_legacy_tree(
         out.entry(location.clone()).or_insert(entry);
         lift_legacy_tree(&dep.dependencies, &location, children_in_folder, out);
     }
+}
+
+/// Where the tree of a version 1 lockfile has each package and link, as the entries of a later
+/// one. They have what tells a copy, and nothing else.
+pub(super) fn version_1_places(
+    dependencies: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<String, super::existing::Entry> {
+    let mut packages = BTreeMap::new();
+    let tree = serde_json::Value::Object(dependencies.clone());
+    if let Ok(tree) = serde_json::from_value(tree) {
+        lift_legacy_tree(&tree, "", false, &mut packages);
+    }
+    let places = packages.into_iter().map(|(at, package)| {
+        let entry = if package.link {
+            json!({ "resolved": package.resolved, "link": true })
+        } else {
+            // The graph has a package without a version under this one too.
+            let version = package.version.as_deref().unwrap_or("0.0.0");
+            json!({ "version": version, "inBundle": package.in_bundle })
+        };
+        (at, entry)
+    });
+    places
+        .filter_map(|(at, entry)| Some((at, entry.as_object()?.clone())))
+        .collect()
 }
 
 /// What npm 5 and 6 write as the `version` of an entry that isn't the registry's

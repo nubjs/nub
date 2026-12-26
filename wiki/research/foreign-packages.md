@@ -31,6 +31,21 @@ pnpm marks in the `snapshots` of its lockfile what only optional dependencies ne
 
 npm, Yarn and Bun lockfiles reach pnpm's format through [[vendor/aube/crates/aube/src/commands/install/resolve.rs#backfill_imported_graph]]. It ends with the passes that a resolve ends with, so a converted lockfile has the same `snapshots` as one that pnpm writes for the project.
 
+## A lockfile that doesn't say where a package runs
+
+Yarn 1's lockfile and version 1 of npm's have no `os`, `cpu`, `libc` or `engines` for a package, and no peers. npm 5 and 6 wrote version 1.
+
+npm 10.9, 11.21 and 12.2 ask the registry for the metadata of every package then, and warn that the lockfile is old. They leave out an optional package for AIX and one whose `engines.node` rules this Node out, measured on Linux. Yarn 1 goes by the `package.json` in each package's archive.
+
+Nub reads the packages in its store, and asks the registry for an optional one that isn't there. So it doesn't download the variants for other systems. The lockfile stays as it is, and the next command that changes a dependency writes npm's version 3 with all that was missing.
+
+Version 1 has one more gap. `requires` lists a package's optional dependencies among the others, and an entry only says that the package it holds is optional. So below a package that isn't optional, an optional entry is an optional dependency. Below an optional one the lockfile leaves it open, and only the package's own `package.json` says it: `esbuild` lists a binary for each system there.
+
+Offline an install has the same result with the packages in the store. It leaves out an optional package that isn't there and names it in a warning.
+
+- [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockfileGraph#records_package_metadata]] tells which lockfiles lack the fields.
+- [[vendor/aube/crates/aube/src/commands/install/resolve.rs#set_package_metadata]] takes them over from a package's manifest.
+
 ## What npm's short metadata leaves out
 
 npm's registry has a package's metadata in a full and in a short form. The short one is for installs. It has the `os` and `cpu` of each version, but no `libc`, and no `license` either.
@@ -63,7 +78,8 @@ In a Bun or Yarn project Nub leaves out what the project's package manager does.
 
 Revision history.
 
-- 2026-12-23 — Added the mark on optional packages in pnpm's lockfile, measured on pnpm 10.34 and 12.30.
-- 2026-12-23 — Initial publication.
 - 2026-12-25 — Added what Nub does without when a registry is too busy.
 - 2026-12-25 — Added what npm's short metadata leaves out, and what Nub asks for instead.
+- 2026-12-25 — Added lockfiles that don't say where a package runs, measured on npm 10.9, 11.21 and 12.2.
+- 2026-12-23 — Added the mark on optional packages in pnpm's lockfile, measured on pnpm 10.34 and 12.30.
+- 2026-12-23 — Initial publication.
