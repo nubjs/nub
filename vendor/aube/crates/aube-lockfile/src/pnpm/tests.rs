@@ -6275,67 +6275,71 @@ snapshots:
     assert_eq!(env.alias_of, None);
 }
 
+/// A hash beside a commit is kept where it is of an archive: for the first digits of a commit
+/// from `bun.lock`, and for a directory. npm's is of what npm packed itself. It isn't
+/// written, and not read from a lockfile that an earlier release wrote.
 #[test]
-fn git_resolution_integrity_roundtrips() {
+fn a_git_resolution_keeps_only_the_hash_of_an_archive() {
     let sha = "abcdef0123456789abcdef0123456789abcdef01";
-    let integrity = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
-    let local = LocalSource::Git(GitSource {
-        url: "https://github.com/owner/repo.git".to_string(),
-        committish: Some(sha.to_string()),
-        resolved: sha.to_string(),
-        integrity: Some(integrity.to_string()),
-        subpath: None,
-    });
-    let dep_path = local.dep_path("gitdep");
-    let mut packages = BTreeMap::new();
-    packages.insert(
-        dep_path.clone(),
-        LockedPackage {
+    let hash = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    for (commit, subpath, kept) in [
+        (sha, None, false),
+        (&sha[..7], None, true),
+        (sha, Some("packages/sub"), true),
+    ] {
+        let case = format!("{commit} {subpath:?}");
+        let local = LocalSource::Git(GitSource {
+            url: "https://github.com/owner/repo.git".to_string(),
+            committish: Some(commit.to_string()),
+            resolved: commit.to_string(),
+            integrity: None,
+            subpath: subpath.map(str::to_string),
+        });
+        let dep_path = local.dep_path("gitdep");
+        let package = LockedPackage {
             name: "gitdep".to_string(),
             version: "1.0.0".to_string(),
-            integrity: Some(integrity.to_string()),
+            integrity: Some(hash.to_string()),
             dep_path: dep_path.clone(),
             local_source: Some(local),
             ..Default::default()
-        },
-    );
-    let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        vec![DirectDep {
+        };
+        let specifier = "github:owner/repo".to_string();
+        let direct = DirectDep {
             name: "gitdep".to_string(),
             dep_path: dep_path.clone(),
             dep_type: DepType::Production,
-            specifier: Some("github:owner/repo".to_string()),
-        }],
-    );
-    let graph = LockfileGraph {
-        importers,
-        packages,
-        ..LockfileGraph::default()
-    };
-    let manifest = PackageJson {
-        name: Some("root".to_string()),
-        version: Some("0.0.0".to_string()),
-        dependencies: [("gitdep".to_string(), "github:owner/repo".to_string())]
-            .into_iter()
-            .collect(),
-        ..PackageJson::default()
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let lockfile_path = dir.path().join("pnpm-lock.yaml");
-    write(&lockfile_path, &graph, &manifest).unwrap();
-    let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
-    assert!(yaml.contains("type: git"));
-    assert!(yaml.contains(&format!("integrity: {integrity}")));
+            specifier: Some(specifier.clone()),
+        };
+        let graph = LockfileGraph {
+            importers: [(".".to_string(), vec![direct])].into(),
+            packages: [(dep_path.clone(), package)].into(),
+            ..LockfileGraph::default()
+        };
+        let manifest = PackageJson {
+            dependencies: [("gitdep".to_string(), specifier)].into(),
+            ..PackageJson::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pnpm-lock.yaml");
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("type: git"), "{case}:\n{written}");
+        assert_eq!(written.contains(hash), kept, "{case}:\n{written}");
 
-    let reparsed = parse(&lockfile_path).unwrap();
-    let pkg = reparsed.packages.get(&dep_path).unwrap();
-    assert_eq!(pkg.integrity.as_deref(), Some(integrity));
-    let Some(LocalSource::Git(git)) = pkg.local_source.as_ref() else {
-        panic!("expected git local source");
-    };
-    assert_eq!(git.integrity.as_deref(), Some(integrity));
+        if !kept {
+            let earlier = written.replace("type: git", &format!("type: git, integrity: {hash}"));
+            std::fs::write(&path, earlier).unwrap();
+        }
+        let read = parse(&path).unwrap();
+        let package = &read.packages[&dep_path];
+        let Some(LocalSource::Git(git)) = &package.local_source else {
+            panic!("{case}: {:?}", package.local_source);
+        };
+        let expected = kept.then_some(hash);
+        assert_eq!(package.integrity.as_deref(), expected, "{case}");
+        assert_eq!(git.integrity.as_deref(), expected, "{case}");
+    }
 }
 
 /// pnpm 10.34.10 on a private GitHub repository: `gitHosted` marks only a
@@ -6463,7 +6467,8 @@ snapshots:
         !yaml.contains("repo: ssh://git@github.com/acme/demo.git"),
         "{yaml}"
     );
-    assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
+    // The hash was beside the first digits, and it's the whole commit that is written.
+    assert!(!yaml.contains("integrity"), "{yaml}");
 }
 
 /// A fork has the commits of the repository it came from. Each member of a workspace keeps

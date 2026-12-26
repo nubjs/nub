@@ -8062,7 +8062,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     let exts: &[&str] = &[""];
 
     let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+    for dir in nub_core::path_dirs(&path_var) {
         for ext in exts {
             let candidate = dir.join(format!("{name}{ext}"));
             if candidate.is_file() {
@@ -8620,34 +8620,17 @@ const HOMEBREW_UPDATE_ARGS: &[&str] = &["update"];
 const HOMEBREW_UPGRADE_ARGS: &[&str] = &["upgrade", "nub"];
 const HOMEBREW_UPGRADE_DISPLAY: &str = "brew update && brew upgrade nub";
 
-/// Build the OS-correct `Command` that runs the npm-channel self-upgrade.
+/// The npm run that upgrades nub where npm installed it.
 ///
-/// npm is not a native executable: on Windows it is the `npm.cmd` batch shim,
-/// which the OS can only launch through `cmd.exe`, and on POSIX it is the `npm`
-/// shell wrapper. We invoke npm via the platform shell rather than as a bare
-/// program so PATH-resolution of that wrapper works the same way a user's own
-/// `npm install -g …` would.
-///
-/// The Windows arm (`cmd /C npm install -g …`) is what fixes the npm-channel
-/// upgrade on a plain Windows box: the prior `sh -c …` form needs an `sh` that
-/// Windows does not ship (Git-Bash/MSYS is not guaranteed), so the only upgrade
-/// path npm-installed Windows users have was failing with "program not found"
-/// (CI's Windows runners carry Git-Bash, which masked it). Args are passed as
-/// discrete tokens, not a single joined string, so there is no shell-quoting to
-/// get wrong — the `@nubjs/nub@<target>` spec is one argv element either way.
+/// On Windows npm is `npm.cmd`, which `Command` starts only by its path. `cmd /C npm` is
+/// no way around the lookup: it takes an `npm.cmd` in the current folder before the one
+/// on `PATH`, and reads a `^` or a `>` in a version range itself.
 fn npm_upgrade_command_invocation(target: &str) -> std::process::Command {
-    let spec = format!("{NPM_PACKAGE}@{target}");
-    if cfg!(windows) {
-        // `cmd /C npm …` so the `npm.cmd` batch shim resolves + runs. `/C`
-        // carries the command and its args as separate tokens.
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "npm", "install", "-g"]).arg(spec);
-        cmd
-    } else {
-        let mut cmd = std::process::Command::new("npm");
-        cmd.args(["install", "-g"]).arg(spec);
-        cmd
-    }
+    let npm = nub_core::find_on_path(&["npm"]).unwrap_or_else(|| "npm".into());
+    let mut cmd = std::process::Command::new(npm);
+    cmd.args(["install", "-g"])
+        .arg(format!("{NPM_PACKAGE}@{target}"));
+    cmd
 }
 
 /// Release-archive extension for a platform token: the win32 targets publish
@@ -8832,7 +8815,9 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
         UpgradeChannel::Npm => {
             let cmd = npm_upgrade_command(target);
             println!("running `{cmd}`");
-            let status = npm_upgrade_command_invocation(target).status()?;
+            let status = npm_upgrade_command_invocation(target)
+                .status()
+                .context("nub upgrade: could not start npm")?;
             let code = nub_core::node::spawn::exit_code_from_status(&status);
             // npm wrote a NEW inode; existing shim hardlinks still carry the
             // old bytes until `nub pm shim` re-links them.
@@ -13595,33 +13580,13 @@ mod tests {
         );
     }
 
-    // The npm-channel runner must launch npm in an OS-correct way: on Windows
-    // `npm` is the `npm.cmd` batch shim, only launchable through `cmd.exe`, so a
-    // bare `sh -c …` (no `sh` on a plain Windows box) breaks the only upgrade
-    // path npm-installed Windows users have. Assert the program + argv shape for
-    // the current host (the inactive branch is cfg-pruned, so this exercises
-    // whichever arm this build compiles). The package spec arrives as ONE argv
-    // token regardless of OS, so there is no shell-quoting to get wrong.
+    // `tests/upgrade_windows.rs` starts one: this pins the arguments on every system.
     #[test]
-    fn npm_upgrade_invocation_is_os_correct() {
-        let cmd = npm_upgrade_command_invocation("latest");
-        let prog = cmd.get_program().to_string_lossy().into_owned();
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        if cfg!(windows) {
-            assert_eq!(prog, "cmd");
-            assert_eq!(
-                args,
-                vec!["/C", "npm", "install", "-g", "@nubjs/nub@latest"]
-            );
-        } else {
-            assert_eq!(prog, "npm");
-            assert_eq!(args, vec!["install", "-g", "@nubjs/nub@latest"]);
-        }
-        // No `sh` on any host — that was the Windows-breaking form.
-        assert_ne!(prog, "sh");
+    fn npm_upgrade_starts_npm_with_the_package_as_one_argument() {
+        let cmd = npm_upgrade_command_invocation("^1.0.0 || >=2");
+        assert_eq!(Path::new(cmd.get_program()).file_stem().unwrap(), "npm");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["install", "-g", "@nubjs/nub@^1.0.0 || >=2"]);
     }
 
     // The channel router decides delegate-vs-self-swap. node_modules ⇒ npm even
@@ -14090,24 +14055,6 @@ mod tests {
             !install.join("runtime").exists(),
             "single-binary upgrade must remove a stale pre-single-binary runtime/ sidecar"
         );
-
-        // (c) The npm-channel install invocation is OS-correct for the resolved
-        //     version — the same regression the broken release exposed, now pinned
-        //     against a version that came from the (fake) channel rather than a
-        //     hard-coded literal.
-        let cmd = npm_upgrade_command_invocation(&resolved);
-        let prog = cmd.get_program().to_string_lossy().into_owned();
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        if cfg!(windows) {
-            assert_eq!(prog, "cmd");
-            assert_eq!(args, vec!["/C", "npm", "install", "-g", "@nubjs/nub@9.9.9"]);
-        } else {
-            assert_eq!(prog, "npm");
-            assert_eq!(args, vec!["install", "-g", "@nubjs/nub@9.9.9"]);
-        }
 
         // Wrong-checksum verdict: the tampered sidecar must have been rejected, and
         // the bad install left untouched (still the old bytes).

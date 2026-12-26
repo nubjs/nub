@@ -359,7 +359,7 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
 }
 
 /// What a package depends on, and whether each is optional.
-fn edges(pkg: &LockedPackage) -> impl Iterator<Item = (&String, &String, bool)> {
+pub(crate) fn edges(pkg: &LockedPackage) -> impl Iterator<Item = (&String, &String, bool)> {
     let required = pkg
         .dependencies
         .iter()

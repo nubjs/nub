@@ -4,7 +4,7 @@
 //! arguments, the current project's `package.json` supplies `bugs` or
 //! `repository`. With package names, metadata is fetched from the registry.
 
-use crate::commands::{fetch_version, make_client, split_name_spec};
+use crate::commands::{browser, fetch_version, make_client, split_name_spec};
 use miette::miette;
 use serde_json::Value;
 
@@ -152,7 +152,7 @@ fn is_complete_issues_url(url: &str) -> bool {
 
 fn clean_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    if is_safe_browser_url(raw) {
+    if browser::is_web_url(raw) {
         Some(raw.to_string())
     } else {
         None
@@ -197,45 +197,9 @@ fn open_url(url: &str) {
     if std::env::var_os("AUBE_NO_OPEN").is_some() {
         return;
     }
-    if !is_safe_browser_url(url) {
-        tracing::debug!("refusing to open unsafe URL: {url:?}");
-        return;
-    }
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).status()
-    } else if cfg!(target_os = "windows") {
-        let escaped = url.replace('%', "%%");
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &escaped])
-            .status()
-    } else {
-        std::process::Command::new("xdg-open").arg(url).status()
-    };
-    if let Err(e) = result {
+    if let Err(e) = browser::open(url) {
         tracing::debug!("failed to open {url}: {e}");
     }
-}
-
-fn is_safe_browser_url(url: &str) -> bool {
-    let rest = match url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    {
-        Some(r) => r,
-        None => return false,
-    };
-    if rest.is_empty() || rest.len() > 2048 {
-        return false;
-    }
-    rest.chars().all(|c| {
-        matches!(c,
-            'a'..='z' | 'A'..='Z' | '0'..='9'
-            | '-' | '_' | '.' | '~'
-            | ':' | '/' | '?' | '#' | '[' | ']' | '@'
-            | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ','
-            | ';' | '=' | '%'
-        )
-    })
 }
 
 #[cfg(test)]
