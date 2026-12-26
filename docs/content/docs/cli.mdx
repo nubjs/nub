@@ -516,7 +516,7 @@ nub rebuild [options] [package]...  # alias: rb
 | Option | Description |
 | --- | --- |
 | `[package]...` | Packages to rebuild. Defaults to every approved one. |
-| `--pending` | Build only what hasn't been built yet, as after `--ignore-scripts`. |
+| `--pending` | Build only what hasn't been built yet, and run your project's own scripts that `--ignore-scripts` left out. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
 | `--minimum-release-age <duration>` | Only pick versions published at least this long ago, such as `3d`. |
 | `--minimum-release-age-exclude <pkg>` | Exempt a package from the release age check. Repeatable. |
