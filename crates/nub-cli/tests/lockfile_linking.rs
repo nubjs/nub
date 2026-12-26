@@ -8143,7 +8143,7 @@ fn a_plain_install_corrects_a_required_peer_below_its_package() {
         // The home that wrote it knows every release. This one has the packages alone.
         let project = Project {
             dir: project.dir.clone(),
-            home: registry.root.join(format!("home of {corrects:?}")),
+            home: registry.root.join(format!("home of {}", corrects[0])),
         };
         project.write(file, &older);
         for leaves in [
