@@ -18,6 +18,7 @@
 //! the OSV failure mode (fail-open with a warning) from interacting
 //! with packument fetch retries.
 
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -231,30 +232,29 @@ pub async fn fetch_malicious_advisories_versioned(
 /// Ask for the batches of `queries` side by side: a large project has half a dozen, and an answer
 /// can take a second. The hits keep the order of `queries`, and a batch without an answer fails
 /// the whole probe.
+///
+/// The requests run in the caller's task. An install that fails elsewhere takes the runtime with
+/// it, and that would cancel tasks of their own under a caller that still waits for them.
 async fn fetch_batches<Q, F>(
     queries: &[Q],
     fetch: impl Fn(Vec<Q>) -> F,
 ) -> Result<Vec<MaliciousAdvisory>, SupplyChainError>
 where
     Q: Clone,
-    F: Future<Output = Result<Vec<MaliciousAdvisory>, SupplyChainError>> + Send + 'static,
+    F: Future<Output = Result<Vec<MaliciousAdvisory>, SupplyChainError>>,
 {
-    let mut batches = queries.chunks(OSV_BATCH_LIMIT).enumerate();
-    let mut requests = tokio::task::JoinSet::new();
-    let mut hits = BTreeMap::new();
-    loop {
-        while requests.len() < OSV_BATCHES_AT_ONCE
-            && let Some((at, batch)) = batches.next()
-        {
+    let batches = queries.chunks(OSV_BATCH_LIMIT).enumerate();
+    let requests: Vec<_> = batches
+        .map(|(at, batch)| {
             let of_batch = fetch(batch.to_vec());
-            requests.spawn(async move { (at, of_batch.await) });
-        }
-        let Some(answered) = requests.join_next().await else {
-            return Ok(hits.into_values().flatten().collect());
-        };
-        let (at, of_batch) = answered.expect("no request is cancelled");
-        hits.insert(at, of_batch?);
-    }
+            async move { Ok::<_, SupplyChainError>((at, of_batch.await?)) }
+        })
+        .collect();
+    let hits: BTreeMap<_, _> = stream::iter(requests)
+        .buffer_unordered(OSV_BATCHES_AT_ONCE)
+        .try_collect()
+        .await?;
+    Ok(hits.into_values().flatten().collect())
 }
 
 async fn fetch_malicious_advisories_chunk(
@@ -499,6 +499,7 @@ pub fn advisory_url(advisory_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     #[test]
     fn extract_malicious_filters_non_mal_ids() {
@@ -584,6 +585,19 @@ mod tests {
             }
         });
         assert!(last_fails.await.is_err());
+    }
+
+    #[test]
+    fn open_batches_outlive_a_runtime_that_shuts_down() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let unanswered = |_| std::future::pending();
+        let mut hits = std::pin::pin!(fetch_batches(&["lodash"], unanswered));
+        {
+            let _entered = runtime.enter();
+            assert!(hits.as_mut().now_or_never().is_none());
+        }
+        drop(runtime);
+        assert!(hits.now_or_never().is_none());
     }
 
     #[test]

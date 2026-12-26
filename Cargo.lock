@@ -340,6 +340,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "bytes",
+ "futures-util",
  "miette",
  "node-semver",
  "reqwest",
