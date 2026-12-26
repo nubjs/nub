@@ -961,6 +961,12 @@ pub(crate) fn read_replaced_members(
     if !links_every_member(kind) {
         return Ok(ReplacedMembers::new());
     }
+    replaced_members(root, graph, kind, &read_projects(root))
+}
+
+/// The projects of the workspace at `root`, itself included, for a command that has not
+/// read them.
+fn read_projects(root: &Path) -> Vec<(String, aube_manifest::PackageJson)> {
     let members = aube_workspace::find_workspace_packages(root).unwrap_or_default();
     let dirs = members.into_iter().chain([root.to_path_buf()]);
     let manifests: BTreeMap<_, _> = dirs
@@ -970,8 +976,21 @@ pub(crate) fn read_replaced_members(
             Some((importer, manifest.ok()?))
         })
         .collect();
-    let manifests: Vec<_> = manifests.into_iter().collect();
-    replaced_members(root, graph, kind, &manifests)
+    manifests.into_iter().collect()
+}
+
+/// [`LockfileGraph::adapt_projects`] for the lockfile in `dir`, a project of the workspace
+/// at `root`, once the settings of the package manager it has now are in place.
+pub fn adapt_projects(
+    graph: &mut LockfileGraph,
+    kind: LockfileKind,
+    root: &Path,
+    dir: &Path,
+) -> miette::Result<bool> {
+    let own = super::workspace::into_workspace_frame(graph, root, dir)?;
+    let changed = graph.adapt_projects(&read_projects(root), kind);
+    super::workspace::into_project_frame(graph, root, &own);
+    Ok(changed)
 }
 
 fn links_every_member(kind: LockfileKind) -> bool {
@@ -2445,6 +2464,7 @@ pub async fn backfill_imported_graph(
     if kind == LockfileKind::Bun && target != kind {
         drop_kept_peers(graph, target, project_dir);
     }
+    adapt_projects(graph, target, project_dir, project_dir)?;
     let client = crate::commands::make_client(project_dir);
     let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);
     match [kind, target].map(LockfileKind::records_archives_by_version) {
@@ -2466,7 +2486,10 @@ pub async fn backfill_imported_graph(
     })
     .await?;
     aube_resolver::refuse_locked_git_workspace_names(graph, project_dir)?;
+    let projects = read_projects(project_dir);
+    resolver_for(project_dir, target)?.record_sections(graph, target, &projects);
     record_overrides(graph, target, project_dir, project_dir)?;
+    crate::patches::complete_recorded_patches(project_dir, graph);
     if !kind.records_package_metadata() {
         let store = crate::commands::open_store_for_maintenance(project_dir)?;
         let missing = fill_package_metadata_from_disk(graph, &store, project_dir);
@@ -2518,6 +2541,17 @@ fn drop_kept_peers(graph: &mut LockfileGraph, target: LockfileKind, project_dir:
     }
 }
 
+/// A resolver with what the project at `project_dir` configures for `target`.
+fn resolver_for(
+    project_dir: &Path,
+    target: LockfileKind,
+) -> miette::Result<aube_resolver::Resolver> {
+    let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
+        .map_err(miette::Report::new)?;
+    let catalogs = crate::commands::discover_catalogs(project_dir)?;
+    crate::commands::build_resolver(project_dir, &manifest, catalogs, None, target)
+}
+
 /// Record in `graph` the overrides that the config of the project at `project_dir` has
 /// for a `target` lockfile, and warn of those that its versions don't follow. `dir` is
 /// the lockfile's: a workspace may keep one for each of its projects.
@@ -2534,10 +2568,7 @@ pub fn record_overrides(
         Some((importer.clone(), own))
     });
     let projects: Vec<_> = importers.collect();
-    let manifest = read(project_dir).map_err(miette::Report::new)?;
-    let catalogs = crate::commands::discover_catalogs(project_dir)?;
-    let unmet = crate::commands::build_resolver(project_dir, &manifest, catalogs, None, target)?
-        .record_overrides(graph, target, &projects);
+    let unmet = resolver_for(project_dir, target)?.record_overrides(graph, target, &projects);
     super::workspace::into_project_frame(graph, project_dir, &own);
     if !unmet.is_empty() {
         let unmet: Vec<&str> = unmet.iter().map(String::as_str).collect();

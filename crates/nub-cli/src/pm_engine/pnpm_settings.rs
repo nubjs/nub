@@ -18,7 +18,7 @@ use super::present;
 use super::store_config_family::npmrc_replace;
 use super::use_nub::{
     ENGINE_UNSUPPORTED, NPMRC_KEYS, WARN_TAIL, fill_in, fold_build_lists, not_in_pnpm, npmrc_value,
-    read_workspace_yaml, to_kebab_case,
+    overrides_for_pnpm, read_workspace_yaml, to_kebab_case,
 };
 
 /// An edit of `.npmrc`: the keys whose lines go, and the lines in their place.
@@ -531,6 +531,9 @@ pub(crate) struct SettingsBefore {
     /// `.npmrc` and the `pnpm` object in `package.json` held settings: under pnpm 11 they
     /// don't, and moving them would turn on what was off.
     files_read: bool,
+    /// The same for the `resolutions` in `package.json`.
+    resolutions_read: bool,
+    is_pnpms: bool,
 }
 
 impl SettingsBefore {
@@ -540,7 +543,56 @@ impl SettingsBefore {
             npmrc: npmrc_settings(&read_npmrc(root)?),
             yaml_wins: yaml_outranks_npmrc(root),
             files_read: !context.read_branded_pnpm_config || context.pnpm_reads_manifest,
+            resolutions_read: super::reads_resolutions(root),
+            is_pnpms: context.read_branded_pnpm_config,
         })
+    }
+
+    /// Write the `resolutions` as `pnpm@<version>` reads them. pnpm 11 and later don't, so
+    /// they join the `overrides`, where one of the same key wins as it did. What moves
+    /// these to `pnpm-workspace.yaml` comes after. Returns the lines of the summary.
+    pub(crate) fn settle_resolutions(&self, root: &Path, version: &str) -> Result<Vec<String>> {
+        let stay = Pnpm::of(version).reads_manifest();
+        let (mut lines, mut notes) = (Vec::new(), Vec::new());
+        if !stay && !self.resolutions_read {
+            return Ok(lines);
+        }
+        nub_core::pm::resolve::edit_root_manifest(root, |manifest| {
+            let Some(Value::Object(declared)) = manifest.get("resolutions") else {
+                return;
+            };
+            if declared.is_empty() {
+                return;
+            }
+            let mut written = overrides_for_pnpm("resolutions", declared, &mut notes);
+            if stay {
+                if written.is_empty() {
+                    manifest.shift_remove("resolutions");
+                } else if written != *declared {
+                    lines.push("package.json: resolutions written as pnpm reads them".into());
+                    manifest.insert("resolutions".into(), Value::Object(written));
+                }
+                return;
+            }
+            let settings = match self.is_pnpms {
+                true => {
+                    let pnpm = manifest.entry("pnpm").or_insert_with(|| json!({}));
+                    pnpm.as_object_mut()
+                }
+                false => Some(&mut *manifest),
+            };
+            let Some(settings) = settings else { return };
+            if let Some(Value::Object(held)) = settings.get("overrides") {
+                written.extend(held.clone());
+            }
+            if !written.is_empty() {
+                settings.insert("overrides".into(), Value::Object(written));
+                lines.push("package.json: resolutions moved to overrides".into());
+            }
+            manifest.shift_remove("resolutions");
+        })?;
+        lines.extend(notes);
+        Ok(lines)
     }
 }
 
@@ -1106,6 +1158,8 @@ mod tests {
             npmrc: npmrc_settings(&npmrc),
             yaml_wins: !before.0,
             files_read: before.1,
+            resolutions_read: true,
+            is_pnpms: false,
         };
         let mut moved = SettingsMove::read(dir, version).unwrap();
         moved.settle(dir, before);
@@ -1420,6 +1474,46 @@ mod tests {
             assert_eq!(lines, Vec::<String>::new(), "{version}");
             for (name, text) in files {
                 assert_eq!(read(dir.path(), name), text, "{version} {name}");
+            }
+        }
+    }
+
+    /// Yarn's `parent/child` and `**` are errors to pnpm, and pnpm 11 has no `resolutions`.
+    #[test]
+    fn resolutions_go_where_the_new_pnpm_reads_them() {
+        let yarns = json!({ "a/b": "npm:1.0.0", "**/b@npm:^2.0.0": "2.0.0", "a/**/c": "3.0.0",
+            "a/b/c": "4.0.0", "b": "5.0.0" });
+        let pnpms = json!({ "a>b": "1.0.0", "b@^2.0.0": "2.0.0", "a>c": "3.0.0", "b": "5.0.0" });
+        let held = json!({ "b": "9.0.0" });
+        let mut joined = pnpms.clone();
+        joined["b"] = held["b"].clone();
+        for (version, counted, is_pnpms, resolutions, overrides, pnpm) in [
+            ("10.34.4", true, false, Some(&pnpms), &held, &held),
+            ("11.29.1", true, false, None, &joined, &held),
+            ("11.29.1", true, true, None, &held, &joined),
+            ("11.29.1", false, false, Some(&yarns), &held, &held),
+        ] {
+            let manifest =
+                json!({ "resolutions": yarns, "overrides": held, "pnpm": { "overrides": held } });
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), manifest.to_string()).unwrap();
+            let before = SettingsBefore {
+                npmrc: Vec::new(),
+                yaml_wins: true,
+                files_read: true,
+                resolutions_read: counted,
+                is_pnpms,
+            };
+            let said = before.settle_resolutions(dir.path(), version).unwrap();
+            let mut want = json!({ "overrides": overrides, "pnpm": { "overrides": pnpm } });
+            if let Some(resolutions) = resolutions {
+                want["resolutions"] = resolutions.clone();
+            }
+            let written: Value = serde_json::from_str(&read(dir.path(), "package.json")).unwrap();
+            assert_eq!(written, want, "{version} {is_pnpms}");
+            let said = said.join("\n");
+            for note in ["applies `a>c` to", "removed `a/b/c: 4.0.0`"] {
+                assert_eq!(said.contains(note), counted, "{version}: {said}");
             }
         }
     }

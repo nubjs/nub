@@ -216,7 +216,7 @@ npm, Yarn and Bun have nothing like it. Their lockfiles couldn't say which peers
 
 [[vendor/aube/crates/aube/src/commands/inject.rs]] makes the files of a copy hard links to the project's own, as pnpm does, so a later build that writes to the same files reaches it at once. A copy made before a project's own scripts ran lacks what `prepare` builds. pnpm fills it again right after the scripts of the project it was copied from, before the scripts of the projects that depend on it, and so does Nub. A file that those scripts took away leaves the copy too. Files that a script adds or replaces later reach it with the next install, or under pnpm's `syncInjectedDepsAfterScripts`, which Nub doesn't read.
 
-[[vendor/aube/crates/aube-lockfile/src/pnpm/project_fields.rs]] handles `publishConfig.directory`. A link to such a project leads to that directory, and pnpm 10, 11 and 12 record it as `publishDirectory`. pnpm 11 and 12 also record `linkDirectory: false`, which turns it off.
+[[vendor/aube/crates/aube-lockfile/src/pnpm/project_fields.rs]] handles `publishConfig.directory`. A link to such a project leads to that directory, and pnpm 10, 11 and 12 record it as `publishDirectory`. pnpm 11 and 12 also record `linkDirectory: false`, which turns it off. No other package manager goes by the directory, and neither does Nub in a project of its own. So a switch to pnpm or from it moves these links, and leaves in the lockfile the project fields that the next package manager writes ([[vendor/aube/crates/aube-lockfile/src/pnpm/project_fields.rs#LockfileGraph#adapt_projects]]).
 
 The directory is a build's output as a rule, so the first install often links one that isn't there. Its `package.json` names its commands. pnpm 10 links them on the first install after the build, pnpm 11 also before it from the project's own `package.json`, and pnpm 12 not at all. Nub does what pnpm 11 does. It links them again when a script of the install makes the directory, and on the next install when something else did.
 
@@ -354,6 +354,7 @@ Revision history.
 - 2026-12-24 — Added npm's `legacy-peer-deps`.
 - 2026-12-24 — Added what a project gets for a peer that the workspace's root has from a path.
 - 2026-12-24 — Added what `linkWorkspacePackages = false` does to a `bun.lock` that has the link.
+- 2026-12-24 — Added what a switch does with the directory that a project is published from.
 - 2026-12-23 — Added the releases that check a hoisted version's own peers. The page had every pnpm 11 count the lockfile's versions second.
 - 2026-12-24 — Added that a peer gets its version in the round that first misses it.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.

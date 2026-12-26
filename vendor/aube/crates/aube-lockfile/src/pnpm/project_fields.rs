@@ -6,7 +6,7 @@ use crate::{LockfileGraph, LockfileKind};
 use aube_manifest::PackageJson;
 use aube_util::path::normalize_dep_path;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const DEPENDENCIES_META: &str = "dependenciesMeta";
 pub(super) const LINK_DIRECTORY: &str = "linkDirectory";
@@ -100,6 +100,55 @@ impl LockfileGraph {
         let importers = &self.importers;
         self.workspace_extra_fields
             .retain(|importer, fields| importers.contains_key(importer) && !fields.is_empty());
+    }
+
+    /// Make this lockfile say of the projects what one of `kind` does in the package manager
+    /// they have now, and return whether it said something else: their fields, and where a
+    /// link to one leads or a copy of it comes from ([`linked_dir`]). A dependency that names
+    /// the folder keeps it.
+    pub fn adapt_projects(
+        &mut self,
+        manifests: &[(String, PackageJson)],
+        kind: LockfileKind,
+    ) -> bool {
+        let folder = |graph: &Self, key: &str| {
+            let source = graph.packages.get(key)?.local_source.as_ref()?;
+            Some(normalize_dep_path(&source.path_posix()))
+        };
+        let names_folder = |dep: &&crate::DirectDep| {
+            let spec = dep.specifier.as_deref();
+            spec.is_some_and(|spec| self.asked_project(&dep.name, spec).is_none())
+        };
+        let named: BTreeSet<String> = (self.importers.values().flatten())
+            .filter(names_folder)
+            .filter_map(|dep| folder(self, &dep.dep_path))
+            .collect();
+        let mut moved = BTreeMap::new();
+        for (importer, manifest) in manifests {
+            let Some(directory) = manifest.publish_directory() else {
+                continue;
+            };
+            let published = normalize_dep_path(&format!("{importer}/{directory}"));
+            let now = linked_dir(importer, manifest);
+            let before = match now == published {
+                true => importer.clone(),
+                false => published,
+            };
+            if !named.contains(&before) {
+                moved.insert(before, now);
+            }
+        }
+        let moves = |key: &String| folder(self, key).is_some_and(|dir| moved.contains_key(&dir));
+        let relinks = self.packages.keys().any(moves);
+        if relinks {
+            self.rebase_local_paths(|path| {
+                let now = moved.get(&normalize_dep_path(&path.to_string_lossy()));
+                now.map_or_else(|| path.to_path_buf(), Into::into)
+            });
+        }
+        let recorded = self.workspace_extra_fields.clone();
+        self.record_project_fields(manifests, kind);
+        relinks || self.workspace_extra_fields != recorded
     }
 
     /// Record what the `package.json` of a project says that a pnpm lockfile didn't have.

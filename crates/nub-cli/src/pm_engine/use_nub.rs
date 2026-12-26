@@ -1432,7 +1432,10 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
     };
     let mut notes = Vec::new();
     let overrides = match manifest.get("overrides") {
-        Some(Value::Object(npm)) => Some(Value::Object(overrides_for_pnpm(npm, &mut notes))),
+        Some(Value::Object(declared)) => {
+            let overrides = overrides_for_pnpm("overrides", declared, &mut notes);
+            Some(Value::Object(overrides))
+        }
         other => other.cloned(),
     };
     let patched = manifest.get("patchedDependencies").cloned();
@@ -1576,58 +1579,38 @@ fn without_npm_protocol(text: &str) -> String {
     plain + rest
 }
 
-/// Write the project's `resolutions` as every pnpm that reads them does. Says whether
-/// that changed any.
-pub(crate) fn respell_resolutions_for_pnpm(root: &Path) -> Result<bool> {
-    let mut changed = false;
-    nub_core::pm::resolve::edit_root_manifest(root, |obj| {
-        let Some(Value::Object(resolutions)) = obj.get_mut("resolutions") else {
-            return;
-        };
-        let plain: Map<String, Value> = resolutions
-            .iter()
-            .map(|(key, value)| {
-                let value = match value.as_str() {
-                    Some(value) => without_npm_protocol(value).into(),
-                    None => value.clone(),
-                };
-                (without_npm_protocol(key), value)
-            })
-            .collect();
-        changed = plain != *resolutions;
-        *resolutions = plain;
-    })?;
-    Ok(changed)
-}
-
-/// npm's `overrides` as pnpm spells them. pnpm refuses the whole file over a nested
-/// object. Its closest form is a selector for a package's own dependencies, where
-/// `{"a": {"b": "1"}}` also means those further below, so `notes` says what changes.
-fn overrides_for_pnpm(npm: &Map<String, Value>, notes: &mut Vec<String>) -> Map<String, Value> {
+/// `declared`, the project's `field`, as pnpm spells overrides. pnpm refuses the whole
+/// file over npm's nested object, and stops on Yarn's `parent/child`. Its closest form is
+/// a selector for a package's own dependencies, where `{"a": {"b": "1"}}` and `a/**/b`
+/// also mean those further below, so `notes` says what changes.
+pub(super) fn overrides_for_pnpm(
+    field: &str,
+    declared: &Map<String, Value>,
+    notes: &mut Vec<String>,
+) -> Map<String, Value> {
     let mut overrides = Map::new();
     let (mut narrower, mut dropped) = (Vec::new(), Vec::new());
-    for (key, value) in aube_manifest::flatten_overrides(npm) {
-        let selector = without_npm_protocol(&key.replace(">**>", ">"));
-        match key.matches(">**>").count() {
-            0 => {}
-            1 => narrower.push(format!("`{selector}`")),
-            _ => {
-                dropped.push(format!("`{selector}: {value}`"));
-                continue;
-            }
+    for (key, value) in aube_manifest::flatten_overrides(declared) {
+        let selector = aube_util::overrides::pnpm_selector(&without_npm_protocol(&key));
+        let Some((selector, means_less)) = selector else {
+            dropped.push(format!("`{}: {value}`", key.replace(">**>", ">")));
+            continue;
+        };
+        if means_less {
+            narrower.push(format!("`{selector}`"));
         }
         overrides.insert(selector, without_npm_protocol(&value).into());
     }
     if !narrower.is_empty() {
         notes.push(format!(
-            "overrides: pnpm applies {} to the package's own dependencies, not to those further \
-             below as npm does",
+            "{field}: pnpm applies {} to the package's own dependencies, not to those further \
+             below",
             narrower.join(", ")
         ));
     }
     if !dropped.is_empty() {
         notes.push(format!(
-            "overrides: removed {}, which pnpm has no form for",
+            "{field}: removed {}, which pnpm has no form for",
             dropped.join(", ")
         ));
     }

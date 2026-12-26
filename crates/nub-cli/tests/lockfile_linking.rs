@@ -7232,7 +7232,7 @@ fn a_conflicted_lockfile_keeps_what_both_sides_lock() {
 #[test]
 fn a_pnpm_lockfile_with_nothing_about_the_project_is_none() {
     let registry = two_releases_of_each();
-    let (manager, file) = ("pnpm@10.34.9", "pnpm-lock.yaml");
+    let (manager, file) = ("pnpm@11.29.1", "pnpm-lock.yaml");
     let env = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    \
                packageManagerDependencies:\n      pnpm:\n        specifier: 12.30.1\n        \
                version: 12.30.1\n\n---\n";
@@ -12097,7 +12097,15 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
             "package.json",
             r#"{"name": "a", "version": "1.0.0", "dependencies": {"leaf": ">=1.0.0"}}"#,
         );
-        root.nub(&["install", "--lockfile-only"]);
+        if from.starts_with("yarn") {
+            let specs = ["parent@1.0.0", "leaf@2.0.0", "leaf@3.0.0"];
+            let locked = registry.lockfile(LockfileKind::Yarn, &[], &specs);
+            let locked = locked.replace("\nleaf@2.0.0:", "\nleaf@1.0.0, leaf@2.0.0:");
+            let locked = locked.replace("\nleaf@3.0.0:", "\n\"leaf@>=1.0.0\":");
+            root.write("yarn.lock", &locked);
+        } else {
+            root.nub(&["install", "--lockfile-only"]);
+        }
         let said = root.run(&["pm", "use", to]);
         let said = [said.stdout, said.stderr].concat();
         let said = String::from_utf8(said).unwrap();
@@ -12107,6 +12115,7 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
 
     let yaml = json!({ "packages": ["a"], "overrides": flat });
     let nested = json!({ "parent": { "leaf": "2.0.0" } });
+    let yarns = json!({ "parent/leaf": "2.0.0" });
     for (from, manifest, yaml, to, lockfile, records, member_has) in [
         (
             "npm@11.21.3",
@@ -12168,7 +12177,36 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
             Value::Null,
             "pnpm@11.29.1",
             "pnpm-lock.yaml",
-            &["specifier: '>=1.0.0'\n"][..],
+            &["\noverrides:\n  leaf: 2.0.0\n", "specifier: 2.0.0\n"][..],
+            "2.0.0",
+        ),
+        // pnpm stops on Yarn's `parent/child`, and pnpm 11 has no `resolutions`.
+        (
+            "yarn@1.22.22",
+            json!({ "resolutions": yarns }),
+            Value::Null,
+            "pnpm@10.34.4",
+            "pnpm-lock.yaml",
+            &["\noverrides:\n  parent>leaf: 2.0.0\n"][..],
+            "3.0.0",
+        ),
+        (
+            "yarn@1.22.22",
+            json!({ "resolutions": yarns }),
+            Value::Null,
+            "pnpm@11.29.1",
+            "pnpm-lock.yaml",
+            &["\noverrides:\n  parent>leaf: 2.0.0\n"][..],
+            "3.0.0",
+        ),
+        // The lockfile stays as it is between two majors of pnpm.
+        (
+            "pnpm@10.34.4",
+            json!({ "resolutions": flat }),
+            json!({ "packages": ["a"] }),
+            "pnpm@11.29.1",
+            "pnpm-lock.yaml",
+            &["\noverrides:\n  leaf: 2.0.0\n", "specifier: 2.0.0\n"][..],
             "2.0.0",
         ),
         (
@@ -12201,6 +12239,11 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
         }
         let has_overrides = records.iter().any(|text| text.contains("overrides"));
         assert_eq!(written.contains("overrides"), has_overrides, "{row}");
+        let manifest = std::fs::read_to_string(root.dir.join("package.json")).unwrap();
+        assert!(!manifest.contains("parent/leaf"), "{row}\n{manifest}");
+        if to == "pnpm@11.29.1" {
+            assert!(!manifest.contains("resolutions"), "{row}\n{manifest}");
+        }
         root.nub(&["install", "--frozen-lockfile"]);
         assert_eq!(root.load("parent"), "2.0.0", "{row}");
         assert_eq!(member.load("leaf"), member_has, "{row}");
@@ -15857,6 +15900,37 @@ fn a_pnpm_lockfile_without_the_pinned_pnpm_gets_it() {
         assert!(again.contains("Already up to date"), "{layout}:\n{again}");
         assert_eq!(project.read(file), expected, "{layout}");
     }
+}
+
+/// pnpm 12 opens its lockfile with a document that pins pnpm itself. pnpm before 10.33
+/// can't read such a file, and a later 10 writes it without.
+#[test]
+fn a_pinned_pnpm_10_gets_a_lockfile_without_the_pnpm_that_12_records() {
+    let managers = ["pnpm@10.32.1", "pnpm@12.30.1"];
+    let registry = Registry::start(&managers.map(|spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    }));
+    let [older, newer] = managers;
+    let file = "pnpm-lock.yaml";
+    let project = registry.workspace(newer, &json!({}), &[("lib", json!({}))]);
+    project.nub_outside_ci(&["install"]);
+    let pinned = project.read(file);
+    let (pin, lockfile) = pinned.split_once("\n---\n").expect(&pinned);
+    assert!(pin.contains("version: 12.30.1"), "{pinned}");
+
+    let said = project.nub(&["pm", "use", older]);
+    let removed = "pnpm-lock.yaml: packageManagerDependencies removed";
+    assert!(said.contains(removed), "{said}");
+    assert_eq!(project.read(file), lockfile);
+
+    // As where the pin was changed by hand.
+    project.write(file, &pinned);
+    project.nub_outside_ci(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.read(file), pinned);
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.read(file), lockfile);
 }
 
 /// pnpm clones the address its lockfile records. pnpm 11 records one that works:
@@ -23278,6 +23352,169 @@ fn a_project_is_linked_and_packed_from_the_directory_it_is_published_from() {
     let ui = project.member("ui");
     ui.nub(&["pack"]);
     assert!(ui.dir.join("ui-1.0.0.tgz").exists());
+}
+
+/// Only pnpm links a project from the directory it is published from, and its lockfile
+/// repeats more of a project's `package.json` than Nub's. A switch leaves the lockfile that
+/// a first install would write, so a frozen one takes it. Only an injected project that is
+/// published from another folder can differ: pnpm copies it where the others link it, and
+/// takes either.
+#[test]
+fn a_switch_writes_the_projects_as_the_next_package_manager_does() {
+    let managers = ["pnpm@10.34.4", "pnpm@11.29.1", "pnpm@12.30.1", "bun@1.5.0"];
+    let registry = Registry::start(&managers.map(|spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    }));
+    let [pnpm_10, pnpm_11, pnpm_12, bun] = managers;
+    let dist = json!({ "directory": "dist" });
+    let not_linked = json!({ "directory": "dist", "linkDirectory": false });
+    let built = json!({ "ui": { "built": true } });
+    let injected = json!({ "ui": { "injected": true } });
+    for (from, to, file) in [
+        (pnpm_10, "nub", "nub.lock"),
+        (pnpm_11, "nub", "nub.lock"),
+        (pnpm_12, "nub", "nub.lock"),
+        (pnpm_11, bun, "bun.lock"),
+        ("", pnpm_10, "pnpm-lock.yaml"),
+        ("", pnpm_11, "pnpm-lock.yaml"),
+        ("", pnpm_12, "pnpm-lock.yaml"),
+        (bun, pnpm_11, "pnpm-lock.yaml"),
+    ] {
+        for (publish, meta) in [
+            (&dist, &built),
+            (&dist, &injected),
+            (&not_linked, &injected),
+        ] {
+            let case = format!("{from} to {to}, {publish}, {meta}");
+            let project = published_from_dist(&registry, from, publish.clone());
+            let app = project.member("app");
+            let manifest = json!({ "name": "app", "version": "1.0.0",
+                "dependencies": { "ui": "workspace:*" }, "dependenciesMeta": meta });
+            app.write("package.json", &manifest.to_string());
+            project.nub(&["install"]);
+            project.nub(&["pm", "use", to]);
+
+            let switched = project.read(file);
+            project.nub(&["install", "--frozen-lockfile"]);
+            let links_dist = to.starts_with("pnpm") && publish == &dist;
+            let loads = if links_dist { "dist" } else { "source" };
+            assert_eq!(app.load("ui"), loads, "{case}:\n{switched}");
+            if publish == &dist && meta == &injected {
+                continue;
+            }
+            std::fs::remove_file(project.dir.join(file)).unwrap();
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            assert_eq!(switched, project.read(file), "{case}");
+        }
+    }
+}
+
+/// A dependency declared twice is installed from one of the two sections, and npm's lockfile
+/// has the root's link to a project in `dependencies` whatever declares it. Yarn installs no
+/// project's own peers, where pnpm lists each with its range. A `bun.lock` has the path of a
+/// patch, and pnpm's its hash. A switch leaves the lockfile that a first install would write,
+/// so a frozen one takes it.
+#[test]
+fn a_switch_records_what_each_project_declares_as_the_next_package_manager_does() {
+    let managers = ["npm@11.21.3", "pnpm@10.34.4", "pnpm@11.29.1", "bun@1.5.0"];
+    let mut packages = Vec::from(managers.map(|spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    }));
+    packages.push(Package {
+        spec: "leaf@1.0.0",
+        ..Default::default()
+    });
+    let registry = Registry::start(&packages);
+    let [npm, pnpm_10, pnpm_11, bun] = managers;
+    let switch = |project: &Project, to: &str, case: &str| {
+        let case = format!("{case}, to {to}");
+        let file = match to {
+            "nub" => "nub.lock",
+            _ if to == npm => "package-lock.json",
+            _ => "pnpm-lock.yaml",
+        };
+        project.nub(&["pm", "use", to]);
+        let switched = project.read(file);
+        let frozen = project.run(&["install", "--frozen-lockfile"]);
+        let said = String::from_utf8_lossy(&frozen.stderr);
+        assert!(frozen.status.success(), "{case}: {said}\n{switched}");
+        std::fs::remove_file(project.dir.join(file)).unwrap();
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(switched, project.read(file), "{case}");
+    };
+
+    let twice =
+        |one: &str, other: &str| json!({ one: { "leaf": "^1.0.0" }, other: { "leaf": "~1.0.0" } });
+    for (from, to) in [(npm, "nub"), (npm, pnpm_10), (bun, "nub"), (bun, pnpm_11)] {
+        for fields in [
+            twice("dependencies", "devDependencies"),
+            twice("dependencies", "optionalDependencies"),
+            twice("devDependencies", "optionalDependencies"),
+        ] {
+            let project = registry.workspace(from, &fields, &[("user", fields.clone())]);
+            project.nub(&["install"]);
+            switch(&project, to, &format!("{from}, {fields}"));
+        }
+    }
+
+    for (from, to) in [(npm, "nub"), (bun, "nub"), (bun, npm)] {
+        let root = json!({ "devDependencies": { "lib": "^1.0.0" } });
+        let user =
+            json!({ "dependencies": { "lib": "^1.0.0" }, "devDependencies": { "lib": "*" } });
+        let project = registry.workspace(from, &root, &[("lib", json!({})), ("user", user)]);
+        project.nub(&["install"]);
+        switch(&project, to, from);
+    }
+
+    let user = "user@workspace:packages/user";
+    let user = format!(
+        "\n\"{user}\":\n  version: 0.0.0-use.local\n  resolution: \"{user}\"\n  peerDependencies:\n    \
+         leaf: ^1.0.0\n  languageName: unknown\n  linkType: soft\n"
+    );
+    let leaf = &["leaf@1.0.0"];
+    let lock = registry.lockfile(LockfileKind::YarnBerry, leaf, leaf) + &user;
+    for to in ["nub", pnpm_11] {
+        let root = json!({ "devDependencies": { "leaf": "1.0.0" } });
+        let user = json!({ "peerDependencies": { "leaf": "^1.0.0" } });
+        let project = registry.workspace("yarn@4.10.0", &root, &[("user", user)]);
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write("yarn.lock", &lock);
+        switch(&project, to, "yarn");
+    }
+
+    let root = json!({ "patchedDependencies": { "leaf@1.0.0": "leaf.patch" },
+        "dependencies": { "leaf": "^1.0.0" } });
+    for to in ["nub", pnpm_10, pnpm_11] {
+        let project = registry.workspace(bun, &root, &[]);
+        let patch = "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+patched\n";
+        project.write("leaf.patch", patch);
+        project.nub(&["install"]);
+        switch(&project, to, "patched");
+        assert!(project.dir.join("node_modules/leaf/patched.txt").exists());
+        if to == "nub" {
+            project.nub(&["pm", "use", bun]);
+            let back = project.read("bun.lock");
+            assert!(back.contains(r#""leaf@1.0.0": "leaf.patch""#), "{back}");
+        }
+    }
+
+    // pnpm 10 keeps the catalog's name where an override gives it. The rest of a lockfile that
+    // is renamed stays as it is.
+    let user = json!({ "dependencies": { "leaf": "catalog:" } });
+    let project = registry.workspace(pnpm_10, &json!({}), &[("user", user)]);
+    let yaml = "catalog: { leaf: ^1.0.0 }\noverrides: { 'leaf@*': 'catalog:' }\n";
+    let yaml = project.read("pnpm-workspace.yaml") + yaml;
+    project.write("pnpm-workspace.yaml", &yaml);
+    project.nub(&["install"]);
+    project.nub(&["pm", "use", "nub"]);
+    let switched = project.read("nub.lock");
+    let user = "packages/user:\n    dependencies:\n      leaf:\n        specifier: ^1.0.0\n";
+    assert!(switched.contains(user), "{switched}");
+    project.nub(&["install", "--frozen-lockfile"]);
 }
 
 /// A published directory is a build's output as a rule, so the first install links one

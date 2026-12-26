@@ -234,6 +234,12 @@ fn honors_resolutions(role: Role, major: Option<u64>) -> bool {
     }
 }
 
+/// Whether the package manager of `role` applies the `resolutions` of its project.
+pub(crate) fn reads_resolutions(role: Role, major: Option<u64>, manifest: &PackageJson) -> bool {
+    honors_resolutions(role, major)
+        && (role != Role::Bun || bun_overrides_field(manifest) == "resolutions")
+}
+
 /// The field a new override goes in, one that [`scope_overrides`] keeps.
 pub(crate) fn overrides_home(
     role: Role,
@@ -825,6 +831,11 @@ mod tests {
         let warned = (vec!["a: 1".into()], vec!["resolutions".into()]);
         assert_eq!(bun_reads(both("2"), true), warned);
         let empty = json!({"overrides": {}, "resolutions": {"a": "1"}});
+        let applies = |fields: &serde_json::Value| {
+            reads_resolutions(Role::Bun, None, &manifest(&fields.to_string()))
+        };
+        assert!(!applies(&empty));
+        assert!(applies(&json!({"resolutions": {"a": "1"}})));
         assert_eq!(bun_reads(empty, true), (vec![], vec!["resolutions".into()]));
     }
 

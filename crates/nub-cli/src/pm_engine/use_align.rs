@@ -623,6 +623,8 @@ fn align(
 /// `resolutions`, and has no nested overrides. And a `nub.lock` keys an alias by the
 /// name it is installed under, which pnpm would look up in the registry. A project of
 /// Nub's own can't name one of the `registries`, so its lockfile needs the addresses.
+/// And only pnpm goes by the directory that a project is published from, and by the
+/// pnpm that its lockfile pins.
 fn adapt_renamed(
     root: &Path,
     dir: &Path,
@@ -641,15 +643,27 @@ fn adapt_renamed(
         graph.read_registries(registries);
         changed.push("addresses");
     }
-    let recorded = graph.overrides.clone();
+    let recorded = (graph.overrides.clone(), graph.importers.clone());
     aube::commands::install::record_overrides(&mut graph, kind, root, dir).map_err(carry)?;
-    if graph.overrides != recorded {
+    if graph.overrides != recorded.0 {
         changed.push("overrides");
+    } else if graph.importers != recorded.1 {
+        changed.push("ranges");
+    }
+    if aube::commands::install::adapt_projects(&mut graph, kind, root, dir).map_err(carry)? {
+        changed.push("project settings");
     }
     let text = std::fs::read_to_string(&path)?;
     let mut fields = text.lines().map(str::trim_start);
     if target == "pnpm" && fields.any(|line| line.starts_with("aliasOf: ")) {
         changed.push("aliases");
+    }
+    // Any rewrite drops it. With nothing else to change, the rest keeps its bytes.
+    let (pinned_pnpm, lockfile) = aube_lockfile::pnpm::split_env_document(&text);
+    if target == "nub" && pinned_pnpm.is_some() && changed.is_empty() {
+        std::fs::write(&path, lockfile)
+            .with_context(|| format!("writing {}", shown(root, &path)))?;
+        return Ok(vec!["contents"]);
     }
     if !changed.is_empty() {
         aube_lockfile::rewrite_lockfile_as(dir, &graph, &manifest, kind)

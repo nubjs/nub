@@ -443,6 +443,32 @@ pub fn record_patches_on_graph(
     Ok(())
 }
 
+/// Complete the patches in `graph`, a lockfile read for another package manager, that the
+/// project at `cwd` declares as well. A `bun.lock` has the path of each, the newer pnpm's
+/// lockfile its hash, and the older one's both. One that only the lockfile or the project
+/// has stays as it is, and so does another path, so a frozen install refuses them.
+pub(crate) fn complete_recorded_patches(cwd: &Path, graph: &mut aube_lockfile::LockfileGraph) {
+    // A patch that can't be read is the next install's error.
+    let Ok((paths, hashes)) = effective_patch_config(cwd) else {
+        return;
+    };
+    let recorded = graph.patched_dependencies.keys();
+    let recorded: Vec<String> = recorded
+        .chain(graph.patched_dependency_hashes.keys())
+        .cloned()
+        .collect();
+    for key in recorded {
+        let (Some(path), Some(hash)) = (paths.get(&key), hashes.get(&key)) else {
+            continue;
+        };
+        let known = graph.patched_dependencies.entry(key.clone());
+        if known.or_insert_with(|| path.clone()) == path {
+            let known = graph.patched_dependency_hashes.entry(key);
+            known.or_insert_with(|| hash.clone());
+        }
+    }
+}
+
 /// pnpm's `verifyPatches`: a declared `patchedDependencies` key that
 /// matches no installed package fails the install, unless
 /// `allowUnusedPatches` downgrades it to a warning. Bun only ever warns.

@@ -130,6 +130,28 @@ A package manager can leave a declared dependency out of its lockfile, and its o
 - `trustPolicy: no-downgrade` can refuse every version of an optional dependency, or of something it requires. pnpm 10 and 11 stop. pnpm 12 leaves the optional dependency out, and does the same since 12.9.0 when only something it requires is refused. Its frozen install accepts the result, but up to 12.5 not if the project itself declares the optional one. Since 12.30.0 it stops when the project itself or a local folder declares the optional one. Every release of pnpm 12 stops when the lockfile already has a version of that package, from that registry, that fits.
 - A patch that matches no installed package is left out of `bun.lock` with a warning. pnpm fails the install instead.
 
+## What a switch to another package manager changes
+
+The formats don't record the same of a project's dependencies. So a lockfile converted word for word can be refused by a frozen install of the next package manager, although every version in it fits.
+
+- **A dependency in two sections.** `bun.lock` has a row for each section of a workspace's project that declares it. The others have one. npm takes it from `devDependencies`, then `optionalDependencies`, then `dependencies`. pnpm takes it from `optionalDependencies`, then `dependencies`, then `devDependencies`, and refuses a lockfile that has it in another section, or twice.
+- **The root's link to a project** is a production dependency for npm, whichever section declares it. pnpm lists it under the section that does.
+- **A project's own peers** are installed by pnpm, which lists each with its range. Yarn doesn't install them.
+- **A patch** is a path in `bun.lock`, a path and a hash in the lockfile of pnpm 9 and 10, and a hash from pnpm 11 on. pnpm 11 also takes the older form. pnpm 10 refuses the newer one.
+- **An override with the value `catalog:`** gives a dependency that text as its range in pnpm 9 and 10. From pnpm 11 on it is the range from the catalog.
+- **An override below a package** is `parent/child` in Yarn, `parent>child` in pnpm, and either in Bun, all for the package's own dependencies. Yarn 1 applies it only below a `parent` that the project itself depends on. npm's nested object reaches the packages further below too, as `parent/**/child` does in Yarn 1. pnpm has no form for that or for two parents, and stops on a key that it can't read.
+
+`nub pm use` and `nub import` leave the lockfile that a first install of the next package manager writes:
+
+- [[vendor/aube/crates/aube-resolver/src/conversion.rs#Resolver#record_sections]] settles the sections. A locked version that doesn't fit the range of the section that counts keeps its row, and a frozen install refuses the lockfile.
+- [[vendor/aube/crates/aube-resolver/src/conversion.rs#Resolver#record_overrides]] records the overrides and the peers' ranges. An override that the locked versions don't follow isn't recorded, for the same reason.
+- [[vendor/aube/crates/aube-util/src/overrides.rs#pnpm_selector]] spells the keys of `overrides` and `resolutions` for pnpm. A switch writes them so in `package.json`, or in `pnpm-workspace.yaml` for pnpm 11 and later, which don't read `resolutions`. It names what pnpm applies less widely, and what it leaves out.
+- [[vendor/aube/crates/aube/src/patches.rs#complete_recorded_patches]] adds the path or the hash of a patch that the project declares as well.
+
+Between pnpm and Nub the format is the same, so the lockfile is renamed. Then only the overrides, the addresses, the aliases, and [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Injected projects|what it says of the projects]] are adapted. Between two majors of pnpm it stays as it is.
+
+A `pnpm-lock.yaml` can open with a document of its own that pins pnpm. pnpm 11 and later write it. `nub.lock` has none. pnpm 9, and 10 before 10.33, can't read a lockfile that has one, and pnpm 10 from 10.33 on writes the file without it. So [[vendor/aube/crates/aube/src/package_manager_pin.rs#record_pnpm_env_lockfile]] takes it off once the project pins a pnpm below 11, whether a switch or an edit changed the pin.
+
 ## Settings `pnpm-lock.yaml` records
 
 pnpm records its overrides, `packageExtensions`, patches, ignored optional dependencies, and the pnpmfile's checksum. A frozen install compares them, so reading the wrong copy of a setting refuses a good lockfile.
@@ -349,26 +371,29 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
-- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-22 — Initial publication.
+- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added which manifests a project rewrites.
 - 2026-12-23 — Added the `packageExtensions` of npm 12 and Bun 1.4.4.
+- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
+- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what a plain install updates, projects without a name, and how an npm project's overrides are compared.
 - 2026-12-24 — Added which changes to a workspace's projects are refused, and which wrong copies `npm ci` accepts.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
-- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
-- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
+- 2026-12-24 — Added the document that pins pnpm.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
 - 2026-12-24 — Added a registry package in the place of a workspace's project.
 - 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
 - 2026-12-24 — Added what each does when a project starts to fit a range that has the registry's package.
 - 2026-12-24 — A project of Nub's own no longer keeps a registry package where the range takes a project.
+- 2026-12-24 — Added what a switch to another package manager changes in the lockfile.
 - 2026-12-24 — Added the required peers that `package-lock.json` has below the package that needs them.
 - 2026-12-24 — Added npm's link to a root that the workspace lists.
 - 2026-12-24 — Added the `file:` folders of a Bun project.
+- 2026-12-24 — Added the keys of overrides below a package, and what a switch to pnpm does with them.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
