@@ -198,7 +198,10 @@ jobs:
           # They are a second full compile; serial, they pushed the Windows and
           # Ubuntu legs toward the 60-minute cap.
           test_compile=$(jq -c 'map(. + {part: "compile"})' <<<"$test_os")
-          test=$(jq -cn --argjson a "$test_os" --argjson c "$test_compile" --argjson b "$test_tiers" '{include: ($a + $c + $b)}')
+          # Windows takes three times as long as the others over `lockfile_linking`, which is
+          # most of the time its tests need, so there that program runs in a leg of its own.
+          test_lockfiles=$(jq -c 'map(select(.os == "windows-latest") + {part: "lockfiles"})' <<<"$test_os")
+          test=$(jq -cn --argjson a "$test_os" --argjson c "$test_compile" --argjson l "$test_lockfiles" --argjson b "$test_tiers" '{include: ($a + $c + $l + $b)}')
           pnp=$(jq -cn --argjson a "$pnp_os" --argjson b "$pnp_tiers" '{include: ($a + $b)}')
           echo "test=$test" >> "$GITHUB_OUTPUT"
           echo "pnp=$pnp" >> "$GITHUB_OUTPUT"
@@ -1056,9 +1059,9 @@ jobs:
     # Without this the job inherits GitHub's 6-hour default, so a wedged leg
     # burns runner capacity for hours before anyone sees red. A windows leg on
     # `9a8b879b` (#712) sat 56 minutes and died to "the hosted runner lost
-    # communication" — its log never even uploaded. The slowest leg that has
-    # actually PASSED is 36 minutes (windows), so 60 leaves room for a slow
-    # runner while still cutting a hang off well inside the hour.
+    # communication" — its log never even uploaded. The slowest leg so
+    # far took 55 minutes (windows, before `lockfiles` was split off it), so 60
+    # still cuts a hang off, and a leg that gets near it wants splitting.
     timeout-minutes: 60
     # Until the SOCKET_SECURITY_KEY repo secret lands this is empty and sfw
     # runs its keyless free tier — the firewall is active either way and
@@ -1147,7 +1150,8 @@ jobs:
         if: runner.os != 'macOS'
         with:
           shared-key: ci-test-${{ runner.os }}${{ matrix.part == 'compile' && '-compile' || '' }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The `lockfiles` part builds a fraction of what its key is for.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part != 'lockfiles' }}
           # Only the compile part builds the launcher. Listing it elsewhere would put
           # its lockfile in the default legs' cache key. An empty last line is trimmed.
           workspaces: |
@@ -1280,9 +1284,28 @@ jobs:
       # test reports a pass. `none` skips them, on the legs that start no registry.
       # --no-fail-fast: a failing test binary must not hide the ones after it.
       - run: cargo test --no-fail-fast
-        if: matrix.part != 'compile'
+        if: matrix.part != 'compile' && runner.os != 'Windows'
         env:
           NUB_TEST_REGISTRY: ${{ matrix.node != '24' && 'none' || env.NUB_TEST_REGISTRY }}
+      # The same tests in two legs. Cargo can't leave a program out, so one leg names all
+      # the others. Both select the whole workspace, which keeps the features the same.
+      - name: Tests without the slowest program, or that one alone
+        if: matrix.part != 'compile' && runner.os == 'Windows'
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+          SLOWEST: lockfile_linking
+        run: |
+          set -euo pipefail
+          if [[ "$PART" == lockfiles ]]; then
+            cargo test --no-fail-fast --workspace --test "$SLOWEST"
+            exit
+          fi
+          others=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[].targets[] | select(.kind == ["test"]) | "--test " + .name' |
+            tr -d '\r' | grep -vx -e "--test $SLOWEST")
+          # Unquoted on purpose: one argument for each word.
+          cargo test --no-fail-fast --workspace --lib --bins $others
       - name: Constrained-memory GC acceptance
         if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: python3 tests/gc-tuning/verify.py --nub target/debug/nub
