@@ -199,7 +199,9 @@ impl Resolver {
 
     /// Whether a plain range that the project `name` meets links it.
     pub(crate) fn links_plain_range(&self, name: &str) -> bool {
-        let root = self.workspace_root_name.as_deref() == Some(name);
+        // The root is often named as the package that the workspace is for.
+        let root = self.workspace_root_name.as_deref() == Some(name)
+            && !self.workspace_members.contains_key(name);
         self.plain_ranges.link(root)
     }
 
