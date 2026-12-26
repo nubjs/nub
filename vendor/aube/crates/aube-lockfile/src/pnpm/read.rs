@@ -1501,6 +1501,7 @@ pub(crate) fn parse_str(
         bun_lockfile_version: None,
         patched_dependencies,
         patched_dependency_hashes,
+        stacked_patches: BTreeMap::new(),
         trusted_dependencies: None,
         runtimes,
         extra_fields: BTreeMap::new(),

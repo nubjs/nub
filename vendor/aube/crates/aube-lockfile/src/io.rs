@@ -439,6 +439,21 @@ pub fn rewrite_lockfile_as(
     write_lockfile_with(project_dir, graph, manifest, kind, false)
 }
 
+/// `graph` as the next install reads it from the `kind` lockfile that a write of it leaves
+/// in `project_dir`, which isn't written here.
+pub fn as_locked(
+    project_dir: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    kind: LockfileKind,
+) -> Result<LockfileGraph, Error> {
+    let path = project_dir.join(lockfile_name(project_dir, kind));
+    let plain = graph.without_registries();
+    let graph = plain.as_ref().map_or(graph, |(plain, _)| plain);
+    let text = render(&path, graph, manifest, kind)?;
+    parse_one(&path, text, kind, manifest, ParseOptions::default())
+}
+
 fn write_lockfile_with(
     project_dir: &Path,
     graph: &LockfileGraph,
@@ -887,6 +902,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         registries_in_keys: _,
         // Only the file has it: `changed_text` compares it.
         recorded_projects: _,
+        // Only a `yarn.lock` has some, and none is written from a graph.
+        stacked_patches: _,
         // The identity hash covers these, but for what `packageExtensions` added.
         importers: _,
         // What a resolve finds out, or carries over from the file.

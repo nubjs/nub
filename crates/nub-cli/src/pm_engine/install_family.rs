@@ -1271,6 +1271,9 @@ fn import_to_pnpm_lock(force: bool, output: &super::output::OutputFlags) -> miet
     {
         return Err(miette!("{why}"));
     }
+    if kind == LockfileKind::YarnBerry {
+        aube::commands::install::refuse_yarn_patches(&root, &graph)?;
+    }
 
     aube::commands::install::refuse_to_convert(&root, &graph, kind)?;
     let per_project = destinations.len() > 1;

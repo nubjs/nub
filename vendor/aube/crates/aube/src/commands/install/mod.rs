@@ -47,6 +47,7 @@ mod workspace;
 pub(crate) use resolve::{lacks_what_projects_ask, read_replaced_members, warn_replaced_members};
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
+pub use crate::patches::refuse_yarn_patches;
 use advisory::resolve_osv_routing_settings;
 pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, ProjectStages};
 pub(crate) use bin_linking::{

@@ -1,6 +1,4 @@
-use super::berry::{
-    PatchSelector, parse_berry_spec, patch_protocol_path, range_has_protocol, split_berry_header,
-};
+use super::berry::{parse_berry_spec, range_has_protocol, split_berry_header};
 use super::classic::{parse_npm_alias_real_name, parse_spec_name, resolved_sha1_integrity};
 use super::*;
 use crate::{DepType, LocalSource, LockedPackage};
@@ -1867,7 +1865,7 @@ fn test_parse_berry_patch_protocol() {
             .patched_dependencies
             .get("is-number@7.0.0")
             .map(String::as_str),
-        Some("./.yarn/patches/is-number.patch")
+        Some(".yarn/patches/is-number.patch")
     );
     assert_eq!(graph.importers["."][0].dep_path, "is-number@7.0.0");
 }
@@ -1889,7 +1887,7 @@ fn a_berry_patch_is_of_the_package_its_resolution_has_within() {
             "a%40workspace%3Apackages%2Fa",
             "foo",
             "file:./foo.tgz".to_string(),
-            "./packages/a/fix.patch",
+            "packages/a/fix.patch",
         ),
         // As Yarn 3 has it.
         (
@@ -1898,7 +1896,7 @@ fn a_berry_patch_is_of_the_package_its_resolution_has_within() {
             "root%40workspace%3A.",
             "foo",
             "file:./foo.tgz".to_string(),
-            "./fix.patch",
+            "fix.patch",
         ),
         (
             "patch:foo@https%3A//example.com/foo.tgz#~/fix.patch",
@@ -1916,10 +1914,10 @@ fn a_berry_patch_is_of_the_package_its_resolution_has_within() {
             format!("{git}#{commit}"),
             "fix.patch",
         ),
-        // Patched twice.
+        // Yarn puts a patch of its own on some packages, around the project's.
         (
-            "patch:foo@patch%3Afoo@https%253A//example.com/foo.tgz%23~/one.patch#~/fix.patch",
-            "patch:foo@patch%3Afoo@https%253A//example.com/foo.tgz%23~/one.patch%3A%3Aversion=1.0.0&hash=1a2b3c#~/fix.patch",
+            "patch:foo@patch%3Afoo@https%253A//example.com/foo.tgz%23~/fix.patch#optional!builtin<compat/foo>",
+            "patch:foo@patch%3Afoo@https%253A//example.com/foo.tgz%23~/fix.patch%3A%3Aversion=1.0.0&hash=1a2b3c#optional!builtin<compat/foo>",
             "",
             "foo",
             "https://example.com/foo.tgz".to_string(),
@@ -2079,7 +2077,7 @@ fn test_parse_berry_composed_patch_keeps_real_file() {
             .patched_dependencies
             .get("foo@1.0.0")
             .map(String::as_str),
-        Some("./.yarn/patches/foo.patch")
+        Some(".yarn/patches/foo.patch")
     );
 }
 
@@ -2108,37 +2106,55 @@ fn test_parse_berry_composed_patch_builtin_first_keeps_real_file() {
             .patched_dependencies
             .get("foo@1.0.0")
             .map(String::as_str),
-        Some("./.yarn/patches/foo.patch")
+        Some(".yarn/patches/foo.patch")
     );
 }
 
-/// A selector listing two real patch files can't be represented (aube stores
-/// one patch path per package). Rather than apply only the first and
-/// materialize a package that doesn't match the lockfile, parsing fails
-/// loudly. Yarn permits the form but its CLI never emits it.
+/// Yarn applies several files of one `patch:`, and patches a patched package, which it locks as
+/// a package of its own. Two workspaces can each have other patches, but a version has one copy.
 #[test]
-fn test_parse_berry_multiple_real_patches_errors() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let content = r#"__metadata:
-  version: 8
-  cacheKey: 10c0
-
-"foo@patch:foo@npm%3A1.0.0#./.yarn/patches/a.patch&./.yarn/patches/b.patch::version=1.0.0&hash=abc123":
-  version: 1.0.0
-  resolution: "foo@patch:foo@npm%3A1.0.0#./.yarn/patches/a.patch&./.yarn/patches/b.patch::version=1.0.0&hash=abc123"
-  checksum: 10c0/patched
-  languageName: node
-  linkType: hard
-"#;
-    std::fs::write(tmp.path(), content).unwrap();
-    let manifest = make_manifest(&[("foo", "^1.0.0")], &[]);
-    // Pin the failure to the multi-patch guard, not an unrelated parse error,
-    // so this can't pass for the wrong reason.
-    let err = parse(tmp.path(), &manifest).expect_err("multi-patch selector must fail");
-    assert!(
-        err.to_string().contains("multiple patch files"),
-        "expected the multi-patch guard to fire, got: {err}"
-    );
+fn a_package_can_have_several_berry_patches() {
+    let one =
+        "patch:foo@npm%3A1.0.0#./one.patch::version=1.0.0&hash=1a2b3c&locator=root%40workspace%3A.";
+    let two = "patch:foo@npm%3A1.0.0#./two.patch::locator=a%40workspace%3Apackages%2Fa";
+    let both = "patch:foo@npm%3A1.0.0#~/one.patch&~/packages/a/two.patch";
+    let twice = "patch:foo@patch%3Afoo@npm%253A1.0.0%23./one.patch%3A%3Aversion=1.0.0&hash=1a2b3c%26locator=root%2540workspace%253A.#~/packages/a/two.patch";
+    let read = |blocks: &[&str]| {
+        let mut content = String::from("__metadata:\n  version: 8\n  cacheKey: 10c0\n");
+        for spec in blocks {
+            content.push_str(&format!(
+                "\n\"foo@{spec}\":\n  version: 1.0.0\n  resolution: \"foo@{spec}\"\n  languageName: node\n  linkType: hard\n"
+            ));
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        parse(file.path(), &make_manifest(&[], &[])).map_err(|error| error.to_string())
+    };
+    for blocks in [
+        &[both][..],
+        &["npm:1.0.0", one, twice],
+        &[twice, one, "npm:1.0.0"],
+    ] {
+        let graph = read(blocks).unwrap();
+        assert_eq!(
+            graph.patched_dependencies,
+            [("foo@1.0.0".to_string(), "one.patch".to_string())].into(),
+            "{blocks:?}"
+        );
+        assert_eq!(
+            graph.stacked_patches,
+            [(
+                "foo@1.0.0".to_string(),
+                vec!["packages/a/two.patch".to_string()]
+            )]
+            .into(),
+            "{blocks:?}"
+        );
+    }
+    let error = read(&[one, two]).unwrap_err();
+    let expected =
+        "`foo@1.0.0` is patched in two ways, with `one.patch` and with `packages/a/two.patch`";
+    assert!(error.contains(expected), "{error}");
 }
 
 /// Yarn writes project-root-relative patch paths with a `~/` prefix
@@ -2267,29 +2283,28 @@ fn test_parse_berry_builtin_skip_is_meta_version_independent() {
     }
 }
 
-/// All-builtin multi-segment selectors (two compat shims joined with `&`) have
-/// no real file to apply, so they classify as `Skip`, never `Multiple`. The
-/// `Multiple` guard counts real paths *after* the builtin filter, so this
-/// guards against a regression that miscounts builtins toward the limit and
-/// wrongly hard-errors a perfectly normal two-builtin block.
+/// Yarn's own patches are no files, however many there are. A flag in front of the
+/// project's (`optional!`) isn't part of its path. Yarn lets a patch with one fail; here
+/// it is required.
 #[test]
-fn test_patch_protocol_all_builtin_multi_is_skip() {
-    let body = "fsevents@npm%3A2.3.2#builtin<compat/a>&optional!builtin<compat/b>::version=2.3.2&hash=df0bf1";
-    assert!(matches!(patch_protocol_path(body), PatchSelector::Skip));
-}
-
-/// Yarn's `optional` flag can prefix a *real* patch, not just a builtin. aube
-/// strips the `!`-delimited flags and keeps the path (it does not yet preserve
-/// the optionality: Yarn tolerates a failed apply, aube treats it as required;
-/// see the investigation's known limitations). Every other `!` test path is a
-/// builtin that gets filtered, so this pins the `!`-strip on a *kept* path.
-#[test]
-fn test_patch_protocol_optional_flag_on_real_patch_keeps_path() {
-    let body = "foo@npm%3A1.0.0#optional!./.yarn/patches/a.patch::version=1.0.0&hash=abc123";
-    assert!(matches!(
-        patch_protocol_path(body),
-        PatchSelector::Single { path, .. } if path == "./.yarn/patches/a.patch"
-    ));
+fn a_berry_patch_names_the_files_of_the_project() {
+    for (selector, files) in [
+        ("builtin<compat/a>&optional!builtin<compat/b>", &[][..]),
+        (
+            "optional!./.yarn/patches/a.patch",
+            &[".yarn/patches/a.patch"],
+        ),
+    ] {
+        let spec = format!("foo@patch:foo@npm%3A1.0.0#{selector}::version=1.0.0&hash=abc123");
+        let read = unpatched(&spec, ".").unwrap();
+        assert_eq!(
+            (read.source.as_str(), &read.files[..]),
+            (
+                "foo@npm:1.0.0",
+                &files.iter().map(|it| it.to_string()).collect::<Vec<_>>()[..]
+            )
+        );
+    }
 }
 
 /// One Yarn-shaped patch-selector segment (every form the grammar emits).
@@ -2307,35 +2322,28 @@ fn berry_patch_segment() -> impl Strategy<Value = String> {
 }
 
 proptest! {
-    /// The bug-class invariant: for any `&`-joined selector of Yarn-shaped
-    /// segments, a `PatchSelector::Single` path is always clean — never a
-    /// leftover `~` prefix and never a `builtin<…>` marker (the exact forms
-    /// that broke installs). Must hold across arbitrary combinations, with or
-    /// without `::`-params.
+    /// Whatever stands in a patch's `&`-joined list, a file read from it is a clean path:
+    /// no `~` in front, and no `builtin<…>`.
     #[test]
-    fn prop_patch_protocol_path_never_leaks_builtin_or_tilde(
+    fn prop_a_berry_patch_names_only_clean_paths(
         segments in prop::collection::vec(berry_patch_segment(), 1..4),
         with_params in any::<bool>(),
     ) {
         let params = if with_params { "::version=1.0.0&hash=deadbeef" } else { "" };
-        let body = format!("foo@npm%3A1.0.0#{}{params}", segments.join("&"));
-        if let PatchSelector::Single { path: p, .. } = patch_protocol_path(&body) {
-            prop_assert!(!p.is_empty(), "empty path from {body}");
-            prop_assert!(!p.starts_with('~'), "leaked ~ prefix {p:?} from {body}");
-            prop_assert!(
-                !(p.starts_with("builtin<") && p.ends_with('>')),
-                "leaked builtin marker {p:?} from {body}"
-            );
+        let spec = format!("foo@patch:foo@npm%3A1.0.0#{}{params}", segments.join("&"));
+        let files = unpatched(&spec, ".").unwrap().files;
+        let own = segments.iter().filter(|it| !it.contains("builtin<")).count();
+        prop_assert_eq!(files.len(), own, "{}", spec);
+        for file in files {
+            prop_assert!(file.starts_with(".yarn/patches/"), "{file:?} from {spec}");
         }
     }
 
-    /// Robustness: arbitrary garbage after `#` must never panic, and a
-    /// returned path is never empty.
+    /// Whatever stands behind the `#` must not panic, and a file has a name.
     #[test]
-    fn prop_patch_protocol_path_no_panic_on_arbitrary_input(selector in ".*") {
-        if let PatchSelector::Single { path, .. } = patch_protocol_path(&format!("foo#{selector}")) {
-            prop_assert!(!path.is_empty());
-        }
+    fn prop_a_berry_patch_can_have_any_text(selector in ".*") {
+        let read = unpatched(&format!("foo@patch:foo@npm%3A1.0.0#{selector}"), ".");
+        prop_assert!(read.is_some_and(|it| it.files.iter().all(|file| !file.is_empty())));
     }
 }
 
@@ -2542,7 +2550,7 @@ fn test_parse_berry_resolutions_patch_locator_resolves_and_records_patch() {
             .patched_dependencies
             .get("libphonenumber-js@1.12.38")
             .map(String::as_str),
-        Some("./.yarn/patches/libphonenumber-js+1.12.38.patch"),
+        Some(".yarn/patches/libphonenumber-js+1.12.38.patch"),
         "the patch file must be recorded so the linker applies it at materialize"
     );
 }
@@ -5782,7 +5790,7 @@ fn berry_reads_a_lockfile_with_the_projects_settings() {
     assert_eq!(extended, [("extra", "1.0.0")]);
     assert_eq!(
         graph.patched_dependencies["patched@1.0.0"],
-        "./packages/app/fix.patch"
+        "packages/app/fix.patch"
     );
     for (name, folder) in [
         ("beside", LocalSource::Portal("./beside".into())),

@@ -19,6 +19,7 @@
 
 use crate::{LocalSource, LockedPackage};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// Classification of a single `patchedDependencies` key. The `name` is
 /// the group a resolved version is matched against; borrows the source
@@ -103,10 +104,10 @@ fn split_name_selector(key: &str) -> Option<(&str, &str)> {
 /// trims to `*`, else `Range`; an invalid non-`*` selector errors; a
 /// bare/empty-selector key → `All`.
 ///
-/// One selector shape reaches further than pnpm's grammar: a
-/// `<protocol>:` tail. pnpm rejects it, bun accepts it, and a bun
-/// project in the wild uses it — opencode patches
-/// `ghostty-web@github:anomalyco/ghostty-web#83c0a07`. Bun does not
+/// One selector shape reaches further than pnpm's grammar: an address,
+/// either a `<protocol>:` tail or the path of an archive. pnpm rejects
+/// it, bun accepts it, and a bun project in the wild uses it — opencode
+/// patches `ghostty-web@github:anomalyco/ghostty-web#83c0a07`. Bun does not
 /// parse these keys at all: `Package.rs` hashes the whole key and
 /// `patchPackage.rs` looks a package up under `<name>@<resolution>`, so
 /// the key is an exact-match token over the package's resolved identity.
@@ -129,15 +130,14 @@ pub fn classify_patch_key(key: &str) -> Result<PatchKeyForm<'_>, InvalidPatchRan
     match classify_pnpm_patch_key(key) {
         Err(invalid) => {
             // Reached only once pnpm's own grammar has already rejected
-            // the selector, so no key that classifies today changes
-            // classification. A semver range cannot contain a `:`, so the
-            // two shapes cannot overlap either way, and the gate is a
-            // protocol TOKEN rather than the presence of a colon, so
-            // `foo@^^1:2` still errors.
+            // the selector, so no key of pnpm's changes classification.
+            // The gate is a protocol TOKEN rather than the presence of a
+            // colon, so `foo@^^1:2` still errors.
             let Some((name, selector)) = split_name_selector(key) else {
                 return Err(invalid);
             };
-            if crate::version_protocol(selector).is_some() {
+            let is_archive = LocalSource::path_looks_like_tarball(Path::new(selector));
+            if is_archive || crate::version_protocol(selector).is_some() {
                 return Ok(PatchKeyForm::Exact {
                     name,
                     version: selector,
@@ -569,6 +569,14 @@ mod tests {
                 version: "file:./vendor/pkg",
             }
         );
+        // `bun patch` writes a local archive's path as `bun.lock` has it.
+        assert_eq!(
+            classify_patch_key("pkg@./vendor/pkg-1.0.0.tgz").unwrap(),
+            PatchKeyForm::Exact {
+                name: "pkg",
+                version: "./vendor/pkg-1.0.0.tgz",
+            }
+        );
         // The gate is a protocol TOKEN, not the presence of a colon, so a
         // typo stays an error rather than becoming a key that silently
         // matches nothing.
@@ -588,6 +596,7 @@ mod tests {
         // it.
         for key in [
             "is-positive@file:./vendor",
+            "is-positive@vendor/is-positive.tgz",
             "ghostty-web@github:anomalyco/ghostty-web#83c0a07",
         ] {
             assert!(classify_patch_key(key).is_ok(), "bun grammar takes {key:?}");

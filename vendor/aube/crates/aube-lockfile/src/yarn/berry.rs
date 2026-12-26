@@ -117,7 +117,8 @@ pub(super) fn parse_berry_str(
     // Every workspace, by the dep_path its descriptors resolve to.
     let mut workspace_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
-    let mut patched_dependencies: BTreeMap<String, String> = BTreeMap::new();
+    // The files of each patched package, in the order in which Yarn applies them.
+    let mut patches: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Under `strict_unsupported_source` (nub), a block whose protocol the
     // reader can't resolve is RECORDED here (keyed by every header spec that
     // resolves to it) instead of being silently dropped, so the edge sites
@@ -195,32 +196,11 @@ pub(super) fn parse_berry_str(
             .iter()
             .find_map(|spec| spec_locator(spec))
             .and_then(|locator| locator_dir(&locator));
-        // The project's patch file, from the project root. Yarn has patches of its own
-        // as well (`builtin<compat/resolve>`), which are no files.
-        let (patch, is_patched_by_yarn_alone) = match parse_berry_spec(resolution)
-            .ok_or_else(malformed)?
-        {
-            (_, "patch", body) => match patch_protocol_path(body) {
-                PatchSelector::Single { path, in_project } => {
-                    let dir = declared_in.as_deref().filter(|_| !in_project);
-                    let path = rebase_on_workspace(dir.unwrap_or("."), Path::new(&path));
-                    (Some(path), false)
-                }
-                PatchSelector::Skip => (None, true),
-                PatchSelector::Multiple => {
-                    return Err(Error::parse(
-                        path,
-                        format!(
-                            "yarn berry patch block '{key_str}' lists multiple patch files in one selector; aube applies one patch per package"
-                        ),
-                    ));
-                }
-            },
-            _ => (None, false),
-        };
         // A patched package comes from where the package that Yarn patched does.
-        let source = unpatched(resolution).ok_or_else(malformed)?;
+        let Unpatched { source, files } =
+            unpatched(resolution, declared_in.as_deref().unwrap_or(".")).ok_or_else(malformed)?;
         let (res_name, res_protocol, res_body) = parse_berry_spec(&source).ok_or_else(malformed)?;
+        let is_patched_by_yarn_alone = files.is_empty() && source != resolution;
 
         // Yarn reads a local path relative to the workspace or package that declared
         // it; aube reads it from the project root, so rebase it.
@@ -266,7 +246,7 @@ pub(super) fn parse_berry_str(
             "npm" => None,
             // The patch would change the folder itself, which is the project's own. Yarn
             // leaves a link to nowhere.
-            "workspace" | "portal" | "link" if patch.is_some() => {
+            "workspace" | "portal" | "link" if !files.is_empty() => {
                 reject(&format!("patch:{res_protocol}"));
                 continue;
             }
@@ -373,11 +353,20 @@ pub(super) fn parse_berry_str(
             }
             continue;
         }
-        if let Some(patch) = patch {
-            patched_dependencies.insert(
-                format!("{res_name}@{version}"),
-                patch.to_string_lossy().replace('\\', "/"),
-            );
+        if !files.is_empty() {
+            let known = patches.entry(format!("{res_name}@{version}")).or_default();
+            // yarn.lock has each layer of a patched patch as a package too.
+            if files.starts_with(known) {
+                *known = files;
+            } else if !known.starts_with(&files) {
+                let [known, files] = [known, &files].map(|files| files.join("`, `"));
+                return Err(Error::parse(
+                    path,
+                    format!(
+                        "`{res_name}@{version}` is patched in two ways, with `{known}` and with `{files}`, and only one copy of it can be installed"
+                    ),
+                ));
+            }
         }
         resolution_of.insert(dep_path.clone(), resolution.to_string());
 
@@ -909,11 +898,21 @@ pub(super) fn parse_berry_str(
         }
     }
 
+    let mut patched_dependencies = BTreeMap::new();
+    let mut stacked_patches = BTreeMap::new();
+    for (package, mut files) in patches {
+        patched_dependencies.insert(package.clone(), files.remove(0));
+        if !files.is_empty() {
+            stacked_patches.insert(package, files);
+        }
+    }
+
     Ok(LockfileGraph {
         importers,
         packages,
         catalogs: used_catalogs,
         patched_dependencies,
+        stacked_patches,
         skipped_optional_dependencies: skipped_optional,
         ..Default::default()
     })
@@ -1119,6 +1118,21 @@ fn qualifier(spec: &str, key: &str) -> Option<String> {
     percent_decode(pairs.find(|(name, _)| *name == key)?.1)
 }
 
+/// The `parent` and the `name@range` in `parent/name@range`, a key of Yarn's `resolutions`.
+pub fn split_resolution(key: &str) -> (Option<&str>, &str) {
+    // A scoped ident carries its own `/`: `@s/parent/name`, `@s/name`.
+    let split = match key.strip_prefix('@') {
+        Some(rest) => rest
+            .find('/')
+            .and_then(|i| rest[i + 1..].find('/').map(|j| i + j + 3)),
+        None => key.find('/').map(|i| i + 1),
+    };
+    match split {
+        Some(i) => (Some(&key[..i - 1]), &key[i..]),
+        None => (None, key),
+    }
+}
+
 /// The first of yarn's ordered `resolutions` that rewrites `name@range` as
 /// declared by `from`, the declaring package's name and locator reference
 /// (`CorePlugin#reduceDependency`): `name` matches any declarer,
@@ -1162,17 +1176,7 @@ pub(super) fn yarn_resolution(
         if pattern.starts_with("*/") || pattern.starts_with("**/") {
             return None;
         }
-        // A scoped ident carries its own `/`: `@s/parent/name`, `@s/name`.
-        let split = match pattern.strip_prefix('@') {
-            Some(rest) => rest
-                .find('/')
-                .and_then(|i| rest[i + 1..].find('/').map(|j| i + j + 3)),
-            None => pattern.find('/').map(|i| i + 1),
-        };
-        let (parent, descriptor) = match split {
-            Some(i) => (Some(&pattern[..i - 1]), &pattern[i..]),
-            None => (None, pattern),
-        };
+        let (parent, descriptor) = split_resolution(pattern);
         if let Some(parent) = parent {
             let (parent_name, parent_ref) = split_ident(parent);
             let (from_name, from_ref) = from?;
@@ -1371,15 +1375,57 @@ pub(super) fn file_protocol_source(body: &str) -> LocalSource {
     }
 }
 
-/// The resolution of the package that Yarn patched, from under every `patch:` around it.
-/// Each has that package's whole resolution before its `#`, percent-encoded:
-/// `foo@patch:foo@file%3A./foo.tgz#./fix.patch`. A resolution without a patch is its own.
-fn unpatched(resolution: &str) -> Option<String> {
-    let mut source = resolution.to_string();
-    while let (_, "patch", body) = parse_berry_spec(&source)? {
-        source = percent_decode(strip_hash_fragment(body))?;
+/// A package without the patches that Yarn puts on it.
+pub struct Unpatched {
+    /// The package itself with its name: `foo@npm:1.0.0`, or `foo@file:./foo.tgz`.
+    pub source: String,
+    /// The project's patch files from its root, in the order in which Yarn applies them.
+    /// Yarn has patches of its own as well (`builtin<compat/resolve>`), which are no files.
+    pub files: Vec<String>,
+}
+
+/// Take every `patch:` off `spec`, a resolution, or a name with the range that a
+/// `package.json` in the directory `dir` has for it. Each stands around the whole spec that
+/// it patches, percent-encoded: `foo@patch:foo@file%3A./foo.tgz#./fix.patch`. `None` if one
+/// can't be decoded.
+pub fn unpatched(spec: &str, dir: &str) -> Option<Unpatched> {
+    let (mut source, mut files) = (spec.to_string(), Vec::new());
+    let mut dir = dir.to_string();
+    while let Some((_, "patch", body)) = parse_berry_spec(&source) {
+        let (inside, selector) = body.split_once('#').unwrap_or((body, ""));
+        let locator = spec_locator(selector).and_then(|locator| locator_dir(&locator));
+        let mut patches = patch_files(selector, locator.as_deref().unwrap_or(&dir));
+        patches.append(&mut files);
+        files = patches;
+        // Yarn takes what is within a patch from the root.
+        dir = ".".to_string();
+        source = percent_decode(inside)?;
     }
-    Some(source)
+    Some(Unpatched { source, files })
+}
+
+/// The project's files in what stands behind the `#` of a `patch:` in the directory `dir`,
+/// from the project's root.
+fn patch_files(selector: &str, dir: &str) -> Vec<String> {
+    let files = selector.split("::").next().unwrap_or_default().split('&');
+    files
+        .filter_map(|file| {
+            // Flags stand in front (`optional!`). Yarn 3 had a `~` for that one, which isn't
+            // the `~/` of the project's root.
+            let file = file.rsplit_once('!').map_or(file, |(_, file)| file);
+            let (dir, file) = match file.strip_prefix("~/") {
+                Some(file) => (".", file),
+                None => (dir, file.strip_prefix('~').unwrap_or(file)),
+            };
+            if file.starts_with("builtin<") && file.ends_with('>') {
+                return None;
+            }
+            let file = rebase_on_workspace(dir, Path::new(file));
+            let file = file.to_string_lossy().replace('\\', "/");
+            let file = file.trim_start_matches("./");
+            (!file.is_empty()).then(|| file.to_string())
+        })
+        .collect()
 }
 
 /// `spec` as it stands in a block's key, and without the `::a=1&b=2` that Yarn adds there,
@@ -1389,91 +1435,14 @@ fn with_and_without_qualifiers(spec: &str) -> impl Iterator<Item = &str> {
     [spec].into_iter().chain(without)
 }
 
-/// Classification of a Yarn `patch:` selector's real-file list.
-pub(super) enum PatchSelector {
-    /// Exactly one real patch file to apply. Its path starts at the project root
-    /// when written `~/…` (`in_project`), else at the folder of the workspace that
-    /// declares it.
-    Single { path: String, in_project: bool },
-    /// No real patch — all `builtin<…>` compat shims, or empty. Skip the entry.
-    Skip,
-    /// Two or more real patch files in one selector. aube stores one patch
-    /// path per package and can't represent this, so it's a hard error rather
-    /// than a partial apply (which would materialize a package that doesn't
-    /// match the lockfile).
-    Multiple,
-}
-
-/// Classify Yarn's `patch:` protocol body into a [`PatchSelector`].
-///
-/// Berry encodes patched npm packages as
-/// `name@patch:name@npm%3Aversion#<selector>::version=...&hash=...`.
-/// Aube applies a single patch through its existing git-diff materializer.
-///
-/// The selector is a `&`-joined list of patch paths (Yarn's
-/// `patchUtils.ts` grammar). `builtin<…>` segments are Yarn's internal
-/// compat shims with no project file to apply — aube ignores them (the
-/// package still resolves via its plain `npm:` block). `::`-params are split
-/// off first because they contain their own `&`. One real patch →
-/// [`PatchSelector::Single`]; all-builtin/empty → [`PatchSelector::Skip`];
-/// multiple real patches → [`PatchSelector::Multiple`] (Yarn permits this but
-/// its CLI never emits it).
-pub(super) fn patch_protocol_path(body: &str) -> PatchSelector {
-    let Some((_, after_hash)) = body.split_once('#') else {
-        return PatchSelector::Skip;
-    };
-    let selector = after_hash
-        .split_once("::")
-        .map(|(p, _)| p)
-        .unwrap_or(after_hash);
-    let mut reals = selector.split('&').filter_map(|path| {
-        // Strip `!`-delimited flags up to the last `!` (Yarn 4.0+).
-        let path = path.rsplit_once('!').map_or(path, |(_, p)| p);
-        let in_project = path.starts_with("~/");
-        // Strip the `~/` project-root prefix (Yarn 4.0+ `onProject`), or the
-        // legacy bare-`~` optional flag (Yarn 3.x, `~builtin<…>`). They never
-        // collide: a project path is `~/…` (slash), the flag is `~`+non-slash.
-        let path = if let Some(rest) = path.strip_prefix("~/") {
-            rest
-        } else if let Some(rest) = path.strip_prefix('~') {
-            rest
-        } else {
-            path
-        };
-        let is_builtin = path.starts_with("builtin<") && path.ends_with('>');
-        (!path.is_empty() && !is_builtin).then(|| (path.to_string(), in_project))
-    });
-    let Some((path, in_project)) = reals.next() else {
-        return PatchSelector::Skip;
-    };
-    if reals.next().is_some() {
-        return PatchSelector::Multiple;
-    }
-    PatchSelector::Single { path, in_project }
-}
-
-fn patch_spec_path(spec: &str) -> Option<String> {
-    let (_, protocol, body) = parse_berry_spec(spec)?;
-    if protocol != "patch" {
-        return None;
-    }
-    match patch_protocol_path(body) {
-        PatchSelector::Single { path, .. } => Some(path),
-        PatchSelector::Skip | PatchSelector::Multiple => None,
-    }
-}
-
 fn patch_spec_matches(
     spec: &str,
     pkg: &LockedPackage,
     patched_dependencies: &BTreeMap<String, String>,
 ) -> bool {
-    let Some(path) = patch_spec_path(spec) else {
-        return false;
-    };
-    patched_dependencies
-        .get(&pkg.spec_key())
-        .is_some_and(|expected| expected == &path)
+    let files = unpatched(spec, ".").map(|it| it.files).unwrap_or_default();
+    let expected = patched_dependencies.get(&pkg.spec_key());
+    matches!(&files[..], [file] if Some(file) == expected)
 }
 
 pub(super) fn strip_hash_fragment(s: &str) -> &str {

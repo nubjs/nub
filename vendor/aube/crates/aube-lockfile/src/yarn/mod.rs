@@ -58,7 +58,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) use berry::render_berry;
-pub use berry::{extended_project, write_berry};
+pub use berry::{Unpatched, extended_project, split_resolution, unpatched, write_berry};
 pub(crate) use classic::render_classic;
 pub use classic::write_classic;
 
