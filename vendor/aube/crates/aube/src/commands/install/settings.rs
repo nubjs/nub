@@ -664,13 +664,15 @@ pub(crate) fn resolve_trust_check(
     let ignore_after = resolved::trust_policy_ignore_after(ctx);
 
     // Where a pnpm project or its user sets the policy, it means what that pnpm
-    // makes of it, without the leniency that lets the check run unasked.
+    // makes of it, without the leniency that lets the check run unasked. pnpm has the
+    // setting since 10.21, so for an older one the check runs as if nobody had set it.
     let set_by_somebody = aube_settings::ResolveCtx {
         embedder_defaults: &[("trustPolicy".to_string(), "off".to_string())],
         ..*ctx
     };
     let engine = aube_util::engine_context();
-    let rules = match engine.read_branded_pnpm_config && is_on(&set_by_somebody) {
+    let has_policy = engine.read_branded_pnpm_config && engine.pnpm_reaches((10, 21, 0));
+    let rules = match has_policy && is_on(&set_by_somebody) {
         false => TrustRules::BuiltIn,
         true if engine.checks_locked_versions => TrustRules::Pnpm11,
         true => TrustRules::Pnpm10,

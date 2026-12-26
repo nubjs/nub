@@ -1048,11 +1048,34 @@ impl LockedPackage {
         }
     }
 
-    /// The hash `bun.lock` has for a GitHub package: that of the archive Bun installs it
-    /// from ([`HostedGit::bun_archive_url`]). Other lockfiles hash something else.
+    /// Whether `version` is the address that `bun.lock` has for a GitHub package.
+    pub fn has_bun_github_address(&self) -> bool {
+        self.version.starts_with("github:")
+    }
+
+    /// The hash of the archive that Bun installs a GitHub package from
+    /// ([`HostedGit::bun_archive_url`]). `bun.lock` has it beside the first digits of the
+    /// commit, and so does a lockfile that was made from it. Beside a whole commit, any
+    /// other lockfile has the hash of something else.
     pub fn bun_archive_integrity(&self) -> Option<&str> {
-        let from_bun = self.version.starts_with("github:");
+        let cut_short =
+            matches!(&self.local_source, Some(LocalSource::Git(git)) if git.is_cut_short());
+        let from_bun = self.has_bun_github_address() || cut_short;
         self.integrity.as_deref().filter(|_| from_bun)
+    }
+
+    /// Give a git package its whole `commit` where the lockfile has the first digits. The
+    /// hash that a converted lockfile has beside them isn't of the archive of a whole one.
+    pub fn complete_commit(&mut self, commit: &str) {
+        let in_bun_lock = self.has_bun_github_address();
+        let Some(LocalSource::Git(git)) = &mut self.local_source else {
+            return;
+        };
+        if git.is_cut_short() && !in_bun_lock {
+            git.integrity = None;
+            self.integrity = None;
+        }
+        git.resolved = commit.to_string();
     }
 
     /// Canonical `"name@version"` key used as a handle in patches,
@@ -1474,6 +1497,39 @@ mod locked_package_tests {
         ] {
             let dep = LockedPackage::without_version("dep", source);
             assert_eq!(dep.version_label("packages/app"), listed);
+        }
+    }
+
+    /// The hash beside the first digits of a commit is of Bun's archive, in any lockfile.
+    #[test]
+    fn a_completed_commit_drops_the_hash_of_buns_archive() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let hash = Some("sha512-bun".to_string());
+        for (version, locked, of_bun, kept) in [
+            ("1.0.0", &commit[..7], true, false),
+            ("github:acme/pkg#0123456", &commit[..7], true, true),
+            ("1.0.0", commit, false, true),
+        ] {
+            let mut pkg = pkg();
+            pkg.version = version.to_string();
+            pkg.integrity = hash.clone();
+            pkg.local_source = Some(LocalSource::Git(GitSource {
+                url: "https://github.com/acme/pkg.git".to_string(),
+                committish: None,
+                resolved: locked.to_string(),
+                integrity: hash.clone(),
+                subpath: None,
+            }));
+            let case = format!("{version} at {locked}");
+            assert_eq!(pkg.bun_archive_integrity().is_some(), of_bun, "{case}");
+
+            pkg.complete_commit(commit);
+            let Some(LocalSource::Git(git)) = &pkg.local_source else {
+                panic!("{case}: {:?}", pkg.local_source);
+            };
+            assert_eq!(git.resolved, commit, "{case}");
+            assert_eq!(git.integrity.is_some(), kept, "{case}");
+            assert_eq!(pkg.integrity.is_some(), kept, "{case}");
         }
     }
 

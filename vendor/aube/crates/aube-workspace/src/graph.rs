@@ -71,7 +71,8 @@ pub struct ProjectGraph {
     dependencies: Vec<BTreeSet<usize>>,
 }
 
-struct Siblings<'a> {
+/// The projects of a workspace, to look up which one a dependency is linked to.
+pub struct Siblings<'a> {
     projects: &'a [(&'a Path, &'a PackageJson)],
     by_name: HashMap<&'a str, Vec<usize>>,
     by_dir: HashMap<PathBuf, usize>,
@@ -80,22 +81,7 @@ struct Siblings<'a> {
 
 impl ProjectGraph {
     pub fn new(projects: &[(&Path, &PackageJson)], linking: &Linking, sections: Sections) -> Self {
-        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (idx, (_, manifest)) in projects.iter().enumerate() {
-            if let Some(name) = &manifest.name {
-                by_name.entry(name).or_default().push(idx);
-            }
-        }
-        let siblings = Siblings {
-            projects,
-            by_name,
-            by_dir: projects
-                .iter()
-                .enumerate()
-                .map(|(idx, (dir, _))| (lexical_normalize(dir), idx))
-                .collect(),
-            linking,
-        };
+        let siblings = Siblings::new(projects, linking);
         let dependencies = projects
             .iter()
             .map(|(dir, manifest)| {
@@ -167,9 +153,33 @@ fn declared(manifest: &PackageJson, sections: Sections) -> BTreeMap<&str, &str> 
     out
 }
 
-impl Siblings<'_> {
+impl<'a> Siblings<'a> {
+    pub fn new(projects: &'a [(&'a Path, &'a PackageJson)], linking: &'a Linking) -> Self {
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, (_, manifest)) in projects.iter().enumerate() {
+            if let Some(name) = &manifest.name {
+                by_name.entry(name).or_default().push(idx);
+            }
+        }
+        let by_dir = projects.iter().enumerate();
+        Siblings {
+            projects,
+            by_name,
+            by_dir: by_dir
+                .map(|(idx, (dir, _))| (lexical_normalize(dir), idx))
+                .collect(),
+            linking,
+        }
+    }
+
     /// The project a dependency that `manifest`, in `dir`, declares resolves to.
-    fn resolve(&self, dir: &Path, manifest: &PackageJson, name: &str, spec: &str) -> Option<usize> {
+    pub fn resolve(
+        &self,
+        dir: &Path,
+        manifest: &PackageJson,
+        name: &str,
+        spec: &str,
+    ) -> Option<usize> {
         let from_catalog = self.through_catalog(name, spec);
         match self.overridden(dir, manifest, name, spec, from_catalog.unwrap_or(spec)) {
             Some("-") => None,
