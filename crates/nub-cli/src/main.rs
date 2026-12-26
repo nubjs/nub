@@ -34,6 +34,7 @@ mod pm_engine;
 mod prefix;
 mod project_config;
 mod self_shim;
+mod shim_renewal;
 mod switches;
 mod verify_deps;
 
@@ -56,6 +57,14 @@ fn main() {
 fn run() -> Result<i32> {
     // Ahead of everything that opens a file.
     nub_core::node::spawn::remember_given_files();
+
+    // Before this process counts itself or takes anything out of its environment, as a
+    // shim of an older nub starts the newer one here.
+    //
+    // SAFETY: no other thread exists yet.
+    if let Some(code) = unsafe { shim_renewal::at_start() } {
+        nub_core::node::spawn::exit(code)
+    }
 
     // Next: a fresh invocation's ambient environment must be restored before
     // config discovery or logging can observe it, and the restore mutates the

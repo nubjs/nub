@@ -60,10 +60,10 @@ const NODE_SHIM_MARKER: &str = "# nub node shim";
 const NODE_SHIM_DIR_MARKER: &str = "nub/node-shim";
 
 /// The name the shim intercepts.
-const NODE: &str = "node";
+pub(crate) const NODE: &str = "node";
 
 /// The `<data dir>/nub/<leaf>` basename for this shim family.
-const NODE_SHIM_LEAF: &str = "node-shim";
+pub(crate) const NODE_SHIM_LEAF: &str = "node-shim";
 
 /// [`NODE_SHIM_LEAF`] for callers outside this crate (the CLI's migration path).
 pub const NODE_SHIM_LEAF_PUBLIC: &str = NODE_SHIM_LEAF;
@@ -159,8 +159,8 @@ pub(crate) fn is_node_shim_dir_shape(dir: &Path) -> bool {
 
 /// `nub node shim`: hardlink the running nub as `node` in [`node_shim_dir`] and
 /// return the entry for the CLI to report; [`add_node_path_block`] wires PATH
-/// separately. Idempotent — re-running re-links, which is how the shim is
-/// refreshed after `nub upgrade` (same story as the PM shims).
+/// separately. Idempotent — re-running re-links. After an update the link follows by
+/// itself ([`crate::pm::shim_origin`]).
 pub fn install_node_shim(nub_binary: &Path) -> Result<InstalledShim> {
     let dir = node_shim_dir()?;
     let mut report = shim::install_named_shims(&dir, &[NODE], nub_binary)?;

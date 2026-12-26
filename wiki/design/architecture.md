@@ -159,6 +159,16 @@ On Windows Server 2022, a start takes 47 ms through Node, 13 ms through the smal
 
 PowerShell and Git Bash prefer npm's own files, which Nub leaves alone, so they always go through Node.
 
+## Shims follow the installed Nub
+
+The commands that `nub pm shim` and `nub node shim` create are hard links to the binary, and an update puts a new file in its place. So each shim folder records its binary, and a shim that starts checks it.
+
+The record is a file named `.nub-binary` with the binary's path, size and modification time ([[crates/nub-core/src/pm/shim_origin.rs#RECORD]]). If those have changed, the shim links the whole folder again and starts itself anew ([[crates/nub-core/src/pm/shim_origin.rs#renewed]]), so the first command after an update already runs in the new version. For Homebrew the path is the one below `opt`, which leads to the current version.
+
+A folder without a record, or with the record of a Nub elsewhere, is taken over by the next global install: by its install script, or where none runs, as with npm 12 and pnpm, by the first `nub` ([[crates/nub-cli/src/shim_renewal.rs#at_start]]). A project's own Nub never does that. mise keeps each version in a folder of its own and picks one per project, so its shims stay on the version that made them until the command is repeated.
+
+A symlink would need no record, but three things break. npm 12 leaves the binary without its executable bit until the first `nub`, so `pnpm` and `node` would fail after every update. Homebrew and mise remove the folder of an old version. And on Linux a process that was started through a symlink sees only the binary's own path, while the `node` shim has to know that it is one, as it adds nothing to the Node it runs.
+
 ## The shell for scripts on Windows
 
 Windows has no POSIX shell, so Nub ships busybox beside its executable. `nub run` and the package manager run scripts in it, unless `script-shell` names another shell.

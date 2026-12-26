@@ -1702,12 +1702,13 @@ pub enum DropArg {
     Debugger,
 }
 
-/// The hidden verbs Nub starts itself with, or the engine's shims and Nub's GitHub
-/// Actions do.
+/// The hidden verbs Nub starts itself with, or the engine's shims, Nub's installers and
+/// its GitHub Actions do.
 fn is_reentry_verb(arg: &str) -> bool {
     arg == "__node-gyp-bootstrap"
         || arg == crate::pm_engine::git_checkout::VERB
         || arg == CACHE_REVISION_VERB
+        || arg == crate::shim_renewal::VERB
 }
 
 /// Prints what the cache key in `setup-node/action.yml` and `nubjs/setup-nub` ends in.
@@ -2631,6 +2632,10 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
     }
     if subcommand == CACHE_REVISION_VERB {
         println!("{}", aube_lockfile::graph_hash::BUILD_REVISION);
+        return Ok(0);
+    }
+    if subcommand == crate::shim_renewal::VERB {
+        crate::shim_renewal::after_install(&nub_core::node::spawn::current_nub_binary()?);
         return Ok(0);
     }
 
@@ -8814,16 +8819,14 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
                 .status()
                 .context("nub upgrade: could not start npm")?;
             let code = nub_core::node::spawn::exit_code_from_status(&status);
-            // npm wrote a NEW inode; existing shim hardlinks still carry the
-            // old bytes until `nub pm shim` re-links them.
             if code == 0 {
-                if let Some(msg) = shim_relink_reminder() {
-                    eprintln!("{msg}");
-                }
+                crate::shim_renewal::after_install(&nub_binary);
             }
             Ok(code)
         }
         UpgradeChannel::Homebrew => {
+            // Before the upgrade takes this version away.
+            let nub_binary = nub_core::pm::shim_origin::lasting_path(&nub_binary);
             println!("running `{HOMEBREW_UPGRADE_DISPLAY}`");
             // `brew update` first (#375): `brew upgrade` evaluates the formula
             // from the un-refreshed local tap, so a stale clone reports the
@@ -8846,9 +8849,7 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
                 .status()?;
             let code = nub_core::node::spawn::exit_code_from_status(&status);
             if code == 0 {
-                if let Some(msg) = shim_relink_reminder() {
-                    eprintln!("{msg}");
-                }
+                crate::shim_renewal::after_install(&nub_binary);
             }
             Ok(code)
         }
@@ -8864,9 +8865,7 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
         UpgradeChannel::Mise { tool, .. } => perform_mise_upgrade(&tool, target),
         UpgradeChannel::SelfOwned { install_dir } => {
             perform_selfowned_upgrade(&install_dir, target)?;
-            // nub owns the swapped-in binary's path — re-link the shims to the
-            // new inode in place (the post-upgrade re-link story).
-            relink_shims_after_selfowned(&install_dir);
+            crate::shim_renewal::after_install(&install_dir.join("bin").join(NUB_EXE));
             Ok(0)
         }
         UpgradeChannel::Unknown => {
@@ -11353,7 +11352,7 @@ fn list_pm_cache(pm_cache: &Path) -> Vec<String> {
 /// `nub pm shim`: hardlink the running nub under the six PM names
 /// in `~/.nub/shims`, write the marked PATH block into the shell profile
 /// (install.sh's mechanism), and verify reachability. Idempotent — re-running
-/// re-links, which is also how shims are refreshed after `nub upgrade`.
+/// re-links.
 fn run_pm_shim_install(args: &[String]) -> Result<i32> {
     use nub_core::pm::shim::{self, ProfileOutcome, ShimAction};
 
@@ -12305,7 +12304,11 @@ fn exec_under_project_node(cwd: &Path, bin: PathBuf, args: &[String]) -> Result<
 /// The final act: replace this process's image (Unix `exec` — one process, the
 /// PM owns the terminal/signals). Returns only on failure.
 #[cfg(unix)]
-fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> Result<i32> {
+pub(crate) fn exec_program(
+    program: &Path,
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    envs: &[(String, String)],
+) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
@@ -12321,7 +12324,11 @@ fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> R
 /// windows-latest CI leg (`tests/pm_shim_windows.rs` — both the `.cmd`
 /// fall-through and the node-run pinned PM).
 #[cfg(not(unix))]
-fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> Result<i32> {
+pub(crate) fn exec_program(
+    program: &Path,
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    envs: &[(String, String)],
+) -> Result<i32> {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     for (k, v) in envs {
@@ -12333,9 +12340,8 @@ fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> R
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }
 
-/// After a successful upgrade through a channel nub doesn't own (npm /
-/// homebrew), existing shims still hardlink the PRE-upgrade inode — remind the
-/// user to re-link. `None` when no shim dir exists (nothing to remind about).
+/// mise installs each version in a dir of its own, and which one is current depends on the
+/// project, so the shims don't follow. `None` when there are none.
 fn shim_relink_reminder() -> Option<String> {
     let mut notes = Vec::new();
     if nub_core::pm::shim::shim_dir().is_ok_and(|d| d.is_dir()) {
@@ -12350,29 +12356,6 @@ fn shim_relink_reminder() -> Option<String> {
             notes.join(" and ")
         )
     })
-}
-
-/// The self-owned channel owns the new binary's path, so re-link every installed
-/// shim family in place right after the swap (best-effort: a failure downgrades
-/// to the reminder). Covers both the PM shims and the persistent `node` shim.
-fn relink_shims_after_selfowned(install_dir: &Path) {
-    let new_bin = install_dir.join("bin").join(NUB_EXE);
-    if let Ok(dir) = nub_core::pm::shim::shim_dir()
-        && dir.is_dir()
-    {
-        match nub_core::pm::shim::install_shims(&new_bin) {
-            Ok(_) => println!("re-linked the PM shims in {}", dir.display()),
-            Err(e) => eprintln!("could not re-link the PM shims: {e:#} — run `nub pm shim`."),
-        }
-    }
-    if let Ok(dir) = nub_core::node::shim::node_shim_dir()
-        && dir.is_dir()
-    {
-        match nub_core::node::shim::install_node_shim(&new_bin) {
-            Ok(_) => println!("re-linked the node shim in {}", dir.display()),
-            Err(e) => eprintln!("could not re-link the node shim: {e:#} — run `nub node shim`."),
-        }
-    }
 }
 
 /// Human description of WHERE the resolved Node version requirement came from:
