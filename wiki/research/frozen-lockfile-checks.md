@@ -69,7 +69,7 @@ A package manager can leave a declared dependency out of its lockfile, and its o
 
 - An optional dependency Bun could not resolve stays in the project's block of `bun.lock` without a row under `packages`. Bun accepts that.
 - pnpm leaves an unresolved optional dependency out altogether. Its frozen install refuses the result, except from 11.28.0 in pnpm 11 and from 12.6 to 12.29. Since 12.30.0 the resolve fails in the first place. Nub takes a range such as `~12.6.0` for the newest release it can mean.
-- `trustPolicy: no-downgrade` can refuse every version of an optional dependency, or of something it requires. pnpm 10 and 11 stop. pnpm 12 leaves the optional dependency out, and does the same since 12.9.0 when only something it requires is refused. Its frozen install accepts the result. Since 12.30.0 it stops when the project itself or a local folder declares the optional one. Every release of pnpm 12 stops when the lockfile already has a version of that package, from that registry, that fits.
+- `trustPolicy: no-downgrade` can refuse every version of an optional dependency, or of something it requires. pnpm 10 and 11 stop. pnpm 12 leaves the optional dependency out, and does the same since 12.9.0 when only something it requires is refused. Its frozen install accepts the result, but up to 12.5 not if the project itself declares the optional one. Since 12.30.0 it stops when the project itself or a local folder declares the optional one. Every release of pnpm 12 stops when the lockfile already has a version of that package, from that registry, that fits.
 - A patch that matches no installed package is left out of `bun.lock` with a warning. pnpm fails the install instead.
 
 ## Settings `pnpm-lock.yaml` records
