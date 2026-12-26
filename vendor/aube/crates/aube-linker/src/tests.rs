@@ -384,16 +384,71 @@ fn precomputed_subdir_matches_recompute_with_graph_hashes() {
 }
 
 #[test]
+fn a_package_gets_the_other_version_of_itself_that_it_depends_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store/files"));
+    let index = |files: &[(&str, &str)]| {
+        let import = |(path, text): &(&str, &str)| {
+            let stored = store.import_bytes(text.as_bytes(), false).unwrap();
+            (path.to_string(), stored)
+        };
+        PackageIndex::from_iter(files.iter().map(import))
+    };
+    let mut graph = LockfileGraph::default();
+    let mut indices = BTreeMap::new();
+    // `kit` ships the version that it depends on.
+    for (name, shipped) in [
+        ("lib", None),
+        ("@acme/lib", None),
+        ("kit", Some(("node_modules/kit/index.js", "shipped"))),
+    ] {
+        for (version, dependency) in [("1.0.0", Some("1.1.0")), ("1.1.0", None)] {
+            let dep_path = format!("{name}@{version}");
+            let shipped = dependency.and(shipped);
+            let files: Vec<_> = [("index.js", version)].into_iter().chain(shipped).collect();
+            indices.insert(dep_path.clone(), index(&files));
+            let dependency = dependency.map(|version| (name.to_string(), version.to_string()));
+            let package = LockedPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                dependencies: dependency.into_iter().collect(),
+                dep_path: dep_path.clone(),
+                ..Default::default()
+            };
+            graph.packages.insert(dep_path, package);
+        }
+        let direct = DirectDep {
+            name: name.to_string(),
+            dep_path: format!("{name}@1.0.0"),
+            dep_type: DepType::Production,
+            specifier: None,
+        };
+        let importer = graph.importers.entry(".".to_string());
+        importer.or_default().push(direct);
+    }
+
+    for shared_store in [true, false] {
+        let project = dir.path().join(format!("project-{shared_store}"));
+        std::fs::create_dir_all(&project).unwrap();
+        let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, shared_store);
+        let own = |name: &str| project.join("node_modules").join(name).join("node_modules");
+        // The second time finds an entry without the link, as older versions left it.
+        for round in 0..2 {
+            linker.link_all(&project, &graph, &indices).unwrap();
+            for (name, found) in [("lib", "1.1.0"), ("@acme/lib", "1.1.0"), ("kit", "shipped")] {
+                let file = own(name).join(name).join("index.js");
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                assert_eq!(text, found, "{name}, {shared_store}, {round}");
+            }
+            std::fs::remove_dir_all(own("lib")).unwrap();
+        }
+    }
+}
+
+/// `react_ujs@3.3.0` depends on `react_ujs@^2.7.1`, and nothing installed that. There is no
+/// link to make then, and none that would get in the way of the package's own files.
+#[test]
 fn test_link_all_handles_self_referential_dep_at_different_version() {
-    // `react_ujs@3.3.0` (and other publish-script artifacts)
-    // declares its own name as a dep at a *different* version
-    // (`react_ujs: ^2.7.1`). The transitive-symlink pass would
-    // try to create a symlink at `node_modules/react_ujs`,
-    // which is exactly where the package's own files live —
-    // EEXIST. Skip self-name deps regardless of version so
-    // these install cleanly. `require('<self>')` from inside
-    // the package then resolves to its own files, matching how
-    // npm / pnpm / yarn end up after their hoisting passes.
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");
     std::fs::create_dir_all(&project_dir).unwrap();
@@ -411,8 +466,6 @@ fn test_link_all_handles_self_referential_dep_at_different_version() {
     indices.insert("react_ujs@3.3.0".to_string(), host_index);
 
     let mut host_deps = BTreeMap::new();
-    // Self-reference at a different version, the shape that
-    // triggered the EEXIST bug.
     host_deps.insert("react_ujs".to_string(), "^2.7.1".to_string());
 
     let mut packages = BTreeMap::new();
@@ -450,9 +503,11 @@ fn test_link_all_handles_self_referential_dep_at_different_version() {
         .link_all(&project_dir, &graph, &indices)
         .expect("install must succeed despite self-named dep");
     assert_eq!(stats.packages_linked, 1);
-    let host_index =
-        project_dir.join("node_modules/.aube/react_ujs@3.3.0/node_modules/react_ujs/index.js");
+    let host = project_dir.join("node_modules/.aube/react_ujs@3.3.0/node_modules/react_ujs");
+    let host_index = host.join("index.js");
     assert!(host_index.exists(), "host package files must be present");
+    let link = host.join("node_modules/react_ujs");
+    assert!(link.symlink_metadata().is_err(), "a link to nothing");
 }
 
 #[test]
