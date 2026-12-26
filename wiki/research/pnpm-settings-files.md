@@ -58,7 +58,7 @@ So the last three count in every project. The first is in [[vendor/aube/crates/a
 
 - A setting goes to `.npmrc` where it counts there, unless the workspace's yaml already gives it. The yaml outranks `.npmrc`, so the value is changed in the yaml.
 - The rest go to `pnpm-workspace.yaml`, and only a project that declares pnpm gets a new one. A setting that no pnpm has never goes there, because a pinned pnpm 12 stops on it.
-- With `--global`, a setting goes to `~/.npmrc`. pnpm 11 and 12 keep the user's settings in a global `config.yaml`, which Nub reads in such a project and doesn't write. The command then says that the project doesn't read the value, and names what works.
+- With `--global`, a setting goes to the user's `.npmrc`, which is `~/.npmrc` unless `NPM_CONFIG_USERCONFIG` names another file. pnpm 11 and 12 keep the user's settings in a global `config.yaml`, which Nub reads in such a project and doesn't write. The command then says that the project doesn't read the value, and names what works.
 - pnpm refuses some settings there because only a project can have them, `autoInstallPeers` for one. Asked of pnpm 11.29.1 and 12.30.1 for each setting that pnpm 12 has. The names are in [[crates/nub-cli/src/pm_engine/pnpm_settings.rs#PROJECT_ONLY]].
 - Where no file will do, the command names an option of `nub install` or a variable. The settings table lists more options than Nub has, so the option comes from Nub's own parser. The variable is one that the settings are read from.
 
@@ -147,3 +147,4 @@ Revision history.
 - 2026-12-24 — Added what `nub config set` names where no file sets a value.
 - 2026-12-24 — Added `lockfileDir` as a setting that npm and Bun projects don't have.
 - 2026-12-25 — Added what goes beside `neverBuiltDependencies`, measured on pnpm 9.15, 10.20, and 10.34.
+- 2026-12-25 — Added which file `--global` writes when `NPM_CONFIG_USERCONFIG` names one.

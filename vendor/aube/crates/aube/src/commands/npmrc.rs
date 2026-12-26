@@ -1,7 +1,7 @@
 //! In-place editor for `.npmrc` files.
 //!
 //! `aube login` / `aube logout` need to set or remove single keys in the
-//! user's `~/.npmrc` without disturbing the rest of the file. The registry
+//! user's `.npmrc` without disturbing the rest of the file. The registry
 //! crate already has a *reader* (`NpmConfig::load`) which collapses the
 //! file into a typed struct — that's lossy for rewriting (comments,
 //! ordering, env-var placeholders all get thrown away). This module keeps
@@ -145,7 +145,7 @@ impl NpmrcEdit {
     /// the final component when `path` is a symlink. Writes into a
     /// sibling temp file and `rename`s over the real target — on POSIX
     /// the rename is atomic, so a crash/OOM/disk-full mid-write leaves
-    /// the original `~/.npmrc` intact rather than truncated (which
+    /// the original file intact rather than truncated (which
     /// would silently wipe every stored auth token).
     pub fn save(&self, path: &Path) -> miette::Result<()> {
         // The user file holds settings and credentials for every project, so it
@@ -213,13 +213,12 @@ pub fn resolve_registry(flag: Option<&str>, scope: Option<&str>) -> miette::Resu
     Ok(config.registry)
 }
 
-/// `~/.npmrc`, in the folder the reader takes it from, or an error if we can't
+/// The user's `.npmrc`, which is the one that the reader takes, or an error if we can't
 /// locate the user's home directory.
 pub fn user_npmrc_path() -> miette::Result<PathBuf> {
-    let home = aube_registry::config::npmrc_home().ok_or_else(|| {
+    aube_registry::config::user_npmrc_path().ok_or_else(|| {
         miette!("could not locate home directory. set HOME or USERPROFILE to point at ~/.npmrc")
-    })?;
-    Ok(home.join(".npmrc"))
+    })
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -5507,6 +5507,72 @@ fn the_logins_in_pnpm_config_auth_go_to_their_registries_alone() {
             "{refusal}"
         );
         assert!(!refusal.contains("own-token"), "{refusal}");
+    }
+}
+
+/// `login` saves a token in the user's file that an install reads, and `logout` and
+/// `config set --global` edit the same one.
+#[test]
+fn a_login_is_saved_in_the_users_file_that_an_install_reads() {
+    let registry = Registry::start(&[Package {
+        spec: "leaf@1.0.0",
+        ..Default::default()
+    }]);
+    let host = registry.url.strip_prefix("http:").unwrap();
+    let older = format!("{host}:_authToken=older-token\n");
+    let (npm, pnpm) = ("npm@11.21.3", "pnpm@11.29.1");
+    let (own, other) = (".npmrc", "ci/npmrc");
+    for (row, (manager, variable, value, file)) in [
+        (npm, "NPM_CONFIG_USERCONFIG", "~/ci/npmrc", other),
+        (npm, "npm_config_userconfig", "~/ci/npmrc", other),
+        (pnpm, "NPM_CONFIG_USERCONFIG", "~/ci/npmrc", other),
+        (pnpm, "PNPM_CONFIG_USERCONFIG", "~/ci/npmrc", other),
+        (npm, "NPM_CONFIG_USERCONFIG", "", own),
+        // Only pnpm has this one.
+        (npm, "PNPM_CONFIG_USERCONFIG", "~/ci/npmrc", own),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = format!("{manager} {variable}={value}");
+        let project = registry.project_at_home(&format!("home-{row}"));
+        project.write(
+            "package.json",
+            &json!({ "packageManager": manager, "dependencies": { "leaf": "1.0.0" } }).to_string(),
+        );
+        std::fs::write(project.home.join(own), &older).unwrap();
+        let run = |args: &[&str]| {
+            let mut command = project.command(args);
+            command.env(variable, value).stdin(Stdio::piped());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command.spawn().expect("spawn nub");
+            // A command that takes no token may be done before it is written.
+            let _ = child.stdin.take().unwrap().write_all(b"saved-token\n");
+            let out = child.wait_with_output().expect("wait for nub");
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{case} {args:?}: {stderr}");
+            stderr
+        };
+        let read = |file: &str| std::fs::read_to_string(project.home.join(file));
+
+        run(&["login"]);
+        let saved = read(file).unwrap();
+        assert!(saved.contains(":_authToken=saved-token"), "{case}: {saved}");
+        run(&["install"]);
+        let sent = std::mem::take(&mut *registry.logins.lock().unwrap());
+        let is_it = |sent: &String| sent.ends_with(" Bearer saved-token");
+        assert!(
+            !sent.is_empty() && sent.iter().all(is_it),
+            "{case}: {sent:?}"
+        );
+        run(&["config", "set", "--global", "strict-ssl", "false"]);
+        let logged_out = run(&["logout"]);
+        assert!(logged_out.contains("Logged out of"), "{case}: {logged_out}");
+        let left = read(file).unwrap();
+        assert_eq!(left.trim(), "strict-ssl=false", "{case}");
+        if file != own {
+            assert_eq!(read(own).unwrap(), older, "{case}");
+        }
     }
 }
 

@@ -1,14 +1,14 @@
-//! `aube login` — store a registry auth token in the user's `~/.npmrc`.
+//! `aube login` — store a registry auth token in the user's `.npmrc`.
 //!
 //! Two flows are supported via `--auth-type`:
 //!
 //! - `legacy` (default): the token comes from `$AUBE_AUTH_TOKEN`, piped
 //!   stdin, or a masked interactive prompt — in that order — and is
-//!   written straight to `~/.npmrc` as `//host/:_authToken=<tok>`.
+//!   written straight to that file as `//host/:_authToken=<tok>`.
 //! - `web`: the npm OAuth web flow. POSTs `{registry}/-/v1/login`, opens
 //!   the returned `loginUrl` in the user's browser, and polls `doneUrl`
 //!   until the registry returns the minted token, which is then written
-//!   to `~/.npmrc` exactly like the legacy case.
+//!   to the file exactly like the legacy case.
 //!
 //! If `--scope` is given, the scope->registry mapping is written
 //! alongside the token so the next `aube install` will route that
@@ -32,7 +32,7 @@ pub struct LoginArgs {
     /// Use this registry for a scope, such as `@acme`.
     ///
     /// When set, the scope->registry mapping is also written to
-    /// `~/.npmrc`.
+    /// your user `.npmrc`.
     #[usage(long, value_name = "SCOPE")]
     pub scope: Option<String>,
     #[usage(flatten)]

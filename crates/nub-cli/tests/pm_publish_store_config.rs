@@ -1493,6 +1493,33 @@ fn config_auth_defaults_to_user_scope_unless_local_is_explicit() {
     assert!(!read(&ctx.home.join(".npmrc")).contains(key));
 }
 
+/// A login closes the file to other users, also one that names no registry. Any other
+/// setting leaves the file as it is.
+#[cfg(unix)]
+#[test]
+fn a_saved_login_is_for_the_files_owner_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let ctx = Ctx::new("config-login-mode", MANIFEST);
+    for (key, mode) in [
+        ("//registry.example.test/:_authToken", 0o600),
+        ("_authToken", 0o600),
+        ("_auth", 0o600),
+        ("username", 0o600),
+        ("save-exact", 0o644),
+    ] {
+        for (scope, dir) in [("--global", &ctx.home), ("--local", &ctx.project)] {
+            let npmrc = dir.join(".npmrc");
+            std::fs::write(&npmrc, "fetch-retries=3\n").unwrap();
+            std::fs::set_permissions(&npmrc, PermissionsExt::from_mode(0o644)).unwrap();
+            let (_, stderr, code) = ctx.run(&["config", "set", scope, key, "true"]);
+            assert_eq!(code, 0, "{key}, {scope}: {stderr}");
+            assert_eq!(read(&npmrc), format!("fetch-retries=3\n{key}=true\n"));
+            let found = std::fs::metadata(&npmrc).unwrap().permissions().mode() & 0o777;
+            assert_eq!(found, mode, "{key}, {scope}: {found:o}");
+        }
+    }
+}
+
 #[test]
 fn config_init_refuses_existing_files_and_removed_location_flag() {
     let ctx = Ctx::new("config-init-refuse", MANIFEST);
@@ -2196,7 +2223,10 @@ fn logout_names_the_logins_it_leaves() {
         });
         assert_eq!(left, says.iter().collect::<Vec<_>>(), "{row}");
         assert_eq!(stderr.contains("Logged out of"), named.is_none(), "{row}");
-        let kept = read(&ctx.home.join(".npmrc"));
+        let user = ctx.home.join(".npmrc");
+        let from = format!(" from {}", user.display());
+        assert_eq!(stderr.contains(&from), named.is_some(), "{row}");
+        let kept = read(&user);
         assert!(
             !kept.contains(if args == all { ":_authToken" } else { "@acme" }),
             "{row}"
