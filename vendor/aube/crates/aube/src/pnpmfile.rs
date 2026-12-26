@@ -710,8 +710,7 @@ async fn run_one_shot_hook(
         // zero-cost to guard.
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
+    let mut child = nub_given_files::start(|| cmd.spawn())
         .into_diagnostic()
         .wrap_err("failed to spawn `node` for pnpmfile hook — is node installed and on PATH?")?;
 
@@ -1129,7 +1128,7 @@ impl ReadPackageHost {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().into_diagnostic().wrap_err(
+        let mut child = nub_given_files::start(|| cmd.spawn()).into_diagnostic().wrap_err(
             "failed to spawn `node` for pnpmfile readPackage hook — is node installed and on PATH?",
         )?;
         let stdin = child

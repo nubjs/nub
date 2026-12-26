@@ -138,7 +138,7 @@ pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::proces
     const MAX_RETRIES: u32 = 5;
     let mut attempt = 0u32;
     loop {
-        match cmd.spawn() {
+        match nub_given_files::start(|| cmd.spawn()) {
             Ok(child) => return Ok(child),
             Err(e) => {
                 // std decodes EAGAIN as `WouldBlock` and ENOMEM as `OutOfMemory`.

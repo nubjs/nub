@@ -410,13 +410,11 @@ pub(super) fn parse_classic_str(
     // A yarn.lock records a name declared in several sections once.
     let no_ignored = std::collections::BTreeSet::new();
     let yarn1 = crate::SectionPrecedence::Yarn1;
-    for (name, range, dep_type) in
-        crate::declared_dependencies(manifest, &no_ignored, yarn1, |_| false)
-    {
+    for dep in crate::declared_dependencies(manifest, &no_ignored, yarn1, |_| false) {
         push_dep(
-            name,
-            range,
-            dep_type,
+            dep.name,
+            dep.range,
+            dep.dep_type,
             ".",
             &mut direct,
             &mut skipped_optional,
@@ -439,13 +437,11 @@ pub(super) fn parse_classic_str(
     // same way the root importer is built.
     for (member_dir, member_pj) in &member_manifests {
         let mut member_direct: Vec<DirectDep> = Vec::new();
-        for (name, range, dep_type) in
-            crate::declared_dependencies(member_pj, &no_ignored, yarn1, |_| false)
-        {
+        for dep in crate::declared_dependencies(member_pj, &no_ignored, yarn1, |_| false) {
             push_dep(
-                name,
-                range,
-                dep_type,
+                dep.name,
+                dep.range,
+                dep.dep_type,
                 member_dir,
                 &mut member_direct,
                 &mut skipped_optional,
@@ -1062,7 +1058,7 @@ fn project_requests(
         let ignored = BTreeSet::new();
         let declared: Option<BTreeMap<&str, &str>> = manifest.map(|manifest| {
             crate::declared_dependencies(manifest, &ignored, SectionPrecedence::Yarn1, |_| false)
-                .map(|(name, range, _)| (name.as_str(), range.as_str()))
+                .map(|dep| (dep.name.as_str(), dep.range.as_str()))
                 .collect()
         });
         let project = (importer != ".").then(|| {

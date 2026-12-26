@@ -19,7 +19,12 @@ pub(super) fn seed_direct_deps(
     queue: &mut VecDeque<ResolveTask>,
     importers: &mut BTreeMap<String, Vec<DirectDep>>,
 ) {
-    for (importer_path, manifest) in manifests {
+    // What npm's root has from elsewhere than the registry counts for all of them.
+    let is_npm = precedence == SectionPrecedence::Npm;
+    let (first, rest): (Vec<_>, Vec<_>) = manifests
+        .iter()
+        .partition(|(importer_path, _)| is_npm && importer_path == ".");
+    for (importer_path, manifest) in first.into_iter().chain(rest) {
         importers.insert(importer_path.clone(), Vec::new());
         for name in manifest
             .optional_dependencies
@@ -33,7 +38,12 @@ pub(super) fn seed_direct_deps(
         let links_members = importer_path == "." && precedence == SectionPrecedence::Npm;
         let member = move |name: &str| workspace_members.get(name).filter(|_| links_members);
         let mut linked_members = BTreeSet::new();
-        for (name, range, dep_type) in aube_lockfile::declared_dependencies(
+        for aube_lockfile::Declaration {
+            name,
+            range,
+            dep_type,
+            ..
+        } in aube_lockfile::declared_dependencies(
             manifest,
             ignored_optional_dependencies,
             precedence.for_importer(importer_path),

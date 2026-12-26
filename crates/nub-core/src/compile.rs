@@ -216,6 +216,16 @@ pub struct Manifest {
     /// Content hash (hex) of the app payload region — the app-extraction cache key.
     #[serde(default)]
     pub app_sha256: String,
+    /// Directories of the extracted app that no app file creates, `/`-separated and
+    /// relative to its root. A bundled module that reads its own location is told
+    /// the directory it had in the source tree, and when that held only code nothing
+    /// else in the payload would make it — while `__dirname + "/../data"` needs it
+    /// to exist, since the kernel resolves the `..` through it.
+    ///
+    /// Omitted when empty, which is most payloads and every manifest written before
+    /// the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_dirs: Vec<String>,
     /// Whether the bundle was minified (informational; affects nothing at runtime).
     #[serde(default)]
     pub minify: bool,
@@ -1023,6 +1033,7 @@ mod tests {
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "def456".into(),
+            app_dirs: Vec::new(),
             minify: false,
             install_message: None,
             node_flags: Vec::new(),
@@ -1056,6 +1067,7 @@ mod tests {
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "def456".into(),
+            app_dirs: Vec::new(),
             minify: true,
             install_message: Some("Setting up app".into()),
             // Non-empty on purpose: an empty vec round-trips through almost any
@@ -1115,6 +1127,7 @@ mod tests {
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "aa".into(),
+            app_dirs: Vec::new(),
             minify: false,
             install_message: None,
             // Empty here, so the pair covers both ends of the field.

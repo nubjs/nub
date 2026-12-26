@@ -389,6 +389,18 @@ jobs:
           mkdir -p .native-ci/musl
           cp "target/$target/release/nub" .native-ci/musl/nub
           cp "crates/nub-launcher/target/$target/release/nub-launcher" .native-ci/musl/nub-launcher
+      # Only the linkers in the `cross` images can show this, so the ci.yml launcher
+      # tests, which link on the runner, cannot stand in for it.
+      - name: Check the x64 launchers' segment alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd crates/nub-launcher
+          for libc in musl gnu; do
+            # A build script built in one image does not run in the other's older one.
+            CARGO_TARGET_DIR="$PWD/target/$libc" \
+              cross test --locked --target "x86_64-unknown-linux-$libc" segments_are_aligned
+          done
       # The fixture contract is the same as native-host's prebuilt mode. `bash`
       # is installed inside Alpine because the fixture is intentionally a shell
       # harness; all compile/install/run activity occurs in real musl userspace.

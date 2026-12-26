@@ -150,6 +150,7 @@ impl ProjectFold {
         let LockfileGraph {
             importers,
             required_peers,
+            recorded_declarations,
             packages,
             catalogs,
             times,
@@ -167,15 +168,25 @@ impl ProjectFold {
             registries_in_keys,
             // Of a workspace, which `project` isn't.
             unlinked_members: _,
+            nested_peers,
+            // Of one lockfile alone, see below.
+            npm_tree: _,
             // Stay in the project's lockfile, and the next write takes them from it.
             runtimes: _,
             extra_fields: _,
             bun_config_version: _,
             bun_lockfile_version: _,
         } = project;
+        // The tree of one lockfile has no place for another one's packages, so the
+        // linker plans one for all of them.
+        self.graph.npm_tree.clear();
         self.graph.registries_in_keys |= registries_in_keys;
+        self.graph.nested_peers.extend(nested_peers);
         self.graph.importers.extend(importers);
         self.graph.required_peers.extend(required_peers);
+        self.graph
+            .recorded_declarations
+            .extend(recorded_declarations);
         self.graph
             .workspace_extra_fields
             .extend(workspace_extra_fields);

@@ -28,23 +28,29 @@ use nub_core::compile::{
 use nub_core::node::discovery;
 use nub_core::node::version::{NodeVersion, VersionPin};
 use nub_core::version_management::{self, NodeArch, NodeOs};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
+mod absent;
 mod assets;
 pub mod bundle;
 mod closure;
 mod code_cache;
 mod external;
+mod http_import;
 mod icu;
 mod inject;
 mod inline;
+mod known_imports;
 mod launcher;
 mod loaders;
 mod metafile;
+mod names;
 mod native;
 mod native_layout;
+mod program_path;
 mod sea;
 mod unbundlable;
 mod version_info;
@@ -194,18 +200,12 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // `Path::strip_prefix` compares prefixes by variant and `VerbatimDisk != Disk`,
     // so leaving them verbatim makes every offset silently `None` on a Windows
     // build host. `canonicalize_for_bundler` exists for the same mismatch.
-    let mut mirror = bundle::ModuleMirror {
-        anchor: bundle::strip_verbatim_prefix(layout.anchor.clone(), cfg!(windows)),
-        entry_dir: bundle::strip_verbatim_prefix(entry_dir.to_path_buf(), cfg!(windows)),
-        materialized: Default::default(),
-    };
-    // Bundle output lands under the entry prefix, and each asset creates its own
-    // parents; nothing else in the payload makes a directory.
-    mirror.materialize(&layout.entry_prefix);
-    for asset in &layout.assets {
-        mirror.materialize(asset.rel.rsplit_once('/').map_or("", |(dir, _)| dir));
-    }
-    opts.bundle.module_mirror = mirror;
+    opts.bundle.module_mirror = bundle::ModuleMirror::new(
+        bundle::strip_verbatim_prefix(layout.anchor.clone(), cfg!(windows)),
+        bundle::strip_verbatim_prefix(entry_dir.to_path_buf(), cfg!(windows)),
+        !layout.assets.is_empty(),
+        Some(target.name_rules()),
+    );
 
     // The exact target Node must be known BEFORE bundling: it decides which
     // polyfills the preamble carries, and a static import cannot be tree-shaken
@@ -225,6 +225,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     } else {
         version_management::resolve_pin_for_platform(&pin, os, arch, musl, &cache_root)?
     };
+    let requirement = target_requirement(&gate_version, &target);
     opts.bundle.target_node = Some((
         gate_version.0.major,
         gate_version.0.minor,
@@ -553,6 +554,19 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     } else {
         false
     };
+    // The directories no file creates. The key below leaves them out: each is named
+    // in the text of the chunk that asked for it, so it cannot change alone.
+    let app_dirs: Vec<String> = bundled
+        .module_dirs
+        .iter()
+        .filter(|dir| !dir.is_empty())
+        .filter(|dir| {
+            !app_files
+                .iter()
+                .any(|file| Path::new(&file.name).starts_with(dir))
+        })
+        .cloned()
+        .collect();
     let app_sha = sha256_of_app(&app_files);
 
     // Compress AFTER `sha256_of_app` above: that hash is the extraction cache key
@@ -582,9 +596,13 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
             })
             .collect()
     } else {
+        // One compressor per thread, reused across the files it takes, and always the
+        // one-shot call. `zstd::encode_all` is the STREAMING encoder: it cannot see the
+        // input's length, so at level 19 every call sets up tables for the largest one,
+        // tens of megabytes, and a package shipped as files paid that once per file.
         app_files
-            .into_iter()
-            .map(|file| {
+            .into_par_iter()
+            .map_init(zstd::bulk::Compressor::default, |compressor, file| {
                 // The length the LAUNCHER will find on disk, so it is read before
                 // anything below can compress or move these bytes.
                 let plain_size = file.bytes.len() as u64;
@@ -607,7 +625,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
                     } else {
                         19
                     };
-                    zstd::encode_all(&file.bytes[..], level)
+                    compressor
+                        .set_compression_level(level)
+                        .and_then(|()| compressor.compress(&file.bytes))
                         .with_context(|| format!("zstd-compressing {}", file.name))?
                 };
                 Ok::<_, anyhow::Error>(nub_core::compile::AppFile {
@@ -644,6 +664,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         node_icu: node.icu,
         app_compressed: !inline_app,
         app_sha256: app_sha,
+        app_dirs,
         minify: opts.bundle.minify,
         install_message: Some(install_message(&opts)),
         node_flags: node_flags(&opts)?,
@@ -765,6 +786,13 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // still be repainting over the rows it is supposed to hand off to.
     drop(live);
 
+    if let Some((headline, body)) = requirement {
+        warn(
+            &headline,
+            &body.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+
     let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let facts = BuildFacts {
         size,
@@ -803,6 +831,37 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     };
     report_resolved_build(&out_path, &facts, &runtime_summary, &target);
     Ok(0)
+}
+
+/// What the machine that runs the artifact must have installed before its Node starts.
+///
+/// Said here because it can't always be said there: a single executable IS that Node, so
+/// the system's loader ends it before anything of ours runs. `version` is the floor
+/// under `--smol`, where a range that reaches an older line leaves the launcher a Node
+/// that starts.
+fn target_requirement(
+    version: &NodeVersion,
+    target: &TargetPlatform,
+) -> Option<(String, Vec<String>)> {
+    if target.os != TargetOs::Linux || target.musl {
+        return None;
+    }
+    let needed = nub_core::node::startup::requirement(version)?;
+    let mut body = vec!["Install it on the machine that runs this executable:".to_string()];
+    for (distributions, command) in needed.commands {
+        body.push(format!("{distributions}: {command}"));
+    }
+    body.push(format!(
+        "Or compile with --target {}, which doesn't need it.",
+        needed.other_line
+    ));
+    Some((
+        format!(
+            "Node {} needs {}, which most Linux images don't have",
+            version.0.major, needed.library
+        ),
+        body,
+    ))
 }
 
 /// The runtime row, split where its two tiers are.
@@ -2753,13 +2812,13 @@ fn build_node_blob(
     // Retained as manifest format headroom; `sha` stays the cache key. Both are
     // over the same decompressed bytes.
     let b3 = blake3::hash(&bytes).to_hex().to_string();
-    // Compressing a ~113 MB Node at zstd-19 takes ~20 s, and it was paid on every
-    // single compile even though the input never changes for a given Node and
+    // Compressing a ~113 MB Node at zstd-19 costs a minute of CPU, and it was paid on
+    // every single compile even though the input never changes for a given Node and
     // target. Keyed by the hash of the bytes being compressed, so a stale entry
     // is not expressible: different bytes are a different key.
     // A single-executable artifact IS this binary, so there is nothing to
     // compress and nothing to decompress at start — which is also what removes
-    // the ~20 s zstd-19 pass on a cache miss below.
+    // the zstd-19 pass on a cache miss below.
     if delivery == NodeDelivery::Verbatim {
         return Ok(EmbeddedNode {
             path: Some(node_bin),
@@ -2777,14 +2836,14 @@ fn build_node_blob(
     let blob = match std::fs::read(&cached) {
         Ok(blob) => blob,
         Err(_) => {
-            // Only on a cache MISS, which is the slow path — ~20 s for a
-            // ~113 MB Node. Worth a line of its own rather than a phase alone,
-            // because it names WHY this build is slower than the last one.
+            // Only on a cache MISS, which is the slow path. Worth a line of its own
+            // rather than a phase alone, because it names WHY this build is slower
+            // than the last one.
             note(&format!(
                 "Compressing Node ({:.0} MB) with zstd-19 …",
                 bytes.len() as f64 / 1_000_000.0
             ));
-            let blob = zstd::encode_all(&bytes[..], 19).context("zstd-19 compressing Node")?;
+            let blob = compress_node(&bytes).context("zstd-19 compressing Node")?;
             // Written through a temporary so a killed compile cannot leave a
             // truncated blob behind for the next one to read as complete.
             if let Some(dir) = cached.parent() {
@@ -2807,6 +2866,17 @@ fn build_node_blob(
         license,
         icu: icu.map(|l| l.join(",")).unwrap_or_default(),
     })
+}
+
+/// Zstd-19 over the whole Node binary, across every core. The frame does not depend on
+/// how many workers wrote it, so two machines still produce the same artifact.
+fn compress_node(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 19)?;
+    encoder.multithread(workers as u32)?;
+    encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
+    std::io::Write::write_all(&mut encoder, bytes)?;
+    encoder.finish()
 }
 
 /// The store root a target's Node is provisioned into. A NON-host Node must not
@@ -3992,6 +4062,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_glibc_linux_target_is_told_what_its_node_needs() {
+        let told = |major, triple: &str| {
+            target_requirement(
+                &NodeVersion::new(major, 0, 0),
+                &TargetPlatform::parse(triple).unwrap(),
+            )
+        };
+        for triple in ["linux-x64", "linux-arm64"] {
+            let (headline, body) = told(26, triple).unwrap();
+            assert!(
+                headline.starts_with("Node 26 needs libatomic.so.1"),
+                "{headline}"
+            );
+            assert!(body.iter().any(|line| line.contains("libatomic1")));
+            assert!(body.last().unwrap().contains("--target 24"));
+            assert!(told(24, triple).is_none());
+        }
+        for triple in ["linux-x64-musl", "darwin-arm64", "win32-x64"] {
+            assert!(told(26, triple).is_none(), "{triple}");
+        }
+    }
+
     /// `--icon` is checked before anything expensive runs, and by CONTENT rather
     /// than by extension — a PNG saved under a `.ico` name is the ordinary mistake
     /// and would embed into a resource Windows silently declines to draw.
@@ -4854,6 +4947,7 @@ mod tests {
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "app".into(),
+            app_dirs: Vec::new(),
             minify: false,
             install_message: None,
             node_flags: Vec::new(),
@@ -5880,6 +5974,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
             metafile: None,
@@ -5959,6 +6054,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
             metafile: None,
@@ -6015,6 +6111,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
             metafile: None,
@@ -6088,6 +6185,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
             metafile: None,
@@ -6133,6 +6231,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: vec![bundle::WorkerRoot {
                 entry: "worker-a.mjs".into(),
                 chunk: "worker-a-code.mjs".into(),
@@ -6185,6 +6284,7 @@ mod tests {
                 native_addons: Vec::new(),
                 external_imports: Vec::new(),
                 shipped_sources: Vec::new(),
+                module_dirs: Default::default(),
                 worker_roots: Vec::new(),
                 uses_worker: false,
                 metafile: None,

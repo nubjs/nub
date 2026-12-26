@@ -3,13 +3,22 @@
 //! macOS cannot open a pipe closed-on-exec in one step. A program that another thread
 //! starts in between holds on to it, and what reads the pipe waits until that program
 //! ends: a launch, a script's output, a probe of Node. When the program is a daemon that a
-//! script leaves running, that is forever. Other systems have no such gap, so nothing here
-//! does anything on them.
+//! script leaves running, that is forever. Other systems have no such gap, so [`only`] does
+//! nothing on them.
 //!
-//! Every launch that can overlap another one, of a program nub does not know to be brief,
-//! goes through [`only`].
+//! On every Unix the new process has all of nub's files until it runs the program. Linux
+//! runs no file that some process has open for writing ("Text file busy"). So a file that
+//! nub wrote and closed could still not be run while another launch was under way, and
+//! [`start`] lets one begin only when the one before is through. Linux says so a moment
+//! before it closes nub's files in the new process, so [`start`] also tries again.
+//!
+//! Every launch that can overlap another one goes through [`start`] or [`output`], and
+//! through [`only`] if nub does not know the program to be brief.
 
-use std::process::Command;
+use std::io::{self, ErrorKind};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// Note which files nub was started with. Call it before nub opens any of its own.
 pub fn remember() {
@@ -23,6 +32,57 @@ pub fn only(cmd: &mut Command) {
     macos::only(cmd);
     #[cfg(not(target_os = "macos"))]
     let _ = cmd;
+}
+
+/// Start a program through `spawn`, which returns once that runs.
+pub fn start<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match spawn() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && pause <= LONGEST_PAUSE => {
+                std::thread::sleep(pause);
+                pause *= 2;
+            }
+            started => return started,
+        }
+    }
+}
+
+/// Who still writes the file after half a second isn't a program that is starting.
+const LONGEST_PAUSE: Duration = Duration::from_millis(256);
+
+/// [`Command::output`] for a program that is brief.
+pub fn output(cmd: &mut Command) -> io::Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    start(|| cmd.spawn())?.wait_with_output()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::fs::{File, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_program_starts_once_nobody_writes_it_any_more() {
+        let name = format!("nub-still-written-{}", std::process::id());
+        let program = std::env::temp_dir().join(name);
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+        let writer = File::options().append(true).open(&program).unwrap();
+        let writes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        let out = output(&mut Command::new(&program));
+        writes.join().unwrap();
+        std::fs::remove_file(&program).unwrap();
+        assert!(out.unwrap().status.success());
+    }
 }
 
 #[cfg(target_os = "macos")]
