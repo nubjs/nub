@@ -593,6 +593,7 @@ dependencies = [
  "node-semver",
  "nub-home",
  "nub-host-guard",
+ "nub-http",
  "nub-output",
  "nub-package-json",
  "reflink-copy",
@@ -604,7 +605,6 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
- "webpki-root-certs",
 ]
 
 [[package]]
@@ -2864,6 +2864,15 @@ name = "nub-host-guard"
 version = "0.1.0"
 
 [[package]]
+name = "nub-http"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "tracing",
+ "webpki-root-certs",
+]
+
+[[package]]
 name = "nub-output"
 version = "0.1.0"
 dependencies = [
@@ -3629,6 +3638,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",

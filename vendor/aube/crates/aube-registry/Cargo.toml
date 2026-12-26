@@ -46,7 +46,7 @@ zip = { workspace = true }
 # graph too — through feature unification it switches every reqwest client
 # in the final binary to Hickory.
 default = ["rustls"]
-rustls = ["reqwest/rustls", "aube-util/rustls"]
+rustls = ["reqwest/rustls"]
 
 [dev-dependencies]
 tempfile = "3"

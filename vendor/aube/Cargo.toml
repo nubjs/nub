@@ -86,14 +86,10 @@ usage-rs = { version = "6", features = ["diagnostics", "completions", "validatio
 strum = { version = "0.28", features = ["derive"] }
 
 # HTTP
-# The TLS backend is deliberately NOT chosen here. Library crates must stay
-# backend-agnostic so embedders (mise) don't get rustls forced into their
-# build via feature unification. The aube binary gets rustls through
-# aube-registry's default features. Never enable reqwest's hickory-dns: it
-# switches every client in the final binary to Hickory, which loses
-# VPN-scoped and split DNS (see `aube_util::http::dns`).
+# The TLS backend comes with `nub-http`, which every client starts from. Never
+# enable reqwest's hickory-dns: it switches every client in the final binary to
+# Hickory, which loses VPN-scoped and split DNS (see `aube_util::http::dns`).
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "http2", "charset", "system-proxy", "gzip", "brotli", "zstd"] }
-webpki-root-certs = "1"
 
 # Hashing
 sha1 = "0.11"
@@ -221,6 +217,7 @@ aube-util = { path = "crates/aube-util", version = "2" }
 nub-host-guard = { path = "../../crates/nub-host-guard" }
 nub-given-files = { path = "../../crates/nub-given-files" }
 nub-home = { path = "../../crates/nub-home" }
+nub-http = { path = "../../crates/nub-http" }
 nub-output = { path = "../../crates/nub-output" }
 nub-package-json = { path = "../../crates/nub-package-json" }
 

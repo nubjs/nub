@@ -1,0 +1,25 @@
+# What every HTTP client of Nub starts from: the certificates it trusts, and no `Referer`.
+# Shared by nub-core, which downloads Node and package managers, and by the vendored
+# engine (through aube-util), so that a host one of them reaches is one the other reaches.
+#
+# SELF-CONTAINED MANIFEST (no `*.workspace = true`), for the reason given in
+# crates/nub-host-guard/Cargo.toml: nub-launcher and vendor/aube reach this crate
+# from workspaces of their own.
+[package]
+name = "nub-http"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/nubjs/nub"
+
+[dependencies]
+# rustls is the one TLS backend: no OpenSSL to find or to cross-compile.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+tracing = "0.1"
+webpki-root-certs = "1"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
