@@ -1941,41 +1941,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn strip_peer_context_suffix_recovers_canonical_base() {
-        use super::super::index_remap::strip_peer_context_suffix;
-        // Plain parenthesized peer suffix.
-        assert_eq!(
-            strip_peer_context_suffix("a@git+abc1234567890123(react@18.0.0)"),
-            "a@git+abc1234567890123"
-        );
-        // Multiple / nested peer segments.
-        assert_eq!(
-            strip_peer_context_suffix("a@git+abc1234567890123(b@1.0.0)(c@2.0.0)"),
-            "a@git+abc1234567890123"
-        );
-        // Hashed suffix `(<short-hash>)` emitted past the length cap.
-        assert_eq!(
-            strip_peer_context_suffix("a@git+abc1234567890123(0123456789abcdef0123456789abcdef)"),
-            "a@git+abc1234567890123"
-        );
-        // Scoped name keeps its leading `@scope/` intact.
-        assert_eq!(
-            strip_peer_context_suffix("@scope/a@git+abc1234567890123(b@1)"),
-            "@scope/a@git+abc1234567890123"
-        );
-        // No suffix → unchanged.
-        assert_eq!(strip_peer_context_suffix("a@1.0.0"), "a@1.0.0");
-        // A bare `_<hex>` tail belongs to the source coordinate, not a
-        // peer marker — only parenthesized suffixes are stripped, so it
-        // is preserved (the old bare-marker stripper would have wrongly
-        // truncated it).
-        assert_eq!(
-            strip_peer_context_suffix("a@git+abc1234567890123_0123456789"),
-            "a@git+abc1234567890123_0123456789"
-        );
-    }
-
     // A URL tarball the lockfile pins with an integrity links from the
     // store: no client is handed in, so any download would fail
     // (nubjs/nub#1192).

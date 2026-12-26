@@ -97,7 +97,7 @@ use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{
     AddConvention, Allow, AllowedSources, CheckoutSettings, LockfilePlace, NamelessMembers,
-    PackJson, PeerHoisting, TagStandIn, WorkspaceMembership,
+    PackJson, PeerHoisting, RebuildHooks, TagStandIn, WorkspaceMembership,
 };
 
 /// Serializes tests that touch the process-global engine state — the
@@ -1754,6 +1754,13 @@ fn apply_config_scope_as(
             Role::Npm if pins_npm_since(root, NPM_12) => PackJson::ByName,
             // Yarn prints events and Bun has no `--json`, so a script there expects npm's.
             Role::Npm | Role::Yarn | Role::Bun => PackJson::List,
+        };
+        c.rebuild_hooks = match role {
+            Role::Pnpm if !c.pnpm_reaches((12, 0, 0)) => RebuildHooks::Covered,
+            Role::Npm => RebuildHooks::Npm {
+                with_root: !pins_npm_since(root, NPM_12),
+            },
+            Role::Pnpm | Role::Nub | Role::Yarn | Role::Bun => RebuildHooks::LeftOut,
         };
         c.root_path_peers = match role {
             Role::Pnpm => c.pnpm_root_path_peers(),

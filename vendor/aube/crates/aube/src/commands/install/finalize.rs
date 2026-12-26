@@ -1,11 +1,11 @@
 use super::bin_linking::{
-    LinkAllBinsInput, ManagedBinLinks, bin_links_changed_by_scripts, is_built, link_all_bins,
-    materialized_pkg_dir, packages_in, remove_undeclared_bin_links, unbuilt_links,
+    LinkAllBinsInput, ManagedBinLinks, bin_links_changed_by_scripts, link_all_bins,
+    materialized_pkg_dir, packages_in, remove_undeclared_bin_links,
 };
 use super::dep_selection::DepSelection;
 use super::lifecycle::{
-    BuildCandidates, JailBuildPolicy, run_dep_lifecycle_scripts, run_importer_lifecycle,
-    run_link_lifecycle_scripts, trash_failed_optional_links, unreviewed_dep_builds,
+    BuildCandidates, JailBuildPolicy, run_dep_lifecycle_scripts, run_link_lifecycle_scripts,
+    trash_failed_optional_links, unreviewed_dep_builds,
 };
 use super::side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, forget_unbuilt, side_effects_cache_root,
@@ -608,74 +608,29 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // 7b. Each project's own lifecycle hooks, once its dependencies are
     //     linked so the scripts can use them: pnpm's
     //     `PROJECT_LIFECYCLE_STAGES`, or just the install stages when
-    //     devDependencies were left out. Projects go one at a time in
-    //     dependency order, a linearization of pnpm's topological
-    //     scheduling. npm builds linked members before the root's
-    //     scripts, so its stages take the root last. Skipped with
-    //     --ignore-scripts and under
-    //     `virtualStoreOnly` — scripts typically resolve binaries via
+    //     devDependencies were left out. Skipped with --ignore-scripts and
+    //     under `virtualStoreOnly` — scripts typically resolve binaries via
     //     `node_modules/.bin`, which doesn't exist in that mode.
-    //     A hook that's not defined in package.json is a silent no-op.
-    //     A hook that exits non-zero fails the install (fail-fast, matching pnpm).
-    if scripts.project_hooks() && !virtual_store_only && !skip_root_lifecycle {
+    if !virtual_store_only && !skip_root_lifecycle {
         let phase_start = std::time::Instant::now();
-        let include_dev = !dep_selection.prod_only();
-        let mut projects: Vec<_> = project_hook_importers.iter().collect();
-        if project_stages == super::ProjectStages::Npm {
-            projects.sort_by_key(|(importer_path, _)| importer_path == ".");
-        }
-        // A hook can build the directory that later projects link to, and with it
-        // the bins that their own hooks run.
-        let mut unbuilt = unbuilt_links(cwd, graph_for_link);
-        let mut relink_built = || -> miette::Result<()> {
-            if unbuilt.iter().any(|link| is_built(cwd, link)) {
-                relink_bins(graph_for_link)?;
-                unbuilt.retain(|link| !is_built(cwd, link));
-            }
-            Ok(())
+        let hooks = super::ProjectHooks {
+            scripts,
+            stages: project_stages,
+            include_dev: !dep_selection.prod_only(),
+            root_preinstall_ran_early,
+            has_workspace,
+            modules_dir_name,
+            copies: inject::ProjectCopies {
+                root_dir: cwd,
+                graph: graph_for_link,
+                aube_dir,
+                virtual_store_dir_max_length,
+                placements: placements_ref,
+            },
         };
-        let copies = inject::ProjectCopies {
-            root_dir: cwd,
-            graph: graph_for_link,
-            aube_dir,
-            virtual_store_dir_max_length,
-            placements: placements_ref,
-        };
-        for (importer_path, importer_manifest) in projects {
-            relink_built()?;
-            let project_dir = importer_project_dir(cwd, importer_path);
-            let hooks = project_stages.hooks(include_dev, importer_path == ".");
-            // Other projects can have a copy of this one, which lacks what the
-            // hooks build. Their own hooks come next and may load it.
-            let runs = |hook: &aube_scripts::LifecycleHook| {
-                importer_manifest.scripts.contains_key(hook.script_name())
-            };
-            let copied = (has_workspace && hooks.iter().any(runs))
-                .then(|| copies.of(Some(importer_path)))
-                .transpose()?;
-            for &hook in hooks {
-                if hook == aube_scripts::LifecycleHook::PreInstall
-                    && importer_path == "."
-                    && root_preinstall_ran_early
-                {
-                    continue;
-                }
-                run_importer_lifecycle(
-                    scripts,
-                    cwd,
-                    &project_dir,
-                    importer_path,
-                    modules_dir_name,
-                    importer_manifest,
-                    hook,
-                )
-                .await?;
-            }
-            if let Some(copied) = copied {
-                copies.fill_again(importer_path, &copied)?;
-            }
-        }
-        relink_built()?;
+        hooks
+            .run(project_hook_importers, || relink_bins(graph_for_link))
+            .await?;
         phase_timings.record("root_lifecycle", phase_start.elapsed());
     }
 

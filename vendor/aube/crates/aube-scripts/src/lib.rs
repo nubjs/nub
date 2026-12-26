@@ -1478,6 +1478,15 @@ pub const NPM_MEMBER_HOOKS: [LifecycleHook; 4] = [
 /// (`--prod`): the `prepare` family is a development step, so it is dropped.
 pub const PROJECT_INSTALL_HOOKS: [LifecycleHook; 3] = DEP_LIFECYCLE_HOOKS;
 
+/// What pnpm's `rebuild` runs for each project up to pnpm 11.
+pub const PNPM_REBUILD_HOOKS: [LifecycleHook; 5] = [
+    LifecycleHook::PreInstall,
+    LifecycleHook::Install,
+    LifecycleHook::PostInstall,
+    LifecycleHook::Prepublish,
+    LifecycleHook::Prepare,
+];
+
 /// What `remove` runs in each project losing a dependency, before anything
 /// is unlinked.
 pub const PRE_UNINSTALL_HOOKS: [LifecycleHook; 2] =

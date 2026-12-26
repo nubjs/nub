@@ -2625,7 +2625,7 @@ Skip all lifecycle scripts in `package.json`.
 Skips the project's own lifecycle hooks and the build scripts of every
 dependency, approved or not, for every command that would run them.
 `--ignore-scripts` and `--ignore-scripts=false` override it for one command.
-`rebuild` runs the scripts it is asked for either way, as in pnpm.
+`rebuild` builds the approved packages either way.
 
 Examples:
 

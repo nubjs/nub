@@ -917,6 +917,8 @@ pub struct EngineContext {
 
     pub pack_json: PackJson,
 
+    pub rebuild_hooks: RebuildHooks,
+
     /// Bundled ecosystem `packageExtensions` defaults an embedder supplies,
     /// applied as the LOWEST-precedence layer on top of the user/project
     /// extensions and the vendored catalogs. Additive only — `apply_package_extensions` uses
@@ -988,6 +990,18 @@ pub enum PackJson {
     List,
     /// An object with the packages by name, as in npm since 12.
     ByName,
+}
+
+/// The projects whose own scripts `rebuild` runs, after those of the packages. With the
+/// name of a package it runs none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebuildHooks {
+    /// With `--pending`, those whose scripts an install left out, as in pnpm 12.
+    LeftOut,
+    /// The one it runs in, or those that it is filtered to, as in pnpm up to 11.
+    Covered,
+    /// Every project of the workspace, as in npm, which leaves out the root since 12.
+    Npm { with_root: bool },
 }
 
 /// Whose rules [`ManifestExtensions`] follow.
@@ -1155,6 +1169,7 @@ impl Default for EngineContext {
             manifest_extensions: None,
             npm_ci_adds_optionals: false,
             pack_json: PackJson::OneOrList,
+            rebuild_hooks: RebuildHooks::LeftOut,
             bundled_package_extensions: None,
             enforce_package_extensions_checksum: false,
             default_script_shell: None,

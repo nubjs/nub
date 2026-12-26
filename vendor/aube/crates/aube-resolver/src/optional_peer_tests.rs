@@ -1543,6 +1543,39 @@ async fn a_relock_binds_one_version_for_every_range_a_member_declares() {
     }
 }
 
+/// Another member depends on 2.0.0 itself, and `any` takes only that. pnpm 10 binds the
+/// highest version to a range such as `^1.0.0`, but not to the one version an override names.
+#[tokio::test]
+async fn a_relock_keeps_the_one_version_that_a_peer_takes_for_pnpm_10() {
+    let packuments = [
+        ("any".to_string(), required_peer("any", "backend", "^2.0.0")),
+        ("old".to_string(), required_peer("old", "backend", "^1.0.0")),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ];
+    let overrides = OverrideMap::from([("old>backend".to_string(), "1.0.0".to_string())]);
+    let alone: &[(&str, &str)] = &[("old", "1.0.0")];
+    let beside_any: &[(&str, &str)] = &[("any", "1.0.0"), ("old", "1.0.0")];
+    for deps in [alone, beside_any] {
+        let mut resolver = resolver(packuments.clone())
+            .with_overrides(overrides.clone())
+            .with_peer_hoisting(PeerHoisting::Pnpm10);
+        let project = [
+            ("packages/a", deps),
+            ("packages/b", &[("backend", "2.0.0")]),
+        ];
+        let mut locked = None;
+        for round in ["fresh", "relocked", "relocked again"] {
+            let graph = relock(&mut resolver, &project, locked).await;
+            let old = direct(&graph, "packages/a", "old");
+            assert_eq!(old, Some("old@1.0.0(backend@1.0.0)"), "{round}, {deps:?}");
+            locked = Some(graph);
+        }
+    }
+}
+
 /// The copy of `debug` without `color` gave way to the one beside it, so every copy the
 /// lockfile holds binds the version out of range. `tool` was named before that.
 #[tokio::test]
@@ -2573,6 +2606,47 @@ async fn a_relock_reads_one_manifest_to_tell_a_peer_from_a_dependency() {
     }
     assert_eq!(*small.lock().unwrap(), ["/host/1.0.0"]);
     assert_eq!(*large.lock().unwrap(), ["/host/1.0.0", "/host"]);
+}
+
+/// An optional peer in range is bound again once its version has left the tree, and that takes
+/// the manifest of its package. The server answers for none of the three before it has been
+/// asked for all.
+#[tokio::test]
+async fn a_relock_reads_the_manifests_of_all_whose_peer_moves_at_once() {
+    use super::version_choice_tests::resolver_of;
+
+    let hosts = ["host", "other", "third"];
+    let packuments = hosts.map(|name| pkg(name, "1.0.0", &[("backend", ">=1.0.0")], &[]));
+    let backend = make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0");
+    let backend = ("backend".to_string(), backend);
+    let asked = hosts.map(|name| (name, "1.0.0"));
+    let served = packuments.clone().map(|(_, packument)| packument);
+    let (url, _, server) = crate::tests::serve_together(&served, &[&hosts]).await;
+    for pnpm in ["11.28.6", "12.30.1"] {
+        let peers = |graph: &LockfileGraph| hosts.map(|name| copies(graph, name).join(" "));
+        let bound = |version| hosts.map(|name| format!("{name}@1.0.0(backend@{version})"));
+
+        let all = packuments.iter().cloned().chain([backend.clone()]);
+        let before: &[(&str, &[(&str, &str)])] = &[
+            ("packages/a", &asked),
+            ("packages/b", &[("backend", "1.0.0")]),
+        ];
+        let old = members(&mut resolver_of(pnpm, false, all), before).await;
+        assert_eq!(peers(&old), bound("1.0.0"), "pnpm {pnpm}");
+
+        let mut resolver = resolver_of(pnpm, false, [backend.clone()]);
+        resolver.client = Arc::new(RegistryClient::new(&url));
+        let after: &[(&str, &[(&str, &str)])] = &[
+            ("packages/a", &asked),
+            ("packages/b", &[("backend", "2.0.0")]),
+        ];
+        let relocked = relock(&mut resolver, after, Some(old));
+        let graph = tokio::time::timeout(std::time::Duration::from_secs(5), relocked)
+            .await
+            .expect("one manifest was asked for after the other");
+        assert_eq!(peers(&graph), bound("2.0.0"), "pnpm {pnpm}");
+    }
+    server.abort();
 }
 
 /// What each `(project, package)` of `asked` has as `core` in a workspace whose own `core` is

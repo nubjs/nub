@@ -5,6 +5,7 @@
 //! versions of an optional peer only if the lockfile is asked for each of them.
 
 use super::{PickedPeers, canonical_tail};
+use crate::local_source::dep_path_for;
 use crate::locked_index::{is_same_package, kept_dependency};
 use crate::{FxHashMap, FxHashSet, Resolver};
 use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
@@ -146,6 +147,14 @@ impl<'g> RecordedPeers<'g> {
             }
         }
         found
+    }
+
+    /// Whether `version` of `peer` is an alias's in the lockfile, so that of another package.
+    pub(crate) fn is_aliased(&self, peer: &str, version: &str) -> bool {
+        let key = dep_path_for(peer, version);
+        let copies = self.lockfile.packages.range(key.clone()..);
+        let mut copies = copies.take_while(|(copy, _)| copy.starts_with(&key));
+        copies.any(|(copy, pkg)| canonical_tail(copy) == key && pkg.alias_of.is_some())
     }
 
     /// Whether an optional peer is hoisted at one of those versions before a higher one.

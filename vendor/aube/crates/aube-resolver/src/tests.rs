@@ -115,6 +115,7 @@ fn build_age_gate_resolves_dist_tag_range() {
         range_from_override: false,
         auto_peer: false,
         is_locked: false,
+        locked_for: None,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -152,6 +153,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         range_from_override: false,
         auto_peer: false,
         is_locked: false,
+        locked_for: None,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -201,6 +203,7 @@ fn build_no_match_falls_back_to_prereleases() {
         range_from_override: false,
         auto_peer: false,
         is_locked: false,
+        locked_for: None,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -510,6 +513,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         range_from_override: false,
         auto_peer: false,
         is_locked: false,
+        locked_for: None,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -674,6 +678,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         range_from_override: false,
         auto_peer: false,
         is_locked: false,
+        locked_for: None,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -711,6 +716,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         range_from_override: false,
         auto_peer: false,
         is_locked: false,
+        locked_for: None,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -737,6 +743,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         range_from_override: false,
         auto_peer: false,
         is_locked: false,
+        locked_for: None,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -10375,8 +10382,26 @@ pub(crate) async fn serve(
     Arc<std::sync::Mutex<Vec<String>>>,
     tokio::task::JoinHandle<()>,
 ) {
+    serve_together(packuments, &[]).await
+}
+
+/// [`serve`], but the packages of each group are there only if all of it is asked for at once.
+pub(crate) async fn serve_together(
+    packuments: &[aube_registry::Packument],
+    groups: &[&[&str]],
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let mut gates = BTreeMap::new();
+    for group in groups {
+        let gate = Arc::new(tokio::sync::Barrier::new(group.len()));
+        gates.extend(group.iter().map(|name| (format!("/{name}"), gate.clone())));
+    }
+    let gates = Arc::new(gates);
     let bodies: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(
         packuments
             .iter()
@@ -10390,7 +10415,7 @@ pub(crate) async fn serve(
         let requests = requests.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let bodies = bodies.clone();
+                let (bodies, gates) = (bodies.clone(), gates.clone());
                 let requests = requests.clone();
                 tokio::spawn(async move {
                     let mut buf = [0_u8; 4096];
@@ -10399,7 +10424,15 @@ pub(crate) async fn serve(
                     let path = request.split_whitespace().nth(1).unwrap_or("");
                     let path = path.replace("%2f", "/").replace("%2F", "/");
                     requests.lock().unwrap().push(path.clone());
-                    let head = match bodies.get(&path) {
+                    let is_whole = match gates.get(&path) {
+                        Some(gate) => {
+                            let wait = std::time::Duration::from_secs(10);
+                            tokio::time::timeout(wait, gate.wait()).await.is_ok()
+                        }
+                        None => true,
+                    };
+                    let body = bodies.get(&path).filter(|_| is_whole);
+                    let head = match body {
                         Some(body) => format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                             body.len()
@@ -10407,7 +10440,7 @@ pub(crate) async fn serve(
                         None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
                     };
                     socket.write_all(head.as_bytes()).await.unwrap();
-                    if let Some(body) = bodies.get(&path) {
+                    if let Some(body) = body {
                         socket.write_all(body).await.unwrap();
                     }
                 });
@@ -10499,6 +10532,49 @@ async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offlin
         [] as [String; 0],
         "all requests: {after:?}"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_relock_reads_all_meta_only_peers_at_once_for_pnpm_10() {
+    let hosts = ["debug", "follow", "send"];
+    let mut packuments = hosts.map(|name| make_packument(name, &["1.0.0"], "1.0.0"));
+    for host in &mut packuments {
+        let meta = host.versions.get_mut("1.0.0").unwrap();
+        let optional = aube_registry::PeerDepMeta { optional: true };
+        let peers = &mut meta.peer_dependencies_meta;
+        peers.insert("supports-color".to_string(), optional);
+    }
+    let color = make_packument("supports-color", &["7.2.0"], "7.2.0");
+    let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
+    let ranges = &mut chalk.versions.get_mut("4.1.2").unwrap().dependencies;
+    ranges.insert("supports-color".to_string(), "^7.1.0".to_string());
+    let packuments = [&packuments[..], &[chalk, color]].concat();
+    let (registry, _, server) = serve_together(&packuments, &[&hosts]).await;
+    let mut manifest = PackageJson::default();
+    let names = hosts.iter().chain(&["chalk"]);
+    let ranges = names.map(|name| (name.to_string(), "*".to_string()));
+    manifest.dependencies.extend(ranges);
+    let resolver = || {
+        let client = aube_registry::client::RegistryClient::new(&registry);
+        Resolver::new(Arc::new(client)).with_peer_hoisting(PeerHoisting::Pnpm10)
+    };
+
+    let mut locked = resolver().resolve(&manifest, None).await.unwrap();
+    // What a lockfile read gives back: no record of which peers were meta-only.
+    for package in locked.packages.values_mut() {
+        package.meta_only_peers.clear();
+    }
+    let relocked = resolver().resolve(&manifest, Some(&locked)).await.unwrap();
+
+    for host in hosts {
+        let key = format!("{host}@1.0.0");
+        assert!(
+            relocked.packages.contains_key(&key),
+            "one was asked for after the other, and got no answer: {:?}",
+            relocked.packages.keys()
+        );
+    }
     server.abort();
 }
 
@@ -11130,6 +11206,45 @@ async fn the_registry_is_asked_once_for_a_version_the_cache_lacks() {
         "{graph:?}"
     );
     assert!(requests.is_empty(), "{requests:?}");
+}
+
+#[tokio::test]
+async fn an_update_asks_for_all_that_can_move_at_once() {
+    let direct = ["holder", "x", "y"];
+    let below = ["a", "b", "c"];
+    let mut packuments = [&direct[..], &below]
+        .concat()
+        .into_iter()
+        .map(|name| make_packument(name, &["1.0.0"], "1.0.0"))
+        .collect::<Vec<_>>();
+    let holder = packuments[0].versions.get_mut("1.0.0").unwrap();
+    let ranges = below.map(|name| (name.to_string(), "^1.0.0".to_string()));
+    holder.dependencies.extend(ranges);
+    let (registry, requests, server) = serve_together(&packuments, &[&direct, &below]).await;
+    let mut manifest = PackageJson::default();
+    let ranges = direct.map(|name| (name.to_string(), "^1.0.0".to_string()));
+    manifest.dependencies.extend(ranges);
+    let resolver = || {
+        Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
+            &registry,
+        )))
+    };
+
+    let locked = resolver().resolve(&manifest, None).await.unwrap();
+    assert_eq!(locked.packages.len(), 6, "{:?}", locked.packages.keys());
+    requests.lock().unwrap().clear();
+    let installed = resolver().resolve(&manifest, Some(&locked)).await.unwrap();
+    assert_eq!(*requests.lock().unwrap(), [] as [&str; 0], "an install");
+    assert_eq!(installed.packages.len(), 6);
+
+    let updated = resolver()
+        .with_unlocked(".".to_string(), Arc::new(|_, _| true))
+        .resolve(&manifest, Some(&locked))
+        .await
+        .expect("an update asks for packages one after the other");
+    assert_eq!(updated.packages.len(), 6);
+    assert_eq!(requests.lock().unwrap().len(), 6, "an update");
+    server.abort();
 }
 
 /// The registry gave no answer, so nobody knows that the version doesn't exist.

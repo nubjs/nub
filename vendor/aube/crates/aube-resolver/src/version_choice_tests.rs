@@ -1626,6 +1626,41 @@ async fn an_optional_peer_takes_what_only_the_lockfile_has_where_pnpm_does() {
     }
 }
 
+/// What an alias provides for a peer is another package, and its version says nothing about
+/// the one that the peer names.
+#[tokio::test]
+async fn a_peer_that_an_alias_provides_is_not_looked_for_in_the_registry() {
+    let util = make_packument("util", &["1.0.0", "1.1.0"], "1.1.0");
+    let alt = make_packument("alt", &["1.1.0"], "1.1.0");
+    let (alias, hosts) = (("util", "npm:alt@1.1.0"), ("hosts", "1.0.0"));
+    let known = || {
+        let others = registry().into_iter().filter(|(name, _)| name != "util");
+        others.chain([("alt".to_string(), alt.clone())])
+    };
+    for pnpm in PEER_RELEASES {
+        let locked = resolver_of(pnpm, false, known());
+        let locked = resolve(locked, &[(".", vec![alias, hosts])], None).await;
+        for after in [vec![alias, hosts, ("other", "1.0.0")], vec![hosts]] {
+            for dedupe in [false, true] {
+                let (registry, requests, server) =
+                    crate::tests::serve(std::slice::from_ref(&util)).await;
+                let mut resolver = resolver_of(pnpm, dedupe, known());
+                resolver.client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
+                let (resolver, existing) = match dedupe {
+                    true => (lockfile_gives_versions(resolver, &locked), None),
+                    false => (resolver, Some(&locked)),
+                };
+                let graph = resolve(resolver, &[(".", after.clone())], existing).await;
+                let case = format!("{after:?}, dedupe {dedupe}, pnpm {pnpm}");
+                assert_eq!(*requests.lock().unwrap(), [""; 0], "{case}");
+                let own = |pkg: &LockedPackage| pkg.name == "util" && pkg.alias_of.is_none();
+                assert!(!graph.packages.values().any(own), "{case}");
+                server.abort();
+            }
+        }
+    }
+}
+
 /// Without `auto-install-peers`, only pnpm 12 looks at the lockfile for a missing peer, and
 /// from 12.21 on not for a required one.
 #[tokio::test]

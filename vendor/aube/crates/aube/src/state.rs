@@ -22,6 +22,7 @@ const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
 const BUILD_KEYS_FILE_NAME: &str = "build-keys.json";
 const LINKED_IMPORTERS_FILE_NAME: &str = "linked-importers.json";
+const SKIPPED_HOOKS_FILE_NAME: &str = "skipped-hooks.json";
 const UNFINISHED_FILE_NAME: &str = "link-in-progress";
 
 /// The install-state directory name, `.<name>-state`. Standalone aube:
@@ -59,7 +60,7 @@ fn resolve_paths_with(
     (modules_dir, state_dir)
 }
 
-fn state_dir(project_dir: &Path) -> PathBuf {
+pub(crate) fn state_dir(project_dir: &Path) -> PathBuf {
     resolve_paths(project_dir).1
 }
 
@@ -888,6 +889,34 @@ pub fn write_linked_importers(
     std::fs::create_dir_all(&state_path)?;
     let json = serde_json::to_vec(linked)?;
     aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_IMPORTERS_FILE_NAME), &json)
+}
+
+/// Record the importers whose own scripts `--ignore-scripts` left out, which
+/// `rebuild --pending` runs. An importer leaves the record once they have run.
+pub fn write_skipped_hooks(
+    project_dir: &Path,
+    skipped: &BTreeSet<String>,
+) -> Result<(), std::io::Error> {
+    let state_path = state_dir(project_dir);
+    let path = state_path.join(SKIPPED_HOOKS_FILE_NAME);
+    if skipped.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    remove_legacy_state_file(&state_path)?;
+    std::fs::create_dir_all(&state_path)?;
+    aube_util::fs_atomic::atomic_write(&path, &serde_json::to_vec(skipped)?)
+}
+
+/// What [`write_skipped_hooks`] recorded, and nothing for a tree that an older
+/// version installed.
+pub fn read_skipped_hooks(project_dir: &Path) -> BTreeSet<String> {
+    std::fs::read(state_dir(project_dir).join(SKIPPED_HOOKS_FILE_NAME))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 /// The importers the last install linked, and `None` when no install linked
@@ -2502,13 +2531,17 @@ pub fn remove_state(project_dir: &Path) -> Result<(), std::io::Error> {
 }
 
 /// Make the next install run in full, keeping the record of what this one
-/// linked.
+/// linked and which scripts it left out.
 pub fn invalidate_state(project_dir: &Path) -> Result<(), std::io::Error> {
     let state_path = state_dir(project_dir);
-    let kept: Vec<(&str, Vec<u8>)> = [LINKED_GRAPH_FILE_NAME, LINKED_IMPORTERS_FILE_NAME]
-        .into_iter()
-        .filter_map(|name| Some((name, std::fs::read(state_path.join(name)).ok()?)))
-        .collect();
+    let kept: Vec<(&str, Vec<u8>)> = [
+        LINKED_GRAPH_FILE_NAME,
+        LINKED_IMPORTERS_FILE_NAME,
+        SKIPPED_HOOKS_FILE_NAME,
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, std::fs::read(state_path.join(name)).ok()?)))
+    .collect();
     remove_state(project_dir)?;
     for (name, bytes) in kept {
         std::fs::create_dir_all(&state_path)?;

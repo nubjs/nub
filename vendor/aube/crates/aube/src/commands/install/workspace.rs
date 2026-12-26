@@ -7,7 +7,7 @@ use miette::Context;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub(super) struct WorkspaceInstallPlan {
+pub(crate) struct WorkspaceInstallPlan {
     pub workspace_packages: Vec<PathBuf>,
     pub has_workspace: bool,
     pub is_workspace_project: bool,
@@ -22,7 +22,17 @@ pub(super) struct WorkspaceInstallPlan {
     pub lifecycle_manifests: Vec<(String, aube_manifest::PackageJson)>,
 }
 
-pub(super) fn discover_workspace_plan(
+impl WorkspaceInstallPlan {
+    /// The directories of the workspace's projects, by the name that others depend on.
+    pub(crate) fn project_dirs(&self, cwd: &Path) -> BTreeMap<String, PathBuf> {
+        self.members
+            .iter()
+            .map(|(name, it)| (name.to_string(), importer_project_dir(cwd, &it.importer)))
+            .collect()
+    }
+}
+
+pub(crate) fn discover_workspace_plan(
     cwd: &Path,
     root_manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
@@ -106,14 +116,7 @@ pub(super) fn discover_workspace_plan(
     }
 
     let lifecycle_manifests = if has_workspace && link_all_workspace_importers {
-        order_lifecycle_manifests(
-            manifests
-                .iter()
-                .filter(|(importer, _)| aube_linker::is_physical_importer(importer))
-                .cloned()
-                .collect(),
-            &crate::commands::workspace_linking(cwd, Path::new("."))?,
-        )
+        in_script_order(cwd, &manifests)?
     } else {
         vec![(".".to_string(), root_manifest.clone())]
     };
@@ -977,6 +980,21 @@ fn member_config_mismatch(
         aube_lockfile::DriftStatus::Stale { reason } => Some(reason),
         aube_lockfile::DriftStatus::Fresh => None,
     }
+}
+
+/// The projects among `manifests` that have a directory of their own, in the order of
+/// [`order_lifecycle_manifests`].
+pub(crate) fn in_script_order(
+    cwd: &Path,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> miette::Result<Vec<(String, aube_manifest::PackageJson)>> {
+    let projects = manifests
+        .iter()
+        .filter(|(importer, _)| aube_linker::is_physical_importer(importer))
+        .cloned()
+        .collect();
+    let linking = crate::commands::workspace_linking(cwd, Path::new("."))?;
+    Ok(order_lifecycle_manifests(projects, &linking))
 }
 
 /// Importers in the order their install scripts run: a member after the members

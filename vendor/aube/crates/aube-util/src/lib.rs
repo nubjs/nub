@@ -53,9 +53,9 @@ pub use engine_context::{
     AddConvention, Allow, AllowedSources, BundledPackageExtensions, CandidatePeers,
     CheckoutSettings, CliSupportedArchitectures, EngineContext, ExtensionDialect, LockfilePlace,
     ManifestExtensions, NamelessMembers, OverridesHome, PNPM_MANIFEST_SETTINGS, PackJson,
-    PeerHoisting, PendingNode, PnpmRelease, PnpmYamlWriter, RootPathPeers, ScriptShell, TagStandIn,
-    WorkspaceMembership, WorkspaceNpmrc, engine_context, pnpm_yaml_since, set_engine_context,
-    update_engine_context,
+    PeerHoisting, PendingNode, PnpmRelease, PnpmYamlWriter, RebuildHooks, RootPathPeers,
+    ScriptShell, TagStandIn, WorkspaceMembership, WorkspaceNpmrc, engine_context, pnpm_yaml_since,
+    set_engine_context, update_engine_context,
 };
 pub use named_registry::{NamedRegistries, NamedRegistry};
 pub mod name_match;
