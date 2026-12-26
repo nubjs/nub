@@ -337,7 +337,7 @@ pub(crate) fn run_verb(
     use aube::commands as cmd;
     match spec.canonical {
         "publish" => run_publish(typed, args),
-        "pack" => run_wired!(PackCli, typed, args, cmd::pack::run),
+        "pack" => run_pack(typed, args),
         "version" => run_wired!(VersionCli, typed, args, cmd::version::run),
         "deprecate" => run_wired!(DeprecateCli, typed, args, cmd::deprecate::run),
         "undeprecate" => run_wired!(UndeprecateCli, typed, args, cmd::undeprecate::run),
@@ -354,9 +354,24 @@ pub(crate) fn run_verb(
     }
 }
 
-plain_verb_cli! {
+verb_cli! {
     /// Create the tarball `nub publish` would upload.
-    PackCli, "nub pack", aube::commands::pack::PackArgs
+    PackCli, "nub pack", {
+        #[usage(flatten)]
+        args: aube::commands::pack::PackArgs,
+        #[usage(flatten)]
+        filter: super::WorkspaceFilterFlags,
+    }
+}
+
+fn run_pack(typed: &str, args: &[String]) -> Result<i32> {
+    match PackCli::parse_argv(&format!("nub {typed}"), args) {
+        Parsed::Ok(cli) => {
+            let filter = cli.filter.effective_filter();
+            run_engine(cli.args, |args| aube::commands::pack::run(args, filter))
+        }
+        Parsed::Exit(code) => Ok(code),
+    }
 }
 plain_verb_cli! {
     /// Change the package's version, then commit and tag it.

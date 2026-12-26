@@ -915,6 +915,8 @@ pub struct EngineContext {
     /// the project declares no npm, since an older one can be what it uses.
     pub npm_ci_adds_optionals: bool,
 
+    pub pack_json: PackJson,
+
     /// Bundled ecosystem `packageExtensions` defaults an embedder supplies,
     /// applied as the LOWEST-precedence layer on top of the user/project
     /// extensions and the vendored catalogs. Additive only — `apply_package_extensions` uses
@@ -975,6 +977,17 @@ pub struct ManifestExtensions {
     /// Whether the project asks for a version of its package manager that has the feature.
     /// If not, an older one can have written the lockfile and ignored the field.
     pub is_pinned: bool,
+}
+
+/// What `pack --json` prints for one package and for several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackJson {
+    /// The package, or a list of several, as in pnpm.
+    OneOrList,
+    /// A list, as in npm up to 11.
+    List,
+    /// An object with the packages by name, as in npm since 12.
+    ByName,
 }
 
 /// Whose rules [`ManifestExtensions`] follow.
@@ -1141,6 +1154,7 @@ impl Default for EngineContext {
             database_extends_first: false,
             manifest_extensions: None,
             npm_ci_adds_optionals: false,
+            pack_json: PackJson::OneOrList,
             bundled_package_extensions: None,
             enforce_package_extensions_checksum: false,
             default_script_shell: None,

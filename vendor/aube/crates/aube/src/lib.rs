@@ -1200,7 +1200,7 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
         Some(Commands::Owner(args)) => {
             return Ok(Some(commands::npm_fallback::run("owner", &args)?));
         }
-        Some(Commands::Pack(args)) => commands::pack::run(args).await?,
+        Some(Commands::Pack(args)) => commands::pack::run(args, effective_filter.clone()).await?,
         Some(Commands::Patch(args)) => commands::patch::run(args).await?,
         Some(Commands::PatchCommit(args)) => commands::patch_commit::run(args).await?,
         Some(Commands::PatchRemove(args)) => commands::patch_remove::run(args).await?,

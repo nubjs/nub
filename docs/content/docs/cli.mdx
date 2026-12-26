@@ -877,7 +877,10 @@ nub pack [options]
 | `--dry-run` | List what would be packed without writing the tarball. |
 | `--ignore-scripts` | Skip pack lifecycle scripts. |
 | `--json` | Print JSON. |
+| `--out <path>` | Path to write the tarball to, with `%s` for the package's name and `%v` for its version. |
 | `--pack-destination <dir>` | Directory to write the tarball to. Defaults to the current one. |
+
+Also takes the [workspace](#workspace-options) options.
 
 ### `nub version`
 
