@@ -67,31 +67,31 @@ pub(crate) struct LinkDepBinsInput<'a> {
     pub(crate) preserved: Option<&'a PreservedBinLinks>,
 }
 
-pub(super) struct LinkAllBinsInput<'a> {
-    pub(super) project_dir: &'a Path,
-    pub(super) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
-    pub(super) modules_dir_name: &'a str,
-    pub(super) aube_dir: &'a Path,
-    pub(super) graph: &'a aube_lockfile::LockfileGraph,
-    pub(super) virtual_store_dir_max_length: usize,
-    pub(super) placements: Option<&'a aube_linker::HoistedPlacements>,
-    pub(super) ws_dirs: &'a BTreeMap<String, PathBuf>,
-    pub(super) manifests: &'a [(String, aube_manifest::PackageJson)],
-    pub(super) manifest: &'a aube_manifest::PackageJson,
-    pub(super) node_linker: aube_linker::NodeLinker,
-    pub(super) has_workspace: bool,
+pub(crate) struct LinkAllBinsInput<'a> {
+    pub(crate) project_dir: &'a Path,
+    pub(crate) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
+    pub(crate) modules_dir_name: &'a str,
+    pub(crate) aube_dir: &'a Path,
+    pub(crate) graph: &'a aube_lockfile::LockfileGraph,
+    pub(crate) virtual_store_dir_max_length: usize,
+    pub(crate) placements: Option<&'a aube_linker::HoistedPlacements>,
+    pub(crate) ws_dirs: &'a BTreeMap<String, PathBuf>,
+    pub(crate) manifests: &'a [(String, aube_manifest::PackageJson)],
+    pub(crate) manifest: &'a aube_manifest::PackageJson,
+    pub(crate) node_linker: aube_linker::NodeLinker,
+    pub(crate) has_workspace: bool,
     /// Layout-only pass (`--virtual-store-only`): no `.bin` is written at all.
-    pub(super) virtual_store_only: bool,
+    pub(crate) virtual_store_only: bool,
     /// The three inputs to [`super::default_trust::dep_build_scripts_may_run`],
     /// which decides whether the per-dep `.bin` pass runs. Kept as inputs
     /// rather than a pre-folded boolean so the link side and the lifecycle
     /// side cannot drift: the `defaultTrust` floor can authorize a package's
     /// build with no explicit allow rule, and those scripts need their own
     /// deps' CLIs on PATH.
-    pub(super) ignore_scripts: bool,
-    pub(super) has_any_allow_rule: bool,
-    pub(super) floor_may_allow_any: bool,
-    pub(super) preserved: Option<&'a PreservedBinLinks>,
+    pub(crate) ignore_scripts: bool,
+    pub(crate) has_any_allow_rule: bool,
+    pub(crate) floor_may_allow_any: bool,
+    pub(crate) preserved: Option<&'a PreservedBinLinks>,
 }
 
 /// Compute the on-disk directory a dep's materialized package lives
@@ -702,8 +702,8 @@ pub(crate) fn maybe_link_dep_bins(
 /// every one of those directories. Running this pass under hoisted would
 /// instead write a nested child's bins into the *enclosing* (often root)
 /// `.bin` — a shared directory whose contents are decided by pass order
-/// inside `link_all_bins`, which standalone callers like `rebuild` do not
-/// reproduce. Skipping keeps that directory owned by the ordered passes.
+/// inside `link_all_bins`. Skipping keeps that directory owned by the ordered
+/// passes.
 pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
     let LinkDepBinsInput {
         aube_dir,
@@ -831,7 +831,7 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
 /// This runs before dependency lifecycle scripts so builds can invoke their
 /// dependencies, then again after approved builds. The second pass refreshes
 /// packages whose lifecycle replaces a bin target.
-pub(super) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<ManagedBinLinks> {
+pub(crate) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<ManagedBinLinks> {
     let LinkAllBinsInput {
         project_dir,
         settings_ctx,

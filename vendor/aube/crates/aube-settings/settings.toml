@@ -2684,7 +2684,7 @@ docs = """
 Skips the project's own lifecycle hooks and the build scripts of every
 dependency, approved or not, for every command that would run them.
 `--ignore-scripts` and `--ignore-scripts=false` override it for one command.
-`rebuild` runs the scripts it is asked for either way, as in pnpm.
+`rebuild` builds the approved packages either way.
 """
 sources.cli = ["ignore-scripts"]
 sources.env = ["npm_config_ignore_scripts", "NPM_CONFIG_IGNORE_SCRIPTS", "AUBE_IGNORE_SCRIPTS"]

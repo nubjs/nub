@@ -582,6 +582,12 @@ pub enum ProjectStages {
     /// or not, and no `pnpm:devPreinstall`. Set by an embedder mirroring a
     /// typed npm command.
     Npm,
+    /// pnpm's `rebuild` up to 11: [`aube_scripts::PNPM_REBUILD_HOOKS`], without
+    /// `prepare` when devDependencies are left out.
+    PnpmRebuild,
+    /// npm's `rebuild`: [`aube_scripts::DEP_LIFECYCLE_HOOKS`] at the root and
+    /// [`aube_scripts::NPM_MEMBER_HOOKS`] in workspace members.
+    NpmRebuild,
 }
 
 impl ProjectStages {
@@ -594,7 +600,10 @@ impl ProjectStages {
             Self::Install if include_dev => &aube_scripts::PROJECT_LIFECYCLE_HOOKS,
             Self::Install | Self::InstallSome => &aube_scripts::PROJECT_INSTALL_HOOKS,
             Self::Npm if is_root => &aube_scripts::NPM_PROJECT_HOOKS,
-            Self::Npm => &aube_scripts::NPM_MEMBER_HOOKS,
+            Self::PnpmRebuild if include_dev => &aube_scripts::PNPM_REBUILD_HOOKS,
+            Self::PnpmRebuild => aube_scripts::PNPM_REBUILD_HOOKS.split_last().unwrap().1,
+            Self::NpmRebuild if is_root => &aube_scripts::DEP_LIFECYCLE_HOOKS,
+            Self::Npm | Self::NpmRebuild => &aube_scripts::NPM_MEMBER_HOOKS,
         }
     }
 }

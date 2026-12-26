@@ -37029,6 +37029,311 @@ fn a_rebuild_of_what_is_pending_builds_a_package_once() {
     }
 }
 
+/// Each script notes its project and the letter of its stage.
+const NOTING: &str = "const fs = require('fs');
+const [name, stage] = process.argv.slice(2);
+fs.appendFileSync(process.env.RAN, `${name}:${stage}\\n`);
+if (process.env.FAILS === stage) process.exit(1);
+if (process.env.REBUILDS && stage === 'O') {
+  const { spawnSync } = require('child_process');
+  const env = { ...process.env, REBUILDS: '' };
+  const again = spawnSync(process.env.REBUILDS, ['rebuild'], { stdio: 'inherit', env });
+  process.exit(again.status ?? 1);
+}
+";
+
+/// The scripts of the project `name` for these stages.
+fn noting(name: &str, stages: &str) -> Value {
+    let to_root = if name == "app" { "" } else { "../../" };
+    let scripts = [
+        ("preinstall", 'P'),
+        ("install", 'I'),
+        ("postinstall", 'O'),
+        ("prepublish", 'L'),
+        ("preprepare", 'r'),
+        ("prepare", 'R'),
+        ("postprepare", 't'),
+    ];
+    let scripts = scripts.iter().filter(|(_, it)| stages.contains(*it));
+    let script = |(hook, it): &(&str, char)| {
+        let script = format!("node {to_root}noting.cjs {name} {it}");
+        (hook.to_string(), Value::String(script))
+    };
+    scripts.map(script).collect::<Map<_, _>>().into()
+}
+
+/// `native` and `other`, whose builds note their names.
+fn packages_that_note_their_builds() -> Registry {
+    let package = |spec, postinstall| Package {
+        spec,
+        postinstall,
+        ..Default::default()
+    };
+    Registry::start(&[
+        package(
+            "native@1.0.0",
+            "require('fs').appendFileSync(process.env.RAN, 'native\\n')",
+        ),
+        Package {
+            runs: true,
+            ..package(
+                "other@1.0.0",
+                "require('fs').appendFileSync(process.env.RAN, 'other\\n')",
+            )
+        },
+    ])
+}
+
+impl Registry {
+    /// A workspace with scripts of its own in `app`, its root, in `a`, and in `z`, which `a`
+    /// depends on. `app` has the package `native`, and `a` has `other`.
+    fn noting_workspace(&self, manager: &str) -> Project {
+        let mut root = json!({ "scripts": noting("app", "PIOLrRt"),
+            "dependencies": { "native": "1.0.0" } });
+        if !manager.starts_with("pnpm") {
+            root["allowScripts"] = json!({ "native": true, "other": true });
+        }
+        let a = json!({ "scripts": noting("a", "PIOLrRt"),
+            "dependencies": { "other": "1.0.0", "z": "1.0.0" } });
+        let z = json!({ "scripts": noting("z", "O") });
+        let mut project = self.workspace(manager, &root, &[("a", a), ("z", z)]);
+        project.home = project.dir.with_extension("home");
+        project.write("noting.cjs", NOTING);
+        if manager.starts_with("pnpm") {
+            let settings = "packages: ['packages/*']\nlinkWorkspacePackages: true\n\
+                dangerouslyAllowAllBuilds: true\n";
+            project.write("pnpm-workspace.yaml", settings);
+        }
+        project
+    }
+}
+
+/// Whether `nub <args>` succeeds, and what it ran: the packages first, then each project
+/// with its stages, as in `native a:PIO`.
+fn what_ran(project: &Project, args: &str, env: &[(&str, &str)]) -> (bool, String) {
+    let log = project.home.with_extension("ran");
+    std::fs::write(&log, "").unwrap();
+    let args: Vec<&str> = args.split(' ').collect();
+    let mut command = project.command(&args);
+    let command = command.env("CI", "false").env("RAN", &log);
+    let out = command.envs(env.iter().copied()).output().unwrap();
+    let mut ran: Vec<String> = Vec::new();
+    for line in std::fs::read_to_string(&log).unwrap().lines() {
+        let stage = line.split_once(':');
+        let same = |(name, _): &(&str, &str)| {
+            let last = ran.last().and_then(|it| it.split_once(':'));
+            last.is_some_and(|(last, _)| last == *name)
+        };
+        match stage.filter(same) {
+            Some((_, stage)) => ran.last_mut().unwrap().push_str(stage),
+            None => ran.push(line.to_string()),
+        }
+    }
+    // Packages can be built at the same time.
+    for run in ran.chunk_by_mut(|a, b| a.contains(':') == b.contains(':')) {
+        if !run[0].contains(':') {
+            run.sort();
+        }
+    }
+    print!("{}", String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), ran.join(" "))
+}
+
+/// As measured with each release, except that pnpm up to 11 builds the packages of the root alone
+/// in the root of a workspace. npm runs the root's scripts first.
+#[test]
+fn rebuild_runs_the_projects_own_scripts_as_the_declared_manager_does() {
+    let registry = packages_that_note_their_builds();
+    let pnpm_10 = [
+        ("", "rebuild --pending", "native other app:PIOLR"),
+        ("", "rebuild", "native other app:PIOLR"),
+        ("", "-r rebuild", "native other app:PIOLR z:O a:PIOLR"),
+        ("", "--filter a rebuild", "other a:PIOLR"),
+        ("packages/a", "rebuild --pending", "a:PIOLR"),
+        ("", "rebuild native", "native"),
+        (
+            "",
+            "rebuild --config.ignore-scripts=true --pending",
+            "app:PIOLR",
+        ),
+    ];
+    let pnpm_12 = [
+        ("", "rebuild", "native other"),
+        ("", "rebuild --config.ignore-scripts=true --pending", ""),
+        ("", "rebuild --pending native", "native"),
+        ("", "--filter a rebuild --pending", "a:PIOrRt"),
+        ("packages/a", "rebuild --pending", "app:PIOrRt z:O"),
+        ("", "rebuild --pending", ""),
+        ("packages/a", "rebuild", "native other"),
+    ];
+    let npm_11 = [
+        ("", "rebuild", "native other z:O a:PRIO app:PIO"),
+        ("packages/a", "rebuild", "native other z:O a:PRIO app:PIO"),
+        ("", "rebuild native", "native"),
+        ("", "rebuild --config.ignore-scripts=true", "native other"),
+        // What npm's `rebuild` doesn't run is still pending.
+        ("", "rebuild --pending", "app:PIOrRt a:PIOrRt"),
+    ];
+    let npm_12 = [
+        ("", "rebuild", "native other z:O a:PRIO"),
+        ("packages/a", "rebuild", "native other z:O a:PRIO"),
+    ];
+    for (manager, rows) in [
+        ("pnpm@10.34.10", &pnpm_10[..]),
+        ("pnpm@11.29.1", &pnpm_10),
+        ("pnpm@12.0.0", &pnpm_12),
+        ("", &pnpm_12),
+        ("npm@11.21.3", &npm_11),
+        ("npm@12.0.0", &npm_12),
+    ] {
+        let project = registry.noting_workspace(manager);
+        let install = what_ran(&project, "install --ignore-scripts", &[]);
+        assert_eq!(install, (true, String::new()), "{manager}");
+        for (dir, args, expected) in rows {
+            let within = Project {
+                dir: project.dir.join(dir),
+                home: project.home.clone(),
+            };
+            let ran = what_ran(&within, args, &[]);
+            assert_eq!(ran, (true, expected.to_string()), "{manager} {dir} {args}");
+        }
+    }
+
+    for (manager, expected) in [
+        ("pnpm@11.29.1", "native other app:PIOL"),
+        ("pnpm@12.30.1", "native other app:PIO z:O a:PIO"),
+    ] {
+        let project = registry.noting_workspace(manager);
+        project.nub_outside_ci(&["install", "--prod", "--ignore-scripts"]);
+        let ran = what_ran(&project, "rebuild --pending", &[]);
+        assert_eq!(ran, (true, expected.to_string()), "{manager} --prod");
+    }
+}
+
+/// Until they have run, that is: a script can fail.
+#[test]
+fn the_scripts_that_an_install_left_out_are_pending() {
+    let registry = packages_that_note_their_builds();
+    let all = "app:PIOrRt z:O a:PIOrRt";
+    for manager in ["pnpm@12.0.0", ""] {
+        let project = registry.noting_workspace(manager);
+        for (args, fails, expected) in [
+            ("install --ignore-scripts", "", String::new()),
+            ("rebuild --pending", "R", "native other app:PIOrR".into()),
+            ("rebuild --pending", "", all.into()),
+            ("rebuild --pending", "", String::new()),
+            ("install --force --ignore-scripts", "", String::new()),
+            ("install", "", all.into()),
+            ("rebuild --pending", "", String::new()),
+        ] {
+            let ran = what_ran(&project, args, &[("FAILS", fails)]);
+            assert_eq!(ran, (fails.is_empty(), expected), "{manager} {args}");
+        }
+    }
+
+    // A package without an approval fails the command, once the scripts have run.
+    let project = registry.noting_workspace("pnpm@12.0.0");
+    let settings = "packages: ['packages/*']\nlinkWorkspacePackages: true\n";
+    project.write("pnpm-workspace.yaml", settings);
+    let install = what_ran(&project, "install --ignore-scripts", &[]);
+    assert_eq!(install, (true, String::new()));
+    let ran = what_ran(&project, "rebuild --pending", &[]);
+    assert_eq!(ran, (false, all.to_string()));
+
+    // An install that couldn't fetch an optional package is not up to date, and still counts.
+    let project = registry.noting_workspace("pnpm@12.0.0");
+    let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+    let native = manifest["dependencies"].take();
+    manifest["dependencies"] = json!({});
+    manifest["optionalDependencies"] = native;
+    project.write("package.json", &manifest.to_string());
+    registry.answer(404, &["native@1.0.0"]);
+    let install = what_ran(&project, "install --ignore-scripts", &[]);
+    assert_eq!(install, (true, String::new()));
+    registry.answer(200, &[]);
+    let ran = what_ran(&project, "rebuild --pending", &[]);
+    assert_eq!(ran, (true, format!("native other {all}")));
+
+    // One of the projects can be gone since.
+    let project = registry.noting_workspace("pnpm@12.0.0");
+    project.nub_outside_ci(&["install", "--ignore-scripts"]);
+    let a = project.member("a").dir;
+    std::fs::remove_dir_all(&a).unwrap();
+    let ran = what_ran(&project, "rebuild --pending", &[]);
+    assert_eq!(ran, (true, "native other app:PIOrRt z:O".into()));
+    assert!(!a.exists());
+
+    // Projects can have lockfiles of their own.
+    let own_lockfiles = || {
+        let project = registry.noting_workspace("pnpm@12.0.0");
+        let settings = project.read("pnpm-workspace.yaml") + "sharedWorkspaceLockfile: false\n";
+        project.write("pnpm-workspace.yaml", &settings);
+        project.nub_outside_ci(&["install", "--ignore-scripts"]);
+        project
+    };
+    let ran = what_ran(&own_lockfiles(), "-r rebuild --pending", &[]);
+    assert_eq!(ran, (true, "z:O native other app:PIOrRt a:PIOrRt".into()));
+    let project = own_lockfiles();
+    let ran = what_ran(&project.member("a"), "rebuild --pending", &[]);
+    assert_eq!(ran, (true, "other a:PIOrRt".into()));
+    let ran = what_ran(&project, "-r rebuild --pending", &[]);
+    assert_eq!(ran, (true, "z:O native app:PIOrRt".into()));
+}
+
+#[test]
+fn a_projects_script_can_run_rebuild() {
+    let registry = packages_that_note_their_builds();
+    let project = registry.noting_workspace("pnpm@10.34.10");
+    let nub = scratch::nub_binary();
+    let ran = what_ran(&project, "rebuild", &[("REBUILDS", nub.to_str().unwrap())]);
+    assert_eq!(ran, (true, "app:PIOLR".to_string()), "nothing installed");
+    project.nub_outside_ci(&["install", "--ignore-scripts"]);
+    let ran = what_ran(&project, "rebuild", &[("REBUILDS", nub.to_str().unwrap())]);
+    let expected = "native other app:PIO native other app:LR";
+    assert_eq!(ran, (true, expected.to_string()));
+}
+
+/// A build can put a native program in the place of a script, as that of `esbuild` does.
+#[cfg(unix)]
+#[test]
+fn a_program_that_a_later_build_replaces_runs() {
+    let registry = Registry::start(&[Package {
+        spec: "swap@1.0.0",
+        bin: &["swap"],
+        postinstall: "require('fs').writeFileSync('index.js', '#!/bin/sh\\necho native\\n')",
+        ..Default::default()
+    }]);
+    for (manager, approved, later) in [
+        ("pnpm@10.34.10", true, "rebuild"),
+        ("pnpm@12.0.0", true, "rebuild --pending"),
+        ("npm@11.21.3", true, "rebuild"),
+        ("", true, "rebuild"),
+        ("", false, "approve-builds --all"),
+    ] {
+        for linker in ["isolated", "hoisted"] {
+            let case = format!("{manager} {later} {linker}");
+            let manifest = json!({ "dependencies": { "swap": "1.0.0" },
+                "scripts": { "postinstall": "swap > swapped" },
+                "allowScripts": if approved { json!({ "swap": true }) } else { json!({}) },
+                "pnpm": { "onlyBuiltDependencies": ["swap"] } });
+            let mut project = registry.workspace(manager, &manifest, &[]);
+            project.home = project.dir.with_extension("home");
+            if manager.starts_with("pnpm") {
+                project.write("pnpm-workspace.yaml", "dangerouslyAllowAllBuilds: true\n");
+            }
+            project.configure(&format!("node-linker={linker}"));
+            project.nub_outside_ci(&["install", "--ignore-scripts"]);
+            project.nub_outside_ci(&later.split(' ').collect::<Vec<_>>());
+            assert_eq!(project.nub(&["exec", "swap"]), "native\n", "{case}");
+            // The project's own script runs with a plain `rebuild` up to pnpm 11 and npm 11, and
+            // with `--pending`.
+            if !manager.is_empty() {
+                assert_eq!(project.read("swapped"), "native\n", "{case}");
+            }
+        }
+    }
+}
+
 /// With `package-lock=false` too, where an install keeps its lockfile in `node_modules`.
 #[test]
 fn dedupe_can_update_the_lockfile_alone() {
