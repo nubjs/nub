@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use anyhow::{Context, Result, bail};
 use nub_core::node::spawn::Reach;
+use nub_core::workspace::shell_escape::command_to_copy;
 
 use crate::leading::{OwnOption, command_table};
 use crate::pm_engine::output::Reporter;
@@ -2367,12 +2368,7 @@ fn run_nub() -> Result<i32> {
                 // Nub's own options are off `rest`, all of them ahead of the name.
                 let (ahead, behind) = raw_args.split_at(raw_args.len() - rest.len() + at);
                 let line = [ahead, &["run".to_string()], &behind[..1]].concat();
-                let line = nub_core::workspace::shell_escape::splice_args(
-                    "nub",
-                    &line,
-                    false,
-                    std::ffi::OsStr::new(""),
-                );
+                let line = command_to_copy("nub", &line);
                 bail!(
                     "nub: \"{}\" is not a nub command — did you mean `{line}`?",
                     behind[0]
@@ -2418,8 +2414,8 @@ fn run_nub() -> Result<i32> {
                             let foreign = detect_package_manager(&env::current_dir()?);
                             bail!(
                                 "nub: \"{other}\" is not a nub command — run it with your \
-                                 package manager:\n\x20\x20{foreign} {}",
-                                rest.join(" ")
+                                 package manager:\n\x20\x20{}",
+                                command_to_copy(&foreign, &rest)
                             );
                         }
                     };
@@ -2428,14 +2424,14 @@ fn run_nub() -> Result<i32> {
                         .collect();
                     bail!(
                         "nub: \"{first}\" is not a nub command — nub spells it `{nub_verb}`:\n\
-                         \x20\x20nub {}",
-                        nub_args.join(" ")
+                         \x20\x20{}",
+                        command_to_copy("nub", &nub_args)
                     );
                 }
                 bail!(
                     "nub: \"{first}\" is not a nub command — run it with your package manager:\n\
-                     \x20\x20{pm} {}",
-                    rest.join(" ")
+                     \x20\x20{}",
+                    command_to_copy(&pm, &rest)
                 );
             }
             // External-subcommand fallthrough (git `git-foo` / cargo `cargo-foo`):
@@ -8718,7 +8714,10 @@ pub(crate) fn platform_target() -> Option<&'static str> {
 /// and centralized so there is a single place the scoped `@nubjs/nub` name is
 /// emitted — the regression guard test pins it.
 fn npm_upgrade_command(target: &str) -> String {
-    format!("npm install -g {NPM_PACKAGE}@{target}")
+    command_to_copy(
+        "npm",
+        &["install", "-g", &format!("{NPM_PACKAGE}@{target}")],
+    )
 }
 
 /// The Homebrew self-upgrade refreshes the tap before upgrading (#375):
@@ -8824,8 +8823,8 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
         let source = mise_request_source(tool).map_err(|e| anyhow::anyhow!("nub upgrade: {e}"))?;
         let args = mise_upgrade_args(tool, version_spec, &source);
         println!(
-            "running `mise {}` (the request is in {})",
-            args.join(" "),
+            "running `{}` (the request is in {})",
+            command_to_copy("mise", &args),
             display_path(&source)
         );
         let status = std::process::Command::new("mise").args(&args).status()?;
@@ -8863,7 +8862,7 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
                 match mise_request_source(tool) {
                     Ok(source) => {
                         let args = mise_upgrade_args(tool, target, &source);
-                        println!("  command: mise {}", args.join(" "));
+                        println!("  command: {}", command_to_copy("mise", &args));
                         println!("  request: {}", display_path(&source));
                         // mise's own dry run names the version it would
                         // install and the file it would rewrite.
@@ -12309,7 +12308,7 @@ fn shim_nub_refusal_message(
     // drop the redirect line rather than echoing argv back as advice, matching
     // `shim_refusal_message`'s read-only handling.
     let run_instead = match args.first().filter(|a| !a.starts_with('-')) {
-        Some(_) => format!("\x20 run instead:  nub {}\n", args.join(" ")),
+        Some(_) => format!("\x20 run instead:  {}\n", command_to_copy("nub", args)),
         None => String::new(),
     };
     format!(
@@ -13690,6 +13689,11 @@ mod tests {
         assert_eq!(
             npm_upgrade_command("1.2.3"),
             "npm install -g @nubjs/nub@1.2.3"
+        );
+        let quote = if cfg!(windows) { '"' } else { '\'' };
+        assert_eq!(
+            npm_upgrade_command(">=1.2"),
+            format!("npm install -g {quote}@nubjs/nub@>=1.2{quote}")
         );
     }
 
