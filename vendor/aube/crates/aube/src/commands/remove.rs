@@ -292,9 +292,10 @@ async fn remove_and_install(
     // reachable. Anything that path declines — a shared-workspace graph, a
     // surviving package that took a peer from the removed one, patch or
     // catalog drift, a package from the wrong registry, a lockfile that was
-    // behind the projects already — falls through to the install pipeline
-    // below. So does a pnpm project, whose pnpm decides there whether it
-    // resolves (`install::resolve::Reuse`).
+    // behind the projects already, one of npm 6, which says nothing of peers
+    // and platforms — falls through to the install pipeline below. So does a
+    // pnpm project, whose pnpm decides there whether it resolves
+    // (`install::resolve::Reuse`).
     let workspace_config = aube_manifest::WorkspaceConfig::load(&cwd)
         .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
@@ -305,6 +306,7 @@ async fn remove_and_install(
         .transpose()?;
     let mut graph = existing
         .filter(|_| !aube_util::engine_context().read_branded_pnpm_config)
+        .filter(|graph| graph.records_package_metadata(lockfile_kind))
         .and_then(|graph| prune_removed_dependencies(graph, manifest, packages))
         .filter(|graph| {
             matches!(patch_status, Some(aube_lockfile::DriftStatus::Fresh))

@@ -37,7 +37,7 @@ Yarn 1's lockfile and version 1 of npm's have no `os`, `cpu`, `libc` or `engines
 
 npm 10.9, 11.21 and 12.2 ask the registry for the metadata of every package then, and warn that the lockfile is old. They leave out an optional package for AIX and one whose `engines.node` rules this Node out, measured on Linux. Yarn 1 goes by the `package.json` in each package's archive.
 
-Nub reads the packages in its store, and asks the registry for an optional one that isn't there. So it doesn't download the variants for other systems. The lockfile stays as it is, and the next command that changes a dependency writes npm's version 3 with all that was missing.
+Nub reads the packages in its store, and asks the registry for an optional one that isn't there. So it doesn't download the variants for other systems. The lockfile stays as it is, and the next command that changes a dependency writes npm's version 3 with all that was missing. `nub remove` resolves for that, where it only takes the package out of a later lockfile. A package also gets an edge to each peer in range that it finds in the old tree, as it has one after reading a later lockfile. So what somebody removes stays while another package needs it as a peer.
 
 Version 1 has one more gap. `requires` lists a package's optional dependencies among the others, and an entry only says that the package it holds is optional. So below a package that isn't optional, an optional entry is an optional dependency. Below an optional one the lockfile leaves it open, and only the package's own `package.json` says it: `esbuild` lists a binary for each system there.
 
@@ -45,6 +45,7 @@ Offline an install has the same result with the packages in the store. It leaves
 
 - [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockfileGraph#records_package_metadata]] tells which lockfiles lack the fields.
 - [[vendor/aube/crates/aube/src/commands/install/resolve.rs#set_package_metadata]] takes them over from a package's manifest.
+- [[vendor/aube/crates/aube/src/commands/install/resolve.rs#with_later_npm_fields]] completes a version 1 lockfile before a command writes it as version 3. The writer stops a debug build that forgets it.
 
 ## What npm's short metadata leaves out
 

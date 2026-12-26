@@ -1048,6 +1048,12 @@ pub(crate) fn render(
         );
     }
     let header = &graph.npm_header;
+    // It would claim that every package runs anywhere and needs no peer.
+    debug_assert_ne!(
+        header.lockfile_version,
+        Some(1),
+        "a lockfile of npm 6 needs the fields that it lacks before it is written as a later one"
+    );
     let needs_npm_12 = |entry: &WriteNpmPackage| {
         entry.package_extensions_hash.is_some()
             || entry.package_extensions_applied.is_some()

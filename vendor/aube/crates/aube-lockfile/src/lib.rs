@@ -3192,7 +3192,9 @@ impl LockfileGraph {
             package_extensions_hash: _,
         } = &prior.npm_header;
         let header = &mut self.npm_header;
-        header.lockfile_version = header.lockfile_version.or(*lockfile_version);
+        // Version 1 says what the packages lack, and these are `self`'s too.
+        let later = lockfile_version.filter(|it| *it != 1);
+        header.lockfile_version = header.lockfile_version.or(later);
         header.name = header.name.take().or_else(|| name.clone());
         header.version = header.version.take().or_else(|| version.clone());
         self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
