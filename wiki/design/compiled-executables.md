@@ -62,6 +62,8 @@ The packages that come back clean are bundled into chunks written where Node wil
 - A package that **computes** a specifier gets its closure shipped verbatim. A stub answers the specifiers a static scan found; it cannot answer one it never saw, and the failure would be a clean build that dies on the user's machine.
 - A specifier naming something a JavaScript chunk cannot be — a stylesheet, or JSON reached through `import`, which Node validates by the resolved file's extension — does the same.
 
+A stub answers an importer with what Node would give it. An ES module that imports CommonJS sees `module.exports` as the default and only the names Node's scan of the file finds, and a bundler learns those names only by running the module. So the build runs that same scan, `cjs-module-lexer`, over each CommonJS file an unbundled package imports and the files its re-exports reach, and writes the names into the chunk. This is why a build with such an import needs a Node to run, whichever platform it targets: the one on `PATH`, else the one the project selects, from the store or downloaded. A build that finds none stops. A name missing from the chunk ends the importing package when it is linked, on the machine the program was sent to.
+
 Where two closures share a helper, it moves into a shared chunk at the payload root, and there the file **extension is the only thing that says how to read it**. It must therefore be `.cjs` or `.mjs`, never `.js`: `.js` is the one extension that does not decide, so Node resolves it against the nearest `package.json` — and the payload has none, so the answer comes from whatever directory happens to sit above the extraction cache. Point the cache inside a `"type": "module"` project and every shared chunk is read as ESM, so the first `require` in it throws and the binary dies after a build that reported success.
 
 An application using express, helmet, morgan, winston, axios, lodash, uuid, ws, jsonwebtoken and bcryptjs installs 122 packages and compiles to **six files, with nothing ejected** — about 330 KB more than a program that only parses a schema. Dependency count is not what a compiled artifact pays for.
@@ -161,6 +163,10 @@ Bun has the same limitation and fails less usefully: its `__dirname` still point
 
 This form IS detected, and it is the one case where reading the package tree earns its cost. The rule convicts on two facts together: the package builds a path at run time, AND it ships a file that is not code. Either alone is ordinary — plenty of packages mention `__dirname` without reading anything, and every package ships a README — so neither is a signal by itself.
 
+Only files an import of the package can load count as evidence. [[crates/nub-cli/src/compile/unbundlable.rs#reached|The reach]] starts at the manifest's entry points and follows every relative specifier the package writes, so a release script, an unpublished-source copy or an integration test under the package root convicts nobody. A computed specifier reaches everything it could name, and where the entry points cannot be read every file stays in.
+
+A package without `exports` has more ways in than its manifest names: a dependent can import any file it ships. When an unbundled package does that, [[crates/nub-cli/src/compile/unbundlable.rs#subpath_reads_an_asset|the reach starts again]] at the file it names, and a read behind it ships the whole closure as files.
+
 Requiring both to meet is what keeps it precise. Measured: `openai` (2710 files, 1210 of them not code) and `rxjs` (2277 / 1022) are bundled untouched, and a three-way control confirms the discrimination — a package that only mentions `__dirname` is left alone, a package that only ships a data file is left alone, and only the one doing both is ejected.
 
 It costs nothing when it is not needed. The manifest rules run first because they are free; the tree is read only for a package no declaration has already settled. The diagnostic names both halves, so a wrong verdict says what convinced it: ``index.js`` builds a path at run time and it ships ``table.dat``, which is not code.
@@ -200,6 +206,8 @@ nub compile app.ts --unbundled some-package   # ship it, but do not bundle it
 nub compile app.ts --bundled some-package     # bundle it after all
 ```
 
+Both name a package, and cover every subpath of it: `--unbundled p` leaves `p/bin/run.js` out of the bundle too. A data file reached by a subpath, such as `p/package.json`, is still inlined.
+
 Use `--unbundled` for a package that loads a file by a path it builds at run time and is not yet recognised. Use `--bundled` for the reverse — a package needlessly ejected, which costs startup and size while failing nothing.
 
 Neither is `--external`, which leaves a package out of the binary entirely, to be resolved on the machine that runs it.
@@ -235,13 +243,15 @@ The binary carries its own Node, but Node and native addons link a few system li
 
 | target | typically needed |
 | --- | --- |
-| Debian, Ubuntu | `libatomic1` |
-| Fedora, RHEL, Amazon Linux | `libatomic` |
+| Debian, Ubuntu | `libatomic1`, from Node 25 on |
+| Fedora, RHEL, Amazon Linux | `libatomic`, from Node 25 on |
 | Alpine | `libgcc`, `libstdc++` |
 
 Nub's own files ask for less than Node does. On both architectures they link only glibc's own libraries and `libgcc_s`, and start on glibc 2.18, where Node's builds need 2.28. The release builds them in a container with an old glibc, because a build on a newer system asks for that system's symbol versions. `scripts/elf-needs.mts` reads both facts out of every glibc file: in the release before anything is published, and for x64 in `compile-native.yml` on a pull request.
 
-When Node itself cannot start for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
+When the Node a launcher starts cannot run for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. A single executable cannot do that: it is that Node, and the system's loader ends it before any of its code runs. So [[crates/nub-cli/src/compile/mod.rs#target_requirement|the build says it]] for a glibc Linux target whose Node links `libatomic`, with the command per distribution and the newest Node line that does without. The list is the one the runtime uses for the same question ([[research/node-version-discovery]]), so it ends in one place when Node carries the library itself.
+
+An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
 
 ## Verification
 

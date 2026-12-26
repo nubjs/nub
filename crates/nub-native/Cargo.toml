@@ -153,7 +153,8 @@ nub-cache-key = { path = "../nub-cache-key" }
 nub-data-formats = { path = "../nub-data-formats" }
 # The one reader of every `package.json`, shared with the CLI.
 nub-package-json = { path = "../nub-package-json" }
-# What syntax makes a file an ES module. Its oxc crates are the ones the umbrella pulls in.
+# What makes a file an ES module, shared with nub-cli so a file cannot be one kind at run
+# time and another when compiled. Its oxc crates are the ones the umbrella pulls in.
 nub-phantom-core = { path = "../nub-phantom-core" }
 # tsconfig discovery / parse / `extends` / `paths` (the get-tsconfig@4.14.0 port),
 # moved OUT of this crate so the CLI can read the same tsconfig before it spawns Node

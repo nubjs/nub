@@ -64,7 +64,7 @@ using pnpm@11.5.3
   pnpm-lock.yaml: packageManagerDependencies = pnpm@11.5.3 (+integrity)
 ```
 
-It writes three things, and rerunning it is a no-op:
+It writes these, and rerunning it is a no-op:
 
 - **`package.json#/packageManager`** — the exact version plus a `+sha512` hash from the verified tarball, the field corepack, pnpm, and turbo read
 - **`package.json#/devEngines/packageManager`** — `{ name, version: "^<exact>", onFail: "warn" }`, the range-and-policy form npm and pnpm enforce
@@ -72,17 +72,20 @@ It writes three things, and rerunning it is a no-op:
 
 For pnpm 11 and later, both fields hold the same exact version with no hash, because pnpm 11 warns when they disagree. The integrity goes in `pnpm-lock.yaml` instead, and a fresh download is checked against it. Until the lockfile records it, the hash stays in `package.json`, on `packageManager` alone before pnpm 11.8 and on both fields from 11.8. The converted lockfile passes the new manager's frozen install, such as `pnpm install --frozen-lockfile`.
 
-<Callout title="Config is not migrated">
-Switching managers converts the lockfile, not your config. The `.npmrc`, any `pnpm.*` fields, `pnpm-workspace.yaml` settings, and other manager-specific config stay as they are.
+<Callout title="Most config is not migrated">
+Switching managers converts the lockfile and moves a workspace's project list to where the new manager reads it. Catalogs move too, on the way to Bun or pnpm. The `.npmrc`, any `pnpm.*` fields, other `pnpm-workspace.yaml` settings, and other manager-specific config stay as they are.
 </Callout>
 
-Five cases stop the command before anything is written:
+Eight cases stop the command before anything is written:
 
 - **Multiple foreign-format lockfiles** — remove the stale ones first.
 - **A binary `bun.lockb` source** — regenerate it as text first with `bun install --save-text-lockfile`.
 - **Pinning Yarn 1 over a Berry `yarn.lock`** — classic would downgrade the format.
 - **Pinning Berry over another manager's lockfile** — Nub doesn't convert to Berry's format; delete the old lockfile and Yarn writes `yarn.lock` on its first install.
-- **Pinning Yarn 1 on a graph using the `workspace:` protocol** — classic Yarn can't express it.
+- **Pinning npm or Yarn 1 in a project with `workspace:` or `catalog:` ranges** — neither can read them; replace them with version ranges first.
+- **Pinning Yarn 1 in a workspace that isn't `private` or excludes a folder** — Yarn 1 refuses the first and ignores the second.
+- **Pinning npm, Yarn 1, or Bun with a dependency on a folder of a git repository** — npm and Yarn 1 would install the whole repository from the lockfile, and Bun fails.
+- **Pinning npm, Yarn, or Bun with a dependency on a named registry** — only pnpm knows a range such as `work:^1.0.0`; use a scope that `.npmrc` sends to that registry.
 
 Running `use bun` writes the pin and lockfile but doesn't provision Bun.
 
@@ -151,6 +154,8 @@ nub: provisioned nub@0.2.9
 ```
 
 The file runner, `nub run`, [`nubx`](/docs/nubx), version management, and self-update never read the pin. A corrupt, missing, or wrong-version release is a hard error. Provisioned releases are stored at `~/.cache/nub/self/<version>` and run offline afterwards. A non-exact pin runs the installed Nub with a notice, since the `packageManager` field is exact-only.
+
+Turning off [lifecycle scripts](/docs/install#lifecycle-scripts) also covers a pinned older Nub. The few commands it can't keep them off for, such as `nub add` before 0.9.0, stop with an error.
 
 To run your installed Nub regardless of the pin, set `NUB_SELF_SHIM=0`. It disables the handoff for the whole process tree:
 
