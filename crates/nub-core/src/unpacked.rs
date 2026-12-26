@@ -419,6 +419,14 @@ mod tests {
         names
     }
 
+    /// Ends a hold as the end of its program does. A drop alone can leave the lock for a
+    /// moment: a program that another test starts has a copy of the handle until its `exec`.
+    fn release(held: File) {
+        #[cfg(unix)]
+        held.unlock().unwrap();
+        drop(held);
+    }
+
     #[test]
     fn a_directory_goes_when_it_is_old_and_nobody_holds_it() {
         let cache = Cache::new("rule");
@@ -438,7 +446,7 @@ mod tests {
         );
         assert!(running.join("lib").join("file").is_file());
 
-        drop(held);
+        release(held);
         clean(&cache.0, std::slice::from_ref(&current), versions);
         assert_eq!(names(&cache.0), ["other", "v-current", "v-recent"]);
     }
@@ -462,10 +470,10 @@ mod tests {
         let first = hold(&dir).unwrap();
         let second = hold(&dir).expect("a second program starts from it");
         cache.entry("v-shared", 40 * DAY);
-        drop(first);
+        release(first);
         clean(&cache.0, &[], versions);
         assert!(dir.is_dir(), "the second program still runs");
-        drop(second);
+        release(second);
         clean(&cache.0, &[], versions);
         assert!(!dir.exists());
     }

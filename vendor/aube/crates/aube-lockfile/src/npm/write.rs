@@ -765,8 +765,23 @@ pub(crate) fn render(
 
     // Links to the root itself, from a member or from the root: npm writes
     // their records with an empty `resolved`, the root's own entry being the
-    // target.
-    for key in importer_link_paths(graph, ".", "", &placed, &member_links, &packages) {
+    // target. A resolve leaves a project without a package, so there the
+    // root's name says that a range links it.
+    let links_root = |dep: &DirectDep| {
+        graph.link_importer(dep) == Some(".")
+            || !graph.packages.contains_key(&dep.dep_path)
+                && manifest.name.as_ref() == Some(&dep.name)
+                && !member_links.contains_key(dep.name.as_str())
+    };
+    for key in importer_link_paths(
+        graph,
+        ".",
+        "",
+        links_root,
+        &placed,
+        &member_links,
+        &packages,
+    ) {
         packages.insert(
             key,
             WriteNpmPackage {
@@ -845,6 +860,7 @@ pub(crate) fn render(
             graph,
             importer_path,
             importer_path,
+            |dep| graph.link_importer(dep) == Some(importer_path),
             &placed,
             &member_links,
             &packages,
@@ -883,12 +899,26 @@ pub(crate) fn render(
                     != Some(&super::canonical_key_from_dep_path(&dep.dep_path))
             })
             .collect();
+        // What the project links holds its name here as well, or the registry's package for
+        // a dependency further down would take the place of the link.
+        let held = importer_roots.iter().filter(|dep| is_npm_link(graph, dep));
+        let held = held.map(|dep| {
+            let key = super::canonical_key_from_dep_path(&dep.dep_path);
+            let linked = canonical.get(&key);
+            let is_link = linked.is_some_and(|pkg| super::is_folder(&pkg.local_source));
+            // The empty key matches none.
+            (dep.name.clone(), if is_link { key } else { String::new() })
+        });
+        let folders_here = LinkedFolders {
+            held: held.collect(),
+            ..Default::default()
+        };
         let workspace_tree = super::build_linked_hoist_tree(
             path,
             &canonical,
             &workspace_tree_roots,
             None,
-            Some(&LinkedFolders::default()),
+            Some(&folders_here),
         )?;
         // Skip subtrees whose top-level segment is already hoisted to
         // `node_modules/<name>` at the same canonical version: Node's
@@ -1605,6 +1635,7 @@ fn importer_link_paths(
     graph: &LockfileGraph,
     target: &str,
     resolved: &str,
+    links_target: impl Fn(&DirectDep) -> bool,
     placed: &BTreeMap<String, String>,
     member_links: &BTreeMap<&str, &str>,
     packages: &BTreeMap<String, WriteNpmPackage>,
@@ -1613,7 +1644,7 @@ fn importer_link_paths(
         .importers
         .iter()
         .flat_map(|(dependent, deps)| deps.iter().map(move |dep| (dependent, dep)))
-        .filter(|(_, dep)| graph.link_importer(dep) == Some(target))
+        .filter(|(_, dep)| links_target(dep))
         .map(|(dependent, dep)| {
             let root_key = format!("node_modules/{}", dep.name);
             let taken = dependent != "."
