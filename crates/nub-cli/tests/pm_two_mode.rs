@@ -591,7 +591,9 @@ fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
         )
     };
     let manifest = |major: u32| {
-        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+        // pnpm takes them from the yaml from 10.6 on.
+        let pnpm = if major == 10 { "10.34.9" } else { "11.0.0" };
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{pnpm}"}}"#)
     };
     let (default, a, b, g) = (hook("default"), hook("a"), hook("b"), hook("g"));
     let dir = project(

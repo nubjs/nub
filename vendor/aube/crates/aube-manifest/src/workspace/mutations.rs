@@ -6,10 +6,12 @@
 //! the workspace yaml keeps its comments + structure when aube
 //! mutates these maps.
 
-use super::config::{ConfigWriteTarget, config_write_target};
+use super::config::{
+    ConfigWriteTarget, config_write_target, pnpm_setting_target, workspace_yaml_existing,
+};
 use super::edits::{
-    add_to_pnpm_only_built_dependencies, edit_setting_map, edit_workspace_yaml,
-    set_pnpm_allow_builds_entries, workspace_yaml_submap,
+    add_to_pnpm_only_built_dependencies, edit_pnpm_only_built_dependencies, edit_setting_map,
+    edit_workspace_yaml, remove_map_entry, set_pnpm_allow_builds_entries, workspace_yaml_submap,
 };
 use std::path::{Path, PathBuf};
 
@@ -46,21 +48,38 @@ use std::path::{Path, PathBuf};
 /// map, since the array form carries no per-entry boolean. An *existing*
 /// `pnpm-workspace.yaml` still wins (the `WorkspaceYaml` arm) — we append
 /// there to keep all workspace config in one place.
+///
+/// Where the project's pnpm goes by the list alone, an approval goes to the list in
+/// that yaml, or in `package.json` before pnpm read it from the yaml. A denial stays
+/// in the map, for this engine, and leaves the list, which is all such a pnpm reads.
 pub fn set_allow_builds(
     project_dir: &Path,
     names: &[String],
     allow: bool,
 ) -> Result<PathBuf, crate::Error> {
+    let ctx = aube_util::engine_context();
+    if ctx.read_branded_pnpm_config && ctx.approves_builds_by_list() {
+        if !allow {
+            remove_from_only_built(project_dir, names)?;
+        } else if let ConfigWriteTarget::WorkspaceYaml(path) =
+            pnpm_setting_target(project_dir, ONLY_BUILT)?
+        {
+            let written = add_to_only_built_yaml(&path, names)?;
+            leave_to_the_list(project_dir, names)?;
+            return Ok(written);
+        } else {
+            return approve_in_manifest(project_dir, names);
+        }
+    }
     match config_write_target(project_dir) {
         ConfigWriteTarget::WorkspaceYaml(path) => write_allow_builds_yaml(&path, names, allow),
         ConfigWriteTarget::PackageJson if root_write_unread_but_yaml_read() => {
             if allow {
-                add_to_pnpm_only_built_dependencies(project_dir, names)?;
-            } else {
-                // No array slot for a denial — record `false` in the nested
-                // `pnpm.allowBuilds` map, which both nub and pnpm 10.x read.
-                set_pnpm_allow_builds_entries(project_dir, names, false)?;
+                return approve_in_manifest(project_dir, names);
             }
+            // No array slot for a denial — record `false` in the nested
+            // `pnpm.allowBuilds` map, which both nub and pnpm 10.x read.
+            set_pnpm_allow_builds_entries(project_dir, names, false)?;
             Ok(project_dir.join("package.json"))
         }
         ConfigWriteTarget::PackageJson => {
@@ -143,6 +162,72 @@ pub fn remove_workspace_patched_dependency(path: &Path, key: &str) -> Result<boo
         Ok(())
     })?;
     Ok(existed)
+}
+
+const ONLY_BUILT: &str = "onlyBuiltDependencies";
+
+fn approve_in_manifest(project_dir: &Path, names: &[String]) -> Result<PathBuf, crate::Error> {
+    add_to_pnpm_only_built_dependencies(project_dir, names)?;
+    leave_to_the_list(project_dir, names)?;
+    Ok(project_dir.join("package.json"))
+}
+
+/// Drop what the map says of packages that the list approves: its `false` would win.
+fn leave_to_the_list(project_dir: &Path, names: &[String]) -> Result<(), crate::Error> {
+    for name in names {
+        remove_map_entry(project_dir, "allowBuilds", name)?;
+    }
+    Ok(())
+}
+
+/// Take `names` off the list in both files, at every version it approves.
+fn remove_from_only_built(project_dir: &Path, names: &[String]) -> Result<(), crate::Error> {
+    let approves = |entry: Option<&str>| {
+        names.iter().any(|name| {
+            let rest = entry.and_then(|entry| entry.strip_prefix(name.as_str()));
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('@'))
+        })
+    };
+    if project_dir.join("package.json").exists() {
+        edit_pnpm_only_built_dependencies(project_dir, |list| {
+            list.retain(|entry| !approves(entry.as_str()));
+        })?;
+    }
+    let Some(path) = workspace_yaml_existing(project_dir) else {
+        return Ok(());
+    };
+    edit_workspace_yaml(&path, |map| {
+        let Some(list) = map.get_mut(ONLY_BUILT).and_then(|it| it.as_sequence_mut()) else {
+            return Ok(());
+        };
+        let before = list.len();
+        list.retain(|entry| !approves(entry.as_str()));
+        if list.is_empty() && before > 0 {
+            map.shift_remove(ONLY_BUILT);
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn add_to_only_built_yaml(path: &Path, names: &[String]) -> Result<PathBuf, crate::Error> {
+    use yaml_serde::Value;
+    edit_workspace_yaml(path, |map| {
+        let list = map.entry(ONLY_BUILT.into()).or_insert(Value::Null);
+        if list.is_null() {
+            *list = Value::Sequence(Vec::new());
+        }
+        let list = list.as_sequence_mut().ok_or_else(|| {
+            let reason = format!("`{ONLY_BUILT}` is not a list");
+            crate::Error::YamlParse(path.to_path_buf(), reason)
+        })?;
+        for name in names {
+            if !list.iter().any(|it| it.as_str() == Some(name)) {
+                list.push(name.as_str().into());
+            }
+        }
+        Ok(())
+    })
 }
 
 fn write_allow_builds_yaml(

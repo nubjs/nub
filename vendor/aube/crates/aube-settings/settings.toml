@@ -67,6 +67,13 @@
 #                   and must not be directed by another tool's branded YAML.
 #                   Default `false`; the posture defaults on, so standalone
 #                   aube resolves these from workspace YAML exactly as before.
+#   notInPnpm     = bool. Marks a setting that no pnpm release has. pnpm 11
+#                   and 12 take only registries, credentials, proxies and
+#                   certificates from `.npmrc`, a rule for pnpm's own
+#                   settings, so one marked here is still read from `.npmrc`
+#                   in their projects, and a switch to pnpm leaves it there.
+#                   A test in nub-cli's `pnpm_settings.rs` fails on a setting
+#                   that pnpm lacks and isn't marked, or that pnpm has and is.
 #
 # Key names match pnpm's canonical camelCase spelling so a future generator
 # can link directly to anchors on pnpm.io/next/settings. Settings with
@@ -150,6 +157,7 @@ examples = [
     "AUBE_DEPRECATION_WARNINGS=all aube install",
     "aube install --deprecation-warnings=summary",
 ]
+notInPnpm = true
 
 ["updateConfig.ignoreDependencies"]
 description = "Deprecated list of packages to ignore during update checks."
@@ -365,6 +373,7 @@ sources.workspaceYaml = ["minimumPackageAge"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "max"
 examples = []
+notInPnpm = true
 
 [minimumReleaseAgeExclude]
 description = "Packages exempt from the `minimumReleaseAge` requirement."
@@ -442,6 +451,7 @@ sources.env = ["npm_config_before", "NPM_CONFIG_BEFORE"]
 sources.npmrc = ["before"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [minReleaseAge]
 description = "npm's `min-release-age`: delay installation of newly published versions (days)."
@@ -456,6 +466,7 @@ sources.env = ["npm_config_min_release_age", "NPM_CONFIG_MIN_RELEASE_AGE"]
 sources.npmrc = ["min-release-age"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [minReleaseAgeExclude]
 description = "npm's `min-release-age-exclude`: packages exempt from the release-age limit."
@@ -470,6 +481,7 @@ sources.env = ["npm_config_min_release_age_exclude", "NPM_CONFIG_MIN_RELEASE_AGE
 sources.npmrc = ["min-release-age-exclude"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [allowDirectory]
 description = "npm's `allow-directory`: whose dependencies on a folder to install (`all`, `root`, or `none`)."
@@ -485,6 +497,7 @@ sources.env = ["npm_config_allow_directory", "NPM_CONFIG_ALLOW_DIRECTORY"]
 sources.npmrc = ["allow-directory"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [allowFile]
 description = "npm's `allow-file`: whose dependencies on an archive on disk to install (`all`, `root`, or `none`)."
@@ -499,6 +512,7 @@ sources.env = ["npm_config_allow_file", "NPM_CONFIG_ALLOW_FILE"]
 sources.npmrc = ["allow-file"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [allowGit]
 description = "npm's `allow-git`: whose git dependencies to install (`all`, `root`, or `none`)."
@@ -513,6 +527,7 @@ sources.env = ["npm_config_allow_git", "NPM_CONFIG_ALLOW_GIT"]
 sources.npmrc = ["allow-git"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [allowRemote]
 description = "npm's `allow-remote`: whose dependencies on a URL to install (`all`, `root`, or `none`)."
@@ -528,6 +543,7 @@ sources.env = ["npm_config_allow_remote", "NPM_CONFIG_ALLOW_REMOTE"]
 sources.npmrc = ["allow-remote"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [trustLockfile]
 description = "Install the versions in the lockfile without checking their age or trust evidence."
@@ -574,6 +590,7 @@ sources.env = ["npm_config_security_scanner", "NPM_CONFIG_SECURITY_SCANNER", "AU
 sources.npmrc = ["securityScanner"]
 sources.workspaceYaml = ["securityScanner"]
 examples = []
+notInPnpm = true
 
 [advisoryCheck]
 description = "OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs."
@@ -613,6 +630,7 @@ sources.workspaceYaml = ["advisoryCheck"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "ranked:off<on<required"
 examples = []
+notInPnpm = true
 
 [advisoryCheckOnInstall]
 description = "Local-mirror OSV `MAL-*` advisory check for plain reinstalls."
@@ -656,6 +674,7 @@ sources.workspaceYaml = ["advisoryCheckOnInstall"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "ranked:off<on<required"
 examples = []
+notInPnpm = true
 
 [advisoryBloomCheck]
 description = "Bloom-filter prefilter for OSV `MAL-*` advisories on lockfile-driven installs."
@@ -699,6 +718,7 @@ sources.workspaceYaml = ["advisoryBloomCheck"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "ranked:off<on<required"
 examples = []
+notInPnpm = true
 
 [advisoryCheckEveryInstall]
 description = "Force the live-API OSV `MAL-*` check on every install (including frozen reinstalls)."
@@ -734,6 +754,7 @@ sources.workspaceYaml = ["advisoryCheckEveryInstall"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "trueWins"
 examples = []
+notInPnpm = true
 
 [lowDownloadThreshold]
 description = "Weekly-download floor for `aube add` (typosquat prompt)."
@@ -770,6 +791,7 @@ sources.workspaceYaml = ["lowDownloadThreshold"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "max"
 examples = []
+notInPnpm = true
 
 [allowedUnpopularPackages]
 description = "Glob patterns exempted from add-time package reputation gates."
@@ -805,6 +827,7 @@ sources.workspaceYaml = ["allowedUnpopularPackages"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "managedWins"
 examples = []
+notInPnpm = true
 
 [paranoid]
 description = "Turn on the strict-security setting bundle in one switch."
@@ -830,6 +853,7 @@ sources.npmrc = ["paranoid"]
 sources.workspaceYaml = ["paranoid"]
 managedPolicy = "trueWins"
 examples = []
+notInPnpm = true
 
 [trustPolicy]
 description = "Fail install when a package's trust evidence weakens between releases."
@@ -1462,6 +1486,7 @@ sources.npmrc = ["disableGlobalVirtualStoreForPackages", "disable-global-virtual
 sources.workspaceYaml = ["disableGlobalVirtualStoreForPackages"]
 layout = true
 examples = []
+notInPnpm = true
 
 [diskMaterializePackages]
 description = "Package names disk-materialized project-local even under the global virtual store."
@@ -1495,6 +1520,7 @@ sources.npmrc = ["diskMaterializePackages", "disk-materialize-packages"]
 sources.workspaceYaml = ["diskMaterializePackages"]
 layout = true
 examples = []
+notInPnpm = true
 
 # ========================================= Store =========================================
 
@@ -1569,6 +1595,7 @@ managedPolicy = "trueWins"
 examples = [
     "echo 'strict-store-integrity=true' >> .npmrc",
 ]
+notInPnpm = true
 
 [useRunningStoreServer]
 description = "Only allow installs when the store server is running."
@@ -1586,6 +1613,7 @@ sources.cli = []
 sources.env = ["npm_config_use_running_store_server", "NPM_CONFIG_USE_RUNNING_STORE_SERVER", "AUBE_USE_RUNNING_STORE_SERVER"]
 sources.npmrc = ["use-running-store-server", "useRunningStoreServer"]
 examples = []
+notInPnpm = true
 
 [strictStorePkgContentCheck]
 description = "Validate package names and versions in the store."
@@ -1792,6 +1820,7 @@ sources.workspaceYaml = ["defaultLockfileFormat"]
 examples = [
   "echo 'defaultLockfileFormat=pnpm' >> .npmrc && aube install",
 ]
+notInPnpm = true
 
 ["lockfile.includeResolutionSettings"]
 description = "Record the settings that decide a resolution in the lockfile's header."
@@ -2221,6 +2250,7 @@ to `0` to disable and rely on `fetchTimeout` alone.
 sources.env = ["npm_config_fetch_stall_timeout", "NPM_CONFIG_FETCH_STALL_TIMEOUT", "AUBE_FETCH_STALL_TIMEOUT"]
 sources.npmrc = ["fetch-stall-timeout", "fetchStallTimeout"]
 examples = []
+notInPnpm = true
 
 [fetchWarnTimeoutMs]
 description = "Warn if a metadata request exceeds this threshold (ms)."
@@ -2280,6 +2310,7 @@ sources.cli = []
 sources.env = ["npm_config_packument_max_bytes", "NPM_CONFIG_PACKUMENT_MAX_BYTES", "AUBE_PACKUMENT_MAX_BYTES"]
 sources.npmrc = ["packumentMaxBytes"]
 examples = []
+notInPnpm = true
 
 [tarballMaxBytes]
 description = "Hard cap on a tarball response body size in bytes (on-wire, still compressed)."
@@ -2300,6 +2331,7 @@ sources.cli = []
 sources.env = ["npm_config_tarball_max_bytes", "NPM_CONFIG_TARBALL_MAX_BYTES", "AUBE_TARBALL_MAX_BYTES"]
 sources.npmrc = ["tarballMaxBytes"]
 examples = []
+notInPnpm = true
 
 # ========================================= Peer Dependencies =========================================
 
@@ -2763,6 +2795,7 @@ managedPolicy = "trueWins"
 examples = [
     "jail-builds=true",
 ]
+notInPnpm = true
 
 [jailBuildExclusions]
 description = "Exclude specific dependency packages from jailed builds."
@@ -2786,6 +2819,7 @@ sources.npmrc = ["jailBuildExclusions", "jail-build-exclusions"]
 sources.workspaceYaml = ["jailBuildExclusions"]
 managedPolicy = "managedWins"
 examples = ['jailBuildExclusions: ["sharp", "@vendor/*"]']
+notInPnpm = true
 
 [jailBuildPermissions]
 description = "Grant package-specific privileges inside jailed builds."
@@ -2811,6 +2845,7 @@ sources.npmrc = []
 sources.workspaceYaml = ["jailBuildPermissions"]
 readBy.workspaceYaml = { file = "aube/src/commands/install/lifecycle.rs", code = '.jail_build_permissions' }
 examples = ['jailBuildPermissions: { sharp: { env: ["SHARP_DIST_BASE_URL"], write: ["~/.cache/sharp"] } }']
+notInPnpm = true
 
 [unsafePerm]
 description = "Value of npm's `unsafe-perm` exported to scripts; aube does not switch users itself."
@@ -2951,6 +2986,7 @@ sources.cli = []
 sources.env = ["npm_config_default_trust", "NPM_CONFIG_DEFAULT_TRUST", "AUBE_DEFAULT_TRUST"]
 sources.npmrc = ["defaultTrust"]
 examples = []
+notInPnpm = true
 
 # ========================================= Node.js =========================================
 
@@ -3028,6 +3064,7 @@ sources.env = ["npm_config_runtime_installer", "NPM_CONFIG_RUNTIME_INSTALLER", "
 sources.npmrc = ["runtime-installer", "runtimeInstaller"]
 sources.workspaceYaml = ["runtimeInstaller"]
 examples = ["echo 'runtime-installer=aube' >> .npmrc"]
+notInPnpm = true
 
 [runtimeOnFail]
 description = "Override the `onFail` policy applied when the active Node.js doesn't satisfy the project's runtime requirement."
@@ -3361,6 +3398,7 @@ sources.cli = []
 sources.env = ["npm_config_update_rewrites_specifier", "NPM_CONFIG_UPDATE_REWRITES_SPECIFIER", "AUBE_UPDATE_REWRITES_SPECIFIER"]
 sources.npmrc = ["updateRewritesSpecifier"]
 examples = []
+notInPnpm = true
 
 [preferSymlinkedExecutables]
 description = "Create symlinks instead of shims for `.bin` entries."
@@ -3473,6 +3511,7 @@ sources.npmrc = ["force-metadata-primer", "forceMetadataPrimer"]
 examples = [
     "echo 'force-metadata-primer=true' >> .npmrc",
 ]
+notInPnpm = true
 
 [extendNodePath]
 description = "Set NODE_PATH in command shims."
@@ -3737,6 +3776,7 @@ examples = [
   "link-concurrency=8",
   "AUBE_LINK_CONCURRENCY=8 aube install",
 ]
+notInPnpm = true
 
 [aubeNoLock]
 description = "Disable aube's project-level advisory lock."
@@ -3767,6 +3807,7 @@ examples = [
     "AUBE_NO_LOCK=1 aube install",
     "echo 'aubeNoLock=true' >> .npmrc",
 ]
+notInPnpm = true
 
 [aubeNoAutoInstall]
 description = "Skip the auto-install staleness check in `aube run` / `aube exec`."
@@ -3799,3 +3840,4 @@ examples = [
     "AUBE_NO_AUTO_INSTALL=1 aube run dev",
     "echo 'aubeNoAutoInstall=true' >> .npmrc",
 ]
+notInPnpm = true

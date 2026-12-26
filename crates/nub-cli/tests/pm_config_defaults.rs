@@ -268,9 +268,8 @@ fn the_listing_never_offers_a_setting_nub_does_not_consume() {
     );
 }
 
-/// `config set` writes a setting nub consumes under the `.npmrc` key it reads.
-/// The settings without such a key are refused instead, and none are left
-/// (`a_setting_with_no_npmrc_alias_is_refused_on_the_npmrc_route`).
+/// `config set` writes a setting nub consumes under the `.npmrc` key it reads
+/// (`what_config_set_writes_is_read_back` goes through all of them).
 #[test]
 fn config_set_still_writes_a_setting_nub_does_consume() {
     let (stdout, stderr, code, project) = config(&["set", "auto-install-peers", "false"]);
@@ -355,6 +354,32 @@ fn config_set_refuses_a_setting_nub_jsonc_already_supplies() {
         written.contains("isolated"),
         "the .npmrc must carry the value: {written:?}"
     );
+}
+
+/// The user's own `nub.jsonc` answers in each project without a field of its own, so
+/// `--global` says so. It writes all the same, and a project's field isn't its concern.
+#[test]
+fn config_set_global_names_the_field_of_the_users_nub_jsonc() {
+    let project = fixture("shadowed-user");
+    let set = ["set", "--global", "minimum-release-age", "60"];
+    std::fs::write(
+        project.join("nub.jsonc"),
+        r#"{ "install": { "minimumReleaseAge": "2d" } }"#,
+    )
+    .unwrap();
+    let (_out, err, code, _) = spawn_in(&project, &set);
+    assert_eq!((code, err.lines().count()), (0, 1), "{err}");
+
+    let field = ["set", "--global", "install.minimumReleaseAge", "3d"];
+    let (_out, err, code, _) = spawn_in(&project, &field);
+    assert_eq!(code, 0, "{err}");
+    let (_out, err, code, _) = spawn_in(&project, &set);
+    let (_, note) = err.split_once('\n').unwrap();
+    let expected = "\
+nub: your nub.jsonc sets `install.minimumReleaseAge`, which outranks .npmrc
+  nub config set --global install.minimumReleaseAge <value>
+";
+    assert_eq!((code, note), (0, expected));
 }
 
 /// A transient overlay is not a `nub.jsonc` field, so it must not trigger the

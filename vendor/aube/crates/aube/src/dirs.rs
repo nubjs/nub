@@ -98,15 +98,19 @@ pub fn project_root() -> miette::Result<PathBuf> {
 /// nearer: with a workspace yaml it needs no `package.json`.
 pub fn project_or_workspace_root() -> miette::Result<PathBuf> {
     let initial_cwd = cwd()?;
-    let workspace = find_workspace_root(&initial_cwd);
-    find_project_root(&initial_cwd)
+    nearest_root(&initial_cwd).ok_or_else(|| no_root_error(&initial_cwd))
+}
+
+/// [`project_or_workspace_root`] for a command run from `start`.
+pub fn nearest_root(start: &Path) -> Option<PathBuf> {
+    let workspace = find_workspace_root(start);
+    find_project_root(start)
         .filter(|project| {
             workspace
                 .as_ref()
                 .is_none_or(|root| project.starts_with(root))
         })
         .or(workspace)
-        .ok_or_else(|| no_root_error(&initial_cwd))
 }
 
 /// Return the nearest project root, falling back to the cached cwd when

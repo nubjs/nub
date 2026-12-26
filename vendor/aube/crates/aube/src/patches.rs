@@ -5,8 +5,8 @@
 //! tracked as `{ "name@version": "patches/name@version.patch" }`.
 //! Sources are Bun's top-level `patchedDependencies`, the
 //! `pnpm.patchedDependencies` / `aube.patchedDependencies` of `package.json`,
-//! and the workspace file's. Of the last two, `aube_util::PnpmSettings`
-//! says which one a pnpm project's major reads.
+//! and the workspace file's. Which of the last two counts in a pnpm project is
+//! settled where they are parsed: see `aube_manifest::workspace::yaml_setting_counts`.
 
 use crate::diagnostic::IntoDiagnostic;
 use miette::{Context, Result, miette};

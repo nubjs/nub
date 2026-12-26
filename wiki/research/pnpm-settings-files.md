@@ -15,11 +15,34 @@ Each release reads a setting from one file, or from two where one wins:
 
 Measured on pnpm 9.15.9, 10.4.1, 10.34.9, 11.29.1 and 12.30.1 with each setting alone in each file, read by pnpm's own config reader for 9 to 11 and by `pnpm config list --json` for 12. Also:
 
-- The maps are `overrides`, `patchedDependencies`, `packageExtensions` and the like, listed in [[crates/nub-cli/src/pm_engine/pnpm_settings.rs#MANIFEST_SETTINGS]].
+- The maps are `overrides`, `patchedDependencies`, `packageExtensions` and the like, listed in [[vendor/aube/crates/aube-util/src/engine_context.rs#PNPM_MANIFEST_SETTINGS]].
+- pnpm 10.6 to 10.34 open the yaml late, so a few settings that they had already worked out don't count there at first: `sharedWorkspaceLockfile` before 10.8.0, `sideEffectsCache` and `sideEffectsCacheReadonly` before 10.8.1, `gitBranchLockfile` and the two `mergeGitBranchLockfiles` settings before 10.21.0, and `lockfile` before 11. The first release for each is in [[vendor/aube/crates/aube-util/src/engine_context.rs#pnpm_yaml_since]].
 - A list in `.npmrc` takes a line for each entry, as `public-hoist-pattern[]=*eslint*`. pnpm reads `public-hoist-pattern=["a","b"]` as a single pattern.
 - pnpm 11 and 12 ignore the machine's own directories in a project's yaml, and `otp` and `scope`, with a warning. The names are in [[crates/nub-cli/src/pm_engine/pnpm_settings.rs#MACHINE_SETTINGS]].
 - pnpm before 10.5 refuses a `pnpm-workspace.yaml` that lists no project, with `packages field missing or empty`.
 - pnpm 10.34, 11.29 and 12.30 fill in a `${VAR}` in a plain string setting of the yaml, and not in a list or a map. A proxy or registry setting written with one is dropped, with a warning from 11 on.
+- pnpm 11 warns about a setting it doesn't know in the yaml and goes on. pnpm 12 does the same unless `packageManager` pins a release it satisfies, and then stops with `ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS`. Measured on 11.29.1, 12.0.0 and 12.30.1.
+- None of them reads a setting that no pnpm has, such as `default-trust` or `jail-builds`, and none warns about one in `.npmrc`. Nub reads these from `.npmrc` under every pnpm, by the mark that [[vendor/aube/crates/aube-settings/src/meta.rs#is_not_in_pnpm_npmrc_key]] reads.
+
+## What Nub reads under a pinned pnpm
+
+In a project that pins a pnpm before 11, Nub takes a setting from `pnpm-workspace.yaml` where that release does. The install, `nub ci`, `nub config`, and the switch below ask one table, [[vendor/aube/crates/aube-util/src/engine_context.rs#pnpm_yaml_since]].
+
+- Two kinds of setting count in the yaml under every pnpm: what limits which packages may be installed and which of them may run scripts, such as `minimumReleaseAge` and `neverBuiltDependencies`, and a setting that no pnpm has. The first keeps a protection that the author wrote down, and pnpm has no say over the second. [[vendor/aube/crates/aube-manifest/src/workspace/config.rs#yaml_setting_counts]] decides.
+- A pin that is a range counts as the newest release it takes, so `^9.0.0` reads as pnpm 9 and `>=9` as the latest.
+- Without a pin every setting in the yaml counts, except where the `pnpm` field gives the same one.
+- An install names a setting that it leaves out, with the file that the pinned release reads and the first release that takes it from the yaml. It says nothing if that file has the setting too.
+
+Measured on pnpm 9.15.9, 10.0.0, 10.4.1, 10.5.0 to 10.5.2, 10.6.0, and 10.34.9 with one setting in the yaml, for `overrides`, `ignoredOptionalDependencies`, `packageExtensions`, `patchedDependencies`, `supportedArchitectures`, `autoInstallPeers`, `linkWorkspacePackages`, and `sharedWorkspaceLockfile`. The release for `sideEffectsCache` and the two `mergeGitBranchLockfiles` settings is read from pnpm's program and not run.
+
+## Where `nub config set` writes
+
+`nub config set` puts a setting where an install in the same folder reads it, and `nub config delete` takes it back out. Both ask what the install asks of each file: [[vendor/aube/crates/aube-registry/src/config/load.rs#npmrc_setting_counts]] and [[vendor/aube/crates/aube-manifest/src/workspace/config.rs#yaml_setting_counts]].
+
+- A setting goes to `.npmrc` where it counts there, unless the workspace's yaml already gives it. The yaml outranks `.npmrc`, so the value is changed in the yaml.
+- The rest go to `pnpm-workspace.yaml`, and only a project that declares pnpm gets a new one. A setting that no pnpm has never goes there, because a pinned pnpm 12 stops on it.
+- With `--global`, a setting goes to `~/.npmrc`. pnpm 11 and 12 keep the user's settings in a global `config.yaml`, which Nub reads in such a project and doesn't write. The command then says that the project doesn't read the value, and names what works.
+- pnpm refuses some settings there because only a project can have them, `autoInstallPeers` for one. Asked of pnpm 11.29.1 and 12.30.1 for each setting that pnpm 12 has. The names are in [[crates/nub-cli/src/pm_engine/pnpm_settings.rs#PROJECT_ONLY]].
 
 ## Settings that came later
 
@@ -39,6 +62,14 @@ The settings that approve a package's build scripts changed shape:
 | 11 and 12 | `allowBuilds` | `allowBuilds` |
 
 A version in a package's name, as `esbuild@0.25.0`, counts from 10.19.
+
+`nub approve-builds` and `nub add --allow-build` write a decision where the project's pnpm reads it, through [[vendor/aube/crates/aube-manifest/src/workspace/mutations.rs#set_allow_builds]]:
+
+- For a pinned 10.0 to 10.25 the package goes to `onlyBuiltDependencies`: in `pnpm-workspace.yaml` from 10.5, and in the `pnpm` field of `package.json` before, or where the project already has the list there. Those releases skip the build of a package that only `allowBuilds` approves.
+- Otherwise it goes to `allowBuilds` in `pnpm-workspace.yaml`, or to `pnpm.onlyBuiltDependencies` in `package.json` where a project on pnpm 10 or older has no such file.
+- pnpm 9 builds everything until a project has the list, so a workspace on it gets `allowBuilds`, which Nub alone reads there.
+- A denial is a `false` in `allowBuilds` under every pnpm. On 10.0 to 10.25 it also takes the package off the list, at every version, since that is all those releases go by.
+- A new approval there drops an earlier `false`, which Nub would put before the list.
 
 ## Lists of names
 
@@ -70,6 +101,7 @@ Build approvals take a name as written. `allowBuilds: { "esb*": true }` approves
 `nub pm use pnpm` reads the project's settings by the rules of the package manager it had, then puts each where the pinned release reads it. [[crates/nub-cli/src/pm_engine/pnpm_settings.rs#SettingsMove]] does it:
 
 - For pnpm 11 and later, the settings in `.npmrc` and in the `pnpm` field go to `pnpm-workspace.yaml`. Registries and credentials stay in `.npmrc`.
+- A setting that no pnpm has goes to `.npmrc`, out of the yaml, where pnpm 12 stops on it. `jailBuildPermissions` is a map and has no form in `.npmrc`, so it stays in the yaml, and for pnpm 12 the summary says that pnpm refuses it.
 - A value with a login in an address, or with a `${VAR}` that pnpm would leave as it is where it goes, stays in `.npmrc`, which a project often keeps out of the repository.
 - For pnpm 10, a map goes to the yaml from 10.5, and to the `pnpm` field before. A list on one line becomes a line for each entry.
 - `allowBuilds` becomes the two lists for a release before 10.26, and the lists become `allowBuilds` for 11 and later.
@@ -87,3 +119,7 @@ Revision history.
 
 - 2026-12-23 — Initial publication.
 - 2026-12-23 — Added how each list of package names is read.
+- 2026-12-23 — Added how pnpm treats a setting it doesn't know, and where Nub reads and puts settings that no pnpm has.
+- 2026-12-24 — Added the settings that pnpm 10 took from the yaml later than 10.6, and what Nub reads there under a pinned release.
+- 2026-12-24 — Added where `nub config set` writes, and which settings pnpm refuses in its global file.
+- 2026-12-24 — Added where an approved or denied build is written for each pnpm.

@@ -263,6 +263,21 @@ pub fn add_to_pnpm_only_built_dependencies(
     cwd: &Path,
     names: &[String],
 ) -> Result<(), crate::Error> {
+    edit_pnpm_only_built_dependencies(cwd, |list| {
+        for name in names {
+            if !list.iter().any(|it| it.as_str() == Some(name)) {
+                list.push(serde_json::Value::String(name.clone()));
+            }
+        }
+    })
+}
+
+/// Apply `f` to the list in `package.json` that [`add_to_pnpm_only_built_dependencies`]
+/// adds to. A list that `f` empties goes.
+pub(super) fn edit_pnpm_only_built_dependencies(
+    cwd: &Path,
+    f: impl FnOnce(&mut Vec<serde_json::Value>),
+) -> Result<(), crate::Error> {
     // The compatible (pnpm) namespace is where the pnpm-compat reader looks.
     // For nub/aube this is `"pnpm"`; fall back to the tool's own namespace
     // only if no compatible name is declared (never the case for these
@@ -283,14 +298,12 @@ pub fn add_to_pnpm_only_built_dependencies(
     let obj = value.as_object_mut().ok_or_else(|| {
         crate::Error::YamlParse(path.clone(), "package.json is not an object".to_string())
     })?;
-    let before = obj.clone();
-
     let ns_obj = obj
         .entry(ns.to_string())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
         .as_object_mut()
         .ok_or_else(|| crate::Error::YamlParse(path.clone(), format!("`{ns}` is not an object")))?;
-    let arr = ns_obj
+    let list = ns_obj
         .entry("onlyBuiltDependencies".to_string())
         .or_insert_with(|| serde_json::Value::Array(Vec::new()))
         .as_array_mut()
@@ -300,15 +313,16 @@ pub fn add_to_pnpm_only_built_dependencies(
                 format!("`{ns}.onlyBuiltDependencies` is not an array"),
             )
         })?;
-    for name in names {
-        let already = arr.iter().any(|v| v.as_str() == Some(name.as_str()));
-        if !already {
-            arr.push(serde_json::Value::String(name.clone()));
-        }
-    }
-
-    if *obj == before {
+    let before = list.clone();
+    f(list);
+    if *list == before {
         return Ok(());
+    }
+    if list.is_empty() {
+        ns_obj.shift_remove("onlyBuiltDependencies");
+    }
+    if ns_obj.is_empty() {
+        obj.shift_remove(ns);
     }
     let out = crate::serialize_json_with_style(&value, &style)
         .map_err(|e| crate::Error::YamlParse(path.clone(), format!("failed to serialize: {e}")))?;
@@ -534,7 +548,7 @@ pub fn remove_map_entry(
 /// Get the inner mapping for a top-level workspace-yaml key, creating
 /// it if absent. Errors when the key exists but isn't a mapping (a
 /// hand-edited file shape we shouldn't silently replace).
-pub(super) fn workspace_yaml_submap<'a>(
+pub fn workspace_yaml_submap<'a>(
     map: &'a mut yaml_serde::Mapping,
     key: &str,
     path: &Path,

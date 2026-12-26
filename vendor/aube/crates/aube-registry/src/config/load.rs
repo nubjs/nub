@@ -46,24 +46,38 @@ pub fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
 /// settings-facing `.npmrc` readers only; the registry-client auth track walks
 /// `.npmrc` on its own path and keeps every auth key regardless, so this never
 /// affects auth resolution.
-fn apply_npmrc_settings_allowlist(entries: Vec<(String, String)>) -> Vec<(String, String)> {
+fn apply_npmrc_settings_allowlist(mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    entries.retain(|(key, _)| npmrc_setting_counts(key));
+    entries
+}
+
+/// Whether `key` counts in this project's `.npmrc` files, as
+/// `aube_manifest::workspace::yaml_setting_counts` says it of the workspace yaml. What
+/// writes a setting asks this too, so it never lands where nothing reads it.
+pub fn npmrc_setting_counts(key: &str) -> bool {
     let ctx = aube_util::engine_context();
-    if !ctx.npmrc_settings_allowlist {
-        return entries;
-    }
     // The allowlist drops layout keys only because pnpm 11 takes them from the
     // workspace YAML instead. An embedder that also refuses the YAML as a
     // layout source (`read_layout_from_workspace_yaml = false`) would otherwise
     // be left with no config file at all for its own layout axis, so the two
     // postures move together.
-    let keep_layout = !ctx.read_layout_from_workspace_yaml;
-    entries
-        .into_iter()
-        .filter(|(k, _)| {
-            is_pnpm11_npmrc_readable_key(k)
-                || (keep_layout && aube_settings::is_layout_npmrc_key(k))
-        })
-        .collect()
+    !ctx.npmrc_settings_allowlist
+        || is_read_from_pnpm11_npmrc(key, !ctx.read_layout_from_workspace_yaml)
+        || is_npmrc_auth_file_key(key)
+}
+
+/// The registry client looks this one up in each `.npmrc` as it stands, under every pnpm.
+fn is_npmrc_auth_file_key(key: &str) -> bool {
+    matches!(key, "npmrcAuthFile" | "npmrc-auth-file")
+}
+
+/// Whether a pnpm 11 project's `.npmrc` sets `key`: one of pnpm's allowlist, a
+/// setting that no pnpm has, which the allowlist has no say over, or the layout
+/// where `keep_layout` holds.
+pub fn is_read_from_pnpm11_npmrc(key: &str, keep_layout: bool) -> bool {
+    is_pnpm11_npmrc_readable_key(key)
+        || aube_settings::is_not_in_pnpm_npmrc_key(key)
+        || (keep_layout && aube_settings::is_layout_npmrc_key(key))
 }
 
 impl NpmConfig {
@@ -1065,7 +1079,7 @@ fn read_project_npmrc_layers(project_dir: &Path, user_rc: Option<&Path>) -> Vec<
         };
         let anchor_auth_file = dir != project_dir;
         out.extend(entries.into_iter().filter_map(|(k, v)| {
-            if matches!(k.as_str(), "npmrcAuthFile" | "npmrc-auth-file") {
+            if is_npmrc_auth_file_key(&k) {
                 let anchor = anchor_auth_file && !v.starts_with('~') && Path::new(&v).is_relative();
                 let path = anchor.then(|| dir.join(&v).to_string_lossy().into_owned());
                 return Some((k, path.unwrap_or(v)));
@@ -1172,7 +1186,7 @@ fn resolve_npmrc_auth_file_tagged(
     let (source, _, raw) = entries
         .iter()
         .rev()
-        .find(|(_, k, _)| matches!(k.as_str(), "npmrcAuthFile" | "npmrc-auth-file"))?;
+        .find(|(_, k, _)| is_npmrc_auth_file_key(k))?;
     let path = resolve_npmrc_auth_file_path(home, project_dir, raw)?;
     Some((path, *source))
 }

@@ -10985,6 +10985,108 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
     }
 }
 
+/// A setting that no pnpm has counts in the `.npmrc` of a pnpm 11 project, whose list of
+/// what counts there is for pnpm's own settings. `default-trust=false` turns off the floor
+/// that builds `esbuild` without an approval.
+#[test]
+fn a_setting_no_pnpm_has_counts_in_a_pnpm_11_npmrc() {
+    let registry = Registry::start(&[Package {
+        spec: "esbuild@1.0.0",
+        builds: true,
+        ..Package::default()
+    }]);
+    for (line, builds) in [("", true), ("default-trust=false\n", false)] {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "esbuild": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-workspace.yaml", "minimumReleaseAge: 1440\n");
+        let npmrc = project.read(".npmrc");
+        project.write(".npmrc", &format!("{npmrc}{line}"));
+        let out = project.run(&["install"]);
+        let built = project.dir.join("node_modules/esbuild/built").exists();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(built, builds, "{line:?}: {stderr}");
+    }
+}
+
+/// A setting in `pnpm-workspace.yaml` counts where the project's pnpm takes it from there.
+/// The others are named, unless the file that pnpm takes them from has them. Turning a
+/// build down counts under every pnpm.
+#[test]
+fn a_setting_in_the_workspace_file_counts_where_the_projects_pnpm_takes_it() {
+    let package = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        package("dep@1.0.0"),
+        package("dep@2.0.0"),
+        Package {
+            spec: "esbuild@1.0.0",
+            builds: true,
+            ..Package::default()
+        },
+    ]);
+    let overrides = "nub: `pnpm-workspace.yaml#overrides` ignored — this project uses pnpm 9.15.9, which doesn't apply it. move it to `pnpm.overrides` in `package.json`, or pin pnpm 10.5.1 or later.";
+    let peers = "nub: `pnpm-workspace.yaml#autoInstallPeers` ignored — this project uses pnpm 9.15.9, which doesn't apply it. move it to `auto-install-peers` in `.npmrc`, or pin pnpm 10.6.0 or later.";
+    let install = |version: &str, pnpm: Value, npmrc: &str| {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "pnpm": pnpm,
+            "devEngines": { "packageManager": { "name": "pnpm", "version": version } },
+            "dependencies": { "dep": "1.0.0", "esbuild": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = "packages: [.]\noverrides: { dep: 2.0.0 }\nautoInstallPeers: false\n\
+            neverBuiltDependencies: [esbuild]\n";
+        project.write("pnpm-workspace.yaml", yaml);
+        let registry = project.read(".npmrc");
+        project.write(".npmrc", &format!("{registry}{npmrc}"));
+        let out = project.run(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{version}: {stderr}");
+        let named = stderr
+            .lines()
+            .filter(|it| it.contains("pnpm-workspace.yaml#"));
+        let mut named = named.map(str::to_string).collect::<Vec<_>>();
+        named.sort();
+        assert!(!project.dir.join("node_modules/esbuild/built").exists());
+        project.nub(&["ci"]);
+        (project.load("dep"), project.read("pnpm-lock.yaml"), named)
+    };
+
+    let (dep, lockfile, named) = install("9.15.9", json!({}), "");
+    assert_eq!(
+        (dep.as_str(), named),
+        ("1.0.0", vec![peers.into(), overrides.into()])
+    );
+    assert!(lockfile.contains("autoInstallPeers: true"), "{lockfile}");
+    assert!(!lockfile.contains("overrides:"), "{lockfile}");
+
+    let given = json!({ "overrides": { "dep": "2.0.0" } });
+    let (dep, _, named) = install("9.15.9", given, "auto-install-peers=false\n");
+    assert_eq!((dep.as_str(), named), ("2.0.0", vec![]));
+
+    let (dep, lockfile, named) = install("10.5.2", json!({}), "");
+    assert_eq!((dep.as_str(), named.len()), ("2.0.0", 1), "{named:?}");
+    assert!(lockfile.contains("autoInstallPeers: true"), "{lockfile}");
+
+    for version in ["10.6.0", ">=9"] {
+        let (dep, lockfile, named) = install(version, json!({}), "");
+        assert_eq!((dep.as_str(), named), ("2.0.0", vec![]), "{version}");
+        assert!(
+            lockfile.contains("autoInstallPeers: false"),
+            "{version}: {lockfile}"
+        );
+    }
+
+    let given = json!({ "overrides": { "dep": "1.0.0" } });
+    for (version, wins) in [("10.6.0", "1.0.0"), ("11.0.0", "2.0.0")] {
+        let (dep, _, named) = install(version, given.clone(), "");
+        assert_eq!((dep.as_str(), named), (wins, vec![]), "{version}");
+    }
+}
+
 /// An approval takes the package name as written, as pnpm, npm 12 and Bun do, and npm 12
 /// reads `name@*` in `allowScripts` as the name. A denial keeps its `*`, over allowing
 /// every build.
@@ -22721,6 +22823,56 @@ fn an_override_of_a_peer_does_what_it_does_in_the_projects_pnpm() {
             stays,
             "pnpm {pnpm}:\n{lockfile}"
         );
+    }
+}
+
+/// A file of pnpm's makes a project pnpm's before it has a lockfile, for the settings that
+/// count and for what its scripts are told. Without one the project is Nub's, also where it
+/// names a package manager that Nub doesn't know.
+#[test]
+fn the_first_install_goes_by_the_settings_the_next_one_goes_by() {
+    let registry = Registry::start(
+        &["dep@1.0.0", "dep@2.0.0", "dep@3.0.0"].map(|spec| Package {
+            spec,
+            source: "module.exports = require('./package.json').version",
+            ..Default::default()
+        }),
+    );
+    let of_pnpm = ("pnpm-lock.yaml", "2.0.0", "pnpm/");
+    let of_nub = ("nub.lock", "3.0.0", "nub/");
+    for (file, declared, (lockfile, installed, agent)) in [
+        (Some("pnpm-workspace.yaml"), None, of_pnpm),
+        (Some(".pnpmfile.cjs"), None, of_pnpm),
+        (Some(".pnpmrc"), Some("vlt@1.0.0"), of_pnpm),
+        (None, None, of_nub),
+        (None, Some("vlt@1.0.0"), of_nub),
+    ] {
+        let case = format!("{file:?}, {declared:?}");
+        let project = registry.project();
+        let print = "node -p process.env.npm_config_user_agent";
+        let mut manifest = json!({ "name": "app", "version": "1.0.0",
+            "scripts": { "agent": print, "postinstall": format!("{print} > agent") },
+            "dependencies": { "dep": "1.0.0" }, "overrides": { "dep": "3.0.0" },
+            "pnpm": { "overrides": { "dep": "2.0.0" } } });
+        if let Some(declared) = declared {
+            manifest["packageManager"] = declared.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        if let Some(file) = file {
+            project.write(file, "");
+        }
+        let told = project.nub(&["run", "agent"]);
+        assert!(told.contains(agent), "{case}: {told}");
+
+        let first = project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("dep"), installed, "{case}: {first}");
+        let told = project.read("agent");
+        assert!(told.starts_with(agent), "{case}: {told}");
+        let locked = project.read(lockfile);
+
+        project.nub_outside_ci(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("dep"), installed, "{case}");
+        assert_eq!(project.read(lockfile), locked, "{case}");
     }
 }
 

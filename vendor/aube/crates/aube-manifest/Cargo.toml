@@ -33,4 +33,5 @@ default = ["workspace-yaml-preserve"]
 workspace-yaml-preserve = ["dep:yamlpath"]
 
 [dev-dependencies]
+aube-semver = { workspace = true }
 tempfile = "3"

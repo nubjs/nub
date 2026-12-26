@@ -651,13 +651,12 @@ impl PackageJson {
         // default true) — an embedder under a non-pnpm incumbent clears it, so
         // only this tool's own namespace is consulted. pnpm 11 and later read no
         // setting from theirs.
-        let settings = aube_util::engine_context().pnpm_settings;
-        self.config_objects(settings != aube_util::PnpmSettings::Workspace)
+        self.config_objects(aube_util::engine_context().pnpm_reads_manifest)
     }
 
     /// Whether `package.json` gives pnpm's setting `name`. pnpm counts
     /// `resolutions` among the overrides, and an empty map of those as none.
-    pub(crate) fn gives_pnpm_setting(&self, name: &str) -> bool {
+    pub fn gives_pnpm_setting(&self, name: &str) -> bool {
         let filled = |map: Option<&serde_json::Value>| {
             map.and_then(|map| map.as_object())
                 .is_some_and(|map| !map.is_empty())
