@@ -171,32 +171,27 @@ async fn rebuild_with(
             eprintln!("warn: {warning}");
         }
 
-        // The generated accessor already reads `nodeLinker` from
-        // `raw_workspace`, which is the same map `workspace.node_linker`
-        // is parsed out of — no need for a separate fallback on the
-        // typed struct field.
-        let node_linker_setting = aube_settings::resolved::node_linker(&settings_ctx);
+        if aube_settings::resolved::node_linker(&settings_ctx)
+            == aube_settings::resolved::NodeLinker::Pnp
+        {
+            return Err(miette!(
+                "node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`"
+            ));
+        }
         let hoisting_limits = crate::commands::settings_hoisting_limits_to_linker(
             aube_settings::resolved::hoisting_limits(&settings_ctx),
         );
-        let hoisted_placements = match node_linker_setting {
-            aube_settings::resolved::NodeLinker::Pnp => {
-                return Err(miette!(
-                    "node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`"
-                ));
-            }
-            aube_settings::resolved::NodeLinker::Hoisted => Some(
-                match crate::state::read_hoisted_placements(&cwd, &modules_dir_name) {
-                    Some(placements) => placements,
-                    None => aube_linker::HoistedPlacements::from_graph(
-                        &cwd,
-                        &graph,
-                        &modules_dir_name,
-                        hoisting_limits,
-                    )?,
-                },
-            ),
-            aube_settings::resolved::NodeLinker::Isolated => None,
+        let placements = crate::state::read_hoisted_placements(&cwd, &modules_dir_name);
+        let hoisted = super::tree_is_hoisted(&cwd, placements.as_ref());
+        let hoisted_placements = match placements {
+            _ if !hoisted => None,
+            Some(placements) => Some(placements),
+            None => Some(aube_linker::HoistedPlacements::from_graph(
+                &cwd,
+                &graph,
+                &modules_dir_name,
+                hoisting_limits,
+            )?),
         };
 
         let max_length = super::resolve_virtual_store_dir_max_length(&settings_ctx);
@@ -206,7 +201,8 @@ async fn rebuild_with(
                 &aube_dir, dep_path, &pkg.name, max_length, placements,
             )
         };
-        let default_trust_floor = if aube_settings::resolved::default_trust(&settings_ctx) {
+        let default_trust_enabled = aube_settings::resolved::default_trust(&settings_ctx);
+        let default_trust_floor = if default_trust_enabled {
             let last_install = crate::state::read_build_keys(&cwd).unwrap_or_default();
             super::install::DefaultTrustFloor::rebuilding(last_install.trusted)
         } else {
@@ -225,7 +221,7 @@ async fn rebuild_with(
                 let dir = dir_of(dep_path, pkg);
                 if is_allowed(pkg)
                     && dir.exists()
-                    && super::install::build_ended(&dir, &pkg.name)? == built
+                    && super::install::build_ended(&dir, &pkg.name) == built
                 {
                     found.insert(dep_path.clone());
                 }
@@ -255,11 +251,7 @@ async fn rebuild_with(
             // on PATH for the lifecycle scripts. `link_dep_bins`
             // is idempotent, so re-running on an already-wired tree
             // is a no-op.
-            let isolated = !matches!(
-                node_linker_setting,
-                aube_settings::resolved::NodeLinker::Hoisted
-            );
-            let shared_store = isolated
+            let shared_store = !hoisted
                 && super::install::detect_existing_global_virtual_store(
                     &cwd,
                     &aube_dir,
@@ -320,12 +312,12 @@ async fn rebuild_with(
             }
             let prefer_symlinked_executables =
                 aube_settings::resolved::prefer_symlinked_executables(&settings_ctx)
-                    .or(isolated.then_some(false));
+                    .or((!hoisted).then_some(false));
             let hidden_modules_dir = aube_dir.join("node_modules");
             let shim_opts = aube_linker::BinShimOptions {
                 extend_node_path: aube_settings::resolved::extend_node_path(&settings_ctx),
                 prefer_symlinked_executables,
-                hidden_modules_dir: isolated.then_some(hidden_modules_dir.as_path()),
+                hidden_modules_dir: (!hoisted).then_some(hidden_modules_dir.as_path()),
             };
             let mut pkg_json_cache = super::install::PkgJsonCache::new();
             let mut managed_bin_links = super::install::ManagedBinLinks::capturing();
@@ -339,6 +331,19 @@ async fn rebuild_with(
                 managed: &mut managed_bin_links,
                 preserved: None,
             })?;
+            let (_, patch_hashes) = crate::patches::load_patches_for_linker(&cwd, &graph)?;
+            let hashing = super::install::GraphHashing {
+                project_dir: &cwd,
+                build_policy: &policy,
+                default_trust_enabled,
+                node_version: node_version.as_deref(),
+                patch_hashes: &patch_hashes,
+            };
+            // Each build goes where the next install looks for it. An install links more
+            // than the lockfile says, so what it recorded counts.
+            let mut graph_hashes = hashing.hash(&graph, &Default::default()).node_hash;
+            let recorded = crate::state::read_build_keys(&cwd).unwrap_or_default();
+            graph_hashes.extend(recorded.hashes_on(node_version.as_deref()));
             super::install::run_dep_lifecycle_scripts(
                 super::LifecycleScripts::REQUESTED,
                 &cwd,
@@ -346,6 +351,7 @@ async fn rebuild_with(
                 &aube_dir,
                 &graph,
                 &policy,
+                &graph_hashes,
                 &default_trust_floor,
                 max_length,
                 canonicalize_package_dir,
@@ -380,7 +386,7 @@ async fn rebuild_with(
                 None,
             )
             .await?;
-            let preserved = super::install::remove_managed_bin_links(&managed_bin_links)?;
+            let preserved = super::install::bin_links_changed_by_scripts(&managed_bin_links)?;
             let mut refreshed_pkg_json_cache = super::install::PkgJsonCache::new();
             let mut refreshed_bin_links = super::install::ManagedBinLinks::default();
             super::install::link_dep_bins(super::install::LinkDepBinsInput {
@@ -393,11 +399,7 @@ async fn rebuild_with(
                 managed: &mut refreshed_bin_links,
                 preserved: Some(&preserved),
             })?;
-            super::install::remove_unclaimed_preserved_bin_links(
-                &managed_bin_links,
-                &preserved,
-                &refreshed_bin_links,
-            )?;
+            super::install::remove_undeclared_bin_links(&managed_bin_links, &refreshed_bin_links)?;
         }
         return super::install::report_unreviewed_rebuilds(
             &cwd,

@@ -8,9 +8,10 @@
 //! is a thin wrapper that calls into here with `Some("")`.
 
 use crate::commands::{make_writing_client, split_name_spec};
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::RegistryPackage;
 use aube_registry::config::NpmConfig;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use serde_json::Value;
 
 #[derive(Debug, usage_rs::Args)]

@@ -349,6 +349,7 @@ mod tests {
             limit: aube_resolver::AgeLimit::Minutes(1440),
             exclude: aube_resolver::PackageVersionPolicy::default(),
             strict: false,
+            undated: Default::default(),
         };
 
         assert_eq!(

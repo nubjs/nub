@@ -4,10 +4,8 @@
 # glue, .bin shim resolution, --script-shell override) — the acceptance test for the
 # bundled busybox script shell that macOS/Linux cannot run.
 #
-# It covers BOTH layouts the binary can find its shell in: `busybox.exe` beside
-# nub.exe (how the win32 package ships), and `nub-sh/busybox.exe` beside a nub.exe the
-# npm launcher relocated into npm's global bin dir (#687), plus a negative control
-# proving a shell-less layout really does fail.
+# It covers both builds of the shell that can stand beside nub.exe, plus a negative
+# control proving a shell-less layout really does fail.
 name: busybox-run-probe
 on:
   push:
@@ -17,9 +15,8 @@ on:
       - '.github/workflows/busybox-run-probe.yml'
       - 'crates/nub-cli/src/cli.rs'
       - 'vendor/busybox-w32/**'
-      # The launcher decides WHERE nub.exe ends up, and the shell is resolved relative
-      # to it — so a launcher change can break `nub run` without touching cli.rs. That
-      # is exactly how #687 shipped.
+      # The launcher decides WHICH nub.exe runs, and the shell is resolved relative to
+      # it — so a launcher change can break `nub run` without touching cli.rs, as #687 did.
       - 'npm/nub/**'
   workflow_dispatch:
 

@@ -5,6 +5,7 @@ use base64::Engine as _;
 use toml::Value;
 
 const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
+const LINK_WORKSPACE_PACKAGES: &str = "linkWorkspacePackages";
 
 #[derive(Debug, Default)]
 pub(crate) struct BunfigNpmrcEntries {
@@ -18,8 +19,8 @@ pub(crate) struct BunfigNpmrcEntries {
 ///
 /// `project_root` is the project the install acts on, `named_at` the directory that
 /// makes it Bun's, and `around` the workspace that doesn't list it. A `bunfig.toml` in
-/// those stays in force beneath the project's own files: everything read here is a
-/// registry, its login, its certificates or the release age.
+/// those stays in force beneath the project's own files for a registry, its login, its
+/// certificates and the release age.
 pub(crate) fn load_bunfig_npmrc_entries(
     project_root: &Path,
     named_at: &Path,
@@ -38,6 +39,7 @@ pub(crate) fn load_bunfig_npmrc_entries(
         let mut there = load_bunfig_file(&dir.join("bunfig.toml"));
         if dir != project_root {
             there = aube_registry::config::beneath_own_npmrc(there, project_root);
+            there.retain(|(key, _)| key != LINK_WORKSPACE_PACKAGES);
             for (key, value) in &mut there {
                 // Written from the file it stands in.
                 if key == "cafile" {
@@ -54,11 +56,7 @@ pub(super) fn global_bunfig_path() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(nub_core::home::bun_home)
         .map(|dir| dir.join(".bunfig.toml"))
 }
 
@@ -171,6 +169,12 @@ fn entries_from_bunfig(root: &Value) -> Vec<(String, String)> {
         }
     }
     push_tls_entries(&mut out, install);
+    if let Some(links) = install
+        .get(LINK_WORKSPACE_PACKAGES)
+        .and_then(Value::as_bool)
+    {
+        out.push((LINK_WORKSPACE_PACKAGES.to_string(), links.to_string()));
+    }
     out
 }
 
@@ -477,6 +481,20 @@ mod tests {
         );
         assert!(ca_entries.iter().any(|(_, v)| v.contains("AAAA")));
         assert!(ca_entries.iter().any(|(_, v)| v.contains("BBBB")));
+    }
+
+    /// Bun ignores a string here.
+    #[test]
+    fn reads_whether_a_range_links_a_workspace() {
+        for (value, entry) in [
+            ("false", Some("false")),
+            ("true", Some("true")),
+            ("\"false\"", None),
+        ] {
+            let entries = parsed(&format!("[install]\nlinkWorkspacePackages = {value}\n"));
+            let entry = entry.map(|links| (LINK_WORKSPACE_PACKAGES.into(), links.into()));
+            assert_eq!(entries, Vec::from_iter(entry), "{value}");
+        }
     }
 
     #[test]

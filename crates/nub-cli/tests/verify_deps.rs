@@ -70,11 +70,6 @@ fn run_as(binary: &Path, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Ou
         // a nub-run script inherits it, silently turning
         // `an_inherited_checked_marker_…` into a test that cannot fail. Removed
         // before `envs` is applied, so a test that sets it on purpose still can.
-        //
-        // `resolve_policy`'s last rung, the user `~/.npmrc`, stays ambient on
-        // Windows and only there: it resolves through `dirs_next::home_dir()`,
-        // which is `SHGetKnownFolderPath` on that platform and reads no
-        // environment variable at all.
         .env_remove(CHECKED_MARKER);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -518,7 +513,7 @@ fn pnpm_10_takes_the_workspace_yaml_over_npmrc() {
     let d = tmp("pnpm10yaml");
     write(
         &d.join("package.json"),
-        r#"{"name":"y10","version":"1.0.0","packageManager":"pnpm@10.5.0","scripts":{"build":"echo OK"},"devDependencies":{"typescript":"^5.0.0"}}"#,
+        r#"{"name":"y10","version":"1.0.0","packageManager":"pnpm@10.12.0","scripts":{"build":"echo OK"},"devDependencies":{"typescript":"^5.0.0"}}"#,
     );
     write(
         &d.join("pnpm-workspace.yaml"),
@@ -556,7 +551,6 @@ fn an_inherited_checked_marker_skips_the_gate() {
 /// phantom scan must not walk it: on macOS that walk reached
 /// `~/Library/Containers`, where `open()` waited on a privacy approval forever,
 /// and every run under `~` hung before Node started.
-#[cfg(unix)] // `dirs_next::home_dir()` reads `HOME` only on Unix.
 #[test]
 fn a_project_rooted_at_home_is_not_phantom_scanned() {
     let d = tmp("home-root");
@@ -574,7 +568,8 @@ fn a_project_rooted_at_home_is_not_phantom_scanned() {
         out.stderr
     );
 
-    let out = run(&d, &["run", "go"], &[("HOME", d.to_str().unwrap())]);
+    let home = d.to_str().unwrap();
+    let out = run(&d, &["run", "go"], &[("HOME", home), ("USERPROFILE", home)]);
     assert!(
         !out.stderr.contains("WARN_PHANTOM_DEP"),
         "a project rooted at HOME must not be scanned: {}",

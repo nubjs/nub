@@ -137,7 +137,7 @@ fn recorded_denials(cwd: &Path) -> miette::Result<std::collections::BTreeSet<Str
     denied.extend(workspace.never_built_dependencies.iter().cloned());
     denied.extend(manifest.pnpm_ignored_built_dependencies());
     denied.extend(workspace.ignored_built_dependencies.iter().cloned());
-    denied.extend(manifest.dependencies_meta_built_false());
+    denied.extend(manifest.dependencies_meta_built(false));
     Ok(denied)
 }
 

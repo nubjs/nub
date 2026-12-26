@@ -84,12 +84,7 @@ fn escape_unescaped(dep_path: &str) -> String {
         dep_path.strip_prefix('/').unwrap_or(dep_path)
     };
 
-    for ch in rest.chars() {
-        match ch {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '#' => out.push('+'),
-            c => out.push(c),
-        }
-    }
+    out.extend(rest.chars().map(aube_util::path::entry_name_char));
 
     out
 }

@@ -14,6 +14,7 @@ include = ["src/**/*.rs"]
 aube-codes = { workspace = true }
 aube-settings = { workspace = true }
 aube-util = { workspace = true }
+indexmap = { workspace = true }
 miette = { workspace = true }
 pathdiff = "0.2"
 serde = { workspace = true }
@@ -32,4 +33,5 @@ default = ["workspace-yaml-preserve"]
 workspace-yaml-preserve = ["dep:yamlpath"]
 
 [dev-dependencies]
+aube-semver = { workspace = true }
 tempfile = "3"

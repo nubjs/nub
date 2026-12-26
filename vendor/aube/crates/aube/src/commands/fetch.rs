@@ -9,8 +9,9 @@
 
 use super::locked_versions::{LockedGate, LockedPolicy};
 use super::{install, make_client};
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockedPackage;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 
 #[derive(Debug, usage_rs::Args)]
@@ -50,7 +51,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         serde_json::from_str::<aube_manifest::PackageJson>("{}").into_diagnostic()?
     };
 
-    let (graph, kind) = match aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest) {
+    let (mut graph, kind) = match aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest) {
         Ok(pair) => pair,
         Err(aube_lockfile::Error::NotFound(_)) => {
             return Err(miette!(
@@ -89,6 +90,24 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
 
     let total_packages = graph.packages.len();
 
+    let files = crate::commands::FileSources::load(&cwd);
+    let raw_workspace = crate::commands::workspace_yaml_settings(&cwd);
+    let env = aube_settings::values::process_env();
+    let ctx = files.ctx(&raw_workspace, env, &[]);
+    let sources = install::allowed_sources(&ctx)?;
+    if sources != aube_util::AllowedSources::default() {
+        // An optional package that isn't allowed is left out, as in an install.
+        let filter = aube_resolver::OptionalFilter {
+            supported: aube_resolver::SupportedArchitectures {
+                accept_all: true,
+                ..Default::default()
+            },
+            sources,
+            ..Default::default()
+        };
+        aube_resolver::platform::filter_graph(&mut graph, &filter);
+    }
+
     // Pick which packages to fetch based on --prod / --dev.
     // Default: everything in the lockfile.
     let filtered: BTreeMap<String, LockedPackage> = if args.prod || args.dev {
@@ -100,6 +119,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     } else {
         graph.packages.clone()
     };
+    aube_resolver::refuse_locked_sources(&filtered, &graph.importers, &sources)?;
 
     eprintln!(
         "Fetching {} of {} from {}",
@@ -122,10 +142,6 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     // `fetch_packages`, so callers that invoke `aube fetch` from
     // inside a project pick up that project's configuration without
     // any extra CLI plumbing.
-    let files = crate::commands::FileSources::load(&cwd);
-    let raw_workspace = crate::commands::workspace_yaml_settings(&cwd);
-    let env = aube_settings::values::process_env();
-    let ctx = files.ctx(&raw_workspace, env, &[]);
     let git_shallow_hosts = aube_settings::resolved::git_shallow_hosts(&ctx);
     let mut locked_gate = LockedGate::start(
         &LockedPolicy::resolve(&ctx)?,

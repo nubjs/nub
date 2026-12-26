@@ -4,6 +4,8 @@ extern crate log;
 pub mod dirs;
 
 mod cas;
+mod copies;
+mod first_look;
 mod git;
 mod index;
 mod integrity;
@@ -12,24 +14,25 @@ mod tarball;
 
 pub use git::{
     CachedCheckout, TagId, cached_checkout, extract_bun_archive, extract_bun_archive_at,
-    extract_codeload_tarball, extract_codeload_tarball_at, git_clone_remote, git_expand_commit,
-    git_full_id, git_host_in_list, git_is_installed, git_ls_first_remote, git_ls_remote,
-    git_resolve_ref, git_shallow_clone, git_url_host,
+    extract_codeload_tarball, extract_codeload_tarball_at, forget_checkout, git_clone_remote,
+    git_expand_commit, git_full_id, git_host_in_list, git_is_installed, git_ls_first_remote,
+    git_ls_remote, git_resolve_ref, git_shallow_clone, git_url_host,
 };
 
 #[cfg(test)]
 pub(crate) use cas::blake3_hex;
-pub(crate) use cas::cas_file_matches_len;
 use cas::copy_dir_recursive;
 #[cfg(test)]
 pub(crate) use cas::parse_compress_store_gate;
+pub(crate) use cas::{cas_file_matches_len, cas_file_matches_name};
+pub use copies::{STAGING_PREFIX, copy_stays, entries_in, keep_copy, remove_entry};
 #[cfg(test)]
 use git::{codeload_cache_paths, git_command, git_commit_matches, validate_git_positional};
 pub use index::{PackageIndex, StoredFile, index_content_fingerprint};
 pub use integrity::{
     SHA512_INTEGRITY_PREFIX, integrity_to_hex, local_archive_matches, sha512_integrity,
-    sha512_integrity_from_digest, shasum_to_sri, validate_and_encode_name, validate_pkg_content,
-    validate_version, verify_integrity, verify_precomputed_sha512,
+    sha512_integrity_from_digest, shasum_to_sri, strongest_hash, validate_and_encode_name,
+    validate_pkg_content, validate_version, verify_integrity, verify_precomputed_sha512,
 };
 pub(crate) use phantom_hook::run_extract_hook;
 pub use phantom_hook::set_extract_hook;
@@ -48,10 +51,9 @@ pub use tarball::{
 use sha1::Sha1;
 #[cfg(test)]
 use sha2::{Digest as _, Sha256, Sha384, Sha512};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const CACHE_DIR_NAME: &str = "aube-cache";
@@ -170,13 +172,37 @@ pub struct Store {
     maintenance: Arc<MaintenanceState>,
     migration_done: Arc<OnceLock<()>>,
     /// When set, `create_cas_file` writes directly to the final
-    /// content-addressed path on Linux/macOS instead of using atomic
-    /// publication. The paired lock file remains owned by every clone of
-    /// this state, so detached blocking imports cannot outlive the exclusive
-    /// store lock that makes direct writes safe.
+    /// content-addressed path instead of using atomic publication. The paired
+    /// lock file remains owned by every clone of this state, so detached
+    /// blocking imports cannot outlive the exclusive store lock that makes
+    /// direct writes safe.
     fast_path: Arc<AtomicBool>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fast_path_lock: Arc<Mutex<Option<std::fs::File>>>,
+    copies: Arc<copies::Copies>,
+    health: Arc<Health>,
+}
+
+/// What an install knows of the state its store is in.
+struct Health {
+    opened: std::time::SystemTime,
+    suspects: OnceLock<Suspects>,
+    /// Whether a file of the store had other bytes than its name says.
+    was_damaged: AtomicBool,
+}
+
+enum Suspects {
+    All,
+    Named(BTreeSet<String>),
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Self {
+            opened: std::time::SystemTime::now(),
+            suspects: OnceLock::new(),
+            was_damaged: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Store {
@@ -225,8 +251,9 @@ impl Store {
             maintenance: Arc::new(MaintenanceState::default()),
             migration_done: Arc::new(OnceLock::new()),
             fast_path: Arc::new(AtomicBool::new(false)),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             fast_path_lock: Arc::new(Mutex::new(None)),
+            copies: Arc::default(),
+            health: Arc::default(),
         }
     }
 
@@ -281,27 +308,48 @@ impl Store {
             maintenance: Arc::new(MaintenanceState::default()),
             migration_done: Arc::new(OnceLock::new()),
             fast_path: Arc::new(AtomicBool::new(false)),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             fast_path_lock: Arc::new(Mutex::new(None)),
+            copies: Arc::default(),
+            health: Arc::default(),
         }
     }
 
-    /// Enable the Linux/macOS direct-write fast path for CAS imports. Bypasses
+    /// Enable the direct-write fast path for CAS imports. Bypasses
     /// the tempfile + persist_noclobber pattern and writes straight to
     /// the final content-addressed path, saving ~80µs/file on APFS. The
     /// `lock` MUST already hold the store's exclusive install lock. The
     /// store takes ownership so the lock remains held until all clones used
     /// by blocking imports are dropped.
-    ///
-    /// Unix-gated because the implementation relies on `OpenOptionsExt`.
-    /// Windows retains the named-tempfile publication path.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn enable_fast_path(&self, lock: std::fs::File) {
         *self
             .fast_path_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(lock);
         self.fast_path.store(true, Ordering::Release);
+    }
+
+    /// Have the files of every package compared with their hashes when an
+    /// install looks for it in the store.
+    pub fn suspect_all(&self) {
+        let _ = self.health.suspects.set(Suspects::All);
+    }
+
+    /// [`Self::suspect_all`] for the packages in `names` alone.
+    pub fn suspect(&self, names: BTreeSet<String>) {
+        let _ = self.health.suspects.set(Suspects::Named(names));
+    }
+
+    pub fn is_suspect(&self, name: &str) -> bool {
+        match self.health.suspects.get() {
+            Some(Suspects::All) => true,
+            Some(Suspects::Named(names)) => names.contains(name),
+            None => false,
+        }
+    }
+
+    /// Whether a file was found with other bytes than its name says, and written anew.
+    pub fn was_damaged(&self) -> bool {
+        self.health.was_damaged.load(Ordering::Relaxed)
     }
 
     pub fn root(&self) -> &Path {
@@ -664,14 +712,14 @@ impl Store {
         self.root.join(shard).join(rest)
     }
 
-    /// The read fallback's copy of `hex_hash` when it holds exactly `len`
+    /// The read fallback's copy of `hex_hash` when it holds those `len`
     /// bytes, so an import can share it instead of duplicating the bytes
     /// into this store. `None` without a fallback or on a miss.
-    pub(crate) fn fallback_file_with_len(&self, hex_hash: &str, len: u64) -> Option<PathBuf> {
+    pub(crate) fn fallback_file(&self, hex_hash: &str, len: u64) -> Option<PathBuf> {
         let fallback = self.read_fallback.as_ref()?;
         let (shard, rest) = hex_hash.split_at(2);
         let candidate = fallback.join(shard).join(rest);
-        cas::cas_file_matches_len(&candidate, len).then_some(candidate)
+        self.holds(&candidate, len).then_some(candidate)
     }
 }
 
@@ -771,12 +819,12 @@ mod tests {
             maintenance: Arc::new(MaintenanceState::default()),
             migration_done: Arc::new(OnceLock::new()),
             fast_path: Arc::new(AtomicBool::new(false)),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
             fast_path_lock: Arc::new(Mutex::new(None)),
+            copies: Arc::default(),
+            health: Arc::default(),
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn fast_path_lock_lives_until_last_store_clone_drops() {
         let tmp = tempfile::tempdir().unwrap();
@@ -814,7 +862,6 @@ mod tests {
     /// A nested install meets a half-written entry while its parent holds the
     /// install lock and waits for it, so an importer that waits for that lock
     /// hangs both for good.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn half_written_entry_is_replaced_while_another_install_holds_the_lock() {
         use std::io::Write;
@@ -862,7 +909,6 @@ mod tests {
 
     /// The lock holder and another install can start healing one torn entry at
     /// once. Neither may fail, nor lose the entry after its import succeeded.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn two_installs_healing_one_torn_entry_both_succeed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -895,6 +941,50 @@ mod tests {
                     });
                 }
             });
+        }
+    }
+
+    /// Fill `path` with `content` as something did an hour ago.
+    fn damage(path: &Path, content: &[u8]) {
+        std::fs::write(path, content).unwrap();
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(before).unwrap();
+    }
+
+    #[test]
+    fn an_entry_with_other_bytes_is_written_anew_beside_the_links_to_it() {
+        use std::io::Write;
+
+        type Import = fn(&Store, &[u8]) -> Result<StoredFile, Error>;
+        let importers: [(&str, Import); 2] = [
+            ("buffered", |store, content| {
+                store.import_bytes(content, false)
+            }),
+            ("streamed", |store, content| {
+                let mut temp = tempfile::NamedTempFile::new_in(store.root()).unwrap();
+                temp.write_all(content).unwrap();
+                store.import_hashed_tempfile(temp, blake3_hex(content), content.len() as u64, false)
+            }),
+        ];
+        for (name, import) in importers {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Store::at(tmp.path().join("v1/files"));
+            store.ensure_shards_exist().unwrap();
+            let path = import(&store, b"as published").unwrap().store_path;
+            let in_a_project = tmp.path().join("index.js");
+            std::fs::hard_link(&path, &in_a_project).unwrap();
+            damage(&path, b"as patched!!");
+
+            assert!(!store.was_damaged(), "{name}");
+            assert_eq!(import(&store, b"as published").unwrap().store_path, path);
+            assert_eq!(std::fs::read(&path).unwrap(), b"as published", "{name}");
+            assert_eq!(
+                std::fs::read(&in_a_project).unwrap(),
+                b"as patched!!",
+                "{name}"
+            );
+            assert!(store.was_damaged(), "{name}");
         }
     }
 
@@ -1133,9 +1223,10 @@ mod tests {
         let local = dir.path().join("local/v1/files");
         let warm = b"bytes the global store already holds";
         let seeded = Store::at(global.clone()).import_bytes(warm, false).unwrap();
-        let shard_dir = seeded.store_path.parent().unwrap().to_path_buf();
         // Lock the global shard the way a sandbox would: any create, temp
         // file, or marker aimed at it fails, so a write there cannot hide.
+        #[cfg(unix)]
+        let shard_dir = seeded.store_path.parent().unwrap().to_path_buf();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1788,6 +1879,90 @@ mod tests {
             !path.unwrap().exists(),
             "verified probe must drop the stale cached index"
         );
+    }
+
+    #[test]
+    fn a_suspected_package_is_compared_with_its_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("files"));
+        let mut index = PackageIndex::default();
+        for name in ["a", "b", "c"] {
+            let stored = store.import_bytes(name.as_bytes(), false).unwrap();
+            index.insert(name.to_string(), stored);
+        }
+        let find = |look: fn(&Store, &str, &str, Option<&str>) -> Option<PackageIndex>| {
+            look(&store, "pkg", "1.0.0", None).is_some()
+        };
+        store.save_index("pkg", "1.0.0", None, &index).unwrap();
+        assert!(find(Store::load_index_with_contents));
+
+        damage(&index["b"].store_path, b"B");
+        assert!(find(Store::load_index) && find(Store::load_index_verified));
+        assert!(!find(Store::load_index_with_contents));
+        assert!(!find(Store::load_index), "the package has to be fetched");
+    }
+
+    /// Nothing but the date of an index says whether its files have outlived a start of the machine.
+    #[test]
+    fn all_files_are_looked_at_once_after_the_first_start_of_the_machine() {
+        use std::time::{Duration, SystemTime};
+
+        let now = SystemTime::now();
+        // Between the last shutdown and the start.
+        let before = aube_util::uptime::machine_start().unwrap() - Duration::from_secs(1);
+        let tomorrow = now + Duration::from_secs(86_400);
+        let set_date = |path: &Path, date| aube_util::fs::set_date(path, date).unwrap();
+        // Windows can leave a file its size without its content.
+        let zeros_will_do = aube_util::env::is_ci() || aube_util::uptime::is_written_out(now);
+        for (indexed, content, is_found, case) in [
+            (before, "b", true, "whole"),
+            (before, "", false, "empty"),
+            (before, "\0", zeros_will_do, "zeros"),
+            (now, "", true, "empty since the start"),
+            (tomorrow, "", false, "from the future"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::at(dir.path().join("own/files"));
+            let mut index = PackageIndex::default();
+            for name in ["a", "b"] {
+                let stored = store.import_bytes(name.as_bytes(), false).unwrap();
+                index.insert(name.to_string(), stored);
+            }
+            store.save_index("pkg", "1.0.0", None, &index).unwrap();
+            let load = |store: &Store| store.load_index("pkg", "1.0.0", None);
+            // The order of the files in the index says which one is always looked at.
+            let read = load(&store).unwrap();
+            let last = &read.values().last().unwrap().store_path;
+            if content != "b" {
+                std::fs::write(last, content).unwrap();
+            }
+            let path = store.index_path("pkg", "1.0.0", None).unwrap();
+            set_date(&path, indexed);
+
+            // A store that is only read from isn't changed, so it isn't looked into either.
+            let reader = Store::at(dir.path().join("other/files"))
+                .with_read_fallback(store.root().to_path_buf());
+            assert!(load(&reader).is_some(), "{case}");
+            assert_eq!(load(&store).is_some(), is_found, "{case}");
+            assert_eq!(path.exists(), is_found, "{case}");
+            if is_found {
+                std::fs::write(last, "").unwrap();
+                assert!(load(&store).is_some(), "{case}: looked at twice");
+            }
+        }
+    }
+
+    #[test]
+    fn an_index_that_lost_its_content_counts_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("files"));
+        let index = PackageIndex::default();
+        store.save_index("pkg", "1.0.0", None, &index).unwrap();
+        let path = store.index_path("pkg", "1.0.0", None).unwrap();
+        damage(&path, b"");
+
+        assert!(store.load_index("pkg", "1.0.0", None).is_none());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -2681,6 +2856,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_checkout_that_lost_its_content_is_unpacked_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = "https://github.com/owner/repo.git";
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let bytes = build_codeload_tarball("wrapper", &[("package.json", b"{}")]);
+        let unpack = || {
+            let unpacked = extract_codeload_tarball_at(tmp.path(), &bytes, url, sha, None);
+            unpacked.unwrap().0.join("package.json")
+        };
+        let is_cached = || crate::git::cached_checkout_at(tmp.path(), url, sha, None).is_some();
+
+        damage(&unpack(), b"");
+        assert!(!is_cached());
+        assert_eq!(std::fs::read(unpack()).unwrap(), b"{}");
+        assert!(is_cached());
+
+        crate::git::forget_checkout_at(tmp.path(), url, sha, Some(TEST_INTEGRITY));
+        assert!(!is_cached());
+    }
+
     /// npm's lockfile records a commit without its archive's hash, Bun's
     /// seven digits of it, and pnpm's the hash.
     #[test]
@@ -2884,6 +3080,31 @@ mod tests {
         assert_eq!(with_integrity.1, sha);
     }
 
+    /// Git itself can't check them out on Windows, but the archive has them.
+    #[test]
+    fn a_checkout_may_hold_files_that_windows_has_no_plain_name_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sha = "2222222222222222222222222222222222222222";
+        let names = ["lib/a:b.js", "lib/aux.js", "nul/index.js", "dot./index.js"];
+        let bytes = build_codeload_tarball("wrapper", &names.map(|name| (name, name.as_bytes())));
+        let url = "https://example.com/r.git";
+        let (dir, _) = extract_codeload_tarball_at(tmp.path(), &bytes, url, sha, None).unwrap();
+
+        let store = Store::at(tmp.path().join("files"));
+        store.ensure_shards_exist().unwrap();
+        let index = store.import_directory(&dir).unwrap();
+        for name in names {
+            let key = match cfg!(windows) {
+                true => name.replace(':', "\u{f03a}"),
+                false => name.to_string(),
+            };
+            let stored = index
+                .get(&key)
+                .unwrap_or_else(|| panic!("{key:?}: {index:?}"));
+            assert_eq!(std::fs::read(&stored.store_path).unwrap(), name.as_bytes());
+        }
+    }
+
     #[test]
     fn extract_codeload_tarball_rejects_unsafe_paths() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3014,9 +3235,9 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
+    /// Windows gets the name that npm and Bun give the file there.
     #[test]
-    fn test_import_tarball_accepts_posix_colon_filename() {
+    fn a_package_may_hold_a_name_that_windows_forbids() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("files"));
         store.ensure_shards_exist().unwrap();
@@ -3025,7 +3246,12 @@ mod tests {
             b"export {};",
         );
         let index = store.import_tarball(&tarball).unwrap();
-        assert!(index.contains_key("dist/__mocks__/package-json:version.d.ts"));
+        let name = if cfg!(windows) {
+            "dist/__mocks__/package-json\u{f03a}version.d.ts"
+        } else {
+            "dist/__mocks__/package-json:version.d.ts"
+        };
+        assert!(index.contains_key(name), "{:?}", index.keys());
     }
 
     #[test]
@@ -3219,13 +3445,6 @@ mod tests {
         // On unix `Path::components` leaves `a\b` as one Normal
         // component with a literal backslash inside. Reject.
         let err = normalize_tar_entry_path(Path::new("package/a\\..\\etc")).unwrap_err();
-        assert!(matches!(err, Error::Tar(_)));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn normalize_tar_entry_path_rejects_colon_on_windows() {
-        let err = normalize_tar_entry_path(Path::new("package/C:evil")).unwrap_err();
         assert!(matches!(err, Error::Tar(_)));
     }
 

@@ -38,6 +38,7 @@ serde_json = { workspace = true }
 sonic-rs = { workspace = true }
 yaml_serde = { workspace = true }
 sha2 = { workspace = true }
+md-5 = { workspace = true }
 blake3 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

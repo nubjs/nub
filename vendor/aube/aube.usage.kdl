@@ -590,11 +590,11 @@ aube stores all packuments in a single flat directory (unlike pnpm's per-host la
     cmd path help="Print the directory used for metadata and policy caches." effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd prune help="Remove stale extracted primer files from the metadata cache." effect=write {
-        flag --age-days help="Minimum age in days before an old primer file is removed." default="30" {
+    cmd prune help="Delete files that older versions left in the metadata cache." effect=write {
+        flag --age-days help="Delete files older than this many days." default="30" {
             arg <AGE_DAYS>
         }
-        flag --dry-run help="Do not actually delete anything."
+        flag --dry-run help="Print what would be deleted without deleting it."
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd view help="View the cached metadata for a single package." effect=read {
@@ -1256,14 +1256,6 @@ Mirrors pnpm's `--global-pnpmfile <path>`. Relative paths resolve against the pr
     }
     flag --ignore-pnpmfile help="Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this install."
     flag --ignore-scripts help="Skip lifecycle scripts (no-op; aube already skips by default)."
-    flag --lockfile-dir help="Read and write the lockfile in the given directory." {
-        long_help #"""
-Read and write the lockfile in the given directory.
-
-Instead of placing the lockfile alongside `package.json`, the project becomes an importer keyed by its relative path from the lockfile directory. Mirrors pnpm's `--lockfile-dir`.
-"""#
-        arg <PATH>
-    }
     flag --lockfile-only help="Resolve dependencies and write the lockfile, but don't link `node_modules`." conflicts=--frozen-lockfile {
         long_help #"""
 Resolve dependencies and write the lockfile, but don't link `node_modules`.

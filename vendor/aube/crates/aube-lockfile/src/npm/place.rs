@@ -65,6 +65,7 @@
 //! optional peer edge is `extraneous`, which a rewrite then drops and a tree
 //! built from nothing keeps.
 
+use super::copies::NpmCopy;
 use super::layout::{resolve_nested_by, split_last_node_modules};
 use super::read::inside_project;
 use crate::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
@@ -171,7 +172,7 @@ impl Flags {
 }
 
 /// What the existing file records, which a rewrite starts from.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Seed {
     /// Whether there is such a file. npm drops what nothing needs from a tree that it loaded,
     /// and keeps it in one that it built from nothing.
@@ -193,6 +194,22 @@ impl Seed {
     pub(super) fn is_empty(&self) -> bool {
         self.placed.is_empty() && self.links.is_empty() && self.pointers.is_empty()
     }
+
+    /// The seed without the packages at `slots`, and all that these hold.
+    pub(super) fn without<'s>(mut self, slots: impl IntoIterator<Item = &'s String>) -> Self {
+        for slot in slots {
+            let held: Vec<String> = below(&self.placed, slot).cloned().collect();
+            for gone in held.into_iter().chain([slot.clone()]) {
+                self.placed.remove(&gone);
+                self.links.remove(&gone);
+                self.dropped.insert(gone);
+            }
+        }
+        let placed = &self.placed;
+        self.pointers
+            .retain(|at, copy| placed.contains_key(copy) && !self.dropped.contains(at));
+        self
+    }
 }
 
 /// What an edge takes at the slot it resolves to: `want`, which placement
@@ -202,20 +219,32 @@ impl Seed {
 struct Need<'g> {
     want: Cow<'g, str>,
     range: Option<Rc<aube_semver::Range>>,
+    /// An optional peer, which Arborist leaves without a package where it
+    /// finds none, whatever another copy of its dependent has.
+    can_miss: bool,
 }
 
 impl Need<'_> {
+    /// Whether an edge that finds `held` has nothing to be placed for.
+    fn is_met(&self, canonical: &BTreeMap<String, &LockedPackage>, held: Option<&str>) -> bool {
+        held.is_none() && self.can_miss || self.accepts(canonical, held)
+    }
+
     fn accepts(&self, canonical: &BTreeMap<String, &LockedPackage>, held: Option<&str>) -> bool {
         let Some(held) = held else {
             return false;
         };
-        held == self.want
-            || self.range.as_ref().is_some_and(|range| {
-                key_name(held) == key_name(&self.want)
-                    && canonical
-                        .get(held)
-                        .is_some_and(|pkg| range.satisfies_str(&pkg.version))
-            })
+        held == self.want || self.admits(canonical, held)
+    }
+
+    /// Whether the range of a peer takes the package `key`.
+    fn admits(&self, canonical: &BTreeMap<String, &LockedPackage>, key: &str) -> bool {
+        self.range.as_ref().is_some_and(|range| {
+            key_name(key) == key_name(&self.want)
+                && canonical
+                    .get(key)
+                    .is_some_and(|pkg| range.satisfies_str(&pkg.version))
+        })
     }
 }
 
@@ -232,6 +261,9 @@ struct Placed<'g> {
     /// Each package with its number in the order they were put in place.
     keys: BTreeMap<String, (&'g str, usize)>,
     copies: FxMap<String, BTreeSet<String>>,
+    /// The edges of a copy as [`LockfileGraph::npm_copies`] has them, as
+    /// long as it stays.
+    edges: FxMap<String, Rc<[Edge<'g>]>>,
     count: usize,
     /// Whether a package came or went since this was last asked.
     has_changed: bool,
@@ -257,6 +289,7 @@ impl<'g> Placed<'g> {
         }
         self.count += 1;
         self.has_changed = true;
+        self.edges.remove(&slot);
         self.keys.insert(slot, (key, self.count));
     }
 
@@ -266,6 +299,7 @@ impl<'g> Placed<'g> {
         {
             copies.remove(slot);
         }
+        self.edges.remove(slot);
         let (key, _) = self.keys.remove(slot)?;
         self.has_changed = true;
         Some(key)
@@ -326,6 +360,7 @@ type Finding<'g> = (String, &'g str, Option<Cow<'g, str>>);
 
 pub(super) struct Placement<'g> {
     canonical: &'g BTreeMap<String, &'g LockedPackage>,
+    npm_copies: Cow<'g, BTreeMap<String, NpmCopy>>,
     placed: Placed<'g>,
     /// Link records by install path, as the directory each points at.
     links: BTreeMap<String, String>,
@@ -365,6 +400,9 @@ pub(super) struct Placement<'g> {
     /// those that found no other copy do.
     nested_peers: BTreeSet<(String, String)>,
     given_back: Option<usize>,
+    /// What packages find for a dependency in the file, though the graph has another version.
+    /// Either is fine, or the file is wrong, and npm leaves both below a project.
+    left: BTreeSet<Finding<'g>>,
     /// The peer set being placed, by name: the package an edge placement
     /// starts from and the peers it brings, Arborist's virtual root.
     peer_set: BTreeMap<&'g str, Cow<'g, str>>,
@@ -419,7 +457,11 @@ impl<'g> Placement<'g> {
                         let want = wanted(canonical, link_dirs, &key)?;
                         Some(Edge {
                             name: &dep.name,
-                            need: Need { want, range: None },
+                            need: Need {
+                                want,
+                                range: None,
+                                can_miss: false,
+                            },
                             kind: kind(path, dep),
                             unshipped: false,
                         })
@@ -497,6 +539,7 @@ impl<'g> Placement<'g> {
             .collect();
         let mut placement = Self {
             canonical,
+            npm_copies: graph.npm_copies(),
             placed,
             links,
             pointers: seed.pointers,
@@ -513,6 +556,7 @@ impl<'g> Placement<'g> {
             dropped: seed.dropped,
             nested_peers: seed.nested_peers,
             given_back: None,
+            left: BTreeSet::new(),
             peer_set: BTreeMap::new(),
             evicted: BTreeMap::new(),
             behind: Vec::new(),
@@ -529,6 +573,7 @@ impl<'g> Placement<'g> {
             .iter()
             .map(|(key, pkg)| (key.as_str(), placement.edges_of(key, pkg)))
             .collect();
+        placement.keep_copies();
         for (key, pkg) in canonical {
             if let Some(dir) = link_dirs.get(key)
                 && matches!(pkg.local_source, Some(LocalSource::Directory(_)))
@@ -604,10 +649,9 @@ impl<'g> Placement<'g> {
             self.queue_invalidated(&slot, "", &mut queue);
         }
         let rebound = self.rebound();
-        // For a dependency the others can find another version than the graph has. Either is fine,
-        // or the file is wrong, and npm leaves both below a project.
         let others = self.placed.iter().filter(|it| !rebound.contains(it.0));
-        let mut left: BTreeSet<Finding> = others.flat_map(|it| self.unmet(it.0, false)).collect();
+        self.left = others.flat_map(|it| self.unmet(it.0, false)).collect();
+        let mut known = self.left.clone();
         let mut reached: BTreeSet<String> = BTreeSet::new();
         self.queue_reached(String::new(), &mut reached, &mut queue, |loc| {
             !self.unmet(loc, true).is_empty()
@@ -624,7 +668,7 @@ impl<'g> Placement<'g> {
                     let Some(need) = self.need(&loc, name) else {
                         continue;
                     };
-                    if !need.accepts(self.canonical, self.edge_resolves_to(&loc, name).as_deref()) {
+                    if !need.is_met(self.canonical, self.edge_resolves_to(&loc, name).as_deref()) {
                         self.place(&loc, name, &need, &loc, &mut queue);
                     }
                 }
@@ -664,9 +708,9 @@ impl<'g> Placement<'g> {
                         if !reached.contains(loc) {
                             return !self.unmet(loc, true).is_empty();
                         }
-                        let asked = left.len();
-                        left.extend(self.unmet(loc, false));
-                        left.len() > asked
+                        let before = known.len();
+                        known.extend(self.unmet(loc, false));
+                        known.len() > before
                     });
                 }
                 reached.append(&mut now);
@@ -702,6 +746,37 @@ impl<'g> Placement<'g> {
                 queue.push(target);
             }
         }
+    }
+
+    /// The packages in reach of a project that find a version which a required peer refuses,
+    /// though the resolve has bound that to one that it takes, each with where it finds the
+    /// other. A peer that the resolve leaves alone goes with what its package finds, as in npm.
+    /// A dependency that has no room counts as well.
+    pub(super) fn refused(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let found = |loc: &str| -> BTreeSet<String> {
+            let edges = self.edges(loc);
+            let is_left = |name: &str| self.keeps(loc, name);
+            let required = edges.iter().filter(|it| it.kind.peer && !it.kind.optional);
+            let required = required.filter(|it| !is_left(it.name));
+            let refuses = required.filter(|Edge { name, need, .. }| {
+                let found = self.resolves_to(loc, name);
+                need.admits(self.canonical, &need.want)
+                    && found.is_some_and(|it| !need.accepts(self.canonical, Some(&it)))
+            });
+            let unmet = self.unmet(loc, false).into_iter();
+            let unmet = unmet.filter(|it| !self.left.contains(it));
+            let names = refuses.map(|it| it.name).chain(unmet.map(|it| it.1));
+            let slots = names.map(|name| self.resolve(loc, name));
+            slots.map(|it| it.unwrap_or(loc.to_string())).collect()
+        };
+        let (mut reached, mut refused) = (BTreeSet::new(), Queue::default());
+        for from in std::iter::once(&"").chain(&self.importers) {
+            self.queue_reached(from.to_string(), &mut reached, &mut refused, |loc| {
+                !found(loc).is_empty()
+            });
+        }
+        let refused = refused.queued.into_iter();
+        refused.map(|loc| (loc.clone(), found(&loc))).collect()
     }
 
     /// Put back each peer that the file has below its package where the package finds no
@@ -766,8 +841,8 @@ impl<'g> Placement<'g> {
     /// Whether a project asks for the package at `loc`, or for one whose peer it is
     /// (`isMine`).
     fn is_mine(&self, loc: &str) -> bool {
-        let entries = self.peer_entry_sets(loc);
-        entries.iter().any(|(from, ..)| self.is_top(from))
+        let mut entries = self.peer_entry_sets(loc);
+        entries.any(|(from, ..)| self.is_top(&from))
     }
 
     /// Queue each package the directory `from` reaches by package edges that
@@ -798,31 +873,38 @@ impl<'g> Placement<'g> {
 
     /// The packages of the existing file's tree with an edge the graph has
     /// since bound otherwise: what it found there is gone from the graph, or
-    /// no copy of the package finds what the graph has for it. A peer that
+    /// no copy of the package found there what the graph has for it. A peer that
     /// finds a version outside its range was unmet in the file already, and
-    /// stays so. Arborist asks the packages the root reaches for every unmet
+    /// stays so (for one that the resolve has moved, see [`Self::refused`]).
+    /// Arborist asks the packages the root reaches for every unmet
     /// edge, and no others, as the root's links have no edges of their own;
     /// what it updates it replaces where it sits, and asks what depends on
     /// that.
     fn rebound(&self) -> BTreeSet<String> {
-        let moved = |loc: &str, key: &str, edge: &Edge| {
-            let found = self.edge_resolves_to(loc, edge.name);
-            if edge.unshipped || edge.need.accepts(self.canonical, found.as_deref()) {
-                return false;
-            }
-            let slot = self.resolve(loc, edge.name);
-            let recorded = resolve_nested_by(loc, edge.name, |path| {
+        // Whether the package finds what it found in the file. Without some packages of that it can
+        // come upon what the graph has by chance.
+        let is_as_before = |loc: &str, name: &str| {
+            let slot = self.resolve(loc, name);
+            let recorded = resolve_nested_by(loc, name, |path| {
                 self.dropped.contains(path) || slot.as_deref() == Some(path)
             });
+            recorded == slot
+        };
+        let moved = |loc: &str, key: &str, edge: &Edge| {
+            let found = self.edge_resolves_to(loc, edge.name);
+            if edge.unshipped || edge.need.is_met(self.canonical, found.as_deref()) {
+                return false;
+            }
             let held_by_a_copy = || {
                 holder(loc).is_some_and(|(_, name)| {
                     self.placed.copies(name).any(|copy| {
                         self.placed.get(copy) == Some(key)
                             && self.resolves_to(copy, edge.name).as_ref() == Some(&edge.need.want)
+                            && is_as_before(copy, edge.name)
                     })
                 })
             };
-            recorded != slot || edge.need.range.is_none() && !held_by_a_copy()
+            !is_as_before(loc, edge.name) || edge.need.range.is_none() && !held_by_a_copy()
         };
         self.placed
             .iter()
@@ -839,7 +921,7 @@ impl<'g> Placement<'g> {
             .iter()
             .filter(|it| !it.unshipped && (peers || !it.kind.peer));
         let found = asked.map(|it| (it, self.edge_resolves_to(loc, it.name)));
-        let unmet = found.filter(|(it, found)| !it.need.accepts(self.canonical, found.as_deref()));
+        let unmet = found.filter(|(it, found)| !it.need.is_met(self.canonical, found.as_deref()));
         unmet
             .map(|(it, found)| (loc.to_string(), it.name, found))
             .collect()
@@ -867,6 +949,7 @@ impl<'g> Placement<'g> {
             .filter_map(|key| Some((*key, self.edges_of(key, self.canonical.get(*key)?))))
             .collect();
         self.package_edges.extend(changed);
+        self.keep_copies();
         let repaired: Vec<String> = self
             .placed
             .iter()
@@ -884,7 +967,9 @@ impl<'g> Placement<'g> {
 
     /// Each package's and directory's flags, by install path, from the
     /// root and the `tops` (the members, which the root's workspace edges
-    /// reach) down every edge (`calc-dep-flags.js`). A node left extraneous
+    /// reach) down every edge (`calc-dep-flags.js`). `optional_peers` names
+    /// those of a directory, for which the graph has no edge: nothing is
+    /// placed for them, but what they find counts. A node left extraneous
     /// has none. Arborist then prunes those from a tree it loaded
     /// (`#idealTreePrune`), so what only an optional peer edge reaches still
     /// counts toward the flags of what it depends on; one built from nothing
@@ -892,8 +977,9 @@ impl<'g> Placement<'g> {
     pub(super) fn flags<'t>(
         &mut self,
         tops: impl IntoIterator<Item = &'t str>,
+        optional_peers: impl Fn(&str) -> Vec<&'t str>,
     ) -> BTreeMap<String, Flags> {
-        let flags = self.calc_flags(tops);
+        let flags = self.calc_flags(tops, optional_peers);
         if self.is_rewrite {
             let unreached: Vec<String> = self
                 .placed
@@ -913,7 +999,11 @@ impl<'g> Placement<'g> {
     }
 
     /// [`Self::flags`], before the prune.
-    fn calc_flags<'t>(&self, tops: impl IntoIterator<Item = &'t str>) -> BTreeMap<String, Flags> {
+    fn calc_flags<'t>(
+        &self,
+        tops: impl IntoIterator<Item = &'t str>,
+        optional_peers: impl Fn(&str) -> Vec<&'t str>,
+    ) -> BTreeMap<String, Flags> {
         let mut flags: BTreeMap<String, Flags> = BTreeMap::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut queue: Vec<String> = std::iter::once("")
@@ -944,12 +1034,20 @@ impl<'g> Placement<'g> {
                 }
                 continue;
             }
-            for edge in self.edges(&node).iter() {
-                let Some(slot) = self.resolve(&node, edge.name) else {
+            let edges = self.edges(&node);
+            let edges = edges.iter().map(|edge| (edge.name, edge.kind));
+            let kind = Kind {
+                dev: false,
+                optional: true,
+                peer: true,
+            };
+            let peers = optional_peers(&node).into_iter().map(|name| (name, kind));
+            for (name, kind) in edges.chain(peers) {
+                let Some(slot) = self.resolve(&node, name) else {
                     continue;
                 };
                 let mut to = get(&flags, &slot);
-                if to.unset_through(from, edge.kind) {
+                if to.unset_through(from, kind) {
                     flags.insert(slot.clone(), to);
                     queue.push(slot);
                 }
@@ -1138,7 +1236,35 @@ impl<'g> Placement<'g> {
     fn edges_at(&self, loc: &str) -> Option<&Rc<[Edge<'g>]>> {
         self.importer_edges
             .get(importer_key(loc))
+            .or_else(|| self.placed.edges.get(loc))
             .or_else(|| self.package_edges.get(self.placed.get(loc)?))
+    }
+
+    /// Whether the package at `loc` has what it found as `name` in the file.
+    fn keeps(&self, loc: &str, name: &str) -> bool {
+        let copy = self.npm_copies.get(loc);
+        copy.is_some_and(|copy| {
+            self.placed.get(loc) == Some(copy.package.as_str()) && copy.finds.contains_key(name)
+        })
+    }
+
+    /// Give each copy the edges that [`LockfileGraph::npm_copies`] has for it.
+    fn keep_copies(&mut self) {
+        for (loc, copy) in self.npm_copies.iter() {
+            if self.placed.get(loc) != Some(copy.package.as_str()) {
+                continue;
+            }
+            let mut edges = self.package_edges[copy.package.as_str()].to_vec();
+            for (name, found) in &copy.finds {
+                let Some((found, _)) = self.canonical.get_key_value(found) else {
+                    continue;
+                };
+                if let Some(edge) = edges.iter_mut().find(|edge| edge.name == name) {
+                    edge.need.want = Cow::Borrowed(found.as_str());
+                }
+            }
+            self.placed.edges.insert(loc.clone(), edges.into());
+        }
     }
 
     /// What `loc`'s edge named `name` takes, as [`Self::edges`] has it.
@@ -1179,6 +1305,7 @@ impl<'g> Placement<'g> {
                     need: Need {
                         want,
                         range: ranges.and_then(|ranges| ranges.get(name.as_str())).cloned(),
+                        can_miss: peer && optional,
                     },
                     kind: Kind {
                         dev: false,
@@ -1199,6 +1326,7 @@ impl<'g> Placement<'g> {
                 need: Need {
                     want: Cow::Owned(format!("{name}@")),
                     range: aube_semver::Range::parse_loose(range).map(Rc::new),
+                    can_miss: false,
                 },
                 kind: Kind {
                     dev: false,
@@ -1466,7 +1594,7 @@ impl<'g> Placement<'g> {
             let peer = edge.name;
             let own = self.own_over(entry, edge);
             let found = self.resolves_to(target, peer);
-            let is_met = |need: &Need| need.accepts(self.canonical, found.as_deref());
+            let is_met = |need: &Need| need.is_met(self.canonical, found.as_deref());
             if is_met(&edge.need) || own.as_ref().is_some_and(is_met) {
                 return true;
             }
@@ -1591,7 +1719,7 @@ impl<'g> Placement<'g> {
                 let found = self.edge_resolves_to(&slot, edge.name);
                 if self.present(&slot)
                     && self.own_over(entry, &edge).is_none()
-                    && !edge.need.accepts(self.canonical, found.as_deref())
+                    && !edge.need.is_met(self.canonical, found.as_deref())
                 {
                     self.place(&slot, edge.name, &edge.need, entry, queue);
                 }
@@ -1852,7 +1980,7 @@ impl<'g> Placement<'g> {
     /// Whether `loc`'s edge named `name` resolves to what it takes.
     fn valid(&self, loc: &str, name: &str) -> bool {
         self.need(loc, name).is_some_and(|need| {
-            need.accepts(self.canonical, self.edge_resolves_to(loc, name).as_deref())
+            need.is_met(self.canonical, self.edge_resolves_to(loc, name).as_deref())
         })
     }
 
@@ -1985,9 +2113,10 @@ impl<'g> Placement<'g> {
     /// Arborist's `peerEntrySets`: each edge entering a peer set the package
     /// at `slot` belongs to, one that is not a peer edge or comes from an
     /// importer, as the node it comes from, the package it enters at, and
-    /// the set from there.
-    fn peer_entry_sets(&self, slot: &str) -> Vec<(String, String, Vec<String>)> {
-        let peers_out = |node: &str| -> Vec<String> {
+    /// the set from there. One by one, as hundreds of packages can share a
+    /// peer and the first edge often settles what is asked.
+    fn peer_entry_sets(&self, slot: &str) -> impl Iterator<Item = (String, String, Vec<String>)> {
+        let peers_out = move |node: &str| -> Vec<String> {
             self.edges(node)
                 .iter()
                 .filter(|edge| self.peer_edge(node, edge.name) && self.valid(node, edge.name))
@@ -1996,49 +2125,56 @@ impl<'g> Placement<'g> {
                 .collect()
         };
         let mut union = vec![slot.to_string()];
-        let mut i = 0;
-        while i < union.len() {
-            let node = union[i].clone();
-            i += 1;
-            let Some((_, name)) = holder(&node) else {
-                continue;
-            };
-            let peers_in = self
-                .takers(&node)
-                .into_iter()
-                .filter(|from| self.peer_edge(from, name) && self.valid(from, name));
-            for next in peers_out(&node).into_iter().chain(peers_in) {
-                if !union.contains(&next) {
-                    union.push(next);
-                }
-            }
-        }
-        let mut entries = Vec::new();
-        for peer in &union {
-            let Some((_, name)) = holder(peer) else {
-                continue;
-            };
-            for from in self.takers(peer) {
-                if !self.valid(&from, name) || self.peer_edge(&from, name) && !self.is_top(&from) {
-                    continue;
-                }
-                let mut sub = vec![peer.clone()];
-                let mut j = 0;
-                while j < sub.len() {
-                    let node = sub[j].clone();
-                    j += 1;
-                    for next in peers_out(&node) {
-                        if !sub.contains(&next) {
-                            sub.push(next);
-                        }
+        let mut done: usize = 0;
+        let members = std::iter::from_fn(move || {
+            let last = done.checked_sub(1).map(|last| union[last].clone());
+            if let Some(node) = last
+                && let Some((_, name)) = holder(&node)
+            {
+                let peers_in = self
+                    .takers(&node)
+                    .into_iter()
+                    .filter(|from| self.peer_edge(from, name) && self.valid(from, name));
+                for next in peers_out(&node).into_iter().chain(peers_in) {
+                    if !union.contains(&next) {
+                        union.push(next);
                     }
                 }
-                if sub.iter().any(|node| node == slot) {
-                    entries.push((from, peer.clone(), sub));
-                }
             }
-        }
-        entries
+            let node = union.get(done)?.clone();
+            done += 1;
+            Some(node)
+        });
+        members.flat_map(move |peer| {
+            let mut entries = Vec::new();
+            let Some((_, name)) = holder(&peer) else {
+                return entries;
+            };
+            let mut from = self.takers(&peer);
+            from.retain(|from| {
+                self.valid(from, name) && (!self.peer_edge(from, name) || self.is_top(from))
+            });
+            if from.is_empty() {
+                return entries;
+            }
+            let mut set = vec![peer.clone()];
+            let mut i = 0;
+            while i < set.len() {
+                for next in peers_out(&set[i]) {
+                    if !set.contains(&next) {
+                        set.push(next);
+                    }
+                }
+                i += 1;
+            }
+            if set.iter().any(|node| node == slot) {
+                entries.extend(
+                    from.into_iter()
+                        .map(|from| (from, peer.clone(), set.clone())),
+                );
+            }
+            entries
+        })
     }
 
     /// Whether each peer set holding the package at `slot` gives way to the
@@ -2047,24 +2183,22 @@ impl<'g> Placement<'g> {
     /// all take what the new set brings, or the whole set could sit deeper,
     /// below the node whose edge enters it.
     fn peer_sets_give_way(&self, target: &str, slot: &str) -> bool {
-        self.peer_entry_sets(slot)
-            .into_iter()
-            .all(|(from, entered, sub)| {
-                let Some((_, name)) = holder(&entered) else {
-                    return true;
-                };
-                let gives_way = match self.peer_set.get(name) {
-                    Some(rep) => self.can_replace(&entered, rep, true),
-                    None => self.clobbers(&entered),
-                };
-                gives_way
-                    || sub.iter().all(|peer| {
-                        holder(peer).is_some_and(|(_, peer_name)| {
-                            self.nesting_target(&from, peer_name)
-                                .is_some_and(|deep| !descends(target, deep))
-                        })
+        self.peer_entry_sets(slot).all(|(from, entered, sub)| {
+            let Some((_, name)) = holder(&entered) else {
+                return true;
+            };
+            let gives_way = match self.peer_set.get(name) {
+                Some(rep) => self.can_replace(&entered, rep, true),
+                None => self.clobbers(&entered),
+            };
+            gives_way
+                || sub.iter().all(|peer| {
+                    holder(peer).is_some_and(|(_, peer_name)| {
+                        self.nesting_target(&from, peer_name)
+                            .is_some_and(|deep| !descends(target, deep))
                     })
-            })
+                })
+        })
     }
 
     /// Whether the peers reached from the package at `entered`, where the
@@ -2330,8 +2464,8 @@ fn depth(loc: &str) -> usize {
     loc.matches("node_modules/").count()
 }
 
-/// The root importer's key is `.`, its location the empty path.
-fn location(importer: &str) -> &str {
+/// Where npm's tree has a project. The root importer's key is `.`, its location the empty path.
+pub fn location(importer: &str) -> &str {
     if importer == "." { "" } else { importer }
 }
 

@@ -49,7 +49,7 @@ EOF
 
 	run aube prune
 	assert_success
-	assert_output --partial "1 from .aube"
+	assert_output --partial "1 from the virtual store"
 
 	run test -e node_modules/.aube/orphan-pkg@1.0.0
 	assert_failure
@@ -73,7 +73,7 @@ EOF
 	mkdir -p node_modules/.custom-vs/orphan-pkg@1.0.0
 	run aube prune
 	assert_success
-	assert_output --partial "1 from .aube"
+	assert_output --partial "1 from the virtual store"
 	run test -e node_modules/.custom-vs/orphan-pkg@1.0.0
 	assert_failure
 
@@ -117,7 +117,7 @@ EOF
 
 	run aube prune
 	assert_success
-	assert_output --partial "1 from .aube"
+	assert_output --partial "1 from the virtual store"
 
 	run test -e "node_modules/.aube/@myorg/widgets@1.0.0"
 	assert_failure

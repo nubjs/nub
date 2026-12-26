@@ -25,11 +25,41 @@
 //! byte-identical to the pre-overlap code (verified by an `install.bats`
 //! cold-install diff).
 
-use super::lockfile_dir::write_lockfile_dir_remapped;
-use super::workspace::write_per_project_lockfiles_with;
-use miette::{Context, IntoDiagnostic};
+use super::workspace::write_per_project_lockfiles;
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+
+/// Return the graph the lockfile writer should serialize, honoring the
+/// `persist_times` gate.
+///
+/// The resolver keeps publish times in `graph.times` whenever any of
+/// time-based mode / `minimumReleaseAge` / `trustPolicy=no-downgrade`
+/// is active (the in-memory map feeds the cutoff computation and the
+/// embedder's `defaultTrust` floor). pnpm, however, persists a
+/// top-level `time:` block to the lockfile *only* under
+/// `resolution-mode=time-based`. This decouples the two: when
+/// `persist_times` is false (any non-time-based mode), the writer sees a
+/// `times`-free clone so the lockfile stays byte-for-byte pnpm-parity,
+/// while the live in-memory graph (which the floor clones) keeps its
+/// times intact.
+///
+/// Returns a borrow when `persist_times` is true (the common
+/// time-based path and the no-times-recorded path both write the graph
+/// unchanged) and an owned `times`-stripped clone otherwise.
+pub(super) fn lockfile_graph_for_write(
+    graph: &aube_lockfile::LockfileGraph,
+    persist_times: bool,
+) -> std::borrow::Cow<'_, aube_lockfile::LockfileGraph> {
+    if persist_times || graph.times.is_empty() {
+        std::borrow::Cow::Borrowed(graph)
+    } else {
+        let mut stripped = graph.clone();
+        stripped.times.clear();
+        std::borrow::Cow::Owned(stripped)
+    }
+}
 
 /// Owned inputs the spawned write task needs. All captures are owned so
 /// the closure is `'static`. The graph is the only non-trivial capture (a
@@ -38,8 +68,6 @@ pub(super) struct LockfileWriteInputs {
     pub graph: aube_lockfile::LockfileGraph,
     pub manifest: aube_manifest::PackageJson,
     pub manifests: Vec<(String, aube_manifest::PackageJson)>,
-    pub lockfile_dir: PathBuf,
-    pub lockfile_importer_key: String,
     pub cwd: PathBuf,
     pub write_kind: aube_lockfile::LockfileKind,
     pub shared_workspace_lockfile: bool,
@@ -86,8 +114,6 @@ pub(super) fn write_one(
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
     manifests: &[(String, aube_manifest::PackageJson)],
-    lockfile_dir: &std::path::Path,
-    lockfile_importer_key: &str,
     cwd: &std::path::Path,
     write_kind: aube_lockfile::LockfileKind,
     shared_workspace_lockfile: bool,
@@ -96,16 +122,13 @@ pub(super) fn write_one(
     rewrite_lockfile: bool,
 ) -> miette::Result<()> {
     if shared_workspace_lockfile || !has_workspace {
-        let written_path = write_lockfile_dir_remapped(
-            lockfile_dir,
-            lockfile_importer_key,
-            graph,
-            manifest,
-            write_kind,
-            rewrite_lockfile,
-        )
-        .map_err(miette::Report::new)
-        .wrap_err("failed to write lockfile")?;
+        let write = match rewrite_lockfile {
+            true => aube_lockfile::rewrite_lockfile_as,
+            false => aube_lockfile::write_lockfile_as,
+        };
+        let written_path = write(cwd, graph, manifest, write_kind)
+            .map_err(miette::Report::new)
+            .wrap_err("failed to write lockfile")?;
         // Matches the format resolve.bats and similar tests assert against
         // (e.g. "Wrote aube-lock.yaml").
         tracing::debug!(
@@ -116,7 +139,7 @@ pub(super) fn write_one(
                 .unwrap_or_else(|| written_path.display().to_string())
         );
     } else {
-        write_per_project_lockfiles_with(
+        write_per_project_lockfiles(
             cwd,
             graph,
             manifests,
@@ -142,8 +165,6 @@ pub(super) fn spawn(inputs: LockfileWriteInputs) -> LockfileWriteHandle {
             &inputs.graph,
             &inputs.manifest,
             &inputs.manifests,
-            &inputs.lockfile_dir,
-            &inputs.lockfile_importer_key,
             &inputs.cwd,
             inputs.write_kind,
             inputs.shared_workspace_lockfile,
@@ -183,6 +204,35 @@ pub(super) async fn join(mut handle: LockfileWriteHandle) -> miette::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::borrow::Cow;
+
+    /// The resolver keeps publish times in `graph.times` whenever
+    /// minimumReleaseAge / trustPolicy / the defaultTrust floor is active,
+    /// but pnpm serializes a `time:` block only under time-based
+    /// resolution. Every lockfile write — the main write and the catch-up
+    /// integrity rewrite — routes through this helper, so pinning its two
+    /// branches guards the #520 parity leak (the rewrite path once wrote
+    /// its own un-stripped clone, re-introducing `time:` on a
+    /// non-time-based lockfile).
+    #[test]
+    fn strips_times_only_when_not_persisting() {
+        let mut graph = aube_lockfile::LockfileGraph::default();
+        graph
+            .times
+            .insert("foo@1.0.0".into(), "2020-01-01T00:00:00.000Z".into());
+
+        // Non-time-based: the writer's view is `time:`-free, and the strip
+        // is on a clone — the shared graph keeps its times for the floor.
+        let stripped = lockfile_graph_for_write(&graph, false);
+        assert!(stripped.times.is_empty());
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert!(!graph.times.is_empty());
+
+        // Time-based: times persist, no clone made.
+        let kept = lockfile_graph_for_write(&graph, true);
+        assert_eq!(kept.times.len(), 1);
+        assert!(matches!(kept, Cow::Borrowed(_)));
+    }
 
     #[tokio::test]
     async fn dropping_the_handle_waits_for_the_write() {

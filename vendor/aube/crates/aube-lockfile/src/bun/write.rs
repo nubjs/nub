@@ -1,7 +1,10 @@
+use super::place;
 use super::platform;
 use super::projects::{self, Projects, ROOT};
-use crate::{DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
-use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
+use crate::npm::canonical_key_from_dep_path;
+use crate::recorded_projects::ChangedField;
+use crate::{BunPlace, DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
+use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target};
 use aube_util::path::normalize_dep_path;
 use aube_util::url::without_credentials;
 use serde_json::{Value, json};
@@ -11,10 +14,8 @@ use std::path::Path;
 
 /// Serialize a [`LockfileGraph`] as a bun text lockfile.
 ///
-/// Shares the hoist + nest algorithm with the npm writer via
-/// [`crate::npm::build_hoist_tree`]. The segment list per entry is
-/// rendered as bun's slash-delimited key form (`foo` or `parent/foo`),
-/// and each entry body is a 4-tuple array
+/// Each entry's place ([`place`]) is rendered as bun's slash-delimited
+/// key form (`foo` or `parent/foo`), and its body is a 4-tuple array
 /// `[ident, resolved, metadata, integrity]` matching the parser.
 ///
 /// Non-root workspace importers are emitted under their relative
@@ -39,9 +40,9 @@ pub fn write(
 /// frozen install refuses an entry that no package asks for, so the package has to list
 /// these. Bun reads one entry of a package that has several, so all of them do.
 fn repairs_alone<'g>(
-    tree: &BTreeMap<Vec<String>, String>,
+    tree: &place::Places,
     canonical: &BTreeMap<String, &'g LockedPackage>,
-    roots: &[DirectDep],
+    roots: &[place::Root],
 ) -> BTreeSet<(String, &'g str)> {
     let mut alone = BTreeSet::new();
     let is_repair = |pkg: &LockedPackage, name: &str| pkg.repaired_peers().any(|it| it.0 == name);
@@ -67,6 +68,7 @@ fn repairs_alone<'g>(
                 continue;
             };
             let names = pkg.dependencies.keys();
+            let names = names.filter(|name| pkg.has_place_in_bun_lock(name));
             let names = names.filter(|name| with_repairs || !is_repair(pkg, name));
             stack.extend(names.filter_map(|name| found_from(at, name)));
         }
@@ -140,16 +142,23 @@ pub(crate) fn render(
         canonical.insert(key.clone(), project);
         entries.insert(key.clone(), project);
     }
-    let tree = crate::npm::build_hoist_tree(path, &canonical, &all_roots)?;
+    let recorded = place::recorded(&graph.bun_file.places, &projects.path_scopes());
+    // Only a project's own key has sections, and few packages are projects.
+    let section = |key: &str, name: &str| {
+        let is_link = matches!(canonical[key].local_source, Some(LocalSource::Link(_)));
+        is_link.then(|| projects.section(key, name)).flatten()
+    };
+    let locked: place::Places = recorded
+        .iter()
+        .map(|(at, it)| (at.clone(), canonical_key_from_dep_path(&it.dep_path)))
+        .collect();
+    let tree = place::place(path, &canonical, &all_roots, &locked, section)?;
+    let entries_by_key: BTreeMap<&String, &BunPlace> =
+        locked.values().zip(recorded.values().copied()).collect();
     let repairs_alone = repairs_alone(&tree, &canonical, &all_roots);
     let cloned_over_ssh = cloned_over_ssh(graph, &canonical);
 
     // Build the `workspaces[path]` object for each importer.
-    //
-    // bun's root entry lacks the `version` and `bin` that every other one
-    // has. All of them carry `optionalPeers`, bun's compact list form of
-    // `peerDependenciesMeta[name].optional`: a peer that isn't on it reads
-    // back as required.
     //
     // Returns ordered `(key, value)` pairs rather than a `Map` so the
     // hand-written JSONC emitter can render them in bun's field order.
@@ -159,17 +168,10 @@ pub(crate) fn render(
         ws_extras: Option<&BTreeMap<String, Value>>,
     ) -> Vec<(String, Value)> {
         let mut pairs: Vec<(String, Value)> = Vec::new();
-        if let Some(name) = &pj.name {
-            pairs.push(("name".to_string(), json!(name)));
-        }
-        if !is_root {
-            if let Some(version) = &pj.version {
-                pairs.push(("version".to_string(), json!(version)));
-            }
-            if let Some(bin) = pj.extra.get("bin") {
-                pairs.push(("bin".to_string(), bin.clone()));
-            }
-        }
+        let given = |(field, value): (&str, Option<Value>)| Some((field.to_string(), value?));
+        let (own, peers) = (own_fields(pj, is_root), peer_fields(pj));
+        let modelled: Vec<&str> = own.iter().chain(&peers).map(|(field, _)| *field).collect();
+        pairs.extend(own.into_iter().filter_map(given));
         for (section, field, declared) in [
             (DepType::Production, "dependencies", &pj.dependencies),
             (DepType::Dev, "devDependencies", &pj.dev_dependencies),
@@ -188,19 +190,11 @@ pub(crate) fn render(
                 json!(pj.optional_dependencies),
             ));
         }
-        let peers = peer_fields(pj).into_iter();
-        pairs.extend(peers.filter_map(|(field, value)| Some((field.to_string(), value?))));
+        pairs.extend(peers.into_iter().filter_map(given));
         // Re-emit unknown workspace fields (anything bun writes that
         // we don't model above) so a bun-side roundtrip preserves
         // them verbatim. The ones modelled come from package.json, and
         // are gone when it no longer has them.
-        let modelled = [
-            "name",
-            "version",
-            "bin",
-            "peerDependencies",
-            "optionalPeers",
-        ];
         let unknown = ws_extras.into_iter().flatten();
         pairs.extend(
             unknown
@@ -422,7 +416,7 @@ pub(crate) fn render(
             }
         }
         // Extras: anything bun wrote on the meta block that we don't
-        // model on `LockedPackage` (e.g. `deprecated`). Skip keys we've
+        // model on `LockedPackage`. Skip keys we've
         // already rendered to avoid duplicate slots — the serde-flatten
         // capture would include them only if the typed slot was missing.
         const MODELED_META_KEYS: &[&str] = &[
@@ -437,7 +431,9 @@ pub(crate) fn render(
             "hasInstallScript",
         ];
         for (k, v) in &pkg.extra_meta {
-            if MODELED_META_KEYS.contains(&k.as_str()) || k == crate::EXTRA_PRESERVE_TARBALL_URL {
+            // What the registry says of a package isn't in a `bun.lock`.
+            let is_known = k == crate::EXTRA_PRESERVE_TARBALL_URL || k == "deprecated";
+            if MODELED_META_KEYS.contains(&k.as_str()) || is_known {
                 continue;
             }
             meta.insert(k.clone(), v.clone());
@@ -538,7 +534,7 @@ pub(crate) fn render(
         {
             let declaring = projects.declaring(segs);
             let overriding = (graph.overrides.iter())
-                .filter(|(key, _)| target_name(key).is_some_and(|name| name == pkg.name))
+                .filter(|(key, _)| target(key).is_some_and(|target| target.names(&pkg.name)))
                 .map(|(_, spec)| spec.as_str());
             // bun's local tuple has no registry slot, and a registry-shaped
             // entry sends bun to the registry for a package that is not there.
@@ -573,12 +569,22 @@ pub(crate) fn render(
                 .as_deref()
                 .filter(|url| !under_npm_registry(url))
                 .unwrap_or_default();
-            Value::Array(vec![
+            let entry = [
                 Value::String(ident),
                 Value::String(registry.to_string()),
                 Value::Object(meta),
                 Value::String(integrity),
-            ])
+            ];
+            let same_place = recorded
+                .get(segs)
+                .filter(|_| locked[segs] == *canonical_key);
+            let recorded = same_place.or_else(|| entries_by_key.get(canonical_key));
+            match recorded {
+                Some(recorded) if still_holds(&recorded.entry, &entry) => {
+                    Value::Array(recorded.entry.clone())
+                }
+                _ => Value::Array(entry.into()),
+            }
         };
         package_entries.push((segs.clone(), entry));
     }
@@ -614,10 +620,19 @@ pub(crate) fn render(
         top_level_extras.push(("trustedDependencies".to_string(), Value::Array(arr)));
     }
     if !graph.patched_dependencies.is_empty() {
+        // Bun leaves them in the order of its lockfile, and adds others as the project
+        // lists them.
+        let listed = manifest.extra.get("patchedDependencies");
+        let listed = listed.and_then(Value::as_object).into_iter();
+        let listed = listed.flat_map(|listed| listed.keys());
+        let mut patches = graph.patched_dependencies.clone();
         let mut obj = serde_json::Map::new();
-        for (k, v) in &graph.patched_dependencies {
-            obj.insert(k.clone(), Value::String(v.clone()));
+        for selector in graph.bun_file.patches.iter().chain(listed) {
+            if let Some((selector, patch)) = patches.remove_entry(selector) {
+                obj.insert(selector, Value::String(patch));
+            }
         }
+        obj.extend(patches.into_iter().map(|(k, v)| (k, Value::String(v))));
         top_level_extras.push(("patchedDependencies".to_string(), Value::Object(obj)));
     }
     let overrides = recorded_overrides(graph, manifest);
@@ -644,6 +659,17 @@ pub(crate) fn render(
     if !named_catalogs.is_empty() {
         top_level_extras.push(("catalogs".to_string(), json!(named_catalogs)));
     }
+    let extended = tree.values().filter_map(|key| canonical.get(key));
+    let extended: BTreeMap<String, Value> = extended
+        .filter(|pkg| pkg.local_source.is_none())
+        .filter_map(|pkg| {
+            let record = pkg.applied_extension.as_deref()?.to_bun()?;
+            Some((format!("{}@{}", pkg.registry_name(), pkg.version), record))
+        })
+        .collect();
+    if !extended.is_empty() {
+        top_level_extras.push(("packageExtensions".to_string(), json!(extended)));
+    }
     // Finally, anything else the parser stashed in `extra_fields`
     // (future bun bumps or hand-authored blocks we don't model).
     const MODELED_TOP_KEYS: &[&str] = &[
@@ -656,6 +682,7 @@ pub(crate) fn render(
         "trustedDependencies",
         "catalog",
         "catalogs",
+        "packageExtensions",
     ];
     for (k, v) in &graph.extra_fields {
         if MODELED_TOP_KEYS.contains(&k.as_str()) {
@@ -671,6 +698,45 @@ pub(crate) fn render(
         &top_level_extras,
     );
     Ok(body)
+}
+
+/// Whether `recorded`, a lockfile's entry for a registry package, has everything that
+/// `entry` says of its dependencies. The rest is what the registry says today, such as a
+/// `libc` or an install script, and Bun goes by that for a new entry alone. It also
+/// keeps the names of optional dependencies that nobody can install.
+fn still_holds(recorded: &[Value], entry: &[Value; 4]) -> bool {
+    let [
+        recorded_ident,
+        recorded_registry,
+        recorded_meta,
+        recorded_integrity,
+    ] = recorded
+    else {
+        return false;
+    };
+    let [ident, registry, meta, integrity] = entry;
+    let section = |meta: &Value, name: &str| -> BTreeMap<String, Value> {
+        let section = meta.get(name).and_then(Value::as_object);
+        let rows = section.into_iter().flatten();
+        rows.map(|(name, range)| (name.clone(), range.clone()))
+            .collect()
+    };
+    let optional_peers = |meta: &Value| -> BTreeSet<String> {
+        let names = meta.get("optionalPeers").and_then(Value::as_array);
+        let names = names.into_iter().flatten().filter_map(Value::as_str);
+        names.map(str::to_string).collect()
+    };
+    let optional = section(recorded_meta, "optionalDependencies");
+    let mut still_optional = section(meta, "optionalDependencies").into_iter();
+    ident == recorded_ident
+        && registry == recorded_registry
+        && integrity == recorded_integrity
+        && section(meta, "dependencies") == section(recorded_meta, "dependencies")
+        && meta.get("bundled") == recorded_meta.get("bundled")
+        && still_optional.all(|(name, range)| optional.get(&name) == Some(&range))
+        && (section(meta, "peerDependencies").keys())
+            .eq(section(recorded_meta, "peerDependencies").keys())
+        && optional_peers(meta) == optional_peers(recorded_meta)
 }
 
 /// The repository and commit `pkg` comes from.
@@ -902,45 +968,8 @@ fn format_bun_lockfile(
             "    {}: {{\n",
             serde_json::to_string(path).unwrap()
         ));
-        // Keys bun renders as multi-line blocks inside a workspace
-        // entry. Other object-valued keys (`bin`) stay inline to
-        // match bun's `"bin": { "name": "./path" }` form.
-        const MULTILINE_KEYS: &[&str] = &[
-            "dependencies",
-            "devDependencies",
-            "optionalDependencies",
-            "peerDependencies",
-        ];
-        for (k, v) in pairs.iter() {
-            let key_str = serde_json::to_string(k).unwrap();
-            // bun emits a trailing comma after every workspace-level
-            // field, including the last one — `},` closes the block.
-            match v {
-                serde_json::Value::Object(map)
-                    if !map.is_empty() && MULTILINE_KEYS.contains(&k.as_str()) =>
-                {
-                    out.push_str(&format!("      {key_str}: {{\n"));
-                    for (dk, dv) in map {
-                        out.push_str(&format!(
-                            "        {}: {},\n",
-                            serde_json::to_string(dk).unwrap(),
-                            inline_json(dv, 0)
-                        ));
-                    }
-                    out.push_str("      },\n");
-                }
-                // A name per line here, though in one line under `packages`.
-                serde_json::Value::Array(names) if k == "optionalPeers" && !names.is_empty() => {
-                    out.push_str(&format!("      {key_str}: [\n"));
-                    for name in names {
-                        out.push_str(&format!("        {},\n", inline_json(name, 0)));
-                    }
-                    out.push_str("      ],\n");
-                }
-                _ => {
-                    out.push_str(&format!("      {key_str}: {},\n", inline_json(v, 0)));
-                }
-            }
+        for (key, value) in pairs {
+            out.push_str(&workspace_field(key, value));
         }
         // bun emits a trailing comma on every workspace entry,
         // including the last one — the outer `"workspaces"` map's
@@ -1043,6 +1072,28 @@ fn format_bun_lockfile(
     }
     out.push_str("}\n");
     out
+}
+
+/// A field of a project's block. Bun puts each name of a map or a list on a line of its
+/// own there, and in one line under `packages`, and has a comma after every field, the last
+/// one too.
+fn workspace_field(key: &str, value: &Value) -> String {
+    let (open, close, lines): (_, _, Vec<String>) = match value {
+        Value::Object(map) if !map.is_empty() => {
+            let line = |(name, value)| format!("{}: {}", json!(name), inline_json(value, 0));
+            ('{', '}', map.iter().map(line).collect())
+        }
+        Value::Array(names) if !names.is_empty() => {
+            let line = |name| inline_json(name, 0);
+            ('[', ']', names.iter().map(line).collect())
+        }
+        value => return format!("      {}: {},\n", json!(key), inline_json(value, 0)),
+    };
+    let lines: String = lines
+        .iter()
+        .map(|line| format!("        {line},\n"))
+        .collect();
+    format!("      {}: {open}\n{lines}      {close},\n", json!(key))
 }
 
 /// Serialize a JSON value inline in bun's spaced style — objects as
@@ -1149,7 +1200,7 @@ fn bun_local_ident_tail<'a>(
             if LocalSource::path_looks_like_tarball(Path::new(&pkg.version)) {
                 pkg.version.clone()
             } else {
-                target
+                local.path_posix()
             }
         })
 }
@@ -1183,22 +1234,100 @@ pub(super) fn peer_fields(
     ]
 }
 
-/// Whether the `bun.lock` that `graph` was read from has the peers that each project of
-/// its workspace declares in `manifests`.
-pub fn records_peers(
-    graph: &LockfileGraph,
-    manifests: &[(String, aube_manifest::PackageJson)],
-) -> bool {
-    let mut projects = manifests
-        .iter()
-        .filter(|(importer, _)| graph.importers.contains_key(importer));
-    projects.all(|(importer, manifest)| {
-        let recorded = graph.workspace_extra_fields.get(importer);
-        let fields = peer_fields(manifest);
-        fields
-            .iter()
-            .all(|(field, value)| recorded.and_then(|r| r.get(*field)) == value.as_ref())
-    })
+const OWN_FIELDS: [&str; 4] = ["name", "version", "bin", "binDir"];
+
+/// What a project's block starts with. The root's has its name alone. Bun has a version
+/// only where it is a whole one, and can't read a block with another.
+fn own_fields(
+    manifest: &aube_manifest::PackageJson,
+    is_root: bool,
+) -> [(&'static str, Option<Value>); 4] {
+    let member = (!is_root).then_some(manifest);
+    let version = member.and_then(|it| it.version.as_deref());
+    let version = version.map(|version| version.trim_start_matches('='));
+    let version = version.and_then(|version| node_semver::Version::parse(version).ok());
+    let bin = member.and_then(|it| match it.extra.get("bin")? {
+        Value::Object(commands) => {
+            let paths = commands.iter().filter(|(_, path)| path.is_string());
+            let paths: serde_json::Map<_, _> = paths.map(|(k, v)| (k.clone(), v.clone())).collect();
+            (!paths.is_empty()).then_some(Value::Object(paths))
+        }
+        path => path
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(Value::from),
+    });
+    let name = manifest.name.as_ref().filter(|name| !name.is_empty());
+    let folder = member.and_then(|it| it.extra.get("directories")?.get("bin")?.as_str());
+    let folder = folder.filter(|folder| bin.is_none() && !folder.is_empty());
+    let [name_key, version_key, bin_key, folder_key] = OWN_FIELDS;
+    [
+        (name_key, name.map(|name| json!(name))),
+        (
+            version_key,
+            version.map(|version| json!(version.to_string())),
+        ),
+        (bin_key, bin),
+        (folder_key, folder.map(Value::from)),
+    ]
+}
+
+/// The fields of `manifests` that no longer say what the `bun.lock` that `graph` was read
+/// from has. Bun leaves the root's name as it is.
+pub(crate) fn changed_fields<'a>(
+    graph: &'a LockfileGraph,
+    manifests: &'a [(String, aube_manifest::PackageJson)],
+) -> Vec<ChangedField<'a>> {
+    let listed = manifests.iter();
+    let listed = listed.filter(|(importer, _)| graph.importers.contains_key(importer));
+    listed
+        .flat_map(|(importer, manifest)| {
+            let recorded = graph.workspace_extra_fields.get(importer);
+            let is_root = importer == ".";
+            let own = own_fields(manifest, is_root).into_iter();
+            let fields = own.filter(move |_| !is_root).chain(peer_fields(manifest));
+            fields.filter_map(move |(field, now)| {
+                let recorded = recorded.and_then(|it| it.get(field));
+                (recorded != now.as_ref()).then_some(ChangedField {
+                    importer,
+                    field,
+                    recorded,
+                    now,
+                })
+            })
+        })
+        .collect()
+}
+
+/// `text`, a `bun.lock`, with the `changed` fields as they are now, each one of
+/// [`own_fields`]. `None` where a block isn't as Bun writes it.
+pub(crate) fn with_fields(mut text: String, changed: &[ChangedField<'_>]) -> Option<String> {
+    for change in changed {
+        let open = format!("\n    {}: {{\n", json!(change.importer));
+        let start = text.find(&open)? + open.len();
+        let end = start + text[start..].find("\n    },")? + 1;
+        // A field starts at six spaces, and what it holds is indented further.
+        let mut fields: Vec<(&str, String)> = Vec::new();
+        for line in text[start..end].split_inclusive('\n') {
+            match line.strip_prefix("      \"") {
+                Some(rest) => fields.push((rest.split('"').next()?, line.to_string())),
+                None => fields.last_mut()?.1.push_str(line),
+            }
+        }
+        fields.retain(|(field, _)| *field != change.field);
+        if let Some(now) = &change.now {
+            let place = |field: &str| OWN_FIELDS.iter().position(|own| *own == field);
+            let own = place(change.field)?;
+            let before = fields
+                .iter()
+                .take_while(|it| place(it.0).is_some_and(|at| at < own));
+            let at = before.count();
+            fields.insert(at, (change.field, workspace_field(change.field, now)));
+        }
+        let block: String = fields.into_iter().map(|(_, text)| text).collect();
+        text.replace_range(start..end, &block);
+    }
+    Some(text)
 }
 
 /// bun's `url_is_under_registry(url, Npm::Registry::DEFAULT_URL)`: the URL

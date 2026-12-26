@@ -13,7 +13,8 @@
 //! This is a read-only introspection command — no project lock, no
 //! lockfile, no node_modules.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use std::collections::BTreeMap;
 
 pub const AFTER_LONG_HELP: &str = "\

@@ -1,8 +1,6 @@
 [build.env]
 passthrough = [
-    "AUBE_PRIMER_TOP",
-    "AUBE_PRIMER_VERSION_CAP",
-    "AUBE_REQUIRE_PRIMER",
+    "AUBE_POPULAR_NAMES_PATH",
     # PGO: pgo.bash sets RUSTFLAGS for -Cprofile-generate (phase 1) and
     # -Cprofile-use (phase 3b). CARGO_PROFILE_RELEASE_LTO=fat is set when
     # the final build is delegated to a downstream step that uses the

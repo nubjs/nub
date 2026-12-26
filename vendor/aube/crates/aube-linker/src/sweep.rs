@@ -1,10 +1,9 @@
 use crate::Error;
+use aube_lockfile::LockedPackage;
+pub(crate) use aube_store::STAGING_PREFIX;
+use aube_store::copy_stays;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-
-/// Marks a directory that is being built or deleted. Nothing looks packages up
-/// under this prefix, so a tree that carries it may be incomplete.
-pub(crate) const STAGING_PREFIX: &str = ".tmp-";
 
 /// Sweep orphan staging directories in a project's virtual store.
 ///
@@ -212,6 +211,20 @@ pub(crate) fn try_remove_entry(path: &Path) {
     // which clears well inside a second.
     let _ = with_transient_retry_bounded(4, || std::fs::remove_dir_all(path));
     let _ = std::fs::remove_file(path);
+}
+
+/// [`try_remove_entry`] for an entry of a virtual store, whose name says that it's whole.
+pub(crate) fn try_remove_store_entry(path: &Path) {
+    let _ = with_transient_retry_bounded(4, || aube_store::remove_entry(path));
+}
+
+/// Free the name at `path` in a virtual store for a new copy of `pkg`, or for a link to one.
+/// What can't go would be taken for the new one, or is in its way.
+pub(crate) fn clear_store_entry(path: &Path, pkg: &LockedPackage) -> Result<(), Error> {
+    match with_transient_retry_bounded(4, || aube_store::remove_entry(path)) {
+        Err(e) if path.symlink_metadata().is_ok() => Err(Error::not_replaced(pkg, path, e)),
+        _ => Ok(()),
+    }
 }
 
 /// Recursive directory creation, retried through Windows' transient
@@ -435,13 +448,13 @@ fn sweep_dead_hidden_hoist_entry(path: &Path) {
 /// Classify `link_path` against `expected` without the double-check
 /// (`read_link` then `exists`) that ate ~1.4k ENOENT syscalls per
 /// install on the medium fixture. Fresh means "points at expected
-/// AND the target still exists"; everything else is Missing or
-/// Stale. The fast path returns without touching disk a second time.
+/// AND the target still exists" and may stay; everything else is Missing
+/// or Stale.
 #[inline]
 pub(crate) fn classify_entry_state(link_path: &Path, expected: &Path) -> EntryState {
     match std::fs::read_link(link_path) {
         Ok(existing) if existing == expected => {
-            if link_path.exists() {
+            if copy_stays(link_path) {
                 EntryState::Fresh
             } else {
                 EntryState::Stale
@@ -457,8 +470,8 @@ pub(crate) fn classify_entry_state(link_path: &Path, expected: &Path) -> EntrySt
 }
 
 /// Classify a project-local virtual-store entry. A real directory is
-/// already materialized and reusable; symlinks and other file types are
-/// stale shapes left by a different layout mode.
+/// already materialized and reusable, unless it is one to replace; symlinks
+/// and other file types are stale shapes left by a different layout mode.
 #[inline]
 pub(crate) fn classify_local_entry_state(path: &Path) -> EntryState {
     match std::fs::symlink_metadata(path) {
@@ -474,7 +487,7 @@ pub(crate) fn classify_local_entry_state(path: &Path) -> EntryState {
                     return EntryState::Stale;
                 }
             }
-            if metadata.file_type().is_dir() {
+            if metadata.file_type().is_dir() && copy_stays(path) {
                 EntryState::Fresh
             } else {
                 EntryState::Stale
@@ -485,64 +498,51 @@ pub(crate) fn classify_local_entry_state(path: &Path) -> EntryState {
     }
 }
 
-/// Reconcile a directory link against its expected target.
+/// Whether the folder link at `link` leads to `target`, by what the link stores.
 ///
-/// Returns `Ok(true)` when the existing link stores the expected target.
-/// Missing, incorrectly-targeted, and non-link entries are removed and return
-/// `Ok(false)` so the caller can recreate the link. The target is not probed,
-/// so a dangling link that stores the expected target is considered current.
-pub(crate) fn reconcile_dir_link(link_path: &Path, expected_target: &Path) -> Result<bool, Error> {
+/// `target` need not be there. Installs that run side by side fill the shared
+/// store together, and a package can be in place before what it links to. An
+/// install that took such a link for a wrong one deleted it under the others.
+pub(crate) fn dir_link_is_current(link: &Path, target: &Path) -> bool {
+    let Ok(stored) = std::fs::read_link(link) else {
+        return false;
+    };
     #[cfg(windows)]
     {
-        // NTFS junctions store normalized absolute targets, sometimes with a
-        // `\\?\` prefix, so compare canonical destinations rather than the
-        // relative target passed to `create_dir_link`.
-        let expected_abs = if expected_target.is_absolute() {
-            expected_target.to_path_buf()
-        } else {
-            link_path
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .join(expected_target)
+        // A junction stores an absolute path, whatever it was made from. The same
+        // folder can still have another spelling, as a short name or a `subst` drive.
+        let wanted = link.parent().unwrap_or(Path::new("")).join(target);
+        let plain = |path: &Path| {
+            let path = aube_util::path::strip_verbatim_prefix(path);
+            std::path::absolute(&path).unwrap_or(path)
         };
-        // The link destination is mutable during reconciliation and shared
-        // installs can repair it concurrently, so it must never be cached.
-        if let Ok(link_canon) = link_path.canonicalize()
-            && let Ok(exp_canon) = expected_abs.canonicalize()
-            && link_canon == exp_canon
-        {
-            return Ok(true);
-        }
-        if link_path.symlink_metadata().is_err() {
-            return Ok(false);
-        }
-        match std::fs::remove_dir(link_path).or_else(|_| std::fs::remove_file(link_path)) {
-            Ok(()) => Ok(false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(Error::Io(link_path.to_path_buf(), e)),
-        }
+        plain(&stored) == plain(&wanted)
+            || matches!((link.canonicalize(), wanted.canonicalize()), (Ok(a), Ok(b)) if a == b)
     }
     #[cfg(not(windows))]
     {
-        match std::fs::read_link(link_path) {
-            Ok(existing) if existing == expected_target => Ok(true),
-            Ok(_) => {
-                let _ = std::fs::remove_dir(link_path).or_else(|_| std::fs::remove_file(link_path));
-                Ok(false)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(_) => {
-                let _ =
-                    std::fs::remove_dir_all(link_path).or_else(|_| std::fs::remove_file(link_path));
-                Ok(false)
-            }
-        }
+        stored == target
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_current_before_its_package_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for (name, target) in [("full", at("wanted")), ("short", "wanted".into())] {
+            crate::create_dir_link(&target, &at(name)).unwrap();
+            assert!(dir_link_is_current(&at(name), &target), "{name}");
+            assert!(!dir_link_is_current(&at(name), &at("other")), "{name}");
+        }
+        std::fs::create_dir(at("folder")).unwrap();
+        for name in ["folder", "nothing"] {
+            assert!(!dir_link_is_current(&at(name), &at("wanted")), "{name}");
+        }
+    }
 
     #[test]
     fn a_scope_keeps_what_is_kept_beside_its_packages() {

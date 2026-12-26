@@ -1,13 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
+use aube_lockfile::LockfileKind;
 use aube_registry::RegistryPackage;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
 use miette::{Context, miette};
 
 use super::{CatalogMap, config, install};
+use crate::diagnostic::IntoDiagnostic;
 
 /// Process-wide snapshot of the top-level `--frozen-lockfile` /
 /// `--no-frozen-lockfile` / `--prefer-frozen-lockfile` flags. Set once
@@ -55,6 +58,10 @@ pub(crate) async fn scope_embedder_install_overrides<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     EMBEDDER_INSTALL_OVERRIDES.scope(overrides, future).await
+}
+
+pub(crate) fn embedder_install_overrides() -> install::EmbedderInstallOverrides {
+    (EMBEDDER_INSTALL_OVERRIDES.try_with(Clone::clone)).unwrap_or_default()
 }
 
 pub(crate) fn has_embedder_store_override() -> bool {
@@ -549,7 +556,7 @@ pub(crate) fn expand_setting_path(raw: &str, cwd: &std::path::Path) -> Option<st
 }
 
 fn home_dir_os() -> Option<std::ffi::OsString> {
-    aube_util::env::home_dir().map(|p| p.into_os_string())
+    aube_util::home::shell_home().map(|p| p.into_os_string())
 }
 
 /// The workspace yaml's settings for a command in `cwd`. `.npmrc` is layered
@@ -695,6 +702,57 @@ pub(crate) fn locked_package(
     Ok(client.package(locked.registry_name(), locked.named_registry())?)
 }
 
+/// What the registry says about each of `packages`, with the publish times for `full`. A report
+/// without the packages it couldn't ask about reads as if all were well, so a request that
+/// fails is an error, as in every package manager. Only npm passes over a package that the
+/// registry lacks or refuses.
+pub(crate) async fn fetch_packuments<'a>(
+    cwd: &Path,
+    client: &Arc<RegistryClient>,
+    packages: impl IntoIterator<Item = &'a RegistryPackage>,
+    full: bool,
+) -> miette::Result<HashMap<RegistryPackage, aube_registry::Packument>> {
+    let cache_dir = if full {
+        packument_full_cache_dir()
+    } else {
+        packument_cache_dir()
+    };
+    let mut requests = tokio::task::JoinSet::new();
+    for package in packages.into_iter().cloned().collect::<BTreeSet<_>>() {
+        let (client, cache_dir) = (client.clone(), cache_dir.clone());
+        requests.spawn(async move {
+            let answer = if full {
+                let packument = client.fetch_packument_with_time_cached(&package, &cache_dir);
+                packument.await
+            } else {
+                client.fetch_packument_cached(&package, &cache_dir).await
+            };
+            (package, answer)
+        });
+    }
+    let mut packuments = HashMap::new();
+    let mut failed = BTreeMap::new();
+    while let Some(request) = requests.join_next().await {
+        let (package, answer) = request.into_diagnostic()?;
+        match answer {
+            Ok(packument) => drop(packuments.insert(package, packument)),
+            Err(error) => drop(failed.insert(package, error)),
+        }
+    }
+    let is_npm = matches!(
+        aube_lockfile::detect_existing_lockfile_kind(&super::lockfile_project_dir(cwd)),
+        Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap)
+    );
+    for (package, error) in failed {
+        let message = format!("failed to fetch {}: {error}", package.name());
+        if !is_npm || !error.is_about_one_package() {
+            return Err(install::fetch_failure(&error, message));
+        }
+        eprintln!("warn: {message}");
+    }
+    Ok(packuments)
+}
+
 /// The packages in `graph` that `cwd`'s dependencies ask a named registry for and
 /// that an install would take from the configured one.
 pub(crate) fn misplaced_packages<'a>(
@@ -798,6 +856,7 @@ impl NamedRequests {
 pub(crate) async fn run_pnpmfile_pre_resolution(
     paths: &[std::path::PathBuf],
     cwd: &std::path::Path,
+    cli_flags: &[(String, String)],
     existing: Option<&aube_lockfile::LockfileGraph>,
     manifest: &aube_manifest::PackageJson,
     importer_ids: &[String],
@@ -822,20 +881,20 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
         aube_store::dirs::store_dir()
             .and_then(|p| p.parent()?.parent().map(std::path::Path::to_path_buf))
     });
-    // Only read when there is no lockfile to project — the settings a
-    // hook sees then are the ones pnpm stamps into its synthesized
-    // empty lockfile. When a lockfile exists its own `settings:` header
-    // is authoritative and this is never consulted.
-    let settings = if existing.is_some() {
-        // Unread on this arm: with a lockfile to project, the synthesized
-        // object it feeds is never built.
-        aube_lockfile::LockfileSettings::default()
-    } else {
-        with_settings_ctx(cwd, super::install::settings::recorded_settings)
-    };
+    // The settings are only read when there is no lockfile to project — the
+    // ones a hook sees then are what pnpm stamps into its synthesized empty
+    // lockfile. When a lockfile exists its own `settings:` header is
+    // authoritative and these are never consulted.
+    let (lockfile_dir, settings) = with_settings_ctx_and_cli(cwd, cli_flags, |ctx| {
+        (
+            super::install::configured_lockfile_dir(cwd, ctx),
+            super::install::settings::recorded_settings(ctx),
+        )
+    });
     let ctx = crate::pnpmfile::PreResolutionContext::from_existing(
         crate::pnpmfile::PreResolutionInputs {
-            lockfile_dir: cwd,
+            project_dir: cwd,
+            lockfile_dir: lockfile_dir.as_deref().unwrap_or(cwd),
             store_dir: store_dir.as_deref(),
             existing,
             manifest,
@@ -866,10 +925,10 @@ impl ResolveHooks {
         locked: Option<&aube_lockfile::LockfileGraph>,
         manifest: &aube_manifest::PackageJson,
     ) -> miette::Result<(aube_resolver::Resolver, Self)> {
-        let paths = flags.resolve(cwd)?.ordered();
+        let paths = flags.resolve(cwd, &[])?.ordered();
         // The importer ids count only when there is no lockfile at all, where an
         // empty list means the root.
-        run_pnpmfile_pre_resolution(&paths, cwd, locked, manifest, &[]).await?;
+        run_pnpmfile_pre_resolution(&paths, cwd, &[], locked, manifest, &[]).await?;
         let host = crate::pnpmfile::ReadPackageHostChain::spawn(&paths, cwd)
             .await
             .wrap_err("failed to start pnpmfile readPackage host")?;
@@ -972,9 +1031,14 @@ pub(crate) fn build_resolver(
 pub(crate) fn resolve_lockfile_kind_for_write(
     cwd: &std::path::Path,
 ) -> miette::Result<Option<aube_lockfile::LockfileKind>> {
-    aube_lockfile::resolve_project_lockfile_kind(cwd)
-        .map(aube_lockfile::ResolvedLockfileKind::kind)
-        .map_err(miette::Report::new)
+    match aube_lockfile::resolve_project_lockfile_kind(cwd) {
+        // With `lockfile=false` none of the project's lockfiles is read or written, so
+        // they may contradict each other.
+        Err(_) if aube_lockfile::kept_lockfile_dir(cwd).is_some() => Ok(None),
+        resolved => resolved
+            .map(aube_lockfile::ResolvedLockfileKind::kind)
+            .map_err(miette::Report::new),
+    }
 }
 
 /// The format `cwd`'s lockfile is in, or a first one is written in.
@@ -1036,9 +1100,8 @@ pub(crate) fn resolved_cache_dir_with_ctx(
     // rather than introducing one. Under an embedder with its own
     // `config_env_prefix` it is the ONLY spelling that reaches the cache:
     // aube's branded alias is gated off by `env_prefix = None`, and the host's
-    // form (`NUB_CACHE_DIR`) is not in the table, so without this the resolver
-    // primer — which reads `config_env` directly — was the knob's sole
-    // consumer and the cache it names silently ignored it (#654).
+    // form (`NUB_CACHE_DIR`) is not in the table, so without this the cache it
+    // names silently ignores it (#654).
     // `cacheDir` carries no `managedPolicy`, so returning early here skips no
     // hardening pass. A setting that grows one must not be short-circuited
     // this way, and the assert is what turns that from a note into a tripwire:
@@ -1080,7 +1143,7 @@ pub(crate) fn resolved_cache_dir_with_ctx(
 /// resolve it the same way the install write path does, otherwise a
 /// relocated store makes them look at an empty directory and silently
 /// re-materialize.
-pub(crate) fn global_virtual_store_dir(cwd: &std::path::Path) -> std::path::PathBuf {
+pub fn global_virtual_store_dir(cwd: &std::path::Path) -> std::path::PathBuf {
     with_settings_ctx(cwd, |ctx| global_virtual_store_dir_with_ctx(cwd, ctx))
 }
 
@@ -1157,6 +1220,32 @@ pub(crate) fn default_lockfile_kind(
 /// this shortcut.
 pub(crate) fn resolve_modules_dir_name_for_cwd(cwd: &std::path::Path) -> String {
     with_settings_ctx(cwd, aube_settings::resolved::modules_dir)
+}
+
+/// Whether the last install laid `node_modules` out flat. `placements` is what
+/// `read_hoisted_placements` found.
+///
+/// The settings can say another layout than the one that is there: a
+/// `--node-linker=hoisted` was never written to them, and a drive without links
+/// only holds the flat one. They decide for a tree of another tool, which left no
+/// state. A filtered install (`--prod`) leaves none here either, but it does record
+/// where a hoisted link put each package, which an isolated one doesn't.
+pub(crate) fn tree_is_hoisted(
+    cwd: &std::path::Path,
+    placements: Option<&aube_linker::HoistedPlacements>,
+) -> bool {
+    match crate::state::read_state_layout_linker(cwd) {
+        Some(linker) => matches!(linker, crate::state::InstallLayoutMode::Hoisted),
+        None => {
+            placements.is_some()
+                || with_settings_ctx(cwd, |ctx| {
+                    matches!(
+                        aube_settings::resolved::node_linker(ctx),
+                        aube_settings::resolved::NodeLinker::Hoisted
+                    )
+                })
+        }
+    }
 }
 
 /// Convenience: `<cwd>/<modulesDir>` as a `PathBuf`. Matches the

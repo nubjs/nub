@@ -58,7 +58,7 @@ pub fn run(args: ListArgs, host: super::HostSettings) -> miette::Result<()> {
     if args.all && !matches!(location, ListLocation::Merged) {
         return Err(miette!("--all cannot be combined with --local or --global"));
     }
-    let cwd = crate::dirs::project_root_or_cwd()?;
+    let cwd = super::project_dir(&crate::dirs::cwd()?);
     let entries: Vec<(String, String)> = match location {
         ListLocation::Merged => read_merged(&cwd)?,
         ListLocation::User => read_user_entries(&cwd)?,

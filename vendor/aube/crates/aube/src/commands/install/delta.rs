@@ -567,19 +567,11 @@ fn fingerprint(pkg: &LockedPackage, patch_hash: Option<&str>, project_root: &Pat
 fn tarball_url_affects_content_identity(pkg: &LockedPackage, tarball_url: &str) -> bool {
     pkg.integrity.is_none()
         || pkg.registry_git_hosted
-        || registry_tarball_url_is_not_derivable(pkg.registry_name(), &pkg.version, tarball_url)
-}
-
-fn registry_tarball_url_is_not_derivable(name: &str, version: &str, tarball_url: &str) -> bool {
-    let basename = name.rsplit('/').next().unwrap_or(name);
-    let expected_suffix = format!("/-/{basename}-{version}.tgz");
-    let path_only = tarball_url
-        .split_once('?')
-        .map_or(tarball_url, |(path, _)| path);
-    let path_only = path_only
-        .split_once('#')
-        .map_or(path_only, |(path, _)| path);
-    !path_only.ends_with(&expected_suffix)
+        || aube_lockfile::registry_tarball_url_is_not_derivable(
+            pkg.registry_name(),
+            &pkg.version,
+            tarball_url,
+        )
 }
 
 fn update_field(h: &mut Hasher, tag: &[u8], bytes: &[u8]) {

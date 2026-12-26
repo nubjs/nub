@@ -191,6 +191,8 @@ aube-scripts = { path = "../../vendor/aube/crates/aube-scripts" }
 # Diagnostics / critical-path recorder: nub's engine_session calls diag::init()
 # so AUBE_DIAG_* env vars work when nub install runs the embedded aube engine.
 aube-util = { path = "../../vendor/aube/crates/aube-util" }
+# Printing that waits for a slow reader.
+nub-output = { path = "../nub-output" }
 # Store dir resolution: the Vite compat post-install step (pm_engine/vite_compat.rs)
 # reads the global virtual-store path via `aube_store::dirs::cache_dir()` (embedder
 # cache_namespace-aware) to write it into `.modules.yaml`. Already a transitive dep.
@@ -212,7 +214,6 @@ clx = "3"
 # clack-style prompt crate the engine already ships, so the dep graph carries
 # one copy and the prompt aesthetic matches the engine's own pickers.
 demand = "2"
-dirs-next.workspace = true
 # The string form of `nub.jsonc#prefix` splits like a POSIX shell word list.
 shlex = "2"
 # `preserve_order` keeps serde_json::Map in INSERTION order (IndexMap-backed) so
@@ -273,8 +274,10 @@ url = "2.5"
 rayon = "1"
 
 [dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 nub-core = { path = "../nub-core", features = ["test-support"] }
 sha1 = "0.11"
+tar = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 # fd-level capture of the engine's raw println/eprintln hint lines so the

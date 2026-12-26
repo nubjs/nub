@@ -24,14 +24,16 @@
 //! per-process overhead.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockfileGraph;
-use aube_registry::VersionMetadata;
+use aube_registry::{HookedManifest, VersionMetadata};
 use aube_resolver::ReadPackageHook;
-use miette::{IntoDiagnostic, Result, WrapErr, miette};
+use miette::{Result, WrapErr, miette};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -40,7 +42,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 pub const PNPMFILE_MJS_NAME: &str = ".pnpmfile.mjs";
 pub const PNPMFILE_CJS_NAME: &str = ".pnpmfile.cjs";
 
-/// Whether [`Pnpmfiles::resolve`] reads the `pnpmfile` / `globalPnpmfile`
+/// Whether [`PnpmfileFlags::resolve`] reads the `pnpmfile` / `globalPnpmfile`
 /// settings and probes the cwd-default `.pnpmfile.mjs` / `.pnpmfile.cjs`.
 /// Sourced from the engine context; defaults to `true` (upstream
 /// behavior). An embedder whose active package manager isn't pnpm — and
@@ -59,13 +61,14 @@ fn pnpmfile_default_enabled() -> bool {
 /// can emit a one-line "ignored" warning naming the file. Mirrors the
 /// `.mjs`-over-`.cjs` precedence [`detect`] uses.
 pub fn default_path(cwd: &Path) -> Option<PathBuf> {
-    for name in [PNPMFILE_MJS_NAME, PNPMFILE_CJS_NAME] {
-        let p = cwd.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    // pnpm 11 is the first to look for the `.mjs`.
+    let has_mjs = aube_util::engine_context().pnpm_reaches((11, 0, 0));
+    let names = has_mjs.then_some(PNPMFILE_MJS_NAME);
+    let mut paths = names
+        .into_iter()
+        .chain([PNPMFILE_CJS_NAME])
+        .map(|name| cwd.join(name));
+    paths.find(|path| path.is_file())
 }
 
 /// Flipped on by `main` when `--reporter=ndjson` is in effect. Read by
@@ -103,9 +106,9 @@ const HOOK_STDOUT_SENTINEL: &str = "__AUBE_HOOK_STDOUT__ ";
 /// (one path or several), else the cwd-default `.pnpmfile.mjs` (preferred)
 /// or `.pnpmfile.cjs`. A named file replaces the default rather than joining
 /// it. The global one is `--global-pnpmfile`, else the `globalPnpmfile`
-/// setting. A named path resolves against `cwd` (`~/` against the home
-/// directory), and a named file that is missing is an error, as in pnpm 10
-/// and 11; only the default may be absent.
+/// setting. [`Folders`] says where they are looked for, `~/` being the home
+/// directory. A named file that is missing is an error, as in pnpm; only the
+/// default may be absent.
 ///
 /// None run when `--ignore-pnpmfile` says so, or, with no such flag, the
 /// `ignorePnpmfile` setting. The engine context's `pnpmfile_default_enabled`
@@ -134,38 +137,24 @@ pub struct PnpmfileFlags {
     pub global: Option<PathBuf>,
 }
 
-impl PnpmfileFlags {
-    /// The pnpmfiles these flags select at `cwd`.
-    pub fn resolve(&self, cwd: &Path) -> Result<Pnpmfiles> {
-        Pnpmfiles::resolve(
-            cwd,
-            self.ignore,
-            self.local.as_deref(),
-            self.global.as_deref(),
-        )
-    }
+/// Where the pnpmfiles of the project at `cwd` are looked for. pnpm keeps them with the
+/// lockfile, so `lockfileDir` moves them.
+struct Folders {
+    default: PathBuf,
+    /// What a relative path in a flag or a setting starts from.
+    named: PathBuf,
+}
 
-    /// The same flags with relative paths anchored at `cwd`, for a command
-    /// that resolves them again from another directory (a workspace root
-    /// stamping a member's update). `~/` paths stay home-relative.
-    pub fn anchored(&self, cwd: &Path) -> Self {
-        let anchor = |path: &Option<PathBuf>| {
-            path.as_ref().map(|p| {
-                let home_relative = p
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("~/") || s.starts_with("~\\"));
-                if p.is_absolute() || home_relative {
-                    p.clone()
-                } else {
-                    cwd.join(p)
-                }
-            })
+impl Folders {
+    fn of(cwd: &Path, ctx: &aube_settings::ResolveCtx<'_>) -> Self {
+        let cwd = cwd.to_path_buf();
+        let default = crate::commands::install::configured_lockfile_dir(&cwd, ctx);
+        let default = default.unwrap_or_else(|| cwd.clone());
+        let named = match aube_util::engine_context().lockfile_dir_moves_named_pnpmfiles {
+            true => default.clone(),
+            false => cwd,
         };
-        Self {
-            ignore: self.ignore,
-            local: anchor(&self.local),
-            global: anchor(&self.global),
-        }
+        Self { default, named }
     }
 }
 
@@ -175,56 +164,53 @@ impl PnpmfileFlags {
 pub enum LockfileChecksum {
     /// The checksum of the running project's pnpmfiles; `None` when none of
     /// them exports hooks, so none is recorded.
-    Expected(Option<String>),
+    Expected(Option<aube_lockfile::pnpm::RecordedHash>),
     /// Not compared: pnpm 11 leaves a recorded checksum standing for a run
     /// that skips the pnpmfile with `ignorePnpmfile`.
     Unchecked,
 }
 
-impl Pnpmfiles {
-    /// The pnpmfiles to run at `cwd`. `ignore` is `--ignore-pnpmfile[=BOOL]`.
-    pub fn resolve(
-        cwd: &Path,
-        ignore: Option<bool>,
-        cli: Option<&Path>,
-        cli_global: Option<&Path>,
-    ) -> Result<Self> {
-        let none_run = Self {
+impl PnpmfileFlags {
+    /// The pnpmfiles to run at `cwd`. `cli_flags` are the settings on the command line.
+    pub fn resolve(&self, cwd: &Path, cli_flags: &[(String, String)]) -> Result<Pnpmfiles> {
+        let none_run = Pnpmfiles {
             ignored: true,
-            ..Self::default()
+            ..Pnpmfiles::default()
         };
-        if ignore == Some(true) {
+        if self.ignore == Some(true) {
             return Ok(none_run);
         }
         let configured = pnpmfile_default_enabled();
-        let (local, global, ignored) = if configured {
-            crate::commands::with_settings_ctx(cwd, |ctx| {
+        let (folders, local, global, ignored) = if configured {
+            crate::commands::with_settings_ctx_and_cli(cwd, cli_flags, |ctx| {
                 (
+                    Folders::of(cwd, ctx),
                     aube_settings::resolved::pnpmfile(ctx),
                     aube_settings::resolved::global_pnpmfile(ctx),
                     aube_settings::resolved::ignore_pnpmfile(ctx),
                 )
             })
         } else {
-            (None, None, false)
+            let (default, named) = (cwd.to_path_buf(), cwd.to_path_buf());
+            (Folders { default, named }, None, None, false)
         };
-        if ignore.unwrap_or(ignored) {
+        if self.ignore.unwrap_or(ignored) {
             return Ok(none_run);
         }
-        Self::from_names(
-            cwd,
-            cli.map(|p| vec![p.to_path_buf()])
-                .or_else(|| local.map(|names| names.into_iter().map(PathBuf::from).collect())),
-            cli_global
-                .map(Path::to_path_buf)
-                .or_else(|| global.map(PathBuf::from)),
+        let local = local.map(|names| names.into_iter().map(PathBuf::from).collect());
+        Pnpmfiles::from_names(
+            &folders,
+            self.local.clone().map(|path| vec![path]).or(local),
+            self.global.clone().or(global.map(PathBuf::from)),
             configured,
-            aube_util::env::home_dir().as_deref(),
+            aube_util::home::user_home().as_deref(),
         )
     }
+}
 
+impl Pnpmfiles {
     fn from_names(
-        cwd: &Path,
+        folders: &Folders,
         local: Option<Vec<PathBuf>>,
         global: Option<PathBuf>,
         default_enabled: bool,
@@ -233,7 +219,7 @@ impl Pnpmfiles {
         // Every path here reaches a `node -e` shim that `require()`s it, and
         // Node cannot dereference a Windows verbatim path: `path.resolve(r"\\?\C:\…")`
         // mangles the prefix and the require dies with `EISDIR … lstat 'C:'`.
-        // `cwd` is sometimes canonicalized (and so verbatim), so strip on the
+        // A folder is sometimes canonicalized (and so verbatim), so strip on the
         // way out rather than trusting every producer.
         let plain = aube_util::path::strip_verbatim_prefix;
         let named = |name: &Path| {
@@ -242,7 +228,7 @@ impl Pnpmfiles {
                 .and_then(|n| n.strip_prefix("~/").or_else(|| n.strip_prefix("~\\")));
             let path = match (home_relative, home) {
                 (Some(rest), Some(home)) => home.join(rest),
-                _ => cwd.join(name),
+                _ => folders.named.join(name),
             };
             let path = plain(&path);
             if path.is_file() {
@@ -261,7 +247,10 @@ impl Pnpmfiles {
                 .map(PathBuf::as_path)
                 .map(&named)
                 .collect::<Result<_>>()?,
-            None if default_enabled => default_path(cwd).map(|p| plain(&p)).into_iter().collect(),
+            None if default_enabled => default_path(&folders.default)
+                .map(|p| plain(&p))
+                .into_iter()
+                .collect(),
             None => Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
@@ -275,36 +264,32 @@ impl Pnpmfiles {
     }
 
     /// The `pnpmfileChecksum` a lockfile reused for this run must record.
-    pub async fn lockfile_checksum(&self) -> LockfileChecksum {
+    pub async fn lockfile_checksum(&self) -> Result<LockfileChecksum> {
         if self.ignored && aube_util::engine_context().ignored_pnpmfile_keeps_checksum {
-            return LockfileChecksum::Unchecked;
+            return Ok(LockfileChecksum::Unchecked);
         }
-        LockfileChecksum::Expected(self.checksum().await)
+        Ok(LockfileChecksum::Expected(self.checksum().await?))
     }
 
     /// pnpm's `pnpmfileChecksum`: the hash of the project's files, `None`
     /// unless one of the files that run, the global one included, exports
     /// hooks. A global file's hooks alone record the hash of no files. A file
-    /// that fails to load or read counts as hookless, with a warning. A
+    /// that fails to load is an error: nobody can say which hooks are missing. A
     /// project file that is also the global one is hashed as pnpm 11 does;
-    /// pnpm 10 loads it once, as the global, and leaves it out.
-    pub async fn checksum(&self) -> Option<String> {
+    /// pnpm 10 loads it once, as the global, and leaves it out. pnpm 9 goes by
+    /// the hooks of the project's file alone.
+    pub async fn checksum(&self) -> Result<Option<aube_lockfile::pnpm::RecordedHash>> {
+        let context = aube_util::engine_context();
         let mut hooked = false;
         for path in self.ordered() {
-            match exports_hooks(&path).await {
-                Ok(exports) => hooked |= exports,
-                Err(e) => tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                    "failed to inspect pnpmfile {} for hooks: {e}",
-                    path.display()
-                ),
-            }
+            let counts = !context.pnpm_9_checksums || self.local.contains(&path);
+            hooked |= exports_hooks(&path).await? && counts;
         }
         if !hooked {
-            return None;
+            return Ok(None);
         }
-        let global_hashed = aube_util::engine_context().global_pnpmfile_duplicate_hashed;
-        hash_off_worker(self.hashed_files(global_hashed)).await
+        let global_hashed = context.pnpm_9_checksums || context.global_pnpmfile_duplicate_hashed;
+        Ok(hash_off_worker(self.hashed_files(global_hashed)).await)
     }
 
     /// The files `pnpmfileChecksum` covers: the project's, less one that is
@@ -329,27 +314,34 @@ impl Pnpmfiles {
         paths
     }
 
-    /// The projects' manifests as `readPackage` leaves them, or `None` when no file
-    /// has that hook. pnpm runs it on each project's own manifest before it compares
-    /// the lockfile, and a resolve writes the lockfile from the result.
-    pub async fn read_projects(
-        &self,
-        cwd: &Path,
-        manifests: &[(String, aube_manifest::PackageJson)],
-    ) -> Result<Option<Vec<(String, aube_manifest::PackageJson)>>> {
-        let Some((mut host, forwarders)) = ReadPackageHostChain::spawn(&self.ordered(), cwd)
+    /// Start these files' `readPackage`, for one that has it.
+    pub async fn read_package(&self, cwd: &Path) -> Result<ReadPackage> {
+        let started = ReadPackageHostChain::spawn(&self.ordered(), cwd)
             .await
-            .wrap_err("failed to start pnpmfile readPackage host")?
-        else {
-            return Ok(None);
-        };
-        let mut hooked = manifests.to_vec();
-        aube_resolver::apply_read_package_to_importers(&mut host, &mut hooked)
-            .await
-            .map_err(miette::Report::new)?;
-        drop(host);
-        ReadPackageHostChain::drain_forwarders(forwarders).await;
-        Ok(Some(hooked))
+            .wrap_err("failed to start pnpmfile readPackage host")?;
+        Ok(match started {
+            Some((host, forwarders)) => ReadPackage {
+                hook: Some(Box::new(host)),
+                forwarders,
+            },
+            None => ReadPackage::default(),
+        })
+    }
+}
+
+/// The `readPackage` hook an install compares the lockfile under. The lockfile holds what a
+/// resolve made of each manifest, so a manifest on disk goes through the hook first.
+#[derive(Default)]
+pub struct ReadPackage {
+    pub hook: Option<Box<dyn ReadPackageHook>>,
+    forwarders: Vec<ReadPackageForwarder>,
+}
+
+impl ReadPackage {
+    /// Stop it, once what the hook has logged is printed.
+    pub async fn finish(self) {
+        drop(self.hook);
+        ReadPackageHostChain::drain_forwarders(self.forwarders).await;
     }
 }
 
@@ -444,8 +436,8 @@ fn apply_hook_result(
     // and friends, none of which the graph can take from a hook.
     let ignored_fields = |value: &Value| {
         let mut map = value.as_object().cloned().unwrap_or_default();
-        map.remove("dependencies");
-        map.remove("peerDependencies");
+        map.shift_remove("dependencies");
+        map.shift_remove("peerDependencies");
         map
     };
 
@@ -595,16 +587,13 @@ fn spawn_stderr_forwarder(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
-        let mut stdout = tokio::io::stdout();
-        let mut stderr_w = tokio::io::stderr();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(rest) = line.strip_prefix(HOOK_STDOUT_SENTINEL) {
-                forward_hook_stdout(rest, &mut stdout, &mut stderr_w).await;
+                forward_hook_stdout(rest);
             } else if let Some(rest) = line.strip_prefix(HOOK_LOG_SENTINEL) {
-                forward_hook_log(rest, &prefix, &from, &mut stdout, &mut stderr_w).await;
+                forward_hook_log(rest, &prefix, &from);
             } else {
-                let _ = stderr_w.write_all(line.as_bytes()).await;
-                let _ = stderr_w.write_all(b"\n").await;
+                let _ = writeln!(nub_output::stderr(), "{line}");
             }
         }
     })
@@ -621,19 +610,15 @@ struct HookLogRecord {
 /// written through unchanged — this is a passthrough of the user's own
 /// output, not a log record we get to reformat. A payload we cannot
 /// decode falls back to stderr rather than being dropped.
-async fn forward_hook_stdout(
-    payload: &str,
-    stdout: &mut tokio::io::Stdout,
-    stderr_w: &mut tokio::io::Stderr,
-) {
+fn forward_hook_stdout(payload: &str) {
     match serde_json::from_str::<String>(payload) {
         Ok(text) => {
-            let _ = stdout.write_all(text.as_bytes()).await;
-            let _ = stdout.flush().await;
+            let mut stdout = nub_output::stdout().lock();
+            let _ = stdout.write_all(text.as_bytes());
+            let _ = stdout.flush();
         }
         Err(_) => {
-            let _ = stderr_w.write_all(payload.as_bytes()).await;
-            let _ = stderr_w.write_all(b"\n").await;
+            let _ = writeln!(nub_output::stderr(), "{payload}");
         }
     }
 }
@@ -647,19 +632,11 @@ struct PnpmHookLog<'a> {
     message: &'a str,
 }
 
-async fn forward_hook_log(
-    payload: &str,
-    prefix: &Path,
-    from: &Path,
-    stdout: &mut tokio::io::Stdout,
-    stderr_w: &mut tokio::io::Stderr,
-) {
+fn forward_hook_log(payload: &str, prefix: &Path, from: &Path) {
     let Ok(rec) = serde_json::from_str::<HookLogRecord>(payload) else {
         // Malformed sentinel record. Pass the original line through so
         // the user sees something rather than swallowing it silently.
-        let _ = stderr_w.write_all(HOOK_LOG_SENTINEL.as_bytes()).await;
-        let _ = stderr_w.write_all(payload.as_bytes()).await;
-        let _ = stderr_w.write_all(b"\n").await;
+        let _ = writeln!(nub_output::stderr(), "{HOOK_LOG_SENTINEL}{payload}");
         return;
     };
     if ndjson_reporter() {
@@ -671,13 +648,10 @@ async fn forward_hook_log(
             message: &rec.message,
         };
         if let Ok(s) = serde_json::to_string(&out) {
-            let _ = stdout.write_all(s.as_bytes()).await;
-            let _ = stdout.write_all(b"\n").await;
-            let _ = stdout.flush().await;
+            let _ = writeln!(nub_output::stdout(), "{s}");
         }
     } else {
-        let line = format!("[pnpmfile] {}\n", rec.message);
-        let _ = stderr_w.write_all(line.as_bytes()).await;
+        let _ = writeln!(nub_output::stderr(), "[pnpmfile] {}", rec.message);
     }
 }
 
@@ -749,6 +723,7 @@ async fn run_one_shot_hook(
     }
     if !output.status.success() {
         return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_PNPMFILE_FAIL,
             "pnpmfile hook `{hook_name}` exited with status {}",
             output.status
         ));
@@ -836,6 +811,7 @@ pub struct PreResolutionContext<'a> {
 /// positionally: seven arguments of which three are paths and two are
 /// borrowed slices is a signature that invites a silent swap.
 pub struct PreResolutionInputs<'a> {
+    pub project_dir: &'a Path,
     pub lockfile_dir: &'a Path,
     pub store_dir: Option<&'a Path>,
     /// The on-disk lockfile graph, or `None` when there is none.
@@ -853,7 +829,7 @@ pub struct PreResolutionInputs<'a> {
 }
 
 impl<'a> PreResolutionContext<'a> {
-    /// Build the snapshot for `inputs.lockfile_dir`. Both
+    /// Build the snapshot for `inputs.project_dir`. Both
     /// `currentLockfile` and `wantedLockfile` are derived from the
     /// on-disk lockfile because at preResolution time they're identical
     /// — pnpm only diverges them after resolve has produced the wanted
@@ -866,6 +842,7 @@ impl<'a> PreResolutionContext<'a> {
     /// empty object. The error is logged.
     pub fn from_existing(inputs: PreResolutionInputs<'a>) -> Self {
         let PreResolutionInputs {
+            project_dir,
             lockfile_dir,
             store_dir,
             existing,
@@ -874,21 +851,18 @@ impl<'a> PreResolutionContext<'a> {
             settings,
             registries,
         } = inputs;
-        let empty =
-            || aube_lockfile::pnpm::hook_view::empty_lockfile_object(importer_ids, &settings);
+        use aube_lockfile::pnpm::hook_view;
+        let empty = || hook_view::empty_lockfile_object(project_dir, importer_ids, &settings);
         let lockfile = match existing {
-            Some(graph) => {
-                match aube_lockfile::pnpm::hook_view::lockfile_object(lockfile_dir, graph, manifest)
-                {
-                    Ok(value) => value,
-                    Err(e) => {
-                        tracing::warn!(
-                            "[pnpmfile] could not project the lockfile for preResolution: {e}"
-                        );
-                        empty()
-                    }
+            Some(graph) => match hook_view::lockfile_object(project_dir, graph, manifest) {
+                Ok(value) => value,
+                Err(e) => {
+                    tracing::warn!(
+                        "[pnpmfile] could not project the lockfile for preResolution: {e}"
+                    );
+                    empty()
                 }
-            }
+            },
             None => empty(),
         };
         let exists_current_lockfile = existing.is_some();
@@ -901,7 +875,7 @@ impl<'a> PreResolutionContext<'a> {
         // exactly that shape. Reading it off the projected object also leaves
         // one definition of empty rather than two that can drift.
         let exists_non_empty_wanted_lockfile =
-            existing.is_some() && !aube_lockfile::pnpm::hook_view::is_empty(&lockfile);
+            existing.is_some() && !hook_view::is_empty(&lockfile);
         Self {
             lockfile_dir,
             store_dir,
@@ -1096,7 +1070,7 @@ struct ReadPackageResponse {
     #[serde(default)]
     id: Option<u64>,
     #[serde(default)]
-    pkg: Option<VersionMetadata>,
+    pkg: Option<HookedManifest>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -1216,6 +1190,7 @@ impl ReadPackageHost {
             return Err(err);
         }
         resp.pkg
+            .map(|HookedManifest(pkg)| pkg)
             .ok_or_else(|| "readPackage response missing `pkg`".to_string())
     }
 }
@@ -1343,13 +1318,14 @@ const HOOKS_GATE_SHIM: &str = r#"
 loadPnpmfile(process.env.AUBE_PNPMFILE)
   .then((mod) => { globalThis.__aubeRawStdout(mod != null && mod.hooks != null ? '1' : '0'); })
   .catch((err) => {
-    console.error('[pnpmfile] failed to load for checksum gate:', (err && err.stack) || err);
+    const lines = String((err && err.stack) || err).split('\n');
+    console.error(lines.filter((line) => !/^\s+at .*(node:|\[eval\])/.test(line)).join('\n'));
     process.exit(1);
   });
 "#;
 
 /// `pnpmfile_checksum` on a blocking thread, since it reads with std I/O.
-async fn hash_off_worker(files: Vec<PathBuf>) -> Option<String> {
+async fn hash_off_worker(files: Vec<PathBuf>) -> Option<aube_lockfile::pnpm::RecordedHash> {
     let hashed =
         tokio::task::spawn_blocking(move || aube_lockfile::pnpm::pnpmfile_checksum(&files)).await;
     match hashed {
@@ -1403,6 +1379,7 @@ pub async fn exports_hooks(pnpmfile: &Path) -> Result<bool> {
         )?;
     if !output.status.success() {
         return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_PNPMFILE_FAIL,
             "pnpmfile {} failed to load: {}",
             pnpmfile.display(),
             String::from_utf8_lossy(&output.stderr).trim()
@@ -1419,7 +1396,7 @@ pub async fn exports_hooks(pnpmfile: &Path) -> Result<bool> {
 /// It lives at module scope, not inside `mod tests`, because the readers are
 /// NOT all in this file: every module of this crate shares one lib test binary,
 /// so `state`'s and `commands::install::settings`'s tests reach the same seam
-/// through [`Pnpmfiles::resolve`] and have to be able to take the same lock.
+/// through [`PnpmfileFlags::resolve`] and have to be able to take the same lock.
 ///
 /// Restoring the seam from a trailing statement is not enough on its own
 /// either: a panic mid-body would skip it and leak the flipped value into the
@@ -1497,12 +1474,19 @@ mod tests {
         }
     }
 
+    impl Folders {
+        fn both(dir: &Path) -> Self {
+            let (default, named) = (dir.to_path_buf(), dir.to_path_buf());
+            Self { default, named }
+        }
+    }
+
     /// The default is `.pnpmfile.mjs`, else `.pnpmfile.cjs`, and may be absent.
     #[test]
     fn the_default_pnpmfile_prefers_mjs_and_may_be_absent() {
         let dir = tempfile::tempdir().unwrap();
         let local = || {
-            Pnpmfiles::from_names(dir.path(), None, None, true, None)
+            Pnpmfiles::from_names(&Folders::both(dir.path()), None, None, true, None)
                 .unwrap()
                 .local
         };
@@ -1530,7 +1514,7 @@ mod tests {
             std::fs::write(file, "").unwrap();
         }
         let found = Pnpmfiles::from_names(
-            dir.path(),
+            &Folders::both(dir.path()),
             Some(vec!["a.cjs".into(), absolute.clone()]),
             Some("~/g.cjs".into()),
             true,
@@ -1546,7 +1530,7 @@ mod tests {
             ]
         );
         let twice = Pnpmfiles::from_names(
-            dir.path(),
+            &Folders::both(dir.path()),
             Some(vec!["a.cjs".into()]),
             Some("a.cjs".into()),
             true,
@@ -1557,7 +1541,7 @@ mod tests {
         // The list hooks run from is the list the checksum hashes, so a file
         // named twice is in it once.
         let repeated = Pnpmfiles::from_names(
-            dir.path(),
+            &Folders::both(dir.path()),
             Some(vec!["a.cjs".into(), "b.cjs".into(), "a.cjs".into()]),
             None,
             true,
@@ -1569,7 +1553,7 @@ mod tests {
             [dir.path().join("a.cjs"), dir.path().join("b.cjs")]
         );
         let missing = Pnpmfiles::from_names(
-            dir.path(),
+            &Folders::both(dir.path()),
             Some(vec!["missing.cjs".into()]),
             None,
             true,
@@ -1584,9 +1568,58 @@ mod tests {
             )
         );
         assert!(
-            Pnpmfiles::from_names(dir.path(), None, Some("missing.cjs".into()), true, None)
-                .is_err()
+            Pnpmfiles::from_names(
+                &Folders::both(dir.path()),
+                None,
+                Some("missing.cjs".into()),
+                true,
+                None
+            )
+            .is_err()
         );
+    }
+
+    /// `lockfileDir` takes the default pnpmfile with it, and the ones a project names
+    /// unless pnpm 12 runs it.
+    #[test]
+    fn lockfile_dir_moves_the_pnpmfiles() {
+        let _lock = default_gate_lock();
+        let _gate = DefaultGateGuard::set(true);
+        let named = PnpmfileFlags {
+            local: Some("a.cjs".into()),
+            global: Some("b.cjs".into()),
+            ignore: None,
+        };
+        // A folder for each case: a process reads an `.npmrc` once.
+        let run = |npmrc: &str, moves_named: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("locks")).unwrap();
+            for file in [PNPMFILE_CJS_NAME, "a.cjs", "b.cjs"] {
+                std::fs::write(dir.path().join(file), "").unwrap();
+                std::fs::write(dir.path().join("locks").join(file), "").unwrap();
+            }
+            std::fs::write(dir.path().join(".npmrc"), npmrc).unwrap();
+            aube_util::update_engine_context(|c| {
+                c.lockfile_dir_moves_named_pnpmfiles = moves_named;
+            });
+            let run = [PnpmfileFlags::default(), named.clone()].map(|flags| {
+                let run = flags.resolve(dir.path(), &[]).unwrap().ordered();
+                run.iter()
+                    .map(|path| path.strip_prefix(dir.path()).unwrap())
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            aube_util::update_engine_context(|c| c.lockfile_dir_moves_named_pnpmfiles = true);
+            run
+        };
+
+        let setting = "lockfile-dir=./locks\n";
+        let beside_the_lockfile = ["locks/.pnpmfile.cjs", "locks/b.cjs locks/a.cjs"];
+        assert_eq!(run("", true), [".pnpmfile.cjs", "b.cjs a.cjs"]);
+        assert_eq!(run(setting, true), beside_the_lockfile);
+        let of_pnpm_12 = ["locks/.pnpmfile.cjs", "b.cjs a.cjs"];
+        assert_eq!(run(setting, false), of_pnpm_12);
     }
 
     /// A non-pnpm embedder gates off the default and both settings; a path
@@ -1603,12 +1636,13 @@ mod tests {
             "pnpmfile=a.cjs\nglobal-pnpmfile=a.cjs\n",
         )
         .unwrap();
-        let resolve = |cli: Option<&Path>| Pnpmfiles::resolve(dir.path(), None, cli, None).unwrap();
-        assert_eq!(resolve(None), Pnpmfiles::default());
-        assert_eq!(
-            resolve(Some(Path::new("a.cjs"))).local,
-            [dir.path().join("a.cjs")]
-        );
+        let resolve = |flags: PnpmfileFlags| flags.resolve(dir.path(), &[]).unwrap();
+        assert_eq!(resolve(PnpmfileFlags::default()), Pnpmfiles::default());
+        let named = PnpmfileFlags {
+            local: Some("a.cjs".into()),
+            ..PnpmfileFlags::default()
+        };
+        assert_eq!(resolve(named).local, [dir.path().join("a.cjs")]);
     }
 
     /// `ignorePnpmfile` drops every pnpmfile, and `--ignore-pnpmfile[=BOOL]`
@@ -1624,11 +1658,12 @@ mod tests {
             std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
             dir
         };
-        let run = |dir: &tempfile::TempDir, flag: Option<bool>| {
-            Pnpmfiles::resolve(dir.path(), flag, None, None)
-                .unwrap()
-                .ordered()
-                .len()
+        let run = |dir: &tempfile::TempDir, ignore: Option<bool>| {
+            let flags = PnpmfileFlags {
+                ignore,
+                ..PnpmfileFlags::default()
+            };
+            flags.resolve(dir.path(), &[]).unwrap().ordered().len()
         };
         let plain = project("");
         assert_eq!(run(&plain, None), 1);
@@ -1653,9 +1688,10 @@ mod tests {
         // unopenable `\\?\\\?\C:\…` a blind prefix would build.
         let plain_dir = aube_util::path::strip_verbatim_prefix(dir.path());
         let verbatim = PathBuf::from(format!(r"\\?\{}", plain_dir.display()));
-        let default = Pnpmfiles::from_names(&verbatim, None, None, true, None).unwrap();
+        let default =
+            Pnpmfiles::from_names(&Folders::both(&verbatim), None, None, true, None).unwrap();
         let named = Pnpmfiles::from_names(
-            &verbatim,
+            &Folders::both(&verbatim),
             Some(vec!["hooks.cjs".into()]),
             Some("hooks.cjs".into()),
             true,

@@ -184,9 +184,16 @@ fn ref_unpacked_size(v: &Value) -> Option<u64> {
     v.as_u64()
 }
 
-/// `modified` keeps a string and drops every other shape.
+/// `modified` keeps a string and drops every other shape, and an empty one.
 fn ref_modified(v: &Value) -> Option<String> {
-    v.as_str().map(str::to_owned)
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// So does `time` for each version.
+fn ref_time(v: &Value) -> BTreeMap<String, String> {
+    let mut times = ref_non_string_tolerant_map(v);
+    times.retain(|_, time| !time.is_empty());
+    times
 }
 
 /// `hasInstallScript` and `peerDependenciesMeta.<x>.optional` keep a
@@ -246,9 +253,9 @@ proptest! {
     }
 
     #[test]
-    fn time_filters_to_string_entries(v in arb_obj_or_null()) {
+    fn time_filters_to_non_empty_string_entries(v in arb_obj_or_null()) {
         let parsed = parse_packument_with("time", &v);
-        prop_assert_eq!(parsed.time, ref_non_string_tolerant_map(&v));
+        prop_assert_eq!(parsed.time, ref_time(&v));
     }
 
     #[test]

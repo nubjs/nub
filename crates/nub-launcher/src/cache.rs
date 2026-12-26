@@ -440,7 +440,7 @@ fn candidates() -> Vec<Candidate> {
 /// binary shares one extracted-Node cache with the rest of the toolchain.
 #[cfg(unix)]
 fn home_cache() -> Option<PathBuf> {
-    non_empty_var("HOME").map(|h| PathBuf::from(h).join(".cache").join("nub"))
+    nub_core::home::shell_home().map(|home| home.join(".cache").join("nub"))
 }
 
 /// Windows has no single spelling of this: a normal profile keeps `~/.cache/nub`

@@ -14,7 +14,7 @@
 //!   leaves the event to it and waits.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::process::Child;
+use std::process::{Child, Command, ExitStatus};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -86,6 +86,25 @@ pub(super) fn stop_if_interrupted() {
     std::process::exit(STATUS_CONTROL_C_EXIT);
 }
 
+/// Run a program with the files nub was given besides its stdio, as it has them on Unix.
+/// `None` when it isn't started that way ([`nub_given_files::start_with_given`]).
+pub(super) fn run_with_given_files(
+    cmd: &Command,
+    reach: Reach,
+    in_place: bool,
+) -> Option<std::io::Result<ExitStatus>> {
+    stop_if_interrupted();
+    let child = nub_given_files::start_with_given(cmd)?;
+    track();
+    let _job = guard(&child, reach);
+    if in_place {
+        nub_given_files::let_go();
+    }
+    let status = child.wait();
+    untrack();
+    Some(status)
+}
+
 /// Ends the guarded processes if nub dies first. Hold it across the wait.
 pub struct JobGuard {
     job: OwnedHandle,
@@ -95,7 +114,7 @@ pub struct JobGuard {
 /// `None` when Windows refuses, which leaves the child unguarded rather than
 /// failing the run. A process the child starts before the assignment lands is
 /// likewise outside the job.
-pub(super) fn guard(child: &Child, reach: Reach) -> Option<JobGuard> {
+pub(super) fn guard(child: &impl AsRawHandle, reach: Reach) -> Option<JobGuard> {
     // SAFETY: null arguments ask for a private, unnamed, non-inheritable job.
     let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if handle.is_null() {

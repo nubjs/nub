@@ -56,7 +56,7 @@ fn a_pnpm_workspace_yaml_supplies_resolution_config_but_not_layout() {
     let files = [
         (
             "package.json",
-            r#"{"name":"app","version":"1.0.0","packageManager":"pnpm@10.4.1"}"#,
+            r#"{"name":"app","version":"1.0.0","packageManager":"pnpm@10.12.0"}"#,
         ),
         ("pnpm-lock.yaml", PNPM_LOCK),
         (
@@ -80,6 +80,15 @@ fn a_pnpm_workspace_yaml_supplies_resolution_config_but_not_layout() {
         config_get(&dir, "shamefullyHoist"),
         "undefined",
         "nor any other layout key in it"
+    );
+
+    let older = project("pnpm-older", &files);
+    let manifest = files[0].1.replace("10.12.0", "10.4.1");
+    std::fs::write(older.join("package.json"), manifest).unwrap();
+    assert_eq!(
+        config_get(&older, "autoInstallPeers"),
+        "undefined",
+        "pnpm takes it from the file from 10.6 on"
     );
 
     let neutral = project("pnpm-npmrc", &files);

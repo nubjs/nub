@@ -35,7 +35,8 @@
 //! works. Multiplexing only kicks in once the user opts into parallel
 //! and is paying for the loss of color anyway.
 
-use miette::{IntoDiagnostic, WrapErr, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{WrapErr, miette};
 use std::io::IsTerminal;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;

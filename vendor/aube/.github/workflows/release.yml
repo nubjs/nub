@@ -54,12 +54,7 @@ env:
   MBX_DISABLE: "1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  AUBE_PRIMER_TOP: "2000"
-  # See `DEFAULT_VERSION_CAP` in crates/aube-resolver/build.rs for the
-  # rationale — 100 covers ≥97% of resolved versions across the benchmark
-  # fixtures while shrinking the embedded primer by ~54% (9.04 MB vs ~19.6 MB).
-  AUBE_PRIMER_VERSION_CAP: "100"
-  AUBE_REQUIRE_PRIMER: "1"
+  AUBE_POPULAR_NAMES_PATH: data/popular-names.json
 
 jobs:
   validate-inputs:
@@ -80,7 +75,7 @@ jobs:
             exit 1
           fi
 
-  generate-primer:
+  popular-names:
     needs: validate-inputs
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -96,42 +91,19 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Generate metadata primer
-        id: primer
-        shell: bash
-        # File name has to include the `-sK` schema suffix so `build.rs`
-        # picks the artifact up directly; otherwise it falls back to spawning `node` to regenerate
-        # in-tree, which fails inside `cross` Docker containers where node
-        # isn't on PATH. Schema is parsed out of build.rs so a bump there
-        # (and the matching `.gitignore` entry) propagates automatically.
-        run: |
-          schema=$(grep -E '^const PRIMER_DATA_SCHEMA: u32 = [0-9]+;' \
-            crates/aube-resolver/build.rs | awk -F'= ' '{print $2}' | tr -d ';')
-          if [ -z "$schema" ]; then
-            echo "::error::failed to parse PRIMER_DATA_SCHEMA from crates/aube-resolver/build.rs"
-            exit 1
-          fi
-          out="crates/aube-resolver/data/primer-top${AUBE_PRIMER_TOP}-v${AUBE_PRIMER_VERSION_CAP}-s${schema}.json"
-          popular_out="crates/aube-resolver/data/popular-top100000-v1.json"
-          node scripts/generate-primer.mjs \
-            --top "$AUBE_PRIMER_TOP" \
-            --versions "$AUBE_PRIMER_VERSION_CAP" \
-            --out "$out" \
-            --popular-names-out "$popular_out"
-          echo "path=$out" >> "$GITHUB_OUTPUT"
+      - name: Download popular package names
+        run: node scripts/generate-popular-names.mjs popular-names.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: metadata-primer
-          path: |
-            ${{ steps.primer.outputs.path }}
-            crates/aube-resolver/data/popular-top100000-v1.json
+          name: popular-names
+          path: popular-names.json
 
   # Non-PGO Windows targets (untested PGO toolchain). Built via taiki-e
   # straight from the release profile. `aarch64-unknown-linux-musl` lives
   # in its own job (`upload-assets-musl-arm64`) so it can ship
   # `aubr`/`aubx` as symlinks the same way the PGO tarballs do.
   upload-assets:
-    needs: generate-primer
+    needs: popular-names
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -158,7 +130,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: metadata-primer
+          name: popular-names
           path: crates/aube-resolver/data
       - name: Import codesign certs
         if: startsWith(matrix.os, 'macos')
@@ -234,7 +206,7 @@ jobs:
   # upload-assets-pgo (BOLT's instrumentation runtime SIGSEGVs against
   # musl).
   upload-assets-musl-arm64:
-    needs: generate-primer
+    needs: popular-names
     # Release builds must never restore or save persistent caches.
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -252,7 +224,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: metadata-primer
+          name: popular-names
           path: crates/aube-resolver/data
       - name: Install cross
         shell: bash
@@ -302,7 +274,7 @@ jobs:
   # the linked artifact has a natural glibc 2.31 baseline while retaining
   # native ARM64 execution for both Rust PGO and BOLT instrumentation training.
   upload-assets-pgo-arm64-linux:
-    needs: generate-primer
+    needs: popular-names
     # The instrumented fat-LTO link can exceed the 16 GB available on
     # standard GitHub-hosted runners, so this release-only job needs 32 GB.
     runs-on: namespace-profile-endev-linux-arm64-large;overrides.cache-tag=aube-rust-linux-arm64
@@ -322,7 +294,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: metadata-primer
+          name: popular-names
           path: crates/aube-resolver/data
       # BuildKit reuses unchanged dependency/toolchain layers from the GHA
       # cache; changing the Containerfile or mise.toml invalidates only the
@@ -458,7 +430,7 @@ jobs:
   # their current libc baselines. macOS arm64 remains native on its existing
   # hosted runner.
   upload-assets-pgo:
-    needs: generate-primer
+    needs: popular-names
     runs-on: ${{ matrix.runner }}
     # 180 to cover macos-latest (3 vCPU) which needs ~80 min for two
     # fat-LTO compiles. The Linux rows use 32 GB release-only runners because
@@ -508,7 +480,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: metadata-primer
+          name: popular-names
           path: crates/aube-resolver/data
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:

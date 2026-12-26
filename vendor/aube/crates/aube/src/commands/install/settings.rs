@@ -1,5 +1,6 @@
-use super::version_from_dep_path;
+use super::{PeerCheck, version_from_dep_path};
 use aube_lockfile::LockfileKind;
+use aube_resolver::ExtensionReach;
 use aube_util::overrides::OverrideMap;
 use miette::miette;
 use std::collections::{BTreeMap, BTreeSet};
@@ -108,8 +109,11 @@ fn map_resolution_mode(
 /// Takes the context by reference instead of re-reading the files
 /// so the caller can share one read of `pnpm-workspace.yaml` across
 /// this resolve, the drift check, and the build-policy load.
+///
+/// npm's `legacy-peer-deps` turns it off, whatever else asks for it.
 pub(super) fn resolve_auto_install_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::auto_install_peers(ctx)
+    !aube_util::engine_context().legacy_peer_deps
+        && aube_settings::resolved::auto_install_peers(ctx)
 }
 
 /// Resolve `excludeLinksFromLockfile` from `.npmrc` / workspace yaml.
@@ -298,11 +302,12 @@ pub(crate) fn maybe_cleanup_unused_catalogs(
     let Some(ws_path) = aube_manifest::workspace::workspace_yaml_existing(cwd) else {
         return Ok(());
     };
-    let overrides = manifests
-        .iter()
-        .find(|(importer, _)| importer == ".")
-        .map(|(_, root)| aube_util::overrides::compile(&declared_overrides(ctx, root)))
-        .unwrap_or_default();
+    let root = manifests.iter().find(|(importer, _)| importer == ".");
+    let overrides = root.map(|(_, root)| {
+        let overrides = declared_overrides(ctx, root);
+        aube_util::overrides::compile(&aube_lockfile::spell_out_overrides(overrides, declared))
+    });
+    let overrides = overrides.unwrap_or_default();
     let referenced: BTreeSet<(&str, &str)> = manifests
         .iter()
         .flat_map(|(_, manifest)| {
@@ -480,8 +485,10 @@ pub(crate) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCt
 /// Resolve `strictPeerDependencies` from `.npmrc` / workspace yaml.
 /// When true, any peer the resolver couldn't satisfy (missing or
 /// out-of-range) fails the install instead of only printing a warning.
-pub(super) fn resolve_strict_peer_dependencies(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::strict_peer_dependencies(ctx)
+/// Under npm's `legacy-peer-deps` there is none to satisfy.
+fn resolve_strict_peer_dependencies(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    !aube_util::engine_context().legacy_peer_deps
+        && aube_settings::resolved::strict_peer_dependencies(ctx)
 }
 
 /// Resolved `peersSuffixMaxLength` — cap on lockfile peer-ID suffix byte
@@ -507,6 +514,12 @@ pub(super) fn resolve_dedupe_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool 
     aube_settings::resolved::dedupe_peers(ctx)
 }
 
+/// Resolve pnpm 12's `addMissingPeerTypes`, which other projects don't have.
+fn resolve_add_missing_peer_types(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    aube_util::engine_context().adds_missing_peer_types()
+        && aube_settings::resolved::add_missing_peer_types(ctx)
+}
+
 /// The settings a pnpm-format lockfile records, as the project gives them now.
 pub(crate) fn recorded_settings(
     ctx: &aube_settings::ResolveCtx<'_>,
@@ -515,6 +528,7 @@ pub(crate) fn recorded_settings(
         auto_install_peers: resolve_auto_install_peers(ctx),
         exclude_links_from_lockfile: resolve_exclude_links_from_lockfile(ctx),
         dedupe_peers: resolve_dedupe_peers(ctx),
+        add_missing_peer_types: resolve_add_missing_peer_types(ctx),
         peers_suffix_max_length: aube_settings::resolved::peers_suffix_max_length(ctx),
         inject_workspace_packages: aube_settings::resolved::inject_workspace_packages(ctx),
         resolution: recorded_resolution(ctx),
@@ -545,7 +559,7 @@ pub(super) fn resolve_peers_from_workspace_root(ctx: &aube_settings::ResolveCtx<
 
 /// Whether each project has a lockfile of its own.
 pub(super) fn resolve_lockfile_per_project(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    !aube_settings::resolved::shared_workspace_lockfile(ctx)
+    !super::shares_lockfile(ctx)
 }
 
 /// The compatibility database's optional peers for a layout that needs them. Under the
@@ -559,6 +573,7 @@ pub(super) fn resolve_database_peers<'a>(
     (linker == aube_linker::NodeLinker::Isolated).then(|| aube_resolver::DatabasePeers {
         extensions: &policy.package_extensions,
         resolve_from_workspace_root: resolve_peers_from_workspace_root(ctx),
+        root_path_peers: aube_util::engine_context().root_path_peers,
         lockfile_per_project: resolve_lockfile_per_project(ctx),
     })
 }
@@ -572,54 +587,66 @@ fn resolve_registry_supports_time_field(ctx: &aube_settings::ResolveCtx<'_>) -> 
     aube_settings::resolved::registry_supports_time_field(ctx)
 }
 
-pub(crate) fn resolve_force_metadata_primer(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::force_metadata_primer(ctx)
-}
-
 /// The `packageExtensions` an install applies, in precedence order: the
-/// project's, then the compatibility databases unless `ignoreCompatibilityDb`.
+/// project's and the compatibility databases, unless `ignoreCompatibilityDb`.
 pub(crate) fn resolve_package_extensions(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<Vec<aube_resolver::PackageExtension>> {
     validate_package_extension_containers(manifest, ctx)?;
     let package_extensions = effective_package_extensions(manifest, ctx);
-    // User/project extensions first, then standalone and embedder-supplied
-    // bundled ecosystem defaults appended LAST. `apply_package_extensions`
-    // iterates this Vec in order and `extend_missing` is first-write-wins per
-    // dependency key, so user extensions take precedence over bundled ones.
+    // `apply_package_extensions` iterates this Vec in order and `extend_missing`
+    // is first-write-wins per dependency key, so the order is the precedence.
+    // pnpm and Yarn put their database before the project's own extensions
+    // (`EngineContext::database_extends_first`); elsewhere those come first.
+    // Embedder-supplied defaults, which neither tool has, are always LAST.
     // Bundled data is NEVER routed through `effective_package_extensions`,
     // which feeds the lockfile
     // `packageExtensionsChecksum`: routing bundled defaults through the
     // checksum would drift every existing lockfile on each bundled-list bump
     // and abort `--frozen-lockfile` under `enforce_package_extensions_checksum`.
-    let mut extensions = parse_package_extensions(package_extensions)?;
-    if !aube_settings::resolved::ignore_compatibility_db(ctx) {
-        // The vendored ecosystem catalogs apply to EVERY embedder, not only
-        // standalone aube. They are pnpm's own bundled data — Yarn's
-        // `packageExtensions` database plus pnpm's three additions — and pnpm
-        // merges it into every install unless `ignoreCompatibilityDb` is set. An
-        // embedder that skipped it resolves a strictly smaller dependency graph
-        // than the tool it mirrors, which is a compatibility difference users
-        // hit as a missing module rather than as a warning: `reactcss@1.2.3`
-        // requires `react` and declares it nowhere, so it installs and runs
-        // under pnpm (the catalog adds the peer, and `auto-install-peers`
-        // supplies it) and fails with `Cannot find module 'react'` without the
-        // catalog.
-        //
-        // Catalog order is significant when semver selectors overlap: the first
-        // matching extension wins per dependency key.
-        extensions.extend(vendored_compat_extensions());
-        if let Some(bundled) = aube_util::engine_context().bundled_package_extensions {
-            // Bundled extensions are embedder-supplied data, not user config.
-            // A malformed entry should warn and be skipped, not abort the install
-            // with an error naming a selector the user never wrote.
-            extensions.extend(parse_bundled_package_extensions(
-                (bundled.entries)().clone(),
-            ));
-        }
+    let own = parse_package_extensions(package_extensions)?;
+    if aube_settings::resolved::ignore_compatibility_db(ctx) {
+        return Ok(own);
+    }
+    // The vendored ecosystem catalogs apply to EVERY embedder, not only
+    // standalone aube. They are pnpm's own bundled data — Yarn's
+    // `packageExtensions` database plus pnpm's three additions — and pnpm
+    // merges it into every install unless `ignoreCompatibilityDb` is set. An
+    // embedder that skipped it resolves a strictly smaller dependency graph
+    // than the tool it mirrors, which is a compatibility difference users
+    // hit as a missing module rather than as a warning: `reactcss@1.2.3`
+    // requires `react` and declares it nowhere, so it installs and runs
+    // under pnpm (the catalog adds the peer, and `auto-install-peers`
+    // supplies it) and fails with `Cannot find module 'react'` without the
+    // catalog.
+    //
+    // Catalog order is significant when semver selectors overlap: the first
+    // matching extension wins per dependency key.
+    let catalogs = vendored_compat_extensions();
+    let engine = aube_util::engine_context();
+    let mut extensions = match engine.database_extends_first {
+        true => [catalogs, own].concat(),
+        false => [own, catalogs].concat(),
+    };
+    if let Some(bundled) = engine.bundled_package_extensions {
+        // Bundled extensions are embedder-supplied data, not user config.
+        // A malformed entry should warn and be skipped, not abort the install
+        // with an error naming a selector the user never wrote.
+        extensions.extend(parse_bundled_package_extensions(
+            (bundled.entries)().clone(),
+        ));
     }
     Ok(extensions)
+}
+
+/// The `packageExtensions` that the project's lockfile records package by package.
+pub(super) fn recorded_extensions() -> miette::Result<Option<aube_resolver::RecordedExtensions>> {
+    let context = aube_util::engine_context();
+    let rules = context.manifest_extensions.as_ref();
+    Ok(rules
+        .map(aube_resolver::RecordedExtensions::parse)
+        .transpose()?)
 }
 
 pub(crate) fn resolve_dependency_policy(
@@ -628,6 +655,8 @@ pub(crate) fn resolve_dependency_policy(
 ) -> miette::Result<aube_resolver::DependencyPolicy> {
     let mut policy = aube_resolver::DependencyPolicy {
         package_extensions: resolve_package_extensions(manifest, ctx)?,
+        recorded_extensions: recorded_extensions()?,
+        add_missing_peer_types: resolve_add_missing_peer_types(ctx),
         ..Default::default()
     };
 
@@ -637,8 +666,63 @@ pub(crate) fn resolve_dependency_policy(
 
     policy.trust_check = resolve_trust_check(ctx);
     policy.block_exotic_subdeps = aube_settings::resolved::block_exotic_subdeps(ctx);
+    policy.allowed_sources = allowed_sources(ctx)?;
+    policy.block_locked_exotic_subdeps = policy.block_exotic_subdeps && blocks_locked_subdeps(ctx);
 
     Ok(policy)
+}
+
+/// npm's `allow-git`, `allow-remote`, `allow-file`, and `allow-directory`, or everything
+/// where the project isn't npm's.
+pub(crate) fn allowed_sources(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<aube_util::AllowedSources> {
+    use aube_settings::resolved;
+    use aube_util::{Allow, AllowedSources};
+
+    let Some(unset) = aube_util::engine_context().npm_sources else {
+        return Ok(AllowedSources::default());
+    };
+    // npm skips an empty variable.
+    let env = ctx.env.iter().filter(|(_, value)| !value.is_empty());
+    let env: Vec<_> = env.cloned().collect();
+    let ctx = &aube_settings::ResolveCtx { env: &env, ..*ctx };
+    let read = |key: &str, value: Option<String>, unset: Allow| match value.as_deref() {
+        None => Ok(unset),
+        Some("all") => Ok(Allow::All),
+        Some("root") => Ok(Allow::Root),
+        Some("none") => Ok(Allow::None),
+        Some(other) => Err(miette!(
+            help = "write `all`, `root`, or `none`",
+            "`{key}={other}` isn't a value that npm takes"
+        )),
+    };
+    Ok(AllowedSources {
+        git: read("allow-git", resolved::allow_git(ctx), unset.git)?,
+        remote: read("allow-remote", resolved::allow_remote(ctx), unset.remote)?,
+        file: read("allow-file", resolved::allow_file(ctx), unset.file)?,
+        directory: read(
+            "allow-directory",
+            resolved::allow_directory(ctx),
+            unset.directory,
+        )?,
+    })
+}
+
+/// Whether the project's pnpm refuses a package from a repository or an archive below another
+/// one although the lockfile has it there. pnpm 11.29 and 12.23 do that in an install too, and
+/// pnpm 10, where `blockExoticSubdeps` is off by default, in every resolve once it is on.
+fn blocks_locked_subdeps(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    let engine = aube_util::engine_context();
+    let set_by_somebody = aube_settings::ResolveCtx {
+        embedder_defaults: &[("blockExoticSubdeps".to_string(), "false".to_string())],
+        ..*ctx
+    };
+    engine.read_branded_pnpm_config
+        && match engine.checks_locked_versions {
+            true => engine.checks_locked_subdependencies(),
+            false => aube_settings::resolved::block_exotic_subdeps(&set_by_somebody),
+        }
 }
 
 /// `trustPolicy` with the settings beside it, `None` for `off`.
@@ -687,6 +771,7 @@ pub(crate) fn resolve_trust_check(
         true if engine.checks_locked_versions => TrustRules::Pnpm11,
         true => TrustRules::Pnpm10,
     };
+    let undated = super::super::release_age::undated_versions(ctx);
     Some(match rules {
         // An explicit user `trustPolicyIgnoreAfter` wins (including `0`, which
         // re-enables the full check); when unset, fall back to the embedder-fixed
@@ -696,14 +781,13 @@ pub(crate) fn resolve_trust_check(
             rules,
             exclude: TrustExcludeRules::with_defaults_and_user_rules(exclude),
             ignore_after: ignore_after.or(aube_util::embedder().trust_policy_ignore_after_default),
-            needs_times: false,
+            undated,
         },
         TrustRules::Pnpm10 | TrustRules::Pnpm11 => TrustCheck {
             rules,
             exclude,
             ignore_after,
-            needs_times: rules == TrustRules::Pnpm10
-                || !resolved::minimum_release_age_ignore_missing_time(ctx),
+            undated,
         },
     })
 }
@@ -718,7 +802,7 @@ pub(crate) fn resolve_trust_check(
 pub(crate) fn effective_package_extensions(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> BTreeMap<String, serde_json::Value> {
+) -> serde_json::Map<String, serde_json::Value> {
     let mut package_extensions = manifest.package_extensions();
     merge_json_object_setting(ctx, "packageExtensions", &mut package_extensions);
     package_extensions
@@ -816,6 +900,8 @@ pub(crate) fn optional_filter(
                 crate::engines::effective_node_version(node_version.as_deref())
             })
             .flatten(),
+        // The install itself reports a value that npm doesn't take.
+        sources: allowed_sources(ctx).unwrap_or_default(),
     }
 }
 
@@ -842,23 +928,24 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
     pnpmfiles: &crate::pnpmfile::Pnpmfiles,
-) {
+) -> miette::Result<()> {
     let is_pnpm = matches!(write_kind, aube_lockfile::LockfileKind::Pnpm);
     let stamp_package_extensions = is_pnpm
         || (matches!(write_kind, aube_lockfile::LockfileKind::Aube)
             && aube_util::engine_context().enforce_package_extensions_checksum);
     if !stamp_package_extensions {
-        return;
+        return Ok(());
     }
     let package_extensions = effective_package_extensions(manifest, ctx);
+    let written = |hash: aube_lockfile::pnpm::RecordedHash| hash.written().to_string();
     graph.package_extensions_checksum =
-        aube_lockfile::pnpm::package_extensions_checksum(&package_extensions);
+        aube_lockfile::pnpm::package_extensions_checksum(&package_extensions).map(written);
     if !is_pnpm {
-        return;
+        return Ok(());
     }
 
-    // Always reflect the *current* pnpmfile state: a missing, hook-less,
-    // or unreadable pnpmfile must clear any checksum the graph carried
+    // Always reflect the *current* pnpmfile state: a missing or hook-less
+    // pnpmfile must clear any checksum the graph carried
     // over (e.g. from a parsed lockfile), otherwise the written lockfile
     // keeps a stale `pnpmfileChecksum` that pnpm treats as config drift.
     //
@@ -870,7 +957,8 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     // aborts pnpm's frozen install with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
     // So gate on the export, not on file existence. The reuse gates compare
     // against the same function's answer.
-    graph.pnpmfile_checksum = pnpmfiles.checksum().await;
+    graph.pnpmfile_checksum = pnpmfiles.checksum().await?.map(written);
+    Ok(())
 }
 
 /// Finalize a freshly resolved graph for the lockfile write paths that
@@ -911,8 +999,8 @@ pub(crate) async fn finalize_lockfile_graph(
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
-    let pnpmfiles = pnpmfile_flags.resolve(cwd)?;
-    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await;
+    let pnpmfiles = pnpmfile_flags.resolve(cwd, &[])?;
+    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await?;
     crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     Ok(())
 }
@@ -920,7 +1008,7 @@ pub(crate) async fn finalize_lockfile_graph(
 fn merge_json_object_setting(
     ctx: &aube_settings::ResolveCtx<'_>,
     setting: &str,
-    out: &mut BTreeMap<String, serde_json::Value>,
+    out: &mut impl Extend<(String, serde_json::Value)>,
 ) {
     // Walk file sources in low-to-high precedence order so later
     // `.extend` calls overwrite earlier ones for shared keys.
@@ -1125,7 +1213,12 @@ fn parse_package_extensions(
     raw: impl IntoIterator<Item = (String, serde_json::Value)>,
 ) -> miette::Result<Vec<aube_resolver::PackageExtension>> {
     raw.into_iter()
-        .map(|(selector, value)| parse_package_extension(selector, value))
+        .map(|(selector, value)| {
+            Ok(aube_resolver::PackageExtension {
+                reach: ExtensionReach::Projects,
+                ..parse_package_extension(selector, value)?
+            })
+        })
         .collect()
 }
 
@@ -1180,7 +1273,7 @@ fn vendored_compat_extensions() -> Vec<aube_resolver::PackageExtension> {
             optional_dependencies: bundled_string_map(extension.optional_dependencies),
             peer_dependencies: bundled_string_map(extension.peer_dependencies),
             peer_dependencies_meta: bundled_peer_meta(extension.peer_dependencies_meta),
-            database_peers: BTreeMap::new(),
+            ..Default::default()
         })
         .collect()
 }
@@ -1240,7 +1333,7 @@ fn parse_package_extension(
             obj.get("peerDependenciesMeta"),
             &peer_dependencies_meta_path,
         )?,
-        database_peers: BTreeMap::new(),
+        ..Default::default()
     })
 }
 
@@ -1358,20 +1451,6 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) cache_full_packuments: bool,
 }
 
-/// The name of the workspace root, from the project at `cwd` and its `manifest`.
-fn workspace_root_name(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-) -> Option<String> {
-    match crate::dirs::find_workspace_root(cwd) {
-        Some(root) if root != cwd => {
-            let manifest = crate::commands::load_manifest_or_default(&root).ok()?;
-            manifest.name
-        }
-        _ => manifest.name.clone(),
-    }
-}
-
 pub(crate) fn configure_resolver(
     resolver: aube_resolver::Resolver,
     cwd: &std::path::Path,
@@ -1397,7 +1476,6 @@ pub(crate) fn configure_resolver(
     let dedupe_peers = resolve_dedupe_peers(settings_ctx);
     let resolve_peers_from_workspace_root_opt = resolve_peers_from_workspace_root(settings_ctx);
     let registry_supports_time_field = resolve_registry_supports_time_field(settings_ctx);
-    let force_metadata_primer = resolve_force_metadata_primer(settings_ctx);
     // The full funnel, not the manifest-only reader: this is a filter input
     // like every other site, so an `.npmrc`-sourced object and a `--os`/`--cpu`
     // /`--libc` flag have to reach it too. Only the non-portable-lockfile arm
@@ -1462,6 +1540,15 @@ pub(crate) fn configure_resolver(
              dropping the override"
         );
     }
+    let effective_overrides =
+        aube_lockfile::spell_out_overrides(effective_overrides, workspace_catalogs);
+    let resolved = aube_lockfile::overrides_with_catalogs(&effective_overrides, workspace_catalogs);
+    if let Some(misuse) = aube_util::overrides::misused_empty_range(&resolved) {
+        return Err(miette::miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_OVERRIDE,
+            "{misuse}"
+        ));
+    }
     if !effective_overrides.is_empty() {
         tracing::debug!("applying {} overrides", effective_overrides.len());
     }
@@ -1499,6 +1586,13 @@ pub(crate) fn configure_resolver(
     if cache_full_packuments {
         resolver = resolver.with_packument_full_cache(cache_dir.join("packuments-full-v1"));
     }
+    // A lockfile that doesn't name the peers of a package has no place for the copies.
+    let injected_projects = target_lockfile_kind
+        .is_none_or(aube_lockfile::LockfileKind::records_peer_contexts)
+        .then(|| aube_resolver::InjectedProjects {
+            all: aube_settings::resolved::inject_workspace_packages(settings_ctx),
+            dedupe: aube_settings::resolved::dedupe_injected_deps(settings_ctx),
+        });
     let mut resolver = resolver
         .with_auto_install_peers(auto_install_peers)
         .with_optional_importer_peers(
@@ -1506,15 +1600,15 @@ pub(crate) fn configure_resolver(
                 .is_some_and(aube_lockfile::LockfileKind::records_optional_importer_peers),
         )
         .with_peers_suffix_max_length(peers_suffix_max_length)
-        .with_patch_hashes(patch_hashes)
+        .with_patch_hashes(crate::patches::written_patch_hashes(patch_hashes))
         .with_exclude_links_from_lockfile(exclude_links_from_lockfile)
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)
         .with_recorded_settings(recorded_settings(settings_ctx))
+        .with_injected_projects(injected_projects)
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
         .with_lockfile_per_project(resolve_lockfile_per_project(settings_ctx))
         .with_registry_supports_time_field(registry_supports_time_field)
-        .with_force_metadata_primer(force_metadata_primer)
         .with_supported_architectures(supported_architectures)
         .with_overrides(effective_overrides)
         .with_override_selection(aube_util::engine_context().override_selections[0])
@@ -1528,17 +1622,26 @@ pub(crate) fn configure_resolver(
         .with_minimum_release_age(minimum_release_age)
         .with_catalogs(workspace_catalogs.clone())
         .with_project_root(cwd.to_path_buf())
-        .with_workspace_root_name(workspace_root_name(cwd, manifest))
         .with_ignore_scripts(crate::commands::LifecycleScripts::resolve(settings_ctx).ignored())
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
         .with_linked_paths(links_bare_directories(target_lockfile_kind))
         .with_full_metadata(target_lockfile_kind.is_some_and(LockfileKind::is_npm))
+        .with_unfetched_optionals(aube_resolver::UnfetchedOptionals::Reported(
+            target_lockfile_kind,
+        ))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),
         )
+        .with_archives_by_version(
+            target_lockfile_kind
+                .is_some_and(aube_lockfile::LockfileKind::records_archives_by_version),
+        )
+        .with_locked_tags(target_lockfile_kind.is_some_and(|kind| {
+            kind.keeps_locked_tags(aube_util::engine_context().pnpm_reaches((11, 0, 0)))
+        }))
         .with_section_precedence(
             target_lockfile_kind
                 .map(aube_lockfile::SectionPrecedence::of)
@@ -1555,19 +1658,45 @@ pub(crate) fn configure_resolver(
     Ok(resolver)
 }
 
+/// Check the peers of what a command resolved, under `strict-peer-dependencies`. pnpm never asks
+/// about a lockfile that it only reads, so an issue in there fails no later install.
+///
+/// The inner result is for after the lockfile is written: up to 12.27, pnpm keeps it even so.
+pub(crate) fn check_resolved_peers(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    manifest: &aube_manifest::PackageJson,
+    graph: &aube_lockfile::LockfileGraph,
+    check: PeerCheck,
+) -> miette::Result<miette::Result<()>> {
+    let engine = aube_util::engine_context();
+    let asks = match check {
+        PeerCheck::Every => true,
+        PeerCheck::Since12 => engine.pnpm_reaches((12, 0, 0)),
+        PeerCheck::None => false,
+    };
+    if !asks || !resolve_strict_peer_dependencies(ctx) {
+        return Ok(Ok(()));
+    }
+    let checked = check_unmet_peers(graph, &PeerDependencyRules::resolve(manifest, ctx));
+    match engine.pnpm_reaches((12, 28, 0)) {
+        true => checked.map(Ok),
+        false => Ok(checked),
+    }
+}
+
 /// Check the resolved graph for declared required peer deps whose
 /// version doesn't satisfy the declared range, or that aren't in the
 /// tree at all. Prints the list of unmet peers and returns an `Err`
 /// so the install fails.
 ///
-/// Only called under `strict-peer-dependencies=true`. The default
-/// install path skips this entirely — aube is silent about peer
+/// Only called under `strict-peer-dependencies=true`, for a graph that was
+/// just resolved ([`check_resolved_peers`]). By default, aube is silent about peer
 /// mismatches by default, matching bun/npm/yarn. Peers that match one
 /// of the `PeerDependencyRules` escape hatches (`ignoreMissing`,
 /// `allowAny`, `allowedVersions`) are filtered out before the check,
 /// same as pnpm. So is a git or tarball package whose version the lockfile
 /// lacks, as one from an older Nub does.
-pub(super) fn check_unmet_peers(
+fn check_unmet_peers(
     graph: &aube_lockfile::LockfileGraph,
     rules: &PeerDependencyRules,
 ) -> miette::Result<()> {
@@ -1631,8 +1760,8 @@ pub(super) fn check_unmet_peers(
 /// pnpm's tolerance for config typos.
 #[derive(Debug, Default)]
 pub(crate) struct PeerDependencyRules {
-    ignore_missing: Vec<glob::Pattern>,
-    allow_any: Vec<glob::Pattern>,
+    ignore_missing: aube_util::name_match::NameMatcher,
+    allow_any: aube_util::name_match::NameMatcher,
     /// Keys are pnpm selectors: either a bare peer name (`react`) or a
     /// scoped `parent>peer` pair (`styled-components>react`). Values are
     /// additional semver ranges; a peer resolving inside *either* the
@@ -1666,8 +1795,8 @@ impl PeerDependencyRules {
         );
 
         Self {
-            ignore_missing: compile_peer_patterns("ignoreMissing", &ignore_missing_raw),
-            allow_any: compile_peer_patterns("allowAny", &allow_any_raw),
+            ignore_missing: aube_util::name_match::NameMatcher::for_project(&ignore_missing_raw),
+            allow_any: aube_util::name_match::NameMatcher::for_project(&allow_any_raw),
             allowed_versions,
         }
     }
@@ -1675,10 +1804,10 @@ impl PeerDependencyRules {
     /// True when an `UnmetPeer` should be suppressed from warn/error
     /// output because one of the three rules covers it.
     pub(crate) fn silences(&self, u: &aube_resolver::UnmetPeer) -> bool {
-        if u.found.is_none() && self.ignore_missing.iter().any(|p| p.matches(&u.peer_name)) {
+        if u.found.is_none() && self.ignore_missing.matches(&u.peer_name) {
             return true;
         }
-        if self.allow_any.iter().any(|p| p.matches(&u.peer_name)) {
+        if self.allow_any.matches(&u.peer_name) {
             return true;
         }
         if let Some(found) = u.found.as_deref()
@@ -1710,21 +1839,6 @@ fn matches_range(range: &str, found: &node_semver::Version) -> bool {
         Ok(r) => r.satisfies_node(found),
         Err(_) => false,
     }
-}
-
-fn compile_peer_patterns(field: &str, raw: &[String]) -> Vec<glob::Pattern> {
-    raw.iter()
-        .filter_map(|p| match glob::Pattern::new(p) {
-            Ok(pat) => Some(pat),
-            Err(err) => {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_INVALID_PEER_PATTERN,
-                    "ignoring invalid peerDependencyRules.{field} pattern {p:?}: {err}"
-                );
-                None
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -2032,19 +2146,22 @@ mod peer_dependency_rules_tests {
         allowed_versions: &[(&str, &str)],
     ) -> PeerDependencyRules {
         PeerDependencyRules {
-            ignore_missing: ignore_missing
-                .iter()
-                .map(|p| glob::Pattern::new(p).unwrap())
-                .collect(),
-            allow_any: allow_any
-                .iter()
-                .map(|p| glob::Pattern::new(p).unwrap())
-                .collect(),
+            ignore_missing: aube_util::name_match::NameMatcher::new(ignore_missing, true),
+            allow_any: aube_util::name_match::NameMatcher::new(allow_any, true),
             allowed_versions: allowed_versions
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
         }
+    }
+
+    /// pnpm's matcher: ignores alone take every other peer.
+    #[test]
+    fn a_list_of_ignores_alone_silences_every_other_peer() {
+        let r = rules(&["!other"], &["!other"], &[]);
+        assert!(r.silences(&unmet("parent", "react", "^18.0.0", None)));
+        assert!(r.silences(&unmet("parent", "react", "^18.0.0", Some("17.0.2"))));
+        assert!(!r.silences(&unmet("parent", "other", "^1.0.0", Some("2.0.0"))));
     }
 
     #[test]
@@ -2306,7 +2423,7 @@ mod finalize_lockfile_graph_tests {
             return;
         }
         // Resolving the local pnpmfiles reaches the cwd-default arm of
-        // `Pnpmfiles::resolve`, whose gate is a process-global shared with
+        // `PnpmfileFlags::resolve`, whose gate is a process-global shared with
         // pnpmfile's own tests across this one lib test binary.
         let _lock = crate::pnpmfile::default_gate_lock();
         let dir = tempfile::tempdir().unwrap();

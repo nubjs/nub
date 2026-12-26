@@ -177,6 +177,8 @@ pub fn spawn_tracked(
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(nub_given_files::console_flags());
         let child = spawn_with_eagain_retry(cmd)?;
         super::windows_child::track();
         let job = super::windows_child::guard(&child, reach);
@@ -255,17 +257,38 @@ impl ChildGuard {
     }
 }
 
+#[cfg(windows)]
+pub use nub_given_files::any_given as any_given_files;
 pub use nub_given_files::remember as remember_given_files;
 
 /// `cmd.status()` for a program nub runs for the user, so that the two act as one
 /// ([`spawn_tracked`]).
 pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Result<ExitStatus> {
+    #[cfg(windows)]
+    if let Some(status) = super::windows_child::run_with_given_files(cmd, reach, false) {
+        return status;
+    }
     let (mut child, guard) = spawn_tracked(cmd, reach)?;
     #[cfg(unix)]
     super::unix_child::offer_terminal(child.id());
     let status = guard.wait(&mut child);
     untrack_child(child.id(), status.as_ref().ok());
     status
+}
+
+/// Let the program of `cmd` take nub's place, as the last thing nub does. On Unix it does,
+/// and this returns only if that fails. Windows can't replace a process, so nub waits for
+/// the program there and holds on to nothing that belongs to it.
+pub fn run_in_place(cmd: &mut Command, reach: Reach) -> std::io::Result<ExitStatus> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let _ = reach;
+        Err(cmd.exec())
+    }
+    #[cfg(windows)]
+    super::windows_child::run_with_given_files(cmd, reach, true)
+        .unwrap_or_else(|| status_forwarding_signals(cmd, reach))
 }
 
 /// Configuration for spawning an augmented Node process.
@@ -351,6 +374,7 @@ pub fn cmd_shim_for(program: &Path) -> &'static [&'static str] {
 /// In compat mode, spawns Node with only the user's args — no flag
 /// injection, no preloads, no PATH shim.
 pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
+    super::headers::before_launch(config.node, config.user_args);
     // With an external env owner, the loader goes in FRONT of Node rather than
     // inside it: `<loader> run --path <dir> -- <node> …`. That is its full-capability
     // mode — it owns resolution and pipes the child's streams through its own
@@ -1081,26 +1105,22 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
-    // With nothing set up there is nothing to clean up, and a process in between only
-    // gets in the way: the script's shell would find its program in another process
-    // group, away from the terminal, and git and wget hide their progress there.
-    #[cfg(unix)]
-    if config.hands_over && !sets_up {
-        use std::os::unix::process::CommandExt;
-        #[cfg(feature = "embed-runtime")]
-        super::runtime_cache::keep_across_exec();
-        // Returns only on failure.
-        let error = cmd.exec();
-        return Err(error).with_context(|| format!("failed to run {}", config.node.path));
-    }
-
     // A loader or prefix command in front of Node does not take Node with it.
     let reach = match Reach::of(&cmd) {
         Reach::Child if config.prefix.is_some() || config.env_owner.is_some() => Reach::Tree,
         reach => reach,
     };
-    let status = status_forwarding_signals(&mut cmd, reach)
-        .with_context(|| format!("failed to run {}", config.node.path))?;
+    // With nothing set up there is nothing to clean up, and a process in between only
+    // gets in the way: the script's shell would find its program in another process
+    // group, away from the terminal, and git and wget hide their progress there.
+    let status = if config.hands_over && !sets_up {
+        #[cfg(all(unix, feature = "embed-runtime"))]
+        super::runtime_cache::keep_across_exec();
+        run_in_place(&mut cmd, reach)
+    } else {
+        status_forwarding_signals(&mut cmd, reach)
+    };
+    let status = status.with_context(|| format!("failed to run {}", config.node.path))?;
 
     Ok(SpawnResult { status })
 }

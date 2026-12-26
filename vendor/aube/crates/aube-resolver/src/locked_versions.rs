@@ -18,6 +18,35 @@ const CONCURRENCY: usize = 64;
 /// The packuments in short that the trust check compares.
 const TRUST_HISTORY_SUBDIR: &str = "trust-history-v2";
 
+/// Versions a message names, as in pnpm.
+pub const LISTED: usize = 20;
+
+pub fn listed(lines: impl ExactSizeIterator<Item = String>, separator: &str) -> String {
+    let more = lines.len().saturating_sub(LISTED);
+    let mut lines: Vec<String> = lines.take(LISTED).collect();
+    if more > 0 {
+        lines.push(format!("…and {more} more"));
+    }
+    lines.join(separator)
+}
+
+/// Names the versions that passed the age limit, the trust check or both only because
+/// their registry keeps no publish times.
+pub fn warn_undated(limit: bool, trust: bool, versions: &BTreeSet<String>) {
+    let policies = match (limit, trust) {
+        (true, true) => "minimumReleaseAge and trustPolicy weren't",
+        (_, false) => "minimumReleaseAge wasn't",
+        (false, _) => "trustPolicy wasn't",
+    };
+    if !versions.is_empty() {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_RELEASE_AGE_MISSING_TIME,
+            "{policies} checked for {}, because the registry keeps no publish times",
+            listed(versions.iter().cloned(), ", ")
+        );
+    }
+}
+
 /// A registry version that a lockfile holds.
 #[derive(Clone, Debug)]
 pub struct LockedVersion {
@@ -107,7 +136,12 @@ impl LockedCheck {
         let mut times = client.known_publish_times(cache_dir, open.values().map(LockedVersion::of));
         times.retain(|_, time| settles(time, &cutoff));
         open.retain(|spec, _| !times.contains_key(spec));
-        let trusted = client.known_trusted(cache_dir, unjudged.values().map(LockedVersion::of));
+        let rules = self
+            .trust
+            .as_ref()
+            .map_or("", |trust| trust.rules.kept_as());
+        let specs = unjudged.values().map(LockedVersion::of);
+        let trusted = client.known_trusted(cache_dir, rules, specs);
         unjudged.retain(|spec, _| !trusted.contains(spec));
 
         // The downloads run beside this, so what they are is settled first.
@@ -185,7 +219,7 @@ impl LockedCheck {
             cache_dir,
             learned.iter().map(|(one, time)| (one.of(), time)),
         );
-        client.record_trusted(cache_dir, trusted.iter().map(LockedVersion::of));
+        client.record_trusted(cache_dir, rules, trusted.iter().map(LockedVersion::of));
         times.extend(learned.into_iter().map(|(one, time)| (one.spec(), time)));
         findings.unknown = open.into_keys().collect();
         findings.unjudged = unjudged.into_keys().collect();
@@ -305,8 +339,13 @@ impl Lookup {
         }
         let abbreviated = client
             .fetch_packument_cached(&self.package, &check.abbreviated_dir())
-            .await?;
-        self.settle_from(&abbreviated.into());
+            .await;
+        match abbreviated {
+            Ok(abbreviated) => self.settle_from(&abbreviated.into()),
+            // The full packument may be the one that is here.
+            Err(Error::Offline(_)) => {}
+            Err(error) => return Err(error),
+        }
 
         for one in std::mem::take(&mut self.open) {
             match client.attested_at(&one.package, &one.version).await {
@@ -349,8 +388,11 @@ impl Lookup {
     }
 
     fn judge_by(&mut self, trust: &TrustCheck, history: &PackumentTrustHistory, current: bool) {
-        self.settle(|one| Some(PublishTime::At(history.time.get(&one.version)?.clone())));
-        if !trust.dates(&history.time, history.versions.keys()) {
+        let dates_all = (trust.undated).dates(&history.time, history.versions.keys());
+        self.settle(dates_all, |one| {
+            Some(PublishTime::At(history.time.get(&one.version)?.clone()))
+        });
+        if !dates_all {
             self.undated = current;
             return;
         }
@@ -373,47 +415,37 @@ impl Lookup {
         }
     }
 
-    /// The bundled primer, then the cached packuments, which date a version for
-    /// good however old they are.
+    /// The cached packuments, which date a version for good however old they are.
     async fn read_local(&mut self) {
         let (check, package) = (self.check.clone(), self.package.clone());
-        let versions: Vec<String> = self.open.iter().map(|one| one.version.clone()).collect();
         let read = move || {
-            let seed = (check.client.uses_default_npm_registry_for(&package)
-                && crate::primer::primer_within_ttl())
-            .then(|| crate::primer::get(package.name()))
-            .flatten();
-            let seeded: Vec<Option<PublishTime>> = versions
+            [check.full_dir(), check.abbreviated_dir()]
                 .iter()
-                .map(|version| Some(PublishTime::At(seed.as_ref()?.published_at(version)?)))
-                .collect();
-            let cached = if seeded.iter().all(Option::is_some) {
-                Vec::new()
-            } else {
-                [check.full_dir(), check.abbreviated_dir()]
-                    .iter()
-                    .filter_map(|dir| check.client.cached_published_versions(&package, dir))
-                    .collect()
-            };
-            (seeded, cached)
+                .filter_map(|dir| check.client.cached_published_versions(&package, dir))
+                .collect::<Vec<_>>()
         };
-        let Ok((seeded, cached)) = tokio::task::spawn_blocking(read).await else {
-            return;
-        };
-        let mut seeded = seeded.into_iter();
-        self.settle(|_| seeded.next().flatten());
-        for packument in cached {
+        for packument in tokio::task::spawn_blocking(read).await.unwrap_or_default() {
             self.settle_from(&packument);
         }
     }
 
     fn settle_from(&mut self, packument: &PublishedVersions) {
-        self.settle(|one| packument.time_of(&one.version));
+        self.settle(packument.dates_all_versions(), |one| {
+            packument.time_of(&one.version)
+        });
     }
 
-    fn settle(&mut self, mut time_of: impl FnMut(&LockedVersion) -> Option<PublishTime>) {
+    /// `dates_all`: whether the source dates every version of the package. One that
+    /// doesn't counts as one without dates, so a young version passes there.
+    fn settle(
+        &mut self,
+        dates_all: bool,
+        mut time_of: impl FnMut(&LockedVersion) -> Option<PublishTime>,
+    ) {
+        let refuses = dates_all || self.check.needs_times;
         for one in std::mem::take(&mut self.open) {
-            match time_of(&one).filter(|time| settles(time, &self.cutoff)) {
+            let time = time_of(&one).filter(|time| settles(time, &self.cutoff));
+            match time.filter(|time| refuses || time.clears(&self.cutoff)) {
                 Some(time) => self.found.push((one, time)),
                 None => self.open.push(one),
             }
@@ -496,7 +528,7 @@ mod tests {
             }
             if answers.unpublished {
                 let versions = packument["versions"].as_object_mut().unwrap();
-                versions.remove("1.0.0");
+                versions.shift_remove("1.0.0");
             }
             let fields = fields.as_object().unwrap().clone();
             packument.as_object_mut().unwrap().extend(fields);
@@ -795,7 +827,7 @@ mod tests {
                     rules: crate::TrustRules::Pnpm11,
                     exclude: crate::PackageVersionPolicy::empty(),
                     ignore_after,
-                    needs_times,
+                    undated: crate::UndatedVersions::ByPackage { pass: !needs_times },
                 }),
                 needs_times,
             });
@@ -807,6 +839,37 @@ mod tests {
                 assert_eq!(log, expected, "{case}, {run} run");
                 // Leaves only the verdict to answer.
                 let _ = std::fs::remove_dir_all(check.cache_dir.join(TRUST_HISTORY_SUBDIR));
+            }
+        }
+    }
+
+    /// The registry dates `1.0.0`, but not the version before it.
+    #[tokio::test]
+    async fn a_young_version_passes_where_another_one_has_no_date() {
+        let answers = Answers {
+            abbreviated: Some(YOUNG),
+            full: Some(&[("1.0.0", YOUNG)]),
+            signed_before: true,
+            ..Default::default()
+        };
+        for (needs_times, expected) in [(false, "undated"), (true, "too young")] {
+            for has_trust in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (url, _) = registry(answers).await;
+                let mut check = Arc::into_inner(check(&url, dir.path())).unwrap();
+                check.needs_times = needs_times;
+                check.trust = has_trust.then(|| TrustCheck {
+                    rules: crate::TrustRules::Pnpm11,
+                    exclude: crate::PackageVersionPolicy::empty(),
+                    ignore_after: None,
+                    undated: crate::UndatedVersions::ByPackage { pass: !needs_times },
+                });
+                let check = Arc::new(check);
+                // The second run has the packuments of the first.
+                for _ in 0..2 {
+                    let findings = check.clone().run(locked(false)).await;
+                    assert_eq!(verdict(&findings), expected, "trust: {has_trust}");
+                }
             }
         }
     }

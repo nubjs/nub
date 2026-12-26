@@ -9,9 +9,12 @@ pub use declared::{Bin, Engines, Funding, License, NpmOnly, Platform};
 pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
 pub use yaml_value::to_yaml_value;
-pub use yarnrc::{YarnPackageExtension, YarnPeerMeta, yarn_package_extensions, yarnrc_paths};
+pub use yarnrc::{
+    YarnPackageExtension, YarnPackageExtensions, YarnPeerMeta, yarn_package_extensions,
+    yarnrc_paths,
+};
 
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{OverrideMap, Section};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -111,6 +114,19 @@ pub struct UpdateConfig {
 /// deciding whether a bare source key may grant whatever package occupies that
 /// source, which is a security call, not a parsing one.
 pub const ROOT_ALLOW_SCRIPTS_KEY: &str = "allowScripts";
+
+/// An `allowScripts` key as npm 12 reads it, which takes `name@*` and `name@` for the
+/// bare name.
+fn npm_bare_name(key: &str) -> &str {
+    let at = key
+        .get(1..)
+        .and_then(|rest| rest.find('@'))
+        .map(|it| it + 1);
+    match at {
+        Some(at) if matches!(&key[at + 1..], "*" | "") => &key[..at],
+        _ => key,
+    }
+}
 
 /// The pre-cutover manifest-root spelling of [`ROOT_ALLOW_SCRIPTS_KEY`]. No
 /// package manager reads a top-level `allowBuilds` — pnpm reads it from
@@ -455,6 +471,12 @@ impl Workspaces {
         }
     }
 
+    /// Whether the workspace's root is one of its projects, which npm and Yarn 1 then link
+    /// like the others. They go by a literal `.`: `./`, `*` and `**` don't name the root.
+    pub fn lists_root(&self) -> bool {
+        self.patterns().iter().any(|pattern| pattern == ".")
+    }
+
     /// Bun-style default catalog (`workspaces.catalog`). Empty when the
     /// `workspaces` field is an array or the object form has no catalog.
     pub fn catalog(&self) -> &BTreeMap<String, String> {
@@ -635,13 +657,12 @@ impl PackageJson {
         // default true) — an embedder under a non-pnpm incumbent clears it, so
         // only this tool's own namespace is consulted. pnpm 11 and later read no
         // setting from theirs.
-        let settings = aube_util::engine_context().pnpm_settings;
-        self.config_objects(settings != aube_util::PnpmSettings::Workspace)
+        self.config_objects(aube_util::engine_context().pnpm_reads_manifest)
     }
 
     /// Whether `package.json` gives pnpm's setting `name`. pnpm counts
     /// `resolutions` among the overrides, and an empty map of those as none.
-    pub(crate) fn gives_pnpm_setting(&self, name: &str) -> bool {
+    pub fn gives_pnpm_setting(&self, name: &str) -> bool {
         let filled = |map: Option<&serde_json::Value>| {
             map.and_then(|map| map.as_object())
                 .is_some_and(|map| !map.is_empty())
@@ -715,7 +736,7 @@ impl PackageJson {
                 .and_then(|v| v.as_object())
         {
             for (k, v) in map {
-                out.insert(k.clone(), AllowBuildRaw::from_json(v));
+                out.insert(npm_bare_name(k).to_string(), AllowBuildRaw::from_json(v));
             }
         }
         out
@@ -1021,6 +1042,14 @@ impl PackageJson {
         out
     }
 
+    /// pnpm 10's `ignorePatchFailures`: the manifest half, as in [`Self::allow_unused_patches`].
+    pub fn ignore_patch_failures(&self) -> Option<bool> {
+        let objects = self.pnpm_aube_objects();
+        objects
+            .filter_map(|settings| settings.get("ignorePatchFailures")?.as_bool())
+            .last()
+    }
+
     /// The `dependenciesMeta` field.
     pub fn dependencies_meta(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
         self.extra.get("dependenciesMeta")?.as_object()
@@ -1046,14 +1075,9 @@ impl PackageJson {
     }
 
     /// Return the set of dependency names marked
-    /// `dependenciesMeta.<name>.injected = true`. When present, pnpm
-    /// installs a hard copy of the resolved package (typically a
-    /// workspace sibling) instead of a symlink, so the consumer sees
-    /// the packed form — peer deps resolve against the consumer's
-    /// tree rather than the source package's devDependencies. Aube's
-    /// injection step reads this set after linking and rewrites each
-    /// top-level symlink to point at a freshly materialized copy
-    /// under `.aube/<name>@<version>+inject_<hash>/node_modules/<name>`.
+    /// `dependenciesMeta.<name>.injected = true`. pnpm gives the project a
+    /// copy of such a workspace project instead of a link, so that its peers
+    /// resolve against the consumer's tree rather than its own.
     pub fn dependencies_meta_injected(&self) -> BTreeSet<String> {
         let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
@@ -1067,23 +1091,20 @@ impl PackageJson {
     }
 
     /// Return the set of dependency names marked
-    /// `dependenciesMeta.<name>.built = false`. Yarn and pnpm read this
+    /// `dependenciesMeta.<name>.built = <built>`. Yarn and pnpm read `false`
     /// as a per-package directive to skip that dependency's lifecycle
-    /// (build) scripts — equivalent to a `neverBuiltDependencies` entry
-    /// for the named package. Only `false` is a directive: `true` and
-    /// absence both mean "build per the normal allow rules" (pnpm does
-    /// not treat `built: true` as a force-allow), so this reader returns
-    /// just the explicit `false` set, which the caller folds into the
-    /// `BuildPolicy` denylist. `dependenciesMeta` is a neutral
-    /// package.json field, so this applies for every incumbent.
-    pub fn dependencies_meta_built_false(&self) -> BTreeSet<String> {
+    /// (build) scripts, equivalent to a `neverBuiltDependencies` entry
+    /// for the named package. `dependenciesMeta` is a neutral
+    /// package.json field, so that applies for every incumbent. `true` is
+    /// an approval to Yarn 2 and later, and nothing to the others.
+    pub fn dependencies_meta_built(&self, built: bool) -> BTreeSet<String> {
         let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
         };
         meta.iter()
             .filter_map(|(k, v)| {
-                let built_false = v.get("built").and_then(|b| b.as_bool()) == Some(false);
-                built_false.then(|| k.clone())
+                let set = v.get("built").and_then(|b| b.as_bool());
+                (set == Some(built)).then(|| k.clone())
             })
             .collect()
     }
@@ -1169,6 +1190,41 @@ impl PackageJson {
             .map(String::as_str)
     }
 
+    /// The first of `sections` that has `name`.
+    pub fn first_with(&self, name: &str, sections: [Section; 4]) -> Option<Section> {
+        let has_it = |section: &Section| {
+            let declared = match section {
+                Section::Prod => &self.dependencies,
+                Section::Dev => &self.dev_dependencies,
+                Section::Optional => &self.optional_dependencies,
+                Section::Peer => &self.peer_dependencies,
+            };
+            declared.contains_key(name)
+        };
+        sections.into_iter().find(has_it)
+    }
+
+    /// The range that a peer `name` of a project or a package goes by in the Bun
+    /// workspace this is the root of, in place of its own `range`. Bun gives a peer
+    /// whatever the root has, in range or not, and counts the workspace's members among
+    /// that: `is_member` says that one has the name, the root itself aside. `None` where
+    /// `range` decides.
+    pub fn bun_peer_range(&self, name: &str, range: &str, is_member: bool) -> Option<&str> {
+        if range.starts_with("workspace:") {
+            return None;
+        }
+        // A path starts at the root, so another project can't go by it.
+        let is_path = |range: &&str| {
+            use aube_util::pkg::{WorkspaceSpec, is_path_spec, parse_workspace_spec};
+            ["file:", "link:"].iter().any(|it| range.starts_with(it))
+                || is_path_spec(range)
+                || matches!(parse_workspace_spec(range), Some(WorkspaceSpec::Path(_)))
+        };
+        self.direct_dependency_range(name)
+            .filter(|range| !is_path(range))
+            .or(is_member.then_some("workspace:*"))
+    }
+
     /// Resolve `$name` override values in place against this manifest's
     /// direct dependencies, per pnpm/npm's documented sibling-reference
     /// syntax. Entries whose `$name` target isn't declared in
@@ -1211,8 +1267,9 @@ impl PackageJson {
 
     /// Extract `packageExtensions` from root package.json. Supports
     /// top-level `packageExtensions`, `pnpm.packageExtensions`, and
-    /// `aube.packageExtensions`. Later values win for duplicate selectors.
-    pub fn package_extensions(&self) -> BTreeMap<String, serde_json::Value> {
+    /// `aube.packageExtensions`. Later values win for duplicate selectors. They keep the
+    /// order they are written in, which decides between two that name the same dependency.
+    pub fn package_extensions(&self) -> serde_json::Map<String, serde_json::Value> {
         // Embedder seam: a host that scopes which packageExtensions home
         // applies per active PM (e.g. honoring the top-level home only under
         // its own identity) supplies the pre-scoped map; use it verbatim and
@@ -1220,15 +1277,11 @@ impl PackageJson {
         if let Some(scoped) = &aube_util::engine_context().embedder_package_extensions {
             return scoped.clone();
         }
-        let mut out = BTreeMap::new();
-        for value in self.package_extension_values() {
-            if let Some(obj) = value.as_object() {
-                for (k, v) in obj {
-                    out.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        out
+        self.package_extension_values()
+            .into_iter()
+            .filter_map(|value| value.as_object())
+            .flat_map(|extensions| extensions.clone())
+            .collect()
     }
 
     /// Extract package deprecation mute ranges. Supports top-level
@@ -2615,10 +2668,7 @@ mod tests {
     }
 
     #[test]
-    fn dependencies_meta_built_false_collects_only_explicit_false() {
-        // Yarn/pnpm: `built: false` = skip that dep's build scripts;
-        // `built: true` and absence are the default (build normally) and
-        // must NOT appear in the deny set.
+    fn dependencies_meta_built_collects_only_what_is_set() {
         let p = parse(
             r#"{
                 "name": "x",
@@ -2630,16 +2680,13 @@ mod tests {
                 }
             }"#,
         );
-        let denied = p.dependencies_meta_built_false();
-        assert!(denied.contains("esbuild"));
-        assert!(!denied.contains("sharp"));
-        assert!(!denied.contains("lodash"));
-        assert!(!denied.contains("node-gyp"));
-        assert_eq!(denied.len(), 1);
+        let named = |built| p.dependencies_meta_built(built).into_iter();
+        assert_eq!(named(false).collect::<Vec<_>>(), ["esbuild"]);
+        assert_eq!(named(true).collect::<Vec<_>>(), ["sharp"]);
         // No `dependenciesMeta` at all → empty set.
         assert!(
             parse(r#"{"name":"y"}"#)
-                .dependencies_meta_built_false()
+                .dependencies_meta_built(false)
                 .is_empty()
         );
     }
@@ -2988,5 +3035,31 @@ ignoredOptionalDependencies:
             }"#,
         );
         assert_eq!(p.update_ignore_dependencies(), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_peer_in_a_bun_workspace_goes_by_what_the_root_has() {
+        let root = parse(
+            r#"{
+                "name": "root",
+                "dependencies": {"a": "^1.0.0", "b": "link:./b", "c": "workspace:./c"},
+                "devDependencies": {"d": "catalog:"}
+            }"#,
+        );
+        for (name, range, is_member, expected) in [
+            ("a", "^2.0.0", true, Some("^1.0.0")),
+            ("a", "^2.0.0", false, Some("^1.0.0")),
+            ("a", "workspace:^2.0.0", true, None),
+            ("b", "*", true, Some("workspace:*")),
+            ("b", "*", false, None),
+            ("c", "*", true, Some("workspace:*")),
+            ("d", "*", false, Some("catalog:")),
+            ("e", "^2.0.0", true, Some("workspace:*")),
+            ("e", "^2.0.0", false, None),
+            ("root", "*", false, None),
+        ] {
+            let found = root.bun_peer_range(name, range, is_member);
+            assert_eq!(found, expected, "{name}: {range}, a member: {is_member}");
+        }
     }
 }

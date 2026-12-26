@@ -61,11 +61,6 @@ pub(super) fn try_install_fast_path(
         tracing::debug!("install warm path skipped: the locked versions are unchecked");
         return Ok(None);
     }
-    if let Some(copy) = super::super::inject::stale_copy(cwd, &snapshot.injected_copies) {
-        let copy = copy.display();
-        tracing::debug!("install warm path skipped: the project copied to {copy} has changed");
-        return Ok(None);
-    }
     opts.control.check_cancelled()?;
     let total = snapshot
         .package_count
@@ -126,6 +121,17 @@ fn install_fast_path_eligible(
     }
     if paranoid_requires_full_pipeline(cwd, opts) {
         return false;
+    }
+    // pnpm takes a branch lockfile that the install would merge for one that is out of
+    // date. A read of the directory comes before the `git` call that names the branch.
+    if aube_lockfile::merge::has_branch_lockfiles(cwd) {
+        let files = super::super::FileSources::load(cwd);
+        let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+        let ctx = files.ctx(&raw_workspace, &opts.env_snapshot, &opts.cli_flags);
+        if merges_branch_lockfiles(cwd, &ctx, false) {
+            tracing::debug!("install warm path skipped: branch lockfiles to merge");
+            return false;
+        }
     }
     // A lockfile that does not record the pnpm the project pins is not
     // current under pnpm 11+, whose frozen install refuses it, so a
@@ -196,7 +202,7 @@ fn pin_sync_writes_lockfile(cwd: &Path, opts: &InstallOptions) -> bool {
     let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
     let ctx = files.ctx(&raw_workspace, &opts.env_snapshot, &opts.cli_flags);
     aube_settings::resolved::lockfile(&ctx)
-        && (aube_settings::resolved::shared_workspace_lockfile(&ctx)
+        && (super::shares_lockfile(&ctx)
             || aube_workspace::find_workspace_packages(cwd).map_or(true, |p| p.is_empty()))
 }
 
@@ -209,7 +215,17 @@ fn compatibility_metadata_is_current(
     let aube_dir = super::super::resolve_virtual_store_dir_for_cwd(cwd);
     let mut legacy_vite_patches_current = true;
     let expected = match layout.linker {
-        state::InstallLayoutMode::Hoisted => Some(aube_dir),
+        state::InstallLayoutMode::Hoisted => {
+            if super::super::with_settings_ctx_and_cli(
+                cwd,
+                &opts.cli_flags,
+                super::gvs::chose_isolated,
+            ) {
+                tracing::debug!("install warm path skipped: the tree is flat, not isolated");
+                return false;
+            }
+            Some(aube_dir)
+        }
         state::InstallLayoutMode::Isolated => {
             let files = super::super::FileSources::load(cwd);
             let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
@@ -295,6 +311,22 @@ pub(super) fn emit_up_to_date(cwd: &Path, opts: &InstallOptions) -> miette::Resu
     Ok(())
 }
 
+/// Whether this install merges branch lockfiles: on `--merge-git-branch-lockfiles`,
+/// else as `mergeGitBranchLockfiles` says, else on a branch that
+/// `mergeGitBranchLockfilesBranchPattern` names, as pnpm's `shouldMergeGitBranchLockfiles`.
+fn merges_branch_lockfiles(
+    cwd: &Path,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+    force_merge: bool,
+) -> bool {
+    if let Some(merges) = aube_settings::resolved::merge_git_branch_lockfiles(settings_ctx) {
+        return force_merge || merges;
+    }
+    let patterns = aube_settings::resolved::merge_git_branch_lockfiles_branch_pattern(settings_ctx)
+        .unwrap_or_default();
+    force_merge || aube_lockfile::merge::current_branch_matches(cwd, &patterns)
+}
+
 pub(super) fn merge_branch_lockfiles_if_needed(
     cwd: &Path,
     manifest: &aube_manifest::PackageJson,
@@ -306,10 +338,7 @@ pub(super) fn merge_branch_lockfiles_if_needed(
         return Ok(());
     }
 
-    let patterns = aube_settings::resolved::merge_git_branch_lockfiles_branch_pattern(settings_ctx)
-        .unwrap_or_default();
-    let should_merge = force_merge || aube_lockfile::merge::current_branch_matches(cwd, &patterns);
-    if !should_merge {
+    if !merges_branch_lockfiles(cwd, settings_ctx, force_merge) {
         return Ok(());
     }
 
@@ -326,7 +355,7 @@ pub(super) fn merge_branch_lockfiles_if_needed(
                     })
                     .collect();
                 tracing::info!(
-                    "merged {} branch lockfile(s) into aube-lock.yaml: {}",
+                    "merged {} branch lockfile(s): {}",
                     report.merged_files.len(),
                     filenames.join(", ")
                 );

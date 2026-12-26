@@ -7,7 +7,7 @@
 //! included — so once the owning field is set, an `.npmrc` line for the same
 //! setting is read by nothing. `nub config set` reports success, the file gains
 //! a line, and no resolve ever consults it: the same silent no-op
-//! [`super::store_config_family::npmrc_first`] refuses elsewhere, reached from
+//! [`super::store_config_family::config_set`] refuses elsewhere, reached from
 //! the other side. There the key was never readable; here it is readable in
 //! general and answered by a different file in THIS project.
 //!
@@ -138,6 +138,14 @@ pub(super) fn shadowed_error(key: &str, field: &str, home: &str) -> anyhow::Erro
         "nub config set {key}: this project sets `{field}` in nub.jsonc, which outranks {home}, \
          so the value written here would never be read\n\
          \x20\x20run `nub config set {field} <value>` instead, or remove `{field}` from nub.jsonc"
+    )
+}
+
+/// What `config set --global` adds when the user's own `nub.jsonc` answers for the setting.
+pub(super) fn shadowed_note(field: &str) -> String {
+    format!(
+        "nub: your nub.jsonc sets `{field}`, which outranks .npmrc\n\
+         \x20\x20nub config set --global {field} <value>"
     )
 }
 

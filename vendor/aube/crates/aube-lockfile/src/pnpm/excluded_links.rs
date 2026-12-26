@@ -6,9 +6,10 @@ use crate::{
 };
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::CatalogMap;
-use aube_util::overrides::{Above, Blocks};
+use aube_util::overrides::{Above, Blocks, Declared};
 use aube_util::path::normalize_lexical;
 use aube_util::pkg::PlainRanges;
+use aube_workspace::Members;
 use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,7 @@ struct Workspace {
     lockfile_dir: String,
     /// Every project, by importer path.
     projects: Vec<(String, PackageJson)>,
+    members: Members,
 }
 
 impl Workspace {
@@ -59,6 +61,7 @@ impl Workspace {
             root: lockfile_dir.to_path_buf(),
             lockfile_dir: ".".to_string(),
             projects: listed.to_vec(),
+            members: Members::new(listed, "."),
         })
     }
 
@@ -83,6 +86,7 @@ impl Workspace {
         known.then_some(Self {
             root,
             lockfile_dir,
+            members: Members::new(&projects, "."),
             projects,
         })
     }
@@ -103,12 +107,16 @@ impl Workspace {
     /// Where an install links `range` of the project `name`: a published package has a
     /// row in the lockfile.
     fn linked(&self, name: &str, range: &str, links: PlainRanges) -> Option<String> {
+        let member = self.members.get(name)?;
+        let meets = range.is_empty()
+            || range == "*"
+            || crate::yarn::version_satisfies(&member.version, range);
+        if !(links.link(member.is_root) && meets) {
+            return None;
+        }
         let mut projects = self.projects.iter();
-        let (dir, project) = projects
-            .find(|(dir, it)| links.link(dir == ".") && it.name.as_deref() == Some(name))?;
-        let version = project.version.as_deref().unwrap_or("0.0.0");
-        (range.is_empty() || range == "*" || crate::yarn::version_satisfies(version, range))
-            .then(|| super::linked_dir(dir, project))
+        let (dir, project) = projects.find(|(dir, _)| *dir == member.importer)?;
+        Some(super::linked_dir(dir, project))
     }
 }
 
@@ -201,8 +209,8 @@ fn add_links(graph: &mut LockfileGraph, projects: Projects<'_>, plain_ranges: Pl
         for crate::Declaration {
             name,
             range: specifier,
+            section,
             dep_type,
-            ..
         } in declared
         {
             if deps.iter().any(|dep| dep.name == *name) {
@@ -217,9 +225,10 @@ fn add_links(graph: &mut LockfileGraph, projects: Projects<'_>, plain_ranges: Pl
                     &outside
                 },
             };
+            let asked = Declared::new(name, specifier, Some(section.into())).with_range(range);
             let replacement = selections
                 .iter()
-                .find_map(|it| it.pick(&overrides, name, specifier, range, above));
+                .find_map(|it| it.pick(&overrides, asked, above));
             // An override's path starts at the root, a manifest's at its project.
             let (target, specifier) = if let Some(value) = replacement {
                 let Some(path) = value.strip_prefix("link:") else {

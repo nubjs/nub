@@ -23,7 +23,7 @@ pub enum Heir {
 /// that names a project file does worse than nothing in a scratch project:
 /// installing into the project's `virtualStoreDir` removes every package the
 /// scratch project does not use.
-const INHERITED: [&str; 42] = [
+const INHERITED: [&str; 46] = [
     // How to reach a registry.
     "fetchMinSpeedKiBps",
     "fetchRetries",
@@ -48,6 +48,10 @@ const INHERITED: [&str; 42] = [
     "advisoryCheck",
     "advisoryCheckEveryInstall",
     "advisoryCheckOnInstall",
+    "allowDirectory",
+    "allowFile",
+    "allowGit",
+    "allowRemote",
     "before",
     "blockExoticSubdeps",
     "ignoreScripts",
@@ -87,7 +91,11 @@ const BUILDS_AND_ADDITIONS: [&str; 8] = [
 const REGISTRIES: [&str; 3] = ["namedRegistries", "registries", "registry"];
 
 /// The workspace yaml's older spellings of `allowBuilds`, no settings of their own.
-const BUILD_LISTS: [&str; 2] = ["neverBuiltDependencies", "onlyBuiltDependencies"];
+const BUILD_LISTS: [&str; 3] = [
+    "ignoredBuiltDependencies",
+    "neverBuiltDependencies",
+    "onlyBuiltDependencies",
+];
 
 impl Heir {
     fn settings(self) -> impl Iterator<Item = &'static SettingMeta> {
@@ -129,7 +137,12 @@ mod tests {
 
     #[test]
     fn only_an_enclosed_project_takes_the_build_approvals() {
-        for key in ["allowBuilds", "strictDepBuilds", "onlyBuiltDependencies"] {
+        for key in [
+            "allowBuilds",
+            "strictDepBuilds",
+            "ignoredBuiltDependencies",
+            "onlyBuiltDependencies",
+        ] {
             assert!(Heir::Enclosed.takes_workspace_yaml_key(key), "{key}");
             assert!(!Heir::Scratch.takes_workspace_yaml_key(key), "{key}");
         }

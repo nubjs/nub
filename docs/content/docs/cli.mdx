@@ -262,6 +262,7 @@ nub install <package>...  # nub add <package>...
 | `--lockfile-only` | Update the lockfile and leave `node_modules` alone. |
 | `--force` | Install again even when everything is up to date. |
 | `--node-linker <mode>` | Layout of `node_modules`: `isolated` or `hoisted`. |
+| `--shamefully-hoist` | Link every package into the top of `node_modules`, as npm does. |
 | `--registry <url>` | Registry to use for this command. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
 | `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
@@ -321,9 +322,12 @@ nub add [options] [package]...  # alias: a
 | `--save-catalog` | Save the version to the workspace's default catalog. |
 | `--save-catalog-name <name>` | Save the version to this named catalog. |
 | `--save-peer` | Save to `peerDependencies`, and to `devDependencies` too unless the project uses npm. |
+| `--save-prefix <prefix>` | Save a new version with `^`, `~`, or `=` in front, or with nothing. |
 | `--save-types` | Also save the matching `@types/*` package to `devDependencies`. |
 | `--save-workspace-protocol` | Save a workspace package as `workspace:`. |
-| `-w`, `--workspace` | Add to the workspace root package. |
+| `--tilde` | Same as `--save-prefix=~`. |
+| `--workspace` | Add only packages of the workspace. |
+| `-w`, `--workspace-root` | Add to the workspace root package. |
 | `-W`, `--ignore-workspace-root-check` | Allow adding dependencies directly to the workspace root. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
@@ -346,7 +350,8 @@ nub remove [options] [package]...  # aliases: rm, uninstall, un, uni
 | `-D`, `--save-dev` | Remove only from `devDependencies`. |
 | `-g`, `--global` | Remove globally installed packages. |
 | `--ignore-scripts` | Skip the project's lifecycle scripts. |
-| `-w`, `--workspace` | Remove from the workspace root package. |
+| `--lockfile-only` | Update `package.json` and the lockfile, and leave `node_modules` alone. |
+| `-w`, `--workspace-root` | Remove from the workspace root package. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
@@ -371,7 +376,7 @@ nub update [options] [package]...  # alias: up
 | `-i`, `--interactive` | Choose which packages to update from a list. |
 | `-L`, `--latest` | Update to the newest release, past the `package.json` range. |
 | `-P`, `--prod`, `--production` | Skip `devDependencies`. |
-| `-w`, `--workspace` | Update the workspace root package. |
+| `-w`, `--workspace-root` | Update the workspace root package. |
 | `--depth <depth>` | Levels of the dependency tree to update. Defaults to all of them. |
 | `--global-pnpmfile <path>` | Use this pnpmfile before the project's. |
 | `--ignore-pnpmfile` | Use no pnpmfile. |
@@ -380,6 +385,7 @@ nub update [options] [package]...  # alias: up
 | `--no-optional` | Skip `optionalDependencies`. |
 | `--no-save` | Update the lockfile and leave `package.json` alone. |
 | `--pnpmfile <path>` | Use this pnpmfile instead of the project's. |
+| `--workspace` | Take the packages from the workspace. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
@@ -398,6 +404,7 @@ nub dedupe [options]
 | Option | Description |
 | --- | --- |
 | `--check` | Fail if there are duplicates to remove, and change nothing. |
+| `--ignore-scripts` | Skip lifecycle scripts, the project's own included. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
@@ -443,7 +450,7 @@ Also takes the [network](#network-options) and [output](#output-options) options
 
 ### `nub prune`
 
-Remove packages from `node_modules` that the lockfile doesn't list.
+Remove packages from `node_modules` that the project doesn't need. If it has changed since the last install, this installs first.
 
 ```bash
 nub prune [options]
@@ -452,7 +459,10 @@ nub prune [options]
 | Option | Description |
 | --- | --- |
 | `-P`, `--prod`, `--production` | Also remove `devDependencies`. |
+| `--ignore-scripts` | Skip lifecycle scripts if changes have to be installed first. |
 | `--no-optional` | Also remove `optionalDependencies`. |
+| `--offline` | Use only cached packages, and fail if one is missing. |
+| `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
 
 Also takes the [workspace](#workspace-options) and [output](#output-options) options.
@@ -867,7 +877,10 @@ nub pack [options]
 | `--dry-run` | List what would be packed without writing the tarball. |
 | `--ignore-scripts` | Skip pack lifecycle scripts. |
 | `--json` | Print JSON. |
+| `--out <path>` | Path to write the tarball to, with `%s` for the package's name and `%v` for its version. |
 | `--pack-destination <dir>` | Directory to write the tarball to. Defaults to the current one. |
+
+Also takes the [workspace](#workspace-options) options.
 
 ### `nub version`
 
@@ -968,7 +981,7 @@ Also takes the [network](#network-options) options.
 
 ### `nub login`
 
-Save a registry access token to your `~/.npmrc`.
+Save a registry access token to your user `.npmrc`.
 
 ```bash
 nub login [options]  # alias: adduser
@@ -982,7 +995,7 @@ nub login [options]  # alias: adduser
 
 ### `nub logout`
 
-Remove a registry access token from your `~/.npmrc`.
+Remove a registry access token from your user `.npmrc`.
 
 ```bash
 nub logout [options]
@@ -1180,7 +1193,7 @@ nub cache <command>
 | `[pattern]...` | Show only packages matching these names or globs. |
 | **`nub cache list-registries`** | List the registries this project uses. |
 | **`nub cache path`** | Print the cache's directory. |
-| **`nub cache prune`** | Delete old bundled metadata files. |
+| **`nub cache prune`** | Delete files that older versions left in the metadata cache. |
 | `--age-days <age-days>` | Delete files older than this many days. Defaults to `30`. |
 | `--dry-run` | Print what would be deleted without deleting it. |
 | **`nub cache view <name>`** | Show a package's cached metadata. |
@@ -1317,7 +1330,7 @@ Tune registry requests for one command:
 | `--fetch-retry-factor <n>` | Multiply the wait by this much after each retry. |
 | `--fetch-retry-maxtimeout <ms>` | Longest wait between retries, in milliseconds. |
 | `--fetch-retry-mintimeout <ms>` | Shortest wait between retries, in milliseconds. |
-| `--fetch-timeout <ms>` | Time limit for one request, in milliseconds. |
+| `--fetch-timeout <ms>` | How long the registry may stay silent, in milliseconds. |
 | `--registry <url>` | Registry to use for this command. |
 
 ### Version and platform options

@@ -72,8 +72,7 @@ pub struct ScanResult {
 /// (no/!readable `package.json`) yields `None` — the caller treats it as
 /// "nothing to eject" (a scan miss must never itself force materialization).
 pub fn scan_extracted(root: &Path) -> Option<ScanResult> {
-    let raw = nub_package_json::read(root.join("package.json")).ok()?;
-    let manifest = Manifest::parse(raw.as_bytes())?;
+    let manifest = Manifest::of_tree(root)?;
     let walk = graph::walk(root, &manifest.entry_points);
     Some(reduce(&manifest, &walk))
 }
@@ -86,9 +85,7 @@ pub fn scan_extracted(root: &Path) -> Option<ScanResult> {
 /// [`scan_extracted`] over the equivalent extracted tree (both reduce a shared
 /// [`graph`] walk). `None` when the package has no parseable `package.json`.
 pub fn scan_index(files: &[(String, PathBuf)]) -> Option<ScanResult> {
-    let pkg_json = files.iter().find(|(rel, _)| rel == "package.json")?;
-    let raw = nub_package_json::read(&pkg_json.1).ok()?;
-    let manifest = Manifest::parse(raw.as_bytes())?;
+    let manifest = Manifest::of_index(files)?;
     let walk = graph::walk_index(files, &manifest.entry_points);
     Some(reduce(&manifest, &walk))
 }
@@ -214,6 +211,32 @@ mod tests {
         let backend = r.targets.iter().find(|t| t.name == "backend-lib").unwrap();
         assert!(backend.from_subpath && !backend.from_main);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_listed_dependency_that_the_package_lacks_counts_as_undeclared() {
+        for (list, lacking) in [
+            (r#"["ships", "lacks"]"#, &["lacks"][..]),
+            ("true", &["lacks", "own"]),
+        ] {
+            let root = fixture();
+            let shipped = root.join("node_modules/ships");
+            fs::create_dir_all(&shipped).unwrap();
+            fs::write(shipped.join("package.json"), r#"{"name":"ships"}"#).unwrap();
+            let manifest = format!(
+                r#"{{"name":"demo","bundleDependencies":{list},
+                    "dependencies":{{"ships":"1","lacks":"1","own":"1"}}}}"#
+            );
+            fs::write(root.join("package.json"), manifest).unwrap();
+            let source = "require('ships'); require('lacks'); require('own');";
+            fs::write(root.join("index.js"), source).unwrap();
+
+            let result = scan_extracted(&root).unwrap();
+            let names: Vec<&str> = result.targets.iter().map(|it| it.name.as_str()).collect();
+            assert_eq!(names, lacking, "bundleDependencies: {list}");
+            assert_eq!(scan_index(&index_of(&root)).unwrap(), result, "{list}");
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

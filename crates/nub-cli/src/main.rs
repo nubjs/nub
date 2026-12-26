@@ -3,6 +3,11 @@
 // (and would diverge nub-native's verbatim get-tsconfig mirror), so allow it.
 #![allow(clippy::collapsible_if)]
 
+// `println!` and its siblings wait for a slow reader. Unit tests keep std's, whose text the
+// harness captures.
+#[cfg_attr(not(test), macro_use)]
+extern crate nub_output;
+
 mod agent;
 mod cli;
 #[cfg(test)]
@@ -29,18 +34,38 @@ mod pm_engine;
 mod prefix;
 mod project_config;
 mod self_shim;
+mod setting_options;
+mod shim_renewal;
 mod switches;
 mod verify_deps;
 
 use anyhow::Result;
+use std::io::Write as _;
 
 // nub binary only — keep out of crates/nub-native (the cdylib in Node).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn main() -> Result<()> {
+fn main() {
+    let exit_code = run().unwrap_or_else(|error| {
+        // As Rust prints the error that `main` returns, but it wouldn't wait for the reader.
+        let _ = writeln!(nub_output::stderr(), "Error: {error:?}");
+        1
+    });
+    nub_core::node::spawn::exit(exit_code)
+}
+
+fn run() -> Result<i32> {
     // Ahead of everything that opens a file.
     nub_core::node::spawn::remember_given_files();
+
+    // Before this process counts itself or takes anything out of its environment, as a
+    // shim of an older nub starts the newer one here.
+    //
+    // SAFETY: no other thread exists yet.
+    if let Some(code) = unsafe { shim_renewal::at_start() } {
+        nub_core::node::spawn::exit(code)
+    }
 
     // Next: a fresh invocation's ambient environment must be restored before
     // config discovery or logging can observe it, and the restore mutates the
@@ -67,6 +92,5 @@ fn main() -> Result<()> {
     // filter when set. See pm_engine::log.
     pm_engine::log::init();
 
-    let exit_code = cli::run().or_else(pm_engine::present::emit_error)?;
-    nub_core::node::spawn::exit(exit_code)
+    cli::run().or_else(pm_engine::present::emit_error)
 }

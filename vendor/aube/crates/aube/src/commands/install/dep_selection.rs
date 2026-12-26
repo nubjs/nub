@@ -79,13 +79,6 @@ impl DepSelection {
         !matches!(self, Self::All)
     }
 
-    /// True when the install omitted dep sections on the prod/dev
-    /// axis. `--no-optional` alone does not count — matches the old
-    /// `opts.prod || opts.dev` bool recorded in the state file.
-    pub fn prod_or_dev_axis(self) -> bool {
-        self.prod_only() || self.dev_only()
-    }
-
     /// Human-readable flag echo for tracing output.
     pub fn label(self) -> &'static str {
         match self {

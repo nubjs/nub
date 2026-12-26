@@ -1,4 +1,4 @@
-use super::cache::{cached_is_fresh, packument_cache_path, read_cached_packument};
+use super::cache::*;
 use super::*;
 use crate::{Packument, RegistryPackage};
 
@@ -12,94 +12,46 @@ fn packument() -> Packument {
     }
 }
 
+/// Older versions saved the metadata that came with the binary like this.
 #[test]
-fn stale_primer_seed_revalidates() {
+fn an_entry_that_was_never_fetched_is_no_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let client = RegistryClient::new("https://registry.npmjs.org/");
-    let packument = packument();
+    let client =
+        RegistryClient::new("https://registry.npmjs.org/").with_network_mode(NetworkMode::Offline);
+    let registry = "https://registry.npmjs.org/";
+    let abbreviated = packument_cache_path(dir.path(), "abbreviated", registry).unwrap();
+    let full = packument_full_cache_path(dir.path(), "full", registry).unwrap();
+    let save = |fetched_at| {
+        let cached = CachedPackument {
+            format: PACKUMENT_CACHE_FORMAT,
+            etag: None,
+            last_modified: None,
+            fetched_at,
+            max_age_secs: Some(0),
+            packument: packument(),
+        };
+        write_cached_packument(&abbreviated, &cached).unwrap();
+        let packument = serde_json::json!(packument());
+        write_cached_full_packument(&full, None, None, fetched_at, Some(0), &packument).unwrap();
+    };
+    let found = || {
+        [
+            client
+                .cached_packument_lookup(&RegistryPackage::configured("abbreviated"), dir.path())
+                .packument
+                .is_some(),
+            client
+                .cached_full_packument_lookup(&RegistryPackage::configured("full"), dir.path())
+                .packument
+                .is_some(),
+            read_cached_full_packument(&full).is_some(),
+        ]
+    };
 
-    client.seed_packument_cache(
-        &RegistryPackage::configured("demo"),
-        dir.path(),
-        &packument,
-        Some("etag"),
-        Some("last-modified"),
-        false,
-    );
-
-    let path = packument_cache_path(dir.path(), "demo", "https://registry.npmjs.org/").unwrap();
-    let cached = read_cached_packument(&path).unwrap();
-    assert_eq!(cached.fetched_at, 0);
-    assert_eq!(cached.max_age_secs, Some(0));
-    assert!(!cached_is_fresh(cached.fetched_at, cached.max_age_secs));
-}
-
-#[test]
-fn fresh_primer_seed_skips_revalidation() {
-    let dir = tempfile::tempdir().unwrap();
-    let client = RegistryClient::new("https://registry.npmjs.org/");
-    let packument = packument();
-
-    client.seed_packument_cache(
-        &RegistryPackage::configured("demo"),
-        dir.path(),
-        &packument,
-        Some("etag"),
-        Some("last-modified"),
-        true,
-    );
-
-    let path = packument_cache_path(dir.path(), "demo", "https://registry.npmjs.org/").unwrap();
-    let cached = read_cached_packument(&path).unwrap();
-    assert!(cached.fetched_at > 0);
-    assert_eq!(cached.max_age_secs, None);
-    assert!(cached_is_fresh(cached.fetched_at, cached.max_age_secs));
-}
-
-#[test]
-fn stale_seed_is_reported_for_revalidation() {
-    let dir = tempfile::tempdir().unwrap();
-    let client = RegistryClient::new("https://registry.npmjs.org/");
-    let packument = packument();
-
-    client.seed_packument_cache(
-        &RegistryPackage::configured("demo"),
-        dir.path(),
-        &packument,
-        None,
-        None,
-        false,
-    );
-
-    let lookup = client.cached_packument_lookup(&RegistryPackage::configured("demo"), dir.path());
-    assert!(lookup.stale);
-    assert!(lookup.packument.is_none());
-}
-
-#[test]
-fn replace_packument_cache_overwrites_stale_seed() {
-    let dir = tempfile::tempdir().unwrap();
-    let client = RegistryClient::new("https://registry.npmjs.org/");
-    let primer = packument();
-    let mut live = packument();
-    live.name = "demo-live".to_owned();
-
-    client.seed_packument_cache(
-        &RegistryPackage::configured("demo"),
-        dir.path(),
-        &primer,
-        Some("etag"),
-        None,
-        false,
-    );
-    client.replace_packument_cache(&RegistryPackage::configured("demo"), dir.path(), &live);
-
-    let path = packument_cache_path(dir.path(), "demo", "https://registry.npmjs.org/").unwrap();
-    let cached = read_cached_packument(&path).unwrap();
-    assert_eq!(cached.packument.name, "demo-live");
-    assert!(cached.fetched_at > 0);
-    assert_eq!(cached.max_age_secs, None);
-    assert!(cached_is_fresh(cached.fetched_at, cached.max_age_secs));
+    save(1);
+    assert_eq!(found(), [true; 3]);
+    save(0);
+    assert_eq!(found(), [false; 3]);
 }
 
 /// An abbreviated-tier entry stores the typed parse, so one an older parse

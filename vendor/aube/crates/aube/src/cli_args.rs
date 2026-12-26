@@ -52,8 +52,10 @@ macro_rules! lockfile_args {
             pub fn frozen_override(&self) -> Option<commands::install::FrozenOverride> {
                 if self.frozen_lockfile {
                     Some(commands::install::FrozenOverride::Frozen)
-                } else if self.no_frozen_lockfile || self.no_prefer_frozen_lockfile {
+                } else if self.no_frozen_lockfile {
                     Some(commands::install::FrozenOverride::No)
+                } else if self.no_prefer_frozen_lockfile {
+                    Some(commands::install::FrozenOverride::NoPrefer)
                 } else if self.prefer_frozen_lockfile {
                     Some(commands::install::FrozenOverride::Prefer)
                 } else {
@@ -140,11 +142,11 @@ macro_rules! network_args {
             #[usage(long, value_name = "MS", global $(, $fetch)?)]
             pub fetch_retry_mintimeout: Option<u64>,
 
-            /// Time limit for one request, in milliseconds.
+            /// How long the registry may stay silent, in milliseconds.
             ///
             /// Overrides `fetchTimeout` / `fetch-timeout` from `.npmrc` /
-            /// `aube-workspace.yaml` when set. Covers the whole request
-            /// (headers and body together).
+            /// `aube-workspace.yaml` when set. A download that keeps
+            /// moving takes as long as it needs.
             #[usage(long, value_name = "MS", global $(, $fetch)?)]
             pub fetch_timeout: Option<u64>,
 

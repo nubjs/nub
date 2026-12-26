@@ -1,14 +1,77 @@
 use aube_lockfile::LockfileGraph;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
-/// A map of `name@version` -> raw multi-file unified diff text.
-///
-/// Keys must match the `spec_key()` value the resolver writes into
-/// every `LockedPackage`. The value is the raw multi-file unified diff
-/// text written by `aube patch-commit` (or any compatible tool).
-pub type Patches = BTreeMap<String, String>;
+/// The patch of each package, by the `spec_key()` that the resolver writes into every
+/// `LockedPackage`.
+pub type Patches = BTreeMap<String, Patch>;
+
+/// A patch that a project declares for a package.
+#[derive(Debug, Clone)]
+pub struct Patch {
+    /// The raw multi-file unified diff text written by `aube patch-commit` (or any
+    /// compatible tool).
+    pub text: String,
+    /// Its file, as the project names it.
+    pub file: String,
+    /// Whether the package is installed all the same where the patch doesn't fit it.
+    pub is_lenient: bool,
+}
+
+impl Patch {
+    /// What tells the patch from another: the SHA-256 of its text, with CRLF as LF as in
+    /// pnpm's `createHexHashFromFile`. A lenient one has another, since what it leaves
+    /// behind must not pass for the package of a project whose patch has to fit.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(self.text.replace("\r\n", "\n")));
+        if self.is_lenient {
+            return format!("{hash}-lenient");
+        }
+        hash
+    }
+
+    /// Apply the patch to the files of `package`, which are in `dir`.
+    pub fn apply(&self, dir: &Path, package: &str) -> Result<(), String> {
+        let misfit = match apply_multi_file_patch(dir, &self.text) {
+            Err(PatchError::Misfit(misfit)) if self.is_lenient => misfit,
+            applied => return applied.map_err(|e| e.to_string()),
+        };
+        // A package can be in several places.
+        static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        let warning = format!(
+            "could not apply the patch {} to {package}: {misfit}",
+            self.file
+        );
+        let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+        if warned.insert(warning.clone()) {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_PATCH_NOT_APPLIED,
+                "{warning}"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Why a patch wasn't applied.
+#[derive(Debug, thiserror::Error)]
+pub enum PatchError {
+    /// The package isn't as the patch was cut against.
+    #[error("{0}")]
+    Misfit(String),
+    /// The patch can't be applied to any package, or a file couldn't be read or written.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for PatchError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
 
 /// The applied-patch sidecar filename, derived from the tool's identity:
 /// `.<name>-applied-patches.json`. Standalone aube:
@@ -18,20 +81,9 @@ pub(crate) fn applied_patches_sidecar_name() -> String {
 }
 
 pub(crate) fn current_patch_hashes(patches: &Patches) -> BTreeMap<String, String> {
-    use sha2::{Digest, Sha256};
+    let patches = patches.iter();
     patches
-        .iter()
-        .map(|(k, v)| {
-            // CRLF-normalize before hashing, matching pnpm's
-            // `createHexHashFromFile` and `ResolvedPatch::content_hash`,
-            // so the patch fingerprint is identical across the
-            // applied-patch sidecar, the graph hash, and the lockfile
-            // `patchedDependencies` value.
-            let normalized = v.replace("\r\n", "\n");
-            let mut h = Sha256::new();
-            h.update(normalized.as_bytes());
-            (k.clone(), hex::encode(h.finalize()))
-        })
+        .map(|(package, patch)| (package.clone(), patch.fingerprint()))
         .collect()
 }
 
@@ -169,7 +221,9 @@ fn wipe_changed_patched_entries(
         let spec_key = pkg.spec_key();
         let registry_key = format!("{}@{}", pkg.registry_name(), pkg.version);
         if affected.contains(&spec_key) || affected.contains(&registry_key) {
-            crate::try_remove_entry(&aube_dir.join(dep_path_to_filename(dep_path, max_length)));
+            crate::try_remove_store_entry(
+                &aube_dir.join(dep_path_to_filename(dep_path, max_length)),
+            );
         }
     }
 }
@@ -256,30 +310,30 @@ fn check_patch_path(pkg_dir: &Path, rel: &str) -> Result<(), String> {
 /// global store stays byte-identical there; any hunk then replaces it
 /// through `atomic_write`. An existing destination is refused rather than
 /// clobbered, unless it is the source itself under a case-only rename.
-fn rename_in_package(from: &Path, to: &Path) -> Result<(), String> {
+fn rename_in_package(from: &Path, to: &Path) -> Result<(), PatchError> {
     if !from.exists() {
-        return Err(format!(
+        return Err(PatchError::Misfit(format!(
             "cannot rename {}: it does not exist",
             from.display()
-        ));
+        )));
     }
     if to.symlink_metadata().is_ok() && !is_case_only_rename(from, to) {
-        return Err(format!(
+        return Err(PatchError::Misfit(format!(
             "cannot rename {} to {}: the destination already exists",
             from.display(),
             to.display()
-        ));
+        )));
     }
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     std::fs::rename(from, to).map_err(|e| {
-        format!(
+        PatchError::Failed(format!(
             "failed to rename {} to {}: {e}",
             from.display(),
             to.display()
-        )
+        ))
     })
 }
 
@@ -322,6 +376,7 @@ pub fn copy_package_from_store(
     index: &aube_store::PackageIndex,
     dest: &Path,
 ) -> Result<(), String> {
+    let dest = aube_util::path::dir_for_files(dest, index.keys());
     for (rel, stored) in index {
         crate::validate_index_key(rel).map_err(|e| e.to_string())?;
         let target = dest.join(rel);
@@ -348,12 +403,23 @@ pub fn copy_package_from_store(
 }
 
 /// Apply a multi-file unified diff to the package directory `pkg_dir`,
-/// the same way install applies a declared patch.
-pub fn apply_multi_file_patch(pkg_dir: &Path, patch_text: &str) -> Result<(), String> {
+/// the same way install applies a declared patch. As in pnpm, one that doesn't fit has been
+/// applied before if its changes are in the package, and otherwise what fit stays.
+pub fn apply_multi_file_patch(pkg_dir: &Path, patch_text: &str) -> Result<(), PatchError> {
     let sections = split_patch_sections(patch_text);
     if sections.is_empty() {
-        return Err("patch contained no parseable file sections".to_string());
+        return Err("patch contained no parseable file sections"
+            .to_string()
+            .into());
     }
+    let pkg_dir = &*aube_util::path::with_literal_names(pkg_dir);
+    match apply_sections(pkg_dir, &sections) {
+        Err(PatchError::Misfit(_)) if sections.iter().all(|it| is_in_place(pkg_dir, it)) => Ok(()),
+        applied => applied,
+    }
+}
+
+fn apply_sections(pkg_dir: &Path, sections: &[PatchSection]) -> Result<(), PatchError> {
     for section in sections {
         let rel = section
             .rel_path
@@ -384,15 +450,21 @@ pub fn apply_multi_file_patch(pkg_dir: &Path, patch_text: &str) -> Result<(), St
             let bytes = if section.ops.is_creation {
                 Vec::new()
             } else if section.ops.new_mode.is_some() {
-                std::fs::read(&target)
-                    .map_err(|e| format!("failed to read {}: {e}", target.display()))?
+                std::fs::read(&target).map_err(|e| {
+                    let error = format!("failed to read {}: {e}", target.display());
+                    match e.kind() {
+                        std::io::ErrorKind::NotFound => PatchError::Misfit(error),
+                        _ => PatchError::Failed(error),
+                    }
+                })?
             } else {
                 continue;
             };
             write_patched_file(&target, &bytes, permissions)?;
             continue;
         }
-        let original = if target.exists() {
+        // pnpm writes a new file over one that is there.
+        let original = if target.exists() && !section.ops.is_creation {
             std::fs::read_to_string(&target)
                 .map_err(|e| format!("failed to read {}: {e}", target.display()))?
         } else {
@@ -414,7 +486,7 @@ pub fn apply_multi_file_patch(pkg_dir: &Path, patch_text: &str) -> Result<(), St
         let hunks = parse_hunks(&section.body)
             .map_err(|e| format!("failed to parse patch for {rel}: {e}"))?;
         let patched_lf = apply_hunks(&normalized, &hunks)
-            .map_err(|e| format!("failed to apply patch for {rel}: {e}"))?;
+            .map_err(|e| PatchError::Misfit(format!("failed to apply patch for {rel}: {e}")))?;
         let patched = if was_crlf {
             // Promote bare `\n` to `\r\n`, then collapse any `\r\r\n`
             // back so a patch line containing a literal `\r` byte (rare
@@ -426,6 +498,33 @@ pub fn apply_multi_file_patch(pkg_dir: &Path, patch_text: &str) -> Result<(), St
         write_patched_file(&target, patched.as_bytes(), permissions)?;
     }
     Ok(())
+}
+
+/// Whether the package has what `section` changes already, so that the reverse of it fits.
+fn is_in_place(pkg_dir: &Path, section: &PatchSection) -> bool {
+    let rel = section.rel_path.as_deref();
+    let Some(rel) = rel.filter(|rel| check_patch_path(pkg_dir, rel).is_ok()) else {
+        return false;
+    };
+    let target = pkg_dir.join(rel);
+    if let Some(from) = &section.ops.rename_from
+        && pkg_dir.join(from).exists()
+    {
+        return false;
+    }
+    if section.ops.is_deletion || section.ops.is_creation || section.body.is_empty() {
+        return target.exists() != section.ops.is_deletion;
+    }
+    let (Ok(content), Ok(mut hunks)) =
+        (std::fs::read_to_string(&target), parse_hunks(&section.body))
+    else {
+        return false;
+    };
+    let lines: Vec<String> = content.split('\n').map(str::to_string).collect();
+    hunks.iter_mut().all(|hunk| {
+        hunk.reverse();
+        place_hunk(hunk, &lines).is_some()
+    })
 }
 
 /// Break any reflink/hardlink to the global store before writing the
@@ -503,7 +602,25 @@ struct Hunk {
     original_start: usize,
     /// Original-file span length (the `len` in `-start,len`).
     original_length: usize,
+    /// The same of the patched file: `+start,len`.
+    patched_start: usize,
+    patched_length: usize,
     parts: Vec<HunkPart>,
+}
+
+impl Hunk {
+    /// Make it the hunk that takes the change back.
+    fn reverse(&mut self) {
+        std::mem::swap(&mut self.original_start, &mut self.patched_start);
+        std::mem::swap(&mut self.original_length, &mut self.patched_length);
+        for part in &mut self.parts {
+            part.kind = match part.kind {
+                PartType::Context => PartType::Context,
+                PartType::Deletion => PartType::Insertion,
+                PartType::Insertion => PartType::Deletion,
+            };
+        }
+    }
 }
 
 /// Parse the single-file unified-diff body produced by
@@ -602,30 +719,23 @@ fn push_line(hunks: &mut [Hunk], kind: PartType, text: &str) -> Result<(), Strin
 /// 1 when omitted), matching pnpm's `parseHunkHeaderLine` — including its
 /// `Math.max(start, 1)` clamp.
 fn parse_hunk_header(line: &str) -> Result<Hunk, String> {
-    let body = line
-        .trim()
-        .strip_prefix("@@ -")
-        .ok_or_else(|| format!("bad hunk header: {line:?}"))?;
+    let bad = || format!("bad hunk header: {line:?}");
+    let body = line.trim().strip_prefix("@@ -").ok_or_else(bad)?;
     // `body` is now `origStart[,origLen] +newStart[,newLen] @@ ...`.
-    let (orig, _rest) = body
-        .split_once(" +")
-        .ok_or_else(|| format!("bad hunk header: {line:?}"))?;
-    let (start_s, len_s) = match orig.split_once(',') {
-        Some((s, l)) => (s, Some(l)),
-        None => (orig, None),
+    let (original, rest) = body.split_once(" +").ok_or_else(bad)?;
+    let patched = rest.split(' ').next().unwrap_or(rest);
+    let span = |range: &str| -> Result<(usize, usize), String> {
+        let (start, length) = range.split_once(',').unwrap_or((range, "1"));
+        let start: usize = start.parse().map_err(|_| bad())?;
+        Ok((start.max(1), length.parse().map_err(|_| bad())?))
     };
-    let start: usize = start_s
-        .parse()
-        .map_err(|_| format!("bad hunk header start: {line:?}"))?;
-    let length: usize = match len_s {
-        Some(l) => l
-            .parse()
-            .map_err(|_| format!("bad hunk header length: {line:?}"))?,
-        None => 1,
-    };
+    let (original_start, original_length) = span(original)?;
+    let (patched_start, patched_length) = span(patched)?;
     Ok(Hunk {
-        original_start: start.max(1),
-        original_length: length,
+        original_start,
+        original_length,
+        patched_start,
+        patched_length,
         parts: Vec::new(),
     })
 }
@@ -714,43 +824,37 @@ fn evaluate_hunk(
     Some(result)
 }
 
+/// Fuzz `hunk` over offsets `0, -1, +1, -2, +2, …` capped at `|20|`. `None`
+/// beyond — finding 4: nub must NOT over-apply where pnpm refuses.
+fn place_hunk(hunk: &Hunk, file_lines: &[String]) -> Option<Vec<Modification>> {
+    let offsets = std::iter::once(0).chain((1..=20).flat_map(|offset| [-offset, offset]));
+    offsets
+        .into_iter()
+        .find_map(|offset| evaluate_hunk(hunk, file_lines, offset))
+}
+
 /// Apply all hunks to `base_image`, porting pnpm's `applyPatch`:
-/// split the file into a newline-agnostic line array, fuzz each hunk
-/// over offsets `0, -1, +1, -2, +2, …` capped at `|20|` (refusing
-/// beyond — finding 4: nub must NOT over-apply where pnpm refuses),
+/// split the file into a newline-agnostic line array, place each hunk,
 /// then splice/pop/push the recorded modifications and rejoin on `\n`.
 fn apply_hunks(base_image: &str, hunks: &[Hunk]) -> Result<String, String> {
     let mut file_lines: Vec<String> = base_image.split('\n').map(str::to_string).collect();
 
     let mut all_mods: Vec<Vec<Modification>> = Vec::with_capacity(hunks.len());
     for (i, hunk) in hunks.iter().enumerate() {
-        let mut fuzzing_offset: isize = 0;
-        let mods = loop {
-            if let Some(m) = evaluate_hunk(hunk, &file_lines, fuzzing_offset) {
-                break m;
-            }
-            // pnpm: `fuzzingOffset < 0 ? *-1 : *-1 - 1`
-            //   → 0, -1, +1, -2, +2, -3, +3, …
-            fuzzing_offset = if fuzzing_offset < 0 {
-                -fuzzing_offset
-            } else {
-                -fuzzing_offset - 1
-            };
-            if fuzzing_offset.abs() > 20 {
-                // Refusing is deliberate — see this function's doc comment. The
-                // message says WHERE, because the actionable fact is that the
-                // patch was cut against a different release of the package: bun
-                // applies some of these where pnpm (and so nub) will not, so a
-                // patch that works under bun can arrive here already stale.
-                return Err(format!(
-                    "could not apply hunk {} at line {} (searched 20 lines either way for its context \
-                     and found none).\n\x20\x20The file does not match what the patch was cut \
-                     against — regenerate it against this version.",
-                    i + 1,
-                    hunk.original_start
-                ));
-            }
-        };
+        // Refusing is deliberate — see `place_hunk`. The message says WHERE,
+        // because the actionable fact is that the patch was cut against a
+        // different release of the package: bun applies some of these where
+        // pnpm (and so nub) will not, so a patch that works under bun can
+        // arrive here already stale.
+        let mods = place_hunk(hunk, &file_lines).ok_or_else(|| {
+            format!(
+                "could not apply hunk {} at line {} (searched 20 lines either way for its context \
+                 and found none).\n\x20\x20The file does not match what the patch was cut \
+                 against — regenerate it against this version.",
+                i + 1,
+                hunk.original_start
+            )
+        })?;
         all_mods.push(mods);
     }
 
@@ -1480,6 +1584,126 @@ mod tests {
         (dir, pkg)
     }
 
+    // pnpm takes a patch that doesn't fit for applied if the reverse of it fits, and leaves
+    // what it had changed until then if not.
+    #[test]
+    fn a_patch_that_does_not_fit_is_told_from_one_that_is_in_the_package() {
+        let changes = |file: &str, from: &str, to: &str| {
+            format!("--- a/{file}\n+++ b/{file}\n@@ -1,3 +1,3 @@\n x\n-{from}\n+{to}\n y\n")
+        };
+        let adds_c = "diff --git a/c b/c\nnew file mode 100644\n--- /dev/null\n+++ b/c\n\
+                      @@ -0,0 +1 @@\n+new\n";
+        let deletes = |file: &str| {
+            format!(
+                "diff --git a/{file} b/{file}\ndeleted file mode 100644\n--- a/{file}\n+++ /dev/null\n"
+            )
+        };
+        let (a, b) = (changes("a", "one", "two"), changes("b", "red", "blue"));
+        let misfit = "Misfit";
+        for (name, patch, files, expected) in [
+            ("fits", format!("{a}{b}"), ["one", "red"], "two blue -"),
+            ("is there", format!("{a}{b}"), ["two", "blue"], "two blue -"),
+            (
+                "is there in part",
+                format!("{a}{b}"),
+                ["one", "blue"],
+                "two blue -",
+            ),
+            (
+                "is there in part, the first",
+                format!("{a}{b}"),
+                ["two", "red"],
+                misfit,
+            ),
+            ("doesn't fit", a.clone(), ["three", "red"], misfit),
+            (
+                "doesn't fit the second",
+                format!("{a}{b}"),
+                ["one", "green"],
+                misfit,
+            ),
+            (
+                "edits a file that is gone",
+                changes("c", "one", "two"),
+                ["one", "red"],
+                misfit,
+            ),
+            (
+                "is there, with a new file",
+                format!("{adds_c}{a}"),
+                ["two", "red"],
+                "two red new",
+            ),
+            (
+                "is there, without its new file",
+                format!("{a}{adds_c}"),
+                ["two", "red"],
+                misfit,
+            ),
+            (
+                "is there, and deletes one that is gone",
+                format!("{a}{}", deletes("c")),
+                ["two", "red"],
+                "two red -",
+            ),
+            (
+                "is there, but not what it deletes",
+                format!("{a}{}", deletes("b")),
+                ["two", "red"],
+                misfit,
+            ),
+            (
+                "sets the mode of a file that is gone",
+                "diff --git a/c b/c\nold mode 100644\nnew mode 100755\n".to_string(),
+                ["one", "red"],
+                misfit,
+            ),
+            (
+                "has nothing",
+                "hello\n".to_string(),
+                ["one", "red"],
+                "Failed",
+            ),
+            (
+                "leaves the package",
+                changes("../a", "one", "two"),
+                ["one", "red"],
+                "Failed",
+            ),
+        ] {
+            let content = files.map(|line| format!("x\n{line}\ny\n"));
+            let (_dir, pkg) = pkg_with(&[("a", &content[0]), ("b", &content[1])]);
+            let line_of = |file: &str| {
+                let content = std::fs::read_to_string(pkg.join(file)).unwrap_or("-".into());
+                content
+                    .replace("x\n", "")
+                    .replace("\ny", "")
+                    .trim()
+                    .to_string()
+            };
+            let outcome = match apply_multi_file_patch(&pkg, &patch) {
+                Ok(()) => ["a", "b", "c"].map(line_of).join(" "),
+                Err(PatchError::Misfit(_)) => "Misfit".to_string(),
+                Err(PatchError::Failed(_)) => "Failed".to_string(),
+            };
+            assert_eq!(outcome, expected, "{name}");
+            if name == "doesn't fit the second" {
+                assert_eq!(line_of("a"), "two", "what fit stays");
+            }
+            let lenient = Patch {
+                text: patch,
+                file: "a.patch".to_string(),
+                is_lenient: true,
+            };
+            let is_refused = lenient.apply(&pkg, "lib@1.0.0").is_err();
+            assert_eq!(is_refused, expected == "Failed", "{name}, lenient");
+        }
+
+        let (_dir, pkg) = pkg_with(&[("c", "old\n")]);
+        apply_multi_file_patch(&pkg, adds_c).unwrap();
+        assert_eq!(std::fs::read_to_string(pkg.join("c")).unwrap(), "new\n");
+    }
+
     // git's rename-with-edit form (#845): the hunk was cut against the
     // source's content, so the move has to happen first.
     #[test]
@@ -1538,7 +1762,9 @@ mod tests {
                  rename from {from}\n\
                  rename to {to}\n"
             );
-            let err = apply_multi_file_patch(&pkg, &patch).unwrap_err();
+            let err = apply_multi_file_patch(&pkg, &patch)
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("escapes package"), "{from} -> {to}: {err}");
         }
         assert!(dir.path().join("outside.js").exists());
@@ -1549,7 +1775,7 @@ mod tests {
                      similarity index 100%\n\
                      rename from a.js\n\
                      rename to b.js\n";
-        let err = apply_multi_file_patch(&pkg, patch).unwrap_err();
+        let err = apply_multi_file_patch(&pkg, patch).unwrap_err().to_string();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(std::fs::read_to_string(pkg.join("b.js")).unwrap(), "b\n");
     }
@@ -1628,7 +1854,7 @@ mod tests {
                 &format!("diff --git a/{from} b/{to}\nrename from {from}\nrename to {to}\n"),
             )
         };
-        let err = rename("LICENSE", "COPYING").unwrap_err();
+        let err = rename("LICENSE", "COPYING").unwrap_err().to_string();
         assert!(err.contains("already exists"), "{err}");
         assert!(pkg.join("LICENSE").exists() && pkg.join("COPYING").exists());
 
@@ -1648,7 +1874,7 @@ mod tests {
         let folded_onto_hard_link = rename("LICENSE", "Copying");
         if case_insensitive {
             for result in [folded_onto_other, folded_onto_hard_link] {
-                let err = result.unwrap_err();
+                let err = result.unwrap_err().to_string();
                 assert!(err.contains("already exists"), "{err}");
             }
             assert_eq!(entries(), ["COPYING", "LICENSE", "README.md", "a.js"]);

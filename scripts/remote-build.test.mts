@@ -104,7 +104,7 @@ void test("parseArgs reads the adhoc job and its script path", () => {
 for (const job of ["clippy", "test", "adhoc"]) {
   void test(`jobScript(${job}) guards the prerequisites a fresh clone lacks`, () => {
     const s = jobScript(job, "fast");
-    assert.match(s, /command -v node/, "must fail loudly without node (else the primer silently empties)");
+    assert.match(s, /command -v node/, "must fail loudly without node (else the similar-name check is silently off)");
     assert.match(s, /runtime\/addons\/nub-native\.node/, "must stage the addon placeholder (nub-core/build.rs panics without it)");
     assert.match(s, /npm install/, "must install node_modules");
   });
@@ -164,6 +164,8 @@ void test("jobScript(test) runs every `cargo test` of CI's test job", () => {
   const elsewhere = new Map([
     ["cargo test --locked", "macOS and Windows only; the clippy job runs it on Linux, as CI's does"],
     ["cargo test --locked -p libsui --lib", "macOS and Windows only"],
+    ["cargo test --no-fail-fast --workspace --test", "Windows only: the slowest program of `cargo test --no-fail-fast`"],
+    ["cargo test --no-fail-fast --workspace --lib --bins $others", "Windows only: the rest of `cargo test --no-fail-fast`"],
   ]);
   const cargoTests = (script: string) =>
     script
@@ -587,31 +589,24 @@ void test("a synced file is dated old only when the image compiled the same cont
   copyFileSync(join(home, "sync/vm-manifest.txt"), join(home, "bake.txt"));
   const freshVm = () => copyFileSync(join(home, "bake.txt"), join(home, "baked/manifest.txt"));
   freshVm();
-  put(`baked/generated/${resolver}/data/primer.json`, "generated");
+  put(`baked/generated/${resolver}/data/names.json`, "generated");
   put("src/edited.toml", "an edit older than the bake");
   put("src/added.rs", "an untracked file");
   rmSync(join(home, "src/dir/gone.rs"));
   verify();
   assert.deepEqual(
-    Object.fromEntries(["same.rs", "edited.toml", "added.rs", "dir/kept.rs", "dir", `${resolver}/data/primer.json`].map((f) => [f, dated(f)])),
-    { "same.rs": "source", "edited.toml": "now", "added.rs": "now", "dir/kept.rs": "source", dir: "now", [`${resolver}/data/primer.json`]: "source" },
+    Object.fromEntries(["same.rs", "edited.toml", "added.rs", "dir/kept.rs", "dir", `${resolver}/data/names.json`].map((f) => [f, dated(f)])),
+    { "same.rs": "source", "edited.toml": "now", "added.rs": "now", "dir/kept.rs": "source", dir: "now", [`${resolver}/data/names.json`]: "source" },
   );
   put("src/edited.toml", "edited.toml");
   verify();
   assert.equal(dated("edited.toml"), "now", "a second sync that restores a file must compile it: the output is the edited one's");
 
-  // Its build script stamps the data's own time into the crate, so whatever runs that script again
-  // must find the real time; and a changed generator must generate.
-  rmSync(join(home, "src", resolver, "data"), { recursive: true });
-  put("src/Cargo.lock", "a dependency moved");
-  freshVm();
-  verify();
-  assert.equal(dated(`${resolver}/data/primer.json`), "2026-01-01T00:00:00.000Z");
   rmSync(join(home, "src", resolver, "data"), { recursive: true });
   put(`src/${resolver}/build.rs`, "a new generator");
   freshVm();
   verify();
-  assert.ok(!existsSync(join(home, "src", resolver, "data")), "data the changed generator didn't write");
+  assert.ok(!existsSync(join(home, "src", resolver, "data")), "data the changed generator didn't make");
 });
 
 void test("a sync with no base GitHub has sends the whole tree", (t) => {

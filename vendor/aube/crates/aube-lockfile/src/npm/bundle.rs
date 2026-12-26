@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The flags npm derives from the tree rather than from the package.
-const TREE_FLAGS: [&str; 6] = [
+pub(super) const TREE_FLAGS: [&str; 6] = [
     "dev",
     "devOptional",
     "extraneous",

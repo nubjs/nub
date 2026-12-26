@@ -3,8 +3,9 @@
 //! Matches `pnpm ci` / `npm ci`:
 //!   1. A lockfile must be present and in sync with `package.json` — drift is
 //!      a hard error. Internally this reuses `install::FrozenMode::Frozen`.
-//!   2. `node_modules/` is deleted first, guaranteeing a clean install
-//!      independent of whatever state was left by a previous run.
+//!   2. `node_modules/` is replaced, guaranteeing a clean install
+//!      independent of whatever state was left by a previous run. It goes
+//!      once nothing but the link is left to do ([`install`]'s `OldTree`).
 //!   3. Root lifecycle scripts (`preinstall`, `install`, `postinstall`,
 //!      `prepare`) run unless `--ignore-scripts` is set. Dependency
 //!      scripts run only if the project's `allowBuilds` allowlist
@@ -54,17 +55,6 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
     let cwd = crate::dirs::workspace_or_project_root()?;
     let lock = super::take_project_lock(&cwd)?;
 
-    let nm = super::project_modules_dir(&cwd);
-    // `symlink_metadata` instead of `exists` so we notice (and delete) a
-    // symlink without following it. `remove_existing` then handles symlinks
-    // via `remove_file` rather than `remove_dir_all` — otherwise rmtree on a
-    // symlink-to-dir would recursively wipe the symlink's *target* (which
-    // could be anywhere on disk) and then fail to remove the symlink itself.
-    if nm.symlink_metadata().is_ok() {
-        eprintln!("Removing existing node_modules...");
-        super::remove_existing(&nm)?;
-    }
-
     // Strict frozen install. Any drift is an error, no lockfile is an error.
     let opts = install::InstallOptions {
         // A real project root that persists, unlike the `dlx` and `deploy`
@@ -82,6 +72,9 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         // `ci` is an install in its own right, not a stage chained after
         // one — it runs the hook itself.
         picks: Default::default(),
+        picks_anew: false,
+        stays_in_project: false,
+        clean: true,
         pre_resolution_hook_already_ran: false,
         root_preinstall_already_ran: false,
         dry_run: false,
@@ -106,6 +99,7 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         project_stages: install::ProjectStages::Install,
         run_dev_preinstall: true,
         script_command: "install",
+        peer_check: crate::commands::install::PeerCheck::Every,
         // `aube ci` is the canonical "lockfile is law" path —
         // strict frozen, no drift allowed. Don't force the live
         // API; install::run's fresh-resolution detection and the
