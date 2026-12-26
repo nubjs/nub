@@ -800,6 +800,7 @@ pub(crate) async fn resolve_git_source(
         Some(cached.tag.unwrap_or(cached.commit))
     });
     let bun_integrity = locked_commit.and_then(|commit| commit.bun_integrity.as_deref());
+    let in_bun_lock = locked_commit.is_some_and(|commit| commit.in_bun_lock);
     if let (None, Some(commit), Some(integrity)) = (&expanded, locked_commit, bun_integrity) {
         let locked = aube_lockfile::GitSource {
             resolved: commit.id.clone(),
@@ -853,7 +854,7 @@ pub(crate) async fn resolve_git_source(
     if codeload_url.is_some()
         && let Some(cached) =
             aube_store::cached_checkout(&url, &resolved_sha, git.integrity.as_deref())
-        && (cached.integrity.is_some() || cached.archived && bun_integrity.is_some())
+        && (cached.integrity.is_some() || cached.archived && in_bun_lock)
     {
         let integrity = cached.integrity;
         let pkg_root = match &subpath {

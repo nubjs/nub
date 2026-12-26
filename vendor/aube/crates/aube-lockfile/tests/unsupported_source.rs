@@ -99,6 +99,28 @@ fn berry_jsr_dep_is_a_fatal() {
 }
 
 #[test]
+fn berry_patched_dep_of_an_unknown_source_is_a_fatal() {
+    // Not the registry's package of that name.
+    aube_util::set_embedder(&STRICT);
+    for (source, patch, unsupported) in [
+        ("acme%3A1.0.0", "~/fix.patch", "acme"),
+        ("acme%3A1.0.0", "optional!builtin<compat/foo>", "acme"),
+        // A folder of the project itself, which the patch would change.
+        ("link%3A./foo", "~/fix.patch", "patch:link"),
+        ("portal%3A./foo", "~/fix.patch", "patch:portal"),
+        ("workspace%3Afoo", "~/fix.patch", "patch:workspace"),
+    ] {
+        let range = format!("patch:foo@{source}#{patch}");
+        let lock = format!(
+            "{BERRY_HEADER}\"foo@{range}::version=1.0.0&hash=1a2b3c\":\n  version: 1.0.0\n  resolution: \"foo@{range}::version=1.0.0&hash=1a2b3c\"\n  languageName: node\n  linkType: hard\n"
+        );
+        let manifest = format!(r#"{{"name":"t","dependencies":{{"foo":"{range}"}}}}"#);
+        let r = parse(&[("package.json", &manifest), ("yarn.lock", &lock)]);
+        assert_unsupported(r, unsupported);
+    }
+}
+
+#[test]
 fn berry_git_dep_still_resolves() {
     // Berry HANDLES git sources (LocalSource::Git), so a git dep is NOT
     // unsupported — only protocols berry can't represent (jsr, unknown) are.

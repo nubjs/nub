@@ -1957,6 +1957,17 @@ fn pnpm_leaves_out_unlisted_projects(version: &str) -> bool {
     }
 }
 
+/// Whether the workspace root at `dir` counts among its members, since `workspaces` lists
+/// it as `.`. npm, Yarn 1 and pnpm link such a root like the others, Bun never does.
+fn root_is_member(surface: &ConfigSurface, dir: Option<&Path>) -> bool {
+    if matches!(surface, ConfigSurface::NonPnpmCompat { role: "bun", .. }) {
+        return false;
+    }
+    let manifest = dir.and_then(|dir| cached_aube_manifest(&dir.join("package.json")));
+    let workspaces = manifest.as_ref().and_then(|it| it.workspaces.as_ref());
+    workspaces.is_some_and(|it| it.patterns().iter().any(|pattern| pattern == "."))
+}
+
 /// Whether an exact Bun pin is older than 1.4.
 fn predates_bun_1_4(version: &str) -> bool {
     node_semver::Version::parse(version).is_ok_and(|bun| (bun.major, bun.minor) < (1, 4))
@@ -2985,6 +2996,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     let plain_ranges = match read_branded_pnpm_config {
         true if reaches_9 => PlainRanges::Registry,
         true => PlainRanges::Projects,
+        false if root_is_member(&surface, root.as_deref()) => PlainRanges::Projects,
         false => PlainRanges::Members,
     };
     let member_pick = match declared_pnpm_major() {

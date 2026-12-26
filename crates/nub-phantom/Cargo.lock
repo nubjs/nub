@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "nub-phantom-scan"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "nub-package-json",
  "nub-phantom-core",
