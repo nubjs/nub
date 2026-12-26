@@ -291,6 +291,10 @@ pub async fn record_pnpm_env_lockfile(
     target: Option<&str>,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<Option<String>> {
+    // A project that turned its lockfile off gets none for this either.
+    if aube_lockfile::kept_lockfile_dir(lockfile_dir).is_some() {
+        return Ok(None);
+    }
     let lockfile_path = lockfile_dir.join(LOCKFILE);
     // With a target and no lockfile, write what pnpm's own first command
     // writes there: the env document alone.

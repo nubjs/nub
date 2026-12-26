@@ -379,6 +379,11 @@ pub struct EngineContext {
     /// What becomes of a workspace member without a name.
     pub nameless_members: NamelessMembers,
 
+    /// The folder that keeps the lockfile of a project that turned its own off, and
+    /// `None` for a project that has it on. `None` as a whole (default): without a
+    /// lockfile an install records no versions, and the next one picks them again.
+    pub kept_lockfile_dir: Option<fn(&Path) -> Option<PathBuf>>,
+
     /// Whether an install checks the versions its lockfile holds against a
     /// `minimumReleaseAge` that the project or the user set, as pnpm 11 and 12
     /// do. Elsewhere the limit applies as a version is picked, and a lockfile
@@ -997,6 +1002,7 @@ impl Default for EngineContext {
             plain_ranges: PlainRanges::Members,
             member_pick: MemberPick::Member,
             nameless_members: NamelessMembers::Kept,
+            kept_lockfile_dir: None,
             checks_locked_versions: false,
             ci_freezes_preferred_lockfile: false,
             vendor_variables_mean_ci: false,

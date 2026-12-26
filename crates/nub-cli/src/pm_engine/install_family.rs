@@ -686,6 +686,9 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
     }
+    if verb.lockfile_only {
+        super::note_project_lockfile_is_named();
+    }
     let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &globals.output,
@@ -763,6 +766,9 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
     // Same ordering requirement as `run_install` / `run_add`.
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
+    }
+    if verb.lockfile_only {
+        super::note_project_lockfile_is_named();
     }
     let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
@@ -1648,6 +1654,9 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     {
         super::note_explicit_pnpmfile_choice();
     }
+    if flags.lockfile_only || flags.frozen_lockfile {
+        super::note_project_lockfile_is_named();
+    }
     let session = super::engine_session(flags.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &flags.output,
@@ -1909,6 +1918,7 @@ fn offline_mirror_preflight(
 /// `strict_no_lockfile` (drift or no lockfile ⇒ hard error), root lifecycle
 /// hooks on unless `--ignore-scripts`.
 pub fn run_ci(flags: CiFlags) -> Result<i32> {
+    super::note_project_lockfile_is_named();
     // `engine_session_ci` forces a project-local virtual store (GVS off) so
     // ci's frozen node_modules is COPY-relocatable across multi-stage Docker
     // (#241); isolation/phantom-dep protection is preserved.
@@ -2142,7 +2152,9 @@ const PNPM_SUPPORTED_LOCKFILE_MAJOR: u64 = 9;
 /// diagnose with its own richer errors, not this narrow guard's.
 fn pnpm_lockfile_version_preflight(session: &EngineSession) -> Option<anyhow::Error> {
     let detected = session.detected.as_ref()?;
-    if detected.kind != LockfileKind::Pnpm || detected.fresh {
+    // With the lockfile off, an install doesn't read the project's.
+    let reads_it = aube_lockfile::kept_lockfile_dir(&detected.dir).is_none();
+    if detected.kind != LockfileKind::Pnpm || detected.fresh || !reads_it {
         return None;
     }
     let path = detected

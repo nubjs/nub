@@ -1,4 +1,6 @@
-use crate::{LocalSource, LockedPackage, LockfileGraph, bun, npm, pnpm, yarn};
+use crate::{
+    LocalSource, LockedPackage, LockfileGraph, bun, kept_lockfile_dir, npm, on_disk, pnpm, yarn,
+};
 use aube_util::pkg::PlainRanges;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -328,12 +330,18 @@ pub(crate) fn atomic_write_lockfile(
     body: &[u8],
     format: LockfileKind,
 ) -> Result<(), Error> {
-    let written = if format.written_in_place_when_rename_refused() {
-        aube_util::fs_atomic::atomic_write(path, body)
-    } else {
-        aube_util::fs_atomic::atomic_write_or_fail(path, body)
+    let file = on_disk(path);
+    let write = || {
+        if let Some(kept) = file.parent().filter(|_| *file != *path) {
+            std::fs::create_dir_all(kept)?;
+        }
+        if format.written_in_place_when_rename_refused() {
+            aube_util::fs_atomic::atomic_write(&file, body)
+        } else {
+            aube_util::fs_atomic::atomic_write_or_fail(&file, body)
+        }
     };
-    written.map_err(|e| Error::Io(path.to_path_buf(), e))
+    write().map_err(|e| Error::Io(file.to_path_buf(), e))
 }
 
 /// Write a lockfile to the given project directory using aube's default
@@ -432,12 +440,7 @@ fn write_lockfile_with(
                 graph.packages.len()
             )
         });
-    let filename = match kind {
-        LockfileKind::Aube => aube_lock_filename(project_dir),
-        LockfileKind::Pnpm => pnpm_lock_filename(project_dir),
-        other => other.filename().to_string(),
-    };
-    let path = project_dir.join(&filename);
+    let path = project_dir.join(lockfile_name(project_dir, kind));
     let plain = match kind {
         // Its writer goes by the pnpm that the project has.
         LockfileKind::Aube | LockfileKind::Pnpm => None,
@@ -455,7 +458,7 @@ fn write_lockfile_with(
             .lockfile_legacy_basenames
             .iter()
             .map(|name| project_dir.join(name))
-            .filter(|p| *p != path && p.is_file())
+            .filter(|p| *p != path && on_disk(p).is_file())
             .collect()
     } else {
         Vec::new()
@@ -463,7 +466,7 @@ fn write_lockfile_with(
 
     // The file this write replaces: the CURRENT name when present, else nub's
     // pre-rename LEGACY one.
-    let replaced = if path.exists() {
+    let replaced = if on_disk(&path).exists() {
         Some(&path)
     } else {
         legacy_present.first()
@@ -537,7 +540,7 @@ fn write_lockfile_with(
         // nothing).
         if replaced == Some(&path) {
             for lp in &legacy_present {
-                let _ = std::fs::remove_file(lp);
+                let _ = std::fs::remove_file(on_disk(lp));
             }
         }
         return Ok(path);
@@ -549,8 +552,9 @@ fn write_lockfile_with(
     // on exactly ONE lockfile. Reached only on a genuine change (the no-churn
     // guard returned above otherwise), so this never fires on a no-op op.
     for lp in &legacy_present {
-        let _ = std::fs::remove_file(lp);
+        let _ = std::fs::remove_file(on_disk(lp));
     }
+    crate::kept::keep_only(&path);
     Ok(path)
 }
 
@@ -912,8 +916,9 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
 /// `aube-lock.yaml` alongside it.
 pub fn detect_existing_lockfile_kind(project_dir: &Path) -> Option<LockfileKind> {
     for (path, kind) in lockfile_candidates(project_dir, /*include_aube=*/ true) {
-        if path.exists() {
-            return Some(refine_yarn_kind(&path, kind));
+        let file = on_disk(&path);
+        if file.exists() {
+            return Some(refine_yarn_kind(&file, kind));
         }
     }
     None
@@ -993,6 +998,15 @@ pub fn pnpm_lock_filename(project_dir: &Path) -> String {
     }
 }
 
+/// The name a `kind` lockfile of the project at `project_dir` is written under.
+pub fn lockfile_name(project_dir: &Path, kind: LockfileKind) -> String {
+    match kind {
+        LockfileKind::Aube => aube_lock_filename(project_dir),
+        LockfileKind::Pnpm => pnpm_lock_filename(project_dir),
+        other => other.filename().to_string(),
+    }
+}
+
 fn git_branch_lockfile_enabled(project_dir: &Path) -> bool {
     // Goes through the build-time-generated typed accessor in
     // `aube_settings::resolved` so the alias list is driven off
@@ -1061,7 +1075,15 @@ pub fn parse_lockfile_with_kind_and_options(
     reject_bun_binary(project_dir)?;
     let (path, kind) =
         lockfile_to_read(project_dir).ok_or_else(|| Error::NotFound(project_dir.to_path_buf()))?;
-    let mut graph = parse_one(&path, read_lockfile(&path)?, kind, manifest, options)?;
+    let parsed =
+        read_lockfile(&path).and_then(|content| parse_one(&path, content, kind, manifest, options));
+    let mut graph = match parsed {
+        // An install's own record, which nobody edits: one that can't be read is no record.
+        Err(_) if kept_lockfile_dir(project_dir).is_some() => {
+            return Err(Error::NotFound(project_dir.to_path_buf()));
+        }
+        parsed => parsed?,
+    };
     // Not from the lockfile: bun's frozen install accepts one with other peers than
     // the projects have now, and goes by theirs.
     if kind == LockfileKind::Bun {
@@ -1111,9 +1133,9 @@ pub fn parse_lockfile_for_projects(
 pub fn lockfile_to_read(project_dir: &Path) -> Option<(PathBuf, LockfileKind)> {
     read_candidates(project_dir, /*include_aube=*/ true)
         .into_iter()
-        .find(|(path, _)| path.exists())
+        .find(|(path, _)| on_disk(path).exists())
         .map(|(path, kind)| {
-            let kind = refine_yarn_kind(&path, kind);
+            let kind = refine_yarn_kind(&on_disk(&path), kind);
             (path, kind)
         })
 }
@@ -1178,7 +1200,7 @@ fn read_candidates(project_dir: &Path, include_aube: bool) -> Vec<(PathBuf, Lock
 fn reject_bun_binary(project_dir: &Path) -> Result<(), Error> {
     let lockb = project_dir.join("bun.lockb");
     let text = project_dir.join("bun.lock");
-    if lockb.exists() && !text.exists() {
+    if on_disk(&lockb).exists() && !on_disk(&text).exists() {
         return Err(Error::parse(
             &lockb,
             "bun.lockb (binary format) is not supported — run `bun install --save-text-lockfile` to generate a bun.lock text file first, or upgrade to bun 1.2+ where text is the default",
@@ -2517,7 +2539,8 @@ pub enum Error {
 
 /// Read a lockfile from disk, mapping I/O errors to `Error::Io`.
 pub fn read_lockfile(path: &std::path::Path) -> Result<String, Error> {
-    std::fs::read_to_string(path).map_err(|e| Error::Io(path.to_path_buf(), e))
+    let file = on_disk(path);
+    std::fs::read_to_string(&file).map_err(|e| Error::Io(file.to_path_buf(), e))
 }
 
 /// Parse a JSON lockfile document, attaching a miette source span on

@@ -972,9 +972,14 @@ pub(crate) fn build_resolver(
 pub(crate) fn resolve_lockfile_kind_for_write(
     cwd: &std::path::Path,
 ) -> miette::Result<Option<aube_lockfile::LockfileKind>> {
-    aube_lockfile::resolve_project_lockfile_kind(cwd)
-        .map(aube_lockfile::ResolvedLockfileKind::kind)
-        .map_err(miette::Report::new)
+    match aube_lockfile::resolve_project_lockfile_kind(cwd) {
+        // With `lockfile=false` none of the project's lockfiles is read or written, so
+        // they may contradict each other.
+        Err(_) if aube_lockfile::kept_lockfile_dir(cwd).is_some() => Ok(None),
+        resolved => resolved
+            .map(aube_lockfile::ResolvedLockfileKind::kind)
+            .map_err(miette::Report::new),
+    }
 }
 
 /// The format `cwd`'s lockfile is in, or a first one is written in.

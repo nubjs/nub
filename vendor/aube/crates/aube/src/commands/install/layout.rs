@@ -7,7 +7,11 @@ pub(super) struct InstallLayoutConfig {
     pub(super) lockfile_importer_key: String,
     pub(super) modules_dir_name: String,
     pub(super) aube_dir: std::path::PathBuf,
+    /// Whether the install goes by a lockfile: the project's own, or the one kept for a
+    /// project that has none.
     pub(super) lockfile_enabled: bool,
+    /// Whether it is the kept one, which stands for no file of the project.
+    pub(super) lockfile_kept: bool,
     pub(super) shared_workspace_lockfile: bool,
     pub(super) lockfile_only_effective: bool,
     pub(super) lockfile_include_tarball_url: bool,
@@ -26,23 +30,25 @@ pub(super) fn resolve_install_layout(
     let modules_dir_name = aube_settings::resolved::modules_dir(settings_ctx);
     let aube_dir = super::super::resolve_virtual_store_dir(settings_ctx, cwd);
 
-    let lockfile_enabled = aube_settings::resolved::lockfile(settings_ctx);
+    let has_lockfile = aube_settings::resolved::lockfile(settings_ctx);
     let shared_workspace_lockfile =
         aube_settings::resolved::shared_workspace_lockfile(settings_ctx);
     let modules_dir_enabled = aube_settings::resolved::enable_modules_dir(settings_ctx);
     let lockfile_only_effective = lockfile_only || !modules_dir_enabled;
 
     validate_lockfile_mode(
-        lockfile_enabled,
+        has_lockfile,
         modules_dir_enabled,
         lockfile_only,
         strict_no_lockfile,
     )?;
 
+    let lockfile_kept = !has_lockfile && aube_lockfile::kept_lockfile_dir(cwd).is_some();
+    let lockfile_enabled = has_lockfile || lockfile_kept;
     let lockfile_include_tarball_url =
         aube_settings::resolved::lockfile_include_tarball_url(settings_ctx);
     tracing::debug!(
-        "lockfile: enabled={lockfile_enabled}, include-tarball-url={lockfile_include_tarball_url}"
+        "lockfile: enabled={lockfile_enabled}, kept={lockfile_kept}, include-tarball-url={lockfile_include_tarball_url}"
     );
 
     Ok(InstallLayoutConfig {
@@ -51,6 +57,7 @@ pub(super) fn resolve_install_layout(
         modules_dir_name,
         aube_dir,
         lockfile_enabled,
+        lockfile_kept,
         shared_workspace_lockfile,
         lockfile_only_effective,
         lockfile_include_tarball_url,
@@ -58,13 +65,16 @@ pub(super) fn resolve_install_layout(
 }
 
 /// Resolve `--lockfile-dir` / `lockfileDir` into the physical lockfile
-/// directory plus the importer key this project owns inside that lockfile.
+/// directory plus the importer key this project owns inside that lockfile. With
+/// `lockfile=false` no project shares one.
 pub(super) fn resolve_lockfile_location(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<(std::path::PathBuf, String)> {
-    let location = match aube_settings::resolved::lockfile_dir(settings_ctx) {
+    let shared_dir = aube_settings::resolved::lockfile_dir(settings_ctx)
+        .filter(|_| aube_settings::resolved::lockfile(settings_ctx));
+    let location = match shared_dir {
         Some(raw) => {
             let raw_path = std::path::Path::new(&raw);
             let resolved = if raw_path.is_absolute() {
@@ -132,24 +142,24 @@ fn guard_lockfile_location(
 /// Collapse persistent `enableModulesDir=false` onto lockfile-only mode and
 /// reject combinations that would otherwise become confusing no-op installs.
 fn validate_lockfile_mode(
-    lockfile_enabled: bool,
+    has_lockfile: bool,
     modules_dir_enabled: bool,
     lockfile_only: bool,
     strict_no_lockfile: bool,
 ) -> miette::Result<()> {
-    if !lockfile_enabled && lockfile_only {
+    if !has_lockfile && lockfile_only {
         return Err(miette!(
             "--lockfile-only is incompatible with lockfile=false; \
              remove one or the other"
         ));
     }
-    if !lockfile_enabled && !modules_dir_enabled {
+    if !has_lockfile && !modules_dir_enabled {
         return Err(miette!(
             "enableModulesDir=false is incompatible with lockfile=false; \
              remove one or the other"
         ));
     }
-    if !lockfile_enabled && strict_no_lockfile {
+    if !has_lockfile && strict_no_lockfile {
         return Err(miette!(
             "--frozen-lockfile is incompatible with lockfile=false; \
              remove one or the other"

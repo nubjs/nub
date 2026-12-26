@@ -1126,7 +1126,11 @@ fn engine_session_inner(
     }
     git_checkout::set_requester(node_from, &scoped);
     aube_settings::set_embedder_defaults(setting_defaults);
-    aube_util::update_engine_context(move |c| c.project_config_settings = scoped);
+    aube_util::update_engine_context(move |c| {
+        c.project_config_settings = scoped;
+        // Not before the settings above, which decide it.
+        c.kept_lockfile_dir = Some(aube::kept_lockfile_dir);
+    });
     // `runtimeOnFail`, new in pnpm 11, is read here and not as a setting: Nub doesn't
     // act on it, but it decides which runtimes pnpm's lockfile holds. Nub itself
     // downloads any Node a project declares, so a `nub.lock` keeps every one.
@@ -3373,7 +3377,8 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     };
     let legacy_peer_deps = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. })
         && (root.as_deref().or(cwd.as_deref()))
-            .is_some_and(aube_registry::config::npm_legacy_peer_deps);
+            .and_then(|dir| aube_registry::config::npm_setting(dir, "legacy-peer-deps"))
+            .is_some_and(|value| !aube_registry::config::npm_reads_as_off(&value));
     aube_util::update_engine_context(|c| {
         c.named_registries = named_registries;
         c.legacy_peer_deps = legacy_peer_deps;
@@ -3476,6 +3481,21 @@ static PNPMFILE_CHOICE_IS_EXPLICIT: std::sync::atomic::AtomicBool =
 
 pub(crate) fn note_explicit_pnpmfile_choice() {
     PNPMFILE_CHOICE_IS_EXPLICIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Set when the command goes by the project's lockfile whatever npm's `package-lock` says:
+/// `nub ci`, `--frozen-lockfile` and `--lockfile-only`, as `npm ci` and
+/// `--package-lock-only` do. A process global for the reason above: the settings are fixed
+/// once the session is open.
+static PROJECT_LOCKFILE_IS_NAMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_project_lockfile_is_named() {
+    PROJECT_LOCKFILE_IS_NAMED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn project_lockfile_is_named() -> bool {
+    PROJECT_LOCKFILE_IS_NAMED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn pnpmfile_choice_is_explicit() -> bool {
@@ -3942,7 +3962,37 @@ fn nub_setting_defaults(
     store_locality: VirtualStoreLocality,
 ) -> Vec<(String, String)> {
     let fresh_format = fresh_lockfile_format(detected.map(|d| d.kind), truly_fresh);
-    setting_defaults_for(Some(root), fresh_format, store_locality)
+    let mut defaults = setting_defaults_for(Some(root), fresh_format, store_locality);
+    let goes_by_it =
+        project_lockfile_is_named() && active_role(detected, root) == config_scope::Role::Npm;
+    if !goes_by_it && package_lock_is_off(detected, root) {
+        defaults.push(("lockfile".to_string(), "false".to_string()));
+    }
+    defaults
+}
+
+/// Whether npm's `package-lock=false` turns off the lockfile of the project at `root`. It
+/// does where the project's own package manager reads that line: npm, and pnpm up to 10,
+/// which takes it for its own `lockfile=false`.
+///
+/// A pnpm of unknown version is one of 10 elsewhere. Not here, where that would stop
+/// reading a `pnpm-lock.yaml` somebody committed: the file says that the project's pnpm
+/// uses one, so the line is a leftover.
+pub(crate) fn package_lock_is_off(detected: Option<&DetectedLockfile>, root: &Path) -> bool {
+    let reads_as_off: fn(&str) -> bool = match active_role(detected, root) {
+        config_scope::Role::Npm => aube_registry::config::npm_reads_as_off,
+        config_scope::Role::Pnpm
+            if declared_pnpm_major_in(root).is_some_and(|major| major <= 10) =>
+        {
+            |value| {
+                let value = value.to_ascii_lowercase();
+                matches!(&*value, "false" | "null" | "undefined" | "0" | "no")
+            }
+        }
+        _ => return false,
+    };
+    aube_registry::config::npm_setting(root, "package-lock")
+        .is_some_and(|value| reads_as_off(&value))
 }
 
 /// The format of the first lockfile a project gets, by the package manager that
