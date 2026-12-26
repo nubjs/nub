@@ -3647,14 +3647,12 @@ Maximum concurrent package materialization/linking tasks.
 - .npmrc keys: `link-concurrency`, `linkConcurrency`
 - Workspace YAML keys: `linkConcurrency`
 
-Caps the dedicated linker worker pool used for filesystem-heavy
-materialization: creating package directories,
-reflinking / hardlinking files, and writing dependency symlinks.
-Defaults are platform-aware because APFS reflink metadata work and
-Linux hardlink work saturate at different points (currently 4 on
-macOS, 16 elsewhere, bounded by available parallelism). Set this when
-you know your filesystem prefers a different amount of link-phase
-parallelism.
+Caps how many packages are linked at once: creating their directories,
+reflinking / hardlinking their files, and writing dependency symlinks.
+The default is 4 on Windows and 16 elsewhere, bounded by available
+parallelism. Outside Windows it only sets the start while packages are
+still being downloaded, and goes up from there. Set this when you know
+your filesystem prefers a different amount of link-phase parallelism.
 
 Examples:
 

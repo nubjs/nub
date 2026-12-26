@@ -1710,7 +1710,7 @@ async fn run_inner(
     if let Err(e) = store.ensure_shards_exist() {
         tracing::debug!("ensure_shards_exist failed (slow path will cover): {e}");
     }
-    // Linux/macOS fast-path gate: take an exclusive `try_lock` on
+    // Fast-path gate: take an exclusive `try_lock` on
     // `<store>/v1/.install.lock`. If we get it, no other aube install is
     // running against this store right now, so the CAS write path can
     // skip the tempfile + persist_noclobber dance and write straight to
@@ -1722,11 +1722,7 @@ async fn run_inner(
     //
     // Linux normally uses atomic O_TMPFILE+linkat, but direct writes save
     // the anonymous-file publication syscall while this lock excludes other
-    // aube writers. Windows keeps the tempfile path; the fast-path branch
-    // in `aube-store` is unix-only (`OpenOptionsExt::mode`), so gating
-    // the lock acquisition on Unix too avoids opening a lock file that
-    // nothing would consult.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // aube writers.
     {
         let lock_dir = store
             .root()
