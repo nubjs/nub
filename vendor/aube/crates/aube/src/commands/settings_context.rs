@@ -57,6 +57,10 @@ pub(crate) async fn scope_embedder_install_overrides<F: std::future::Future>(
     EMBEDDER_INSTALL_OVERRIDES.scope(overrides, future).await
 }
 
+pub(crate) fn embedder_install_overrides() -> install::EmbedderInstallOverrides {
+    (EMBEDDER_INSTALL_OVERRIDES.try_with(Clone::clone)).unwrap_or_default()
+}
+
 pub(crate) fn has_embedder_store_override() -> bool {
     EMBEDDER_INSTALL_OVERRIDES
         .try_with(|overrides| overrides.store_dir.is_some())

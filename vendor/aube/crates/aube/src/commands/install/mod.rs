@@ -34,6 +34,7 @@ mod materialize;
 // the re-entry by module path as well as through `embed`. Standalone aube
 // reaches it the same way; widening visibility changes no behavior.
 pub mod node_gyp_bootstrap;
+mod own_stack;
 mod resolve;
 pub(crate) mod settings;
 mod side_effects_cache;
@@ -427,6 +428,27 @@ mod reentrancy_tests {
         assert!(second.path().join("aube-lock.yaml").is_file());
     }
 
+    #[test]
+    fn an_install_inside_another_one_leaves_its_stack_alone() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("package.json"), "{}\n").unwrap();
+        let options = explicit_options(project.path());
+
+        let outer = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(crate::dep_chain::scope(run(options)))
+            })
+            .unwrap();
+
+        outer.join().unwrap().unwrap();
+        assert!(project.path().join("aube-lock.yaml").is_file());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guarded_installs_can_run_concurrently() {
         let first = tempfile::tempdir().unwrap();
@@ -754,19 +776,23 @@ async fn run_scoped(
     lock: &super::project_lock::ProjectLock,
 ) -> miette::Result<()> {
     let nested = lock.is_nested();
-    let control = opts.control.clone();
-    // Box the large install state machine before stacking task-local scopes.
-    // Keeping it inline overflowed a Tokio worker stack in the parallel-install
-    // regression test once runtime and script-settings scopes were added.
-    let install = Box::pin(run_inner(opts, cwd, nested));
-    control::scope(
-        control,
-        crate::runtime::scope(aube_scripts::scope(
-            lock.token(),
-            crate::dep_chain::scope(install),
-        )),
-    )
-    .await
+    let token = lock.token();
+    let start = move || {
+        let control = opts.control.clone();
+        // Box the large install state machine before stacking task-local scopes.
+        // Keeping it inline overflowed a Tokio worker stack in the parallel-install
+        // regression test once runtime and script-settings scopes were added.
+        let install = Box::pin(run_inner(opts, cwd, nested));
+        control::scope(
+            control,
+            crate::runtime::scope(aube_scripts::scope(token, crate::dep_chain::scope(install))),
+        )
+    };
+    if crate::dep_chain::is_inside_install() {
+        own_stack::run(start).await
+    } else {
+        start().await
+    }
 }
 
 async fn run_inner(

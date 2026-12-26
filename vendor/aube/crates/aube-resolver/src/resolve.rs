@@ -21,6 +21,7 @@ use aube_util::{CandidatePeers, PeerHoisting};
 use aube_workspace::{Member, Members};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::pin::Pin;
 
 impl Resolver {
     /// Whether pnpm leaves a dependency that its package also declares as an optional peer
@@ -80,7 +81,19 @@ impl Resolver {
     /// `members` are the projects of the whole workspace, also where `manifests` are a part of
     /// it, as in an update of one project. A `workspace:` range leads to those, and a bare semver
     /// range that one meets, where [`Self::with_plain_ranges`] links it.
-    pub async fn resolve_workspace(
+    ///
+    /// On the heap: a build without optimizations keeps room for the whole future in the frame
+    /// of whoever awaits it, often several times.
+    pub fn resolve_workspace<'a>(
+        &'a mut self,
+        manifests: &'a [(String, PackageJson)],
+        existing: Option<&'a LockfileGraph>,
+        members: &'a Members,
+    ) -> Pin<Box<dyn Future<Output = Result<LockfileGraph, Error>> + Send + 'a>> {
+        Box::pin(self.resolve_projects(manifests, existing, members))
+    }
+
+    async fn resolve_projects(
         &mut self,
         manifests: &[(String, PackageJson)],
         existing: Option<&LockfileGraph>,

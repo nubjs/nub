@@ -81,6 +81,7 @@ use aube_workspace::{Member, Members};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -4013,7 +4014,22 @@ impl<'a> ResolveDriver<'a> {
     }
 
     /// Wire `task` to the workspace project `member`: a link to it, or a copy of it.
-    async fn link_member(&mut self, mut task: ResolveTask, member: &Sibling) -> Result<(), Error> {
+    ///
+    /// On the heap, as in [`Resolver::resolve_workspace`]: [`Self::process_task`] awaits it in
+    /// eight places.
+    fn link_member<'s>(
+        &'s mut self,
+        task: ResolveTask,
+        member: &'s Sibling,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 's>> {
+        Box::pin(self.link_or_copy_member(task, member))
+    }
+
+    async fn link_or_copy_member(
+        &mut self,
+        mut task: ResolveTask,
+        member: &Sibling,
+    ) -> Result<(), Error> {
         let Sibling {
             name,
             version,
