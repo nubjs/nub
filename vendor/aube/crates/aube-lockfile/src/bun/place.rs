@@ -48,12 +48,14 @@ pub(super) fn place(
     recorded: &Places,
     project_section: impl Fn(&str, &str) -> Option<Section>,
 ) -> Result<Places, Error> {
-    let walk = Walk {
+    let mut walk = Walk {
         path,
         canonical,
         roots,
         project_section: &project_section,
+        needed: BTreeSet::new(),
     };
+    walk.needed = walk.needed();
     let locked = recorded
         .iter()
         .filter(|(_, key)| canonical.contains_key(*key));
@@ -104,6 +106,9 @@ struct Walk<'a> {
     canonical: &'a BTreeMap<String, &'a LockedPackage>,
     roots: &'a [Root],
     project_section: &'a dyn Fn(&str, &str) -> Option<Section>,
+    /// What something other than an optional peer leads to. Such a peer brings nothing with
+    /// it, but the graph may have a package for no other reason, which Bun places in its turn.
+    needed: BTreeSet<String>,
 }
 
 struct Dependency<'a> {
@@ -122,34 +127,16 @@ impl Walk<'_> {
         let mut places = kept.clone();
         let mut reached: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut queue: VecDeque<Vec<String>> = VecDeque::new();
-        let mut placed: BTreeSet<String> = BTreeSet::new();
         for root in self.roots {
             if self.canonical.contains_key(&root.key) {
                 let at = vec![root.name.clone()];
-                placed.insert(root.key.clone());
                 places.insert(at.clone(), root.key.clone());
                 if reached.insert(at.clone()) {
                     queue.push_back(at);
                 }
             }
         }
-        // An optional peer brings nothing with it, but the graph may have a package for
-        // no other reason.
-        let mut spare: VecDeque<(Vec<String>, String, String)> = VecDeque::new();
-        loop {
-            let Some(folder) = queue.pop_front() else {
-                let Some((folder, name, key)) = spare.pop_front() else {
-                    return Ok((places, reached));
-                };
-                if !placed.contains(&key) {
-                    let at = free_place(&places, &folder, &name);
-                    placed.insert(key.clone());
-                    places.insert(at.clone(), key);
-                    reached.insert(at.clone());
-                    queue.push_back(at);
-                }
-                continue;
-            };
+        while let Some(folder) = queue.pop_front() {
             let own_key = places[&folder].clone();
             let Some(pkg) = self.canonical.get(&own_key).copied() else {
                 continue;
@@ -174,8 +161,7 @@ impl Walk<'_> {
                     at
                 } else if let Some(at) = found {
                     at
-                } else if dep.is_optional_peer {
-                    spare.push_back((folder.clone(), dep.name.to_string(), dep.key));
+                } else if dep.is_optional_peer && self.needed.contains(&dep.key) {
                     continue;
                 } else {
                     let at = free_place(&places, &folder, dep.name);
@@ -183,11 +169,27 @@ impl Walk<'_> {
                     at
                 };
                 if reached.insert(at.clone()) {
-                    placed.insert(places[&at].clone());
                     queue.push_back(at);
                 }
             }
         }
+        Ok((places, reached))
+    }
+
+    fn needed(&self) -> BTreeSet<String> {
+        let mut needed = BTreeSet::new();
+        let mut queue: Vec<String> = self.roots.iter().map(|root| root.key.clone()).collect();
+        while let Some(key) = queue.pop() {
+            let Some(pkg) = self.canonical.get(&key) else {
+                continue;
+            };
+            if needed.insert(key.clone()) {
+                let dependencies = self.dependencies(&key, pkg).into_iter();
+                let others = dependencies.filter(|dep| !dep.is_optional_peer);
+                queue.extend(others.map(|dep| dep.key));
+            }
+        }
+        needed
     }
 
     /// The dependencies of `pkg` in Bun's order: section by section, by name.
@@ -455,6 +457,10 @@ mod tests {
         assert_eq!(places("o@1.0.0"), "o@1.0.0 x@1.0.0");
         assert_eq!(
             places("o@1.0.0 c@1.0.0"),
+            "c@1.0.0 c/x@2.0.0 o@1.0.0 x@1.0.0"
+        );
+        assert_eq!(
+            places("c@1.0.0 o@1.0.0"),
             "c@1.0.0 o@1.0.0 o/x@1.0.0 x@2.0.0"
         );
         // It gets no copy of a version that is elsewhere.

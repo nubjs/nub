@@ -644,18 +644,22 @@ pub(crate) fn resolve_package_extensions(
     Ok(extensions)
 }
 
+/// The `packageExtensions` that the project's lockfile records package by package.
+pub(super) fn recorded_extensions() -> miette::Result<Option<aube_resolver::RecordedExtensions>> {
+    let context = aube_util::engine_context();
+    let rules = context.manifest_extensions.as_ref();
+    Ok(rules
+        .map(aube_resolver::RecordedExtensions::parse)
+        .transpose()?)
+}
+
 pub(crate) fn resolve_dependency_policy(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<aube_resolver::DependencyPolicy> {
-    let recorded_extensions = aube_util::engine_context()
-        .manifest_extensions
-        .as_ref()
-        .map(aube_resolver::RecordedExtensions::parse)
-        .transpose()?;
     let mut policy = aube_resolver::DependencyPolicy {
         package_extensions: resolve_package_extensions(manifest, ctx)?,
-        recorded_extensions,
+        recorded_extensions: recorded_extensions()?,
         add_missing_peer_types: resolve_add_missing_peer_types(ctx),
         ..Default::default()
     };

@@ -11066,6 +11066,9 @@ fn switch_pm(
         true => crate::pm_engine::use_nub::WorkspaceMove::plan(&root, name)?,
         false => None,
     };
+    let rules = (from_pnpm && name == "bun")
+        .then(|| crate::pm_engine::use_nub::RulesForBun::find(&root))
+        .transpose()?;
     // Read by the rules of the package manager the project has now.
     let settings = (name == "pnpm").then(|| SettingsBefore::read(&root));
     let settings = settings.transpose()?;
@@ -11103,6 +11106,9 @@ fn switch_pm(
         crate::pm_engine::engine_brand_preflight();
     }
     let patches_moved = alignment.write_patches(&root, name)?;
+    if let Some(rules) = &rules {
+        rules.write(&root)?;
+    }
     if let Some(workspace) = &workspace {
         workspace.write_manifest(&root)?;
         // Yarn 2+ reads no `.npmrc`.
@@ -11111,7 +11117,12 @@ fn switch_pm(
         }
     }
     match name {
-        "bun" => crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?,
+        "bun" => {
+            crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?;
+            if !from_bun {
+                crate::pm_engine::use_nub::leave_out_missing_projects(&root)?;
+            }
+        }
         // `use pnpm` regenerates pnpm-workspace.yaml from the nub-mode package.json
         // homes (workspaces + catalogs, top-level overrides/patchedDependencies/
         // allowScripts) — the reverse of `use nub`'s migration, plus a legacy
@@ -11143,7 +11154,10 @@ fn switch_pm(
     }
     alignment.apply(&root, name)?;
     if let Some(workspace) = workspace {
-        workspace.clear_yaml(&root, name, patches_moved)?;
+        let patches = patches_moved.then_some("patchedDependencies");
+        let rules = rules.iter().flat_map(|rules| rules.in_yaml());
+        let others: Vec<_> = patches.into_iter().chain(rules).collect();
+        workspace.clear_yaml(&root, name, &others)?;
     }
 
     let catalogs_home = match name {

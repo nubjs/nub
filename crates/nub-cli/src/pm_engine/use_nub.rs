@@ -915,6 +915,33 @@ pub(crate) fn add_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Resu
     Ok(())
 }
 
+/// Take each folder without a `package.json` out of the list in `workspaces`. Bun stops over
+/// one that the list names, and the other package managers skip it. An empty folder stays: it
+/// can be a submodule that isn't checked out.
+pub(crate) fn leave_out_missing_projects(root: &Path) -> Result<()> {
+    let is_missing = |entry: &str| {
+        let is_pattern = entry.starts_with('!') || entry.contains(['*', '?', '[', '{']);
+        let folder = root.join(entry);
+        let is_empty = || std::fs::read_dir(&folder).is_ok_and(|mut it| it.next().is_none());
+        !is_pattern && !folder.join("package.json").is_file() && !is_empty()
+    };
+    let mut missing = Vec::new();
+    nub_core::pm::resolve::edit_manifest_at(root, |manifest| {
+        let list = match manifest.get_mut("workspaces") {
+            Some(Value::Object(workspaces)) => workspaces.get_mut("packages"),
+            list => list,
+        };
+        if let Some(Value::Array(list)) = list {
+            let gone = list.extract_if(.., |it| it.as_str().is_some_and(is_missing));
+            missing.extend(gone);
+        }
+    })?;
+    for entry in missing {
+        println!("  package.json: {entry} left out of workspaces (it has no package.json)");
+    }
+    Ok(())
+}
+
 /// Take the catalogs out of `.yarnrc.yml`, whose comments and other settings stay,
 /// now that `home` has them. Only once the lockfile is converted: a switch that
 /// failed until then starts over from a `yarn.lock` that needs them.
@@ -1012,18 +1039,16 @@ impl WorkspaceMove {
         Ok(())
     }
 
-    /// Take it out of `pnpm-workspace.yaml`, once nothing can fail any more, and the patches
-    /// if they moved.
-    pub(crate) fn clear_yaml(
-        mut self,
-        root: &Path,
-        target: &str,
-        patches_moved: bool,
-    ) -> Result<()> {
+    /// Take it out of `pnpm-workspace.yaml`, once nothing can fail any more, and `others`,
+    /// which moved to fields of the same names.
+    pub(crate) fn clear_yaml(mut self, root: &Path, target: &str, others: &[&str]) -> Result<()> {
         let path = root.join("pnpm-workspace.yaml");
-        if patches_moved {
-            self.left.retain(|key| key != "patchedDependencies");
-            println!("  pnpm-workspace.yaml: patchedDependencies moved to package.json");
+        if !others.is_empty() {
+            self.left.retain(|key| !others.contains(&key.as_str()));
+            println!(
+                "  pnpm-workspace.yaml: {} moved to package.json",
+                others.join(", ")
+            );
         }
         if !self.moved.is_empty() {
             println!(
@@ -1050,6 +1075,93 @@ impl WorkspaceMove {
             self.left.join(", ")
         );
         Ok(())
+    }
+}
+
+/// The rules of a pnpm project for the packages it gets, which Bun reads in fields of
+/// `package.json`. Bun's own migration from pnpm copies them there as well.
+pub(crate) struct RulesForBun {
+    /// The rules of each field, and whether `pnpm-workspace.yaml` has them.
+    found: Vec<(&'static str, Map<String, Value>, bool)>,
+    /// Whether the overrides include the `resolutions`, which Bun ignores beside `overrides`.
+    has_resolutions: bool,
+}
+
+impl RulesForBun {
+    /// As pnpm applies them. The engine's brand preflight must already have run.
+    pub(crate) fn find(root: &Path) -> Result<Self> {
+        let path = root.join("package.json");
+        let manifest: Value = nub_core::package_json::load(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let yaml = read_workspace_yaml(root)?.unwrap_or_default();
+        let is_read = aube_util::engine_context().pnpm_reads_manifest;
+        let of = |field: &'static str| {
+            let own = manifest.get("pnpm").and_then(|pnpm| pnpm.get(field));
+            // pnpm 10 leaves those in the workspace's file out then.
+            let own = own.filter(|_| is_read);
+            let rules = own.or_else(|| yaml.get(field))?.as_object()?;
+            (!rules.is_empty()).then(|| (field, rules.clone(), own.is_none()))
+        };
+        let mut found: Vec<_> = (["overrides", "packageExtensions"].into_iter())
+            .filter_map(of)
+            .collect();
+        let resolutions = manifest.get("resolutions").and_then(Value::as_object);
+        let resolutions = resolutions.filter(|_| super::reads_resolutions(root));
+        let overrides = found.iter_mut().find(|it| it.0 == "overrides");
+        let has_resolutions = match resolutions.zip(overrides) {
+            Some((resolutions, (_, overrides, _))) => {
+                fill_in(overrides, resolutions);
+                true
+            }
+            None => false,
+        };
+        Ok(Self {
+            found,
+            has_resolutions,
+        })
+    }
+
+    pub(crate) fn write(&self, root: &Path) -> Result<()> {
+        if self.found.is_empty() {
+            return Ok(());
+        }
+        nub_core::pm::resolve::edit_manifest_at(root, |manifest| {
+            if self.has_resolutions {
+                manifest.shift_remove("resolutions");
+            }
+            for (field, rules, in_yaml) in &self.found {
+                if !in_yaml && let Some(Value::Object(pnpm)) = manifest.get_mut("pnpm") {
+                    pnpm.shift_remove(*field);
+                    if pnpm.is_empty() {
+                        manifest.shift_remove("pnpm");
+                    }
+                }
+                // pnpm didn't read what is there.
+                let declared = manifest.entry(*field).or_insert_with(|| json!({}));
+                match declared.as_object_mut() {
+                    Some(declared) => declared.extend(rules.clone()),
+                    None => *declared = Value::Object(rules.clone()),
+                }
+            }
+        })?;
+        for (field, _, in_yaml) in &self.found {
+            let from = match in_yaml {
+                true => "pnpm-workspace.yaml".to_string(),
+                false => format!("pnpm.{field}"),
+            };
+            let and = match self.has_resolutions && *field == "overrides" {
+                true => " and resolutions",
+                false => "",
+            };
+            println!("  package.json: {field} written from {from}{and}");
+        }
+        Ok(())
+    }
+
+    /// The fields that `pnpm-workspace.yaml` still has.
+    pub(crate) fn in_yaml(&self) -> impl Iterator<Item = &'static str> {
+        let in_yaml = self.found.iter().filter(|it| it.2);
+        in_yaml.map(|(field, _, _)| *field)
     }
 }
 
@@ -2133,7 +2245,7 @@ mod tests {
             std::fs::write(dir.path().join(file), &yaml).unwrap();
             let workspace = WorkspaceMove::plan(dir.path(), target).unwrap().unwrap();
             workspace.write_manifest(dir.path()).unwrap();
-            workspace.clear_yaml(dir.path(), target, false).unwrap();
+            workspace.clear_yaml(dir.path(), target, &[]).unwrap();
             let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
             let package: Value = serde_json::from_str(&read(manifest).unwrap()).unwrap();
             assert_eq!(package["workspaces"], after, "{target}, {yaml}");
@@ -2143,6 +2255,44 @@ mod tests {
                 left.map(str::trim),
                 "{target}, {yaml}"
             );
+        }
+    }
+
+    #[test]
+    fn a_listed_folder_that_is_no_project_is_left_out_for_bun() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("app/package.json", "{}");
+        write("scripts/build.js", "");
+        std::fs::create_dir(dir.path().join("submodule")).unwrap();
+        let listed = json!([
+            ".",
+            "app",
+            "gone",
+            "scripts",
+            "submodule",
+            "libs/*",
+            "!libs/old"
+        ]);
+        let left = json!([".", "app", "submodule", "libs/*", "!libs/old"]);
+        for (before, after) in [
+            (listed.clone(), left.clone()),
+            (
+                json!({ "packages": listed, "nohoist": ["**/ms"] }),
+                json!({ "packages": left, "nohoist": ["**/ms"] }),
+            ),
+            (Value::Null, Value::Null),
+        ] {
+            let package = json!({ "name": "root", "workspaces": before });
+            write("package.json", &package.to_string());
+            leave_out_missing_projects(dir.path()).unwrap();
+            let package = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
+            let package: Value = serde_json::from_str(&package).unwrap();
+            assert_eq!(package["workspaces"], after);
         }
     }
 
