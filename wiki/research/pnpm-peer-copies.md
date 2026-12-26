@@ -299,6 +299,8 @@ A locked version stays as long as every peer takes it. An update goes to the new
 
 npm resolves with what a command asks for, and saves a range for the version that comes out. So `npm install host plugin` installs `host` 1.1 and saves `^1.1.0`. A name takes any version, or any in the range that the project has for it, and a range takes any in it. An exact version stays, and so does what a tag stands for. If the project has `plugin` already, `npm install host` can still take 2.0, and `npm ci` refuses the lockfile that comes out. If only another package brings `plugin`, npm takes 1.1. Nub takes 1.1 in both cases, the newest that `plugin` accepts, even if an older one is locked. Only a `plugin` that a workspace project asks for itself goes along when the root gets 2.0, in Nub too, and `npm ci` takes that lockfile. Nub picks a version and saves its range before it resolves, and [[vendor/aube/crates/aube/src/commands/add/settled.rs#save_settled_ranges]] corrects that range if another version comes out.
 
+The project can have the package in `peerDependencies` too, for its own dependents. npm changes that range with `--save-peer`, or if no other section has the package. Beside a dev dependency it also does if the new range has nothing in common with the old one, but not with `--save-dev`. It decides once the version is known, so in Nub both saves go by that rule.
+
 npm leaves such a peer as it is if only a package brings the one that has it. If a project asks for that one, npm stops and writes nothing, not even what it could put right. npm goes by name, so what has moved before its turn no longer counts: `vitest` 4.1.12 and `@vitest/coverage-v8` 4.1.9 refuse each other, but the plugin comes first and moves `vitest`. With a plugin that comes after its package, npm stops. So Nub leaves every version that a peer refuses in the lockfile then, and still installs. It does the same without a network, since the versions in the lockfile may be the only ones at hand. `nub dedupe` resolves without the lockfile and puts right whatever can be.
 
 ### npm's `legacy-peer-deps`
@@ -395,4 +397,5 @@ Revision history.
 - 2026-12-25 — Added what happens to a copy that only an optional peer leads to.
 - 2026-12-25 — Added which version a peer brings about in npm.
 - 2026-12-25 — Added what a tag in an update stands for.
+- 2026-12-25 — Added when npm changes the project's own peer range.
 - 2026-12-26 — Added that a repaired package which was installed as a peer finds what the project has, whichever other projects depend on it.
