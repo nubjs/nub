@@ -1664,13 +1664,14 @@ impl<'a> ResolveDriver<'a> {
         // `linkWorkspacePackages` is `deep`: a package's own semver dependency on
         // that name comes from the registry. A local package is first-party code,
         // so its dependency still links, and a missing peer is installed as if
-        // the importer declared it.
+        // the importer declared it. Bun links what a package declares by the same rule.
         let parent_is_local = task
             .parent
             .as_ref()
             .and_then(|parent| self.resolved.get(parent))
             .is_some_and(|parent| parent.local_source.is_some());
-        let deep = self.resolver.plain_ranges == PlainRanges::ProjectsDeep;
+        let deep = self.resolver.plain_ranges == PlainRanges::ProjectsDeep
+            || self.resolver.peer_hoisting == PeerHoisting::Bun;
         let mut sibling = None;
         if task.is_root
             || task.auto_peer
@@ -3860,7 +3861,12 @@ impl<'a> ResolveDriver<'a> {
                 // the registry name on `real_name`. Only packument /
                 // tarball fetch sites (via `task.registry_name()`)
                 // hit the real package.
-                let range = range.unwrap_or("latest");
+                //
+                // Without a range, Bun takes the project of that name at any version.
+                let in_bun = self.resolver.peer_hoisting == PeerHoisting::Bun;
+                let member = self.members.get(name).filter(|_| in_bun);
+                let links = member.is_some_and(|it| self.resolver.links_plain_range(it));
+                let range = range.unwrap_or(if links { "*" } else { "latest" });
                 tracing::trace!("npm alias: {} -> {name}@{range}", task.name);
                 task.real_name = Some(name.to_string());
                 task.range = range.to_string();
@@ -4120,21 +4126,19 @@ impl<'a> ResolveDriver<'a> {
         ) || range_binds_member(version, range, true)
     }
 
-    /// The member that `task` links by its key: for an explicit `workspace:`
+    /// The member that `task` links by its name: for an explicit `workspace:`
     /// protocol that [takes it](Self::takes_member), or a bare semver range that
     /// the member meets, where [`PlainRanges`] links those and the registry has no
     /// say.
     fn named_member(&mut self, task: &ResolveTask) -> Option<Sibling> {
-        // `"ui": "npm:other@1"` asks for `other`, whichever member its key names.
-        if task
-            .real_name
-            .as_ref()
-            .is_some_and(|real| *real != task.name)
-        {
+        // `"ui": "npm:other@1"` asks for `other`, whichever member its key names. Only Bun
+        // links a member called `other`.
+        let name = task.registry_name();
+        if name != task.name && self.resolver.peer_hoisting != PeerHoisting::Bun {
             return None;
         }
-        let member = self.members.get(&task.name)?;
-        let found = || Sibling::new(&task.name, member);
+        let member = self.members.get(name)?;
+        let found = || Sibling::new(name, member);
         // An aliased tail (`workspace:pkg2@*`) never gets here:
         // `bind_workspace_alias` runs first, which is what lets the alias
         // target outrank a dependency key that happens to name a member too.
@@ -4145,7 +4149,7 @@ impl<'a> ResolveDriver<'a> {
             return None;
         }
         if self.resolver.plain_ranges == PlainRanges::Registry {
-            self.unlinked_sibling = Some((task.name.clone(), task.range.clone()));
+            self.unlinked_sibling = Some((name.to_string(), task.range.clone()));
             return None;
         }
         let links = self.resolver.member_pick == MemberPick::Member

@@ -293,7 +293,11 @@ impl<'a> Siblings<'a> {
                 }
                 match parse_npm_spec(spec) {
                     // An alias of another package is that package's, whatever
-                    // sibling its key happens to name.
+                    // sibling its key happens to name. Bun links the sibling that has
+                    // the package's name.
+                    Some(NpmSpec::Alias { name, range }) if self.linking.bun_root.is_some() => {
+                        self.named(name, range.unwrap_or("*"), false)
+                    }
                     Some(NpmSpec::Alias { name: target, .. }) if target != name => None,
                     Some(NpmSpec::Alias { range, .. }) => {
                         self.named(name, range.unwrap_or("latest"), false)

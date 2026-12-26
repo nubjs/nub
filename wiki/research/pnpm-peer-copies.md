@@ -262,7 +262,7 @@ Measured with `react` as a project at 17.0.0, beside a project that depends on `
 | The same project, on `^18.0.0` | 18.3.1 |
 | The root, on 16.0.0 | 16.0.0 |
 
-- A dependency goes by its range as ever. Only a peer takes a project it doesn't accept.
+- A dependency goes by its range as ever. Only a peer takes a project it doesn't accept. In range, Bun links the project for what an installed package depends on as well.
 - Bun does compare a `workspace:` range, and stops the install when the project is out of it.
 - A peer on the root project's name gets the registry's package. If a member has that name too, it gets the member, and a project can link the root with `workspace:`.
 - `linkWorkspacePackages = false` in `bunfig.toml` keeps a dependency on a plain range from linking a project. It has no say over a peer or a `workspace:` range. With a `bun.lock` that has the link, Bun 1.5.0 keeps it, and Bun 1.2.23 and 1.4.0 resolve again.
@@ -361,3 +361,4 @@ Revision history.
 - 2026-12-24 — Added that a peer gets its version in the round that first misses it.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.
 - 2026-12-25 — Added that a version installed for a peer of the root isn't one that the root asks for.
+- 2026-12-25 — Added that Bun links a project for what an installed package depends on.
