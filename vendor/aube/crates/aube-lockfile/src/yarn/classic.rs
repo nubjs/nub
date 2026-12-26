@@ -261,6 +261,7 @@ pub(super) fn parse_classic_str(
     // so we don't re-read them when building each member's importer.
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut projects = super::Projects::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     let workspaces = manifest.workspaces.as_ref();
     let patterns = workspaces.map(|it| aube_workspace::yarn_1_patterns(it.patterns()));
@@ -271,10 +272,11 @@ pub(super) fn parse_classic_str(
             continue;
         };
         if let Some(name) = &member_pj.name {
-            member_versions.insert(
-                name.clone(),
-                member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
-            );
+            let version = member_pj.version.clone().unwrap_or_else(|| "0.0.0".into());
+            let link = super::workspace_link_package(name, Path::new(&member_dir));
+            let own = format!("{name}@{version}");
+            projects.insert(link.dep_path, (own, PathBuf::from(&member_dir)));
+            member_versions.insert(name.clone(), version);
             member_dirs.insert(name.clone(), member_dir.clone());
         }
         member_manifests.push((member_dir, member_pj));
@@ -284,12 +286,8 @@ pub(super) fn parse_classic_str(
     // a registry tarball. Mirror the resolver's `named_member`
     // (aube-resolver `driver.rs`): a `workspace:`/`link:`/`portal:` spec
     // binds unconditionally for the `*`/`^`/`~`/empty sigils, and a bare
-    // semver range binds when the member's version satisfies it. We emit
-    // a DirectDep whose `dep_path` (`name@version`) has NO entry in
-    // `packages` — the convention the linker keys on to symlink the
-    // sibling dir (`aube-linker` link.rs: `workspace_dirs.contains_key`
-    // && `!graph.packages.contains_key(dep_path)`). The callers ask for it
-    // only where yarn.lock has no entry for the range.
+    // semver range binds when the member's version satisfies it. The callers
+    // ask for it only where yarn.lock has no entry for the range.
     let workspace_link = |name: &str, range: &str| -> Option<String> {
         let version = member_versions.get(name)?;
         let matches = match range
@@ -305,12 +303,12 @@ pub(super) fn parse_classic_str(
             None if range.is_empty() || range == "*" => true,
             None => super::version_satisfies(version, range),
         };
-        matches.then(|| format!("{name}@{version}"))
+        let dir = Path::new(member_dirs.get(name)?);
+        matches.then(|| super::workspace_link_package(name, dir).dep_path)
     };
 
     // Yarn looks for a workspace before it asks the lockfile, and leaves a frozen one with
-    // an entry for a range that a workspace fits since. That one has a package of its own
-    // here, because the entry's can be at the same version. `resolutions` come first of all.
+    // an entry for a range that a workspace fits since. `resolutions` come first of all.
     let rules = resolutions(manifest);
     let member_before_entry = |name: &str, range: &str| -> Option<LockedPackage> {
         let dir = member_dirs.get(name)?;
@@ -532,6 +530,7 @@ pub(super) fn parse_classic_str(
             direct.extend(peers);
         }
     }
+    super::settle_links(&mut importers, &mut packages, &projects);
 
     Ok(LockfileGraph {
         importers,

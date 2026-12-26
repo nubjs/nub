@@ -116,8 +116,7 @@ pub(super) fn parse_berry_str(
     // `file:` edge inside a local package is that package's `resolution:`.
     let mut local_by_locator: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut resolution_of: BTreeMap<String, String> = BTreeMap::new();
-    // Every workspace, by the dep_path its descriptors resolve to.
-    let mut workspace_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut projects = super::Projects::new();
     let mut packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
     // The files of each patched package, in the order in which Yarn applies them.
     let mut patches: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -139,8 +138,8 @@ pub(super) fn parse_berry_str(
     // it merges each member's `dependencies` + `devDependencies` into one block
     // field — so the dev/prod split is unrecoverable from the lockfile. Reading
     // the member manifests instead keeps the split exact and reuses the same
-    // resolution path as the root importer. `member_versions` (name → on-disk
-    // version) keys every member's dep_path.
+    // resolution path as the root importer. `members` has each one's on-disk
+    // version and the key of the link to it, by name.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let extensions = aube_manifest::yarn_package_extensions(project_dir);
     let database = database_dependencies();
@@ -148,7 +147,7 @@ pub(super) fn parse_berry_str(
     let mut database_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let root = extended_project(manifest, &extensions);
     let manifest = root.as_ref().unwrap_or(manifest);
-    let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut members: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     let workspaces = manifest.workspaces.as_ref();
     let patterns = workspaces.map(|it| it.patterns().to_vec());
@@ -159,10 +158,11 @@ pub(super) fn parse_berry_str(
             continue;
         };
         if let Some(name) = &member_pj.name {
-            member_versions.insert(
-                name.clone(),
-                member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
-            );
+            let version = member_pj.version.clone().unwrap_or_else(|| "0.0.0".into());
+            let dir = PathBuf::from(&member_dir);
+            let link = super::workspace_link_package(name, &dir).dep_path;
+            projects.insert(link.clone(), (format!("{name}@{version}"), dir));
+            members.insert(name.clone(), (version, link));
         }
         let member_pj = extended_project(&member_pj, &extensions).unwrap_or(member_pj);
         member_manifests.push((member_dir, member_pj));
@@ -262,30 +262,31 @@ pub(super) fn parse_berry_str(
                 // recorded here. Recording every workspace descriptor (both
                 // `@x/a@workspace:*` and `@x/a@workspace:packages/a` from a
                 // multi-spec header) is what lets an inter-member `workspace:*`
-                // dep resolve to its sibling's dep_path.
+                // dep resolve to its sibling.
                 // Every workspace block's `version` is `0.0.0-use.local`;
-                // the member's own manifest has the one its importers and
-                // the sibling fallback below key on.
+                // the member's own manifest has the real one.
                 //
                 // One that is no longer a member stands for nothing, so what
                 // depends on it is missing from the lockfile, as for Yarn. The same
                 // goes for a range that its version has left.
-                let (version, declared) = match member_versions.get(res_name) {
-                    Some(version) => (version, Some(version)),
-                    None if res_body == "." => (&version, manifest.version.as_ref()),
+                let (declared, link) = match members.get(res_name) {
+                    Some((version, link)) => (version.as_str(), link.clone()),
+                    None if res_body == "." => {
+                        let dir = PathBuf::from(res_body);
+                        let link = super::workspace_link_package(res_name, &dir).dep_path;
+                        projects.insert(link.clone(), (format!("{res_name}@{version}"), dir));
+                        (manifest.version.as_deref().unwrap_or("0.0.0"), link)
+                    }
                     None => continue,
                 };
-                let declared = declared.map_or("0.0.0", String::as_str);
-                let dep_path = format!("{res_name}@{version}");
                 for spec in &specs {
                     let range = spec
                         .strip_prefix(res_name)
                         .and_then(|it| it.strip_prefix('@'));
                     if range.and_then(|range| workspace_accepts(declared, range)) != Some(false) {
-                        spec_to_dep_path.insert(spec.clone(), dep_path.clone());
+                        spec_to_dep_path.insert(spec.clone(), link.clone());
                     }
                 }
-                workspace_dirs.insert(dep_path, PathBuf::from(res_body));
                 continue;
             }
             "portal" => Some(LocalSource::Portal(local_path())),
@@ -601,7 +602,7 @@ pub(super) fn parse_berry_str(
         // A published package can depend on one of the project's workspaces.
         // That has no package to name, so it is the link the pnpm reader
         // builds for the same edge.
-        if let Some(dir) = workspace_dirs.get(target) {
+        if let Some((_, dir)) = projects.get(target) {
             let link = super::workspace_link_package(name, dir);
             let tail = crate::npm::dep_path_tail(name, &link.dep_path).to_string();
             links.insert(link.dep_path.clone(), link);
@@ -717,19 +718,16 @@ pub(super) fn parse_berry_str(
         alias.dep_path = alias_key.clone();
         packages.insert(alias_key, alias);
     }
-    packages.extend(links);
 
     // A dep on a workspace SIBLING binds to the local member. Berry usually
     // records the sibling's `workspace:*` descriptor in `spec_to_dep_path`
     // (tried first below), but a bare-semver ref to a member has no such spec,
-    // so fall back to matching the member's on-disk version. The emitted `dep_path`
-    // (`name@version`) has NO `packages` entry, the convention the linker keys
-    // on to symlink the sibling dir.
+    // so fall back to matching the member's on-disk version.
     let workspace_link = |name: &str, range: &str| -> Option<String> {
-        let version = member_versions.get(name)?;
+        let (version, link) = members.get(name)?;
         let by_path = range.starts_with("link:") || range.starts_with("portal:");
         let binds = by_path || workspace_accepts(version, range) == Some(true);
-        binds.then(|| format!("{name}@{version}"))
+        binds.then(|| link.clone())
     };
 
     // Build one importer's direct deps from a manifest, using the yarn berry
@@ -873,19 +871,9 @@ pub(super) fn parse_berry_str(
 
     // A direct npm alias (`choice: npm:is-odd@1.0.0`) resolves to the real
     // package's block as well; point it at an alias-keyed package, as the
-    // transitive edges above are, so the linker installs it under its alias. One of
-    // a workspace is a link to its folder: the linker finds a sibling by its own name.
+    // transitive edges above are, so the linker installs it under its alias.
     for deps in importers.values_mut() {
         for dep in deps.iter_mut() {
-            let own_name = dep.dep_path.strip_prefix(dep.name.as_str());
-            if let Some(dir) = workspace_dirs.get(&dep.dep_path)
-                && !own_name.is_some_and(|version| version.starts_with('@'))
-            {
-                let link = super::workspace_link_package(&dep.name, dir);
-                dep.dep_path.clone_from(&link.dep_path);
-                packages.insert(link.dep_path.clone(), link);
-                continue;
-            }
             let Some(real) = packages.get(&dep.dep_path) else {
                 continue;
             };
@@ -940,6 +928,12 @@ pub(super) fn parse_berry_str(
             let entries = used_catalogs.entry(catalog.to_string()).or_default();
             entries.entry(name.clone()).or_insert(entry);
         }
+    }
+    super::settle_links(&mut importers, &mut packages, &projects);
+    // Added only now, so that a link below an installed package doesn't make one of a
+    // project's own dependency on the same folder.
+    for (dep_path, link) in links {
+        packages.entry(dep_path).or_insert(link);
     }
 
     let mut patched_dependencies = BTreeMap::new();
