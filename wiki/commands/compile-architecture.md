@@ -172,6 +172,8 @@ Extracted addons use mode `644`; `dlopen` needs read access, not the executable 
 
 A launcher that embeds a Node stores it under `compile-node/<version>-<hash>`, keyed by content. Matching compiled binaries can share that extraction, and such an artifact can adopt a matching Node from Nub's ordinary store. The app files use their own payload-keyed extraction with a completion marker.
 
+The extracted app mirrors the source tree, rooted at the deepest directory holding the entry and every `--include`d path. A bundled module under that root that reads `__dirname` or `import.meta.dirname` gets the directory it had in the source, whenever the payload carries a file beside the chunks: an `--include`, an imported asset, or an unbundled package. A directory that holds only code is named in the manifest and created empty, because a path like `__dirname + "/../data"` resolves only through a directory that exists. A payload with no such file gives every module the entry's directory instead, which lets it run without being extracted. A dependency bundled into the entry's own chunk always gets the entry's directory.
+
 A single-executable artifact extracts nothing, and still writes Node's compile cache — exactly as `node app.js` does.
 
 ## When unpacked files are removed
