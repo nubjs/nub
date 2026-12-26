@@ -8733,6 +8733,117 @@ fn an_unreadable_lockfile_of_the_workspace_stops_a_command_in_a_project() {
     }
 }
 
+/// Of two versions that the lockfile has, the one tagged `latest` goes to a range that comes
+/// along, although the other is higher. A dedupe writes that down for a project's own
+/// dependency, too. Before one, a later pnpm gives a project the highest that is locked.
+#[test]
+fn a_new_range_takes_latest_of_the_locked_versions() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let wants = Package {
+        source: "module.exports = require('helper')",
+        ..package("wants@1.0.0", &["helper@^1.0.0"])
+    };
+    // `latest` is the last one.
+    let registry = Registry::start(&[
+        package("helper@1.1.0", &[]),
+        package("helper@1.0.0", &[]),
+        package("pins-0@1.0.0", &["helper@1.0.0"]),
+        package("pins-1@1.0.0", &["helper@1.1.0"]),
+        wants,
+    ]);
+    for (pnpm, command, name, expected) in [
+        ("pnpm@10.34.10", "install", "wants", "1.0.0"),
+        ("pnpm@10.34.10", "dedupe", "wants", "1.0.0"),
+        ("pnpm@10.34.10", "install", "helper", "1.0.0"),
+        ("pnpm@10.34.10", "dedupe", "helper", "1.0.0"),
+        ("pnpm@12.30.1", "install", "wants", "1.0.0"),
+        ("pnpm@12.30.1", "dedupe", "wants", "1.0.0"),
+        ("pnpm@12.30.1", "install", "helper", "1.1.0"),
+        ("pnpm@12.30.1", "dedupe", "helper", "1.0.0"),
+    ] {
+        let project = registry.project();
+        let mut dependencies = json!({ "pins-0": "1.0.0", "pins-1": "1.0.0" });
+        project.depend_on(pnpm, dependencies.clone());
+        project.nub_outside_ci(&["install"]);
+        dependencies[name] = "^1.0.0".into();
+        project.depend_on(pnpm, dependencies);
+        project.nub_outside_ci(&[command]);
+        assert_eq!(project.load(name), expected, "{pnpm} {command} {name}");
+        project.nub(&["install", "--frozen-lockfile"]);
+        let deduped = project.run(&["dedupe", "--check"]).status.success();
+        assert_eq!(deduped, expected == "1.0.0", "{pnpm} {command} {name}");
+    }
+}
+
+/// A project that starts to use a catalog's entry gets the version that the lockfile records
+/// for it, where the project's pnpm goes by that, although a higher one is locked. Adding
+/// something else moves neither.
+#[test]
+fn a_new_user_of_a_catalogs_entry_gets_the_version_that_is_recorded() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("dep@1.0.0", &[]),
+        package("dep@1.1.0", &[]),
+        package("pins@1.0.0", &["dep@1.1.0"]),
+        package("other@1.0.0", &[]),
+    ]);
+    for (manager, file, expected) in [
+        ("", "nub.lock", "1.0.0"),
+        ("pnpm@10.34.10", "pnpm-lock.yaml", "1.0.0"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml", "1.0.0"),
+        ("pnpm@12.28.0", "pnpm-lock.yaml", "1.1.0"),
+        ("pnpm@12.30.1", "pnpm-lock.yaml", "1.0.0"),
+        // Bun records none.
+        ("bun@1.3.0", "bun.lock", "1.1.0"),
+    ] {
+        let root = json!({ "dependencies": { "pins": "^1.0.0" } });
+        let uses = json!({ "dependencies": { "dep": "catalog:" } });
+        let project = registry.workspace(manager, &root, &[("a", uses), ("b", json!({}))]);
+        let [a, b] = ["a", "b"].map(|name| project.member(name));
+        let catalog = |range: &str| {
+            if file != "pnpm-lock.yaml" {
+                let mut root: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+                root["workspaces"] =
+                    json!({ "packages": ["packages/*"], "catalog": { "dep": range } });
+                project.write("package.json", &root.to_string());
+            } else {
+                let settings = format!("packages: ['packages/*']\ncatalog:\n  dep: {range}\n");
+                project.write("pnpm-workspace.yaml", &settings);
+            }
+        };
+        // From a time when 1.0.0 was the newest version.
+        catalog("1.0.0");
+        project.nub(&["install"]);
+        let lockfile = project.read(file);
+        let mut older = lockfile.replace("specifier: 1.0.0", "specifier: ^1.0.0");
+        if file == "bun.lock" {
+            older = lockfile.replace("\"dep\": \"1.0.0\"", "\"dep\": \"^1.0.0\"");
+        }
+        assert_ne!(older, lockfile, "{manager}");
+        project.write(file, &older);
+        catalog("^1.0.0");
+
+        b.nub(&["add", "other"]);
+        assert_eq!(a.load("dep"), "1.0.0", "{manager}");
+        b.nub(&["add", "dep@catalog:"]);
+        assert_eq!(b.load("dep"), expected, "{manager}");
+        assert_eq!(a.load("dep"), "1.0.0", "{manager}");
+        b.nub(&["remove", "other"]);
+        assert_eq!([&a, &b].map(|it| it.load("dep")), ["1.0.0", expected]);
+        project.nub(&["install", "--frozen-lockfile"]);
+    }
+}
+
 /// Git's conflict markers cost no locked version: an install merges the two
 /// sides, as pnpm does, and writes the lockfile whole.
 #[test]
@@ -23381,6 +23492,8 @@ fn a_deprecated_latest_is_taken_where_the_package_manager_takes_it() {
         ("pnpm@10.34.9", "latest"),
         ("pnpm@11.27.1", "latest"),
         ("pnpm@11.28.0", "older"),
+        ("pnpm@12.5.1", "latest"),
+        ("pnpm@12.6.0", "older"),
         ("bun@1.4.3", "latest"),
         ("bun@1.4.4", "older"),
         ("npm@11.0.0", "older"),

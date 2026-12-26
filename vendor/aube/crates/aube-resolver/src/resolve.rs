@@ -13,7 +13,7 @@ use crate::peer_context::{
     PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers, hoist_required_peers,
 };
 use crate::semver_util::version_satisfies;
-use crate::{Error, FxHashMap, PeerContextOptions, Resolver, catalog};
+use crate::{Error, FxHashMap, FxHashSet, PeerContextOptions, Resolver, catalog};
 use aube_lockfile::npm::JudgedFinds;
 use aube_lockfile::{
     DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
@@ -535,7 +535,13 @@ impl Resolver {
             graph.retain_reached();
             graph
         } else if self.lockfile_per_project {
-            hoisted.map_projects(bind_peers)
+            let mut unlinked = self.unlinked_in_projects(&hoisted, existing);
+            hoisted.map_projects(|mut project| {
+                let importer = project.importers.keys().next();
+                let unlinked = importer.and_then(|importer| unlinked.remove(importer));
+                project.packages.extend(unlinked.into_iter().flatten());
+                bind_peers(project)
+            })
         } else {
             bind_peers(hoisted)
         };
@@ -569,6 +575,41 @@ impl Resolver {
         }
 
         Ok(contextualized)
+    }
+
+    /// Project -> the packages of `graph` that nothing depends on and that its own lockfile
+    /// has: until the peer pass, a peer that only the lockfile still has is one of them.
+    fn unlinked_in_projects(
+        &self,
+        graph: &LockfileGraph,
+        existing: Option<&LockfileGraph>,
+    ) -> BTreeMap<String, Vec<(String, LockedPackage)>> {
+        let mut of_projects = BTreeMap::new();
+        let reached = graph.reached_keys();
+        let packages = graph.packages.iter();
+        let unlinked: Vec<_> = packages
+            .filter(|(key, _)| !reached.contains(*key))
+            .collect();
+        let Some(locked) = existing.or(self.recorded_lockfile.as_deref()) else {
+            return of_projects;
+        };
+        if unlinked.is_empty() {
+            return of_projects;
+        }
+        for importer in graph.importers.keys() {
+            let own = locked.project(importer).unwrap_or_default();
+            let own: FxHashSet<_> = own
+                .packages
+                .values()
+                .map(|it| (it.name.as_str(), it.version_in_key()))
+                .collect();
+            let unlinked = unlinked.iter().copied();
+            let kept =
+                unlinked.filter(|(_, it)| own.contains(&(it.name.as_str(), it.version_in_key())));
+            let kept = kept.map(|(key, it)| (key.clone(), it.clone())).collect();
+            of_projects.insert(importer.clone(), kept);
+        }
+        of_projects
     }
 }
 

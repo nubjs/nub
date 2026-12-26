@@ -74,7 +74,8 @@ mod version_weights;
 pub use network::NetworkMode;
 pub use version_weights::{
     ChosenVersions, FreesOverridden, KeepsPeers, KeptProviders, LockedPeers, LockedProviders,
-    LockfileEdits, NarrowsPeers, PeersFrom, RaisesLocked, VersionWeights, WholeSubtrees,
+    LockfileEdits, NarrowsPeers, PeersFrom, PeersWithoutInstall, RaisesLocked, RecordedCatalogs,
+    VersionWeights, WholeSubtrees,
 };
 
 use serde::{Deserialize, Deserializer};

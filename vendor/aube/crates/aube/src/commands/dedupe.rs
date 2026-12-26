@@ -219,8 +219,8 @@ fn report_changes(
     }
     let moved_note = match moved.len() {
         0 => String::new(),
-        1 => ", 1 dependency moved".to_string(),
-        n => format!(", {n} dependencies moved"),
+        1 => ", 1 dependency changed".to_string(),
+        n => format!(", {n} dependencies changed"),
     };
     eprintln!(
         "Dedupe: {} removed, {} added (net {} packages){moved_note}",
@@ -350,9 +350,9 @@ fn git_source(pkg: &aube_lockfile::LockedPackage) -> Option<aube_lockfile::GitSo
 /// `<package>: <name> <old> → <new>`. A range can move to a version the graph
 /// keeps elsewhere, which adds and removes no package; pnpm's check diffs every
 /// importer's and every snapshot's dependencies, and Yarn's every descriptor, so
-/// both report it. Only registry targets count, and only an edge both graphs hold.
-/// A direct dependency can also move between a workspace project, shown as `link`,
-/// and a published copy the graph has for another package.
+/// both report it. Only registry targets count, and of a package's edges only those that
+/// both graphs hold. A direct dependency can also come, go, or move between a workspace
+/// project, shown as `link`, and a published copy the graph has for another package.
 fn moved_bindings(
     existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
     new: &aube_lockfile::LockfileGraph,
@@ -407,13 +407,18 @@ fn moved_bindings(
         }
         bindings
     };
+    let projects: BTreeSet<_> = old.importers.keys().chain(new.importers.keys()).collect();
     let (old, new) = (bindings(old), bindings(new));
-    let list =
-        |versions: &BTreeSet<String>| versions.iter().cloned().collect::<Vec<_>>().join(", ");
-    old.iter()
-        .filter_map(|(key @ (owner, name), was)| {
-            let now = new.get(key)?;
-            (was != now).then(|| format!("{owner}: {name} {} → {}", list(was), list(now)))
+    let list = |versions: Option<&BTreeSet<String>>| match versions {
+        Some(versions) => versions.iter().cloned().collect::<Vec<_>>().join(", "),
+        None => "none".to_string(),
+    };
+    let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+    keys.into_iter()
+        .filter_map(|key @ (owner, name)| {
+            let (was, now) = (old.get(key), new.get(key));
+            let counts = was.is_some() && now.is_some() || projects.contains(owner);
+            (was != now && counts).then(|| format!("{owner}: {name} {} → {}", list(was), list(now)))
         })
         .collect()
 }
@@ -651,6 +656,28 @@ snapshots:
                 Vec::from_iter(moved)
             );
         }
+
+        // A project's dependency that only one of them has, as after an edit of its
+        // package.json. A package's own come and go with what an extension adds to it.
+        let mut without = bound("picocolors@1.0.0");
+        without.importers.remove("packages/b");
+        let with = &parsed;
+        for (old, new, moved) in [
+            (&without, with, "none → 1.1.1"),
+            (with, &without, "1.1.1 → none"),
+        ] {
+            assert_eq!(
+                moved_bindings(Some((old, LockfileKind::Pnpm)), new),
+                [format!("packages/b: picocolors {moved}")]
+            );
+        }
+        let mut bare = locked.clone();
+        bare.packages
+            .get_mut("kit@file:kit")
+            .unwrap()
+            .dependencies
+            .clear();
+        assert!(moved_bindings(Some((&bare, LockfileKind::Pnpm)), &locked).is_empty());
     }
 
     /// The shape the reader must never hand back: a lingering canonical
