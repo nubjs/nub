@@ -80,6 +80,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[frozen-lockfile-checks]] — what each package manager's frozen install refuses, and how Nub follows it
 - [[pnpm-peer-copies]] — what keeps pnpm's count of a package's copies low, and how the compatibility database stays out of it
 - [[pnpm-named-registries]] — where pnpm keeps the registry a package comes from, and what tells two packages of one name apart
+- [[pnpm-settings-files]] — which file each pnpm reads a project's settings from, and where a switch to pnpm puts them
 - [[package-aliases]] — which package a dependency or a peer gets where another one is installed under its name
 - [[foreign-packages]] — what each package manager does with a required package that is made for another machine
 - [[release-age-limits]] — which version each package manager installs under a release age limit when the registry has no publish times

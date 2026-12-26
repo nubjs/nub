@@ -26,10 +26,11 @@
 //!
 //! The `package.json#pnpm.*` namespace is migrated through the same table and
 //! removed — under nub identity that namespace is unread (config surface
-//! follows role). `use pnpm` reverses every move: lockfile renamed back,
+//! follows role). `use pnpm` reverses the moves: lockfile renamed back,
 //! `pnpm-workspace.yaml` regenerated from the package.json homes, the
 //! migrated top-level keys removed, `packageManager: "pnpm@<resolved>"`
-//! restored (see [`regenerate_workspace_yaml`]).
+//! restored (see [`regenerate_workspace_yaml`]), and every setting put where
+//! the pinned pnpm reads it ([`super::pnpm_settings`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,7 +52,7 @@ use super::use_align::{Alignment, FilesBefore, NUB_LOCKFILE};
 /// declares unsupported is warn-dropped by the earlier profile arm and never
 /// reaches this one. Entries deliberately stay listed so a setting that later
 /// becomes consumed resumes migrating without a second edit here.
-const NPMRC_KEYS: &[&str] = &[
+pub(super) const NPMRC_KEYS: &[&str] = &[
     // data-shaped keys whose only engine-readable post-yaml home is .npmrc
     // (Bun-names addendum: no manifest-commons squatting)
     "packageExtensions",
@@ -170,7 +171,11 @@ const NPMRC_KEYS: &[&str] = &[
     "scope",
     "access",
     "provenance",
-    // aube-only keys a yaml the engine wrote may carry; all have npmrc homes.
+];
+
+/// The engine's own settings that a yaml it wrote may carry; all have npmrc homes. No pnpm
+/// reads them.
+pub(super) const OWN_KEYS: &[&str] = &[
     "defaultLockfileFormat",
     "defaultTrust",
     "deprecationWarnings",
@@ -201,7 +206,7 @@ const NAMED_REGISTRIES: &str = "named registry aliases are not implemented — i
 /// The three repo-wide *settings* below — `injectWorkspacePackages`,
 /// `dedupeInjectedDeps`, `syncInjectedDepsAfterScripts` — are the only
 /// not-yet-implemented inject features, and they warn-drop here.)
-const ENGINE_UNSUPPORTED: &[(&str, &str)] = &[
+pub(super) const ENGINE_UNSUPPORTED: &[(&str, &str)] = &[
     (
         "configDependencies",
         "config-only install dependencies are not implemented",
@@ -266,7 +271,7 @@ const ENGINE_UNSUPPORTED: &[(&str, &str)] = &[
 /// (`includeWorkspaceRoot`, `pnpmfile`, `workspaceConcurrency`, `saveExact`,
 /// `jailBuildPermissions`, `pnpmfilePath` — conservative warn-tail until
 /// ruled). Listed loudly in the summary, never silently dropped.
-const WARN_TAIL: &[&str] = &[
+pub(super) const WARN_TAIL: &[&str] = &[
     "agent",
     "aggregateOutput",
     "allowSameVersion",
@@ -337,7 +342,7 @@ const WARN_TAIL: &[&str] = &[
 /// Camel → kebab, byte-for-byte the algorithm in aube-settings' codegen
 /// (`vendor/aube/crates/aube-settings/build.rs::to_kebab_case`), so every
 /// emitted `.npmrc` key is exactly the kebab alias the engine registered.
-fn to_kebab_case(s: &str) -> String {
+pub(super) fn to_kebab_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     let mut prev_lower = false;
     for c in s.chars() {
@@ -361,7 +366,7 @@ fn to_kebab_case(s: &str) -> String {
 /// A `.npmrc` value for a migrated setting: scalars verbatim, lists/objects
 /// as JSON (both parse — `parse_string_list` accepts JSON-ish arrays,
 /// `object_setting_from_npmrc` parses JSON objects).
-fn npmrc_value(v: &Value) -> String {
+pub(super) fn npmrc_value(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Bool(b) => b.to_string(),
@@ -409,7 +414,6 @@ pub(crate) struct YamlMigration {
 /// write anywhere.
 pub(crate) fn plan_migration(source: &Map<String, Value>) -> Result<YamlMigration> {
     let mut m = YamlMigration::default();
-    let mut allow_builds: Map<String, Value> = Map::new();
     let mut supported_arch: Map<String, Value> = source
         .get("supportedArchitectures")
         .and_then(Value::as_object)
@@ -424,24 +428,7 @@ pub(crate) fn plan_migration(source: &Map<String, Value>) -> Result<YamlMigratio
         );
     }
 
-    // Legacy build trio folds into the three-state allowBuilds map first;
-    // explicit allowBuilds entries overwrite the folds below.
-    for (key, value) in [
-        ("onlyBuiltDependencies", true),
-        ("neverBuiltDependencies", false),
-        ("ignoredBuiltDependencies", false),
-    ] {
-        if let Some(names) = source.get(key).and_then(Value::as_array) {
-            for name in names.iter().filter_map(Value::as_str) {
-                allow_builds.insert(name.to_string(), Value::Bool(value));
-            }
-        }
-    }
-    if let Some(map) = source.get("allowBuilds").and_then(Value::as_object) {
-        for (k, v) in map {
-            allow_builds.insert(k.clone(), v.clone());
-        }
-    }
+    let allow_builds = fold_build_lists(source);
 
     for (key, value) in source {
         // Looked up once, ahead of the match, because a match GUARD cannot bind
@@ -517,7 +504,7 @@ pub(crate) fn plan_migration(source: &Map<String, Value>) -> Result<YamlMigratio
                     .unwrap_or_default();
                 m.dropped.push(format!("{key} — {note}"));
             }
-            _ if NPMRC_KEYS.contains(&key.as_str()) => {
+            _ if NPMRC_KEYS.contains(&key.as_str()) || OWN_KEYS.contains(&key.as_str()) => {
                 if key == "nodeLinker" && value.as_str() == Some("pnp") {
                     m.notes.push(
                         "node-linker=pnp migrated, but the pnp linker is not implemented — \
@@ -557,6 +544,31 @@ pub(crate) fn plan_migration(source: &Map<String, Value>) -> Result<YamlMigratio
     m.tail.sort();
     m.dropped.sort();
     Ok(m)
+}
+
+/// The build settings of pnpm's `source` as one three-state `allowBuilds` map:
+/// `onlyBuiltDependencies` → `true`, `neverBuiltDependencies` and
+/// `ignoredBuiltDependencies` → `false` (asked and answered, not a security denial).
+/// Explicit `allowBuilds` entries win.
+pub(super) fn fold_build_lists(source: &Map<String, Value>) -> Map<String, Value> {
+    let mut allow_builds = Map::new();
+    for (key, value) in [
+        ("onlyBuiltDependencies", true),
+        ("neverBuiltDependencies", false),
+        ("ignoredBuiltDependencies", false),
+    ] {
+        if let Some(names) = source.get(key).and_then(Value::as_array) {
+            for name in names.iter().filter_map(Value::as_str) {
+                allow_builds.insert(name.to_string(), Value::Bool(value));
+            }
+        }
+    }
+    if let Some(map) = source.get("allowBuilds").and_then(Value::as_object) {
+        for (k, v) in map {
+            allow_builds.insert(k.clone(), v.clone());
+        }
+    }
+    allow_builds
 }
 
 /// Write nub's two identity fields onto the root manifest object: the exact
@@ -700,6 +712,11 @@ fn set_workspaces(obj: &mut Map<String, Value>, m: &YamlMigration, notes: &mut V
             ));
         }
     }
+    // The yaml's default catalog replaces the one that is there under either name.
+    let named = (m.catalogs.as_ref()).is_some_and(|catalogs| catalogs.get("default").is_some());
+    if named || m.catalog.is_some() {
+        join_default_catalog(&mut ws, named);
+    }
     for (key, new) in [("catalog", &m.catalog), ("catalogs", &m.catalogs)] {
         let Some(new) = new else { continue };
         if ws.get(key).is_some_and(|prev| prev != new) {
@@ -722,6 +739,15 @@ fn set_workspaces(obj: &mut Map<String, Value>, m: &YamlMigration, notes: &mut V
         Value::Object(ws)
     };
     obj.insert("workspaces".into(), value);
+}
+
+/// `key=value` for the summary, without a login in the value.
+fn shown(key: &str, value: &str) -> String {
+    let shown = match key.contains("proxy") {
+        true => aube_util::url::proxy_without_login(value).into_owned(),
+        false => aube_util::url::redact_url(value),
+    };
+    format!("{key}={shown}")
 }
 
 /// What [`append_npmrc`] did, by the lines and keys that the summary names.
@@ -776,7 +802,7 @@ fn append_npmrc(
             if old != value && outranking.iter().any(|it| is_key(&it)) {
                 let spellings: Vec<_> = set.iter().filter(is_key).map(|it| it.0.clone()).collect();
                 replacements.push((spellings, key, value));
-                edits.replaced.push(format!("{key}={value}"));
+                edits.replaced.push(shown(key, value));
             } else {
                 edits.kept.push(key.clone());
             }
@@ -787,7 +813,7 @@ fn append_npmrc(
             aube_npmrc::encode(key),
             aube_npmrc::encode(value)
         ));
-        edits.added.push(format!("{key}={value}"));
+        edits.added.push(shown(key, value));
     }
     if !body.is_empty() {
         let mut lines: Vec<&str> = aube_npmrc::lines(&existing).collect();
@@ -843,7 +869,7 @@ fn yarnrc_catalogs(root: &Path, into: &Map<String, Value>) -> Map<String, Value>
 }
 
 /// Add what `into` lacks from `from`, entry by entry.
-fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
+pub(super) fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
     for (key, value) in from {
         match (into.get_mut(key), value) {
             (None, _) => {
@@ -852,6 +878,38 @@ fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
             (Some(Value::Object(into)), Value::Object(from)) => fill_in(into, from),
             (Some(_), _) => {}
         }
+    }
+}
+
+/// Put the default catalog of `settings` under `catalogs.default` if `named`, and else
+/// under `catalog`. The two are one catalog, and pnpm refuses a file with both. For a
+/// package that is in both, `catalogs.default` counts, as it does for Nub.
+fn join_default_catalog(settings: &mut Map<String, Value>, named: bool) {
+    if settings.get("catalogs").is_some_and(|it| !it.is_object()) {
+        return;
+    }
+    let mut catalogs = match settings.shift_remove("catalogs") {
+        Some(Value::Object(catalogs)) => catalogs,
+        _ => Map::new(),
+    };
+    let default = catalogs.shift_remove("default");
+    let plain = settings.shift_remove("catalog");
+    let joined = match (default, plain) {
+        (Some(Value::Object(mut default)), Some(Value::Object(plain))) => {
+            fill_in(&mut default, &plain);
+            Some(Value::Object(default))
+        }
+        (default, plain) => default.or(plain),
+    };
+    if let Some(joined) = joined {
+        let (home, name) = match named {
+            true => (&mut catalogs, "default"),
+            false => (&mut *settings, "catalog"),
+        };
+        home.insert(name.into(), joined);
+    }
+    if !catalogs.is_empty() {
+        settings.insert("catalogs".into(), Value::Object(catalogs));
     }
 }
 
@@ -1148,8 +1206,14 @@ pub(crate) fn run_use_nub(
     // the `pnpm` namespace this migration was planned from. Writing the
     // manifest first would let an `.npmrc` failure strand that namespace's
     // settings with no source left to migrate them from.
-    // pnpm takes a registry from its yaml before any `.npmrc`.
-    let outranking = aube_registry::config::workspace_yaml_entries(root);
+    // pnpm takes a registry from its yaml before any `.npmrc`, and from 10.6 every
+    // setting. Nub took the layout from `.npmrc` alone.
+    let mut outranking = aube_registry::config::workspace_yaml_entries(root);
+    let yaml_outranks = super::pnpm_settings::yaml_outranks_npmrc(root);
+    if yaml_outranks {
+        let unlike_layout = |(key, _): &&(String, String)| !super::pnpm_settings::is_layout(key);
+        outranking.extend(migration.npmrc.iter().filter(unlike_layout).cloned());
+    }
     let npmrc = append_npmrc(root, &migration.npmrc, &outranking)?;
     let mut manifest_notes = Vec::new();
     let mut nested = false;
@@ -1213,9 +1277,12 @@ pub(crate) fn run_use_nub(
 
     npmrc.print();
     for key in &npmrc.kept {
-        println!(
-            "  .npmrc: {key} already set — existing value kept (it already outranked the yaml)"
-        );
+        let why = match (super::pnpm_settings::is_layout(key), yaml_outranks) {
+            (true, _) => "Nub took the layout from it",
+            (false, true) => "the yaml has the same",
+            (false, false) => "it already outranked the yaml",
+        };
+        println!("  .npmrc: {key} already set — existing value kept ({why})");
     }
     for note in migration.notes.iter().chain(manifest_notes.iter()) {
         println!("  note: {note}");
@@ -1246,7 +1313,7 @@ pub(crate) fn run_use_nub(
         println!("    fix: install nub (npm i -g @nubjs/nub) or `corepack disable`");
     }
     println!("  - real pnpm refuses to run here (ERR_PNPM_OTHER_PM_EXPECTED) — by design;");
-    println!("    `nub pm use pnpm` reverses this switch completely");
+    println!("    `nub pm use pnpm` switches back");
     // Turborepo recognizes nub from 2.10.2 (vercel/turborepo#13120), through the
     // exact `packageManager` field only; 2.10.3 (vercel/turborepo#13189) also
     // accepts the devEngines range a bare switch writes.
@@ -1360,22 +1427,25 @@ pub(crate) fn nest_bun_catalogs(obj: &mut Map<String, Value>) -> bool {
 /// with package.json values
 /// winning — they were the live config under nub), and remove the migrated
 /// keys from `package.json`. A Yarn project's catalogs come from
-/// `.yarnrc.yml`. Settings already in `.npmrc` stay there — pnpm
-/// reads them too. Returns the summary lines; empty when there was nothing
-/// to move (the idempotent rerun).
+/// `.yarnrc.yml`. Where the pinned pnpm reads the settings is
+/// [`super::pnpm_settings`]'s to settle. Returns the summary lines; empty when
+/// there was nothing to move (the idempotent rerun).
 pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
     let manifest_path = root.join("package.json");
     let manifest: Value = nub_core::package_json::load(&manifest_path)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
 
-    let workspaces = manifest.get("workspaces");
-    let (packages, catalog, catalogs) = match workspaces {
-        Some(Value::Array(_)) => (workspaces.cloned(), None, None),
-        Some(Value::Object(o)) => (
-            o.get("packages").cloned(),
-            o.get("catalog").cloned(),
-            o.get("catalogs").cloned(),
-        ),
+    let mut yaml = read_workspace_yaml(root)?.unwrap_or_default();
+    let (packages, catalog, catalogs) = match manifest.get("workspaces") {
+        Some(packages @ Value::Array(_)) => (Some(packages.clone()), None, None),
+        Some(Value::Object(workspaces)) => {
+            let mut workspaces = workspaces.clone();
+            let catalogs = yaml.get("catalogs");
+            let named = catalogs.is_some_and(|it| it.get("default").is_some());
+            join_default_catalog(&mut workspaces, named);
+            let mut take = |key: &str| workspaces.remove(key);
+            (take("packages"), take("catalog"), take("catalogs"))
+        }
         _ => (None, None, None),
     };
     let mut notes = Vec::new();
@@ -1419,7 +1489,6 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
 
-    let mut yaml = read_workspace_yaml(root)?.unwrap_or_default();
     let mut moved: Vec<&str> = Vec::new();
     for (key, value) in [
         ("packages", packages),
@@ -2216,6 +2285,61 @@ mod tests {
             moved,
             json!({ "workspaces": { "packages": ["a"], "catalog": catalog } })
         );
+    }
+
+    #[test]
+    fn a_switch_leaves_one_default_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        let (plain, named) = (
+            json!({ "a": "1" }),
+            json!({ "default": { "a": "2" }, "x": { "a": "3" } }),
+        );
+        // The yaml's name for it stays, and the range from package.json counts.
+        for (workspaces, yaml, want) in [
+            (
+                json!({ "catalog": plain }),
+                "catalogs:\n  default:\n    a: \"0\"\n    b: \"0\"\n",
+                json!({ "catalogs": { "default": { "a": "1", "b": "0" } } }),
+            ),
+            (
+                json!({ "catalogs": named }),
+                "catalog:\n  a: \"0\"\n  b: \"0\"\n",
+                json!({ "catalog": { "a": "2", "b": "0" }, "catalogs": { "x": { "a": "3" } } }),
+            ),
+            (
+                json!({ "catalog": { "a": "1", "b": "1" }, "catalogs": named }),
+                "",
+                json!({ "catalog": { "a": "2", "b": "1" }, "catalogs": { "x": { "a": "3" } } }),
+            ),
+        ] {
+            let manifest = json!({ "workspaces": workspaces });
+            std::fs::write(file("package.json"), manifest.to_string()).unwrap();
+            std::fs::write(file("pnpm-workspace.yaml"), yaml).unwrap();
+            regenerate_workspace_yaml(dir.path()).unwrap();
+            let after: Value = serde_yaml::from_str(&read("pnpm-workspace.yaml")).unwrap();
+            assert_eq!(after, want, "{workspaces} and {yaml:?}");
+        }
+
+        // On the way from pnpm, the yaml's replaces the one in package.json.
+        for (settings, there, want) in [
+            (
+                json!({ "catalog": plain }),
+                json!({ "catalogs": named }),
+                json!({ "catalog": plain, "catalogs": { "x": { "a": "3" } } }),
+            ),
+            (
+                json!({ "catalogs": named }),
+                json!({ "catalog": plain }),
+                json!({ "catalogs": named }),
+            ),
+        ] {
+            let mut manifest = src(json!({ "workspaces": there }));
+            let migration = plan_migration(&src(settings)).unwrap();
+            set_workspaces(&mut manifest, &migration, &mut Vec::new());
+            assert_eq!(manifest["workspaces"], want);
+        }
     }
 
     #[test]

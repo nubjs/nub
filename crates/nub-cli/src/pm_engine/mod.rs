@@ -66,6 +66,7 @@ pub mod min_release_age;
 pub mod output;
 pub mod phantom_closure;
 pub mod platform_flags;
+pub(crate) mod pnpm_settings;
 pub mod present;
 pub mod publish_family;
 mod remix_compat;
@@ -3025,14 +3026,10 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         _ if pnpm_10_or_older || pnpm_predates((11, 28, 3)) => TagStandIn::Pnpm10,
         ConfigSurface::PnpmOrFresh => TagStandIn::Pnpm,
     };
-    let pnpm_settings = if pnpm_v11_incumbent {
-        PnpmSettings::Workspace
-    } else if pnpm_predates((10, 5, 0)) {
-        PnpmSettings::Manifest
-    } else if pnpm_predates((10, 5, 1)) {
-        PnpmSettings::ManifestOverrides
-    } else {
-        PnpmSettings::ManifestFirst
+    let pnpm_settings = match pnpm_version.as_deref().and_then(pinned_release) {
+        _ if pnpm_v11_incumbent => PnpmSettings::Workspace,
+        Some(release) => PnpmSettings::of(release),
+        None => PnpmSettings::ManifestFirst,
     };
     let declared_pnpm = pnpm_version.as_deref().and_then(aube_semver::Range::parse);
     // pnpm 9 turned `linkWorkspacePackages` off by default.

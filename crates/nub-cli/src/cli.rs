@@ -10960,6 +10960,7 @@ fn switch_pm(
     cwd: &Path,
     before: &mut crate::pm_engine::use_align::FilesBefore,
 ) -> Result<i32> {
+    use crate::pm_engine::pnpm_settings::{SettingsBefore, SettingsMove};
     use crate::pm_engine::use_align::Alignment;
     use nub_core::pm::resolve;
 
@@ -11016,6 +11017,9 @@ fn switch_pm(
         true => crate::pm_engine::use_nub::WorkspaceMove::plan(&root, name)?,
         false => None,
     };
+    // Read by the rules of the package manager the project has now.
+    let settings = (name == "pnpm").then(|| SettingsBefore::read(&root));
+    let settings = settings.transpose()?;
 
     let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
         // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
@@ -11045,7 +11049,7 @@ fn switch_pm(
     // one, before the lockfile is converted: the overrides and the projects a lockfile
     // records come from there.
     let records_config = alignment.records_config();
-    if records_config {
+    if records_config || name == "pnpm" {
         crate::pm_engine::engine_brand_preflight();
     }
     if let Some(workspace) = &workspace {
@@ -11074,6 +11078,11 @@ fn switch_pm(
             for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
                 println!("  {line}");
             }
+            let mut moved = SettingsMove::read(&root, &version)?;
+            moved.settle(&root, settings.expect("read for pnpm"));
+            for line in moved.write(&root)? {
+                println!("  {line}");
+            }
         }
         _ => {}
     }
@@ -11092,6 +11101,12 @@ fn switch_pm(
     };
     if let Some(home) = catalogs_home {
         crate::pm_engine::use_nub::remove_yarnrc_catalogs(&root, home)?;
+    }
+    if name != "pnpm"
+        && let Some(line) =
+            crate::pm_engine::pnpm_settings::unread_npmrc_line(&root, name, &version)?
+    {
+        println!("  {line}");
     }
 
     if name == "pnpm" {

@@ -959,7 +959,7 @@ mod help_tests {
     }
 }
 
-pub(crate) use npmrc_first::npmrc_set;
+pub(crate) use npmrc_first::{npmrc_replace, npmrc_set};
 
 /// The npmrc-first write routing for non-shared keys. See the module doc
 /// for the policy; this module owns the predicate (mirrored from the
@@ -1235,6 +1235,15 @@ mod npmrc_first {
         write_key: &str,
         value: &str,
     ) -> Result<()> {
+        npmrc_replace(path, sweep, &[(write_key.to_string(), value.to_string())])
+    }
+
+    /// [`npmrc_set`] for any number of lines in place of the swept ones, none included.
+    pub(crate) fn npmrc_replace(
+        path: &Path,
+        sweep: &[String],
+        lines: &[(String, String)],
+    ) -> Result<()> {
         // Only a missing file is empty, as in the engine's `NpmrcEdit::load`:
         // reading an unreadable file (UTF-16, say) as empty would replace it.
         let original = match std::fs::read_to_string(path) {
@@ -1245,13 +1254,12 @@ mod npmrc_first {
             }
         };
         let mut out: Vec<String> = Vec::new();
-        let mut written = false;
-        let assignment = format!(
-            "{}={}",
-            aube_npmrc::encode(write_key),
-            aube_npmrc::encode(value)
-        );
-        let mut in_section = false;
+        let mut written = lines.is_empty();
+        let assignments = lines.iter().map(|(key, value)| {
+            format!("{}={}", aube_npmrc::encode(key), aube_npmrc::encode(value))
+        });
+        let assignments: Vec<String> = assignments.collect();
+        let (mut in_section, mut found) = (false, false);
         for line in aube_npmrc::lines(&original) {
             in_section |= aube_npmrc::is_section_header(line);
             let defines_key = !in_section
@@ -1259,18 +1267,22 @@ mod npmrc_first {
                     let base = aube_settings::npmrc_base_key(k);
                     sweep.iter().any(|s| s == k || s == base)
                 });
+            found |= defines_key;
             if defines_key {
                 if !written {
-                    out.push(assignment.clone());
+                    out.extend(assignments.iter().cloned());
                     written = true;
                 }
             } else {
                 out.push(line.to_string());
             }
         }
+        if lines.is_empty() && !found {
+            return Ok(());
+        }
         if !written {
             let at = aube_npmrc::setting_insert_index(&out);
-            out.insert(at, assignment);
+            out.splice(at..at, assignments);
         }
         let mut text = out.join("\n");
         text.push('\n');

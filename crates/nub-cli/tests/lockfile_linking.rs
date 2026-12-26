@@ -10379,6 +10379,49 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
     }
 }
 
+/// pnpm 11 reads its settings from `pnpm-workspace.yaml` alone, so the switch takes those
+/// that Nub keeps in `.npmrc` there.
+#[test]
+fn a_switch_to_pnpm_11_keeps_a_lockfile_for_each_project() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "pnpm@11.29.1",
+            runs: true,
+            ..Package::default()
+        },
+    ]);
+    let root = registry.project();
+    let npmrc = root.read(".npmrc");
+    root.write(
+        ".npmrc",
+        &format!("{npmrc}shared-workspace-lockfile=false\n"),
+    );
+    root.write(
+        "package.json",
+        r#"{"private": true, "workspaces": ["packages/*"]}"#,
+    );
+    let member = root.member("a");
+    member.write(
+        "package.json",
+        r#"{"name": "a", "version": "1.0.0", "dependencies": {"leaf": "1.0.0"}}"#,
+    );
+    root.nub(&["pm", "use", "nub"]);
+    root.nub(&["install"]);
+    root.nub(&["pm", "use", "pnpm@11.29.1"]);
+    let yaml = root.read("pnpm-workspace.yaml");
+    assert!(yaml.contains("sharedWorkspaceLockfile: false"), "{yaml}");
+    let npmrc = root.read(".npmrc");
+    assert!(!npmrc.contains("shared-workspace-lockfile"), "{npmrc}");
+    assert!(npmrc.starts_with("registry="), "{npmrc}");
+    root.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(member.installed("leaf"), "1.0.0");
+    assert!(member.dir.join("pnpm-lock.yaml").exists());
+}
+
 /// With a lockfile per project each has the root's overrides, spelled as the new package
 /// manager does.
 #[test]
