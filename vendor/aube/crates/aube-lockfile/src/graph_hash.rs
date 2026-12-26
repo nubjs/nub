@@ -35,7 +35,7 @@
 use crate::locked_key;
 use crate::{LockedPackage, LockfileGraph, dep_type_label, resolve_dep_edge};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Child-edge resolution uses [`resolve_dep_edge`] directly, in LOCKSTEP with
 // the linker's sibling-symlink keying (which resolves the same way). This is
@@ -221,6 +221,10 @@ pub fn compute_graph_hashes_full(
 ) -> GraphHashes {
     let mut deps_hash: FxHashMap<String, String> = FxHashMap::default();
     for cycle in dependency_cycles(graph) {
+        // Two entries of one version differ by their mark alone, so it stays where both
+        // are in the cycle (`npm::link_peers`).
+        let locked: BTreeSet<&str> = cycle.iter().map(|key| locked_key(key)).collect();
+        let marked = locked.len() < cycle.len();
         let own: BTreeMap<&str, String> = cycle
             .iter()
             .map(|dep_path| {
@@ -238,7 +242,10 @@ pub fn compute_graph_hashes_full(
                     };
                     // Only a member of this cycle has no hash yet.
                     let hash = deps_hash.get(&child).cloned();
-                    let hash = hash.unwrap_or_else(|| locked_key(&child).to_string());
+                    let hash = hash.unwrap_or_else(|| match marked {
+                        true => child.clone(),
+                        false => locked_key(&child).to_string(),
+                    });
                     deps.insert(alias, hash);
                 }
                 let hash = hash_canonical(&DepsHashInput {
@@ -258,7 +265,7 @@ pub fn compute_graph_hashes_full(
         // Every member reaches every other, so each one's hash covers them all.
         let members: BTreeMap<&str, &String> = own
             .iter()
-            .map(|(key, hash)| (locked_key(key), hash))
+            .map(|(key, hash)| (if marked { *key } else { locked_key(key) }, hash))
             .collect();
         let members = hash_canonical(&members);
         for dep_path in &cycle {

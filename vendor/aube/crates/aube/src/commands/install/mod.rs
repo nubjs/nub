@@ -83,9 +83,10 @@ pub use workspace::{
     unshared_lockfile_workspace_root, write_imported_lockfile,
 };
 pub(crate) use workspace::{
-    importer_project_dir, into_workspace_frame, link_projects_of_update, link_workspace_projects,
-    order_lifecycle_manifests, parse_installed_graph, parse_member_lockfile_with_kind,
-    parse_project_lockfile, per_project_lockfile_root, project_lockfile_graph,
+    importer_project_dir, into_workspace_frame, link_npm_peers, link_projects_of_update,
+    link_workspace_projects, order_lifecycle_manifests, parse_installed_graph,
+    parse_member_lockfile_with_kind, parse_project_lockfile, per_project_lockfile_root,
+    project_lockfile_graph,
 };
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
@@ -1217,6 +1218,22 @@ async fn run_inner(
     };
     let write_kind =
         source_kind_before.unwrap_or_else(|| super::default_lockfile_kind(&settings_ctx));
+    // Once `legacy-peer-deps` is switched, npm's next install takes the peers out of its
+    // lockfile or adds them. A frozen one leaves the file as it is.
+    let without_peers = aube_util::engine_context().legacy_peer_deps;
+    let peers_switched = source_kind_before.is_some_and(|kind| {
+        kind.is_npm()
+            && match without_peers {
+                true => aube_lockfile::npm::marks_peers(&lockfile_dir.join(kind.filename())),
+                false => crate::state::read_state_legacy_peer_deps(&cwd),
+            }
+    });
+    let peers_unlocked = peers_switched && !without_peers;
+    let rewrite_lockfile = opts.rewrite_lockfile || peers_switched;
+    let mode = match mode {
+        FrozenMode::Prefer if peers_switched => FrozenMode::Fix,
+        mode => mode,
+    };
     let optional_filter =
         settings::optional_filter(&manifest, &ws_config_shared, &settings_ctx, write_kind);
 
@@ -1437,6 +1454,7 @@ async fn run_inner(
                             link::resolve_node_linker(&settings_ctx)?,
                             &manifests,
                         )),
+                        legacy_peers: None,
                         database_peers: None,
                         optional_peer_hoist: None,
                     };
@@ -1482,7 +1500,8 @@ async fn run_inner(
             }
         }
         resolve::run_lockfile_only(resolve::LockfileOnlyInput {
-            rewrite_lockfile: opts.rewrite_lockfile,
+            rewrite_lockfile,
+            peers_unlocked,
             picks: &opts.picks,
             cwd: &cwd,
             mode,
@@ -1571,6 +1590,7 @@ async fn run_inner(
         resolved_node_linker,
     );
     let effective_gvs = materialization.uses_shared_store();
+    let legacy_peer_deps = aube_util::engine_context().legacy_peer_deps;
     if per_project_write_selection
         .as_ref()
         .is_some_and(|selected| selected.is_empty())
@@ -1584,12 +1604,16 @@ async fn run_inner(
     let link_scope = LinkScope {
         optional_filter: &optional_filter,
         projects: linked_projects(&relinked_importers),
+        legacy_peers: (legacy_peer_deps
+            && resolved_node_linker == aube_linker::NodeLinker::Isolated)
+            .then_some(manifests.as_slice()),
         database_peers: settings::resolve_database_peers(
             &settings_ctx,
             resolved_node_linker,
             &dependency_policy,
         ),
-        optional_peer_hoist: (effective_gvs && resolved_hoist).then(|| {
+        // npm's own tree has shown them everything there is to find.
+        optional_peer_hoist: (effective_gvs && resolved_hoist && !legacy_peer_deps).then(|| {
             aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
         }),
     };
@@ -1772,7 +1796,7 @@ async fn run_inner(
         let replaced = resolve::replaced_members(&cwd, graph, *kind, declared_manifests)?;
         warn_replaced_members(*kind, &replaced);
     }
-    let lockfile_behind = selected.is_some_and(|selected| selected.behind);
+    let lockfile_behind = selected.is_some_and(|selected| selected.behind || peers_switched);
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch
@@ -2198,7 +2222,7 @@ async fn run_inner(
                 lock_prewarm_inputs,
             );
             let lock_project_local_dep_paths = if effective_gvs {
-                gvs::legacy_vite_project_local_closure(&graph)
+                gvs::legacy_vite_project_local_closure(&lock_install_graph)
             } else {
                 Default::default()
             };
@@ -2411,6 +2435,7 @@ async fn run_inner(
                 read_package_hook,
             )?
             .with_missing_integrity_read(mode == FrozenMode::No)
+            .with_peers_unlocked(peers_unlocked)
             .with_picks(opts.picks.clone())
             .with_linked_manifest_reader({
                 let reads = resolver_reads.clone();
@@ -2963,6 +2988,9 @@ async fn run_inner(
                 return resolve_result.map(|_| unreachable!());
             }
             let mut graph = resolve_result.unwrap();
+            let npm_tree_is_one_file = write_kind.is_npm()
+                && lockfile_importer_key == "."
+                && (shared_workspace_lockfile || !has_workspace);
             // Snapshot per-direct-dep packument facts before dropping the
             // resolver — its `cache` field owns the only copy and the
             // install summary printer runs much later, well after the
@@ -3013,6 +3041,15 @@ async fn run_inner(
             // hash-only scalar entries from being mistaken for file paths.
             if matches!(write_kind, aube_lockfile::LockfileKind::Pnpm) {
                 graph.patched_dependencies = crate::patches::read_patched_dependencies(&cwd)?;
+            }
+            // What a package finds for its peers under npm's `legacy-peer-deps` is what
+            // npm's tree has, and the prewarm below links it.
+            if link_scope.legacy_peers.is_some() && npm_tree_is_one_file {
+                graph.npm_tree = aube_lockfile::npm::tree(
+                    &lockfile_dir.join(write_kind.filename()),
+                    &graph,
+                    &manifest,
+                );
             }
             tracing::debug!("Resolved {} packages", graph.packages.len());
             // Seed the chain index for diagnostic enrichment. Any
@@ -3332,10 +3369,8 @@ async fn run_inner(
                 // from the lockfile records and a fresh resolve takes from the
                 // writer's placement. Read before the write below replaces the
                 // file whose tree a rewrite keeps.
-                if write_kind.is_npm()
-                    && matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
-                    && lockfile_importer_key == "."
-                    && (shared_workspace_lockfile || !has_workspace)
+                if matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+                    && npm_tree_is_one_file
                 {
                     graph.npm_tree = aube_lockfile::npm::tree(
                         &lockfile_dir.join(write_kind.filename()),
@@ -3375,7 +3410,7 @@ async fn run_inner(
                         shared_workspace_lockfile,
                         has_workspace,
                         per_project_write_selection: lockfile_write_selection.clone(),
-                        rewrite_lockfile: opts.rewrite_lockfile,
+                        rewrite_lockfile,
                     };
                     lockfile_write_handle = Some(lockfile_write_overlap::spawn(write_inputs));
                 } else {
@@ -3392,7 +3427,7 @@ async fn run_inner(
                         shared_workspace_lockfile,
                         has_workspace,
                         lockfile_write_selection.as_ref(),
-                        opts.rewrite_lockfile,
+                        rewrite_lockfile,
                     )?;
                 }
             } else {
@@ -3439,7 +3474,7 @@ async fn run_inner(
             let skipped_by_selection = |dep_path: &str, pkg: &aube_lockfile::LockedPackage| {
                 install_graph.as_ref().is_some_and(|g| {
                     pkg.local_source.is_none()
-                        && !g.packages.contains_key(dep_path)
+                        && !g.holds(dep_path)
                         && !indices.contains_key(dep_path)
                 })
             };
@@ -3651,6 +3686,11 @@ async fn run_inner(
     //     The lockfile on disk is untouched.
     let graph_for_link =
         filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true);
+    // npm's peers can give one version several entries, where the resolve had one.
+    let package_indices = match link_scope.legacy_peers {
+        Some(_) => remap_indices_to_contextualized(package_indices, &graph_for_link),
+        None => package_indices,
+    };
     // The hoisted linker takes nothing from the prewarm, and its graph has npm's tree
     // only since the lockfile was written.
     debug_assert!(
@@ -4120,6 +4160,9 @@ struct LinkScope<'a> {
     /// The projects to link, or `None` for every one. See
     /// [`workspace::linked_workspace_selection`].
     projects: Option<std::collections::BTreeSet<String>>,
+    /// The manifest of every project, under npm's `legacy-peer-deps` in the isolated layout.
+    /// Packages and projects are linked to what npm's tree has for their peers then.
+    legacy_peers: Option<&'a [(String, aube_manifest::PackageJson)]>,
     /// `None` for a layout where a package finds what its manifest doesn't name without
     /// them, as under npm.
     database_peers: Option<aube_resolver::DatabasePeers<'a>>,
@@ -4203,6 +4246,13 @@ fn filter_graph_for_install(
     };
     // Before the projects are selected, or which of them an install names would decide what
     // a package that they share is linked to.
+    let mut selected = selected;
+    if let Some(manifests) = scope.legacy_peers {
+        aube_lockfile::npm::link_peers(&mut selected, |importer| {
+            let project = manifests.iter().find(|(path, _)| path == importer);
+            project.map(|(_, manifest)| manifest)
+        });
+    }
     let selected = match &scope.database_peers {
         Some(peers) => peers.link(selected, cwd),
         None => selected,

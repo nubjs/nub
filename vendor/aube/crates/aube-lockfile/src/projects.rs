@@ -24,6 +24,15 @@ pub fn locked_key(key: &str) -> &str {
     key.rfind(MARK).map_or(key, |at| &key[..at])
 }
 
+/// The key of one of several entries that a single install makes of `key`, told apart by
+/// `place`.
+pub(crate) fn marked_key(key: &str, place: &str) -> String {
+    format!(
+        "{key}{MARK}{})",
+        &blake3::hash(place.as_bytes()).to_hex()[..16]
+    )
+}
+
 fn unmark(key: &mut String) {
     key.truncate(locked_key(key).len());
 }

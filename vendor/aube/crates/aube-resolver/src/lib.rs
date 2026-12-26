@@ -60,7 +60,7 @@ pub use package_ext::{is_deprecation_allowed, unapplied_extension};
 pub use peer_context::{
     AutoInstalledPeers, DatabasePeers, PeerContextOptions, UnmetPeer, apply_peer_contexts,
     detect_unmet_peers, hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
-    remove_auto_installed_peers, resolve_lockfile_peers,
+    remove_auto_installed_peers, repair_lockfile_peers, resolve_lockfile_peers,
 };
 pub use platform::{OptionalFilter, SupportedArchitectures, is_supported};
 pub use primer::{
@@ -248,6 +248,8 @@ pub struct Resolver {
     archives_by_version: bool,
     /// See [`Resolver::with_missing_integrity_read`].
     missing_integrity_read: bool,
+    /// See [`Resolver::with_peers_unlocked`].
+    peers_unlocked: bool,
     /// See [`Resolver::with_preferred_versions`].
     preferred_versions: BTreeMap<String, Vec<String>>,
     /// Whether a lockfile that only its versions are read from has registries in its keys.

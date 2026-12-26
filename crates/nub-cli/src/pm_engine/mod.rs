@@ -1611,8 +1611,9 @@ pub(crate) fn cached_aube_manifest(
 }
 
 /// The config-scoping seams for a detached session: empty override and
-/// `packageExtensions` sources, so nothing the CWD project declares reaches
-/// the install, and a fresh Nub directory's trusted-deps toggle.
+/// `packageExtensions` sources and no `legacy-peer-deps`, so nothing the CWD
+/// project declares reaches the install, and a fresh Nub directory's
+/// trusted-deps toggle.
 fn apply_detached_config_scope() {
     let trusted = config_scope::honors_trusted_dependencies(config_scope::Role::Nub);
     aube_util::update_engine_context(|c| {
@@ -1621,6 +1622,7 @@ fn apply_detached_config_scope() {
         c.embedder_package_extensions = Some(Default::default());
         c.database_extends_first = false;
         c.manifest_extensions = None;
+        c.legacy_peer_deps = false;
     });
 }
 
@@ -1648,6 +1650,7 @@ pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
         c.override_selections = selections.unwrap_or(&OverrideSelection::ALL);
         // An npm project's `min-release-age` says nothing to pnpm.
         c.npm_release_age = false;
+        c.legacy_peer_deps = false;
     });
     apply_config_scope_as(config_scope::Role::Pnpm, root, ConfigScopeNoise::Silent)
 }
@@ -1775,16 +1778,11 @@ fn apply_config_scope_as(
             emit_scope_warnings(&format!("pnpm {release}"), &ignored);
         }
 
-        // Curated unsupported-config scan: FATAL-abort on the genuinely-hard
-        // load-bearing fields nub can't honor (a different graph the user
-        // wouldn't know about), WARN on the non-load-bearing-but-unsupported
-        // set. Runs last so the override scoping above is already applied.
-        match unsupported_config::scan_unsupported_config(role, root) {
-            unsupported_config::ScanResult::Fatal(err) => return Err(err),
-            unsupported_config::ScanResult::Warn(extra) => {
-                emit_scope_warnings(role.display(), &extra)
-            }
-        }
+        // Runs last so the override scoping above is already applied.
+        emit_scope_warnings(
+            role.display(),
+            &unsupported_config::scan_unsupported_config(role, root),
+        );
     }
     Ok(())
 }
@@ -3356,12 +3354,19 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         // the vendored catalogs by the one `ignoreCompatibilityDb` escape hatch.
         c.bundled_package_extensions = Some(compat_db::DATABASE);
     });
-    // pnpm's global config can name registries too, so this reads by the policy above.
+    // Both of these read config files by the policy above: pnpm's global config can name
+    // registries too.
     let named_registries = match &cwd {
         Some(cwd) if read_branded_pnpm_config => aube::commands::discover_named_registries(cwd),
         _ => Default::default(),
     };
-    aube_util::update_engine_context(|c| c.named_registries = named_registries);
+    let legacy_peer_deps = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. })
+        && (root.as_deref().or(cwd.as_deref()))
+            .is_some_and(aube_registry::config::npm_legacy_peer_deps);
+    aube_util::update_engine_context(|c| {
+        c.named_registries = named_registries;
+        c.legacy_peer_deps = legacy_peer_deps;
+    });
     CONFIG_POLICY_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     surface
 }

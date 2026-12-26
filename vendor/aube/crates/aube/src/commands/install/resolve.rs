@@ -126,6 +126,8 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub ws_package_versions: &'a HashMap<String, String>,
     pub write_lockfile: bool,
     pub rewrite_lockfile: bool,
+    /// See [`aube_resolver::Resolver::with_peers_unlocked`].
+    pub peers_unlocked: bool,
     pub picks: &'a aube_resolver::Picks,
     pub prog_ref: Option<&'a InstallProgress>,
 }
@@ -166,6 +168,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         ws_package_versions,
         write_lockfile,
         rewrite_lockfile,
+        peers_unlocked,
         picks,
         prog_ref,
     } = input;
@@ -324,6 +327,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         read_package_hook,
     )?
     .with_missing_integrity_read(mode == FrozenMode::No)
+    .with_peers_unlocked(peers_unlocked)
     .with_picks(picks.clone());
     let mut graph = if has_workspace {
         resolver
@@ -2661,6 +2665,14 @@ pub(super) fn resolve_lockfile_graph(
     // again would double-suffix every key.
     if kind.records_peer_contexts() {
         filter(&mut graph);
+        return graph;
+    }
+    // npm's `legacy-peer-deps`: no edge leads to a peer, and what only a peer reached in
+    // a lockfile made without the setting isn't installed, as with `npm ci`.
+    if kind.is_npm() && aube_util::engine_context().legacy_peer_deps {
+        aube_resolver::repair_lockfile_peers(&mut graph, package_extensions);
+        filter(&mut graph);
+        graph.retain_reached();
         return graph;
     }
     let peer_options = aube_resolver::PeerContextOptions {

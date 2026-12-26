@@ -1,4 +1,7 @@
-use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, UnlinkedMember};
+use crate::{
+    DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, LockfileSettings,
+    UnlinkedMember,
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -26,6 +29,25 @@ pub(crate) fn parse_str(
 ) -> Result<LockfileGraph, Error> {
     let raw = parse_raw(path, content, manifest)?;
     build_graph(path, content, raw, manifest, None)
+}
+
+/// Whether the lockfile at `path` has an entry that is there for a peer's sake alone, so
+/// that npm made it without `legacy-peer-deps`.
+pub fn marks_peers(path: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Marks {
+        #[serde(default)]
+        packages: BTreeMap<String, Mark>,
+    }
+    #[derive(Deserialize)]
+    struct Mark {
+        #[serde(default)]
+        peer: bool,
+    }
+    let marks = std::fs::read(path)
+        .ok()
+        .and_then(|content| serde_json::from_slice::<Marks>(&content).ok());
+    marks.is_some_and(|marks| marks.packages.values().any(|entry| entry.peer))
 }
 
 /// [`parse`], with what each of the workspace's `projects`, and of the `linked`
@@ -192,6 +214,8 @@ fn build_graph(
         }
     };
 
+    // Under `legacy-peer-deps` npm gives no package an edge to a peer.
+    let has_peers = !aube_util::engine_context().legacy_peer_deps;
     let mut graph = LockfileGraph {
         importers: BTreeMap::new(),
         packages: BTreeMap::new(),
@@ -204,6 +228,10 @@ fn build_graph(
                 .packages
                 .get("")
                 .and_then(|root| root.package_extensions_hash.clone()),
+        },
+        settings: LockfileSettings {
+            auto_install_peers: has_peers,
+            ..Default::default()
         },
         nested_peers: nested_peers(&raw),
         ..Default::default()
@@ -647,7 +675,7 @@ fn build_graph(
         // reachable keeps that classification and platform pruning can still
         // drop it.
         for peer_name in package_entry.peer_dependencies.keys() {
-            if resolved.contains_key(peer_name) {
+            if !has_peers || resolved.contains_key(peer_name) {
                 continue;
             }
             if let Some(target_install_path) =
@@ -742,7 +770,7 @@ fn build_graph(
     for (dep_name, specifier) in &root.dependencies {
         push_direct(dep_name, specifier, DepType::Production, &mut direct);
     }
-    for (dep_name, specifier) in required_peers_not_declared(&root) {
+    for (dep_name, specifier) in required_peers_not_declared(&root, has_peers) {
         push_direct(dep_name, specifier, DepType::Production, &mut direct);
     }
 
@@ -874,7 +902,7 @@ fn build_graph(
                     .map(|(name, spec)| (name, spec, DepType::Production)),
             )
             .chain(
-                required_peers_not_declared(package_entry)
+                required_peers_not_declared(package_entry, has_peers)
                     .map(|(name, spec)| (name, spec, DepType::Production)),
             )
         {
@@ -1096,11 +1124,14 @@ pub(super) fn inside_project(path: &str) -> bool {
 /// workspace member with a peer as `manifest adds <peer>@<range>` under
 /// `--frozen-lockfile` (apollo-server's `@apollo/cache-control-types`,
 /// socket.io's cluster adapter). An optional peer (`peerDependenciesMeta`)
-/// is never auto-installed, so it stays out.
+/// is never auto-installed, so it stays out, and so does every peer without
+/// `has_peers`.
 fn required_peers_not_declared(
     entry: &RawNpmPackage,
+    has_peers: bool,
 ) -> impl Iterator<Item = (&String, &String)> + '_ {
-    entry.peer_dependencies.iter().filter(|(name, _)| {
+    let peers = has_peers.then_some(&entry.peer_dependencies);
+    peers.into_iter().flatten().filter(|(name, _)| {
         !entry
             .peer_dependencies_meta
             .get(*name)

@@ -23004,6 +23004,371 @@ fn what_an_npm_project_does_not_take_is_left_out_where_it_can_be() {
     }
 }
 
+/// What [`legacy_peers_registry`]'s `plugin` exports: the `host` it finds.
+const WHAT_HOST: &str = "let host = 'no host'; try { host = require('host') } catch {}\n\
+    module.exports = host";
+
+/// `plugin` has the peer `host@1.0.0`. `x` and `y` have it too, and depend on each other.
+/// `uses` brings `host@2.0.0`, `m2` brings `host@1.0.0`, and both `m1` and `m2` bring `x`.
+fn legacy_peers_registry() -> Registry {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        runs: true,
+        ..package(spec, "")
+    };
+    Registry::start(&[
+        Package {
+            peers: &["host@1.0.0"],
+            ..package("plugin@1.0.0", WHAT_HOST)
+        },
+        package("host@1.0.0", "module.exports = 'host 1.0.0'"),
+        package("host@2.0.0", "module.exports = 'host 2.0.0'"),
+        Package {
+            dependencies: &["host@2.0.0"],
+            ..package("uses@1.0.0", "")
+        },
+        Package {
+            peers: &["ui@1.0.0"],
+            ..package("needs-ui@1.0.0", "module.exports = require('ui')")
+        },
+        Package {
+            dependencies: &["y@1.0.0"],
+            peers: &["host@1.0.0"],
+            ..package(
+                "x@1.0.0",
+                "module.exports = [require('host'), require('y')]",
+            )
+        },
+        Package {
+            dependencies: &["x@1.0.0"],
+            peers: &["host@1.0.0"],
+            ..package("y@1.0.0", WHAT_HOST)
+        },
+        package("x@2.0.0", ""),
+        package("y@2.0.0", ""),
+        Package {
+            dependencies: &["x@1.0.0"],
+            ..package("m1@1.0.0", "module.exports = require('x').join()")
+        },
+        Package {
+            dependencies: &["x@1.0.0", "host@1.0.0"],
+            ..package("m2@1.0.0", "module.exports = require('x').join()")
+        },
+        package("other@1.0.0", ""),
+        Package {
+            peers: &["host@1.0.0"],
+            runs: true,
+            ..package(
+                "tool@1.0.0",
+                "#!/usr/bin/env node\nconsole.log(require('host'))",
+            )
+        },
+        manager("pnpm@11.29.1"),
+        manager("yarn@1.22.22"),
+        manager("bun@1.5.0"),
+    ])
+}
+
+impl Project {
+    /// Write the manifest of a project with these `dependencies`.
+    fn depend_on(&self, manager: &str, dependencies: Value) {
+        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": manager,
+            "dependencies": dependencies });
+        self.write("package.json", &manifest.to_string());
+    }
+
+    /// Turn npm's `legacy-peer-deps` on or off.
+    fn legacy_peers(&self, on: bool) {
+        let line = "legacy-peer-deps=true\n";
+        let npmrc = self.read(".npmrc").replace(line, "");
+        self.write(".npmrc", &(npmrc + if on { line } else { "" }));
+    }
+
+    /// The packages that `package-lock.json` has, as `path@version`.
+    fn npm_locked(&self) -> Vec<String> {
+        let lock: Value = serde_json::from_str(&self.read("package-lock.json")).unwrap();
+        let packages = lock["packages"].as_object().unwrap().iter();
+        let locked = packages.filter_map(|(path, entry)| {
+            let path = path.replace("node_modules/", "");
+            let version = entry["version"].as_str()?;
+            (!path.is_empty()).then(|| format!("{path}@{version}"))
+        });
+        locked.collect()
+    }
+}
+
+/// With npm's `legacy-peer-deps`, no peer is installed, and a package loads what npm's tree
+/// has under the peer's name, in any version. Measured on npm 11.21 and 12.2.
+#[test]
+fn legacy_peer_deps_leaves_peers_out_and_links_what_npms_tree_has() {
+    let registry = legacy_peers_registry();
+    let plugin = "1.0.0";
+    for (dependencies, loads, locked) in [
+        (json!({ "plugin": plugin }), "no host", vec!["plugin@1.0.0"]),
+        (
+            json!({ "plugin": plugin, "host": "2.0.0" }),
+            "host 2.0.0",
+            vec!["host@2.0.0", "plugin@1.0.0"],
+        ),
+        (
+            json!({ "plugin": plugin, "uses": "1.0.0" }),
+            "host 2.0.0",
+            vec!["host@2.0.0", "plugin@1.0.0", "uses@1.0.0"],
+        ),
+    ] {
+        for linker in ["isolated", "hoisted"] {
+            let case = format!("{linker}, {dependencies}");
+            let project = registry.project();
+            project.depend_on("npm@11.21.3", dependencies.clone());
+            project.legacy_peers(true);
+            let npmrc = project.read(".npmrc");
+            project.write(".npmrc", &format!("{npmrc}node-linker={linker}\n"));
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(project.load("plugin"), loads, "{case}");
+            assert_eq!(project.npm_locked(), locked, "{case}");
+
+            let lockfile = project.read("package-lock.json");
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(project.load("plugin"), loads, "{case}, frozen");
+
+            // An out-of-range peer is no reason to place anything anew.
+            project.nub_outside_ci(&["add", "other@1.0.0"]);
+            let mut locked = locked.clone();
+            locked.push("other@1.0.0");
+            locked.sort_unstable();
+            assert_eq!(project.npm_locked(), locked, "{case}, added");
+            assert_eq!(project.load("plugin"), loads, "{case}, added");
+            project.nub_outside_ci(&["remove", "other"]);
+            assert_eq!(project.read("package-lock.json"), lockfile, "{case}");
+
+            // npm has the same tree without a lockfile.
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            std::fs::remove_file(project.dir.join("package-lock.json")).unwrap();
+            let npmrc = project.read(".npmrc");
+            project.write(".npmrc", &format!("{npmrc}lockfile=false\n"));
+            project.nub_outside_ci(&["install"]);
+            assert!(!project.dir.join("package-lock.json").exists(), "{case}");
+            assert_eq!(project.load("plugin"), loads, "{case}, no lockfile");
+        }
+    }
+}
+
+/// So does a member for a peer of its own, and a member can be what a package finds.
+#[test]
+fn legacy_peer_deps_links_the_peers_of_and_from_workspace_members() {
+    let registry = legacy_peers_registry();
+    let root = registry.project();
+    root.legacy_peers(true);
+    let manifest = json!({ "name": "root", "private": true, "packageManager": "npm@11.21.3",
+        "workspaces": ["packages/*"], "dependencies": { "needs-ui": "1.0.0" } });
+    root.write("package.json", &manifest.to_string());
+    let ui = json!({ "name": "ui", "version": "3.0.0", "peerDependencies": { "host": "1.0.0" } });
+    root.write("packages/ui/package.json", &ui.to_string());
+    root.write("packages/ui/index.js", WHAT_HOST);
+    let lib = |host: &str| {
+        let lib = json!({ "name": "lib", "version": "1.0.0", "devDependencies": { "host": host } });
+        root.write("packages/lib/package.json", &lib.to_string());
+    };
+
+    lib("2.0.0");
+    root.nub_outside_ci(&["install"]);
+    assert_eq!(root.load("needs-ui"), "host 2.0.0");
+    let check = root.run(&["peers", "check"]);
+    let issues = String::from_utf8_lossy(&check.stdout);
+    assert!(issues.contains("host@1.0.0: found 2.0.0"), "{issues}");
+    root.nub_outside_ci(&["install", "--prod"]);
+    assert_eq!(root.load("needs-ui"), "no host", "without dev dependencies");
+    // `npm ci` takes a lockfile whose version still fits, and no peer is missing from it.
+    lib("^2.0.0");
+    root.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(root.load("needs-ui"), "host 2.0.0", "from the lockfile");
+}
+
+/// `uses` depends on the published `host`, in the version that the workspace's own has.
+#[test]
+fn legacy_peer_deps_leads_a_workspace_project_to_its_sibling() {
+    let registry = legacy_peers_registry();
+    let root = registry.project();
+    root.legacy_peers(true);
+    let manifest = json!({ "name": "root", "private": true, "packageManager": "npm@11.21.3",
+        "workspaces": ["packages/*"] });
+    root.write("package.json", &manifest.to_string());
+    let host = json!({ "name": "host", "version": "2.0.0" });
+    root.write("packages/host/package.json", &host.to_string());
+    let app = json!({ "name": "app", "version": "1.0.0",
+        "dependencies": { "host": "2.0.0", "uses": "1.0.0" } });
+    root.write("packages/app/package.json", &app.to_string());
+    let sibling = std::fs::canonicalize(root.dir.join("packages/host")).unwrap();
+
+    for install in [
+        &["install"][..],
+        &["install", "--frozen-lockfile"],
+        &["add", "-w", "other@1.0.0"],
+    ] {
+        root.nub_outside_ci(install);
+        let found = found_from(&root.dir.join("packages/app"), "host");
+        assert_eq!(found, sibling, "{install:?}");
+    }
+}
+
+/// `x` and `y` sit in npm's tree twice, and each copy finds another `host`.
+#[test]
+fn legacy_peer_deps_keeps_the_copies_of_one_version_apart() {
+    let registry = legacy_peers_registry();
+    let project = registry.project();
+    let dependencies = json!({ "host": "2.0.0", "x": "2.0.0", "y": "2.0.0",
+        "m1": "1.0.0", "m2": "1.0.0" });
+    project.depend_on("npm@11.21.3", dependencies);
+    project.legacy_peers(true);
+    for install in [
+        &["install"][..],
+        &["install", "--frozen-lockfile"],
+        &["add", "other@1.0.0"],
+        &["prune"],
+    ] {
+        project.nub_outside_ci(install);
+        assert_eq!(project.load("m1"), "host 2.0.0,host 2.0.0", "{install:?}");
+        assert_eq!(project.load("m2"), "host 1.0.0,host 1.0.0", "{install:?}");
+    }
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("m1"), "host 2.0.0,host 2.0.0");
+    assert_eq!(project.load("m2"), "host 1.0.0,host 1.0.0");
+}
+
+/// Projects that share the store don't share `plugin` when it finds another `host` there.
+#[test]
+fn legacy_peer_deps_gives_each_project_on_one_store_its_own_peer() {
+    let projects = [
+        (false, json!({ "plugin": "1.0.0" }), "host 1.0.0"),
+        (true, json!({ "plugin": "1.0.0" }), "no host"),
+        (
+            true,
+            json!({ "plugin": "1.0.0", "uses": "1.0.0" }),
+            "host 2.0.0",
+        ),
+    ];
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+        let registry = legacy_peers_registry();
+        let installed = order.map(|at| {
+            let (legacy, dependencies, loads) = &projects[at];
+            let project = registry.project();
+            project.depend_on("npm@11.21.3", dependencies.clone());
+            project.legacy_peers(*legacy);
+            project.nub_shared_store(&["install"]);
+            (project, loads)
+        });
+        let store = std::fs::canonicalize(registry.root.join("home")).unwrap();
+        for (project, loads) in &installed {
+            assert_eq!(project.load("plugin"), **loads, "{order:?}");
+            let plugin = found_from(&project.dir, "plugin");
+            assert!(plugin.starts_with(&store), "{}", plugin.display());
+        }
+    }
+}
+
+/// npm's next install takes the peers out of the lockfile, or adds them again. What `uses`
+/// brought stays where it was.
+#[test]
+fn switching_legacy_peer_deps_changes_an_installed_project_as_npm_does() {
+    let registry = legacy_peers_registry();
+    let project = registry.project();
+    let dependencies = json!({ "plugin": "1.0.0", "uses": "1.0.0" });
+    project.depend_on("npm@11.21.3", dependencies);
+    let nested = ["plugin@1.0.0", "uses@1.0.0", "uses/host@2.0.0"].map(str::to_string);
+    let mut with_peer = nested.to_vec();
+    with_peer.insert(0, "host@1.0.0".into());
+
+    project.nub_outside_ci(&["install"]);
+    let first = project.read("package-lock.json");
+    assert_eq!(project.npm_locked(), with_peer);
+    for _ in 0..2 {
+        project.legacy_peers(true);
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.read("package-lock.json"), first, "frozen");
+        for again in [false, true] {
+            let said = project.nub_outside_ci(&["install"]);
+            assert_eq!(said.contains("Already up to date"), again, "on: {said}");
+            assert_eq!(project.npm_locked(), nested);
+            assert_eq!(project.load("plugin"), "no host");
+        }
+
+        project.legacy_peers(false);
+        for again in [false, true] {
+            let said = project.nub_outside_ci(&["install"]);
+            assert_eq!(said.contains("Already up to date"), again, "off: {said}");
+            assert_eq!(project.read("package-lock.json"), first);
+            assert_eq!(project.load("plugin"), "host 1.0.0");
+        }
+    }
+}
+
+/// npm reads it from the environment, the project's file and the user's, in this order, and
+/// no other package manager reads it.
+#[test]
+fn legacy_peer_deps_counts_where_npm_reads_it_and_in_npm_projects_alone() {
+    let registry = legacy_peers_registry();
+    let npm = "npm@11.21.3";
+    let (on, off) = ("legacy-peer-deps=true\n", "legacy-peer-deps=false\n");
+    for (home, manager, user, npmrc, env, loads) in [
+        ("user", npm, on, "", "", "no host"),
+        ("project", npm, on, off, "", "host 1.0.0"),
+        ("env", npm, "", off, "true", "no host"),
+        ("pnpm", "pnpm@11.29.1", on, on, "true", "host 1.0.0"),
+        ("bun", "bun@1.5.0", on, on, "true", "host 1.0.0"),
+        ("nub", "nub@0.12.0", on, on, "true", "host 1.0.0"),
+    ] {
+        let project = registry.project_at_home(home);
+        project.depend_on(manager, json!({ "plugin": "1.0.0" }));
+        project.write(".npmrc", &(project.read(".npmrc") + npmrc));
+        std::fs::write(project.home.join(".npmrc"), user).unwrap();
+        let mut install = project.command(&["install", "--no-frozen-lockfile"]);
+        let out = install.env("npm_config_legacy_peer_deps", env).output();
+        let out = out.expect("spawn nub");
+        assert!(out.status.success(), "{home}: {out:?}");
+        assert_eq!(project.load("plugin"), loads, "{home}");
+        // A tool that is fetched to run once isn't the project's.
+        let tool = project
+            .command(&["dlx", "tool"])
+            .output()
+            .expect("spawn nub");
+        let said = String::from_utf8_lossy(&tool.stdout);
+        assert_eq!(said.trim(), "host 1.0.0", "{home}: {tool:?}");
+    }
+}
+
+/// The next package manager doesn't know the setting. The packages keep what npm's tree gave
+/// them, and Nub says what the new one does about missing peers.
+#[test]
+fn a_switch_from_npm_says_that_legacy_peer_deps_has_no_effect() {
+    let registry = legacy_peers_registry();
+    for (to, note) in [
+        ("pnpm@11.29.1", "`autoInstallPeers: false`"),
+        ("nub", "`auto-install-peers=false`"),
+        ("bun@1.5.0", "installs missing peers"),
+        ("yarn@1.22.22", ""),
+    ] {
+        let project = registry.project();
+        let dependencies = json!({ "plugin": "1.0.0", "uses": "1.0.0" });
+        project.depend_on("npm@11.21.3", dependencies);
+        project.legacy_peers(true);
+        project.nub_outside_ci(&["install"]);
+        let said = project.nub(&["pm", "use", to]);
+        assert_eq!(
+            said.contains("legacy-peer-deps"),
+            !note.is_empty(),
+            "{said}"
+        );
+        assert!(said.contains(note), "{to}: {said}");
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("plugin"), "host 2.0.0", "{to}");
+    }
+}
+
 /// What a tag stands for while its version is too new, see `aube_util::TagStandIn`.
 #[test]
 fn a_tag_that_is_too_new_stands_for_what_the_projects_manager_takes() {

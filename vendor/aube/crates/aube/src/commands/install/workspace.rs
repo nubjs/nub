@@ -646,15 +646,40 @@ pub(crate) fn parse_installed_graph(
                 aube_resolver::platform::filter_graph(graph, &filter);
             }
         };
-        Ok(super::resolve::resolve_lockfile_graph(
-            graph,
-            kind,
-            root,
-            ctx,
-            &extensions,
-            filter,
-        ))
+        let mut graph =
+            super::resolve::resolve_lockfile_graph(graph, kind, root, ctx, &extensions, filter);
+        // What `prune` and `rebuild` look for on disk is as this layout links it.
+        let isolated = super::link::resolve_node_linker(ctx)
+            .is_ok_and(|linker| linker == aube_linker::NodeLinker::Isolated);
+        if host_only && isolated {
+            link_npm_peers(&mut graph, root, manifest);
+        }
+        Ok(graph)
     })
+}
+
+/// Under npm's `legacy-peer-deps`, link what `graph`, read from the lockfile at `root`, has
+/// for each peer. Its edges lead to none otherwise.
+pub(crate) fn link_npm_peers(
+    graph: &mut aube_lockfile::LockfileGraph,
+    root: &Path,
+    manifest: &aube_manifest::PackageJson,
+) {
+    if !aube_util::engine_context().legacy_peer_deps {
+        return;
+    }
+    let members: BTreeMap<String, aube_manifest::PackageJson> = (graph.importers.keys())
+        .filter(|importer| *importer != ".")
+        .filter_map(|importer| {
+            let path = root.join(importer).join("package.json");
+            let manifest = aube_manifest::PackageJson::from_path(&path).ok()?;
+            Some((importer.clone(), manifest))
+        })
+        .collect();
+    aube_lockfile::npm::link_peers(graph, |importer| match importer {
+        "." => Some(manifest),
+        member => members.get(member),
+    });
 }
 
 /// Reconstruct missing workspace-member importer entries from each

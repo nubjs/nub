@@ -4061,7 +4061,7 @@ impl<'a> ResolveDriver<'a> {
         let mut unlocked = self
             .unlocked_edges(task, locked_pkg, &child_ancestors)
             .await?;
-        for peer in self.aliased_peers(locked_pkg) {
+        for peer in self.unlocked_peers(locked_pkg) {
             unlocked.insert(peer.clone(), None);
         }
         let selection = self.resolver.override_selection;
@@ -5570,14 +5570,22 @@ impl<'a> ResolveDriver<'a> {
                 .is_none_or(|settled| settled.registry_name() == package)
     }
 
-    /// The peers of `locked_pkg` that an alias provided. It answers for the name only below
-    /// the package that has it and is no candidate elsewhere, so such a peer is supplied
-    /// again, as a fresh package's is. npm, Bun and Yarn lockfiles place the peer instead.
-    fn aliased_peers<'l>(&self, locked_pkg: &'l LockedPackage) -> Vec<&'l String> {
+    /// The peers of `locked_pkg` to supply again, as a fresh package's are, whatever the
+    /// lockfile has for them. An alias answers for the name only below the package that has
+    /// it and is no candidate elsewhere, so that is one it provided. npm, Bun and Yarn
+    /// lockfiles place the peer instead, but one that npm made with `legacy-peer-deps` has
+    /// it by chance or not at all.
+    fn unlocked_peers<'l>(&self, locked_pkg: &'l LockedPackage) -> Vec<&'l String> {
+        let peers = locked_pkg.peer_dependencies.keys();
+        if self.resolver.peers_unlocked {
+            let its_own = |name: &str| {
+                locked_pkg.is_own_dependency(name) || locked_pkg.lists_as_bundled(name)
+            };
+            return peers.filter(|name| !its_own(name)).collect();
+        }
         if locked_pkg.declared_dependencies_known {
             return Vec::new();
         }
-        let peers = locked_pkg.peer_dependencies.keys();
         let aliased = peers.filter(|name| {
             let edge = locked_pkg.dependencies.get(*name);
             edge.is_some_and(|edge| {

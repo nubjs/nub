@@ -127,6 +127,34 @@ fn an_empty_registry_is_kept_and_one_of_a_scope_is_none() {
     assert_eq!(cfg.registry_for("@acme/ui"), "/");
 }
 
+/// Measured on npm 11.21 and 12.2.
+#[test]
+fn legacy_peer_deps_is_on_for_what_npm_takes_as_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let on = |env: &[(&str, &str)], npmrc: &str| {
+        let path = dir.path().join(".npmrc");
+        std::fs::write(&path, npmrc).unwrap();
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let env: Vec<_> = env.collect();
+        super::load::legacy_peer_deps_in(&env, &parse_npmrc(&path).unwrap())
+    };
+    for (npmrc, expected) in [
+        ("", false),
+        ("legacy-peer-deps", true),
+        ("legacy-peer-deps = \"true\"", true),
+        ("legacy-peer-deps=0", true),
+        ("legacy-peer-deps=null", false),
+        ("legacy-peer-deps=true\nlegacy-peer-deps=false", false),
+        ("legacyPeerDeps=true", false),
+    ] {
+        assert_eq!(on(&[], npmrc), expected, "{npmrc}");
+    }
+    let (yes, no) = ("legacy-peer-deps=true", "legacy-peer-deps=false");
+    assert!(on(&[("NPM_CONFIG_LEGACY_PEER_DEPS", "true")], no));
+    assert!(!on(&[("npm_config_legacy_peer_deps", "false")], yes));
+    assert!(on(&[("npm_config_legacy_peer_deps", "")], yes));
+}
+
 #[test]
 fn yarnrc_translates_registry_and_scope_auth_but_never_the_layout_linker() {
     let entries = translate_yarnrc_content(

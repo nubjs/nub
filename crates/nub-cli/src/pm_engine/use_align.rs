@@ -335,6 +335,8 @@ pub(crate) struct Alignment {
     source: Option<LockfileGraph>,
     /// Where the packages come from that a pnpm lockfile has under a registry's name.
     registries: NamedRegistries,
+    /// The project leaves npm and its `legacy-peer-deps`.
+    left_out_peers: bool,
 }
 
 impl Alignment {
@@ -368,12 +370,16 @@ impl Alignment {
         if !berry {
             refuse_projects_listed_in_turn(root, target)?;
         }
+        let context = aube_util::engine_context();
         let mut alignment = Self {
             plan,
             projects: Vec::new(),
             source: None,
-            registries: aube_util::engine_context().named_registries.clone(),
+            registries: context.named_registries.clone(),
+            left_out_peers: context.legacy_peer_deps && target != "npm",
         };
+        // `target` has peers, so each package keeps the copies that npm's tree gives it.
+        aube_util::update_engine_context(|c| c.legacy_peer_deps = false);
         let (from, converts) = match &alignment.plan {
             AlignPlan::Fresh { .. } => return Ok(alignment),
             AlignPlan::Keep { kept: from, .. } | AlignPlan::Rename { from, .. } => (from, false),
@@ -485,6 +491,15 @@ impl Alignment {
         }
         if records_config {
             note_members_to_link(root, target)?;
+        }
+        // Yarn installs no missing peer either.
+        if self.left_out_peers && target != "yarn" {
+            let instead = match target {
+                "pnpm" => "; `autoInstallPeers: false` keeps missing peers out",
+                "nub" => "; `auto-install-peers=false` keeps missing peers out",
+                _ => ", which installs missing peers",
+            };
+            println!("  note: npm's legacy-peer-deps has no effect with {target}{instead}");
         }
         Ok(())
     }

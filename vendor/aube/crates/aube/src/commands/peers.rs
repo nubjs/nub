@@ -9,7 +9,7 @@
 //! lock. Exits non-zero when at least one unmet or missing peer is
 //! reported, so it's CI-friendly.
 
-use aube_lockfile::LockfileGraph;
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use miette::{Context, miette};
 use std::collections::BTreeMap;
 
@@ -66,7 +66,7 @@ async fn check(args: PeersCheckArgs) -> miette::Result<Option<i32>> {
 
     let manifest = super::load_manifest_or_default(&cwd)?;
 
-    let graph = match super::install::parse_installed_graph(&cwd, &manifest, false) {
+    let mut graph = match super::install::parse_installed_graph(&cwd, &manifest, false) {
         Ok(graph) => graph,
         Err(aube_lockfile::Error::NotFound(_)) => {
             return Err(miette!(
@@ -77,6 +77,7 @@ async fn check(args: PeersCheckArgs) -> miette::Result<Option<i32>> {
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
     };
 
+    super::install::link_npm_peers(&mut graph, &cwd, &manifest);
     let issues = collect_issues(&graph, &cwd);
 
     if args.json {
@@ -130,7 +131,6 @@ fn provider_version(
     graph: &LockfileGraph,
     project_root: &std::path::Path,
 ) -> Option<String> {
-    use aube_lockfile::LocalSource;
     let rel = match graph
         .edge_target(name, tail)
         .map(|key| &graph.packages[&key])
@@ -152,6 +152,21 @@ fn provider_version(
     pj.version
 }
 
+/// What a workspace member has under `name`. With npm's `legacy-peer-deps` its own peer is a
+/// row of the member, and the package that stands for the member has no edge.
+fn own_row_of_member<'g>(
+    graph: &'g LockfileGraph,
+    pkg: &LockedPackage,
+    name: &str,
+) -> Option<&'g String> {
+    let Some(LocalSource::Link(path)) = &pkg.local_source else {
+        return None;
+    };
+    let member = path.to_string_lossy().replace('\\', "/");
+    let row = (graph.importers.get(&member)?.iter()).find(|row| row.name == name)?;
+    Some(&row.dep_path)
+}
+
 fn collect_issues(graph: &LockfileGraph, project_root: &std::path::Path) -> Vec<Issue> {
     let mut out: Vec<Issue> = Vec::new();
     for pkg in graph.packages.values() {
@@ -166,7 +181,8 @@ fn collect_issues(graph: &LockfileGraph, project_root: &std::path::Path) -> Vec<
             // `dependencies` map after the peer-context pass. Values may
             // carry a nested suffix like "18.2.0(prop-types@15.8.1)" — strip
             // it to get the bare version for semver comparison.
-            let resolved_tail = pkg.dependencies.get(peer_name);
+            let resolved_tail = (pkg.dependencies.get(peer_name))
+                .or_else(|| own_row_of_member(graph, pkg, peer_name));
             match resolved_tail {
                 Some(tail) => {
                     let resolved_version = provider_version(peer_name, tail, graph, project_root);
