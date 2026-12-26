@@ -7,6 +7,7 @@ mod extensions;
 pub mod graph_hash;
 mod io;
 mod kept;
+mod kept_links;
 pub mod merge;
 pub mod npm;
 mod override_blocks;
@@ -169,6 +170,13 @@ pub struct LockfileGraph {
     /// ([`npm::install_tree`]), and a filter keeps what it reaches as well
     /// as what the graph's edges reach. Empty for every other format.
     pub npm_tree: BTreeMap<String, NpmNode>,
+    /// What a resolve took over of the copies in npm's tree
+    /// ([`Self::keep_tree`]), by install path, so that the write leaves them
+    /// alone. Read them with [`Self::npm_copies`], for a graph with a tree
+    /// has them there.
+    pub kept_npm_copies: BTreeMap<String, npm::NpmCopy>,
+    /// How `bun.lock` says it, for the next write to say it alike.
+    pub bun_file: BunFile,
     /// Resolved catalog entries, mirroring pnpm v9's top-level
     /// `catalogs:` block. Outer key is the catalog name (`default` for
     /// the unnamed `catalog:` field in `pnpm-workspace.yaml`); inner key
@@ -1132,6 +1140,24 @@ pub struct BundledPackage {
     /// `devOptional`, `peer`, `inBundle`): the writer adds those from where
     /// the bundling package lands.
     pub entry: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What only the text of a `bun.lock` tells.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BunFile {
+    /// The `packages` by their key (`a`, `a/b` for the copy of `b` right below `a`). A
+    /// package stays where it is, and as it is, unless something about it has changed.
+    pub places: BTreeMap<String, BunPlace>,
+    /// The keys of `patchedDependencies` in their order.
+    pub patches: Vec<String>,
+}
+
+/// One entry in the `packages` of a `bun.lock`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BunPlace {
+    pub dep_path: String,
+    /// The entry as it was read.
+    pub entry: Vec<serde_json::Value>,
 }
 
 /// The entry `bun.lock` has for a package shipped inside another package's tarball.
@@ -2137,7 +2163,7 @@ impl LockfileGraph {
 
     /// [`Self::transitive_closure`] along the edges `follow` accepts, given the
     /// package and the dependency's name.
-    fn closure_along<'a>(
+    pub fn closure_along<'a>(
         &self,
         roots: impl IntoIterator<Item = &'a str>,
         follow: impl Fn(&LockedPackage, &str) -> bool,
@@ -2480,27 +2506,6 @@ impl LockfileGraph {
             .retain(|dep_path, _| reached.contains(dep_path));
     }
 
-    /// The packages the importers reach through npm's tree alone, as Node
-    /// follows each edge from where its consumer sits. The graph keeps one
-    /// copy's edges per version, so another copy can reach a version no edge
-    /// of the graph reaches.
-    pub fn only_reached_through_npm_tree(&self) -> BTreeSet<String> {
-        if self.npm_tree.is_empty() {
-            return BTreeSet::new();
-        }
-        let direct = self.importers.values().flatten();
-        let by_edges = self.transitive_closure(direct.map(|dep| dep.dep_path.as_str()));
-        // The walk through the tree is worth making only when a package is left.
-        if self.packages.keys().all(|key| by_edges.contains(key)) {
-            return BTreeSet::new();
-        }
-        npm::reached(&self.importers, &self.packages, &self.npm_tree)
-            .into_iter()
-            .flatten()
-            .filter(|key| !by_edges.contains(key))
-            .collect()
-    }
-
     /// Every package the `importers` rows reach: by the graph's edges, and
     /// for a graph that records npm's tree, through that tree as Node
     /// follows each edge from where its consumer sits. npm can install one
@@ -2519,6 +2524,8 @@ impl LockfileGraph {
         );
         if let Some(through_tree) = npm::reached(importers, &self.packages, &self.npm_tree) {
             reached.extend(through_tree);
+        } else {
+            self.reach_npm_copies(&mut reached);
         }
         reached
     }
@@ -2609,6 +2616,8 @@ impl LockfileGraph {
             recorded_projects: self.recorded_projects.clone(),
             npm_tree: self.npm_tree.clone(),
             npm_header: self.npm_header.clone(),
+            kept_npm_copies: self.kept_npm_copies.clone(),
+            bun_file: self.bun_file.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             bun_lockfile_version: self.bun_lockfile_version,
@@ -2712,6 +2721,8 @@ impl LockfileGraph {
             // tree does not describe it.
             npm_tree: BTreeMap::new(),
             npm_header: self.npm_header.clone(),
+            kept_npm_copies: BTreeMap::new(),
+            bun_file: Default::default(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             bun_lockfile_version: self.bun_lockfile_version,
@@ -3003,6 +3014,9 @@ impl LockfileGraph {
         self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
         self.bun_lockfile_version = self.bun_lockfile_version.or(prior.bun_lockfile_version);
         self.registries_in_keys |= prior.registries_in_keys;
+        if self.bun_file.places.is_empty() {
+            self.bun_file = prior.bun_file.clone();
+        }
         // `patched_dependencies` (+ its hash sidecar) is deliberately
         // NOT carried forward: the patch config in the manifest /
         // workspace yaml is authoritative, and the CLI's

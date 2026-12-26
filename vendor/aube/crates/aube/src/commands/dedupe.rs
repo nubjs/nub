@@ -137,6 +137,14 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             .await
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies")?;
+        super::member_links::assert_members_linked(
+            &cwd,
+            kind,
+            projects,
+            &graph,
+            locked,
+            &Default::default(),
+        );
         hooks.finish(resolver, &cwd, project, &mut graph).await?;
 
         total += graph.packages.len();

@@ -3046,6 +3046,14 @@ async fn run_inner(
             let npm_tree_is_one_file = write_kind.is_npm()
                 && lockfile_importer_key == "."
                 && (shared_workspace_lockfile || !has_workspace);
+            crate::commands::member_links::assert_members_linked(
+                &cwd,
+                write_kind,
+                &manifests,
+                &graph,
+                existing_for_resolver,
+                &opts.picks,
+            );
             // Snapshot per-direct-dep packument facts before dropping the
             // resolver — its `cache` field owns the only copy and the
             // install summary printer runs much later, well after the

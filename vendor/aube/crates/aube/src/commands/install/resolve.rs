@@ -339,6 +339,14 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     }
     .map_err(miette::Report::new)
     .wrap_err("failed to resolve dependencies")?;
+    crate::commands::member_links::assert_members_linked(
+        cwd,
+        write_kind,
+        manifests,
+        &graph,
+        existing_for_resolver,
+        picks,
+    );
     drop(resolver);
     // Drain the readPackage stderr forwarders so every `ctx.log`
     // record they captured during resolve flushes to stdout before
@@ -370,8 +378,10 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         graph.patched_dependencies = crate::patches::read_patched_dependencies(cwd)?;
     }
     if lo_write_kind.is_npm() && write_lockfile {
+        let left = locked.map(super::bundles::without_their_bundles);
         super::bundles::fetch_and_record_bundled_packages(
             &mut graph,
+            &left.unwrap_or_default(),
             cwd,
             settings_ctx,
             client.clone(),

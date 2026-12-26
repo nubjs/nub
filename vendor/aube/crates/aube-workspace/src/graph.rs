@@ -177,7 +177,7 @@ impl<'a> Siblings<'a> {
     }
 
     /// `spec`, or what stands in for it if `manifest`, in `dir`, has `name` only as a peer.
-    fn peer_range<'s>(
+    pub fn peer_range<'s>(
         &'s self,
         dir: &Path,
         manifest: &PackageJson,

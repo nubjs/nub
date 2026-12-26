@@ -2716,6 +2716,87 @@ fn test_roundtrip_top_level_metadata() {
     assert_eq!(reparsed.catalogs["default"]["react"].specifier, "^18.2.0");
 }
 
+/// Bun goes by the registry for a new entry alone, and an older one can lack what the
+/// registry says today. Its patches stay in their order as well.
+#[test]
+fn an_entry_stays_as_the_lockfile_has_it() {
+    let sri = fake_sri('a');
+    let content = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "a": "1.0.0",
+        "b": "1.0.0",
+      }},
+    }},
+  }},
+  "patchedDependencies": {{
+    "z@1.0.0": "patches/z.patch",
+    "a@1.0.0": "patches/a.patch",
+  }},
+  "packages": {{
+    "a": ["a@1.0.0", "", {{ "optionalDependencies": {{ "gone": "1.0.0" }}, "peerDependencies": {{ "p": "*" }} }}, "{sri}"],
+
+    "b": ["b@1.0.0", "", {{ "dependencies": {{ "a": "1.0.0" }} }}, "{sri}"],
+
+    "b/a": ["a@1.0.0", "", {{ "peerDependencies": {{ "p": "*" }} }}, "{sri}"],
+  }}
+}}
+"#
+    );
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &content).unwrap();
+    let mut graph = parse(file.path()).unwrap();
+    let manifest = serde_json::json!({
+        "name": "root",
+        "dependencies": { "a": "1.0.0", "b": "1.0.0" },
+        "patchedDependencies": { "a@1.0.0": "patches/a.patch", "z@1.0.0": "patches/z.patch" },
+    });
+
+    let a = graph.packages.get_mut("a@1.0.0").unwrap();
+    a.has_install_script = true;
+    a.deprecated = Some("no longer kept up".to_string());
+    a.extra_meta
+        .insert("deprecated".into(), "no longer kept up".into());
+    assert_eq!(written(&graph, manifest.clone()), content);
+
+    // Once the entry is another one, it is what the graph has, but for the deprecation.
+    let address = "https://npm.example.com/a-1.0.0.tgz";
+    type Edit<'a> = &'a dyn Fn(&mut LockedPackage);
+    let edits: [(&str, Edit); 5] = [
+        ("integrity", &|a| a.integrity = Some(fake_sri('b'))),
+        ("address", &|a| a.tarball_url = Some(address.to_string())),
+        ("optional dependency", &|a| {
+            let (name, range) = ("b".to_string(), "1.0.0".to_string());
+            for section in [&mut a.dependencies, &mut a.declared_dependencies] {
+                section.insert(name.clone(), range.clone());
+            }
+            a.optional_dependencies.insert(name, range);
+        }),
+        ("peer", &|a| {
+            a.peer_dependencies.insert("q".to_string(), "*".to_string());
+        }),
+        ("optional peer", &|a| {
+            let meta = crate::PeerDepMeta { optional: true };
+            a.peer_dependencies_meta.insert("p".to_string(), meta);
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut graph = graph.clone();
+        edit(graph.packages.get_mut("a@1.0.0").unwrap());
+        let changed = written(&graph, manifest.clone());
+        assert!(
+            changed.contains(r#""hasInstallScript": true"#),
+            "{what}: {changed}"
+        );
+        assert!(!changed.contains("no longer kept up"), "{what}: {changed}");
+    }
+}
+
 /// Writes `graph` for the root manifest `manifest` and returns the lockfile.
 fn written(graph: &LockfileGraph, manifest: serde_json::Value) -> String {
     let file = tempfile::NamedTempFile::new().unwrap();

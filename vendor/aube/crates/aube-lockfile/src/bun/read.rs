@@ -694,13 +694,18 @@ fn build_graph(
         }
     }
 
+    let patches: Vec<String> = raw.patched_dependencies.keys().cloned().collect();
+    let patched_dependencies = raw.patched_dependencies.into_iter();
+    let patched_dependencies = patched_dependencies
+        .filter_map(|(selector, patch)| Some((selector, patch.as_str()?.to_string())))
+        .collect();
     let mut graph = LockfileGraph {
         importers,
         packages,
         bun_config_version: Some(raw.config_version),
         bun_lockfile_version: Some(raw.lockfile_version),
         overrides,
-        patched_dependencies: raw.patched_dependencies,
+        patched_dependencies,
         // Preserve bun's insertion order verbatim — dedupe to guard
         // against a hand-authored lockfile with repeats but never
         // reorder, so a re-emit is byte-identical to bun's own output.
@@ -722,6 +727,14 @@ fn build_graph(
         &entries,
         &key_info,
     );
+    let places = raw.packages.into_iter().filter_map(|(key, entry)| {
+        let (_, dep_path) = key_info.remove(&key)?;
+        Some((key, crate::BunPlace { dep_path, entry }))
+    });
+    graph.bun_file = crate::BunFile {
+        places: places.collect(),
+        patches,
+    };
     Ok(graph)
 }
 

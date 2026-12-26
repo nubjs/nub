@@ -1494,6 +1494,8 @@ pub(crate) fn parse_str(
         recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
         npm_header: Default::default(),
+        kept_npm_copies: BTreeMap::new(),
+        bun_file: Default::default(),
         catalogs,
         bun_config_version: None,
         bun_lockfile_version: None,

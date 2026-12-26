@@ -1,7 +1,9 @@
+use super::place;
 use super::platform;
 use super::projects::{self, Projects, ROOT};
+use crate::npm::canonical_key_from_dep_path;
 use crate::recorded_projects::ChangedField;
-use crate::{DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
+use crate::{BunPlace, DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
 use aube_util::path::normalize_dep_path;
 use aube_util::url::without_credentials;
@@ -12,10 +14,8 @@ use std::path::Path;
 
 /// Serialize a [`LockfileGraph`] as a bun text lockfile.
 ///
-/// Shares the hoist + nest algorithm with the npm writer via
-/// [`crate::npm::build_hoist_tree`]. The segment list per entry is
-/// rendered as bun's slash-delimited key form (`foo` or `parent/foo`),
-/// and each entry body is a 4-tuple array
+/// Each entry's place ([`place`]) is rendered as bun's slash-delimited
+/// key form (`foo` or `parent/foo`), and its body is a 4-tuple array
 /// `[ident, resolved, metadata, integrity]` matching the parser.
 ///
 /// Non-root workspace importers are emitted under their relative
@@ -42,7 +42,7 @@ pub fn write(
 fn repairs_alone<'g>(
     tree: &BTreeMap<Vec<String>, String>,
     canonical: &BTreeMap<String, &'g LockedPackage>,
-    roots: &[DirectDep],
+    roots: &[place::Root],
 ) -> BTreeSet<(String, &'g str)> {
     let mut alone = BTreeSet::new();
     let is_repair = |pkg: &LockedPackage, name: &str| pkg.repaired_peers().any(|it| it.0 == name);
@@ -141,7 +141,19 @@ pub(crate) fn render(
         canonical.insert(key.clone(), project);
         entries.insert(key.clone(), project);
     }
-    let tree = crate::npm::build_hoist_tree(path, &canonical, &all_roots)?;
+    let recorded = place::recorded(&graph.bun_file.places, &projects.path_scopes());
+    // Only a project's own key has sections, and few packages are projects.
+    let section = |key: &str, name: &str| {
+        let is_link = matches!(canonical[key].local_source, Some(LocalSource::Link(_)));
+        is_link.then(|| projects.section(key, name)).flatten()
+    };
+    let locked: place::Places = recorded
+        .iter()
+        .map(|(at, it)| (at.clone(), canonical_key_from_dep_path(&it.dep_path)))
+        .collect();
+    let tree = place::place(path, &canonical, &all_roots, &locked, section)?;
+    let entries_by_key: BTreeMap<&String, &BunPlace> =
+        locked.values().zip(recorded.values().copied()).collect();
     let repairs_alone = repairs_alone(&tree, &canonical, &all_roots);
     let cloned_over_ssh = cloned_over_ssh(graph, &canonical);
 
@@ -403,7 +415,7 @@ pub(crate) fn render(
             }
         }
         // Extras: anything bun wrote on the meta block that we don't
-        // model on `LockedPackage` (e.g. `deprecated`). Skip keys we've
+        // model on `LockedPackage`. Skip keys we've
         // already rendered to avoid duplicate slots — the serde-flatten
         // capture would include them only if the typed slot was missing.
         const MODELED_META_KEYS: &[&str] = &[
@@ -418,7 +430,9 @@ pub(crate) fn render(
             "hasInstallScript",
         ];
         for (k, v) in &pkg.extra_meta {
-            if MODELED_META_KEYS.contains(&k.as_str()) || k == crate::EXTRA_PRESERVE_TARBALL_URL {
+            // What the registry says of a package isn't in a `bun.lock`.
+            let is_known = k == crate::EXTRA_PRESERVE_TARBALL_URL || k == "deprecated";
+            if MODELED_META_KEYS.contains(&k.as_str()) || is_known {
                 continue;
             }
             meta.insert(k.clone(), v.clone());
@@ -554,12 +568,22 @@ pub(crate) fn render(
                 .as_deref()
                 .filter(|url| !under_npm_registry(url))
                 .unwrap_or_default();
-            Value::Array(vec![
+            let entry = [
                 Value::String(ident),
                 Value::String(registry.to_string()),
                 Value::Object(meta),
                 Value::String(integrity),
-            ])
+            ];
+            let same_place = recorded
+                .get(segs)
+                .filter(|_| locked[segs] == *canonical_key);
+            let recorded = same_place.or_else(|| entries_by_key.get(canonical_key));
+            match recorded {
+                Some(recorded) if still_holds(&recorded.entry, &entry) => {
+                    Value::Array(recorded.entry.clone())
+                }
+                _ => Value::Array(entry.into()),
+            }
         };
         package_entries.push((segs.clone(), entry));
     }
@@ -595,10 +619,19 @@ pub(crate) fn render(
         top_level_extras.push(("trustedDependencies".to_string(), Value::Array(arr)));
     }
     if !graph.patched_dependencies.is_empty() {
+        // Bun leaves them in the order of its lockfile, and adds others as the project
+        // lists them.
+        let listed = manifest.extra.get("patchedDependencies");
+        let listed = listed.and_then(Value::as_object).into_iter();
+        let listed = listed.flat_map(|listed| listed.keys());
+        let mut patches = graph.patched_dependencies.clone();
         let mut obj = serde_json::Map::new();
-        for (k, v) in &graph.patched_dependencies {
-            obj.insert(k.clone(), Value::String(v.clone()));
+        for selector in graph.bun_file.patches.iter().chain(listed) {
+            if let Some((selector, patch)) = patches.remove_entry(selector) {
+                obj.insert(selector, Value::String(patch));
+            }
         }
+        obj.extend(patches.into_iter().map(|(k, v)| (k, Value::String(v))));
         top_level_extras.push(("patchedDependencies".to_string(), Value::Object(obj)));
     }
     let overrides = recorded_overrides(graph, manifest);
@@ -664,6 +697,45 @@ pub(crate) fn render(
         &top_level_extras,
     );
     Ok(body)
+}
+
+/// Whether `recorded`, a lockfile's entry for a registry package, has everything that
+/// `entry` says of its dependencies. The rest is what the registry says today, such as a
+/// `libc` or an install script, and Bun goes by that for a new entry alone. It also
+/// keeps the names of optional dependencies that nobody can install.
+fn still_holds(recorded: &[Value], entry: &[Value; 4]) -> bool {
+    let [
+        recorded_ident,
+        recorded_registry,
+        recorded_meta,
+        recorded_integrity,
+    ] = recorded
+    else {
+        return false;
+    };
+    let [ident, registry, meta, integrity] = entry;
+    let section = |meta: &Value, name: &str| -> BTreeMap<String, Value> {
+        let section = meta.get(name).and_then(Value::as_object);
+        let rows = section.into_iter().flatten();
+        rows.map(|(name, range)| (name.clone(), range.clone()))
+            .collect()
+    };
+    let optional_peers = |meta: &Value| -> BTreeSet<String> {
+        let names = meta.get("optionalPeers").and_then(Value::as_array);
+        let names = names.into_iter().flatten().filter_map(Value::as_str);
+        names.map(str::to_string).collect()
+    };
+    let optional = section(recorded_meta, "optionalDependencies");
+    let mut still_optional = section(meta, "optionalDependencies").into_iter();
+    ident == recorded_ident
+        && registry == recorded_registry
+        && integrity == recorded_integrity
+        && section(meta, "dependencies") == section(recorded_meta, "dependencies")
+        && meta.get("bundled") == recorded_meta.get("bundled")
+        && still_optional.all(|(name, range)| optional.get(&name) == Some(&range))
+        && (section(meta, "peerDependencies").keys())
+            .eq(section(recorded_meta, "peerDependencies").keys())
+        && optional_peers(meta) == optional_peers(recorded_meta)
 }
 
 /// The repository and commit `pkg` comes from.

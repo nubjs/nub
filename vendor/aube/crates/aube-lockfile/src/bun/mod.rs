@@ -33,6 +33,7 @@
 
 mod bundle;
 mod jsonc;
+mod place;
 mod platform;
 mod projects;
 mod raw;

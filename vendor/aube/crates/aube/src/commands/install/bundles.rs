@@ -7,7 +7,7 @@
 
 use aube_lockfile::{BundledPackage, LocalSource, LockedPackage, LockfileGraph};
 use aube_store::PackageIndex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Whether `pkg` lists something as bundled and has no record of a bundle yet.
@@ -20,6 +20,38 @@ fn is_unread_bundler(pkg: &LockedPackage) -> bool {
             pkg.local_source,
             Some(LocalSource::Directory(_) | LocalSource::Link(_) | LocalSource::Portal(_))
         )
+}
+
+/// The bundlers that npm leaves without a bundle where `locked`, its lockfile as it was, has
+/// them so and it writes the lockfile and nothing else. The usual one is for another platform.
+/// npm opens the tarball of one that lacks something in range, but it looks for those from the
+/// root alone and follows no link to a project.
+pub(super) fn without_their_bundles(locked: &LockfileGraph) -> BTreeSet<&str> {
+    let bundlers = locked.packages.iter().filter(|(_, pkg)| {
+        !pkg.bundled_dependencies.is_empty()
+            && pkg.bundled_packages.as_ref().is_some_and(Vec::is_empty)
+    });
+    let bundlers: Vec<_> = bundlers.collect();
+    if bundlers.is_empty() {
+        return BTreeSet::new();
+    }
+    let rows = locked.importers.get(".").into_iter().flatten();
+    let seen = locked.closure_along(rows.map(|row| row.dep_path.as_str()), |pkg, _| {
+        !matches!(pkg.local_source, Some(LocalSource::Link(_)))
+    });
+    let lacks_some = |pkg: &LockedPackage| {
+        let mut ranges = pkg.bundled_dependencies.iter().filter_map(|name| {
+            let range = pkg.declared_dependencies.get(name)?;
+            Some((locked.dependency(pkg, name), range))
+        });
+        ranges.any(|(found, range)| {
+            !found.is_some_and(|found| aube_semver::satisfies(&found.version, range))
+        })
+    };
+    let left = bundlers.into_iter();
+    left.filter(|(dep_path, pkg)| !(seen.contains(*dep_path) && lacks_some(pkg)))
+        .map(|(dep_path, _)| dep_path.as_str())
+        .collect()
 }
 
 /// Read each bundler's bundle from the package index this run fetched or
@@ -56,13 +88,16 @@ pub(super) fn record_bundled_packages(
 /// `--lockfile-only` fetches nothing else, but npm's `--package-lock-only`
 /// extracts every bundler's tarball to read its bundle (`buildIdealTree`
 /// cracks it open), so this fetches the bundlers into the store first.
+/// Those in `left` stay as they are.
 pub(super) async fn fetch_and_record_bundled_packages(
     graph: &mut LockfileGraph,
+    left: &BTreeSet<&str>,
     cwd: &std::path::Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     client: Arc<aube_registry::client::RegistryClient>,
 ) {
     let bundlers: BTreeMap<String, LockedPackage> = (graph.packages.iter())
+        .filter(|(key, _)| !left.contains(aube_lockfile::without_peers(key)))
         .filter(|(_, pkg)| is_unread_bundler(pkg))
         .map(|(dep_path, pkg)| (dep_path.clone(), pkg.clone()))
         .collect();

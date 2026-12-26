@@ -419,6 +419,14 @@ impl<'g> Binding<'g> {
         self.place_from(first);
     }
 
+    /// The packages that no importer leads to.
+    pub fn unplaced(&self) -> Vec<&'g str> {
+        let placed: FxHashSet<PackageId> = self.copies.iter().map(|copy| copy.package).collect();
+        let packages = self.packages.iter().enumerate();
+        let unplaced = packages.filter(|(package, _)| !placed.contains(package));
+        unplaced.map(|(_, package)| package.key).collect()
+    }
+
     /// The peers that a package or anything below it can take from above the
     /// package, which are those that tell two copies of it apart.
     fn escaping(&self, package: PackageId) -> impl Iterator<Item = Peer> + use<> {

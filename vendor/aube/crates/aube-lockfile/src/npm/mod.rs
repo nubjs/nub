@@ -10,13 +10,17 @@
 //! unique `(name, version)` pair, discarding the nesting (aube uses a
 //! hoisted virtual store layout). On write, we walk the flat graph and
 //! rebuild a hoist + nest layout so consumers (npm, aube's own parser)
-//! get a valid v3 package-lock.json back.
+//! get a valid package-lock.json back, in version 2 where the file it
+//! replaces is.
 //!
 //! v1 lockfiles (npm 5-6, uses nested `dependencies` tree) are rejected.
 
 mod bundle;
+mod copies;
+mod existing;
 mod install_tree;
 mod layout;
+mod legacy;
 mod linked_peers;
 mod place;
 mod raw;
@@ -25,12 +29,12 @@ mod source;
 mod write;
 
 pub use bundle::read_bundle;
+pub use copies::NpmCopy;
 pub(crate) use install_tree::reached;
 pub use install_tree::{InstallSlot, install_tree};
 use layout::is_folder;
 pub(crate) use layout::{
-    build_hoist_tree, canonical_child, canonical_key_from_dep_path, check_edges, dep_path_tail,
-    dep_value_as_version,
+    canonical_child, canonical_key_from_dep_path, check_edges, dep_path_tail, dep_value_as_version,
 };
 pub use linked_peers::link_peers;
 pub(crate) use read::parse_str;

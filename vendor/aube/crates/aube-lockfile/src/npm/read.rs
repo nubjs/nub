@@ -191,7 +191,10 @@ fn parse_raw(
     // `"packages": {}`. Normalize each key/target down to its canonical
     // project-relative form (everything from the first `node_modules/`
     // segment) up front so the rest of the reader is climb-prefix-blind.
-    normalize_install_path_prefixes(&mut raw);
+    normalize_install_path_prefixes(&mut raw.packages, |entry| match entry.link {
+        true => entry.resolved.as_mut(),
+        false => None,
+    });
     Ok(raw)
 }
 
@@ -1536,37 +1539,33 @@ impl<'de: 'a, 'a> serde::Deserialize<'de> for Members<'a> {
     }
 }
 
-/// Rewrite every `packages` key and every `link.resolved` target to its
-/// canonical project-relative form (see [`canonical_install_path`]) so
+/// Rewrite every `packages` key and every link's target to its canonical
+/// project-relative form (see [`canonical_install_path`]) so
 /// `--prefix`-written lockfiles read identically to in-directory ones.
 /// A no-op where npm wrote project-relative paths. There a path that climbs
 /// belongs to a linked folder outside the project, whose own
 /// `../shared/node_modules/foo` must not pass for the project's `foo`.
-pub(super) fn normalize_install_path_prefixes(raw: &mut super::raw::RawNpmLockfile) {
-    let mut installed = raw
-        .packages
+///
+/// `link_target` gives the `resolved` of a link. That of any other package is an address,
+/// which stays as it is.
+pub(super) fn normalize_install_path_prefixes<E>(
+    packages: &mut BTreeMap<String, E>,
+    link_target: impl Fn(&mut E) -> Option<&mut String>,
+) {
+    let mut installed = packages
         .keys()
         .filter(|path| path.contains("node_modules/"));
     if installed.any(|path| canonical_install_path(path) == path.as_str()) {
         return;
     }
-
-    let old = std::mem::take(&mut raw.packages);
-    for (key, mut pkg) in old {
-        // Only `link.resolved` is an install-path target that must be
-        // canonicalized to match the rewritten keys. A non-link
-        // `resolved` is a tarball URL and must be left verbatim.
-        if pkg.link
-            && let Some(resolved) = pkg.resolved.as_deref()
-        {
-            let canonical = canonical_install_path(resolved);
-            if canonical != resolved {
-                pkg.resolved = Some(canonical.to_string());
-            }
+    for (path, mut entry) in std::mem::take(packages) {
+        if let Some(target) = link_target(&mut entry) {
+            *target = canonical_install_path(target).to_string();
         }
-        let canonical_key = canonical_install_path(&key).to_string();
         // First write wins, mirroring the rest of the reader's
         // dedupe-by-canonical-path behavior.
-        raw.packages.entry(canonical_key).or_insert(pkg);
+        packages
+            .entry(canonical_install_path(&path).to_string())
+            .or_insert(entry);
     }
 }

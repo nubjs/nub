@@ -42,6 +42,7 @@ pub mod list;
 pub(crate) mod locked_versions;
 pub mod login;
 pub mod logout;
+pub(crate) mod member_links;
 pub mod node;
 pub mod npm_fallback;
 pub mod npmrc;

@@ -8,12 +8,14 @@
 //! package it leaves one that an override should have moved.
 
 use crate::local_source::{is_declared_source, is_non_registry_specifier};
+use aube_lockfile::npm::NpmCopy;
 use aube_lockfile::{
     LocalSource, LockedPackage, LockfileGraph, NpmNode, Projects, SectionPrecedence,
 };
 use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideRule, OverrideSelection, compile};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -208,7 +210,8 @@ pub fn unasked_dependency(
     };
 
     let (ignored, outside) = (BTreeSet::new(), Blocks::default());
-    let mut queue: Vec<(&str, Blocks)> = Vec::new();
+    // Each with whether only a further copy of a package leads there.
+    let mut queue: Vec<((&str, bool), Blocks)> = Vec::new();
     let mut unasked: Vec<Unasked> = Vec::new();
     for (path, manifest) in projects.manifests.iter().chain(&linked) {
         let parent = aube_lockfile::project_ident(path, manifest, selection);
@@ -252,7 +255,7 @@ pub fn unasked_dependency(
                 peer: own.is_none().then_some(&*dep.dep_path),
                 reason: reason(aube_lockfile::project_label(path), declared, locked, wanted),
             }));
-            queue.push((&dep.dep_path, below));
+            queue.push(((&dep.dep_path, false), below));
         }
     }
     if asked_by == AskedBy::Projects {
@@ -261,13 +264,28 @@ pub fn unasked_dependency(
         return found.map(|it| it.reason);
     }
 
-    let mut reached: BTreeMap<&str, Vec<Blocks>> = BTreeMap::new();
-    let mut below: BTreeMap<&str, Vec<Unasked>> = BTreeMap::new();
-    while let Some((dep_path, blocks)) = queue.pop() {
+    // Only an override can ask for something else in a further copy (below), and only in place
+    // of a version that it doesn't allow.
+    let is_overruled = |locked: &LockedPackage| {
+        let rules = rules.iter().filter(|rule| rule.target.name == locked.name);
+        let mut wanted = rules.filter_map(|rule| rule.replacement.as_deref());
+        wanted.any(|wanted| !can_stand_for(locked, wanted, Some(projects.root)))
+    };
+    let npm_copies = match graph.packages.values().any(is_overruled) {
+        true => graph.npm_copies(),
+        false => Cow::default(),
+    };
+    let mut copies: BTreeMap<&str, Vec<&NpmCopy>> = BTreeMap::new();
+    for copy in npm_copies.values() {
+        copies.entry(&copy.package).or_default().push(copy);
+    }
+    let mut reached: BTreeMap<(&str, bool), Vec<Blocks>> = BTreeMap::new();
+    let mut below: BTreeMap<(&str, bool), Vec<Unasked>> = BTreeMap::new();
+    while let Some(((dep_path, in_copy), blocks)) = queue.pop() {
         let Some(package) = graph.packages.get(dep_path) else {
             continue;
         };
-        let known = reached.entry(dep_path).or_default();
+        let known = reached.entry((dep_path, in_copy)).or_default();
         // npm locks what a linked directory depends on as a project's.
         if known.contains(&blocks) || matches!(package.local_source, Some(LocalSource::Link(_))) {
             continue;
@@ -280,17 +298,23 @@ pub fn unasked_dependency(
         };
         let mut wrong = Vec::new();
         let edges = (package.dependencies.iter())
-            .filter(|(name, _)| !package.bundled_dependencies.contains(name));
-        for (name, edge) in edges {
+            .filter(|(name, _)| !package.bundled_dependencies.contains(name))
+            .filter_map(|(name, edge)| {
+                let key = graph.edge_target(name, edge)?;
+                Some((name, graph.packages.get_key_value(&key)?, in_copy))
+            });
+        let further = copies.get(dep_path).into_iter().flatten();
+        let further = further
+            .flat_map(|copy| &copy.finds)
+            .filter_map(|(name, key)| Some((name, graph.packages.get_key_value(key)?, true)));
+        for (name, (key, locked), in_copy) in edges.chain(further) {
             let own = package.declared_dependencies.get(name);
             let Some(range) = own.or_else(|| package.peer_dependencies.get(name)) else {
                 continue;
             };
-            let target = graph.edge_target(name, edge);
-            let target = target.and_then(|key| graph.packages.get_key_value(&key));
-            let Some((key, locked)) = target.filter(|(_, locked)| !is_settled(locked)) else {
+            if package.ships(name) || is_settled(locked) {
                 continue;
-            };
+            }
             let declared = Declared {
                 name,
                 range,
@@ -298,10 +322,11 @@ pub fn unasked_dependency(
             };
             let (wanted, below) = overrides.wanted(declared, locked, above);
             // npm repairs no copy below a workspace project while another one has what the
-            // package declares, and neither does the writer.
+            // package declares, and neither does the writer. A resolve gives a further copy
+            // another version for an override alone.
             let wanted = wanted.filter(|wanted| {
                 let fits = |held: &LockedPackage| can_stand_for(held, range, None);
-                *wanted != range || !graph.an_npm_copy_finds(dep_path, name, fits)
+                *wanted != range || !(in_copy || graph.an_npm_copy_finds(dep_path, name, fits))
             });
             if own.is_some() {
                 depended_on.insert(key);
@@ -311,9 +336,9 @@ pub fn unasked_dependency(
                 peer: own.is_none().then_some(key),
                 reason: reason(&package.spec_key(), declared, locked, wanted),
             }));
-            queue.push((key, below));
+            queue.push(((key, in_copy), below));
         }
-        match below.entry(dep_path) {
+        match below.entry((dep_path, in_copy)) {
             Entry::Vacant(entry) => {
                 entry.insert(wrong);
             }
@@ -422,6 +447,35 @@ mod tests {
         assert_eq!(found.as_deref(), Some(reason));
         let below_wrap = unasked(LOCK, "wrap", json!({ "wrap": { "deep": "2.0.0" } }));
         assert_eq!(below_wrap, of_mid("2.0.0"));
+        // A second `mid` finds another `deep`, and that one a `leaf` of its own.
+        let copy = LOCK.replace(
+            r#""node_modules/wrap": {"#,
+            r#""node_modules/wrap/node_modules/deep": {
+      "version": "1.1.0",
+      "dependencies": { "leaf": "^1.0.0" }
+    },
+    "node_modules/wrap/node_modules/leaf": { "version": "2.0.0" },
+    "node_modules/wrap/node_modules/mid": {
+      "version": "1.0.0",
+      "integrity": "sha512-mid==",
+      "dependencies": { "deep": "^1.0.0" }
+    },
+    "node_modules/wrap": {"#,
+        );
+        let below_copy =
+            "an override asks for leaf 1.0.0 in deep@1.1.0, but the lockfile has 2.0.0";
+        for (overrides, expected) in [
+            (json!({}), None),
+            (json!({ "deep": "^1.1.0" }), None),
+            (
+                json!({ "deep": "1.2.0" }),
+                Some("an override asks for deep 1.2.0 in mid@1.0.0, but the lockfile has 1.1.0"),
+            ),
+            (json!({ "leaf": "1.0.0" }), Some(below_copy)),
+        ] {
+            let found = unasked(&copy, "mid wrap", overrides.clone());
+            assert_eq!(found.as_deref(), expected, "{overrides}");
+        }
         // The project's own `host` is the peer too, and no override moves that.
         let wrap = r#""wrap": "^1.0.0" }"#;
         let provided = LOCK.replace(wrap, &wrap.replace(" }", r#", "host": "^1.0.0" }"#));
