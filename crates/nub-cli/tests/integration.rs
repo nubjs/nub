@@ -10979,6 +10979,7 @@ fn a_script_behind_options_of_run_leads_with_the_run_hint() {
         ("-C elsewhere solo", "nub -C elsewhere run solo"),
         ("--if-present e2e", "nub --if-present run e2e"),
     ] {
+        let meant = meant.replace('\'', if cfg!(windows) { "\"" } else { "'" });
         let (stdout, stderr, passes) = nub(line);
         assert!(!passes && stdout.is_empty(), "nub {line}: {stdout}");
         assert!(

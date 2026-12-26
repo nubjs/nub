@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::Pm;
+use crate::workspace::shell_escape::command_to_copy;
 
 // ---------------------------------------------------------------------------
 // Shim names and the decision core
@@ -658,7 +659,7 @@ pub fn safe_redirect(pinned: Pm, args: &[String]) -> Option<String> {
         // No honest same-verb suggestion exists — don't fabricate one.
         format!("use {pinned}")
     } else {
-        format!("{pinned} {}", args.join(" "))
+        command_to_copy(&pinned.to_string(), args)
     })
 }
 
@@ -2689,6 +2690,12 @@ pub(super) mod tests {
         assert_eq!(
             safe_redirect(Pm::Npm, &v(&["ci"])).as_deref(),
             Some("npm ci")
+        );
+        // A shell would read the `>` of a range as a redirect.
+        let quote = if cfg!(windows) { '"' } else { '\'' };
+        assert_eq!(
+            safe_redirect(Pm::Pnpm, &v(&["add", "ms@>=2"])),
+            Some(format!("pnpm add {quote}ms@>=2{quote}"))
         );
         // No verb to redirect → None, the caller drops its "run instead" line:
         // a bare `npm` names nothing to swap, and a flags-only `npm --version`
