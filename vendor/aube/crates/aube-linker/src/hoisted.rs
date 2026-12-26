@@ -982,7 +982,6 @@ fn materialize_hoisted_node(
     pkg: &LockedPackage,
     package_indices: &BTreeMap<String, PackageIndex>,
     root_dir: &Path,
-    nm: &Path,
 ) -> Result<NodeOutcome, Error> {
     let mut stats = LinkStats::default();
 
@@ -1002,10 +1001,7 @@ fn materialize_hoisted_node(
             crate::mkdirp(parent)?;
         }
         crate::try_remove_entry(&pkg_dir);
-        let link_parent = pkg_dir.parent().unwrap_or(nm);
-        let rel_target = pathdiff::diff_paths(&abs_target, link_parent).unwrap_or(abs_target);
-        crate::sys::create_dir_link(&rel_target, &pkg_dir)
-            .map_err(|e| Error::Io(pkg_dir.clone(), e))?;
+        crate::sys::link_folder(&pkg.name, &abs_target, &pkg_dir)?;
         return Ok(NodeOutcome {
             stats,
             placement: Some((dep_path.to_string(), pkg_dir)),
@@ -1247,9 +1243,6 @@ pub(crate) fn materialize_plan(
         }
     }
 
-    // Fallback `nm` for the (unreachable) `link:` node whose `pkg_dir` has
-    // no parent; every real placement lives under an importer's tree.
-    let root_nm = plan.nodes[plan.root_idx].nm_dir.clone();
     // An importer's own directory is never refilled.
     let mut reused: Vec<bool> = plan.nodes.iter().map(|n| n.pkg_dir.is_none()).collect();
     let parallelism = linker.link_parallelism();
@@ -1260,13 +1253,20 @@ pub(crate) fn materialize_plan(
             let (Some(target), Some(pkg_dir)) = (&node.link, &node.pkg_dir) else {
                 continue;
             };
-            let link_parent = pkg_dir.parent().unwrap_or(&root_nm);
-            crate::mkdirp(link_parent)?;
+            let parent = node.parent.unwrap_or(plan.root_idx);
+            let name = pkg_dir.strip_prefix(&plan.nodes[parent].nm_dir);
+            let name = name.unwrap_or(pkg_dir).to_string_lossy();
+            crate::mkdirp(pkg_dir.parent().unwrap_or(pkg_dir))?;
             crate::try_remove_entry(pkg_dir);
-            let rel_target =
-                pathdiff::diff_paths(target, link_parent).unwrap_or_else(|| target.clone());
-            crate::sys::create_dir_link(&rel_target, pkg_dir)
-                .map_err(|e| Error::Io(pkg_dir.clone(), e))?;
+            match crate::sys::link_folder(&name, target, pkg_dir) {
+                // npm links each project of a workspace, whether anything uses it or not.
+                Err(Error::NoFolderLinks { .. })
+                    if !crate::sys::needed_links(graph).any(|(needed, _)| needed == name) =>
+                {
+                    continue;
+                }
+                made => made?,
+            }
             for dep_path in node.dep_path.iter().chain(&node.more_dep_paths) {
                 placements.record(dep_path, pkg_dir.clone());
             }
@@ -1308,7 +1308,6 @@ pub(crate) fn materialize_plan(
                         pkg,
                         package_indices,
                         root_dir,
-                        &root_nm,
                     )
                 })
                 .collect()

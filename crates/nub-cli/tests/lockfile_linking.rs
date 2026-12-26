@@ -2245,6 +2245,206 @@ fn a_yarn_lockfile_tells_which_archive_is_not_at_the_usual_address() {
     }
 }
 
+/// A drive on which links to folders don't work: a file system that has none, or on
+/// Windows this machine's share, on which they lead nowhere.
+struct DriveWithoutLinks {
+    dir: PathBuf,
+}
+
+impl DriveWithoutLinks {
+    /// `None` on somebody's own machine that would ask for a password.
+    fn mount() -> Option<Self> {
+        let scratch = tmpdir();
+        let dir = scratch.join("drive");
+        std::fs::create_dir(&dir).unwrap();
+        if cfg!(windows) {
+            let share = dir.to_str().unwrap().replacen(':', "$", 1);
+            // Node drops the host `localhost` from the address of a file.
+            let dir = PathBuf::from(format!(r"\\127.0.0.1\{share}"));
+            return Self::or_skip(dir.is_dir().then_some(Self { dir }), "the share");
+        }
+        let mount = if cfg!(target_os = "macos") {
+            "hdiutil create -size 40m -fs ExFAT -volname nub image.dmg &&
+             hdiutil attach -nobrowse -mountpoint drive image.dmg"
+        } else {
+            "PATH=$PATH:/sbin:/usr/sbin; truncate -s 40M image && mkfs.vfat image &&
+             sudo -n mount -o loop,uid=$(id -u) image drive"
+        };
+        let mounted = Self::sh(&scratch, mount);
+        let drive = mounted.status.success().then_some(Self { dir });
+        Self::or_skip(drive, &String::from_utf8_lossy(&mounted.stderr))
+    }
+
+    fn sh(dir: &Path, line: &str) -> std::process::Output {
+        let mut shell = scratch::command("sh");
+        shell.args(["-c", line]).current_dir(dir).output().unwrap()
+    }
+
+    fn or_skip(drive: Option<Self>, why: &str) -> Option<Self> {
+        let own_machine = ["GITHUB_ACTIONS", "__NUB_DISPOSABLE_HOST"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none());
+        assert!(drive.is_some() || own_machine, "no drive: {why}");
+        drive
+    }
+}
+
+impl Drop for DriveWithoutLinks {
+    fn drop(&mut self) {
+        let line = if cfg!(windows) {
+            return;
+        } else if cfg!(target_os = "macos") {
+            "hdiutil detach -force drive"
+        } else {
+            "sudo -n umount drive"
+        };
+        Self::sh(self.dir.parent().unwrap(), line);
+    }
+}
+
+/// The isolated layout is made of links to folders. Without them the flat one works, and
+/// only a project that another one depends on can't be brought in.
+#[test]
+fn a_drive_without_folder_links_gets_the_flat_layout() {
+    let Some(drive) = DriveWithoutLinks::mount() else {
+        return;
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            bin: &["tool"],
+            source: "console.log(module.exports = require('leaf'))",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'the leaf'",
+            ..Default::default()
+        },
+    ]);
+    let on_drive = |name: &str| {
+        let local = registry.project();
+        let dir = drive.dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(local.dir.join(".npmrc"), dir.join(".npmrc")).unwrap();
+        Project { dir, ..local }
+    };
+    let (refused, warned) = (
+        "ERR_NUB_FOLDER_LINKS_UNSUPPORTED",
+        "WARN_NUB_FOLDER_LINKS_UNSUPPORTED",
+    );
+    // macOS has links on exFAT too, so the usual layout works there.
+    if cfg!(target_os = "macos") {
+        let project = on_drive("nub");
+        project.depend("", &["tool"]);
+        project.nub(&["install"]);
+        let tool = std::fs::symlink_metadata(project.dir.join("node_modules/tool"));
+        assert!(tool.unwrap().is_symlink());
+        assert_eq!(project.load("tool"), "the leaf\nthe leaf");
+        return;
+    }
+
+    // Outside CI the packages would be links to the shared store, in CI to one in the project.
+    for (name, manager, ci) in [
+        ("nub", "", "false"),
+        ("npm", "npm@11.0.0", "true"),
+        ("pnpm", "pnpm@10.34.0", "false"),
+    ] {
+        let project = on_drive(name);
+        project.depend(manager, &["tool"]);
+        let nub = |args: &[&str]| {
+            let out = project.command(args).env("CI", ci).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{name}:\n{stderr}");
+            stderr
+        };
+        let chosen = project.nub_fails(&["install", "--node-linker", "isolated"]);
+        assert!(chosen.contains(refused), "{name}:\n{chosen}");
+        assert!(chosen.contains("--node-linker hoisted"), "{chosen}");
+        assert!(!project.dir.join("node_modules/tool").exists(), "{name}");
+
+        let row = "hoisted (links don't work in this folder)";
+        let first = nub(&["install"]);
+        assert!(first.contains(warned) && first.contains(row), "{first}");
+        assert_eq!(project.load("tool"), "the leaf\nthe leaf", "{name}");
+        assert_eq!(project.nub(&["exec", "tool"]), "the leaf\n", "{name}");
+        let again = nub(&["install"]);
+        assert!(again.contains("Already up to date"), "{again}");
+        assert!(!again.contains(warned) && again.contains(row), "{again}");
+        let error = project.nub_fails(&["install", "--node-linker", "isolated"]);
+        assert!(error.contains(refused), "{error}");
+
+        nub(&["rebuild"]);
+        nub(&["remove", "tool"]);
+        assert_eq!(project.tree(), BTreeMap::new(), "{name}");
+        let left: Vec<_> = std::fs::read_dir(&project.dir)
+            .unwrap()
+            .chain(std::fs::read_dir(project.dir.join("node_modules")).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains("links"))
+            .collect();
+        assert_eq!(left, Vec::<String>::new(), "what the check made is gone");
+    }
+
+    // Only the shared store is on that drive.
+    let project = registry.project();
+    project.depend("", &["tool"]);
+    let store = drive.dir.join("cache");
+    let nub = || {
+        let mut install = project.command(&["install"]);
+        let out = install.env("CI", "false").env("XDG_CACHE_HOME", &store);
+        let out = out.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        stderr
+    };
+    let row = "isolated (links to the shared store don't work)";
+    let first = nub();
+    assert!(first.contains(warned) && first.contains(row), "{first}");
+    assert_eq!(project.load("tool"), "the leaf\nthe leaf");
+    let again = nub();
+    assert!(again.contains("Already up to date"), "{again}");
+    assert!(!again.contains(warned) && again.contains(row), "{again}");
+
+    for (manager, any_ui) in [("nub", "workspace:*"), ("npm", "*")] {
+        let workspace = on_drive(&format!("{manager}-workspace"));
+        let mut root = json!({ "name": "root", "private": true, "workspaces": ["packages/*"] });
+        if manager == "npm" {
+            root["packageManager"] = "npm@11.0.0".into();
+            // npm's tree links each project, the root too.
+            root["workspaces"] = json!([".", "packages/*"]);
+        }
+        workspace.write("package.json", &root.to_string());
+        let ui = json!({ "name": "ui", "version": "1.0.0" });
+        workspace.write("packages/ui/package.json", &ui.to_string());
+        let app = |dependencies: Value| {
+            let app = json!({ "name": "app", "version": "1.0.0", "dependencies": dependencies });
+            workspace.write("packages/app/package.json", &app.to_string());
+        };
+        let modules = workspace.dir.join("node_modules");
+
+        app(json!({ "tool": "1.0.0" }));
+        workspace.nub(&["install"]);
+        assert_eq!(workspace.load("tool"), "the leaf\nthe leaf", "{manager}");
+        let again = workspace.run(&["install"]);
+        let again = String::from_utf8_lossy(&again.stderr);
+        assert!(again.contains("Already up to date"), "{manager}:\n{again}");
+        std::fs::remove_dir_all(&modules).unwrap();
+        workspace.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(workspace.load("tool"), "the leaf\nthe leaf", "{manager}");
+
+        app(json!({ "ui": any_ui }));
+        let error = workspace.nub_fails(&["install", "--no-frozen-lockfile"]);
+        assert!(error.contains(refused) && error.contains("`ui`"), "{error}");
+        std::fs::remove_dir_all(&modules).unwrap();
+        workspace.nub(&["install", "--lockfile-only"]);
+        let error = workspace.nub_fails(&["install", "--node-linker", "hoisted"]);
+        assert!(error.contains(refused) && error.contains("`ui`"), "{error}");
+        assert!(!modules.exists(), "it stops before the download");
+    }
+}
+
 /// Which version of a package sits at the top of a hoisted tree can move with
 /// the lockfile. An unchanged package is left as it is, build output included,
 /// but only where it was before.

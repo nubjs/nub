@@ -421,6 +421,12 @@
       "exit_code": 61
     },
     {
+      "name": "ERR_AUBE_FOLDER_LINKS_UNSUPPORTED",
+      "category": "Linker",
+      "description": "The install needs links between folders, and they don't work on this drive. That's so on exFAT, FAT32, and most network drives. `--node-linker hoisted` needs none, except for a workspace project or a `link:` dependency.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_MISSING_PACKAGE_INDEX",
       "category": "Linker",
       "description": "A package could not be linked because its store index was unavailable and the package was not already materialized. Re-run the install; if it persists, report it at https://github.com/aubepkg/aube/discussions.",
@@ -888,6 +894,12 @@
       "name": "WARN_AUBE_GVS_CROSS_VOLUME",
       "category": "Install lifecycle",
       "description": "The global virtual store (`globalVirtualStoreDir`, by default under `cacheDir`) and `storeDir` are on different volumes, so linking falls back to per-file copy.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_FOLDER_LINKS_UNSUPPORTED",
+      "category": "Install lifecycle",
+      "description": "Links between folders don't work on this drive, so packages are installed in a layout that needs none: flat, or in the project where only the shared store is out of reach.",
       "exit_code": null
     },
     {

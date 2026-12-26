@@ -1575,17 +1575,7 @@ async fn run_inner(
     // install on a default project see a spurious `disabled → enabled`
     // transition and wipe `node_modules` (issue #71). `resolve_node_linker`
     // is the same resolver the link phase uses, so the two stay in lockstep.
-    let resolved_node_linker = link::resolve_node_linker(&settings_ctx)?;
-    let removes_outdated_entries =
-        link::removes_outdated_entries(&settings_ctx, resolved_node_linker, &opts);
-    let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
-    // A member relinked from this resolution gets its lockfile rewritten to
-    // match, or the next `prune` would read the old one.
-    let lockfile_write_selection = per_project_write_selection.as_ref().map(|selected| {
-        let mut write = selected.clone();
-        write.extend(relinked_importers.iter().filter(|i| *i != ".").cloned());
-        write
-    });
+    let requested_node_linker = link::resolve_node_linker(&settings_ctx)?;
     let resolved_hoist = aube_settings::resolved::hoist(&settings_ctx);
     // `hoist_explicit` is `Some` only when hoist was set at some tier above the
     // built-in default (embedder defaults COUNT); under the
@@ -1599,7 +1589,7 @@ async fn run_inner(
     gvs::reject_gvs_layout_contradiction(
         aube_settings::resolved::enable_global_virtual_store(&settings_ctx),
         hoist_explicit,
-        resolved_node_linker,
+        requested_node_linker,
     )?;
     // Resolve the (symlink-vs-disk × hidden-tree) materialization once, soundly:
     // the illegal shared-store-with-hidden-tree state is unrepresentable. Feeds
@@ -1607,15 +1597,42 @@ async fn run_inner(
     // records, so all act on the same values (issue #71 lockstep). The request
     // (`requested_gvs`) is not passed on: a record of it describes a layout the
     // linker may not have built.
-    let materialization = gvs::Materialization::resolve(
-        aube_util::embedder().gvs_over_default_hoist,
-        requested_gvs,
-        resolved_hoist,
-        hoist_explicit,
-        resolved_node_linker,
-    );
+    let materialize = |gvs: bool, node_linker| {
+        gvs::Materialization::resolve(
+            aube_util::embedder().gvs_over_default_hoist,
+            gvs,
+            resolved_hoist,
+            hoist_explicit,
+            node_linker,
+        )
+    };
+    let requested = materialize(requested_gvs, requested_node_linker);
+    let gvs::Layout {
+        node_linker: resolved_node_linker,
+        shared_store,
+    } = gvs::Layout {
+        node_linker: requested_node_linker,
+        shared_store: requested.uses_shared_store(),
+    }
+    .fit_to_drive(
+        &cwd.join(&modules_dir_name),
+        &aube_dir,
+        &super::global_virtual_store_dir_with_ctx(&cwd, &settings_ctx),
+        &settings_ctx,
+    )?;
+    let materialization = materialize(shared_store, resolved_node_linker);
     let effective_gvs = materialization.uses_shared_store();
     let legacy_peer_deps = aube_util::engine_context().legacy_peer_deps;
+    let removes_outdated_entries =
+        link::removes_outdated_entries(&settings_ctx, resolved_node_linker, &opts);
+    let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
+    // A member relinked from this resolution gets its lockfile rewritten to
+    // match, or the next `prune` would read the old one.
+    let lockfile_write_selection = per_project_write_selection.as_ref().map(|selected| {
+        let mut write = selected.clone();
+        write.extend(relinked_importers.iter().filter(|i| *i != ".").cloned());
+        write
+    });
     if per_project_write_selection
         .as_ref()
         .is_some_and(|selected| selected.is_empty())
@@ -1654,6 +1671,9 @@ async fn run_inner(
         &settings_ctx,
     );
     let mode_reset_pending = pending_mode_reset.is_some();
+    // The flat layout has no store in the project to fill ahead of the link phase.
+    let skip_prewarm =
+        mode_reset_pending || resolved_node_linker == aube_linker::NodeLinker::Hoisted;
 
     // The fetch-pipelined materializer (`spawn_gvs_prewarm`) must target the
     // SAME virtual store the link phase reads from, or its work is wasted and
@@ -2086,6 +2106,9 @@ async fn run_inner(
                 &lock_install_graph.importers,
                 &optional_filter.sources,
             )?;
+            if resolved_node_linker == aube_linker::NodeLinker::Hoisted {
+                aube_linker::sys::check_folder_links(&cwd, &lock_install_graph, &ws_dirs)?;
+            }
 
             // Lockfile path: the total is known upfront, so seed the overall
             // bar with the package count and enter the fetch phase.
@@ -2242,11 +2265,8 @@ async fn run_inner(
                 virtual_store_plan: lock_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
             };
-            let (lock_materialize_tx, lock_materialize_handle) = spawn_gvs_prewarm(
-                mode_reset_pending,
-                locked_gate.cleared(),
-                lock_prewarm_inputs,
-            );
+            let (lock_materialize_tx, lock_materialize_handle) =
+                spawn_gvs_prewarm(skip_prewarm, locked_gate.cleared(), lock_prewarm_inputs);
             let lock_project_local_dep_paths = if effective_gvs {
                 gvs::legacy_vite_project_local_closure(&lock_install_graph)
             } else {
@@ -3230,11 +3250,8 @@ async fn run_inner(
                 "materialize_spawn",
                 None,
             );
-            let (materialize_tx, materialize_handle) = spawn_gvs_prewarm(
-                mode_reset_pending,
-                locked_gate.cleared(),
-                materialize_inputs,
-            );
+            let (materialize_tx, materialize_handle) =
+                spawn_gvs_prewarm(skip_prewarm, locked_gate.cleared(), materialize_inputs);
             // Not received if the fetch has failed, which its handle says below.
             let _ = materializer_starts.send(materialize_tx);
 
@@ -3831,6 +3848,7 @@ async fn run_inner(
         after_unfinished: tree_change.after_unfinished(),
         register_in_store: opts.register_in_store,
         settings_ctx: &settings_ctx,
+        node_linker: resolved_node_linker,
         store: store.as_ref(),
         graph_for_link: &graph_for_link,
         package_indices: &package_indices,

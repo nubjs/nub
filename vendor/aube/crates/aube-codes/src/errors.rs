@@ -81,6 +81,7 @@ pub const ERR_AUBE_STORE_PRUNE_FAILED: &str = "ERR_AUBE_STORE_PRUNE_FAILED";
 
 // ── linker ──────────────────────────────────────────────────────────
 pub const ERR_AUBE_LINK_FAILED: &str = "ERR_AUBE_LINK_FAILED";
+pub const ERR_AUBE_FOLDER_LINKS_UNSUPPORTED: &str = "ERR_AUBE_FOLDER_LINKS_UNSUPPORTED";
 pub const ERR_AUBE_PATCH_FAILED: &str = "ERR_AUBE_PATCH_FAILED";
 #[rustfmt::skip] pub const ERR_AUBE_PATCH_KEY_CONFLICT: &str = "ERR_AUBE_PATCH_KEY_CONFLICT";
 #[rustfmt::skip] pub const ERR_AUBE_PATCH_NON_SEMVER_RANGE: &str = "ERR_AUBE_PATCH_NON_SEMVER_RANGE";
@@ -612,6 +613,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::LINKER,
         description: "Symlink / junction / hardlink couldn't be created — usually permissions or filesystem support.",
         exit_code: Some(61),
+    },
+    CodeMeta {
+        name: ERR_AUBE_FOLDER_LINKS_UNSUPPORTED,
+        category: category::LINKER,
+        description: "The install needs links between folders, and they don't work on this drive. That's so on exFAT, FAT32, and most network drives. `--node-linker hoisted` needs none, except for a workspace project or a `link:` dependency.",
+        exit_code: None,
     },
     CodeMeta {
         name: ERR_AUBE_MISSING_PACKAGE_INDEX,

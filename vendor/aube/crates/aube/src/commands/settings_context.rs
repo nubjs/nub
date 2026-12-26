@@ -1085,7 +1085,7 @@ pub(crate) fn resolved_cache_dir_with_ctx(
 /// resolve it the same way the install write path does, otherwise a
 /// relocated store makes them look at an empty directory and silently
 /// re-materialize.
-pub(crate) fn global_virtual_store_dir(cwd: &std::path::Path) -> std::path::PathBuf {
+pub fn global_virtual_store_dir(cwd: &std::path::Path) -> std::path::PathBuf {
     with_settings_ctx(cwd, |ctx| global_virtual_store_dir_with_ctx(cwd, ctx))
 }
 
@@ -1162,6 +1162,32 @@ pub(crate) fn default_lockfile_kind(
 /// this shortcut.
 pub(crate) fn resolve_modules_dir_name_for_cwd(cwd: &std::path::Path) -> String {
     with_settings_ctx(cwd, aube_settings::resolved::modules_dir)
+}
+
+/// Whether the last install laid `node_modules` out flat. `placements` is what
+/// `read_hoisted_placements` found.
+///
+/// The settings can say another layout than the one that is there: a
+/// `--node-linker=hoisted` was never written to them, and a drive without links
+/// only holds the flat one. They decide for a tree of another tool, which left no
+/// state. A filtered install (`--prod`) writes no state either, but it does record
+/// where a hoisted link put each package, which an isolated one doesn't.
+pub(crate) fn tree_is_hoisted(
+    cwd: &std::path::Path,
+    placements: Option<&aube_linker::HoistedPlacements>,
+) -> bool {
+    match crate::state::read_state_layout_linker(cwd) {
+        Some(linker) => matches!(linker, crate::state::InstallLayoutMode::Hoisted),
+        None => {
+            placements.is_some()
+                || with_settings_ctx(cwd, |ctx| {
+                    matches!(
+                        aube_settings::resolved::node_linker(ctx),
+                        aube_settings::resolved::NodeLinker::Hoisted
+                    )
+                })
+        }
+    }
 }
 
 /// Convenience: `<cwd>/<modulesDir>` as a `PathBuf`. Matches the

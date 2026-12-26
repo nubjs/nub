@@ -52,6 +52,8 @@ pub(super) struct LinkPhaseInput<'a> {
     /// exit — see `InstallOptions::register_in_store`.
     pub(super) register_in_store: bool,
     pub(super) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
+    /// The layout that the project's drive can hold, which the setting may not be.
+    pub(super) node_linker: aube_linker::NodeLinker,
     pub(super) store: &'a aube_store::Store,
     pub(super) graph_for_link: &'a aube_lockfile::LockfileGraph,
     pub(super) package_indices: &'a BTreeMap<String, aube_store::PackageIndex>,
@@ -218,6 +220,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         after_unfinished,
         register_in_store,
         settings_ctx,
+        node_linker,
         store,
         graph_for_link,
         package_indices,
@@ -267,7 +270,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     );
     let dedupe_direct_deps = aube_settings::resolved::dedupe_direct_deps(settings_ctx);
     let virtual_store_only = aube_settings::resolved::virtual_store_only(settings_ctx);
-    let node_linker = resolve_node_linker(settings_ctx)?;
     tracing::debug!("node-linker: {:?}", node_linker);
     let prior_commands = (!virtual_store_only)
         .then(|| PriorCommands::read(cwd, modules_dir_name, aube_dir, graph_for_link));
