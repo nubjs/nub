@@ -379,3 +379,18 @@ pub(super) fn split_ident(ident: &str) -> Option<(String, String)> {
         Some((ident[..at].to_string(), ident[at + 1..].to_string()))
     }
 }
+
+/// The names of the packages on the path `key`, a scope's slash being part of one.
+pub(super) fn names_in(key: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for part in key.split('/') {
+        match names.last_mut() {
+            Some(scope) if scope.starts_with('@') && !scope.contains('/') => {
+                scope.push('/');
+                scope.push_str(part);
+            }
+            _ => names.push(part.to_string()),
+        }
+    }
+    names
+}

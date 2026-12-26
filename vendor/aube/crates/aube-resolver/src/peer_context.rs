@@ -738,11 +738,17 @@ pub(crate) fn apply_hoisted_peer_contexts(
     options: &PeerContextOptions,
     copies: Option<&ProjectCopies<'_>>,
 ) -> LockfileGraph {
-    // npm's tree can install a version no edge of the graph reaches: the graph keeps one
-    // copy's edges per version, and another copy resolves a dependency from where it sits.
-    let only_in_tree = canonical.only_reached_through_npm_tree();
     let mut binding = Binding::new(&canonical, auto_installed, &options.rules());
-    binding.place_alone(only_in_tree.iter().map(String::as_str));
+    // npm's tree can have a version that no edge leads to. The graph keeps one copy's edges
+    // per version, where another copy finds a dependency from where it sits, and a peer can
+    // be bound to another version here than the one that npm installed for it.
+    if !canonical.npm_tree.is_empty() || !canonical.kept_npm_copies.is_empty() {
+        let unplaced = binding.unplaced();
+        if !unplaced.is_empty() {
+            let reached = canonical.reached_keys();
+            binding.place_alone(unplaced.into_iter().filter(|key| reached.contains(*key)));
+        }
+    }
     let named = name::contextualize(binding.distinct(), &canonical, options, copies);
     (canonical.importers, canonical.packages) = named;
     canonical
@@ -800,6 +806,7 @@ pub fn peer_pass_for_import(
     }
     // No other format has npm's tree, so nothing is kept for it alone.
     graph.npm_tree.clear();
+    graph.kept_npm_copies.clear();
     let options = PeerContextOptions {
         parent_replaces_dependency: kind == LockfileKind::YarnBerry,
         root_path_peers: aube_util::engine_context().root_path_peers,

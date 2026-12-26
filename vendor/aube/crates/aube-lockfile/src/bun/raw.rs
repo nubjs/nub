@@ -22,7 +22,7 @@ pub(super) struct RawBunLockfile {
     /// bun 1.1+ top-level `patchedDependencies:` block. Map of
     /// `pkg@version` selector → relative patch file path.
     #[serde(default, rename = "patchedDependencies")]
-    pub(super) patched_dependencies: BTreeMap<String, String>,
+    pub(super) patched_dependencies: serde_json::Map<String, serde_json::Value>,
     /// bun 1.1+ top-level `trustedDependencies:` — a package-name
     /// allowlist for lifecycle script execution.
     #[serde(default, rename = "trustedDependencies")]

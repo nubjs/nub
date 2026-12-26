@@ -560,6 +560,9 @@ fn write_lockfile_with(
         }
         return Ok(path);
     };
+    if cfg!(debug_assertions) {
+        assert_links_kept(project_dir, &path, graph, manifest, kind, &text, None);
+    }
     atomic_write_lockfile(&path, text.as_bytes(), kind)?;
 
     // A real canonical write just landed under the CURRENT name; complete the
@@ -571,6 +574,40 @@ fn write_lockfile_with(
     }
     crate::kept::keep_only(&path);
     Ok(path)
+}
+
+/// Stop a debug build before it writes a lockfile that loses a link of `graph` to a project.
+fn assert_links_kept(
+    project_dir: &Path,
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    kind: LockfileKind,
+    text: &str,
+    read_back: Option<&LockfileGraph>,
+) {
+    let parsed = match read_back {
+        Some(_) => None,
+        None => parse_one(
+            path,
+            text.to_string(),
+            kind,
+            manifest,
+            ParseOptions::default(),
+        )
+        .ok(),
+    };
+    if let Some(locked) = read_back.or(parsed.as_ref()) {
+        let manifest_of =
+            |importer: &str| Some(manifest_of(importer, project_dir, manifest)?.into_owned());
+        let lost = crate::kept_links::lost_link(graph, locked, manifest_of);
+        assert!(
+            lost.is_none(),
+            "{}: {}",
+            path.display(),
+            lost.unwrap_or_default()
+        );
+    }
 }
 
 /// What a `kind` lockfile at `path` gets for `graph`, or `None` when `existing`, read
@@ -855,6 +892,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         importers: _,
         // What a resolve finds out, or carries over from the file.
         npm_tree: _,
+        kept_npm_copies: _,
+        bun_file: _,
         times: _,
         skipped_optional_dependencies: _,
         bun_config_version: _,
@@ -927,6 +966,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
             npm_header.package_extensions_hash == *hash
                 && b.unlinked_members.is_empty()
                 && *nested_peers == b.nested_peers
+                && a.npm_copies() == b.npm_copies()
         }
         LockfileKind::Yarn | LockfileKind::YarnBerry => true,
     }

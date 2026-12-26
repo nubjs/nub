@@ -6700,6 +6700,8 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
         npm_header: Default::default(),
+        kept_npm_copies: BTreeMap::new(),
+        bun_file: Default::default(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
         bun_lockfile_version: None,
@@ -6785,6 +6787,8 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
         npm_header: Default::default(),
+        kept_npm_copies: BTreeMap::new(),
+        bun_file: Default::default(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
         bun_lockfile_version: None,
@@ -10729,6 +10733,37 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
         pnpm10.contains("lint@1.0.0(typescript@5.9.3)"),
         "a declared optional peer is still supplied: {pnpm10:#?}"
     );
+}
+
+// npm hoisted `h` from below `x`, and at the top it finds `t@1.1.0`. The graph has it below
+// `x` alone, where `t@1.0.0` is nearer.
+#[test]
+fn what_only_a_place_in_npms_tree_finds_is_kept() {
+    let packages = vec![
+        mk_locked("x", "1.0.0", &[("h", "1.0.0"), ("t", "1.0.0")], &[]),
+        mk_locked("h", "1.0.0", &[("t", "1.1.0")], &[("t", "^1.0.0")]),
+        mk_locked("t", "1.0.0", &[], &[]),
+        mk_locked("t", "1.1.0", &[], &[]),
+        mk_locked("extraneous", "1.0.0", &[], &[]),
+    ];
+    let mut graph = root_graph(packages, &[("x", "1.0.0")]);
+    let nodes = [
+        ("x", "x@1.0.0"),
+        ("x/node_modules/t", "t@1.0.0"),
+        ("h", "h@1.0.0"),
+        ("t", "t@1.1.0"),
+        ("extraneous", "extraneous@1.0.0"),
+    ];
+    graph.npm_tree = nodes
+        .map(|(at, key)| {
+            let node = aube_lockfile::NpmNode::Package(key.to_string());
+            (format!("node_modules/{at}"), node)
+        })
+        .into();
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
+    assert!(graph_has_package(&out, "t", "1.0.0"), "{:#?}", out.packages);
+    assert!(graph_has_package(&out, "t", "1.1.0"), "{:#?}", out.packages);
+    assert!(!graph_has_package_named(&out, "extraneous"));
 }
 
 // Mocha's own debug binds Mocha's supports-color. pnpm 9 and 10 stop there; the

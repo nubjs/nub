@@ -20300,6 +20300,636 @@ fn an_update_moves_the_peers_of_the_project() {
     }
 }
 
+/// Packages for [`Registry::npm_project`]. `m` and `n` load the version of `u` that `w` finds
+/// from there.
+fn packages_of_npm_projects() -> Registry {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let loads = |spec, dependencies, source| Package {
+        source,
+        ..package(spec, dependencies)
+    };
+    Registry::start(&[
+        package("plain@1.0.0", &[]),
+        loads(
+            "m@1.0.0",
+            &["u@1.0.0", "w@1.0.0"],
+            "module.exports = require('w');",
+        ),
+        loads(
+            "n@1.0.0",
+            &["u@1.1.0", "w@1.0.0"],
+            "module.exports = require('w');",
+        ),
+        loads("w@1.0.0", &["u@^1.0.0"], "module.exports = require('u');"),
+        package("w@2.0.0", &[]),
+        loads("u@1.0.0", &[], "module.exports = '1.0.0';"),
+        loads("u@1.1.0", &[], "module.exports = '1.1.0';"),
+        loads("u@1.2.0", &[], "module.exports = '1.2.0';"),
+        package("u@2.0.0", &[]),
+        Package {
+            peers: &["o@^1.0.0"],
+            meta_peers: &["o"],
+            ..package("p@1.0.0", &[])
+        },
+        Package {
+            peers: &["o@^1.0.0"],
+            ..package("c@1.0.0", &[])
+        },
+        package("q@1.0.0", &["o@1.0.0"]),
+        package("o@1.0.0", &["od@1.0.0"]),
+        package("od@1.0.0", &[]),
+        Package {
+            peers: &["t@^1.0.0"],
+            ..loads("h@1.0.0", &[], "module.exports = require('t');")
+        },
+        package("h@2.0.0", &[]),
+        package("s@1.0.0", &["t@1.0.0"]),
+        package("s@2.0.0", &["t@1.1.0"]),
+        loads("t@1.0.0", &["td@1.0.0"], "module.exports = '1.0.0';"),
+        loads("t@1.1.0", &["td@2.0.0"], "module.exports = '1.1.0';"),
+        package("t@2.0.0", &[]),
+        package("td@1.0.0", &[]),
+        package("td@2.0.0", &[]),
+        Package {
+            optional: &["wasm@1.0.0"],
+            ..package("native@1.0.0", &[])
+        },
+        Package {
+            bundled: &["z@1.0.0"],
+            manifest: r#"{ "cpu": ["wasm32"] }"#,
+            ..package("wasm@1.0.0", &["z@1.0.0"])
+        },
+        Package {
+            bundled: &["z@1.0.0"],
+            ..package("kit@1.0.0", &["z@1.0.0"])
+        },
+        package("z@1.0.0", &[]),
+        package("z@2.0.0", &[]),
+        package("dv@1.0.0", &["td@1.0.0"]),
+        loads("k@1.0.0", &["v@1.0.0"], "module.exports = require('v');"),
+        loads("l@1.0.0", &["v@1.0.0"], "module.exports = require('v');"),
+        loads("v@1.0.0", &["t@^1.0.0"], "module.exports = require('t');"),
+        package("v@2.0.0", &[]),
+        package("x@1.0.0", &["h@1.0.0", "t@1.0.0"]),
+        package("y@1.0.0", &["h@1.0.0"]),
+        package("e@1.0.0", &[]),
+        Package {
+            peers: &["t@^1.0.0"],
+            ..package("e@1.1.0", &[])
+        },
+        package("f@1.0.0", &["e@^1.0.0"]),
+        package("j@1.0.0", &["f@1.0.0"]),
+    ])
+}
+
+impl Registry {
+    /// A workspace whose `package-lock.json` has these `places`: `m/u@1.0.0` is the copy of
+    /// `u` in the `node_modules` of `m`, and `peer:t@1.1.0` one with that flag.
+    fn npm_project(&self, root: &Value, members: &[(&str, Value)], places: &str) -> Project {
+        let project = self.workspace("npm@11.21.3", root, members);
+        let entry_of = |dir: &str| {
+            let manifest = project.read(&format!("{dir}package.json"));
+            let mut entry: Map<String, Value> = serde_json::from_str(&manifest).unwrap();
+            entry.retain(|field, _| !["packageManager", "private"].contains(&field.as_str()));
+            entry
+        };
+        let mut packages = Map::from_iter([(String::new(), entry_of("").into())]);
+        for (name, _) in members {
+            let dir = format!("packages/{name}");
+            let link = json!({ "resolved": dir, "link": true });
+            packages.insert(format!("node_modules/{name}"), link);
+            let mut entry = entry_of(&format!("{dir}/"));
+            entry.remove("name");
+            packages.insert(dir, entry.into());
+        }
+        for (path, flag, spec) in npm_places(places) {
+            let package = self.packages.iter().find(|it| it.spec == spec).unwrap();
+            let (name, version) = split(spec);
+            let mut entry = json!({
+                "version": version,
+                "resolved": format!("{}{}", self.url, archive_path(name, version)),
+                "integrity": self.integrity[spec],
+            });
+            for (field, value) in [
+                ("dependencies", ranges(package.dependencies)),
+                ("optionalDependencies", ranges(package.optional)),
+                ("peerDependencies", ranges(package.peers)),
+                ("peerDependenciesMeta", optional(package.meta_peers)),
+            ] {
+                if !value.is_empty() {
+                    entry[field] = value.into();
+                }
+            }
+            if !package.manifest.is_empty() {
+                let more: Map<String, Value> = serde_json::from_str(package.manifest).unwrap();
+                entry.as_object_mut().unwrap().extend(more);
+            }
+            if !package.bundled.is_empty() {
+                let names = package.bundled.iter().map(|spec| split(spec).0);
+                entry["bundleDependencies"] = names.collect();
+            }
+            if !flag.is_empty() {
+                entry[flag] = true.into();
+            }
+            packages.insert(path, entry);
+        }
+        let lock = json!({
+            "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": packages,
+        });
+        project.write("package-lock.json", &lock.to_string());
+        project
+    }
+}
+
+impl Project {
+    /// The entries of `package-lock.json` that change when the root gets the package `plain`.
+    fn changed_by_adding_plain(&self) -> Vec<String> {
+        let packages = || -> Map<String, Value> {
+            let lock: Value = serde_json::from_str(&self.read("package-lock.json")).unwrap();
+            lock["packages"].as_object().unwrap().clone()
+        };
+        let before = packages();
+        self.nub(&["add", "-W", "plain@1.0.0"]);
+        let after = packages();
+        let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        let changed = paths
+            .into_iter()
+            .filter(|path| before.get(*path) != after.get(*path));
+        changed.cloned().collect()
+    }
+}
+
+/// The path, the flag, and the package of each of the `places` of [`Registry::npm_project`].
+fn npm_places(places: &str) -> impl Iterator<Item = (String, &str, &str)> {
+    places.split_whitespace().map(|place| {
+        let (flag, place) = place.split_once(':').unwrap_or(("", place));
+        let path = split(place).0.replace('/', "/node_modules/");
+        let spec = place.rsplit('/').next().unwrap();
+        (format!("node_modules/{path}"), flag, spec)
+    })
+}
+
+/// npm comes to a lockfile over many installs, and each of them leaves alone what is there. So
+/// a lockfile can have places and versions that npm wouldn't choose from nothing. npm 11 made
+/// all of these.
+#[test]
+fn a_new_package_leaves_the_rest_of_an_npm_lockfile_alone() {
+    let registry = packages_of_npm_projects();
+    let depends = |specs: &[&str]| json!({ "dependencies": ranges(specs) });
+    for (root, places) in [
+        // Each copy of `w` finds another `u`.
+        (
+            depends(&["m@1.0.0", "n@1.0.0", "u@2.0.0", "w@2.0.0"]),
+            "m@1.0.0 m/u@1.0.0 m/w@1.0.0 n@1.0.0 n/u@1.1.0 n/w@1.0.0 u@2.0.0 w@2.0.0",
+        ),
+        // `k` came before `t@1.1.0`, which only the copy of `v` in `l` has. The root has a
+        // peer that it doesn't ask for as well.
+        (
+            depends(&["c@1.0.0", "k@1.0.0", "l@1.0.0", "t@2.0.0", "v@2.0.0"]),
+            "c@1.0.0 peer:o@1.0.0 peer:od@1.0.0 k@1.0.0 k/t@1.0.0 k/v@1.0.0 \
+             l@1.0.0 l/t@1.1.0 l/td@2.0.0 l/v@1.0.0 t@2.0.0 td@1.0.0 v@2.0.0",
+        ),
+        // `p` finds no `o`, its optional peer, though the lockfile has one.
+        (
+            depends(&["p@^1.0.0", "q@1.0.0"]),
+            "od@1.0.0 p@1.0.0 q@1.0.0 q/o@1.0.0",
+        ),
+        // `h` came first and brought the latest `t`, its peer. `s` brought its own later.
+        (
+            depends(&["h@1.0.0", "s@^1.0.0"]),
+            "h@1.0.0 s@1.0.0 s/t@1.0.0 s/td@1.0.0 peer:t@1.1.0 peer:td@2.0.0",
+        ),
+        // `y` brought `t@1.1.0`, the peer of its `h`. The `h` of `x` has another one.
+        (
+            depends(&["h@2.0.0", "x@1.0.0", "y@1.0.0"]),
+            "h@2.0.0 peer:t@1.1.0 peer:td@2.0.0 x@1.0.0 x/h@1.0.0 x/t@1.0.0 x/td@1.0.0 \
+             y@1.0.0 y/h@1.0.0",
+        ),
+        // `h` came first and left again. The one that `x` needs keeps its `t`, although
+        // `x` has a version of its own that would do.
+        (
+            depends(&["x@1.0.0"]),
+            "h@1.0.0 peer:t@1.1.0 peer:td@2.0.0 x@1.0.0 x/t@1.0.0 x/td@1.0.0",
+        ),
+        // npm lists what a package bundles once it has unpacked it, and `wasm` is for another
+        // platform.
+        (
+            depends(&["native@1.0.0"]),
+            "native@1.0.0 optional:wasm@1.0.0",
+        ),
+    ] {
+        let project = registry.npm_project(&root, &[], places);
+        let changed = project.changed_by_adding_plain();
+        assert_eq!(changed, ["", "node_modules/plain"], "{places}");
+
+        project.nub(&["install", "--node-linker", "hoisted"]);
+        for (path, flag, spec) in npm_places(places) {
+            if flag != "optional" {
+                let manifest = project.read(&format!("{path}/package.json"));
+                let manifest: Value = serde_json::from_str(&manifest).unwrap();
+                assert_eq!(manifest["version"], split(spec).1, "{path} of {places}");
+            }
+        }
+    }
+}
+
+/// npm marks a package by what leads to it. A project's optional peer counts for that, though
+/// nothing is installed for it, except with `legacy-peer-deps`.
+#[test]
+fn a_projects_optional_peer_counts_for_the_flags_of_an_npm_lockfile() {
+    let registry = packages_of_npm_projects();
+    let root = json!({ "devDependencies": { "dv": "1.0.0" } });
+    let member = json!({
+        "peerDependencies": { "dv": "^1.0.0" },
+        "peerDependenciesMeta": { "dv": { "optional": true } },
+    });
+    for (legacy, places) in [
+        (false, "devOptional:dv@1.0.0 devOptional:td@1.0.0"),
+        (true, "dev:dv@1.0.0 dev:td@1.0.0"),
+    ] {
+        let project = registry.npm_project(&root, &[("a", member.clone())], places);
+        project.legacy_peers(legacy);
+        let changed = project.changed_by_adding_plain();
+        assert_eq!(changed, ["", "node_modules/plain"], "{places}");
+    }
+}
+
+/// With `legacy-peer-deps` a copy can find a version that the range of its peer excludes, like
+/// `h` in `y`, or `e@1.1.0`, which only the second `f` uses. Without the setting it gets one in
+/// range, if it stays.
+#[test]
+fn a_copy_in_an_npm_lockfile_gets_its_peer_when_peers_count_again() {
+    let registry = packages_of_npm_projects();
+    for (dependencies, places, copy, peer) in [
+        (
+            &["h@2.0.0", "t@2.0.0", "x@1.0.0", "y@1.0.0"][..],
+            "h@2.0.0 t@2.0.0 x@1.0.0 x/h@1.0.0 x/t@1.0.0 x/td@1.0.0 y@1.0.0 y/h@1.0.0",
+            "y/h@1.0.0",
+            "y/t@1.",
+        ),
+        (
+            &["f@1.0.0", "j@1.0.0", "t@2.0.0"],
+            "e@1.0.0 f@1.0.0 j@1.0.0 j/e@1.1.0 j/f@1.0.0 t@2.0.0",
+            "j/e@1.1.0",
+            "j/t@1.",
+        ),
+    ] {
+        let root = json!({ "dependencies": ranges(dependencies) });
+        let project = registry.npm_project(&root, &[], places);
+        project.legacy_peers(true);
+        project.nub_outside_ci(&["install"]);
+        let has = |path: &str| project.npm_locked().iter().any(|it| it.starts_with(path));
+        assert!(has(copy) && !has(peer), "{:?}", project.npm_locked());
+        project.legacy_peers(false);
+        project.nub_outside_ci(&["install"]);
+        assert!(!has(copy) || has(peer), "{:?}", project.npm_locked());
+    }
+}
+
+/// npm lists what a package bundles when it unpacks the package. Where it writes the lockfile
+/// alone, it unpacks one that misses something of its bundle, for any platform, and leaves one
+/// that finds other copies in range.
+#[test]
+fn a_locked_npm_package_gets_its_bundle_listed_when_it_is_unpacked() {
+    let registry = packages_of_npm_projects();
+    for (dependencies, places, bundler, installs) in [
+        (&["kit@1.0.0"][..], "kit@1.0.0", "kit", true),
+        (
+            &["native@1.0.0"],
+            "native@1.0.0 optional:wasm@1.0.0",
+            "wasm",
+            false,
+        ),
+    ] {
+        for (beside, finds_it) in [
+            (None, false),
+            (Some("z@2.0.0"), false),
+            (Some("z@1.0.0"), true),
+        ] {
+            let specs: Vec<&str> = dependencies.iter().copied().chain(beside).collect();
+            let root = json!({ "dependencies": ranges(&specs) });
+            let places = format!("{places} {}", beside.unwrap_or_default());
+            for (in_member, lockfile_only, is_listed) in [
+                (false, true, !finds_it),
+                (false, false, installs),
+                (true, true, false),
+                (true, false, installs),
+            ] {
+                let (of_the_root, of_a_member) = if in_member {
+                    (json!({}), vec![("web", root.clone())])
+                } else {
+                    (root.clone(), Vec::new())
+                };
+                let project = registry.npm_project(&of_the_root, &of_a_member, &places);
+                let args = ["add", "-W", "plain@1.0.0", "--lockfile-only"];
+                project.nub(&args[..if lockfile_only { 4 } else { 3 }]);
+                let lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+                let copy = &lock["packages"][format!("node_modules/{bundler}/node_modules/z")];
+                let at = format!(
+                    "{places}, in a member: {in_member}, only the lockfile: {lockfile_only}"
+                );
+                assert_eq!(copy["inBundle"] == true, is_listed, "{at}: {lock}");
+            }
+        }
+    }
+}
+
+/// An update moves the versions that a copy in npm's tree has for itself, and so does an
+/// override. One that is there for a peer goes for a version that the project or another
+/// package brings.
+#[test]
+fn a_copy_in_an_npm_lockfile_takes_part_in_a_change() {
+    let registry = packages_of_npm_projects();
+    for (dependencies, places, loaded, (updated, moved), overridden) in [
+        (
+            ["m@1.0.0", "n@1.0.0", "u@2.0.0", "w@2.0.0"],
+            "m@1.0.0 m/u@1.0.0 m/w@1.0.0 n@1.0.0 n/u@1.1.0 n/w@1.0.0 u@2.0.0 w@2.0.0",
+            ["1.0.0", "1.1.0"],
+            ("u", "1.1.0"),
+            // `m` and `n` keep both versions, so the second one changes nothing but a copy.
+            [
+                (json!({ "w@1.0.0": { "u": "1.2.0" } }), "1.2.0"),
+                (json!({ "w@1.0.0": { "u": "1.0.0" } }), "1.0.0"),
+            ],
+        ),
+        (
+            ["k@1.0.0", "l@1.0.0", "t@2.0.0", "v@2.0.0"],
+            "k@1.0.0 k/t@1.1.0 k/td@2.0.0 k/v@1.0.0 l@1.0.0 l/t@1.0.0 l/v@1.0.0 \
+             t@2.0.0 td@1.0.0 v@2.0.0",
+            ["1.1.0", "1.0.0"],
+            ("t", "1.1.0"),
+            [
+                (json!({ "v@1.0.0": { "t": "1.1.0" } }), "1.1.0"),
+                (json!({ "v@1.0.0": { "t": "1.0.0" } }), "1.0.0"),
+            ],
+        ),
+    ] {
+        let names = [dependencies[0], dependencies[1]].map(|spec| split(spec).0);
+        let update = (&["update", updated][..], json!({}), moved);
+        let installs =
+            overridden.map(|(overrides, version)| (&["install"][..], overrides, version));
+        for (command, overrides, version) in [update].into_iter().chain(installs) {
+            let mut root = json!({ "dependencies": ranges(&dependencies) });
+            let project = registry.npm_project(&root, &[], places);
+            let npmrc = project.read(".npmrc");
+            project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+            project.nub(&["install"]);
+            assert_eq!(names.map(|name| project.load(name)), loaded, "{places}");
+            root["overrides"] = overrides;
+            root["name"] = "app".into();
+            root["packageManager"] = "npm@11.21.3".into();
+            project.write("package.json", &root.to_string());
+            project.nub_outside_ci(command);
+            let after = names.map(|name| project.load(name));
+            assert_eq!(after, [version; 2], "{command:?} of {places}");
+            project.nub(&["install", "--frozen-lockfile"]);
+            let after = names.map(|name| project.load(name));
+            assert_eq!(after, [version; 2], "{command:?} of {places}, frozen");
+        }
+    }
+
+    // What an override names can also be below a version that only a copy has.
+    let mut root = json!({ "dependencies": ranges(&["k@1.0.0", "l@1.0.0", "t@2.0.0", "v@2.0.0"]) });
+    let places = "k@1.0.0 k/t@1.0.0 k/v@1.0.0 l@1.0.0 l/t@1.1.0 l/td@2.0.0 l/v@1.0.0 \
+                  t@2.0.0 td@1.0.0 v@2.0.0";
+    let project = registry.npm_project(&root, &[], places);
+    root["name"] = "app".into();
+    root["overrides"] = json!({ "td": "1.0.0" });
+    root["packageManager"] = "npm@11.21.3".into();
+    project.write("package.json", &root.to_string());
+    project.nub_outside_ci(&["install"]);
+    let lock = project.read("package-lock.json");
+    assert!(!lock.contains("td-2.0.0.tgz"), "{lock}");
+    assert_eq!(project.load("l"), "1.0.0");
+
+    let root = json!({ "dependencies": ranges(&["h@1.0.0", "s@^1.0.0"]) });
+    let places = "h@1.0.0 s@1.0.0 s/t@1.0.0 s/td@1.0.0 peer:t@1.1.0 peer:td@2.0.0";
+    let project = registry.npm_project(&root, &[], places);
+    project.nub(&["add", "-W", "t@1.0.0"]);
+    let lock = project.read("package-lock.json");
+    for gone in ["t-1.1.0.tgz", "td-2.0.0.tgz"] {
+        assert!(!lock.contains(gone), "{gone}: {lock}");
+    }
+    assert_eq!(project.load("h"), "1.0.0");
+
+    // npm puts the version that `s@2.0.0` needs in the place of one that only a peer finds.
+    for (dependencies, places) in [
+        (
+            &["h@1.0.0", "s@1.0.0"][..],
+            "h@1.0.0 s@1.0.0 t@1.0.0 td@1.0.0",
+        ),
+        (&["h@1.0.0"], "h@1.0.0 peer:t@1.0.0 peer:td@1.0.0"),
+    ] {
+        let root = json!({ "dependencies": ranges(dependencies) });
+        let project = registry.npm_project(&root, &[], places);
+        project.nub(&["add", "-W", "s@2.0.0"]);
+        let lock = project.read("package-lock.json");
+        assert!(!lock.contains("t-1.0.0.tgz"), "{places}: {lock}");
+        project.nub(&["ci"]);
+        assert_eq!(project.load("h"), "1.1.0", "{places}");
+    }
+}
+
+/// As every package manager has it, in the lockfile and in what is linked right after. With
+/// two versions of React, say, the library would call hooks on the other one. For the library
+/// of a package, npm installs a version in range beside it instead.
+#[test]
+fn a_library_goes_with_the_project_that_moves_its_peer() {
+    let loads = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            peers: &["t@^1.0.0"],
+            ..loads("h@1.0.0", &[], "module.exports = require('t');")
+        },
+        Package {
+            peers: &["h@^1.0.0"],
+            ..loads("hh@1.0.0", &[], "module.exports = require('h');")
+        },
+        loads("x@1.0.0", &["h@1.0.0"], "module.exports = require('h');"),
+        loads("k@1.0.0", &["t@1.0.0"], "module.exports = require('t');"),
+        loads("t@1.0.0", &["td@1.0.0"], "module.exports = '1.0.0';"),
+        loads("t@1.1.0", &["td@1.0.0"], "module.exports = '1.1.0';"),
+        loads("t@2.0.0", &[], "module.exports = '2.0.0';"),
+        loads("td@1.0.0", &[], ""),
+    ]);
+    for (file, manager) in FORMATS {
+        for (root, member, library, to) in [
+            (&["h@1.0.0", "t@1.0.0"][..], &[][..], "h", "2.0.0"),
+            (&["h@1.0.0"], &[], "h", "2.0.0"),
+            (&["hh@1.0.0", "t@1.0.0"], &[], "hh", "2.0.0"),
+            (&["h@1.0.0", "k@1.0.0", "t@1.0.0"], &[], "h", "2.0.0"),
+            (&["t@1.0.0", "x@1.0.0"], &[], "x", "2.0.0"),
+            (&["t@1.0.0"], &["h@1.0.0"], "h", "2.0.0"),
+            (&["t@1.0.0"], &["h@1.0.0"], "h", "1.1.0"),
+            (&["t@2.0.0"], &["h@1.0.0", "t@1.0.0"], "h", "2.0.0"),
+        ] {
+            let case = format!("{file}: {root:?}, {member:?} to {to}");
+            let stays = file == "package-lock.json" && library == "x";
+            let found = if stays { "1.0.0" } else { to };
+            let old_is_locked = stays || root.contains(&"k@1.0.0");
+            let web = [("web", json!({ "dependencies": ranges(member) }))];
+            let root = json!({ "dependencies": ranges(root) });
+            let project = registry.workspace(manager, &root, &web);
+            project.nub_outside_ci(&["install"]);
+            let web = project.member("web");
+            let moved = format!("t@{to}");
+            match member.contains(&"t@1.0.0") {
+                true => web.nub_outside_ci(&["add", &moved]),
+                false => project.nub_outside_ci(&["add", "-W", &moved]),
+            };
+            let user = if member.is_empty() { &project } else { &web };
+            if !matches!(file, "package-lock.json" | "bun.lock") {
+                assert_eq!(user.load(library), found, "{case}");
+            }
+            for modules in ["node_modules", "packages/web/node_modules"] {
+                let _ = std::fs::remove_dir_all(project.dir.join(modules));
+            }
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(user.load(library), found, "{case}, frozen");
+            let lock = project.read(file);
+            let is_locked = lock.contains(&registry.integrity["t@1.0.0"]);
+            assert_eq!(is_locked, old_is_locked, "{case}: {lock}");
+        }
+    }
+}
+
+/// Bun goes through a project's dev dependencies first, and lets a peer share a version out of
+/// its range that the project has itself. Bun 1.3 leaves a peer with any other version, 1.5
+/// gives it a copy. All of these are Bun's own, and an entry keeps its text.
+#[test]
+fn a_new_package_leaves_the_rest_of_a_bun_lockfile_alone() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let peer = |spec, meta_peers| Package {
+        peers: &["x@^1.0.0"],
+        meta_peers,
+        ..package(spec, &[])
+    };
+    let registry = Registry::start(&[
+        package("plain@1.0.0", &[]),
+        package("a@1.0.0", &["x@1.0.0"]),
+        package("b@1.0.0", &["x@2.0.0"]),
+        package("c@1.0.0", &["x@1.5.0"]),
+        peer("p@1.0.0", &[]),
+        peer("q@1.0.0", &["x"]),
+        package("x@1.0.0", &[]),
+        package("x@1.5.0", &[]),
+        Package {
+            deprecated: true,
+            ..package("x@2.0.0", &[])
+        },
+    ]);
+    let entry = |place: &str| {
+        let spec = place.rsplit('/').next().unwrap();
+        let (name, version) = split(spec);
+        let meta = match spec {
+            "a@1.0.0" => r#"{ "dependencies": { "x": "1.0.0" } }"#,
+            "b@1.0.0" => r#"{ "dependencies": { "x": "2.0.0" } }"#,
+            "c@1.0.0" => r#"{ "dependencies": { "x": "1.5.0" } }"#,
+            "p@1.0.0" => r#"{ "peerDependencies": { "x": "^1.0.0" } }"#,
+            "q@1.0.0" => r#"{ "peerDependencies": { "x": "^1.0.0" }, "optionalPeers": ["x"] }"#,
+            _ => "{}",
+        };
+        let address = format!("{}{}", registry.url, archive_path(name, version));
+        let integrity = &registry.integrity[spec];
+        let key = split(place).0;
+        format!("    \"{key}\": [\"{spec}\", \"{address}\", {meta}, \"{integrity}\"],\n")
+    };
+    for (manager, dependencies, dev, places) in [
+        (
+            "bun@1.5.0",
+            &["a@1.0.0"][..],
+            &["b@1.0.0"][..],
+            "a@1.0.0 b@1.0.0 x@2.0.0 a/x@1.0.0",
+        ),
+        // An older Bun put it so. A new lockfile would have `x@1.0.0` on top.
+        (
+            "bun@1.5.0",
+            &["a@1.0.0", "b@1.0.0"],
+            &[],
+            "a@1.0.0 b@1.0.0 x@2.0.0 a/x@1.0.0",
+        ),
+        (
+            "bun@1.5.0",
+            &["c@1.0.0", "p@1.0.0"],
+            &[],
+            "c@1.0.0 p@1.0.0 x@1.5.0",
+        ),
+        ("bun@1.5.0", &["p@1.0.0", "x@2.0.0"], &[], "p@1.0.0 x@2.0.0"),
+        (
+            "bun@1.5.0",
+            &["b@1.0.0", "p@1.0.0"],
+            &[],
+            "b@1.0.0 p@1.0.0 x@2.0.0 p/x@1.5.0",
+        ),
+        (
+            "bun@1.3.14",
+            &["b@1.0.0", "p@1.0.0"],
+            &[],
+            "b@1.0.0 p@1.0.0 x@2.0.0",
+        ),
+        (
+            "bun@1.5.0",
+            &["b@1.0.0", "q@1.0.0"],
+            &[],
+            "b@1.0.0 q@1.0.0 x@2.0.0",
+        ),
+    ] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "packageManager": manager,
+            "dependencies": ranges(dependencies), "devDependencies": ranges(dev),
+        });
+        project.write("package.json", &manifest.to_string());
+        let section = |title: &str, specs: &[&str]| {
+            let line = |spec: &&str| {
+                let (name, range) = split(spec);
+                format!("        \"{name}\": \"{range}\",\n")
+            };
+            match specs {
+                [] => String::new(),
+                _ => format!(
+                    "      \"{title}\": {{\n{}      }},\n",
+                    specs.iter().map(line).collect::<String>()
+                ),
+            }
+        };
+        let entries: Vec<String> = places.split_whitespace().map(entry).collect();
+        let lock = format!(
+            "{{\n  \"lockfileVersion\": 1,\n  \"configVersion\": 1,\n  \"workspaces\": {{\n    \"\": {{\n      \"name\": \"app\",\n{}{}    }},\n  }},\n  \"packages\": {{\n{}  }}\n}}\n",
+            section("dependencies", dependencies),
+            section("devDependencies", dev),
+            entries.join("\n"),
+        );
+        project.write("bun.lock", &lock);
+        project.nub(&["add", "plain@1.0.0"]);
+        let written = project.read("bun.lock");
+        let added = |line: &&str| !lock.contains(*line);
+        let added: Vec<&str> = written.lines().filter(added).collect();
+        let plain = entry("plain@1.0.0");
+        assert_eq!(
+            added,
+            [r#"        "plain": "1.0.0","#, plain.trim_end()],
+            "{manager}, {places}: {written}"
+        );
+        let gone: Vec<&str> = lock.lines().filter(|it| !written.contains(it)).collect();
+        assert_eq!(gone, [""; 0], "{manager}, {places}: {written}");
+    }
+}
+
 /// A project can depend on `latest`, and the tag moves on. npm, Yarn, Bun, and pnpm up to 10
 /// leave the locked version where something else is added, and so do Nub's own projects.
 /// pnpm 11 and 12 take the new one then. An update takes it everywhere.

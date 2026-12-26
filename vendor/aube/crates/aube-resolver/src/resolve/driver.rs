@@ -716,6 +716,7 @@ impl<'a> ResolveDriver<'a> {
             &self.importer_member_links,
             copies.as_ref(),
             self.registries_in_keys,
+            self.existing,
         )?;
         if let Some((state, sem)) = self.packument_persist_handle {
             sem.persist(&state, "packument:default");

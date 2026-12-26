@@ -8,7 +8,7 @@
 //! beneath wherever that package lands.
 
 use super::raw::BunEntry;
-use super::source::{bun_key_to_alias_name, resolve_nested_bun, split_ident};
+use super::source::{bun_key_to_alias_name, names_in, resolve_nested_bun, split_ident};
 use crate::BunBundled;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,19 +81,4 @@ fn dependencies(entry: &BunEntry) -> impl Iterator<Item = &String> {
 fn lists(entries: &BTreeMap<String, BunEntry>, key: &str, name: &str) -> bool {
     let entry = entries.get(key);
     entry.is_some_and(|entry| dependencies(entry).any(|it| it == name))
-}
-
-/// The names of the packages on the path `key`, a scope's slash being part of one.
-fn names_in(key: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for part in key.split('/') {
-        match names.last_mut() {
-            Some(scope) if scope.starts_with('@') && !scope.contains('/') => {
-                scope.push('/');
-                scope.push_str(part);
-            }
-            _ => names.push(part.to_string()),
-        }
-    }
-    names
 }

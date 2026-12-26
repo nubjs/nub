@@ -180,6 +180,8 @@ impl ProjectFold {
             nested_peers,
             // Of one lockfile alone, see below.
             npm_tree: _,
+            kept_npm_copies: _,
+            bun_file: _,
             // Stay in the project's lockfile, and the next write takes them from it.
             runtimes: _,
             extra_fields: _,
@@ -190,6 +192,8 @@ impl ProjectFold {
         // The tree of one lockfile has no place for another one's packages, so the
         // linker plans one for all of them.
         self.graph.npm_tree.clear();
+        self.graph.kept_npm_copies.clear();
+        self.graph.bun_file = Default::default();
         self.graph.registries_in_keys |= registries_in_keys;
         self.graph.nested_peers.extend(nested_peers);
         self.graph.importers.extend(importers);

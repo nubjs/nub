@@ -935,6 +935,14 @@ async fn write_fix_lockfile_update(
         .await
         .map_err(miette::Report::new)
         .wrap_err("failed to resolve audit fixes")?;
+    super::member_links::assert_members_linked(
+        cwd,
+        kind,
+        &resolved,
+        &new_graph,
+        Some(graph),
+        &Default::default(),
+    );
     hooks
         .finish(resolver, &root, &root_manifest, &mut new_graph)
         .await?;

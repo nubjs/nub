@@ -1327,6 +1327,16 @@ impl<'a> Update<'a> {
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies")?;
         install::warn_replaced_members(self.lockfile_kind, &replaced);
+        if cfg!(debug_assertions) {
+            super::member_links::assert_members_linked(
+                &self.root,
+                self.lockfile_kind,
+                &self.asks_before(&manifests, &projects),
+                &graph,
+                self.lockfile.as_ref(),
+                &Default::default(),
+            );
+        }
         for (importer, pins) in &member_pins {
             for dep in graph.importers.get_mut(importer).into_iter().flatten() {
                 if let Some((_, spec)) = pins.iter().find(|(name, _)| *name == dep.name) {
@@ -1412,6 +1422,27 @@ impl<'a> Update<'a> {
         install::finalize_lockfile_graph(&self.root, &mut graph, manifest, &self.pnpmfile).await?;
         super::write_and_log_lockfile(&self.root, &graph, manifest)?;
         Ok(())
+    }
+
+    /// The projects of `manifests` with their ranges from before the command, but without
+    /// those that it names.
+    fn asks_before(
+        &self,
+        manifests: &[(String, PackageJson)],
+        projects: &[ProjectUpdate],
+    ) -> Vec<(String, PackageJson)> {
+        let asks = manifests.iter().filter_map(|(importer, _)| {
+            let mut manifest = self.manifest_of(importer).ok()?;
+            let of_it = projects.iter().filter(|it| it.importer == *importer);
+            for name in of_it.flat_map(|project| project.explicit_specs.keys()) {
+                manifest.dependencies.remove(name);
+                manifest.dev_dependencies.remove(name);
+                manifest.optional_dependencies.remove(name);
+                manifest.peer_dependencies.remove(name);
+            }
+            Some((importer.clone(), manifest))
+        });
+        asks.collect()
     }
 
     fn manifest_of(&self, importer: &str) -> miette::Result<PackageJson> {

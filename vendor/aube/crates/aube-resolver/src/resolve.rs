@@ -3,6 +3,7 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
+use crate::asked::can_stand_for;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::manifest_rewrite::rewrite_projects;
 use crate::peer_context::ProjectCopies;
@@ -387,6 +388,7 @@ impl Resolver {
         importer_member_links: &ImporterMemberLinks,
         copies: Option<&ProjectCopies<'_>>,
         registries_in_keys: bool,
+        existing: Option<&LockfileGraph>,
     ) -> Result<LockfileGraph, Error> {
         let registries = self.client.named_registries();
         let by_address = aube_lockfile::keys_go_by_address(registries_in_keys);
@@ -425,6 +427,8 @@ impl Resolver {
                     .map(str::to_string),
                 ..Default::default()
             },
+            kept_npm_copies: BTreeMap::new(),
+            bun_file: Default::default(),
             catalogs: resolved_catalogs,
             // Resolver output is format-agnostic; the bun writer layer
             // defaults `configVersion` to 1 when emitting a fresh
@@ -452,6 +456,23 @@ impl Resolver {
         // Before the peers bind, so that the tree is what the lockfile can say.
         if !canonical.names_registries() {
             canonical.merge_registries();
+        }
+        if let Some(existing) = existing.filter(|_| !self.lockfile_per_project) {
+            canonical.keep_tree(existing, |package, name, locked| {
+                let above = [(package.name.clone(), package.version.clone())];
+                let mut unlocked = self.unlocked.values();
+                let rules = self.override_rules.iter();
+                let mut wanted = rules
+                    .filter(|rule| rule.target.name == name)
+                    .filter_map(|rule| rule.replacement.as_deref());
+                // One that npm left alone can be out of range.
+                let is_peer = !package.is_own_dependency(name);
+                !package.ships(name)
+                    && (is_peer && self.peers_unlocked
+                        || unlocked.any(|unlocked| unlocked(name, &[]) || unlocked(name, &above))
+                        || wanted
+                            .any(|wanted| !can_stand_for(locked, wanted, Some(&self.project_root))))
+            });
         }
 
         let peer_options = self.peer_options();
