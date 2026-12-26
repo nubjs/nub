@@ -72,6 +72,7 @@ pub mod run;
 pub mod run_output;
 pub mod runtime;
 pub mod sbom;
+mod scratch;
 pub mod search;
 pub mod security_scanner;
 pub mod set_script;

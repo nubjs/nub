@@ -1176,6 +1176,12 @@ fn generate_cmd_shim(
     )
 }
 
+/// A `.cmd` that runs the Node script `name` in its own directory, for a script
+/// that belongs to no package.
+pub fn cmd_shim_beside(name: &str) -> String {
+    generate_cmd_shim(&BinLaunch::Interpreter("node".into()), name, None)
+}
+
 #[cfg(any(windows, test))]
 fn generate_ps1_shim(
     launch: &BinLaunch,
@@ -1345,6 +1351,7 @@ pub const POSIX_SHIM_MARKER_PREFIX: &str = "# aube-bin-shim v2 target=";
 /// Resolve the invoked shim through absolute and relative symlink hops before
 /// deriving `$basedir`. The 40-hop cap matches the Linux kernel's `ELOOP`
 /// limit and prevents a user-created symlink cycle from hanging execution.
+#[cfg(unix)]
 const POSIX_SHIM_BASEDIR: &str = "link=\"$0\"\n\
 hops=0\n\
 while [ -L \"$link\" ] && [ \"$hops\" -lt 40 ]; do\n\
