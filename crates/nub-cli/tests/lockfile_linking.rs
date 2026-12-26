@@ -35992,3 +35992,204 @@ fn a_package_may_hold_files_that_windows_has_no_plain_name_for() {
         assert!(!project.dir.join("node_modules/odd").exists(), "{way}");
     }
 }
+
+/// Somebody adds, changes, or removes one of `resolutions` and doesn't run Yarn. Yarn 1 installs
+/// what they say now, with `--frozen-lockfile` too, and Nub does as well and leaves `yarn.lock` as
+/// it is. Yarn 4 refuses the lockfile under `--immutable`, and Nub always, since it can't write one.
+#[test]
+fn an_install_in_a_yarn_project_goes_by_the_resolutions_of_now() {
+    let version = "module.exports = require('./package.json').version";
+    let leaf = |spec| Package {
+        spec,
+        source: version,
+        ..Default::default()
+    };
+    let parent = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('leaf')",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        parent("a@1.0.0", &["leaf@^1.0.0"]),
+        parent("c@1.0.0", &["leaf@^1.1.0"]),
+        leaf("leaf@1.1.0"),
+        leaf("leaf@2.0.0"),
+        leaf("leaf@3.0.0"),
+        Package {
+            spec: "other@9.0.0",
+            source: "module.exports = 'other'",
+            ..Default::default()
+        },
+    ]);
+    let parents = ["a@1.0.0", "c@1.0.0"];
+    // A `yarn.lock` with these keys for one version of `leaf`.
+    let lockfile = |yarn: &str, keys: &str, version: &str| {
+        let archive = format!("{}{}", registry.url, archive_path("leaf", version));
+        let integrity = &registry.integrity[&*format!("leaf@{version}")];
+        if yarn == "yarn@1.22.22" {
+            let parents = registry.lockfile(LockfileKind::Yarn, &[], &parents);
+            return format!(
+                "{parents}\n{keys}:\n  version \"{version}\"\n  resolved \"{archive}\"\n  integrity {integrity}\n"
+            );
+        }
+        let parents = registry.lockfile(LockfileKind::YarnBerry, &parents, &parents);
+        let keys = keys.replace('@', "@npm:");
+        format!(
+            "{parents}\n\"{keys}\":\n  version: {version}\n  resolution: \"leaf@npm:{version}\"\n  languageName: node\n  linkType: hard\n"
+        )
+    };
+    let declared = "leaf@^1.0.0, leaf@^1.1.0";
+    let write = |project: &Project, yarn: &str, dependencies: &[&str], resolutions: &Value| {
+        let manifest = json!({ "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": yarn, "dependencies": ranges(dependencies), "resolutions": resolutions });
+        project.write("package.json", &manifest.to_string());
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write(
+            "mine/package.json",
+            r#"{ "name": "leaf", "version": "7.7.7" }"#,
+        );
+        project.write("mine/index.js", "module.exports = 'mine'");
+    };
+
+    let (classic, berry) = ("yarn@1.22.22", "yarn@4.19.0");
+    let (none, three) = (json!({}), json!({ "leaf": "3.0.0" }));
+    let gate = "yarn.lock is out of date (`resolutions` in package.json has 3.0.0 for";
+    let written_by = |yarn, before: &Value| match (yarn, before == &none) {
+        (_, true) => lockfile(yarn, declared, "1.1.0"),
+        ("yarn@1.22.22", _) => lockfile(yarn, &format!("leaf@3.0.0, {declared}"), "3.0.0"),
+        _ => lockfile(yarn, "leaf@3.0.0", "3.0.0"),
+    };
+    for (yarn, before, now, expected) in [
+        (classic, &none, three.clone(), Ok(["3.0.0"; 2])),
+        (
+            classic,
+            &none,
+            json!({ "leaf": "npm:other@9.0.0" }),
+            Ok(["other"; 2]),
+        ),
+        (
+            classic,
+            &none,
+            json!({ "leaf": "file:./mine" }),
+            Ok(["mine"; 2]),
+        ),
+        (
+            classic,
+            &none,
+            json!({ "c/leaf": "2.0.0" }),
+            Ok(["1.1.0", "2.0.0"]),
+        ),
+        // The one for every package isn't applied to what the first asks for.
+        (
+            classic,
+            &none,
+            json!({ "c/leaf": "2.0.0", "leaf": "3.0.0" }),
+            Ok(["3.0.0", "2.0.0"]),
+        ),
+        (
+            classic,
+            &three,
+            json!({ "leaf": "2.0.0" }),
+            Ok(["2.0.0"; 2]),
+        ),
+        (classic, &three, none.clone(), Ok(["1.1.0"; 2])),
+        (
+            classic,
+            &none,
+            json!({ "nowhere": "9.0.0", "leaf": "latest" }),
+            Ok(["1.1.0"; 2]),
+        ),
+        (
+            classic,
+            &none,
+            json!({ "leaf@^1.0.0": "3.0.0" }),
+            Err("Yarn 1 fails with `resolutions[\"leaf@^1.0.0\"]`"),
+        ),
+        (berry, &three, three.clone(), Ok(["3.0.0"; 2])),
+        (berry, &none, three.clone(), Err(gate)),
+        (berry, &none, json!({ "c/leaf": "3.0.0" }), Err(gate)),
+        (berry, &none, json!({ "leaf@^1.1.0": "3.0.0" }), Err(gate)),
+        (
+            berry,
+            &three,
+            json!({ "leaf": "2.0.0" }),
+            Err("has 2.0.0 for leaf, and"),
+        ),
+        (
+            berry,
+            &three,
+            none.clone(),
+            Err("leaf@npm:^1.0.0, which has no entry"),
+        ),
+        (
+            berry,
+            &none,
+            json!({ "nowhere": "9.0.0", "**/leaf": "3.0.0" }),
+            Ok(["1.1.0"; 2]),
+        ),
+    ] {
+        for verb in ["install", "ci"] {
+            let case = format!("{yarn}, {before} to {now}, {verb}");
+            let project = registry.project();
+            let loads = || ["a", "c"].map(|it| project.load(it));
+            let locked = written_by(yarn, before);
+            project.write("yarn.lock", &locked);
+            write(&project, yarn, &parents, before);
+            project.nub(&["install"]);
+            let old = if before == &none { "1.1.0" } else { "3.0.0" };
+            assert_eq!(loads(), [old; 2], "{case}, before");
+
+            write(&project, yarn, &parents, &now);
+            match expected {
+                Ok(expected) => {
+                    let out = project.run(&[verb]);
+                    let said = String::from_utf8_lossy(&out.stderr);
+                    assert!(out.status.success(), "{case}: {said}");
+                    assert_eq!(loads(), expected, "{case}: {said}");
+                    // What Yarn doesn't read is said to be ignored.
+                    let ignored = now.get("nowhere").is_some();
+                    let notice = "leaf\"]` ignored — this project uses yarn";
+                    assert_eq!(said.contains(notice), ignored, "{case}: {said}");
+                }
+                Err(expected) => {
+                    let said = project.nub_fails(&[verb]);
+                    assert!(said.contains(expected), "{case}: {said}");
+                    assert_eq!(loads(), [old; 2], "{case}, after");
+                }
+            }
+            assert_eq!(project.read("yarn.lock"), locked, "{case}");
+        }
+    }
+
+    // The project asks for it too, and no registry has the locked version any more. `yarn.lock`
+    // also lacks an entry for one of the packages.
+    let dependencies = ["a@1.0.0", "c@1.0.0", "leaf@^1.0.0"];
+    let gone = "1.0.5";
+    let lacking = |yarn| lockfile(yarn, "leaf@^1.0.0", "1.1.0").replace("1.1.0", gone);
+    let project = registry.project_at_home("home-berry");
+    project.write("yarn.lock", &lacking(berry));
+    write(&project, berry, &dependencies, &three);
+    let said = project.nub_fails(&["install"]);
+    assert!(said.contains(gate), "{said}");
+
+    let project = registry.project_at_home("home-classic");
+    project.write("yarn.lock", &lacking(classic));
+    write(&project, classic, &dependencies, &three);
+    let said = project.nub_fails(&["install", "--offline"]);
+    assert!(
+        said.contains("leaf@3.0.0") && said.contains("offline"),
+        "{said}"
+    );
+    for (verb, lockfile) in [("ci", "yarn.lock"), ("import", "pnpm-lock.yaml")] {
+        let out = project.run(&[verb]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{verb}: {said}");
+        assert!(!said.contains(gone), "{verb}: {said}");
+        let loaded = ["a", "c", "leaf"].map(|it| project.load(it));
+        assert_eq!(loaded, ["3.0.0"; 3], "{verb}: {said}");
+        let locked = [gone, &registry.integrity["leaf@3.0.0"]];
+        let locked = locked.map(|it| project.read(lockfile).contains(it));
+        assert_eq!(locked, [verb == "ci", verb == "import"], "{verb}");
+    }
+}

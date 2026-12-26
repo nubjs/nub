@@ -1774,8 +1774,15 @@ fn apply_config_scope_as(
     let (effective, ignored) = if role == Role::Bun {
         config_scope::scope_bun_overrides(&manifest, bun_scopes_overrides(root))
     } else {
-        let tagged = config_scope::gather_tagged_overrides(&manifest);
-        config_scope::scope_overrides(role, major, minor, &tagged)
+        let mut tagged = config_scope::gather_tagged_overrides(&manifest);
+        let mut entries = Vec::new();
+        if role == Role::Yarn {
+            let is_berry = aube_lockfile::yarn::is_berry_path(&root.join("yarn.lock"));
+            entries = config_scope::drop_what_yarn_ignores(&mut tagged, is_berry);
+        }
+        let (effective, fields) = config_scope::scope_overrides(role, major, minor, &tagged);
+        entries.extend(fields);
+        (effective, entries)
     };
     // Scope packageExtensions the same way: the top-level home is nub's neutral
     // surface, honored only under nub identity and dropped under a compat role

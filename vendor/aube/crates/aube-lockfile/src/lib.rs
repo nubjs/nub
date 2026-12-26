@@ -84,6 +84,21 @@ pub enum NpmNode {
     Link(String),
 }
 
+/// A dependency that a `yarn.lock` has otherwise than the project's `resolutions` say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockedResolution {
+    /// The entry's key. There is none for a dependency that an entry was for, and is
+    /// locked outside its range now that the entry is gone.
+    pub entry: Option<String>,
+    pub name: String,
+    /// What to resolve the dependency from: the entry's value, or the declared range.
+    pub range: String,
+    /// The projects that have the dependency, by path.
+    pub projects: BTreeSet<String>,
+    /// The packages that have the dependency, by key.
+    pub packages: BTreeSet<String>,
+}
+
 /// Represents a resolved dependency graph from any lockfile format.
 #[derive(Debug, Clone, Default)]
 pub struct LockfileGraph {
@@ -228,6 +243,9 @@ pub struct LockfileGraph {
     /// The files that Yarn 2+ applies on top of the one in [`Self::patched_dependencies`],
     /// in this order. Only a `yarn.lock` has them.
     pub stacked_patches: BTreeMap<String, Vec<String>>,
+    /// What the project's `resolutions` ask for and the `yarn.lock` that this was read
+    /// from doesn't have. Such an entry was added or changed since Yarn wrote the file.
+    pub unlocked_resolutions: Vec<UnlockedResolution>,
     /// Top-level `trustedDependencies:` block (bun) — a package-name
     /// allowlist for lifecycle script execution. A record of what the
     /// projects' `package.json` say, which is where Bun looks when it
@@ -2730,6 +2748,7 @@ impl LockfileGraph {
             npm_tree: self.npm_tree.clone(),
             npm_header: self.npm_header.clone(),
             kept_npm_copies: self.kept_npm_copies.clone(),
+            unlocked_resolutions: self.unlocked_resolutions.clone(),
             bun_file: self.bun_file.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
@@ -2837,6 +2856,8 @@ impl LockfileGraph {
             npm_tree: BTreeMap::new(),
             npm_header: self.npm_header.clone(),
             kept_npm_copies: BTreeMap::new(),
+            // Its projects and packages go by the workspace's paths and keys.
+            unlocked_resolutions: Vec::new(),
             bun_file: Default::default(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,

@@ -34,7 +34,7 @@ npm and Bun ask whether the lockfile still gives the same install. pnpm and Yarn
 | A project removed that nothing depends on | installs | installs (1.3 refuses) | installs | refuses | installs |
 | A project excluded from the workspace, its folder kept | installs | refuses | installs | refuses | installs |
 | An override added that applies | refuses | refuses | installs | refuses | refuses |
-| An override added that matches nothing | installs | refuses (1.3 installs) | refuses | installs | refuses |
+| An override added that matches nothing | installs | refuses (1.3 installs) | installs | installs | refuses |
 | A catalog entry changed that nothing uses | | refuses (1.3 installs) | | installs | installs |
 | A patch added | refuses (11 installs) | installs | | | refuses |
 | A `file:` archive rebuilt | refuses | refuses | refuses | refuses | refuses |
@@ -503,6 +503,26 @@ npm lets the overrides of a package reach its peers as well. In Nub, they reach 
 
 A resolve without a lockfile differs too. It gives a package one record for all its copies, so an override that reaches one copy reaches them all. In 468 public npm projects, 78 override something below another package. In one of them, `npm ci` refused Nub's new lockfile for this reason, and that project's committed lockfile stays as it is. A record for each copy would need a second key for the same version in the resolver and in the store. One project in 468 doesn't justify that.
 
+### Resolutions in a Yarn project
+
+`yarn.lock` doesn't list `resolutions`, but its keys show them. Yarn 4 locks a dependency under what an entry asks for, `"leaf@npm:3.0.0":`, and nothing else. Yarn 1 adds that to the declared ranges, as in `leaf@3.0.0, leaf@^1.0.0:`.
+
+Yarn 1 lists every entry that way, whether something depends on the package or not. In Yarn 4 an entry that nothing depends on leaves no trace.
+
+| Changed in `resolutions` since | Yarn 1 with `--frozen-lockfile` | Yarn 4 with `--immutable` |
+| --- | --- | --- |
+| An entry added, or its value changed | installs what it says now | refuses |
+| An entry added that the locked version meets | installs that version | refuses |
+| An entry removed | installs what the declared range gives | refuses |
+| An entry added for a package that nothing depends on | installs | installs |
+
+Three kinds of entries mean something else in each. A tag as the value, as in `"leaf": "latest"`, is applied by Yarn 4, and Yarn 1 leaves the entry out with a warning. A range in the key, `leaf@^1.0.0`, is for the dependencies with that range in Yarn 4, and Yarn 1 fails with it. `**` in the key is for a dependency path in Yarn 1, and Yarn 4 leaves the entry out.
+
+Yarn 1 installs one package for each pair of a name and a range. So `"a/leaf": "3.0.0"` also moves the `leaf` of a package `b` that asks for the same range as `a`, and the project's own. Which of them comes last decides, so a plain install can leave all of them at the locked version. The next frozen install keeps that.
+
+- **In a Yarn 1 project** Nub installs what the entries say now, and leaves `yarn.lock` as it is. [[vendor/aube/crates/aube-lockfile/src/yarn/unlocked.rs#unlocked_resolutions]] finds the dependencies that the lockfile has otherwise, and [[vendor/aube/crates/aube/src/commands/install/resolve.rs#fill_missing_entries]] resolves them. An entry for a path that Yarn already has in the lockfile stays as Yarn left it. So does one that asks for a range which another entry is for.
+- **In a project of Yarn 2 or later** an install refuses the lockfile, and names the entry. [[crates/nub-cli/src/pm_engine/config_scope.rs#drop_what_yarn_ignores]] reports the entries that the project's Yarn leaves out.
+
 ## A git or archive dependency of a locked package
 
 Every install takes such a dependency from the lockfile, but a resolve may refuse the same one. `blockExoticSubdeps` keeps out what a resolve would bring in, and pnpm's releases differ in whether that includes what is locked.
@@ -638,3 +658,4 @@ Revision history.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.
 - 2026-12-25 — Added how recorded addresses are checked.
 - 2026-12-25 — Added what a pnpmfile that doesn't load does, measured on seven pnpm releases from 9.15 to 12.30.
+- 2026-12-26 — Added the `resolutions` of a Yarn project, measured on Yarn 1.22.22 and 4.19. Corrected Yarn 1 in the table: it installs with an entry that matches nothing.

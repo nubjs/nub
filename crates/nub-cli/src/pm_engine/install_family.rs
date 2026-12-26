@@ -1726,9 +1726,8 @@ fn install_in(session: &EngineSession, flags: InstallFlags) -> Result<Exit> {
     }
 
     // Config-derived install knobs (the IMPLEMENT wins): the active PM's
-    // persistent config can pin a dep-axis (`omit`/`production`), request a
-    // frozen install (bun `frozenLockfile` / yarn `--immutable`), or disable
-    // all build scripts (yarn `enableScripts: false`). Resolved here, applied
+    // persistent config can pin a dep-axis (`omit`/`production`), or request a
+    // frozen install (bun `frozenLockfile` / yarn `--immutable`). Resolved here, applied
     // below — the explicit CLI flag always wins (it's OR'd in, never overridden).
     let config = super::install_config_signals(session);
 
@@ -1822,12 +1821,6 @@ fn install_in(session: &EngineSession, flags: InstallFlags) -> Result<Exit> {
     if flags.npm_lifecycle {
         opts.project_stages = aube::commands::install::ProjectStages::Npm;
     }
-    // yarn `enableScripts: false` — honor the security opt-out by forcing a
-    // block-all-builds policy that overrides even nub's curated default-trust floor.
-    if config.scripts_disabled {
-        opts.build_policy_override =
-            Some(std::sync::Arc::new(aube_scripts::BuildPolicy::deny_all()));
-    }
     // Workspace scoping (`--filter`/`-r`/…) rides the engine's own
     // `workspace_filter` — the same field `aube install --filter` sets in
     // `run_install_command` (vendor/aube lib.rs) and feeds to
@@ -1840,6 +1833,7 @@ fn install_in(session: &EngineSession, flags: InstallFlags) -> Result<Exit> {
         refuse_fresh_yarn("install", session, "yarn install")?;
         let detected = session.detected.as_ref().expect("yarn implies detection");
         let dir = &detected.dir;
+        refuse_what_yarn_refuses("install", dir)?;
         // Refuse upfront when the flags *ask* for a lockfile write…
         if flags.no_frozen_lockfile || flags.fix_lockfile || flags.force || flags.lockfile_only {
             return Err(yarn_gate_error(
@@ -2076,6 +2070,7 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
             .as_ref()
             .expect("yarn implies detection")
             .dir;
+        refuse_what_yarn_refuses("ci", dir)?;
         if let Some(reason) = yarn_drift_reason(dir) {
             return Err(yarn_gate_error(
                 "ci",
@@ -2087,6 +2082,33 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
     let exit = run_engine(&session, opts, "ci", yarn, &flags.output)?;
     record_engine(&session, exit.tree_code());
     Ok(exit.code)
+}
+
+/// Yarn 1 fails with a range in a key of `resolutions`, so there is no install that has what
+/// such an entry asks for. Later releases of Yarn take one, and pnpm does in its overrides.
+fn refuse_what_yarn_refuses(verb: &str, dir: &Path) -> Result<()> {
+    use aube_lockfile::yarn::{ResolutionReading, is_berry_path, read_resolution};
+
+    let is_berry = is_berry_path(&dir.join("yarn.lock"));
+    let Ok(manifest) = aube_manifest::PackageJson::from_path(&dir.join("package.json")) else {
+        return Ok(());
+    };
+    let entries = manifest
+        .extra
+        .get("resolutions")
+        .and_then(|it| it.as_object());
+    let refused = entries.into_iter().flatten().find(|(key, target)| {
+        let reading = target.as_str().map(|it| read_resolution(key, it, is_berry));
+        reading == Some(ResolutionReading::Refused)
+    });
+    let Some((key, _)) = refused else {
+        return Ok(());
+    };
+    let without_range = &key[..key.rfind('@').unwrap_or(key.len())];
+    Err(anyhow::anyhow!(
+        "nub {verb}: Yarn 1 fails with `resolutions[{key:?}]` in package.json, since it takes no range in a key\n\
+         \x20\x20Use {without_range:?} instead"
+    ))
 }
 
 /// Yarn-kind drift pre-flight, at the nub layer.
@@ -2117,6 +2139,10 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
         false => Default::default(),
     };
 
+    // It is why a project can lack a dependency below, so it comes first.
+    if berry && let Some(unlocked) = graph.unlocked_resolutions.first() {
+        return Some(unlocked.reason());
+    }
     for (importer, locked_deps) in &graph.importers {
         let manifest = if importer == "." {
             root_manifest.clone()

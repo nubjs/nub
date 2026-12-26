@@ -386,6 +386,52 @@ pub(crate) fn scope_overrides(
     (effective, ignored)
 }
 
+/// Take out the `resolutions` that Yarn leaves out itself, so that Nub doesn't go by one
+/// either, and say which those are.
+pub(crate) fn drop_what_yarn_ignores(
+    tagged: &mut Vec<TaggedOverride>,
+    is_berry: bool,
+) -> Vec<IgnoredField> {
+    use aube_lockfile::yarn::{ResolutionReading, read_resolution};
+
+    let mut ignored = Vec::new();
+    tagged.retain(
+        |TaggedOverride {
+             source,
+             key,
+             value,
+             nested,
+         }| {
+            if *source != OverrideSource::Resolutions
+                || *nested
+                || read_resolution(key, value, is_berry) != ResolutionReading::Ignored
+            {
+                return true;
+            }
+            if key.starts_with("//") {
+                return false;
+            }
+            let is_read = |key: &str, value: &str| {
+                read_resolution(key, value, is_berry) == ResolutionReading::Followed
+            };
+            let without_glob = key.trim_start_matches(['*', '/']);
+            let fix = if without_glob != key && is_read(without_glob, value) {
+                format!("use `{without_glob}` instead")
+            } else if is_read(key, "*") {
+                "use a version or range instead".to_string()
+            } else {
+                "use `name` or `parent/name`".to_string()
+            };
+            ignored.push(IgnoredField {
+                field: format!("resolutions[{key:?}]").into(),
+                fix,
+            });
+            false
+        },
+    );
+    ignored
+}
+
 /// The one field Bun takes a project's overrides from.
 fn bun_overrides_field(manifest: &PackageJson) -> &'static str {
     let has = |field: &str| manifest.extra.contains_key(field);
@@ -734,6 +780,30 @@ mod tests {
         ] {
             let (effective, _) = scope_overrides(role, None, None, &tagged);
             assert_eq!(effective.keys().collect::<Vec<_>>(), want, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn a_resolution_that_yarn_leaves_out_is_named_and_dropped() {
+        let (value, range) = ("use a version or range instead", "1.0.0");
+        let any = "use `name` or `parent/name`";
+        for (is_berry, key, target, fix) in [
+            (false, "**/leaf", range, None),
+            (false, "leaf", "npm:other@1.0.0", None),
+            (false, "leaf", "latest", Some(value)),
+            (false, "leaf/", range, Some(any)),
+            (true, "a@1.0.0/@s/leaf@npm:^1.0.0", "latest", None),
+            (true, "**/@s/leaf", range, Some("use `@s/leaf` instead")),
+            (true, "a/**/leaf", range, Some(any)),
+        ] {
+            let mut tagged = vec![
+                tag(OverrideSource::Resolutions, key, target),
+                tag(OverrideSource::Resolutions, "//", "why"),
+            ];
+            let ignored = drop_what_yarn_ignores(&mut tagged, is_berry);
+            let fixes: Vec<_> = ignored.iter().map(|it| it.fix.as_str()).collect();
+            assert_eq!(fixes, Vec::from_iter(fix), "{key}: {target}");
+            assert_eq!(tagged.len(), usize::from(fix.is_none()), "{key}: {target}");
         }
     }
 

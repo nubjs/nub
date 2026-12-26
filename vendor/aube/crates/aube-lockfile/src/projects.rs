@@ -175,6 +175,7 @@ impl ProjectFold {
             patched_dependencies: _,
             patched_dependency_hashes: _,
             stacked_patches: _,
+            unlocked_resolutions: _,
             trusted_dependencies: _,
             registries_in_keys,
             // Of a workspace, which `project` isn't.

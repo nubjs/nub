@@ -50,8 +50,9 @@
 
 mod berry;
 mod classic;
+mod unlocked;
 
-use crate::{Error, LockfileGraph};
+use crate::{Error, LockfileGraph, UnlockedResolution};
 use aube_workspace::WorkspaceDiscoveryOptions;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -302,6 +303,48 @@ fn is_path(range: &str) -> bool {
         .iter()
         .any(|protocol| range.starts_with(protocol))
         || aube_util::pkg::is_path_spec(range)
+}
+
+/// What Yarn does with an entry of the project's `resolutions`, by its key and value alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionReading {
+    Followed,
+    /// It warns, and installs as if the entry weren't there.
+    Ignored,
+    /// It fails to install.
+    Refused,
+}
+
+pub fn read_resolution(key: &str, target: &str, is_berry: bool) -> ResolutionReading {
+    match is_berry {
+        true if berry::is_resolution_key(key) => ResolutionReading::Followed,
+        true => ResolutionReading::Ignored,
+        false => classic::read_resolution(key, target),
+    }
+}
+
+/// The record in `all` that says to resolve `name` from `range`, for the entry of
+/// `resolutions` with this key. It is added if there is none.
+fn unlocked_resolution<'a>(
+    all: &'a mut Vec<UnlockedResolution>,
+    entry: Option<&str>,
+    name: &str,
+    range: &str,
+) -> &'a mut UnlockedResolution {
+    let is_it = |it: &UnlockedResolution| {
+        it.entry.as_deref() == entry && it.name == name && it.range == range
+    };
+    let index = all.iter().position(is_it).unwrap_or_else(|| {
+        all.push(UnlockedResolution {
+            entry: entry.map(str::to_string),
+            name: name.to_string(),
+            range: range.to_string(),
+            projects: Default::default(),
+            packages: Default::default(),
+        });
+        all.len() - 1
+    });
+    &mut all[index]
 }
 
 /// Every package the importers' declared dependencies reach, through any

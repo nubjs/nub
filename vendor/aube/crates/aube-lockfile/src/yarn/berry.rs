@@ -1,7 +1,8 @@
+use super::unlocked_resolution;
 use crate::source::{percent_decode, percent_encode, scp_as_ssh_url};
 use crate::{
     DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
-    RemoteTarballSource,
+    RemoteTarballSource, UnlockedResolution,
 };
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -553,19 +554,32 @@ pub(super) fn parse_berry_str(
     // the reference only in the project's own block.
     let catalogs = aube_manifest::workspace::YarnCatalogs::load(project_dir);
     // The ranges to look an edge up under, likeliest first. Every edge, a
-    // manifest's or a package's, goes through this.
-    let ranges = |from: Option<(&str, &str)>, name: &str, range: &str| -> Vec<String> {
-        let semver = range.strip_prefix("npm:").unwrap_or(range);
-        let other_override =
-            crate::override_match::apply_by_lower_bound(&resolution_rules, name, semver);
-        yarn_resolution(&yarn_resolutions, from, name, range)
+    // manifest's or a package's, goes through this. Where one of `resolutions` is for
+    // the edge, that alone says what Yarn locked it under: an entry for the declared
+    // range is some other package's, or from before the project had this resolution.
+    let ranges = |from: Option<(&str, &str)>, name: &str, range: &str| {
+        let resolution = yarn_resolution(&yarn_resolutions, from, name, range);
+        let ranges = match &resolution {
+            Some((_, target)) => vec![target.clone()],
+            None => {
+                let semver = range.strip_prefix("npm:").unwrap_or(range);
+                let other_override =
+                    crate::override_match::apply_by_lower_bound(&resolution_rules, name, semver);
+                let other_override = other_override.map(str::to_string);
+                [range.to_string()]
+                    .into_iter()
+                    .chain(other_override)
+                    .collect()
+            }
+        };
+        let ranges: Vec<String> = ranges
             .into_iter()
-            .chain([range.to_string()])
-            .chain(other_override.map(str::to_string))
             .flat_map(|range| [catalogs.range(&range, name).cloned(), Some(range)])
             .flatten()
-            .collect()
+            .collect();
+        (resolution, ranges)
     };
+    let mut unlocked: Vec<UnlockedResolution> = Vec::new();
     for (spec, dep_path) in unqualified_local {
         if let Some(dep_path) = dep_path {
             spec_to_dep_path.entry(spec).or_insert(dep_path);
@@ -609,6 +623,7 @@ pub(super) fn parse_berry_str(
     let mut resolved_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut resolved_opts: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (dep_path, pkg) in &packages {
+        let from_database = database_deps.get(dep_path);
         let mut resolve = |raw: &BTreeMap<String, String>,
                            optional: bool|
          -> Result<BTreeMap<String, String>, Error> {
@@ -617,22 +632,27 @@ pub(super) fn parse_berry_str(
                 let declared = raw_spec
                     .strip_prefix(&format!("{name}@"))
                     .unwrap_or(raw_spec);
-                if let Some(target) = resolution_of.get(dep_path).and_then(|res| {
-                    local_by_locator.get(&(local_descriptor(name, declared), res.clone()))
-                }) {
-                    out.insert(name.clone(), tail(name, target));
-                    continue;
-                }
                 let declarer = pkg.registry_name();
                 let reference = resolution_of
                     .get(dep_path)
                     .and_then(|res| res.strip_prefix(&format!("{declarer}@")))
                     .unwrap_or(&pkg.version);
+                let (resolution, ranges) = ranges(Some((declarer, reference)), name, declared);
+                if resolution.is_none()
+                    && let Some(target) = resolution_of.get(dep_path).and_then(|res| {
+                        local_by_locator.get(&(local_descriptor(name, declared), res.clone()))
+                    })
+                {
+                    out.insert(name.clone(), tail(name, target));
+                    continue;
+                }
                 let mut target = None;
-                for candidate in ranges(Some((declarer, reference)), name, declared)
+                let mut is_unsupported = false;
+                for candidate in ranges
                     .iter()
                     .flat_map(|range| berry_spec_candidates(name, range))
                 {
+                    is_unsupported |= unsupported.contains_key(&candidate);
                     target = crate::resolve_dep_spec(
                         &candidate,
                         optional,
@@ -643,6 +663,14 @@ pub(super) fn parse_berry_str(
                     if target.is_some() {
                         break;
                     }
+                }
+                if target.is_none()
+                    && !is_unsupported
+                    && let Some((entry, range)) = resolution
+                    && !from_database.is_some_and(|added| added.contains_key(name))
+                {
+                    let unlocked = unlocked_resolution(&mut unlocked, Some(entry), name, &range);
+                    unlocked.packages.insert(dep_path.clone());
                 }
                 match target {
                     Some(target) => {
@@ -661,7 +689,7 @@ pub(super) fn parse_berry_str(
         let mut deps = resolve(&pkg.dependencies, false)?;
         // The database comes before the project's own extensions. It differs between
         // releases of Yarn, so an entry whose dependency isn't locked isn't in this one's.
-        if let Some(added) = database_deps.get(dep_path) {
+        if let Some(added) = from_database {
             deps.extend(resolve(added, true)?);
         }
         resolved_deps.insert(dep_path.clone(), deps);
@@ -714,9 +742,10 @@ pub(super) fn parse_berry_str(
                        dep_type: DepType,
                        (importer, from): (&str, Option<(&str, &str)>),
                        into: &mut Vec<DirectDep>,
-                       skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
+                       skipped: &mut BTreeMap<String, BTreeMap<String, String>>,
+                       unlocked: &mut Vec<UnlockedResolution>|
      -> Result<(), Error> {
-        let ranges = ranges(from, name, range);
+        let (resolution, ranges) = ranges(from, name, range);
         let workspace = importer.replace('\\', "/");
         if let Some(dep_path) = ranges
             .iter()
@@ -764,13 +793,17 @@ pub(super) fn parse_berry_str(
                 return Ok(());
             }
         }
-        if let Some(dep_path) = workspace_link(name, range) {
+        let asked = resolution.as_ref().map_or(range, |(_, target)| target);
+        if let Some(dep_path) = workspace_link(name, asked) {
             into.push(DirectDep {
                 name: name.to_string(),
                 dep_path,
                 dep_type,
                 specifier: None,
             });
+        } else if let Some((entry, range)) = resolution {
+            let unlocked = unlocked_resolution(unlocked, Some(entry), name, &range);
+            unlocked.projects.insert(importer.to_string());
         }
         Ok(())
     };
@@ -778,9 +811,9 @@ pub(super) fn parse_berry_str(
     // The direct deps of one manifest (root or member), each declared name
     // once, from the section and under the range Yarn installs it from.
     let no_ignored = std::collections::BTreeSet::new();
-    let build_importer = |importer: &str,
-                          pj: &aube_manifest::PackageJson,
-                          skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
+    let mut build_importer = |importer: &str,
+                              pj: &aube_manifest::PackageJson,
+                              skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
      -> Result<Vec<DirectDep>, Error> {
         let mut out: Vec<DirectDep> = Vec::new();
         let reference = format!("workspace:{}", importer.replace('\\', "/"));
@@ -795,7 +828,11 @@ pub(super) fn parse_berry_str(
             |_| false,
         );
         for dep in declared {
-            push_direct(dep.name, dep.range, dep.dep_type, owner, &mut out, skipped)?;
+            let dep_type = dep.dep_type;
+            let unlocked = &mut unlocked;
+            push_direct(
+                dep.name, dep.range, dep_type, owner, &mut out, skipped, unlocked,
+            )?;
         }
         Ok(out)
     };
@@ -923,6 +960,7 @@ pub(super) fn parse_berry_str(
         catalogs: used_catalogs,
         patched_dependencies,
         stacked_patches,
+        unlocked_resolutions: unlocked,
         skipped_optional_dependencies: skipped_optional,
         ..Default::default()
     })
@@ -1143,19 +1181,34 @@ pub fn split_resolution(key: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// The first of yarn's ordered `resolutions` that rewrites `name@range` as
+/// Whether Yarn can read this key of `resolutions`: a name for the dependency, and one at most
+/// for what declares it.
+pub(super) fn is_resolution_key(key: &str) -> bool {
+    let is_specifier = |specifier: &str| {
+        let ident = match specifier.strip_prefix('@') {
+            Some(scoped) => scoped.split_once('/').map(|(_, ident)| ident),
+            None => Some(specifier),
+        };
+        ident.is_some_and(|ident| !ident.is_empty() && !ident.contains('/'))
+    };
+    let (parent, descriptor) = split_resolution(key);
+    let is_glob = key.starts_with("*/") || key.starts_with("**/");
+    !is_glob && parent.is_none_or(is_specifier) && is_specifier(descriptor)
+}
+
+/// The first of yarn's ordered `resolutions` that rewrites `name@range`, by its key, as
 /// declared by `from`, the declaring package's name and locator reference
 /// (`CorePlugin#reduceDependency`): `name` matches any declarer,
 /// `parent/name` only `parent`'s, `parent@1.0.0/name` only that version of
 /// it (a workspace's reference is `workspace:<dir>`, never its version), and
 /// `name@range` only that exact range. Yarn ignores a yarn-1 glob rule
 /// (`**/name`) with a warning, and so does this.
-pub(super) fn yarn_resolution(
-    rules: &[(String, String)],
+pub(super) fn yarn_resolution<'a>(
+    rules: &'a [(String, String)],
     from: Option<(&str, &str)>,
     name: &str,
     range: &str,
-) -> Option<String> {
+) -> Option<(&'a str, String)> {
     let split_ident = |s: &str| -> (String, Option<String>) {
         let at = if let Some(rest) = s.strip_prefix('@') {
             rest.find('@').map(|i| i + 1)
@@ -1198,7 +1251,7 @@ pub(super) fn yarn_resolution(
         if rule_name != name || rule_range.is_some_and(|r| bare(&r) != bare(range)) {
             return None;
         }
-        Some(local_range(reference).into_owned())
+        Some((pattern, local_range(reference).into_owned()))
     })
 }
 

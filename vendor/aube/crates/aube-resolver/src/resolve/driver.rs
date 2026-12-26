@@ -903,7 +903,7 @@ impl<'a> ResolveDriver<'a> {
                 blocks: blocks.unwrap_or(&Blocks::default()),
             },
         );
-        match picked {
+        match picked.filter(|_| self.resolver.overrides_projects) {
             Some(spec) => self.expand_catalog(&task.name, spec),
             None => Some(declared),
         }
@@ -3546,7 +3546,8 @@ impl<'a> ResolveDriver<'a> {
         // One pick, on what the package declares, as pnpm overrides a manifest
         // once. Picking again on the value the first pick wrote would let
         // `foo@1: 2` and `foo@2: 3` chain.
-        let picked = if std::mem::replace(&mut task.override_decided, true) {
+        let is_exempt = task.is_root && !self.resolver.overrides_projects;
+        let picked = if std::mem::replace(&mut task.override_decided, true) || is_exempt {
             None
         } else {
             let range = catalog.as_ref().map_or(&task.range, |(_, range)| range);

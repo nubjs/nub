@@ -87,6 +87,7 @@ impl Resolver {
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
             unfetched_optionals: Default::default(),
+            overrides_projects: true,
             registry_supports_time_field: false,
             full_metadata: false,
             packument_network_concurrency: None,
@@ -167,6 +168,7 @@ impl Resolver {
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
                 unfetched_optionals: Default::default(),
+                overrides_projects: true,
                 registry_supports_time_field: false,
                 full_metadata: false,
                 packument_network_concurrency: None,
@@ -344,6 +346,13 @@ impl Resolver {
 
     pub fn with_unfetched_optionals(mut self, value: UnfetchedOptionals) -> Self {
         self.unfetched_optionals = value;
+        self
+    }
+
+    /// Whether an override is for what a project itself depends on as well. Yarn 1's are only
+    /// for the dependencies of packages.
+    pub fn with_overridden_projects(mut self, value: bool) -> Self {
+        self.overrides_projects = value;
         self
     }
 

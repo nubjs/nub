@@ -1575,6 +1575,7 @@ pub(crate) fn parse_str(
         patched_dependencies,
         patched_dependency_hashes,
         stacked_patches: BTreeMap::new(),
+        unlocked_resolutions: Vec::new(),
         trusted_dependencies: None,
         runtimes,
         extra_fields: BTreeMap::new(),
