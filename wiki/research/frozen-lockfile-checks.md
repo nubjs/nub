@@ -69,6 +69,7 @@ A package manager can leave a declared dependency out of its lockfile, and its o
 
 - An optional dependency Bun could not resolve stays in the project's block of `bun.lock` without a row under `packages`. Bun accepts that.
 - pnpm leaves an unresolved optional dependency out altogether. Its frozen install refuses the result, except from 11.28.0 in pnpm 11 and from 12.6 to 12.29. Since 12.30.0 the resolve fails in the first place. Nub takes a range such as `~12.6.0` for the newest release it can mean.
+- `trustPolicy: no-downgrade` can refuse every version of an optional dependency, or of something it requires. pnpm 10 and 11 stop. pnpm 12 leaves the optional dependency out, and does the same since 12.9.0 when only something it requires is refused. Its frozen install accepts the result. Since 12.30.0 it stops when the project itself or a local folder declares the optional one. Every release of pnpm 12 stops when the lockfile already has a version of that package, from that registry, that fits.
 - A patch that matches no installed package is left out of `bun.lock` with a warning. pnpm fails the install instead.
 
 ## Settings `pnpm-lock.yaml` records
@@ -97,6 +98,7 @@ Nub applies the rule of the package manager a project uses, at the major it decl
 - **`pnpm-lock.yaml` and `nub.lock`** are compared as text, project by project. A project that left the workspace doesn't count. [[vendor/aube/crates/aube-util/src/engine_context.rs#PnpmSettings]] carries where each of pnpm's majors reads its settings.
 - **`yarn.lock`** is read with the catalogs and `packageExtensions` of `.yarnrc.yml`, because Yarn 4 records the ranges that result from them. Every range must then have an entry. The file says nothing about the extensions themselves, so an install that finds everything up to date also compares every `.yarnrc.yml` with what the last install read.
 - **A `file:` archive** the install links has to match the checksum the lockfile holds for it, in every format but Yarn 4's, which keeps six digits of it. One that `--prod`, `--filter`, or the platform leaves out isn't compared.
+- **A Git package** is told by its commit. `package-lock.json` can have a hash beside one, of what npm packed itself, and npm skips the check there. pnpm writes none, and ignores one it finds. So Nub keeps a hash there only if an archive has it ([[vendor/aube/crates/aube-lockfile/src/source.rs#GitSource#is_hashed]]): Bun's, beside the first digits of a commit, and its own for a directory in a repository.
 
 A plain install keeps comparing text for every format, because npm and Bun rewrite the recorded ranges there as well. After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
 
@@ -107,3 +109,5 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 Revision history.
 
 - 2026-12-22 — Initial publication.
+- 2026-12-25 — Added the hash beside a Git package.
+- 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.

@@ -155,6 +155,11 @@ Add-LocalGroupMember -Group Administrators -Member nub -ErrorAction SilentlyCont
 Set-Content -Path \$ak -Value '$(cat "$KEY.pub")' -Encoding ascii
 icacls \$ak /inheritance:r
 icacls \$ak /grant 'Administrators:F' /grant 'SYSTEM:F'   # sshd REFUSES a loosely-ACL'd key file
+# Key only. The address is public, so passwords get guessed within the hour, and after ten wrong
+# ones Windows locks the account, for the key too. Both lines: either way in takes a password.
+\$cfg = 'C:\ProgramData\ssh\sshd_config'
+\$off = 'PasswordAuthentication no', 'KbdInteractiveAuthentication no'
+Set-Content -Path \$cfg -Value (\$off + ((Get-Content \$cfg) -notmatch '^(Password|KbdInteractive)Authentication')) -Encoding ascii
 Restart-Service sshd
 PS
 

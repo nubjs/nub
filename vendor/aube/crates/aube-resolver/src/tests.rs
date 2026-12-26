@@ -6908,13 +6908,13 @@ async fn a_registry_packages_dependency_named_like_a_member_comes_from_the_regis
 #[tokio::test]
 async fn a_plain_range_links_the_projects_its_setting_names() {
     use aube_util::pkg::PlainRanges;
-    let resolve = async |plain_ranges| {
+    let resolve = async |plain_ranges, root_name: &str| {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
         let mut resolver = Resolver::new(client)
             .with_plain_ranges(plain_ranges)
-            .with_workspace_root_name(Some("top".to_string()));
+            .with_workspace_root_name(Some(root_name.to_string()));
         for name in ["top", "member"] {
             let packument = make_packument(name, &["2.0.0", "2.1.0"], "2.1.0");
             resolver
@@ -6928,9 +6928,12 @@ async fn a_plain_range_links_the_projects_its_setting_names() {
             ..Default::default()
         };
         let importers = [
-            (".", manifest("top", "top", "^2.0.0")),
+            (".", manifest(root_name, "top", "^2.0.0")),
             ("packages/any", manifest("any", "top", "*")),
-            ("packages/local", manifest("local", "top", "workspace:*")),
+            (
+                "packages/local",
+                manifest("local", root_name, "workspace:*"),
+            ),
             ("packages/member", manifest("member", "member", "^2.0.0")),
         ];
         let versions = importers
@@ -6952,14 +6955,19 @@ async fn a_plain_range_links_the_projects_its_setting_names() {
     };
 
     assert_eq!(
-        resolve(PlainRanges::Registry).await,
+        resolve(PlainRanges::Registry, "top").await,
         ["registry", "registry", "link", "registry"]
     );
     assert_eq!(
-        resolve(PlainRanges::Members).await,
+        resolve(PlainRanges::Members, "top").await,
         ["registry", "registry", "link", "link"]
     );
-    assert_eq!(resolve(PlainRanges::Projects).await, ["link"; 4]);
+    assert_eq!(resolve(PlainRanges::Projects, "top").await, ["link"; 4]);
+    // The root's name says nothing of a member that has it too.
+    assert_eq!(
+        resolve(PlainRanges::Members, "member").await,
+        ["registry", "registry", "link", "link"]
+    );
 }
 
 // A local package is first-party code: its dependency on a member links, and
