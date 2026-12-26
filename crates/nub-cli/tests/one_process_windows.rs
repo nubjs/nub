@@ -54,12 +54,15 @@ const poll = setInterval(() => fs.existsSync("daemon.pid") && clearInterval(poll
 
 /// The `.cmd` nub writes for a dependency's bin.
 const CMD_SHIM: &str = "@SETLOCAL\r\n\
-    @IF EXIST \"%~dp0\\node.exe\" (\r\n\
-    \x20 \"%~dp0\\node.exe\" \"%~dp0\\..\\..\\server.js\" %*\r\n\
-    ) ELSE (\r\n\
-    \x20 @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
-    \x20 node \"%~dp0\\..\\..\\server.js\" %*\r\n\
-    )\r\n";
+    @GOTO start\r\n\
+    :find_dp0\r\n\
+    @SET \"dp0=%~dp0\"\r\n\
+    @EXIT /B\r\n\
+    :start\r\n\
+    @CALL :find_dp0\r\n\
+    @IF EXIST \"%dp0%\\node.exe\" (SET _prog=\"%dp0%\\node.exe\") \
+    ELSE (SET _prog=node& SET PATHEXT=%PATHEXT:;.JS;=;%)\r\n\
+    @SET \"dp0=\" & SET \"_prog=\" & %_prog% \"%dp0%\\..\\..\\server.js\" %*\r\n";
 
 /// `STATUS_CONTROL_C_EXIT`, what Windows reports for a process Ctrl+C ended.
 const CTRL_C_EXIT: i32 = 0xC000013A_u32 as i32;

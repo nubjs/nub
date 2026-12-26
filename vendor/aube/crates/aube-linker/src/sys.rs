@@ -751,7 +751,7 @@ pub fn win_shim_paths(bin_dir: &Path, name: &str) -> [PathBuf; 3] {
 /// `\\?\C:\…` target makes `pathdiff` treat the two `Component::Prefix`
 /// values as distinct (`Disk` != `VerbatimDisk`) and fall back to
 /// returning the raw absolute target. The raw target then gets
-/// interpolated into the `.cmd` shim as `"%~dp0\\\\?\\<target>"`, which
+/// interpolated into the `.cmd` shim as `"%dp0%\\\\?\\<target>"`, which
 /// `cmd.exe` + Node surface as the classic `Cannot find module
 /// '<bin>\\?\\<target>'` error. Stripping on both sides keeps the
 /// prefix components equal so `pathdiff` produces the expected
@@ -801,11 +801,28 @@ fn symlink_bin_target(link_parent: &Path, target: &Path) -> std::path::PathBuf {
 }
 
 /// What a shim puts in front of a path stored relative to its own directory.
-/// cmd's `%~dp0` ends in a backslash of its own; the second one in a quoted
-/// target is harmless, and a `NODE_PATH` entry goes without it.
-const CMD_BASE: &str = "%~dp0\\";
-const CMD_NODE_PATH_BASE: &str = "%~dp0";
+/// `%dp0%` ends in a backslash of its own; the second one in a quoted target is
+/// harmless, and a `NODE_PATH` entry goes without it.
+const CMD_BASE: &str = "%dp0%\\";
+const CMD_NODE_PATH_BASE: &str = "%dp0%";
 const SH_BASE: &str = "$basedir/";
+
+/// The same in a `.cmd` without [`CMD_HEAD`]: ours before it, pnpm's, and yarn's.
+const BARE_CMD_BASE: &str = "%~dp0\\";
+const BARE_CMD_NODE_PATH_BASE: &str = "%~dp0";
+
+/// How every `.cmd` of ours begins: it keeps the script's own directory in
+/// `%dp0%`. cmd's `%~dp0` names that directory, but not where cmd found the
+/// script on `PATH` by a quoted name, as `npx` in npm 11.21 starts one. There
+/// it's the current directory, except in a subroutine. npm's scripts do the same
+/// under the same name, which its own reader looks for.
+const CMD_HEAD: &str = "@SETLOCAL\r\n\
+    @GOTO start\r\n\
+    :find_dp0\r\n\
+    @SET \"dp0=%~dp0\"\r\n\
+    @EXIT /B\r\n\
+    :start\r\n\
+    @CALL :find_dp0\r\n";
 
 /// The text a shim stores for `path`: behind `base`, or as it is when
 /// absolute, which is what [`relative_bin_target`] returns for a file on
@@ -1058,8 +1075,8 @@ fn safe_prog(prog: &str) -> &str {
 /// directory or absolute.
 ///
 /// Both shapes `create_bin_shim` emits, the direct-exec wrapper for a native
-/// binary (`@"%~dp0\<rel>" %*`) and the interpreter wrapper, end the command
-/// line with the quoted target and `%*`.
+/// binary and the interpreter wrapper, end the command line with the quoted
+/// target and `%*`.
 ///
 /// The SINGLE reader of this format: every caller that asks whose wrapper a file
 /// is goes through [`shim_target`], so a change to the writer cannot leave one
@@ -1067,15 +1084,20 @@ fn safe_prog(prog: &str) -> &str {
 /// testable without a Windows runner.
 ///
 /// Recovering a target does NOT prove the shim is ours. pnpm and yarn classic
-/// use `@zkochan/cmd-shim`, which emits the same `"%~dp0\<target>"` shape this
-/// crate does, so their wrappers parse here too — ownership is decided by where
-/// the recovered target RESOLVES, never by the shape. npm's own `cmd-shim` is
-/// structurally different: it assigns `SET dp0=%~dp0` once and builds every path
-/// from `%dp0%`, so `%~dp0\` never appears and it yields `None`.
+/// use `@zkochan/cmd-shim`, which emits the `"%~dp0\<target>"` this crate once
+/// did, so their wrappers parse here too — ownership is decided by where the
+/// recovered target RESOLVES, never by the shape. npm's own `cmd-shim` builds
+/// every path from `%dp0%` as ours do, but without [`CMD_HEAD`], so it yields
+/// `None`.
 pub fn parse_win_shim_target(content: &str) -> Option<&str> {
+    let base = if content.starts_with(CMD_HEAD) {
+        CMD_BASE
+    } else {
+        BARE_CMD_BASE
+    };
     content
         .lines()
-        .find_map(|line| parse_shim_path(CMD_BASE, quoted_before("%*", line)?))
+        .find_map(|line| parse_shim_path(base, quoted_before("%*", line)?))
 }
 
 /// The quoted text in front of `args`, which ends the line that starts a shim's
@@ -1087,46 +1109,29 @@ fn quoted_before<'a>(args: &str, line: &'a str) -> Option<&'a str> {
 
 /// Render the `.cmd` wrapper text for a Windows bin shim.
 ///
-/// Deliberately NOT `#[cfg(windows)]`, and public: this is pure string
-/// formatting with no platform API, and the ownership guard's parser has to be
-/// testable against what this actually emits. Gating it to Windows is what
-/// forced that test onto hand-written fixtures, and a parser checked only
-/// against invented input is how the writer and the reader drifted apart in the
-/// first place.
+/// The program is the last command of the last line, outside any `(…)`, where a
+/// `)` in an argument would end the block. cmd fills in a line's variables before
+/// it runs the line, so the program doesn't get those of the script.
 ///
-/// `cfg(test)` keeps it out of a non-Windows release build, where nothing but
-/// the round-trip test calls it.
-#[cfg(any(windows, test))]
+/// Built on every platform, since [`parse_cmd_shim_target`] recognizes a shim by
+/// writing it again.
 fn generate_cmd_shim(
     launch: &BinLaunch,
     rel_target_backslash: &str,
     node_path_value: Option<&str>,
 ) -> String {
     let target = shim_path_text(CMD_BASE, rel_target_backslash);
-    if matches!(launch, BinLaunch::Direct) {
-        let node_path =
-            node_path_value.map_or(String::new(), |val| format!("@SET \"NODE_PATH={val}\"\r\n"));
-        return format!(
-            "@SETLOCAL\r\n\
-             {node_path}\
-             @\"{target}\" %*\r\n"
-        );
-    }
-    let BinLaunch::Interpreter(prog) = launch else {
-        unreachable!();
-    };
-    let prog = safe_prog(prog);
     let node_path =
         node_path_value.map_or(String::new(), |val| format!("@SET \"NODE_PATH={val}\"\r\n"));
+    let BinLaunch::Interpreter(prog) = launch else {
+        return format!("{CMD_HEAD}{node_path}@SET \"dp0=\" & \"{target}\" %*\r\n");
+    };
+    let prog = safe_prog(prog);
     format!(
-        "@SETLOCAL\r\n\
-         {node_path}\
-         @IF EXIST \"%~dp0\\{prog}.exe\" (\r\n\
-         \x20 \"%~dp0\\{prog}.exe\" \"{target}\" %*\r\n\
-         ) ELSE (\r\n\
-         \x20 @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
-         \x20 {prog} \"{target}\" %*\r\n\
-         )\r\n"
+        "{CMD_HEAD}{node_path}\
+         @IF EXIST \"%dp0%\\{prog}.exe\" (SET _prog=\"%dp0%\\{prog}.exe\") \
+         ELSE (SET _prog={prog}& SET PATHEXT=%PATHEXT:;.JS;=;%)\r\n\
+         @SET \"dp0=\" & SET \"_prog=\" & %_prog% \"{target}\" %*\r\n"
     )
 }
 
@@ -1489,6 +1494,24 @@ fn cmd_node_path(line: &str) -> Option<&str> {
 }
 
 fn parse_cmd_shim_target(content: &str) -> Option<&str> {
+    if !content.starts_with(CMD_HEAD) {
+        return parse_bare_cmd_shim_target(content);
+    }
+    let target = parse_win_shim_target(content)?;
+    let program = content.lines().find_map(|line| {
+        let rest = line.strip_prefix("@IF EXIST \"%dp0%\\")?;
+        Some(rest.split_once(".exe\"")?.0).filter(|program| is_safe_prog(program))
+    })?;
+    let shim = generate_cmd_shim(
+        &BinLaunch::Interpreter(program.to_string()),
+        target,
+        content.lines().find_map(cmd_node_path),
+    );
+    (shim == content).then_some(target)
+}
+
+/// [`parse_cmd_shim_target`] for the shims we wrote before [`CMD_HEAD`].
+fn parse_bare_cmd_shim_target(content: &str) -> Option<&str> {
     let mut lines = content.lines();
     if lines.next()?.trim_end_matches('\r') != "@SETLOCAL" {
         return None;
@@ -1530,7 +1553,7 @@ fn parse_cmd_shim_target(content: &str) -> Option<&str> {
     if lines.next().is_some() {
         return None;
     }
-    parse_shim_path(CMD_BASE, target)
+    parse_shim_path(BARE_CMD_BASE, target)
 }
 
 fn resolve_shim_path(parent: &Path, path: &str, style: BinShimStyle) -> Option<PathBuf> {
@@ -1557,13 +1580,21 @@ fn resolve_shim_node_path(parent: &Path, value: &str, style: BinShimStyle) -> Op
     if matches!(style, BinShimStyle::Posix) && value.contains(';') {
         return None;
     }
-    let (separator, base) = match style {
-        BinShimStyle::Posix => (':', SH_BASE),
-        BinShimStyle::Cmd => (';', CMD_NODE_PATH_BASE),
+    let separator = match style {
+        BinShimStyle::Posix => ':',
+        BinShimStyle::Cmd => ';',
     };
     let paths = value
         .split(separator)
-        .map(|entry| resolve_shim_path(parent, parse_shim_path(base, entry)?, style))
+        .map(|entry| {
+            let path = match style {
+                BinShimStyle::Posix => parse_shim_path(SH_BASE, entry),
+                BinShimStyle::Cmd => entry
+                    .strip_prefix(BARE_CMD_NODE_PATH_BASE)
+                    .or_else(|| parse_shim_path(CMD_NODE_PATH_BASE, entry)),
+            };
+            resolve_shim_path(parent, path?, style)
+        })
         .collect::<Option<Vec<_>>>()?;
     std::env::join_paths(paths).ok()
 }
@@ -1831,7 +1862,7 @@ mod tests {
         // `base_dir`, `pathdiff` sees `Disk` vs `VerbatimDisk` prefix
         // components and falls back to the absolute target — which
         // then gets spliced into the `.cmd` shim as
-        // `%~dp0\\?\<target>` and surfaces as Node's
+        // `%dp0%\\?\<target>` and surfaces as Node's
         // `Cannot find module '<bin>\?\<target>'`.
         let base = Path::new(r"C:\pkg\bin");
         let target = Path::new(r"\\?\C:\pkg\global-aube\abc\node_modules\p\bin\p.cjs");
@@ -2784,11 +2815,19 @@ mod tests {
         let bin_dir = dir.path().join("node_modules/.bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let shim = bin_dir.join("tool.cmd");
+        let modules = dir.path().join("node_modules");
+        let decoded = Some(ResolvedBinShim {
+            target: modules.join("pkg/tool.exe"),
+            node_path: std::env::join_paths([
+                modules.clone(),
+                modules.join(".aube").join("node_modules"),
+            ])
+            .ok(),
+        });
+        // As it was written before, and before that.
         let node_path = r"NODE_PATH=%~dp0..;%~dp0..\.aube\node_modules";
-        // As it is written today, and as it was before.
-        for assignment in [format!("\"{node_path}\""), node_path.to_string()] {
-            std::fs::write(
-                &shim,
+        let mut written = [format!("\"{node_path}\""), node_path.to_string()]
+            .map(|assignment| {
                 format!(
                     "@SETLOCAL\r\n\
                      @SET {assignment}\r\n\
@@ -2798,23 +2837,20 @@ mod tests {
                      \x20 @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
                      \x20 node \"%~dp0\\..\\pkg\\tool.exe\" %*\r\n\
                      )\r\n"
-                ),
-            )
-            .unwrap();
-
-            let modules = dir.path().join("node_modules");
-            assert_eq!(
-                resolve_bin_shim(&shim).unwrap(),
-                Some(ResolvedBinShim {
-                    target: modules.join("pkg/tool.exe"),
-                    node_path: std::env::join_paths([
-                        modules.clone(),
-                        modules.join(".aube").join("node_modules"),
-                    ])
-                    .ok(),
-                }),
-                "{assignment}"
-            );
+                )
+            })
+            .to_vec();
+        written.push(generate_cmd_shim(
+            &BinLaunch::Interpreter("node".to_string()),
+            r"..\pkg\tool.exe",
+            Some(r"%dp0%..;%dp0%..\.aube\node_modules"),
+        ));
+        for content in written {
+            std::fs::write(&shim, &content).unwrap();
+            assert_eq!(resolve_bin_shim(&shim).unwrap(), decoded, "{content}");
+            // One that does something else as well isn't ours to take apart.
+            std::fs::write(&shim, content + "@ECHO more\r\n").unwrap();
+            assert_eq!(resolve_bin_shim(&shim).unwrap(), None);
         }
     }
 
@@ -2944,7 +2980,7 @@ mod tests {
         .unwrap();
 
         let cmd = std::fs::read_to_string(bin_dir.join("mycli.cmd")).unwrap();
-        assert!(cmd.contains("@SET \"NODE_PATH=%~dp0..\""));
+        assert!(cmd.contains("@SET \"NODE_PATH=%dp0%..\""));
         let ps1 = std::fs::read_to_string(bin_dir.join("mycli.ps1")).unwrap();
         assert!(ps1.contains("$env:NODE_PATH=\"$basedir/..\""));
         let sh = std::fs::read_to_string(bin_dir.join("mycli")).unwrap();
@@ -2983,7 +3019,7 @@ mod tests {
 
         let cmd = std::fs::read_to_string(bin_dir.join("mycli.cmd")).unwrap();
         assert!(
-            cmd.contains("@SET \"NODE_PATH=%~dp0..;%~dp0..\\.aube\\node_modules\""),
+            cmd.contains("@SET \"NODE_PATH=%dp0%..;%dp0%..\\.aube\\node_modules\""),
             "cmd shim should join with `;` and use backslashes:\n{cmd}"
         );
         let ps1 = std::fs::read_to_string(bin_dir.join("mycli.ps1")).unwrap();
@@ -3121,7 +3157,7 @@ mod tests {
     #[test]
     fn detect_interpreter_absolute_path_with_cmd_injection_falls_back() {
         // The classic payload. Without sanitization the generated
-        // .cmd shim would contain `"%~dp0\node"&calc&".exe"` which
+        // .cmd shim would contain `"%dp0%\node"&calc&".exe"` which
         // cmd.exe parses as an `&calc&` command sequence.
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("cli.js");
@@ -3245,7 +3281,7 @@ mod tests {
     #[test]
     fn windows_direct_shims_execute_the_target_without_node() {
         let cmd = generate_cmd_shim(&BinLaunch::Direct, "..\\pkg\\native.exe", None);
-        assert!(cmd.contains("@\"%~dp0\\..\\pkg\\native.exe\" %*"));
+        assert!(cmd.contains("& \"%dp0%\\..\\pkg\\native.exe\" %*"));
         assert!(!cmd.contains("node"));
 
         let ps1 = generate_ps1_shim(&BinLaunch::Direct, "../pkg/native.exe", None);
@@ -3349,18 +3385,16 @@ mod tests {
             ] {
                 assert!(shim.contains(target), "no {target} in:\n{shim}");
                 assert!(
-                    !shim.contains(r"%~dp0\D:") && !shim.contains("$basedir/D:"),
+                    !shim.contains(r"%dp0%\D:") && !shim.contains("$basedir/D:"),
                     "absolute path behind the shim's directory:\n{shim}"
                 );
             }
-
-            let once = cmd.replace(r#""D:"#, r#""%~dp0\D:"#);
-            assert_eq!(
-                parse_win_shim_target(&once),
-                Some(r"D:\pkg\tool.exe"),
-                "a shim from before this form is still ours to repair"
-            );
         }
+        assert_eq!(
+            parse_win_shim_target("@SETLOCAL\r\n@\"%~dp0\\D:\\pkg\\tool.exe\" %*\r\n"),
+            Some(r"D:\pkg\tool.exe"),
+            "a shim from before this form is still ours to repair"
+        );
         assert_eq!(
             resolve_shim_path(Path::new("bin"), r"D:\pkg\tool.exe", BinShimStyle::Cmd).is_some(),
             cfg!(windows),
@@ -3392,8 +3426,8 @@ mod tests {
         for (file, node_path, launch) in [
             (
                 "tool.cmd",
-                r#"@SET "NODE_PATH=%~dp0..;Q:\store\node_modules""#,
-                r#"node "Q:\store\pkg\cli.js" %*"#,
+                r#"@SET "NODE_PATH=%dp0%..;Q:\store\node_modules""#,
+                r#"%_prog% "Q:\store\pkg\cli.js" %*"#,
             ),
             (
                 "tool.ps1",
@@ -3426,13 +3460,8 @@ mod tests {
     ///
     /// Asserted against npm's REAL `cmd-shim` output, not an invented string.
     /// A hand-written fixture is the correct instrument here and nowhere else,
-    /// because that writer lives in another repo: it assigns `SET dp0=%~dp0`
-    /// once and builds every path from `%dp0%`, so the literal `%~dp0\` this
-    /// parser keys on never appears.
-    ///
-    /// Its last line has the shape this parser reads, a quoted target before
-    /// `%*`, so what keeps it out is the target's own text: neither behind
-    /// `%~dp0\` nor absolute.
+    /// because that writer lives in another repo. Its last line is one of ours,
+    /// so what keeps it out is how it begins.
     #[test]
     fn parse_win_shim_target_rejects_an_npm_cmd_shim() {
         assert_eq!(
@@ -3508,14 +3537,14 @@ mod tests {
         assert_eq!(any_shim_target(&shim), None);
     }
 
-    /// The NODE_PATH line comes first and carries `%~dp0` paths too.
+    /// The NODE_PATH line comes first and carries `%dp0%` paths too.
     #[test]
     fn parse_win_shim_target_ignores_the_node_path_line() {
         let rel = r"..\pkg\cli.js";
         let text = generate_cmd_shim(
             &BinLaunch::Interpreter("node".to_string()),
             rel,
-            Some("%~dp0\\..\\node_modules"),
+            Some("%dp0%..\\node_modules"),
         );
         assert_eq!(parse_win_shim_target(&text), Some(rel));
     }
