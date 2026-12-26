@@ -54,7 +54,7 @@ pub use locked_versions::{
     LISTED, LockedCheck, LockedFindings, LockedVersion, listed, warn_undated,
 };
 pub use manifest_rewrite::{rewrite_dependency, rewrite_projects};
-pub use named_registry::misplaced_packages;
+pub use named_registry::{archived_version, misplaced_packages};
 pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
 pub use package_ext::{is_deprecation_allowed, unapplied_extension};
 pub use peer_context::{
@@ -244,6 +244,8 @@ pub struct Resolver {
     dependency_policy: DependencyPolicy,
     /// See [`Resolver::with_highest_locked_version`].
     highest_locked_version: bool,
+    /// See [`Resolver::with_archives_by_version`].
+    archives_by_version: bool,
     /// See [`Resolver::with_missing_integrity_read`].
     missing_integrity_read: bool,
     /// See [`Resolver::with_preferred_versions`].

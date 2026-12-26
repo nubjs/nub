@@ -138,6 +138,23 @@ fn read_git_directories(raw: &mut RawPnpmLockfile) {
     }
 }
 
+/// Give an archive that only its key has the address of that address. pnpm 10 and 11 leave it
+/// out of the resolution where it is the one of the package on its own registry.
+fn read_archive_addresses(raw: &mut RawPnpmLockfile) {
+    for (key, package) in &mut raw.packages {
+        if let Some(resolution) = &mut package.resolution
+            && key.contains("://")
+            && resolution.integrity.is_some()
+            && resolution.tarball.is_none()
+            && resolution.repo.is_none()
+            && let Some((_, address)) = parse_dep_path(key)
+            && address.starts_with("http")
+        {
+            resolution.tarball = Some(address);
+        }
+    }
+}
+
 /// Drop the hash beside a commit that is of no archive ([`crate::GitSource::is_hashed`]).
 fn drop_hashes_of_no_archive(raw: &mut RawPnpmLockfile) {
     let resolutions = raw.packages.values_mut().flat_map(|p| &mut p.resolution);
@@ -262,6 +279,7 @@ pub(crate) fn parse_str(
     };
     strip_patch_hash_markers(&mut raw);
     read_git_directories(&mut raw);
+    read_archive_addresses(&mut raw);
     drop_hashes_of_no_archive(&mut raw);
 
     // Version guard before any structural pass: a pre-v9 lockfile is
@@ -913,9 +931,12 @@ pub(crate) fn parse_str(
         dependencies.extend(optional_dependencies.clone());
         let mut recorded = RawPackageInfo::recorded(pkg_info, snapshot);
         recorded.version_unrecorded = version_unrecorded;
-        if tarball_url
-            .as_deref()
-            .is_some_and(tarball_url_needs_preserve)
+        // An archive has its address in the key. Marked, it would hand the address on to the
+        // registry's package of that version when a resolve replaces it by that.
+        if local_source.is_none()
+            && tarball_url
+                .as_deref()
+                .is_some_and(tarball_url_needs_preserve)
         {
             recorded.extra_meta.insert(
                 crate::EXTRA_PRESERVE_TARBALL_URL.to_string(),

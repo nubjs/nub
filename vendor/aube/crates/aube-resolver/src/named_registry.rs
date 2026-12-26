@@ -1,11 +1,11 @@
-//! Locked packages that another registry gave than the one that is asked for them.
+//! Which registry gives a package, and locked packages that another one gave.
 
 use crate::{FxHashSet, Resolver};
 use aube_lockfile::{AskedPackage, LockedPackage, LockfileGraph};
 use aube_registry::RegistryPackage;
 use aube_registry::client::RegistryClient;
 use aube_util::NamedRegistry;
-use aube_util::url::is_same_registry;
+use aube_util::url::{is_same_registry, registry_tarball, registry_tarball_package};
 
 impl Resolver {
     /// The package that a dependency on `name` with a plain range gets, as its key has it.
@@ -31,6 +31,36 @@ impl Resolver {
             false => Some((package, range)),
         }
     }
+
+    /// [`archived_version`], for a lockfile that has the version. See
+    /// [`Self::with_archives_by_version`].
+    pub(crate) fn archived_version(&self, name: &str, address: &str) -> Option<(String, String)> {
+        let archived = || archived_version(&self.client, name, address);
+        self.archives_by_version.then(archived).flatten()
+    }
+}
+
+/// The package and version whose archive is at `address`, where that is on the registry
+/// that a dependency on `name` goes to.
+///
+/// `None` for a package that goes to another registry by its own name: there it could be
+/// somebody else's.
+pub fn archived_version(
+    client: &RegistryClient,
+    name: &str,
+    address: &str,
+) -> Option<(String, String)> {
+    if !address.starts_with("http") {
+        return None;
+    }
+    let registry = client.config_registry_for(name);
+    let address = address.split(['?', '#']).next()?;
+    let address = address.replace("%2f", "/").replace("%2F", "/");
+    let (package, version) = registry_tarball_package(&address)?;
+    let is_there = registry_tarball(registry, &package, version) == address
+        && client.config_registry_for(&package) == registry
+        && node_semver::Version::parse(version).is_ok();
+    is_there.then(|| (package, version.to_string()))
 }
 
 /// The packages of `graph` that an install takes from the configured registry, or from
@@ -92,5 +122,69 @@ pub(crate) fn is_from(
             client.may_be_from(locked.registry_name(), address, registry)
         }
         (alias, None) => alias.is_none(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aube_registry::config::NpmConfig;
+    use std::sync::Arc;
+
+    /// An address that isn't exactly where the package's name leads could be anybody's.
+    #[test]
+    fn an_archive_where_its_name_leads_is_a_version() {
+        let config = NpmConfig {
+            registry: "https://npm.example.com/all/".to_string(),
+            scoped_registries: [("@acme".to_string(), "https://acme.example.com/".to_string())]
+                .into(),
+            ..Default::default()
+        };
+        let client = Arc::new(RegistryClient::from_config(config));
+        let resolver = Resolver::new(client.clone()).with_archives_by_version(true);
+        let all = |rest: &str| format!("https://npm.example.com/all/{rest}");
+        let acme = |rest: &str| format!("https://acme.example.com/{rest}");
+        for (name, address, expected) in [
+            ("a", all("a/-/a-1.0.0.tgz"), Some("a@1.0.0")),
+            ("x", all("a/-/a-1.0.0.tgz"), Some("a@1.0.0")),
+            ("a", all("a/-/a-1.0.0.tgz?x=1#y"), Some("a@1.0.0")),
+            (
+                "@acme/a",
+                acme("@acme/a/-/a-1.0.0-rc.1.tgz"),
+                Some("@acme/a@1.0.0-rc.1"),
+            ),
+            (
+                "@acme/a",
+                acme("@acme%2fa/-/a-1.0.0.tgz"),
+                Some("@acme/a@1.0.0"),
+            ),
+            (
+                "a",
+                "https://npm.example.com/a/-/a-1.0.0.tgz".to_string(),
+                None,
+            ),
+            (
+                "a",
+                "https://example.com/all/a/-/a-1.0.0.tgz".to_string(),
+                None,
+            ),
+            ("a", all("a/-/b-1.0.0.tgz"), None),
+            ("a", all("a/-/a-latest.tgz"), None),
+            ("a", all("a/download/a-1.0.0.tgz"), None),
+            ("a", "1.0.0".to_string(), None),
+            // Each of these packages goes to the other registry by its own name.
+            ("a", all("@acme/a/-/a-1.0.0.tgz"), None),
+            ("a", acme("@acme/a/-/a-1.0.0.tgz"), None),
+            ("@acme/a", acme("a/-/a-1.0.0.tgz"), None),
+        ] {
+            let found = resolver.archived_version(name, &address);
+            let found = found.map(|(package, version)| format!("{package}@{version}"));
+            assert_eq!(found.as_deref(), expected, "{name}: {address}");
+        }
+        let resolver = Resolver::new(client);
+        assert_eq!(
+            resolver.archived_version("a", &all("a/-/a-1.0.0.tgz")),
+            None
+        );
     }
 }

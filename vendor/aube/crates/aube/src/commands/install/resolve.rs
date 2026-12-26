@@ -2138,6 +2138,15 @@ pub async fn backfill_imported_graph(
     if kind == LockfileKind::Bun && target != kind {
         drop_kept_peers(graph, target, project_dir);
     }
+    let client = crate::commands::make_client(project_dir);
+    let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);
+    match [kind, target].map(LockfileKind::records_archives_by_version) {
+        [false, true] => graph.lock_archives_by_version(|name, address| {
+            aube_resolver::archived_version(&client, name, address)
+        }),
+        [true, false] => graph.lock_archives_by_address(),
+        _ => {}
+    }
     super::folders::resolve_folders_and_peers(graph, target, project_dir, &manifest).await?;
     let holes = if kind == LockfileKind::Yarn {
         graph.edges_without_entry()
@@ -2151,8 +2160,6 @@ pub async fn backfill_imported_graph(
     .await?;
     aube_resolver::refuse_locked_git_workspace_names(graph, project_dir)?;
     record_overrides(graph, target, project_dir, project_dir)?;
-    let client = crate::commands::make_client(project_dir);
-    let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);
     if !kind.records_package_metadata() {
         let store = crate::commands::open_store_for_maintenance(project_dir)?;
         let missing = fill_package_metadata_from_disk(graph, &store, project_dir);

@@ -6160,6 +6160,51 @@ snapshots:
     assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
 }
 
+/// pnpm 10 and 11 leave an archive's address out of its resolution where that is the one
+/// that the package has on its own registry. Its key still has it.
+#[test]
+fn an_archive_is_at_the_address_in_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let address = "https://npm.example.com/@acme/lib/-/lib-1.0.0.tgz";
+    let lockfile = format!(
+        r"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      lib:
+        specifier: {address}
+        version: '@acme/lib@{address}'
+
+packages:
+
+  '@acme/lib@{address}':
+    resolution: {{integrity: sha512-lib}}
+    version: 1.0.0
+
+snapshots:
+
+  '@acme/lib@{address}': {{}}
+"
+    );
+    std::fs::write(&path, &lockfile).unwrap();
+    let graph = parse(&path).unwrap();
+    let package = graph.packages.values().next().unwrap();
+    let Some(LocalSource::RemoteTarball(archive)) = &package.local_source else {
+        panic!("{package:?}");
+    };
+    assert_eq!(
+        (&archive.url[..], &archive.integrity[..]),
+        (address, "sha512-lib")
+    );
+}
+
 #[test]
 fn parse_synthesizes_npm_alias_whose_target_is_a_file_package() {
     // A `file:` dep consumed under a different in-tree name gets the

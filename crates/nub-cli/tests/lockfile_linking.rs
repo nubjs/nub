@@ -17174,13 +17174,21 @@ fn a_pnpm_lockfile_names_local_packages_and_peers_as_pnpm_does() {
             peers: &["other@1.0.0"],
             ..Default::default()
         },
+    ]);
+    // By an address on the registry itself, pnpm would record the version.
+    let elsewhere = Registry::start(&[
+        Package {
+            spec: "plugin@1.0.0",
+            peers: &["core@1.0.0"],
+            ..Default::default()
+        },
         Package {
             spec: "right@1.0.0",
             peers: &["left@1.0.0"],
             ..Default::default()
         },
     ]);
-    let tarball = |name: &str| format!("{}{name}/-/{name}-1.0.0.tgz", registry.url);
+    let tarball = |name: &str| format!("{}{}", elsewhere.url, archive_path(name, "1.0.0"));
     let (plugin, right) = (tarball("plugin"), tarball("right"));
     let project = registry.project();
     std::fs::create_dir_all(project.dir.join("packages/database")).unwrap();
@@ -18108,6 +18116,180 @@ fn a_hook_can_point_an_installed_package_at_a_member() {
     project.write(".pnpmfile.cjs", hook);
     let stderr = project.nub_fails(&["install"]);
     assert!(stderr.contains("link:vendored"), "{stderr}");
+}
+
+/// Where a project or an override names the address of an archive on the registry, pnpm asks
+/// the registry for that version, and pnpm 11 and 12 refuse a lockfile that has the address
+/// below a package.
+#[test]
+fn an_archive_on_the_registry_is_locked_as_its_version() {
+    let packages = |marker: &'static str| {
+        let package = |spec, dependencies, source| Package {
+            spec,
+            dependencies,
+            source,
+            ..Default::default()
+        };
+        [
+            package("a@1.0.0", &[], marker),
+            package("a@1.1.0", &[], "module.exports = 'a@1.1.0';"),
+            package("b@1.0.0", &[], "module.exports = 'b@1.0.0';"),
+            package("@acme/lib@1.0.0", &[], "module.exports = 'lib@1.0.0';"),
+            package(
+                "carrier@1.0.0",
+                &["a@^1.0.0"],
+                "module.exports = require('a');",
+            ),
+            package("other@1.0.0", &[], ""),
+        ]
+    };
+    let managers = ["npm@11.21.3", "pnpm@11.29.1", "bun@1.5.0"].map(|spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    });
+    let published = packages("module.exports = 'a@1.0.0';").into_iter();
+    let published: Vec<Package> = published.chain(managers).collect();
+    let registry = Registry::start(&published);
+    let elsewhere = Registry::start(&packages("module.exports = 'elsewhere';"));
+    let at = |name| format!("{}{}", registry.url, archive_path(name, "1.0.0"));
+    let (a, b, lib) = (at("a"), at("b"), at("@acme/lib"));
+    let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
+    let project = |manager: &str, dependencies: Value, overrides: Option<&str>| {
+        let project = registry.project();
+        let mut manifest = json!({ "name": "app", "private": true, "packageManager": manager,
+            "dependencies": dependencies });
+        if let Some(address) = overrides {
+            let overrides = json!({ "a": address });
+            match manager {
+                "pnpm@10.34.4" => manifest["pnpm"] = json!({ "overrides": overrides }),
+                _ if manager.starts_with("pnpm") => {
+                    project.write("pnpm-workspace.yaml", &format!("overrides: {overrides}\n"));
+                }
+                _ => manifest["overrides"] = overrides,
+            }
+        }
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+    for (manager, file) in [
+        ("pnpm@10.34.4", "pnpm-lock.yaml"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+        ("pnpm@12.30.1", "pnpm-lock.yaml"),
+        (nub, "nub.lock"),
+    ] {
+        for (name, spec, overrides, locked, loads) in [
+            ("a", &a[..], None, "a@1.0.0", "a@1.0.0"),
+            ("x", &a, None, "a@1.0.0", "a@1.0.0"),
+            ("@acme/lib", &lib, None, "@acme/lib@1.0.0", "lib@1.0.0"),
+            ("carrier", "1.0.0", Some(&a[..]), "a@1.0.0", "a@1.0.0"),
+            ("carrier", "1.0.0", Some(&b), "b@1.0.0", "b@1.0.0"),
+        ] {
+            let case = format!("{manager}, {name}: {spec}, {overrides:?}");
+            let app = project(manager, json!({ name: spec }), overrides);
+            // `nub.lock` has a package under the name that asks for it.
+            let key = match (manager == nub, name, overrides) {
+                (true, "x", _) => "x@1.0.0",
+                (true, _, Some(_)) => "a@1.0.0",
+                _ => locked,
+            };
+            let is_by_version = |lockfile: &str| {
+                let keys = [format!("\n  {key}:"), format!("\n  '{key}':")];
+                let has_key = keys.iter().any(|key| lockfile.contains(key));
+                assert!(
+                    has_key && !lockfile.contains("tarball:"),
+                    "{case}:\n{lockfile}"
+                );
+            };
+            app.nub(&["install"]);
+            let lockfile = app.read(file);
+            is_by_version(&lockfile);
+            app.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(app.load(name), loads, "{case}");
+
+            // Nub used to write the address. Such a file installs, and the next resolve
+            // repairs it.
+            if locked != "a@1.0.0" || name == "x" {
+                continue;
+            }
+            let sum = &registry.integrity[locked];
+            let archive = format!("{{integrity: {sum}, tarball: {a}}}\n    version: 1.0.0");
+            let mut older = lockfile
+                .replace(&format!("{{integrity: {sum}}}"), &archive)
+                .replace("\n  a@1.0.0:", &format!("\n  a@{a}:"))
+                .replace("\n      a: 1.0.0", &format!("\n      a: {a}"));
+            if name == "a" {
+                older = older.replace("        version: 1.0.0", &format!("        version: {a}"));
+            }
+            app.write(file, &older);
+            app.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(app.load(name), loads, "{case}, by address");
+            assert_eq!(app.read(file), older, "{case}");
+            let mut manifest: Value = serde_json::from_str(&app.read("package.json")).unwrap();
+            manifest["dependencies"]["other"] = json!("1.0.0");
+            app.write("package.json", &manifest.to_string());
+            app.nub(&["install", "--no-frozen-lockfile"]);
+            is_by_version(&app.read(file));
+        }
+
+        // An archive on another host, and one that the registry doesn't list.
+        let foreign = format!("{}{}", elsewhere.url, archive_path("a", "1.0.0"));
+        let app = project(manager, json!({ "a": foreign }), None);
+        app.nub(&["install"]);
+        assert_eq!(app.load("a"), "elsewhere", "{manager}");
+        let lockfile = app.read(file);
+        assert!(
+            lockfile.contains(&format!("a@{foreign}")),
+            "{manager}:\n{lockfile}"
+        );
+        let missing = format!("{}{}", registry.url, archive_path("a", "1.0.1"));
+        let app = project(manager, json!({ "a": missing }), None);
+        let stderr = app.nub_fails(&["install"]);
+        assert!(
+            stderr.contains("ERR_NUB_NO_MATCHING_VERSION"),
+            "{manager}: {stderr}"
+        );
+    }
+
+    // The other formats have the address, and a switch writes the form of the new one.
+    for (manager, file, recorded) in [
+        (
+            "npm@11.21.3",
+            "package-lock.json",
+            format!("\"resolved\": \"{a}\""),
+        ),
+        ("bun@1.5.0", "bun.lock", format!("\"x\": [\"a@{a}\"")),
+    ] {
+        let app = project(manager, json!({ "x": a, "@acme/lib": lib }), None);
+        app.nub(&["install"]);
+        assert_eq!(app.load("x"), "a@1.0.0", "{manager}");
+        let lockfile = app.read(file);
+        assert!(lockfile.contains(&recorded), "{manager}:\n{lockfile}");
+        app.nub(&["pm", "use", "pnpm@11.29.1"]);
+        let by_version = app.read("pnpm-lock.yaml");
+        assert!(
+            by_version.contains("version: a@1.0.0\n") && !by_version.contains("tarball:"),
+            "{manager}:\n{by_version}"
+        );
+        app.nub(&["install", "--frozen-lockfile"]);
+        app.nub(&["pm", "use", manager]);
+        assert_eq!(app.read(file), lockfile, "{manager}");
+        app.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(app.load("x"), "a@1.0.0", "{manager}");
+    }
+
+    // A package's own dependency on an address stays exotic.
+    let app = project("pnpm@11.29.1", json!({ "carrier": "1.0.0" }), None);
+    app.write("pnpm-workspace.yaml", "blockExoticSubdeps: true\n");
+    let hook = format!(
+        "module.exports = {{ hooks: {{ readPackage(pkg) {{
+            if (pkg.name === 'carrier') pkg.dependencies.a = '{a}';
+            return pkg;
+        }} }} }};"
+    );
+    app.write(".pnpmfile.cjs", &hook);
+    let stderr = app.nub_fails(&["install"]);
+    assert!(stderr.contains("blockExoticSubdeps"), "{stderr}");
 }
 
 /// Only the project may link one of its own there: pnpm 11 and 12 refuse a link that the

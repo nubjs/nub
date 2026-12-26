@@ -3547,6 +3547,13 @@ impl<'a> ResolveDriver<'a> {
             task.range = range;
         }
 
+        // `blockExoticSubdeps` has refused an address that a package declares by now.
+        let archived = (self.resolver).archived_version(task.registry_name(), &task.range);
+        if let Some((name, version)) = archived {
+            task.real_name = (name != task.name).then_some(name);
+            task.range = version;
+        }
+
         // Named-registry protocol (pnpm `namedRegistries`), run LAST so a
         // built-in scheme always wins a collision. `original_specifier`,
         // captured at task construction, keeps the importer's lockfile entry
