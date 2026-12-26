@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// rather than copying it. The resolver and the lifecycle pass that builds
 /// linked directories both read this, so a link never misses its build.
 pub(crate) fn links_file_directories(kind: Option<LockfileKind>) -> bool {
-    matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
+    kind.is_some_and(LockfileKind::is_npm)
 }
 
 /// Whether the package manager of `kind` reads a directory given as a bare path
@@ -576,12 +576,12 @@ pub(crate) fn resolve_force_metadata_primer(ctx: &aube_settings::ResolveCtx<'_>)
     aube_settings::resolved::force_metadata_primer(ctx)
 }
 
-pub(crate) fn resolve_dependency_policy(
+/// The `packageExtensions` an install applies, in precedence order: the
+/// project's, then the compatibility databases unless `ignoreCompatibilityDb`.
+pub(crate) fn resolve_package_extensions(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<aube_resolver::DependencyPolicy> {
-    let mut policy = aube_resolver::DependencyPolicy::default();
-
+) -> miette::Result<Vec<aube_resolver::PackageExtension>> {
     validate_package_extension_containers(manifest, ctx)?;
     let package_extensions = effective_package_extensions(manifest, ctx);
     // User/project extensions first, then standalone and embedder-supplied
@@ -619,7 +619,17 @@ pub(crate) fn resolve_dependency_policy(
             ));
         }
     }
-    policy.package_extensions = extensions;
+    Ok(extensions)
+}
+
+pub(crate) fn resolve_dependency_policy(
+    manifest: &aube_manifest::PackageJson,
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<aube_resolver::DependencyPolicy> {
+    let mut policy = aube_resolver::DependencyPolicy {
+        package_extensions: resolve_package_extensions(manifest, ctx)?,
+        ..Default::default()
+    };
 
     let mut allowed_deprecated = manifest.allowed_deprecated_versions();
     merge_string_map_setting(ctx, "allowedDeprecatedVersions", &mut allowed_deprecated);
@@ -1524,6 +1534,7 @@ pub(crate) fn configure_resolver(
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
         .with_linked_paths(links_bare_directories(target_lockfile_kind))
+        .with_full_metadata(target_lockfile_kind.is_some_and(LockfileKind::is_npm))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),

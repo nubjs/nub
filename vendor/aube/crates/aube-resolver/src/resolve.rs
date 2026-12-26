@@ -11,6 +11,7 @@ use crate::{
 };
 use aube_lockfile::{
     DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
+    without_peers,
 };
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
@@ -352,6 +353,7 @@ impl Resolver {
             importers,
             packages: resolved,
             unlinked_members: Default::default(),
+            nested_peers: Default::default(),
             settings: aube_lockfile::LockfileSettings {
                 auto_install_peers: self.auto_install_peers,
                 exclude_links_from_lockfile: self.exclude_links_from_lockfile,
@@ -369,6 +371,8 @@ impl Resolver {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: resolved_times,
             skipped_optional_dependencies,
+            recorded_declarations: BTreeMap::new(),
+            npm_tree: BTreeMap::new(),
             catalogs: resolved_catalogs,
             // Resolver output is format-agnostic; the bun writer layer
             // defaults `configVersion` to 1 when emitting a fresh
@@ -588,10 +592,11 @@ pub(crate) fn lockfile_member_links(
 /// Undoes [`link_workspace_members`] for the importers, which the workspace
 /// linker links itself, and drops each linked member nothing else reaches.
 ///
-/// The linkers read an importer's `name@version` as the member only while no
-/// package holds that key. When a registry package does, because something else
-/// depends on the registry copy at the member's own version, the importer keeps
-/// its link, or it would load the registry copy.
+/// An importer's `name@version` is read as the member only while no package has that
+/// name and version. When a registry package does, because something else depends on
+/// the registry copy at the member's own version, the importer keeps its link, or it
+/// would load the registry copy. That goes for a copy whose key names its peers too:
+/// `package-lock.json` leaves those out.
 pub(crate) fn unlink_workspace_members(
     graph: &mut LockfileGraph,
     links: &BTreeMap<String, String>,
@@ -604,9 +609,10 @@ pub(crate) fn unlink_workspace_members(
         packages,
         ..
     } = graph;
+    let copies: BTreeSet<&str> = packages.keys().map(|key| without_peers(key)).collect();
     for dep in importers.values_mut().flatten() {
         if let Some(original) = links.get(&dep.dep_path)
-            && !packages.contains_key(original)
+            && !copies.contains(original.as_str())
         {
             dep.dep_path = original.clone();
         }

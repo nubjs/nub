@@ -281,7 +281,7 @@ pub struct ResolvedPackage {
     pub os: aube_lockfile::PlatformList,
     pub cpu: aube_lockfile::PlatformList,
     pub libc: aube_lockfile::PlatformList,
-    pub engines: BTreeMap<String, String>,
+    pub engines: aube_manifest::Engines,
     /// Deprecation message from the registry, carried forward so the
     /// install command can render user-facing warnings without a
     /// second packument fetch. Only populated on the fresh-resolve

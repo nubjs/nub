@@ -14,8 +14,7 @@ compile_error!("aube-registry requires the `rustls` feature");
 
 // Visitor helper macros — each tolerant deserializer below picks the
 // subset that matches its custom handlers. Splitting these granularly
-// is what lets `funding_url` keep its own `visit_seq` (array case)
-// while `FundingArrayEntry` keeps its own `visit_map` (object case),
+// is what lets a visitor keep its own `visit_seq` or `visit_map`
 // without colliding on duplicate method definitions.
 
 /// Visit-primitives-as-default + `visit_some` re-entry. Covers the
@@ -166,7 +165,7 @@ pub mod supply_chain;
 // shape, so the registry crate borrows the type from `aube-manifest`
 // rather than defining its own copy. Re-exported for resolver callers
 // that already import this crate.
-pub use aube_manifest::BundledDependencies;
+pub use aube_manifest::{Bin, BundledDependencies, Engines, Funding, License, NpmOnly, Platform};
 pub use aube_util::NamedRegistry;
 pub use aube_util::url::{registry_host_key, registry_share};
 pub use package::RegistryPackage;
@@ -440,59 +439,62 @@ pub struct VersionMetadata {
     /// are present (handled in `VersionMetadataRaw`).
     pub bundled_dependencies: Option<BundledDependencies>,
     pub dist: Option<Dist>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub os: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub cpu: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub libc: Vec<String>,
-    /// `engines:` from the package manifest (e.g. `{node: ">=8"}`).
-    /// Round-tripped into the lockfile so pnpm-compatible output can
-    /// emit `engines: {node: '>=8'}` on package entries without a
-    /// packument re-fetch.
-    ///
-    /// Uses `aube_manifest::engines_tolerant` so the legacy pre-npm-2.x
-    /// array shape (e.g. `madge@0.0.1` and `html-entities@1.x` ship
-    /// `"engines": ["node >= 0.8.0"]`) doesn't blow up the whole
-    /// packument — one such version would otherwise block install of
-    /// any range that touches the packument, even when the user's
-    /// selector doesn't pick that version. Array normalizes to an
-    /// empty map, matching the manifest and lockfile parsers.
-    #[serde(default, deserialize_with = "aube_manifest::engines_tolerant")]
-    pub engines: BTreeMap<String, String>,
-    /// `license:` field from the package manifest. npm's lockfile
-    /// keeps this per-package; other formats don't. Stored as
-    /// `Option<String>` because packuments can emit a bare string
-    /// (`"MIT"`), an SPDX object, or nothing at all — we only keep
-    /// the simple case for lockfile round-trip. Non-string shapes
-    /// degrade to `None` rather than failing to parse the packument.
-    #[serde(default, deserialize_with = "license_string")]
-    pub license: Option<String>,
-    /// `funding:` URL extracted from the manifest's `funding` field.
-    /// The field is documented as a string *or* an object with a
-    /// `url:` key *or* an array of either — npm's lockfile
-    /// normalizes to `{url: …}`, so we only keep the URL and let
-    /// the writer emit the wrapping object. Serde `rename` because
-    /// `rename_all = "camelCase"` would otherwise look for
-    /// `fundingUrl` in the JSON.
-    #[serde(default, rename = "funding", deserialize_with = "funding_url")]
-    pub funding_url: Option<String>,
-    /// `bin:` map from the packument, normalized to `name → path`.
-    ///
-    /// npm records `bin` in two shapes on a manifest: a string
-    /// (`"bin": "cli.js"` — implicitly named after the package) or a
-    /// map (`"bin": {"foo": "cli.js"}` — explicitly named). We
-    /// normalize to the map form at parse time so downstream callers
-    /// don't have to branch: an empty map means "no bins".
-    ///
-    /// pnpm collapses this to `hasBin: true` on its package entries;
-    /// bun preserves the full map on its per-package meta. Keeping
-    /// the map lets us feed both writers without an extra
-    /// tarball-level re-parse.
-    #[serde(default, rename = "bin", deserialize_with = "bin_map")]
-    pub bin: BTreeMap<String, String>,
+    /// `os`, `cpu` and `libc` as declared: platform checks read the string
+    /// entries, and npm's lockfile copies `"os": "darwin"` as a string.
+    #[serde(default, skip_serializing_if = "Platform::is_unset")]
+    pub os: Platform,
+    #[serde(default, skip_serializing_if = "Platform::is_unset")]
+    pub cpu: Platform,
+    #[serde(default, skip_serializing_if = "Platform::is_unset")]
+    pub libc: Platform,
+    /// `engines:` from the package manifest, as declared: npm's lockfile
+    /// copies it verbatim, the legacy pre-npm-2.x array
+    /// (`"engines": ["node >= 0.8.0"]`, `madge@0.0.1`) included, and
+    /// pnpm's writes its `{node: '>=8'}` ranges. Any shape parses, so one
+    /// ancient version cannot fail the whole packument.
+    #[serde(default, skip_serializing_if = "Engines::is_unset")]
+    pub engines: Engines,
+    /// `license:` as npm's lockfile records it: an old `{type, url}`
+    /// object becomes its `type`, and a list of licenses is kept whole.
+    /// Any shape parses, so one odd version cannot fail the packument.
+    #[serde(default, skip_serializing_if = "License::is_unset")]
+    pub license: License,
+    /// `funding:` as npm's lockfile records it: a URL string becomes
+    /// `{url: …}`, and an object or an array of sponsors is kept whole.
+    #[serde(default, skip_serializing_if = "Funding::is_unset")]
+    pub funding: Funding,
+    /// `workspaces` and `acceptDependencies`, which only npm's lockfile
+    /// records. Written beside the other fields, as the registry serves
+    /// them.
+    #[serde(flatten)]
+    pub npm_only: NpmOnly,
+    /// `bin` as declared, which bun's lockfile copies; [`Bin::commands`]
+    /// names each command for everything else.
+    #[serde(
+        default,
+        skip_serializing_if = "Bin::is_unset",
+        deserialize_with = "cached_bin"
+    )]
+    pub bin: Bin,
+    /// `directories.bin` as declared: a directory whose every file is a
+    /// command. bun's lockfile records it as `binDir` for a package with no
+    /// `bin`; the linker reads it off the installed manifest.
+    #[serde(
+        default,
+        rename = "directories",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "directories_bin_out",
+        deserialize_with = "directories_bin"
+    )]
+    pub bin_dir: Option<String>,
     #[serde(default, deserialize_with = "tolerant_bool")]
     pub has_install_script: bool,
+    /// A non-registry package's manifest declares `preprepare`, `prepare` or
+    /// `postprepare`, which bun's lockfile counts as install scripts for such
+    /// a package. A registry's metadata never sets it: bun takes the
+    /// registry's `hasInstallScript` there.
+    #[serde(skip)]
+    pub has_prepare_script: bool,
     /// Deprecation message from the registry, if this version is deprecated.
     #[serde(default, deserialize_with = "deprecated_string")]
     pub deprecated: Option<String>,
@@ -547,22 +549,49 @@ struct VersionMetadataRaw {
     #[serde(default, rename = "bundleDependencies")]
     bundle_dependencies_alias: Option<BundledDependencies>,
     dist: Option<Dist>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    os: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    cpu: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    libc: Vec<String>,
-    #[serde(default, deserialize_with = "aube_manifest::engines_tolerant")]
-    engines: BTreeMap<String, String>,
-    #[serde(default, deserialize_with = "license_string")]
-    license: Option<String>,
-    #[serde(default, rename = "funding", deserialize_with = "funding_url")]
-    funding_url: Option<String>,
-    #[serde(default, rename = "bin", deserialize_with = "bin_map")]
-    bin: BTreeMap<String, String>,
+    #[serde(default)]
+    os: Platform,
+    #[serde(default)]
+    cpu: Platform,
+    #[serde(default)]
+    libc: Platform,
+    #[serde(default, skip_serializing_if = "Engines::is_unset")]
+    engines: Engines,
+    #[serde(default, skip_serializing_if = "License::is_unset")]
+    license: License,
+    #[serde(default, skip_serializing_if = "Funding::is_unset")]
+    funding: Funding,
+    /// The [`NpmOnly`] keys, read one field each: a flattened map would
+    /// buffer every version object of a large packument.
+    #[serde(default)]
+    accept_dependencies: Option<serde_json::Value>,
+    #[serde(default)]
+    workspaces: Option<serde_json::Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Bin::is_unset",
+        deserialize_with = "cached_bin"
+    )]
+    bin: Bin,
+    #[serde(
+        default,
+        rename = "directories",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "directories_bin_out",
+        deserialize_with = "directories_bin"
+    )]
+    bin_dir: Option<String>,
     #[serde(default, deserialize_with = "tolerant_bool")]
     has_install_script: bool,
+    /// The full packument carries `scripts` but not the registry's
+    /// computed `hasInstallScript`, which only the abbreviated one has.
+    /// npm counts either (Arborist's `Node.hasInstallScript`).
+    #[serde(
+        default,
+        rename = "scripts",
+        deserialize_with = "declares_install_script"
+    )]
+    declares_install_script: bool,
     #[serde(default, deserialize_with = "deprecated_string")]
     deprecated: Option<String>,
     #[serde(default)]
@@ -590,12 +619,121 @@ impl From<VersionMetadataRaw> for VersionMetadata {
             libc: raw.libc,
             engines: raw.engines,
             license: raw.license,
-            funding_url: raw.funding_url,
+            funding: raw.funding,
+            npm_only: NpmOnly::from_manifest(|key| match key {
+                "acceptDependencies" => raw.accept_dependencies.as_ref(),
+                "workspaces" => raw.workspaces.as_ref(),
+                _ => None,
+            }),
             bin: raw.bin,
-            has_install_script: raw.has_install_script,
+            bin_dir: raw.bin_dir,
+            has_install_script: raw.has_install_script || raw.declares_install_script,
+            has_prepare_script: false,
             deprecated: raw.deprecated,
             approver: raw.approver,
             npm_user: raw.npm_user,
+        }
+    }
+}
+
+impl VersionMetadata {
+    /// The `bundledDependencies` names, in the order the manifest declares
+    /// them, which npm's and pnpm's lockfiles copy.
+    pub fn bundled_names(&self) -> Vec<String> {
+        self.bundled_dependencies
+            .as_ref()
+            .map(|b| {
+                b.names(&self.dependencies)
+                    .into_iter()
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A `package.json` from anywhere but a registry (a tarball, a git
+    /// checkout, a directory), as the version a registry would serve for it,
+    /// so a package carries the same fields whatever its source. Every field
+    /// is named here, which is what keeps a field the registry path reads
+    /// from missing on the others. A missing `version` is `0.0.0`.
+    pub fn from_package_json(manifest: aube_manifest::PackageJson) -> Self {
+        use serde_json::Value;
+        let extra = |key: &str| manifest.extra.get(key);
+        let platform = |key: &str| {
+            extra(key)
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default()
+        };
+        let peer_dependencies_meta = extra("peerDependenciesMeta")
+            .and_then(Value::as_object)
+            .map(|meta| {
+                meta.iter()
+                    .map(|(name, entry)| {
+                        let optional = entry.get("optional").and_then(Value::as_bool);
+                        let optional = optional.unwrap_or(false);
+                        (name.clone(), PeerDepMeta { optional })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // `workspaces` is the one npm-only key the manifest parses.
+        let workspaces = manifest
+            .workspaces
+            .as_ref()
+            .and_then(|workspaces| serde_json::to_value(workspaces).ok());
+        let npm_only = NpmOnly::from_manifest(|key| match key {
+            "workspaces" => workspaces.as_ref(),
+            key => extra(key),
+        });
+        // Arborist's `Node.hasInstallScript`.
+        let declares = |scripts: [&str; 3]| {
+            scripts
+                .iter()
+                .any(|script| manifest.scripts.get(*script).is_some_and(|s| !s.is_empty()))
+        };
+        let has_install_script = extra("hasInstallScript") == Some(&Value::Bool(true))
+            || declares(["preinstall", "install", "postinstall"]);
+        let has_prepare_script = declares(["preprepare", "prepare", "postprepare"]);
+        let mut dependencies = manifest.dependencies;
+        drop_optional_overlap(&mut dependencies, &manifest.optional_dependencies);
+        VersionMetadata {
+            name: manifest.name.clone().unwrap_or_default(),
+            version: manifest
+                .version
+                .clone()
+                .unwrap_or_else(|| "0.0.0".to_string()),
+            os: platform("os"),
+            cpu: platform("cpu"),
+            libc: platform("libc"),
+            license: License::from_declared(extra("license")),
+            funding: Funding::from_declared(extra("funding")),
+            npm_only,
+            bin: extra("bin")
+                .cloned()
+                .map(Bin::from_declared)
+                .unwrap_or_default(),
+            bin_dir: extra("directories")
+                .and_then(|directories| directories.get("bin"))
+                .and_then(Value::as_str)
+                .filter(|dir| !dir.is_empty())
+                .map(str::to_string),
+            has_install_script,
+            has_prepare_script,
+            deprecated: extra("deprecated")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .map(str::to_string),
+            peer_dependencies_meta,
+            dependencies,
+            dev_dependencies: manifest.dev_dependencies,
+            peer_dependencies: manifest.peer_dependencies,
+            optional_dependencies: manifest.optional_dependencies,
+            bundled_dependencies: manifest.bundled_dependencies,
+            engines: manifest.engines,
+            // What only a registry serves.
+            dist: None,
+            approver: None,
+            npm_user: None,
         }
     }
 }
@@ -850,37 +988,26 @@ where
     Ok(maybe.filter(|s| !s.is_empty()))
 }
 
-/// Accept the packument's `license:` field in any of its documented
-/// shapes (string, `{type, url}` object, or missing) and collapse to
-/// the simple string form npm emits in its lockfile. Non-string
-/// shapes degrade to `None`; we don't try to normalize SPDX
-/// expressions or license-file references here.
-fn license_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
+/// Whether a `scripts` map holds a non-empty `preinstall`, `install` or
+/// `postinstall`; `false` for any other shape.
+fn declares_install_script<'de, D>(de: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
     struct V;
     impl<'de> Visitor<'de> for V {
-        type Value = Option<String>;
+        type Value = bool;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a license string, a {type, url} object, or null")
+            f.write_str("a scripts map or any other JSON value")
         }
 
-        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-            Ok((!s.is_empty()).then(|| s.to_owned()))
-        }
-
-        fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
-            Ok((!s.is_empty()).then_some(s))
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut found: Option<String> = None;
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<bool, A::Error> {
+            let mut found = false;
             while let Some(key) = access.next_key::<String>()? {
-                if key == "type" && found.is_none() {
-                    let MaybeString(maybe) = access.next_value()?;
-                    found = maybe.filter(|s| !s.is_empty());
+                if matches!(key.as_str(), "preinstall" | "install" | "postinstall") {
+                    let MaybeString(script) = access.next_value()?;
+                    found |= script.is_some_and(|s| !s.is_empty());
                 } else {
                     let _: IgnoredAny = access.next_value()?;
                 }
@@ -888,73 +1015,11 @@ where
             Ok(found)
         }
 
-        visit_primitives_to!('de, None);
-        visit_seq_to!('de, None);
+        visit_primitives_to!('de, false);
+        visit_strings_to!('de, false);
+        visit_seq_to!('de, false);
     }
     de.deserialize_any(V)
-}
-
-/// Extract the first `url:` out of a packument's `funding:` field.
-/// The field may be a URL string, a `{url: …}` object, or an array
-/// of either — npm's lockfile normalizes to `{"url": "…"}` on each
-/// package entry, so we only need the URL itself. Missing / empty
-/// / non-url-bearing shapes degrade to `None`.
-fn funding_url<'de, D>(de: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = Option<String>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a funding URL string, a {url} object, or an array of either")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-            Ok((!s.is_empty()).then(|| s.to_owned()))
-        }
-
-        fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
-            Ok((!s.is_empty()).then_some(s))
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, access: A) -> Result<Self::Value, A::Error> {
-            extract_url_from_map(access)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            // Walk the array via `FundingArrayEntry`, which performs the
-            // same string-or-{url} extraction per element. First non-empty
-            // hit wins — drain the rest with `IgnoredAny` so we don't
-            // re-parse elements we'll discard.
-            while let Some(FundingArrayEntry(maybe)) = access.next_element()? {
-                if let Some(s) = maybe {
-                    while access.next_element::<IgnoredAny>()?.is_some() {}
-                    return Ok(Some(s));
-                }
-            }
-            Ok(None)
-        }
-
-        visit_primitives_to!('de, None);
-    }
-    de.deserialize_any(V)
-}
-
-/// Shared map-walk for `funding`'s top-level object form and per-array-element
-/// object form: extract a non-empty `url` field, ignore everything else.
-fn extract_url_from_map<'de, A: MapAccess<'de>>(mut access: A) -> Result<Option<String>, A::Error> {
-    let mut found: Option<String> = None;
-    while let Some(key) = access.next_key::<String>()? {
-        if key == "url" && found.is_none() {
-            let MaybeString(maybe) = access.next_value()?;
-            found = maybe.filter(|s| !s.is_empty());
-        } else {
-            let _: IgnoredAny = access.next_value()?;
-        }
-    }
-    Ok(found)
 }
 
 /// Accept the packument's `_npmUser:` field in its documented shapes
@@ -1010,64 +1075,36 @@ where
     de.deserialize_any(V)
 }
 
-/// Normalize `package.json` `bin` into a `name → path` map.
-///
-/// Two canonical shapes on the npm registry: a string
-/// (`"bin": "cli.js"` — implicitly keyed by the package name) and a
-/// map (`"bin": {"foo": "cli.js"}`). Older or odd packuments also
-/// surface `null` or an empty string; a missing `bin` field falls
-/// through to the default empty map.
-///
-/// The string-form needs the package name to emit a well-formed map
-/// — which we don't have here at deserialize time. We leave the key
-/// as an empty string; every call site that cares about bin names
-/// (`aube-linker`'s bin-symlink pass, the bun writer) already has
-/// the package name in scope and can patch it up.
-fn bin_map<'de, D>(de: D) -> Result<BTreeMap<String, String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = BTreeMap<String, String>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a bin string, a bin map, or null")
+/// `bin` as served. A packument cache written before format 3 held a bare
+/// path under an empty command name, and `--offline` still reads one.
+fn cached_bin<'de, D: Deserializer<'de>>(de: D) -> Result<Bin, D::Error> {
+    Ok(match Bin::deserialize(de)? {
+        Bin::Commands(mut commands) if commands.len() == 1 && commands[0].0.is_empty() => {
+            Bin::Path(commands.remove(0).1)
         }
+        bin => bin,
+    })
+}
 
-        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-            if s.is_empty() {
-                return Ok(BTreeMap::new());
+/// The `bin` of a `directories` object, when it is a path.
+fn directories_bin<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    Ok(
+        Option::<serde_json::Value>::deserialize(de)?.and_then(|directories| {
+            match directories.get("bin")? {
+                serde_json::Value::String(dir) if !dir.is_empty() => Some(dir.clone()),
+                _ => None,
             }
-            let mut m = BTreeMap::new();
-            m.insert(String::new(), s.to_owned());
-            Ok(m)
-        }
+        }),
+    )
+}
 
-        fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
-            if s.is_empty() {
-                return Ok(BTreeMap::new());
-            }
-            let mut m = BTreeMap::new();
-            m.insert(String::new(), s);
-            Ok(m)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut out = BTreeMap::new();
-            while let Some(key) = access.next_key::<String>()? {
-                let MaybeString(maybe) = access.next_value()?;
-                if let Some(s) = maybe {
-                    out.insert(key, s);
-                }
-            }
-            Ok(out)
-        }
-
-        visit_primitives_to!('de, BTreeMap::new());
-        visit_seq_to!('de, BTreeMap::new());
-    }
-    de.deserialize_any(V)
+fn directories_bin_out<S: serde::Serializer>(
+    dir: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    dir.as_ref()
+        .map(|dir| serde_json::json!({ "bin": dir }))
+        .serialize(serializer)
 }
 
 /// Map value adapter: returns `Some(String)` for any JSON string, `None`
@@ -1097,43 +1134,6 @@ impl<'de> Deserialize<'de> for MaybeString {
             visit_primitives_to!('de, MaybeString(None));
             visit_seq_to!('de, MaybeString(None));
             visit_map_to!('de, MaybeString(None));
-        }
-        de.deserialize_any(V)
-    }
-}
-
-/// Array-element adapter for `funding`'s array case: yields `Some(url)`
-/// for a non-empty string or an object element with a non-empty `url`
-/// field; `None` otherwise. Mirrors the top-level `funding_url` shape.
-struct FundingArrayEntry(Option<String>);
-
-impl<'de> Deserialize<'de> for FundingArrayEntry {
-    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = FundingArrayEntry;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a funding URL string or a {url} object")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<FundingArrayEntry, E> {
-                Ok(FundingArrayEntry((!s.is_empty()).then(|| s.to_owned())))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, s: String) -> Result<FundingArrayEntry, E> {
-                Ok(FundingArrayEntry((!s.is_empty()).then_some(s)))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                access: A,
-            ) -> Result<FundingArrayEntry, A::Error> {
-                Ok(FundingArrayEntry(extract_url_from_map(access)?))
-            }
-
-            visit_primitives_to!('de, FundingArrayEntry(None));
-            visit_seq_to!('de, FundingArrayEntry(None));
         }
         de.deserialize_any(V)
     }
@@ -1305,11 +1305,16 @@ impl From<reqwest::Error> for Error {
 }
 
 impl Error {
-    /// True when the registry never answered, so asking it something else won't help.
+    /// True when the registry never answered, so asking it something else won't
+    /// help: the connection was refused, denied, timed out or cut off, or the
+    /// host did not resolve. Any status it sent, a 404 or a 500 included, is an
+    /// answer.
     pub fn is_unreachable(&self) -> bool {
         match self {
             Error::NetworkDenied(_) => true,
-            Error::Http(e) => e.is_connect() || e.is_timeout(),
+            Error::Http(e) => {
+                e.status().is_none() && !e.is_builder() && !e.is_decode() && !e.is_redirect()
+            }
             _ => false,
         }
     }
@@ -1475,20 +1480,55 @@ mod tests {
     #[test]
     fn libc_accepts_string() {
         let v = parse(r#"{"name":"x","version":"1.0.0","libc":"glibc"}"#);
-        assert_eq!(v.libc, vec!["glibc"]);
+        assert_eq!(v.libc.as_slice(), ["glibc"]);
     }
 
     #[test]
     fn libc_accepts_array() {
         let v = parse(r#"{"name":"x","version":"1.0.0","libc":["glibc","musl"]}"#);
-        assert_eq!(v.libc, vec!["glibc", "musl"]);
+        assert_eq!(v.libc.as_slice(), ["glibc", "musl"]);
     }
 
+    /// A bare string is a list of one to a platform check, and stays a
+    /// string through the packument cache for npm's lockfile.
     #[test]
-    fn os_and_cpu_accept_string() {
+    fn os_and_cpu_accept_string_and_keep_it() {
         let v = parse(r#"{"name":"x","version":"1.0.0","os":"linux","cpu":"x64"}"#);
-        assert_eq!(v.os, vec!["linux"]);
-        assert_eq!(v.cpu, vec!["x64"]);
+        assert_eq!(v.os.as_slice(), ["linux"]);
+        assert_eq!(v.cpu.as_slice(), ["x64"]);
+        let cached: VersionMetadata =
+            serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(
+            cached.os.declared().as_deref(),
+            Some(&serde_json::json!("linux")),
+            "the declared string must survive parse and the cache"
+        );
+    }
+
+    /// The cache stores the parse; the license list and the `NpmOnly` keys
+    /// come back from it as the registry served them.
+    #[test]
+    fn license_and_npm_only_keys_survive_the_cache() {
+        let v = parse(
+            r#"{"name":"x","version":"1.0.0","license":[{"type":"BSD"},"MIT"],
+                "workspaces":["packages/*"],"acceptDependencies":{"a":"^2"}}"#,
+        );
+        let cached: VersionMetadata =
+            serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        for meta in [&v, &cached] {
+            assert_eq!(
+                meta.license.declared(),
+                Some(&serde_json::json!([{"type": "BSD"}, "MIT"]))
+            );
+            assert_eq!(
+                meta.npm_only.get("workspaces"),
+                Some(&serde_json::json!(["packages/*"]))
+            );
+            assert_eq!(
+                meta.npm_only.get("acceptDependencies"),
+                Some(&serde_json::json!({"a": "^2"}))
+            );
+        }
     }
 
     #[test]
@@ -1519,9 +1559,9 @@ mod tests {
                 "libc":["glibc",{"x":1}]
             }"#,
         );
-        assert_eq!(v.os, vec!["linux"]);
-        assert_eq!(v.cpu, vec!["x64"]);
-        assert_eq!(v.libc, vec!["glibc"]);
+        assert_eq!(v.os.as_slice(), ["linux"]);
+        assert_eq!(v.cpu.as_slice(), ["x64"]);
+        assert_eq!(v.libc.as_slice(), ["glibc"]);
     }
 
     #[test]
@@ -1543,33 +1583,39 @@ mod tests {
     }
 
     #[test]
-    fn bin_normalizes_packument_shapes() {
+    fn bin_keeps_the_packument_shape() {
         let missing = parse(r#"{"name":"x","version":"1.0.0"}"#);
-        assert!(missing.bin.is_empty(), "missing bin → empty map");
-        let empty_string = parse(r#"{"name":"x","version":"1.0.0","bin":""}"#);
-        assert!(empty_string.bin.is_empty(), "empty string bin → empty map");
-        let null_bin = parse(r#"{"name":"x","version":"1.0.0","bin":null}"#);
-        assert!(null_bin.bin.is_empty(), "null bin → empty map");
-        let empty_map = parse(r#"{"name":"x","version":"1.0.0","bin":{}}"#);
-        assert!(empty_map.bin.is_empty(), "empty map bin → empty map");
-        // String bin leaves the name blank — callers patch it with the
-        // package name before materializing a symlink / writing to
-        // bun.lock.
+        assert!(missing.bin.is_unset(), "missing bin");
         let string_bin = parse(r#"{"name":"x","version":"1.0.0","bin":"cli.js"}"#);
-        assert_eq!(string_bin.bin.get(""), Some(&"cli.js".to_string()));
+        assert_eq!(string_bin.bin, Bin::Path("cli.js".to_string()));
         let map_bin = parse(r#"{"name":"x","version":"1.0.0","bin":{"foo":"cli.js"}}"#);
-        assert_eq!(map_bin.bin.get("foo"), Some(&"cli.js".to_string()));
+        assert_eq!(
+            map_bin.bin.commands("x"),
+            [("foo".to_string(), "cli.js".to_string())]
+        );
+        let cached = parse(r#"{"name":"x","version":"1.0.0","bin":{"":"cli.js"}}"#);
+        assert_eq!(
+            cached.bin,
+            Bin::Path("cli.js".to_string()),
+            "an older cache entry"
+        );
+        let dir = parse(r#"{"name":"x","version":"1.0.0","directories":{"lib":"l","bin":"./b"}}"#);
+        assert_eq!(dir.bin_dir.as_deref(), Some("./b"));
+        let back: VersionMetadata =
+            serde_json::from_str(&serde_json::to_string(&dir).unwrap()).unwrap();
+        assert_eq!(
+            back.bin_dir, dir.bin_dir,
+            "the cache keeps `directories.bin`"
+        );
     }
 
-    /// Round-trip the `bin` map through the on-disk cache format
-    /// (serialize → parse). Regression: the disk cache round-trips
-    /// the field under the name `bin`, so the deserializer *must*
-    /// accept a map back (and not interpret the already-normalized
-    /// map as an implicit-name string).
+    /// The packument cache keeps `bin` as declared, in order.
     #[test]
-    fn bin_map_roundtrips_through_cache_serialization() {
-        let mut bin = BTreeMap::new();
-        bin.insert("semver".to_string(), "bin/semver.js".to_string());
+    fn bin_roundtrips_through_cache_serialization() {
+        let bin = Bin::Commands(vec![
+            ("semver".to_string(), "bin/semver.js".to_string()),
+            ("a-semver".to_string(), "bin/a.js".to_string()),
+        ]);
         let v = VersionMetadata {
             name: "semver".to_string(),
             version: "7.7.4".to_string(),
@@ -1580,14 +1626,17 @@ mod tests {
             optional_dependencies: BTreeMap::new(),
             bundled_dependencies: None,
             dist: None,
-            os: Vec::new(),
-            cpu: Vec::new(),
-            libc: Vec::new(),
-            engines: BTreeMap::new(),
-            license: None,
-            funding_url: None,
+            os: Default::default(),
+            cpu: Default::default(),
+            libc: Default::default(),
+            engines: Default::default(),
+            license: Default::default(),
+            funding: Default::default(),
+            npm_only: Default::default(),
             bin,
+            bin_dir: None,
             has_install_script: false,
+            has_prepare_script: false,
             deprecated: None,
             approver: None,
             npm_user: None,
@@ -1595,9 +1644,8 @@ mod tests {
         let json = serde_json::to_string(&v).unwrap();
         let back: VersionMetadata = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            back.bin.get("semver"),
-            Some(&"bin/semver.js".to_string()),
-            "bin map must round-trip through cache serialization"
+            back.bin, v.bin,
+            "bin must round-trip through cache serialization"
         );
     }
 
@@ -1828,33 +1876,64 @@ mod tests {
     /// Pre-npm-2.x publishes (e.g. `madge@0.0.1`, `html-entities@1.x`)
     /// ship `"engines": ["node >= 0.8.0"]` as an array, and some old
     /// entries (e.g. `qs`) ship a bare string. npmjs.org serves those
-    /// shapes verbatim in packuments. A strict map-only deserializer
-    /// fails the whole packument parse, blocking install of any range
-    /// that even lists an affected version. Normalize legacy non-map
-    /// forms to an empty map — same tolerance the manifest and
-    /// lockfile parsers already apply.
+    /// shapes verbatim, and npm's lockfile copies them, so they parse
+    /// and stay as declared rather than failing the packument.
     #[test]
-    fn engines_accepts_legacy_array_shape() {
+    fn engines_keep_a_legacy_shape_as_declared() {
         let v = parse(r#"{"name":"madge","version":"0.0.1","engines":["node >= 0.8.0"]}"#);
-        assert!(v.engines.is_empty());
-    }
-
-    #[test]
-    fn engines_accepts_legacy_string_shape() {
+        assert_eq!(
+            v.engines.declared(),
+            Some(&serde_json::json!(["node >= 0.8.0"]))
+        );
         let v = parse(r#"{"name":"qs","version":"0.6.0","engines":"node >= 0.4.0"}"#);
-        assert!(v.engines.is_empty());
-    }
-
-    #[test]
-    fn engines_accepts_map_shape() {
+        assert_eq!(v.engines.get("node"), None);
         let v = parse(r#"{"name":"x","version":"1.0.0","engines":{"node":">=18"}}"#);
-        assert_eq!(v.engines.get("node"), Some(&">=18".to_string()));
+        assert_eq!(v.engines.get("node"), Some(">=18"));
+        let v = parse(r#"{"name":"x","version":"1.0.0","engines":null}"#);
+        assert!(v.engines.is_unset());
     }
 
+    /// `esbuild@0.25.12`'s full packument has `scripts.postinstall` and no
+    /// `hasInstallScript`, which only the abbreviated one carries.
     #[test]
-    fn engines_null_is_empty() {
-        let v = parse(r#"{"name":"x","version":"1.0.0","engines":null}"#);
-        assert!(v.engines.is_empty());
+    fn an_install_script_in_scripts_sets_has_install_script() {
+        let has = |json: &str| parse(json).has_install_script;
+        assert!(has(
+            r#"{"name":"x","version":"1.0.0","scripts":{"postinstall":"node install.js"}}"#
+        ));
+        assert!(has(
+            r#"{"name":"x","version":"1.0.0","scripts":{"preinstall":"a"}}"#
+        ));
+        assert!(has(
+            r#"{"name":"x","version":"1.0.0","hasInstallScript":true}"#
+        ));
+        assert!(!has(
+            r#"{"name":"x","version":"1.0.0","scripts":{"prepare":"tsc","install":""}}"#
+        ));
+        assert!(!has(
+            r#"{"name":"x","version":"1.0.0","scripts":["install"]}"#
+        ));
+        assert!(!has(
+            r#"{"name":"x","version":"1.0.0","scripts":{"install":null}}"#
+        ));
+    }
+
+    /// Only a manifest from outside a registry records a `prepare`-family
+    /// script, which bun's lockfile flags for such a package alone.
+    #[test]
+    fn a_local_manifest_records_a_prepare_script() {
+        let local =
+            |json: &str| VersionMetadata::from_package_json(serde_json::from_str(json).unwrap());
+        for script in ["preprepare", "prepare", "postprepare"] {
+            let json =
+                format!(r#"{{"name":"x","version":"1.0.0","scripts":{{"{script}":"tsc"}}}}"#);
+            let meta = local(&json);
+            assert!(meta.has_prepare_script, "{json}");
+            assert!(!meta.has_install_script, "{json}");
+            assert!(!parse(&json).has_prepare_script, "a registry's {json}");
+        }
+        let json = r#"{"name":"x","version":"1.0.0","scripts":{"postinstall":"a","prepare":""}}"#;
+        assert!(!local(json).has_prepare_script, "{json}");
     }
 
     /// Regression: `@lingui/message-utils@5.2.0`+ ships the full

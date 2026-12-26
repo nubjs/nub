@@ -12,7 +12,7 @@
 //!   it covers any library, C library version and distribution.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use super::version::NodeVersion;
 
@@ -112,12 +112,9 @@ pub(crate) fn start_failure(
         return None;
     }
     // A `NODE_OPTIONS` this Node refuses would fail the start for a reason of its own.
-    let started = Command::new(node)
-        .arg("--version")
-        .env_remove("NODE_OPTIONS")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut version = Command::new(node);
+    version.arg("--version").env_remove("NODE_OPTIONS");
+    let started = nub_given_files::output(&mut version).ok()?;
     if started.status.success() {
         if let Some(marker) = marker {
             let _ = std::fs::write(marker, "");

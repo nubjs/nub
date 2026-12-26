@@ -1531,12 +1531,11 @@ fn probe_identity(node_path: &Path) -> Result<Option<(NodeVersion, PathBuf)>, Di
     super::nesting::mark_probe(&mut probe, node_path);
     // NODE_OPTIONS is cleared for the reason `accepted_env_flags` gives: `-e`, unlike
     // `--version`, runs its preloads.
-    let Ok(output) = probe
+    probe
         .arg("-e")
         .arg("process.stdout.write(process.version + \"\\n\" + process.execPath)")
-        .env_remove("NODE_OPTIONS")
-        .output()
-    else {
+        .env_remove("NODE_OPTIONS");
+    let Ok(output) = nub_given_files::output(&mut probe) else {
         return Ok(None);
     };
     if !output.status.success() {
@@ -1580,9 +1579,7 @@ fn is_same_binary(a: &Path, b: &Path) -> bool {
 fn probe_version_flag(node_path: &Path) -> Result<NodeVersion, DiscoveryError> {
     let mut probe = Command::new(node_path);
     super::nesting::mark_probe(&mut probe, node_path);
-    let output = probe
-        .arg("--version")
-        .output()
+    let output = nub_given_files::output(probe.arg("--version"))
         .map_err(|e| DiscoveryError::VersionDetection(format!("{node_path:?}: {e}")))?;
 
     if !output.status.success() {
@@ -2302,12 +2299,11 @@ pub fn accepted_env_flags(
     // drop a real flag, so this is defense-in-depth, not a correctness fix.)
     let mut probe = Command::new(node_path);
     super::nesting::mark_probe(&mut probe, node_path);
-    let output = probe
+    probe
         .arg("-e")
         .arg("process.stdout.write([...process.allowedNodeEnvironmentFlags].join(\"\\n\"))")
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .ok()?;
+        .env_remove("NODE_OPTIONS");
+    let output = nub_given_files::output(&mut probe).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2352,13 +2348,8 @@ pub fn accepts_argv_flag(node_path: &Path, version: &NodeVersion, flag: &str) ->
     // run for nothing and could fail the process for reasons unrelated to `flag`.
     let mut probe = Command::new(node_path);
     super::nesting::mark_probe(&mut probe, node_path);
-    let output = probe
-        .arg(flag)
-        .arg("-e")
-        .arg("")
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .ok()?;
+    probe.arg(flag).args(["-e", ""]).env_remove("NODE_OPTIONS");
+    let output = nub_given_files::output(&mut probe).ok()?;
     // Only a genuine REJECTION is a durable verdict. `status.success()` alone would
     // conflate "Node rejected the flag" with every other reason a process exits
     // non-zero — a signal under memory pressure, a sandbox denial, a half-written

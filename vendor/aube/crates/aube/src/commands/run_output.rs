@@ -85,8 +85,7 @@ pub(crate) async fn run_command(
         .stderr(std::process::Stdio::piped());
     // Several packages' programs run side by side, for as long as they like.
     nub_given_files::only(cmd.as_std_mut());
-    let mut child = cmd
-        .spawn()
+    let mut child = nub_given_files::start(|| cmd.spawn())
         .into_diagnostic()
         .wrap_err("failed to spawn child process")?;
     // `.expect` is sound here: we just set both streams to `piped()`

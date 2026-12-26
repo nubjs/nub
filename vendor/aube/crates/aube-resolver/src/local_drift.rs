@@ -173,13 +173,13 @@ fn package_drift(
     overridden: &BTreeSet<String>,
     context: &LocalDependencyContext<'_>,
 ) -> Option<String> {
+    let bundled_dependencies = manifest.bundled_names();
     let LocalManifest {
         version,
         mut dependencies,
         mut optional_dependencies,
         peer_dependencies,
         peer_dependencies_meta,
-        bundled_dependencies,
         ..
     } = manifest;
     apply_local_manifest_rules(
@@ -268,6 +268,7 @@ fn package_drift(
         }
     }
 
+    // npm's lockfile ties a bundled name to the copy the tarball ships.
     pkg.dependencies
         .keys()
         .chain(pkg.optional_dependencies.keys())
@@ -282,6 +283,7 @@ fn package_drift(
                 && !extensions
                     .iter()
                     .any(|extension| extension.optional_dependencies.contains_key(*name))
+                && !bundled_dependencies.contains(*name)
         })
         .map(|name| format!("manifest removes {name}"))
 }
@@ -304,7 +306,7 @@ fn is_peer_types(name: &str, peers: &BTreeMap<String, String>) -> bool {
 fn peer_drift(
     pkg: &LockedPackage,
     declared: &BTreeMap<String, String>,
-    meta: &BTreeMap<String, aube_lockfile::PeerDepMeta>,
+    meta: &BTreeMap<String, aube_registry::PeerDepMeta>,
     overridden: &BTreeSet<String>,
     added: impl Fn(&str) -> bool,
 ) -> Option<String> {

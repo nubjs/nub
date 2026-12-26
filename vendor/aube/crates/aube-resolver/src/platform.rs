@@ -258,7 +258,7 @@ impl OptionalFilter {
         os: &[String],
         cpu: &[String],
         libc: &[String],
-        engines: &BTreeMap<String, String>,
+        engines: &aube_manifest::Engines,
     ) -> bool {
         is_supported(os, cpu, libc, &self.supported)
             && self.node_answer(engines).is_none_or(|(_, met)| met)
@@ -280,7 +280,7 @@ impl OptionalFilter {
     }
 
     /// The Node range a package asks for, and whether the Node here meets it.
-    fn node_answer<'a>(&self, engines: &'a BTreeMap<String, String>) -> Option<(&'a str, bool)> {
+    fn node_answer<'a>(&self, engines: &'a aube_manifest::Engines) -> Option<(&'a str, bool)> {
         let range = engines.get("node")?;
         let node = self.node_version.as_deref()?;
         Some((range, aube_semver::meets_engine(node, range)))
@@ -298,18 +298,20 @@ impl OptionalFilter {
 /// against, and whether the Node met it. A Node that answers one of them
 /// differently installs another tree.
 pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTreeMap<String, bool> {
-    // A bundled dependency ships inside its parent's tarball with its whole
-    // closure, so it is never fetched or linked on its own. npm's lockfile
+    // What a tarball ships for its package is there with its whole closure,
+    // so it is never fetched or linked on its own. npm's lockfile
     // lists that closure with live edges all the same, and following them
     // would install a second copy, or fail offline for want of one. Cutting
     // the edge at the parent that bundles it leaves another package's own
     // dependency on the same name alone. (A v1 lockfile has no
     // `bundleDependencies`; the npm reader rebuilds it from the nested
-    // `bundled: true` entries.)
+    // `bundled: true` entries.) A listed name that the tarball lacks keeps its
+    // edge, as in npm: the package loads the copy that is installed for others.
     for pkg in graph.packages.values_mut() {
-        for name in &pkg.bundled_dependencies {
-            pkg.dependencies.remove(name);
-            pkg.optional_dependencies.remove(name);
+        let shipped: Vec<String> = pkg.shipped().cloned().collect();
+        for name in shipped {
+            pkg.dependencies.remove(&name);
+            pkg.optional_dependencies.remove(&name);
         }
     }
 
@@ -1219,7 +1221,7 @@ snapshots:
             ]);
             for (name, range) in [("old", "<10"), ("garbage", "not a range")] {
                 let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
-                pkg.engines.insert("node".to_string(), range.to_string());
+                pkg.engines.insert("node", range);
             }
             graph.packages.get_mut("foreign@1.0.0").unwrap().os = s(&["none"]).into();
             graph.retain_reached();
@@ -1309,7 +1311,7 @@ snapshots:
             let folder = graph.packages.get_mut("folder@1.0.0").unwrap();
             folder.local_source = Some(aube_lockfile::LocalSource::Directory("folder".into()));
             let newer = graph.packages.get_mut("newer@1.0.0").unwrap();
-            newer.engines.insert("node".into(), ">=99".into());
+            newer.engines.insert("node", ">=99");
 
             let supported = SupportedArchitectures {
                 os: s(&["linux"]),

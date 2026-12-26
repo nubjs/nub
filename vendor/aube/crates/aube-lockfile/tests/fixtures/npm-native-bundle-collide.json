@@ -1,0 +1,92 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "version": "0.1.2",
+        "mime": "1.2.7"
+      }
+    },
+    "node_modules/mime": {
+      "version": "1.2.7",
+      "resolved": "https://registry.npmjs.org/mime/-/mime-1.2.7.tgz",
+      "integrity": "sha512-dpy+nvloUnk2kSbmdZ6PFEuGUV+gYLF3YIAxkOuvD3N0pZiUM4UiNBW9516oVHcOLfRVTIgShgQVyXQu7K+XIA=="
+    },
+    "node_modules/request": {
+      "version": "2.12.0",
+      "resolved": "https://registry.npmjs.org/request/-/request-2.12.0.tgz",
+      "integrity": "sha512-GcOI9NyUw2lRke4kdbrjQFxu+cLugShENHvcb9QCSLLc/yH3lP7I/7RESxVbYS+AxC/r9rwzks52MRHVoZdb5w==",
+      "bundleDependencies": [
+        "form-data",
+        "mime"
+      ],
+      "deprecated": "request has been deprecated, see https://github.com/request/request/issues/3142",
+      "engines": [
+        "node >= 0.3.6"
+      ],
+      "dependencies": {
+        "form-data": "~0.0.3",
+        "mime": "~1.2.7"
+      }
+    },
+    "node_modules/request/node_modules/form-data": {
+      "version": "0.0.3",
+      "inBundle": true,
+      "dependencies": {
+        "async": "~0.1.9",
+        "combined-stream": "0.0.3",
+        "mime": "~1.2.2"
+      },
+      "engines": {
+        "node": "*"
+      }
+    },
+    "node_modules/request/node_modules/form-data/node_modules/async": {
+      "version": "0.1.9",
+      "inBundle": true,
+      "engines": {
+        "node": "*"
+      }
+    },
+    "node_modules/request/node_modules/form-data/node_modules/combined-stream": {
+      "version": "0.0.3",
+      "inBundle": true,
+      "dependencies": {
+        "delayed-stream": "0.0.5"
+      },
+      "engines": {
+        "node": "*"
+      }
+    },
+    "node_modules/request/node_modules/form-data/node_modules/combined-stream/node_modules/delayed-stream": {
+      "version": "0.0.5",
+      "inBundle": true,
+      "engines": {
+        "node": ">=0.4.0"
+      }
+    },
+    "node_modules/request/node_modules/mime": {
+      "version": "1.2.7",
+      "inBundle": true,
+      "engines": {
+        "node": "*"
+      }
+    },
+    "node_modules/version": {
+      "version": "0.1.2",
+      "resolved": "https://registry.npmjs.org/version/-/version-0.1.2.tgz",
+      "integrity": "sha512-pU32BxnlMpDnyR8SsRR8amiAmhBZQdTevjYFAMZ9W3eT2wWIJzfjKOH39O1eiCAW4brhyaXe3NpZNFpBAJR56Q==",
+      "dependencies": {
+        "request": "2.12.0"
+      },
+      "engines": {
+        "node": ">= 0.8.0"
+      }
+    }
+  }
+}

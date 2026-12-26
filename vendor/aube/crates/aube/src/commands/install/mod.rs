@@ -10,6 +10,7 @@ mod advisory;
 mod args;
 mod bin_linking;
 mod bin_sweep;
+mod bundles;
 pub(crate) mod control;
 mod critical_path;
 mod default_trust;
@@ -1884,10 +1885,17 @@ async fn run_inner(
                 // one, before any tarball is fetched, is what makes a
                 // cross-platform lockfile installable.
                 let mut resolve_graph = |graph| {
-                    resolve::resolve_lockfile_graph(graph, kind, &cwd, &settings_ctx, |graph| {
-                        optional_engines =
-                            aube_resolver::platform::filter_graph(graph, &optional_filter);
-                    })
+                    resolve::resolve_lockfile_graph(
+                        graph,
+                        kind,
+                        &cwd,
+                        &settings_ctx,
+                        &dependency_policy.package_extensions,
+                        |graph| {
+                            optional_engines =
+                                aube_resolver::platform::filter_graph(graph, &optional_filter);
+                        },
+                    )
                 };
                 if missing.is_empty() {
                     break resolve_graph(graph);
@@ -2941,9 +2949,9 @@ async fn run_inner(
             // / bun's `patchedDependencies` block, without which the
             // real PMs reject or silently unpatch a frozen install.
             crate::patches::record_patches_on_graph(&cwd, &mut graph, write_kind)?;
-            // Overlay per-package metadata the resolver can't recover
-            // from abbreviated (corgi) packuments — `license`,
-            // `funding_url`, bun's `configVersion` — from the
+            // Overlay per-package metadata a re-resolve may not carry —
+            // `license`, which abbreviated (corgi) packuments leave out,
+            // `funding`, bun's `configVersion` — from the
             // existing lockfile when one was on disk. Without this,
             // `aube install --no-frozen-lockfile` drops those fields
             // on every re-resolve even though the resolved versions
@@ -3239,6 +3247,9 @@ async fn run_inner(
                 if lockfile_include_tarball_url {
                     crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
                 }
+                if write_kind.is_npm() {
+                    bundles::record_bundled_packages(&mut graph, &indices);
+                }
                 // Record/refresh the devEngines runtime pin before the
                 // graph hits disk (pnpm 10.14+ parity).
                 crate::runtime::refresh_lockfile_pin(
@@ -3270,6 +3281,21 @@ async fn run_inner(
                 // snapshot metadata (`optional: true`, `transitivePeerDependencies`)
                 // before the write and before the host-only `filter_graph` below.
                 crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
+                // The hoisted linker installs npm's tree, which a graph read
+                // from the lockfile records and a fresh resolve takes from the
+                // writer's placement. Read before the write below replaces the
+                // file whose tree a rewrite keeps.
+                if write_kind.is_npm()
+                    && matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+                    && lockfile_importer_key == "."
+                    && (shared_workspace_lockfile || !has_workspace)
+                {
+                    graph.npm_tree = aube_lockfile::npm::tree(
+                        &lockfile_dir.join(write_kind.filename()),
+                        &graph,
+                        &manifest,
+                    );
+                }
                 // Strip `time:` on the writer's view (a clone) WITHOUT
                 // mutating the shared `graph` — the `defaultTrust` floor
                 // clones `graph` further down and still needs
@@ -3576,8 +3602,11 @@ async fn run_inner(
     //     The lockfile on disk is untouched.
     let graph_for_link =
         filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true);
+    // The hoisted linker takes nothing from the prewarm, and its graph has npm's tree
+    // only since the lockfile was written.
     debug_assert!(
-        prewarmed_graph.is_none_or(|it| links_alike(&it, &graph_for_link)),
+        matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+            || prewarmed_graph.is_none_or(|it| links_alike(&it, &graph_for_link)),
         "the prewarm put another graph into the store than this install links"
     );
 

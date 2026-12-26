@@ -6,11 +6,13 @@ use super::format::to_pnpm_yaml;
 use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
 use crate::patch_groups::PatchResolveError;
 use crate::{
-    DepType, Error, LocalSource, LockedPackage, LockfileGraph, LockfileSettings, link_from_importer,
+    BundledDeclaration, DepType, Error, LocalSource, LockedPackage, LockfileGraph,
+    LockfileSettings, link_from_importer,
 };
 use aube_manifest::PackageJson;
 use aube_util::overrides::OverrideMap;
 use serde::Serialize;
+use serde::ser::{SerializeMap, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -78,7 +80,9 @@ pub(crate) fn render(
     manifest: &PackageJson,
 ) -> Result<String, Error> {
     let Built { lockfile, .. } = build(path, graph, manifest)?;
-    let mut yaml = to_pnpm_yaml(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
+    let writer = aube_util::engine_context().pnpm_yaml_writer;
+    let mut yaml =
+        to_pnpm_yaml(&lockfile, writer).map_err(|e| Error::parse(path, e.to_string()))?;
     // The env document (pnpm 11+'s package-manager pin) belongs to the
     // package-manager sync, not to this writer: carry the one on disk
     // across, as pnpm's `save_value_to_path` does.
@@ -131,6 +135,9 @@ pub(super) fn build(
         Some((plain, keys)) => (plain, Some(keys)),
         None => (graph, None),
     };
+    let engines_verbatim = aube_util::engine_context().pnpm_engines_verbatim;
+    let records_empty_bundled = aube_util::engine_context().pnpm_records_empty_bundled_dependencies;
+    let dependencies_first = aube_util::engine_context().pnpm_puts_dependencies_first;
     // pnpm never records workspace members in `packages:`/`snapshots:`;
     // the consuming importer carries `version: link:<dir relative to
     // that importer>` with the manifest's `workspace:` specifier
@@ -287,6 +294,7 @@ pub(super) fn build(
             fields.get(name).filter(|_| native_pnpm_aliases).cloned()
         };
         let mut importer = WritableImporter {
+            dependencies_first,
             dependencies_meta: field(DEPENDENCIES_META),
             link_directory: field(LINK_DIRECTORY),
             publish_directory: field(PUBLISH_DIRECTORY),
@@ -761,25 +769,10 @@ pub(super) fn build(
             WritablePackageInfo {
                 resolution,
                 version: write_version,
-                // pnpm drops every engines entry whose value is exactly
-                // `*` and omits the field when nothing survives
-                // (updateLockfile.ts: `if (version === '*') continue`).
-                // Mirror that so e.g. `engines: {node: '*'}` never lands
-                // in the lockfile, while real constraints (including the
-                // array-shaped `{'0': node >=0.6.0}` pnpm keeps verbatim)
-                // are preserved.
-                engines: {
-                    let filtered: BTreeMap<String, String> = pkg
-                        .engines
-                        .iter()
-                        .filter(|(_, v)| v.as_str() != "*")
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    (!filtered.is_empty()).then_some(filtered)
-                },
-                cpu: pkg.cpu.to_vec(),
-                os: pkg.os.to_vec(),
-                libc: pkg.libc.to_vec(),
+                engines: pnpm_engines(&pkg.engines, engines_verbatim),
+                cpu: pkg.cpu.declared().map(std::borrow::Cow::into_owned),
+                os: pkg.os.declared().map(std::borrow::Cow::into_owned),
+                libc: pkg.libc.declared().map(std::borrow::Cow::into_owned),
                 deprecated: pkg
                     .extra_meta
                     .get("deprecated")
@@ -788,7 +781,14 @@ pub(super) fn build(
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
-                bundled_dependencies: pkg.bundled_dependencies.clone(),
+                bundled_dependencies: match pkg.bundled_dependencies_declared {
+                    BundledDeclaration::All => Some(serde_json::Value::Bool(true)),
+                    BundledDeclaration::Empty => {
+                        records_empty_bundled.then(|| serde_json::Value::Array(Vec::new()))
+                    }
+                    BundledDeclaration::Names => (!pkg.bundled_dependencies.is_empty())
+                        .then(|| serde_json::json!(pkg.bundled_dependencies)),
+                },
                 alias_of: (!native_pnpm_aliases)
                     .then(|| pkg.alias_of.clone())
                     .flatten(),
@@ -854,14 +854,14 @@ pub(super) fn build(
                 }),
                 version: Some(pin.version.clone()),
                 engines: None,
-                cpu: Vec::new(),
-                os: Vec::new(),
-                libc: Vec::new(),
+                cpu: None,
+                os: None,
+                libc: None,
                 deprecated: None,
                 has_bin: pin.has_bin,
                 peer_dependencies: None,
                 peer_dependencies_meta: None,
-                bundled_dependencies: Vec::new(),
+                bundled_dependencies: None,
                 alias_of: None,
             },
         );
@@ -1217,15 +1217,13 @@ pub(super) struct WritablePnpmLockfile {
     /// `sortLockfileKeys` ROOT_KEYS order (lockfileVersion, settings,
     /// catalogs, overrides, packageExtensionsChecksum, pnpmfileChecksum,
     /// patchedDependencies, importers, packages). Field order matters
-    /// because we serialize through yaml_serde and want byte-for-byte
-    /// parity with pnpm. Skipped when empty so a no-catalogs install
-    /// stays byte-identical to pnpm output.
+    /// because it is the order the dumper writes. Skipped when empty so a
+    /// no-catalogs install stays byte-identical to pnpm output.
     #[serde(skip_serializing_if = "Option::is_none")]
     catalogs: Option<BTreeMap<String, BTreeMap<String, WritableCatalogEntry>>>,
     // pnpm v9 places `overrides:` after `catalogs:` and before
-    // `packageExtensionsChecksum:`. Field order matters because we
-    // serialize through yaml_serde and want byte-for-byte parity with
-    // pnpm output (the field is skipped when empty).
+    // `packageExtensionsChecksum:`. Field order is the order the dumper
+    // writes (the field is skipped when empty).
     #[serde(skip_serializing_if = "Option::is_none")]
     overrides: Option<OverrideMap>,
     /// pnpm v9's top-level `packageExtensionsChecksum:` — emitted right
@@ -1298,28 +1296,62 @@ struct WritableSettings {
     lockfile_include_tarball_url: bool,
 }
 
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default)]
 struct WritableImporter {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// See [`pnpm_puts_dependencies_first`](aube_util::EngineContext::pnpm_puts_dependencies_first).
+    dependencies_first: bool,
     dependencies: Option<BTreeMap<String, WritableDepSpec>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     dependencies_meta: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     dev_dependencies: Option<BTreeMap<String, WritableDepSpec>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     link_directory: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     optional_dependencies: Option<BTreeMap<String, WritableDepSpec>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     publish_directory: Option<serde_json::Value>,
     /// Optionals the resolver intentionally skipped on this importer's
     /// platform — round-tripped so drift detection can distinguish
     /// "previously skipped" from "newly added". Aube-specific extension
     /// to pnpm v9's importer schema; the field is omitted when empty so
     /// no-skip projects stay byte-identical to pnpm output.
-    #[serde(skip_serializing_if = "Option::is_none")]
     skipped_optional_dependencies: Option<BTreeMap<String, WritableDepSpec>>,
+}
+
+impl Serialize for WritableImporter {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        fn put<M: SerializeMap>(
+            map: &mut M,
+            key: &str,
+            value: &Option<impl Serialize>,
+        ) -> Result<(), M::Error> {
+            match value {
+                Some(value) => map.serialize_entry(key, value),
+                None => Ok(()),
+            }
+        }
+        let mut map = serializer.serialize_map(None)?;
+        put(&mut map, "dependencies", &self.dependencies)?;
+        if self.dependencies_first {
+            put(
+                &mut map,
+                "optionalDependencies",
+                &self.optional_dependencies,
+            )?;
+            put(&mut map, "devDependencies", &self.dev_dependencies)?;
+            put(&mut map, "dependenciesMeta", &self.dependencies_meta)?;
+            put(&mut map, "linkDirectory", &self.link_directory)?;
+        } else {
+            put(&mut map, "dependenciesMeta", &self.dependencies_meta)?;
+            put(&mut map, "devDependencies", &self.dev_dependencies)?;
+            put(&mut map, "linkDirectory", &self.link_directory)?;
+            put(
+                &mut map,
+                "optionalDependencies",
+                &self.optional_dependencies,
+            )?;
+        }
+        put(&mut map, "publishDirectory", &self.publish_directory)?;
+        let skipped = &self.skipped_optional_dependencies;
+        put(&mut map, "skippedOptionalDependencies", skipped)?;
+        map.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1422,6 +1454,78 @@ struct WritablePeerDepMeta {
     optional: bool,
 }
 
+/// What pnpm records of a package's declared `engines`, without the
+/// entries whose value is exactly `*` (`updateLockfile.ts`). pnpm 9 to 11
+/// (`verbatim`) record `Object.entries` of the value: a legacy array
+/// `["node >= 0.8.0"]` becomes `{'0': node >= 0.8.0}`, a string one entry
+/// per character, and a number or a nested map stays as declared. pnpm 12
+/// records the string ranges of the object form. Keys at every depth are in
+/// the order pnpm's sorted object keeps them ([`js_key_order`]).
+pub(super) fn pnpm_engines(
+    engines: &aube_manifest::Engines,
+    verbatim: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::{Map, Value};
+    fn ordered(entries: impl IntoIterator<Item = (String, Value)>) -> Map<String, Value> {
+        let mut entries: Vec<_> = entries
+            .into_iter()
+            .filter(|(_, value)| value != "*")
+            .map(|(key, value)| (key, nested(value)))
+            .collect();
+        entries.sort_by(|(a, _), (b, _)| js_key_order(a, b));
+        entries.into_iter().collect()
+    }
+    fn nested(value: Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.into_iter().map(|(k, v)| (k, nested(v))).collect();
+                entries.sort_by(|(a, _), (b, _)| js_key_order(a, b));
+                Value::Object(entries.into_iter().collect())
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(nested).collect()),
+            other => other,
+        }
+    }
+    let entries = match engines.declared()? {
+        _ if !verbatim => ordered(
+            engines
+                .iter()
+                .map(|(engine, range)| (engine.to_string(), Value::from(range))),
+        ),
+        Value::Object(map) => ordered(map.clone()),
+        Value::Array(items) => ordered(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (i.to_string(), value.clone())),
+        ),
+        Value::String(s) => ordered(
+            s.chars()
+                .enumerate()
+                .map(|(i, c)| (i.to_string(), Value::String(c.to_string()))),
+        ),
+        _ => return None,
+    };
+    (!entries.is_empty()).then_some(entries)
+}
+
+/// The order a JavaScript object keeps its keys in, which is how pnpm's
+/// lockfile sort leaves them: array-index keys first, numerically (`'9'`
+/// before `'10'`), then the rest by code unit.
+fn js_key_order(a: &str, b: &str) -> std::cmp::Ordering {
+    fn index(key: &str) -> Option<u32> {
+        key.parse::<u32>()
+            .ok()
+            .filter(|n| *n != u32::MAX && n.to_string() == key)
+    }
+    match (index(a), index(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
 // Field order matches pnpm v9's `packages:` entries: resolution, then
 // engines, then os/cpu/libc, then hasBin, then peerDependencies /
 // peerDependenciesMeta. Don't reorder.
@@ -1437,22 +1541,21 @@ struct WritablePackageInfo {
     /// ordinary registry entries — the version lives in the key.
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
-    /// pnpm writes `engines: {node: '>=8'}` in flow form immediately
-    /// after `resolution:` when the package declared any engines —
-    /// minus entries whose value is exactly `*`, which pnpm drops (so a
-    /// manifest's `engines: {node: '*'}` yields no `engines:` line).
+    /// [`pnpm_engines`], right after `resolution:`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    engines: Option<BTreeMap<String, String>>,
+    engines: Option<serde_json::Map<String, serde_json::Value>>,
     // pnpm v9 emits `cpu`, then `os`, then `libc` after `engines` and
     // before `hasBin` (see pnpm's `sortLockfileKeys` ORDERED_KEYS:
     // cpu=6, os=7, libc=8). Keep this order to stay byte-identical with
-    // pnpm-written lockfiles for native packages.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    cpu: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    os: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    libc: Vec<String>,
+    // pnpm-written lockfiles for native packages. As the package declares
+    // them, which pnpm copies: `os: darwin` stays a string and napi-rs's
+    // `libc: [null]` is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    libc: Option<serde_json::Value>,
     /// Registry deprecation reason. pnpm emits `deprecated: <reason>`
     /// right after `cpu`/`os`/`libc` and before `hasBin` (verified
     /// against pnpm v11 output for `request` / `coffee-script` /
@@ -1468,10 +1571,10 @@ struct WritablePackageInfo {
     peer_dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<BTreeMap<String, WritablePeerDepMeta>>,
-    /// Last, because pnpm's key order names `bundleDependencies` and so sorts
-    /// this spelling after every key it knows.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    bundled_dependencies: Vec<String>,
+    /// The declared names, or `true`, or `[]` (pnpm before 11.19.0). Last, as
+    /// pnpm sorts a key outside its priority list after the listed ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundled_dependencies: Option<serde_json::Value>,
     /// Real registry name for npm-alias deps. Aube-specific extension
     /// (pnpm encodes aliases in the snapshot key itself — e.g.
     /// `odd-alias@npm:is-odd@3.0.1` — but aube keys by `alias@version`

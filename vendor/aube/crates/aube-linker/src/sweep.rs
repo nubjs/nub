@@ -346,6 +346,26 @@ pub(crate) fn sweep_stale_top_level_entries(
     }
 }
 
+/// The entries each linked `file:` directory ships in its own
+/// `node_modules`, by that `node_modules`: the dependencies its
+/// `bundleDependencies` names ([`LockfileGraph::linked_directory_bundles`]).
+/// Nothing is installed there for them, so a sweep keeps them.
+pub(crate) fn shipped_by_linked_directories(
+    root_dir: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+    modules_dir_name: &str,
+) -> std::collections::HashMap<std::path::PathBuf, std::collections::BTreeSet<String>> {
+    graph
+        .linked_directory_bundles(root_dir)
+        .into_iter()
+        .map(|(importer, names)| {
+            let nm =
+                aube_util::path::normalize_lexical(&root_dir.join(importer).join(modules_dir_name));
+            (nm, names)
+        })
+        .collect()
+}
+
 /// Sweep broken entries from a shared hidden-hoist directory without
 /// deleting live links owned by other projects. The GVS hidden hoist is
 /// global, so "not in this project's graph" is not stale enough: another

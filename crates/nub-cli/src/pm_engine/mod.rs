@@ -1973,6 +1973,24 @@ fn predates_bun_1_4(version: &str) -> bool {
     node_semver::Version::parse(version).is_ok_and(|bun| (bun.major, bun.minor) < (1, 4))
 }
 
+/// The YAML writer the declared pnpm writes `pnpm-lock.yaml` with: pnpm
+/// 10.34.10 left the js-yaml fork for js-yaml 4, 11.29.0 for a writer of its
+/// own, and 12.23.0 changed pnpm 12's port of the fork. A version that is not
+/// exact gets its line's current writer, and no pin the newest.
+fn pnpm_yaml_writer(major: Option<u64>, version: Option<&str>) -> aube_util::PnpmYamlWriter {
+    use aube_util::PnpmYamlWriter::{JsYaml4, JsYamlFork, Pnpm11, Pnpm12};
+    let before = |release| version.is_some_and(|version| predates(version, release));
+    match major {
+        Some(major) if major <= 9 => JsYamlFork,
+        Some(10) if before((10, 34, 10)) => JsYamlFork,
+        Some(10) => JsYaml4,
+        Some(11) if before((11, 29, 0)) => JsYamlFork,
+        Some(11) => Pnpm11,
+        Some(12) if before((12, 23, 0)) => JsYamlFork,
+        _ => Pnpm12,
+    }
+}
+
 /// How the exact pnpm pin `version` selects among overlapping overrides, or
 /// `None` for a range, which pins no one release.
 fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
@@ -2962,6 +2980,8 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         version.is_some_and(|version| predates(version, release))
     };
     let frozen_accepts_local_drift = pnpm_10_or_older || pnpm_predates((11, 28, 7));
+    // pnpm 11.19.0 stopped recording a declared empty `bundledDependencies`.
+    let records_empty_bundled_dependencies = pnpm_10_or_older || pnpm_predates((11, 19, 0));
     let takes_deprecated_latest = match &surface {
         ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
             nub_core::pm::resolve::declared_pm_version(dir, "bun")
@@ -3095,6 +3115,17 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.
         c.frozen_accepts_local_drift = frozen_accepts_local_drift;
+        // pnpm 12 records only the string ranges of a package's `engines`;
+        // only a declared pnpm 9 to 11 pin selects the verbatim record.
+        c.pnpm_engines_verbatim =
+            read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 11);
+        c.pnpm_records_empty_bundled_dependencies = records_empty_bundled_dependencies;
+        c.pnpm_puts_dependencies_first =
+            read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 9);
+        c.pnpm_yaml_writer = pnpm_yaml_writer(
+            read_branded_pnpm_config.then(declared_pnpm_major).flatten(),
+            pnpm_version.as_deref(),
+        );
         c.override_selections = override_selections;
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;

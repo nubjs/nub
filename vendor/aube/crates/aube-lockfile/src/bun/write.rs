@@ -1,5 +1,6 @@
+use super::platform;
 use super::projects::{self, Projects, ROOT};
-use crate::{DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
+use crate::{DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
 use aube_util::path::normalize_dep_path;
 use aube_util::url::without_credentials;
@@ -8,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Serialize a [`LockfileGraph`] as a bun v1 text lockfile.
+/// Serialize a [`LockfileGraph`] as a bun text lockfile.
 ///
 /// Shares the hoist + nest algorithm with the npm writer via
 /// [`crate::npm::build_hoist_tree`]. The segment list per entry is
@@ -22,9 +23,6 @@ use std::path::Path;
 /// as packages the root depends on ([`Projects`]).
 ///
 /// Lossy areas (same family as the npm writer):
-///   - `resolved` is written as an empty string — we don't persist
-///     origin URLs in [`LockedPackage`]. bun reparse is unaffected
-///     because its parser explicitly ignores field 1.
 ///   - Peer-contextualized variants collapse to a single
 ///     `name@version` entry.
 pub fn write(
@@ -34,6 +32,60 @@ pub fn write(
 ) -> Result<(), Error> {
     let text = render(path, graph, manifest)?;
     crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Bun)
+}
+
+/// The peers that only a repair names ([`LockedPackage::repaired_peers`]) and that are in
+/// `tree` for nothing else, by the canonical key of the package that needs them. Bun 1.3's
+/// frozen install refuses an entry that no package asks for, so the package has to list
+/// these. Bun reads one entry of a package that has several, so all of them do.
+fn repairs_alone<'g>(
+    tree: &BTreeMap<Vec<String>, String>,
+    canonical: &BTreeMap<String, &'g LockedPackage>,
+    roots: &[DirectDep],
+) -> BTreeSet<(String, &'g str)> {
+    let mut alone = BTreeSet::new();
+    let is_repair = |pkg: &LockedPackage, name: &str| pkg.repaired_peers().any(|it| it.0 == name);
+    let mut packages = canonical.values();
+    if packages.all(|pkg| pkg.repaired_peers().next().is_none()) {
+        return alone;
+    }
+    let found_from = |folder: &[String], name: &str| {
+        (0..=folder.len()).rev().find_map(|depth| {
+            let at = [&folder[..depth], &[name.to_string()]].concat();
+            tree.get_key_value(&at).map(|(at, _)| at)
+        })
+    };
+    let asked_for = |with_repairs: bool| {
+        let mut asked_for: BTreeSet<&Vec<String>> = BTreeSet::new();
+        let top = roots.iter().map(|root| found_from(&[], &root.name));
+        let mut stack: Vec<_> = top.flatten().collect();
+        while let Some(at) = stack.pop() {
+            if !asked_for.insert(at) {
+                continue;
+            }
+            let Some(pkg) = canonical.get(&tree[at]) else {
+                continue;
+            };
+            let names = pkg.dependencies.keys();
+            let names = names.filter(|name| with_repairs || !is_repair(pkg, name));
+            stack.extend(names.filter_map(|name| found_from(at, name)));
+        }
+        asked_for
+    };
+    let without_repairs = asked_for(false);
+    for at in asked_for(true) {
+        let key = &tree[at];
+        let Some(pkg) = canonical.get(key).copied() else {
+            continue;
+        };
+        let peers = pkg.repaired_peers().filter(|(peer, _)| {
+            let provider = found_from(at, peer);
+            pkg.dependencies.contains_key(*peer)
+                && provider.is_some_and(|provider| !without_repairs.contains(provider))
+        });
+        alone.extend(peers.map(|(peer, _)| (key.clone(), peer.as_str())));
+    }
+    alone
 }
 
 /// The text [`write`] puts in the file.
@@ -88,7 +140,8 @@ pub(crate) fn render(
         canonical.insert(key.clone(), project);
         entries.insert(key.clone(), project);
     }
-    let tree = crate::npm::build_hoist_tree(path, &canonical, &all_roots, None)?;
+    let tree = crate::npm::build_hoist_tree(path, &canonical, &all_roots)?;
+    let repairs_alone = repairs_alone(&tree, &canonical, &all_roots);
     let cloned_over_ssh = cloned_over_ssh(graph, &canonical);
 
     // Build the `workspaces[path]` object for each importer.
@@ -171,8 +224,22 @@ pub(crate) fn render(
         ));
     }
 
+    let mut bundled: BTreeMap<Vec<String>, &Value> = BTreeMap::new();
+    for (segs, canonical_key) in &tree {
+        if let Some(pkg) = canonical.get(canonical_key)
+            && !bundled.contains_key(segs)
+        {
+            let entries = pkg.bun_bundled.iter();
+            bundled.extend(entries.map(|it| ([segs.as_slice(), &it.path].concat(), &it.entry)));
+        }
+    }
+
     let mut package_entries: Vec<(Vec<String>, Value)> = Vec::new();
     for (segs, canonical_key) in &tree {
+        if let Some(entry) = bundled.get(segs) {
+            package_entries.push((segs.clone(), (*entry).clone()));
+            continue;
+        }
         let Some(pkg) = canonical.get(canonical_key).copied() else {
             continue;
         };
@@ -223,10 +290,12 @@ pub(crate) fn render(
         // `dependencies` + `optionalDependencies` on emission so
         // packages that originally declared optionals round-trip
         // through bun's parser with the same classification.
-        let mut deps_obj = serde_json::Map::new();
-        let mut opt_deps_obj = serde_json::Map::new();
+        //
+        // bun copies the manifest, as npm does: a peer edge isn't listed here, nor is a
+        // repair's (`LockedPackage::manifest_peers`).
+        let mut listed: BTreeMap<&String, (String, bool)> = BTreeMap::new();
         for (dep_name, dep_value) in &pkg.dependencies {
-            if pkg.is_peer_edge(dep_name) {
+            if !pkg.declares_dependency(dep_name) || pkg.ships(dep_name) {
                 continue;
             }
             let Some(key) = crate::npm::canonical_child(&entries, dep_name, dep_value) else {
@@ -234,11 +303,26 @@ pub(crate) fn render(
             };
             let declared = pkg.declared_dependencies.get(dep_name).cloned();
             let rendered = declared.unwrap_or_else(|| entries[&key].exact_range());
-            if pkg.optional_dependencies.contains_key(dep_name) {
-                opt_deps_obj.insert(dep_name.clone(), Value::String(rendered));
-            } else {
-                deps_obj.insert(dep_name.clone(), Value::String(rendered));
+            let optional = pkg.optional_dependencies.contains_key(dep_name);
+            listed.insert(dep_name, (rendered, optional));
+        }
+        // bun lists what the tarball ships too, and has an entry for each. Without those
+        // it is left out: bun stops at a dependency that has no entry.
+        for (dep_name, range) in &pkg.declared_dependencies {
+            if pkg.bun_bundles(dep_name) {
+                let optional = pkg.declared_optional.contains(dep_name);
+                let edge = listed.entry(dep_name);
+                edge.or_insert_with(|| (range.clone(), optional));
             }
+        }
+        let mut deps_obj = serde_json::Map::new();
+        let mut opt_deps_obj = serde_json::Map::new();
+        for (dep_name, (range, optional)) in listed {
+            let section = match optional {
+                true => &mut opt_deps_obj,
+                false => &mut deps_obj,
+            };
+            section.insert(dep_name.clone(), Value::String(range));
         }
         let mut meta = serde_json::Map::new();
         if !deps_obj.is_empty() {
@@ -253,20 +337,23 @@ pub(crate) fn render(
         // Peer declarations survive on bun's per-entry meta.
         // Collapsing them into `dependencies` on re-emit is one of
         // the reported parity bugs, so round-trip through the typed
-        // slot.
-        if !pkg.peer_dependencies.is_empty() {
-            let map: serde_json::Map<String, Value> = pkg
-                .peer_dependencies
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        // slot. bun lists a peer named only in `peerDependenciesMeta`
+        // with `*`.
+        let mut peers = pkg.manifest_peer_dependencies_with_meta_defaults();
+        let alone = pkg
+            .repaired_peers()
+            .filter(|(peer, _)| repairs_alone.contains(&(canonical_key.clone(), peer.as_str())));
+        peers.extend(alone.map(|(peer, range)| (peer.clone(), range.clone())));
+        if !peers.is_empty() {
+            let map: serde_json::Map<String, Value> = peers
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
                 .collect();
             meta.insert("peerDependencies".to_string(), Value::Object(map));
         }
-        // `optionalPeers` is bun's compact list form — derive from
-        // `peer_dependencies_meta` when present, fall back to any
-        // original extra_meta["optionalPeers"] array.
+        // `optionalPeers` is bun's compact list form.
         let optional_peer_names: Vec<String> = pkg
-            .peer_dependencies_meta
+            .manifest_peer_dependencies_meta()
             .iter()
             .filter(|(_, v)| v.optional)
             .map(|(k, _)| k.clone())
@@ -288,12 +375,21 @@ pub(crate) fn render(
         // Bun itself has them for registry packages alone. It would go by them on a
         // folder, an archive or a git dependency too, and leave out a required one.
         if pkg.local_source.is_none() || pkg.optional {
-            for (key, values) in [("os", &pkg.os), ("cpu", &pkg.cpu), ("libc", &pkg.libc)] {
-                if !values.is_empty() {
-                    let arr = values.iter().map(|s| Value::String(s.clone())).collect();
-                    meta.insert(key.to_string(), Value::Array(arr));
+            for (key, value) in [
+                ("os", platform::recorded(platform::OS, &pkg.os)),
+                ("cpu", platform::recorded(platform::CPU, &pkg.cpu)),
+                ("libc", platform::recorded_libc(&pkg.libc)),
+            ] {
+                if let Some(value) = value {
+                    meta.insert(key.to_string(), value);
                 }
             }
+        }
+        // bun's own rule: the registry's flag for a registry package, any
+        // install or prepare script for one from elsewhere. It goes before
+        // `bin`.
+        if pkg.has_install_script || pkg.has_prepare_script {
+            meta.insert("hasInstallScript".to_string(), Value::Bool(true));
         }
         // Preserve the full `bin:` map — bun's meta block records
         // executables by name so `bun install --frozen-lockfile` can
@@ -326,10 +422,9 @@ pub(crate) fn render(
             }
         }
         // Extras: anything bun wrote on the meta block that we don't
-        // model on `LockedPackage` (e.g. `deprecated`,
-        // `hasInstallScript`). Skip keys we've already rendered to
-        // avoid duplicate slots — the serde-flatten capture would
-        // include them only if the typed slot was missing.
+        // model on `LockedPackage` (e.g. `deprecated`). Skip keys we've
+        // already rendered to avoid duplicate slots — the serde-flatten
+        // capture would include them only if the typed slot was missing.
         const MODELED_META_KEYS: &[&str] = &[
             "dependencies",
             "optionalDependencies",
@@ -339,6 +434,7 @@ pub(crate) fn render(
             "os",
             "cpu",
             "libc",
+            "hasInstallScript",
         ];
         for (k, v) in &pkg.extra_meta {
             if MODELED_META_KEYS.contains(&k.as_str()) || k == crate::EXTRA_PRESERVE_TARBALL_URL {
@@ -434,8 +530,11 @@ pub(crate) fn render(
                 elems.push(Value::String(integrity));
             }
             Value::Array(elems)
-        } else if let Some(local @ (LocalSource::Directory(_) | LocalSource::Tarball(_))) =
-            pkg.local_source.as_ref()
+        } else if let Some(
+            local @ (LocalSource::Directory(_)
+            | LocalSource::Tarball(_)
+            | LocalSource::RemoteTarball(_)),
+        ) = pkg.local_source.as_ref()
         {
             let declaring = projects.declaring(segs);
             let overriding = (graph.overrides.iter())
@@ -443,42 +542,40 @@ pub(crate) fn render(
                 .map(|(_, spec)| spec.as_str());
             // bun's local tuple has no registry slot, and a registry-shaped
             // entry sends bun to the registry for a package that is not there.
-            let tail =
-                bun_local_ident_tail(pkg, local, overriding, manifest, &declaring, project_dir);
+            // A URL dependency keeps its URL, under npm's registry too.
+            let tail = match local {
+                LocalSource::RemoteTarball(remote) => remote.url.clone(),
+                _ => {
+                    bun_local_ident_tail(pkg, local, overriding, manifest, &declaring, project_dir)
+                }
+            };
             let mut elems = vec![
                 Value::String(format!("{ident_name}@{tail}")),
                 Value::Object(meta),
             ];
-            if matches!(local, LocalSource::Tarball(_))
+            if !matches!(local, LocalSource::Directory(_))
                 && let Some(integrity) = pkg.integrity.clone().filter(|s| !s.is_empty())
             {
-                elems.push(Value::String(integrity));
-            }
-            Value::Array(elems)
-        } else if let Some(LocalSource::RemoteTarball(tarball)) = pkg.local_source.as_ref() {
-            // The same tuple with the URL: a registry-shaped entry sends bun
-            // and Nub to the registry for this name and version.
-            let mut elems = vec![
-                Value::String(format!("{ident_name}@{}", tarball.url)),
-                Value::Object(meta),
-            ];
-            if let Some(integrity) = pkg.integrity.clone().filter(|s| !s.is_empty()) {
                 elems.push(Value::String(integrity));
             }
             Value::Array(elems)
         } else {
             let ident = format!("{}@{}", ident_name, pkg.version);
             let integrity = pkg.integrity.clone().unwrap_or_default();
-            // Slot 1 is bun's registry/tarball URL. A non-default
-            // registry preserves the full URL here; the default registry
-            // is the empty string (bun's "use default" marker). Re-emit
-            // whatever the parse carried on `tarball_url` so a
-            // scoped/private-registry bun.lock round-trips without
-            // re-routing to the default npm registry.
-            let registry = pkg.tarball_url.clone().unwrap_or_default();
+            // Slot 1 is the tarball URL, or `""` for one under npm's
+            // registry, which a reader fetches from the registry it is
+            // configured with. bun decides by the URL alone, whatever
+            // registry wrote the lockfile, so a package from a custom
+            // registry keeps its URL even where that registry is the
+            // default.
+            let registry = pkg
+                .tarball_url
+                .as_deref()
+                .filter(|url| !under_npm_registry(url))
+                .unwrap_or_default();
             Value::Array(vec![
                 Value::String(ident),
-                Value::String(registry),
+                Value::String(registry.to_string()),
                 Value::Object(meta),
                 Value::String(integrity),
             ])
@@ -832,6 +929,14 @@ fn format_bun_lockfile(
                     }
                     out.push_str("      },\n");
                 }
+                // A name per line here, though in one line under `packages`.
+                serde_json::Value::Array(names) if k == "optionalPeers" && !names.is_empty() => {
+                    out.push_str(&format!("      {key_str}: [\n"));
+                    for name in names {
+                        out.push_str(&format!("        {},\n", inline_json(name, 0)));
+                    }
+                    out.push_str("      ],\n");
+                }
                 _ => {
                     out.push_str(&format!("      {key_str}: {},\n", inline_json(v, 0)));
                 }
@@ -943,7 +1048,8 @@ fn format_bun_lockfile(
 /// Serialize a JSON value inline in bun's spaced style — objects as
 /// `{ "k": v, "k2": v2 }` (with a trailing space before `}` and a
 /// trailing comma before the close), arrays as `["a", "b"]` (no
-/// trailing comma). Recurses into nested objects/arrays.
+/// trailing comma), except the platforms of an entry (see
+/// [`platform::recorded`]). Recurses into nested objects/arrays.
 ///
 /// `base_indent` is reserved for a future multi-line fallback when an
 /// object gets too wide; bun in 1.2 keeps even the larger metadata
@@ -965,11 +1071,14 @@ fn inline_json(value: &serde_json::Value, _base_indent: usize) -> String {
             let parts: Vec<String> = map
                 .iter()
                 .map(|(k, v)| {
-                    format!(
-                        "{}: {}",
-                        serde_json::to_string(k).unwrap(),
-                        inline_json(v, 0)
-                    )
+                    let value = match v {
+                        Value::Array(names) if k == "os" || k == "cpu" => {
+                            let names = names.iter().map(|name| format!("{name}, "));
+                            format!("[ {}]", names.collect::<String>())
+                        }
+                        _ => inline_json(v, 0),
+                    };
+                    format!("{}: {value}", serde_json::to_string(k).unwrap())
                 })
                 .collect();
             // bun writes `{ k: v, k2: v2 }` — spaces inside, no trailing comma.
@@ -1090,4 +1199,11 @@ pub fn records_peers(
             .iter()
             .all(|(field, value)| recorded.and_then(|r| r.get(*field)) == value.as_ref())
     })
+}
+
+/// bun's `url_is_under_registry(url, Npm::Registry::DEFAULT_URL)`: the URL
+/// starts with npm's registry and goes on at a path boundary.
+fn under_npm_registry(url: &str) -> bool {
+    url.strip_prefix("https://registry.npmjs.org")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }

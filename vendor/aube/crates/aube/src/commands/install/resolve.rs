@@ -224,7 +224,14 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                             DriftStatus::Fresh
                         )
                         && matches!(
-                            misplaced_package_drift(cwd, g, *k, declared_manifests)?,
+                            misplaced_package_drift(
+                                cwd,
+                                &lockfile_dir.join(k.filename()),
+                                manifest,
+                                g,
+                                *k,
+                                declared_manifests,
+                            )?,
                             DriftStatus::Fresh
                         )
                         && config_drift.is_none()
@@ -367,6 +374,15 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     let lo_write_kind = write_kind;
     if matches!(lo_write_kind, LockfileKind::Pnpm) {
         graph.patched_dependencies = crate::patches::read_patched_dependencies(cwd)?;
+    }
+    if lo_write_kind.is_npm() && write_lockfile {
+        super::bundles::fetch_and_record_bundled_packages(
+            &mut graph,
+            cwd,
+            settings_ctx,
+            client.clone(),
+        )
+        .await;
     }
     // Same runtime-pin recording as the main install path.
     crate::runtime::refresh_lockfile_pin(
@@ -696,9 +712,12 @@ fn pnpmfile_drift(
 
 /// Drift between the registry a dependency names and the one its locked package
 /// is taken from: see [`aube_resolver::misplaced_packages`]. The lockfile's specifier
-/// reads the same for both. So it does for an [`UnlinkedMember`].
+/// reads the same for both. So it does for an [`UnlinkedMember`], and for a peer that npm
+/// doesn't find where it is.
 fn misplaced_package_drift(
     cwd: &Path,
+    lockfile: &Path,
+    manifest: &aube_manifest::PackageJson,
     graph: &LockfileGraph,
     kind: LockfileKind,
     manifests: &[(String, aube_manifest::PackageJson)],
@@ -708,6 +727,11 @@ fn misplaced_package_drift(
     if let Some(member) = members.next() {
         return Ok(DriftStatus::Stale {
             reason: format!("{} is not linked to {}", member.name, member.dir),
+        });
+    }
+    if let Some(peer) = aube_lockfile::npm::misplaced_peer(lockfile, graph, manifest) {
+        return Ok(DriftStatus::Stale {
+            reason: format!("{peer} is below the package that has it as a peer"),
         });
     }
     Ok(
@@ -772,7 +796,8 @@ pub(crate) fn replaced_members(
     let no_ignored = BTreeSet::new();
     for (importer, manifest) in manifests {
         let precedence = SectionPrecedence::of(kind).for_importer(importer);
-        for (name, spec, _) in declared_dependencies(manifest, &no_ignored, precedence, |_| false) {
+        for declared in declared_dependencies(manifest, &no_ignored, precedence, |_| false) {
+            let (name, spec) = (declared.name, declared.range);
             let Some(member) = siblings.resolve(Path::new(importer), manifest, name, spec) else {
                 continue;
             };
@@ -914,7 +939,8 @@ impl<'a> LocalDriftProject<'a> {
 /// `nub.lock`), because a re-resolve can answer drift there, and for
 /// `package-lock.json`, where npm links a `file:` directory and records its
 /// sections under its path, so each directory inside the project is compared
-/// as an importer of its own. A rebuilt tarball is caught for these and for
+/// as an importer of its own, and an install that may rewrite it compares every
+/// declaration the projects make. A rebuilt tarball is caught for these and for
 /// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
 /// when only a manifest changes. The exception is the peers of the workspace's
 /// own projects, which bun records anew in a plain install and takes from their
@@ -938,7 +964,7 @@ fn local_package_drift(
         package_extensions,
         ..
     } = *project;
-    let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
+    let npm = kind.is_npm();
     let yarn = matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry);
     if (frozen.is_some() || !yarn)
         && let Some(reason) = archives.drift(frozen)
@@ -977,6 +1003,13 @@ fn local_package_drift(
             &ws_config.overrides,
             &Default::default(),
         )
+    {
+        return stale;
+    }
+    if npm
+        && frozen.is_none()
+        && let stale @ DriftStatus::Stale { .. } =
+            graph.check_declarations_drift(project.projects())
     {
         return stale;
     }
@@ -1179,7 +1212,7 @@ fn accept_frozen_lockfile(
         project.is_workspace_project,
         kind,
     );
-    let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
+    let npm = kind.is_npm();
     if npm && matches!(drift, DriftStatus::Fresh) {
         drift = graph.check_file_link_drift(
             projects,
@@ -1240,8 +1273,10 @@ fn accept_frozen_lockfile(
             kind.filename()
         ));
     }
+    let lockfile = project.lockfile_dir.join(kind.filename());
     behind |= frozen_local_drift(&graph, kind, &project.local, project.install_selection)?
-        || !graph.unlinked_members.is_empty();
+        || !graph.unlinked_members.is_empty()
+        || aube_lockfile::npm::misplaced_peer(&lockfile, &graph, manifest).is_some();
     // Bun installs a lockfile with an older list of the packages the project trusts.
     behind |= super::bun_project_trusts(kind, &graph, manifests)
         && !aube_lockfile::records_trusted_dependencies(&graph, project.lockfile_dir, manifest);
@@ -1449,9 +1484,14 @@ pub(super) fn select_lockfile_result(
                             stale => stale,
                         };
                         let drift = match drift {
-                            DriftStatus::Fresh => {
-                                misplaced_package_drift(cwd, graph, *kind, manifests)?
-                            }
+                            DriftStatus::Fresh => misplaced_package_drift(
+                                cwd,
+                                &lockfile_dir.join(kind.filename()),
+                                manifest,
+                                graph,
+                                *kind,
+                                manifests,
+                            )?,
                             stale => stale,
                         };
                         match drift {
@@ -1505,11 +1545,17 @@ fn set_package_metadata(
     pkg: &mut aube_lockfile::LockedPackage,
     manifest: &aube_resolver::LocalManifest,
 ) {
-    pkg.os = manifest.os.iter().cloned().collect();
-    pkg.cpu = manifest.cpu.iter().cloned().collect();
-    pkg.libc = manifest.libc.iter().cloned().collect();
+    pkg.os = manifest.os.clone();
+    pkg.cpu = manifest.cpu.clone();
+    pkg.libc = manifest.libc.clone();
     pkg.peer_dependencies = manifest.peer_dependencies.clone();
-    pkg.peer_dependencies_meta = manifest.peer_dependencies_meta.clone();
+    let peers = manifest.peer_dependencies_meta.iter();
+    pkg.peer_dependencies_meta = peers
+        .map(|(name, peer)| {
+            let optional = peer.optional;
+            (name.clone(), aube_lockfile::PeerDepMeta { optional })
+        })
+        .collect();
 }
 
 /// [`set_package_metadata`] from every manifest on disk. Returns the keys of the
@@ -1530,6 +1576,7 @@ fn set_declared_ranges(
     pkg.declared_dependencies = manifest.dependencies.clone();
     pkg.declared_dependencies
         .extend(manifest.optional_dependencies.clone());
+    pkg.declared_optional = manifest.optional_dependencies.keys().cloned().collect();
     pkg.declared_dependencies_known = true;
 }
 
@@ -1577,7 +1624,7 @@ async fn fill_from_registry_manifests(
 ) {
     for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
         if describes_locked_artifact(meta, pkg) {
-            set(pkg, &aube_resolver::LocalManifest::from_registry(meta));
+            set(pkg, meta);
         }
     })
     .await;
@@ -2164,13 +2211,15 @@ fn stored_manifest(
 }
 
 /// The graph an install links, from the one its lockfile was read as:
-/// resolves the peers of a format that records no peer contexts. `filter`
-/// runs between the hoist and the peer-context pass.
+/// resolves the peers of a format that records no peer contexts, with the
+/// repairs `package_extensions` make. `filter` runs between the hoist and the
+/// peer-context pass.
 pub(super) fn resolve_lockfile_graph(
     mut graph: LockfileGraph,
     kind: LockfileKind,
     project_dir: &Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
+    package_extensions: &[aube_resolver::PackageExtension],
     mut filter: impl FnMut(&mut LockfileGraph),
 ) -> LockfileGraph {
     // npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree and rely
@@ -2201,6 +2250,7 @@ pub(super) fn resolve_lockfile_graph(
         project_dir,
         &peer_options,
         super::settings::resolve_lockfile_per_project(settings_ctx),
+        package_extensions,
         filter,
     );
     tracing::debug!(

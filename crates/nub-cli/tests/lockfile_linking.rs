@@ -38,6 +38,17 @@ struct Package {
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
+    /// More manifest fields, as a JSON object.
+    manifest: &'static str,
+    /// More files in the tarball, by path under `package/`. A file whose
+    /// text starts with `#!` is executable.
+    files: &'static [(&'static str, &'static str)],
+    /// Packages the tarball ships in its `node_modules`, as `path@version`
+    /// below it (`inner@1.0.0`, `inner/node_modules/deep@2.0.0`). Those at
+    /// the top are its `bundleDependencies` unless `manifest` names them;
+    /// each depends on those directly below it and exports what the first of
+    /// them exports, or its name.
+    bundled: &'static [&'static str],
     /// The program its `postinstall` runs, when that is another one.
     postinstall: &'static str,
     /// Has a command of its own name.
@@ -67,6 +78,9 @@ const JUST_NOW: &str = "2999-01-01T00:00:00.000Z";
 
 /// For a version that the registry has no publish time of.
 const UNDATED: &str = "undated";
+
+/// npm's lockfile, under each name npm gives it.
+const NPM_LOCKFILES: [&str; 2] = ["package-lock.json", "npm-shrinkwrap.json"];
 
 fn split(spec: &str) -> (&str, &str) {
     let at = spec.find("@npm:").or_else(|| spec.rfind('@')).unwrap();
@@ -145,10 +159,57 @@ impl Registry {
                 manifest["scripts"] = json!({ "postinstall": "node build.js" });
                 std::fs::write(src.join("build.js"), pkg.postinstall).unwrap();
             }
+            if !pkg.manifest.is_empty() {
+                let extra: Map<String, Value> = serde_json::from_str(pkg.manifest).unwrap();
+                manifest.as_object_mut().unwrap().extend(extra);
+            }
+            for spec in pkg.bundled {
+                let (path, version) = split(spec);
+                let nested = format!("{path}/node_modules/");
+                let below: Map<String, Value> = pkg
+                    .bundled
+                    .iter()
+                    .filter_map(|spec| {
+                        let (at, version) = split(spec);
+                        let name = at.strip_prefix(&nested)?;
+                        (!name.contains('/')).then(|| (name.to_string(), version.into()))
+                    })
+                    .collect();
+                let name = path.rsplit('/').next().unwrap();
+                let dir = src.join("node_modules").join(path);
+                std::fs::create_dir_all(&dir).unwrap();
+                let exports = match below.keys().next() {
+                    Some(dep) => format!("module.exports = require('{dep}');"),
+                    None => format!("module.exports = '{name}';"),
+                };
+                let bundled = json!({ "name": name, "version": version, "dependencies": below });
+                std::fs::write(dir.join("package.json"), bundled.to_string()).unwrap();
+                std::fs::write(dir.join("index.js"), exports).unwrap();
+            }
+            let bundle_dependencies: Vec<&str> = pkg
+                .bundled
+                .iter()
+                .map(|spec| split(spec).0)
+                .filter(|path| !path.contains('/'))
+                .collect();
+            if !bundle_dependencies.is_empty() && manifest.get("bundleDependencies").is_none() {
+                manifest["bundleDependencies"] = bundle_dependencies.into();
+            }
             let text = manifest.to_string();
             let text = if pkg.marked { marked(&text) } else { text };
             std::fs::write(src.join("package.json"), text).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
+            for (path, text) in pkg.files {
+                let file = src.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, text).unwrap();
+                #[cfg(unix)]
+                if text.starts_with("#!") {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
             let status = scratch::command("tar")
                 .args(["-czf", "package.tgz", "package"])
                 .current_dir(src.parent().unwrap())
@@ -502,10 +563,15 @@ fn serve_one(
         posted = posted_body(&request);
     }
     let headers = String::from_utf8_lossy(&request);
-    let path = headers.split_whitespace().nth(1).unwrap_or("/");
-    let path = &path.replace("%2F", "/");
-    asked.lock().unwrap().push(path.to_string());
-    let (status, body) = match responses.get(path) {
+    // A scoped packument is asked for as `/@scope%2fname`.
+    let path = headers
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .replace("%2f", "/")
+        .replace("%2F", "/");
+    asked.lock().unwrap().push(path.clone());
+    let (status, body) = match responses.get(&path) {
         Some(all) if path == ADVISORIES => ("200 OK", advisories_for(all, posted.unwrap_or(&[]))),
         Some(body) => ("200 OK", body.clone()),
         None => ("404 Not Found", b"not found".to_vec()),
@@ -580,6 +646,15 @@ impl Project {
         let path = self.dir.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    /// Has the next install write `lockfile`. npm writes a shrinkwrap only
+    /// where there is one, so that starts as one with nothing locked.
+    fn name_npm_lockfile(&self, lockfile: &str) {
+        if lockfile == "npm-shrinkwrap.json" {
+            let empty = json!({ "lockfileVersion": 3, "requires": true, "packages": { "": {} } });
+            self.write(lockfile, &empty.to_string());
+        }
     }
 
     fn nub(&self, args: &[&str]) -> String {
@@ -1151,6 +1226,189 @@ fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
     }
 }
 
+/// pnpm 9 to 11 record a legacy array `engines` by index and pnpm 12 leaves
+/// it out; pnpm before 11.19.0 records a declared empty `bundledDependencies`
+/// and later ones leave it out. Nub writes what the declared pnpm writes,
+/// and an unpinned project gets pnpm 12's lockfile.
+#[test]
+fn legacy_manifest_fields_are_recorded_as_the_declared_pnpm_records_them() {
+    let registry = Registry::start(&[Package {
+        spec: "legacy@1.0.0",
+        manifest: r#"{"engines": ["node >= 0.8.0"], "bundleDependencies": []}"#,
+        ..Default::default()
+    }]);
+    let mut written = Vec::new();
+    for pnpm in ["9.15.9", "10.34.10", "11.18.0", "11.19.0", "12.30.1", ""] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["legacy@1.0.0"]),
+        });
+        if !pnpm.is_empty() {
+            manifest["packageManager"] = format!("pnpm@{pnpm}").into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        let field = |key: &str| {
+            lockfile
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix(key))
+                .map(str::to_string)
+        };
+        written.push((pnpm, field("engines: "), field("bundledDependencies: ")));
+    }
+    let indexed = || Some("{'0': node >= 0.8.0}".to_string());
+    let empty = || Some("[]".to_string());
+    assert_eq!(
+        written,
+        [
+            ("9.15.9", indexed(), empty()),
+            ("10.34.10", indexed(), empty()),
+            ("11.18.0", indexed(), empty()),
+            ("11.19.0", indexed(), None),
+            ("12.30.1", None, None),
+            ("", None, None),
+        ],
+        "(declared pnpm, the `engines` and `bundledDependencies` pnpm-lock.yaml records)"
+    );
+}
+
+/// pnpm quotes a string that would read back as a number, and its YAML
+/// writers read different numbers: the js-yaml fork (before 10.34.10, 11.29.0
+/// and 12.23.0) and pnpm 12 read `_` separators, js-yaml 4 in 10.34.10 no
+/// number past a double's range, and pnpm 11 and 12 a signed leading-dot
+/// float, which every writer quotes here. An unpinned project gets pnpm 12's
+/// lockfile.
+#[test]
+fn a_string_is_quoted_as_the_declared_pnpm_reads_numbers() {
+    let registry = Registry::start(&[Package {
+        spec: "numbers@1.0.0",
+        manifest: r#"{"engines": {"a": "1_000", "b": "+.5", "c": "1e400"}}"#,
+        ..Default::default()
+    }]);
+    let mut written = Vec::new();
+    for pnpm in [
+        "9.15.9", "10.34.9", "10.34.10", "11.28.13", "11.29.1", "12.22.0", "12.30.1", "",
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["numbers@1.0.0"]),
+        });
+        if !pnpm.is_empty() {
+            manifest["packageManager"] = format!("pnpm@{pnpm}").into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        let engines = lockfile
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("engines: "))
+            .map(str::to_string);
+        written.push((pnpm, engines));
+    }
+    // `+.5` is quoted by every writer, since Nub's reader takes it for a number.
+    let fork = Some("{a: '1_000', b: '+.5', c: '1e400'}".to_string());
+    let js_yaml_4 = Some("{a: 1_000, b: '+.5', c: 1e400}".to_string());
+    let pnpm_11 = Some("{a: 1_000, b: '+.5', c: '1e400'}".to_string());
+    let pnpm_12 = Some("{a: '1_000', b: '+.5', c: '1e400'}".to_string());
+    assert_eq!(
+        written,
+        [
+            ("9.15.9", fork.clone()),
+            ("10.34.9", fork.clone()),
+            ("10.34.10", js_yaml_4),
+            ("11.28.13", fork.clone()),
+            ("11.29.1", pnpm_11),
+            ("12.22.0", fork),
+            ("12.30.1", pnpm_12.clone()),
+            ("", pnpm_12),
+        ],
+        "(declared pnpm, the `engines` pnpm-lock.yaml records)"
+    );
+}
+
+/// pnpm and npm link a bundled dependency's bin only into its bundler's own
+/// `node_modules/.bin`, the first `.bin` on the bundler's script `PATH`, and
+/// never into the project's. Under every lockfile and linker, fresh and read
+/// back, including a bundle declared `true`, which `pnpm-lock.yaml` records
+/// without names.
+#[test]
+fn a_bundled_dependency_bin_is_linked_for_its_bundler_and_not_the_project() {
+    const CLI: &str = "#!/usr/bin/env node\nrequire('fs').writeFileSync('bundled-bin-ran', '')\n";
+    let registry = Registry::start(&[
+        Package {
+            spec: "bundles-list@1.0.0",
+            manifest: r#"{"bin": {"bundles-list": "index.js"}, "dependencies": {"inner-list": "1.0.0"}, "bundleDependencies": ["inner-list"], "scripts": {"postinstall": "inner-list"}}"#,
+            files: &[
+                (
+                    "node_modules/inner-list/package.json",
+                    r#"{"name": "inner-list", "version": "1.0.0", "bin": {"inner-list": "cli.js"}}"#,
+                ),
+                ("node_modules/inner-list/cli.js", CLI),
+            ],
+            ..Default::default()
+        },
+        Package {
+            spec: "bundles-all@1.0.0",
+            manifest: r#"{"bin": {"bundles-all": "index.js"}, "dependencies": {"inner-all": "1.0.0"}, "bundleDependencies": true, "scripts": {"postinstall": "inner-all"}}"#,
+            files: &[
+                (
+                    "node_modules/inner-all/package.json",
+                    r#"{"name": "inner-all", "version": "1.0.0", "bin": {"inner-all": "cli.js"}}"#,
+                ),
+                ("node_modules/inner-all/cli.js", CLI),
+            ],
+            ..Default::default()
+        },
+    ]);
+    let mut seen = Vec::new();
+    for package_manager in ["", "pnpm@10.34.10", "npm@11.6.2"] {
+        for linker in ["isolated", "hoisted"] {
+            let project = registry.project();
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0", "private": true,
+                "dependencies": ranges(&["bundles-list@1.0.0", "bundles-all@1.0.0"]),
+                "allowScripts": { "bundles-list": true, "bundles-all": true },
+            });
+            if !package_manager.is_empty() {
+                manifest["packageManager"] = package_manager.into();
+            }
+            project.write("package.json", &manifest.to_string());
+            for install in [&["install"][..], &["install", "--frozen-lockfile"]] {
+                std::fs::remove_dir_all(project.dir.join("node_modules")).ok();
+                project.nub(&[install, &["--node-linker", linker]].concat());
+                let bin = |name: &str| project.dir.join("node_modules/.bin").join(name).exists();
+                let ran = |name: &str| {
+                    project
+                        .dir
+                        .join("node_modules")
+                        .join(name)
+                        .join("bundled-bin-ran")
+                        .exists()
+                };
+                seen.push((
+                    format!("{package_manager} {linker} {}", install.join(" ")),
+                    [bin("bundles-list"), bin("bundles-all")],
+                    [bin("inner-list"), bin("inner-all")],
+                    [ran("bundles-list"), ran("bundles-all")],
+                ));
+            }
+        }
+    }
+    for (run, own, bundled, ran) in &seen {
+        assert_eq!(
+            (own, bundled, ran),
+            (&[true; 2], &[false; 2], &[true; 2]),
+            "{run}: (the bundlers' own bins in .bin, the bundled bins in .bin, \
+             the bundlers' scripts ran the bundled bins)"
+        );
+    }
+}
+
 /// Nub recorded age-gate exclusions in `.npmrc` as one comma list, pnpm
 /// projects included, so that list still splits under a pnpm pin. The test
 /// registry dates every version 2020, well inside a 100-year window.
@@ -1485,6 +1743,68 @@ fn npm_adds_a_workspace_member_for_a_name_or_a_range() {
     }
 }
 
+/// A member meets a registry package's dependency in an npm project. The lockfile
+/// still lists the dependency under the package, so an isolated install links the
+/// member where the package looks for it.
+#[test]
+fn an_npm_lockfile_lists_a_package_s_dependency_that_a_member_meets() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "odd@1.0.0",
+            dependencies: &["number@^6.0.0"],
+            source: "module.exports = require('number');",
+            ..Default::default()
+        },
+        Package {
+            spec: "number@6.0.0",
+            source: "module.exports = 'published';",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+            "dependencies": { "odd": "1.0.0" }, "packageManager": "npm@11.6.2",
+        })
+        .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/number")).unwrap();
+    project.write(
+        "packages/number/package.json",
+        &json!({ "name": "number", "version": "6.0.0" }).to_string(),
+    );
+    project.write("packages/number/index.js", "module.exports = 'member';");
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let locked = || -> Value {
+        let text = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let check = || {
+        let packages = &locked()["packages"];
+        assert_eq!(
+            packages["node_modules/odd"]["dependencies"],
+            json!({ "number": "^6.0.0" })
+        );
+        assert_eq!(
+            packages["node_modules/odd/node_modules/number"],
+            Value::Null
+        );
+    };
+    check();
+    project.nub(&["add", "-W", "extra@1.0.0"]);
+    check();
+
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub_shared_store(&["install", "--frozen-lockfile", "--node-linker=isolated"]);
+    assert_eq!(project.load("odd"), "member");
+}
+
 /// npm, pnpm and Bun save the URL as typed, under the name in the archive.
 #[test]
 fn add_takes_a_tarball_s_url() {
@@ -1688,6 +2008,488 @@ fn a_hoisted_prod_prune_removes_every_development_version() {
     );
     assert!(tree.keys().all(|at| !at.starts_with("/dev-")), "{tree:?}");
     assert_eq!(project.load("prod"), "1.0.0");
+}
+
+/// A member imports a sibling member by its version, and a dependency of the
+/// member needs a registry package of that name. npm's tree serves the member
+/// from the root's link to the sibling and nests the registry copy under the
+/// dependency, since a copy nearer the member would shadow the link. The
+/// hoisted linker installs that tree from npm's lockfile, from a fresh
+/// resolve, and from the lockfile that resolve writes.
+#[test]
+fn a_hoisted_npm_workspace_serves_each_import_the_copy_npm_s_tree_gives_it() {
+    const ODD: &str = "module.exports = require('number') + ' at ' + \
+        require.resolve('number').split(require('path').sep).join('/');";
+    let number = |spec: &'static str| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let odd = |spec: &'static str, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        source: ODD,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        number("number@4.0.0"),
+        number("number@6.0.0"),
+        odd("odd@2.0.0", &["number@4.0.0"]),
+        odd("odd@3.0.1", &["number@6.0.0"]),
+    ]);
+    let workspace = || {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+        project.write(
+            "package.json",
+            &json!({
+                "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+                "dependencies": { "odd": "3.0.1" }, "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        for (member, manifest) in [
+            ("number", json!({ "name": "number", "version": "99.0.0" })),
+            (
+                "a",
+                json!({
+                    "name": "a", "version": "1.0.0",
+                    "dependencies": { "number": "99.0.0", "odd": "2.0.0" },
+                }),
+            ),
+        ] {
+            std::fs::create_dir_all(project.dir.join("packages").join(member)).unwrap();
+            project.write(
+                &format!("packages/{member}/package.json"),
+                &manifest.to_string(),
+            );
+        }
+        project.write("packages/number/index.js", "module.exports = 'member';");
+        project
+    };
+    let registry_entry = |spec: &str, dependencies: &[&str]| {
+        let (name, version) = split(spec);
+        json!({
+            "version": version,
+            "resolved": format!("{}{name}/-/{name}-{version}.tgz", registry.url),
+            "integrity": registry.integrity[spec],
+            "dependencies": ranges(dependencies),
+        })
+    };
+    // As npm 11 writes it for this workspace.
+    let npm_lock = json!({
+        "name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {
+                "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+                "dependencies": { "odd": "3.0.1" },
+            },
+            "node_modules/a": { "resolved": "packages/a", "link": true },
+            "node_modules/number": { "resolved": "packages/number", "link": true },
+            "node_modules/odd": registry_entry("odd@3.0.1", &["number@6.0.0"]),
+            "node_modules/odd/node_modules/number": registry_entry("number@6.0.0", &[]),
+            "packages/a": {
+                "version": "1.0.0",
+                "dependencies": { "number": "99.0.0", "odd": "2.0.0" },
+            },
+            "packages/a/node_modules/odd": registry_entry("odd@2.0.0", &["number@4.0.0"]),
+            "packages/a/node_modules/odd/node_modules/number": registry_entry("number@4.0.0", &[]),
+            "packages/number": { "version": "99.0.0" },
+        },
+    });
+    // Every entry npm's lockfile records, with its version.
+    let paths = |lock: &Value| -> BTreeMap<String, String> {
+        lock["packages"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(at, entry)| {
+                let held = entry["version"].as_str().or(entry["resolved"].as_str());
+                (at.clone(), held.unwrap_or_default().to_string())
+            })
+            .collect()
+    };
+    let imports = |project: &Project, case: &str| {
+        let root = project.load("odd");
+        assert!(
+            root.starts_with("6.0.0 at ")
+                && root.ends_with("/node_modules/odd/node_modules/number/index.js")
+                && !root.contains("/packages/"),
+            "{case}: odd@3.0.1's import from the root: {root}"
+        );
+        let a = Project {
+            dir: project.dir.join("packages/a"),
+            home: project.home.clone(),
+        };
+        let nested = a.load("odd");
+        assert!(
+            nested.starts_with("4.0.0 at ")
+                && nested.ends_with("/packages/a/node_modules/odd/node_modules/number/index.js"),
+            "{case}: odd@2.0.0's import from a: {nested}"
+        );
+        assert_eq!(
+            a.load("number"),
+            "member",
+            "{case}: a's import of the member"
+        );
+        assert_eq!(project.load("number"), "member", "{case}: the root's link");
+        assert!(
+            project.dir.join("node_modules/a/package.json").exists(),
+            "{case}: the root links every member"
+        );
+    };
+
+    let from_npm = workspace();
+    from_npm.write("package-lock.json", &npm_lock.to_string());
+    from_npm.nub(&["install", "--frozen-lockfile"]);
+    imports(&from_npm, "npm's lockfile");
+
+    for lockfile in NPM_LOCKFILES {
+        let fresh = workspace();
+        fresh.name_npm_lockfile(lockfile);
+        fresh.nub(&["install", "--no-frozen-lockfile"]);
+        imports(&fresh, &format!("a fresh resolve writing {lockfile}"));
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(fresh.dir.join(lockfile)).unwrap())
+                .unwrap();
+        assert_eq!(paths(&written), paths(&npm_lock), "the {lockfile} written");
+        for modules in ["node_modules", "packages/a/node_modules"] {
+            std::fs::remove_dir_all(fresh.dir.join(modules)).unwrap();
+        }
+        fresh.nub(&["install", "--frozen-lockfile"]);
+        imports(&fresh, &format!("the {lockfile} written"));
+    }
+}
+
+/// npm's lockfile records the range a member declares, whatever version an
+/// override gives it. An older Nub wrote the override's version there, which
+/// `npm ci` accepts: a frozen install takes it as well, and a plain one writes
+/// what the member declares.
+#[test]
+fn a_member_s_overridden_dependency_is_recorded_as_the_member_declares_it() {
+    let package = |spec: &'static str| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[package("number@6.0.0"), package("number@7.0.0")]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+            "overrides": { "number": "7.0.0" }, "packageManager": "npm@11.6.2",
+        })
+        .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/a")).unwrap();
+    project.write(
+        "packages/a/package.json",
+        &json!({ "name": "a", "version": "1.0.0", "dependencies": { "number": "^6.0.0" } })
+            .to_string(),
+    );
+    project.write("packages/a/index.js", "module.exports = require('number');");
+    let locked = || std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let declared = locked();
+    let range = r#""number": "^6.0.0""#;
+    assert_eq!(declared.matches(range).count(), 1, "{declared}");
+
+    let older = declared.replace(range, r#""number": "7.0.0""#);
+    project.write("package-lock.json", &older);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(locked(), older);
+    assert_eq!(project.load("./packages/a"), "7.0.0");
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(locked(), declared);
+}
+
+/// npm's tree holds one version in several directories when a shallower slot
+/// holds another, and serves two peer variants of one version from one
+/// directory. The hoisted linker builds every directory it places once, on
+/// install and on rebuild, as npm does.
+#[test]
+fn a_hoisted_npm_tree_builds_each_directory_it_places_once() {
+    const COUNT: &str = "require('fs').appendFileSync('runs', 'run\\n');";
+    let leaf = |spec: &'static str| Package {
+        spec,
+        ..Default::default()
+    };
+    let builds = |spec: &'static str| Package {
+        spec,
+        postinstall: COUNT,
+        ..Default::default()
+    };
+    let needs = |spec: &'static str, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            manifest: r#"{ "peerDependencies": { "peer": "^1.0.0" } }"#,
+            ..builds("pv@1.0.0")
+        },
+        leaf("peer@1.0.0"),
+        leaf("peer@1.1.0"),
+        // A peer variant of `pv` of its own, served from the top `pv`.
+        needs("q@1.0.0", &["pv@1.0.0", "peer@1.1.0"]),
+        builds("bd@1.0.0"),
+        builds("bd@2.0.0"),
+        needs("r@1.0.0", &["bd@1.0.0"]),
+        needs("s@1.0.0", &["bd@1.0.0"]),
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "version": "1.0.0", "packageManager": "npm@11.6.2",
+            "dependencies": {
+                "pv": "1.0.0", "peer": "1.0.0", "q": "1.0.0",
+                "bd": "2.0.0", "r": "1.0.0", "s": "1.0.0",
+            },
+            "allowScripts": { "pv": true, "bd": true },
+        })
+        .to_string(),
+    );
+    let sites = ["pv", "bd", "r/node_modules/bd", "s/node_modules/bd"];
+    let runs = || {
+        sites.map(|at| {
+            let runs = project.dir.join("node_modules").join(at).join("runs");
+            std::fs::read_to_string(runs).map_or(0, |runs| runs.lines().count())
+        })
+    };
+
+    project.nub(&["install"]);
+    let tree = project.tree();
+    assert!(!tree.contains_key("/q/pv"), "one pv serves both: {tree:?}");
+    assert_eq!(runs(), [1; 4], "builds after install, at {sites:?}");
+    project.nub(&["rebuild"]);
+    assert_eq!(runs(), [2; 4], "builds after rebuild, at {sites:?}");
+}
+
+/// npm installs one version at two places when a shallower slot holds another,
+/// and each copy resolves a dependency from where it sits; npm's lockfile
+/// records a dependency's range, not which copy it resolves to. Here the
+/// production copy of `x@1.0.0` resolves `y` to the top `y@1.0.0`, which only
+/// a dev dependency declares, and the dev copy to its neighbour `y@1.1.0`.
+/// `npm ci --omit=dev` keeps the top `y`, and so does `--prod`.
+#[test]
+fn a_hoisted_prod_install_keeps_what_a_production_copy_resolves_to() {
+    const X: &str = "try { module.exports = require('y/package.json').version; } \
+        catch { module.exports = 'missing'; }";
+    let leaf = |spec: &'static str| Package {
+        spec,
+        ..Default::default()
+    };
+    let needs = |spec: &'static str, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('x');",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "x@1.0.0",
+            manifest: r#"{ "dependencies": { "y": "^1.0.0" } }"#,
+            source: X,
+            ..Default::default()
+        },
+        leaf("x@2.0.0"),
+        leaf("y@1.0.0"),
+        leaf("y@1.1.0"),
+        needs("p@1.0.0", &["x@1.0.0"]),
+        needs("c@1.0.0", &["y@1.0.0"]),
+        needs("d@1.0.0", &["x@1.0.0", "y@1.1.0"]),
+    ]);
+    let entry = |spec: &str, dependencies: Value, dev: bool| {
+        let (name, version) = split(spec);
+        let mut entry = json!({
+            "version": version,
+            "resolved": format!("{}{name}/-/{name}-{version}.tgz", registry.url),
+            "integrity": registry.integrity[spec],
+            "dependencies": dependencies,
+        });
+        if dev {
+            entry["dev"] = true.into();
+        }
+        entry
+    };
+    let x = || json!({ "y": "^1.0.0" });
+    // As npm 11 writes it.
+    let npm_lock = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "p": "1.0.0", "x": "2.0.0" },
+                "devDependencies": { "c": "1.0.0", "d": "1.0.0" },
+            },
+            "node_modules/c": entry("c@1.0.0", json!({ "y": "1.0.0" }), true),
+            "node_modules/d": entry("d@1.0.0", json!({ "x": "1.0.0", "y": "1.1.0" }), true),
+            "node_modules/d/node_modules/x": entry("x@1.0.0", x(), true),
+            "node_modules/d/node_modules/y": entry("y@1.1.0", json!({}), true),
+            "node_modules/p": entry("p@1.0.0", json!({ "x": "1.0.0" }), false),
+            "node_modules/p/node_modules/x": entry("x@1.0.0", x(), false),
+            "node_modules/x": entry("x@2.0.0", json!({}), false),
+            "node_modules/y": entry("y@1.0.0", json!({}), false),
+        },
+    });
+    let install = |args: &[&str]| {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+        project.write("package.json", &npm_lock["packages"][""].to_string());
+        project.write("package-lock.json", &npm_lock.to_string());
+        project.nub(&[&["install", "--frozen-lockfile"][..], args].concat());
+        project
+    };
+
+    let prod = install(&["--prod"]);
+    assert_eq!(prod.load("p"), "1.0.0", "--prod: p's x resolves y");
+    assert!(!prod.dir.join("node_modules/d").exists(), "--prod: no d");
+    let all = install(&[]);
+    assert_eq!(all.load("p"), "1.0.0", "p's x resolves y");
+    assert_eq!(all.load("d"), "1.1.0", "d's x resolves y");
+}
+
+/// The hoisted linker lays out npm's tree, which can hold a package that the graph
+/// lacks. Here `s@3.0.0` is locked beside `r`, for `r`'s peer and for an optional
+/// dependency. Without that dependency the graph has the project's own `s@1.0.0`
+/// alone. The tree keeps `s@3.0.0`, as npm does.
+#[test]
+fn a_fresh_hoisted_install_keeps_what_only_npm_s_tree_reaches() {
+    let leaf = |spec: &'static str| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "p@1.0.0",
+            dependencies: &["q@3.0.0"],
+            source: "module.exports = require('q');",
+            ..Default::default()
+        },
+        Package {
+            spec: "q@1.0.0",
+            dependencies: &["s@3.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "q@3.0.0",
+            dependencies: &["r@2.0.0"],
+            source: "module.exports = require('r');",
+            ..Default::default()
+        },
+        leaf("r@1.0.0"),
+        Package {
+            spec: "r@2.0.0",
+            optional: &["q@1.0.0"],
+            peers: &["s@^3.0.0"],
+            source: "module.exports = require('s/package.json').version;",
+            ..Default::default()
+        },
+        leaf("s@1.0.0"),
+        leaf("s@3.0.0"),
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "root", "version": "1.0.0", "packageManager": "npm@11.6.2", "workspaces": ["packages/app"] }"#,
+    );
+    project.write(
+        "packages/app/package.json",
+        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "p": "1.0.0" }, "optionalDependencies": { "r": "1.0.0" }, "devDependencies": { "s": "1.0.0" } }"#,
+    );
+    project.nub(&[
+        "install",
+        "--no-optional",
+        "--node-linker=hoisted",
+        "--no-frozen-lockfile",
+    ]);
+    assert_eq!(project.load("p"), "3.0.0", "the `s` that `r` resolves");
+    let tree = project.tree();
+    assert!(!tree.contains_key("/q/q"), "an optional package: {tree:?}");
+}
+
+/// npm installs `s@7.0.0` under `a` and under `b`, and each copy resolves its
+/// `r` from where it sits: `a`'s copy to `a`'s own `r@6.3.0`, `b`'s to the
+/// `r@6.2.2` npm nests beside it. The graph keeps the edges of the copy it
+/// reads first, so no edge reaches `r@6.2.2`; the install still keeps it, or
+/// `b`'s copy falls through to the root's `r@5.0.1`.
+#[test]
+fn a_hoisted_install_keeps_a_version_only_a_later_copy_resolves_to() {
+    const S: &str = "module.exports = require('r/package.json').version;";
+    let leaf = |spec: &'static str| Package {
+        spec,
+        ..Default::default()
+    };
+    let needs = |spec: &'static str, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('s');",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        leaf("r@5.0.1"),
+        leaf("r@6.2.2"),
+        leaf("r@6.3.0"),
+        Package {
+            spec: "s@6.0.0",
+            dependencies: &["r@5.0.1"],
+            source: S,
+            ..Default::default()
+        },
+        Package {
+            spec: "s@7.0.0",
+            manifest: r#"{ "dependencies": { "r": "^6.2.2" } }"#,
+            source: S,
+            ..Default::default()
+        },
+        needs("a@1.0.0", &["s@7.0.0", "r@6.3.0"]),
+        needs("b@1.0.0", &["s@7.0.0"]),
+    ]);
+    let entry = |spec: &str, dependencies: Value| {
+        let (name, version) = split(spec);
+        json!({
+            "version": version,
+            "resolved": format!("{}{name}/-/{name}-{version}.tgz", registry.url),
+            "integrity": registry.integrity[spec],
+            "dependencies": dependencies,
+        })
+    };
+    let s7 = || json!({ "r": "^6.2.2" });
+    // As npm 11 writes it.
+    let npm_lock = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "a": "1.0.0", "b": "1.0.0", "s": "6.0.0" },
+            },
+            "node_modules/a": entry("a@1.0.0", json!({ "r": "6.3.0", "s": "7.0.0" })),
+            "node_modules/a/node_modules/r": entry("r@6.3.0", json!({})),
+            "node_modules/a/node_modules/s": entry("s@7.0.0", s7()),
+            "node_modules/b": entry("b@1.0.0", json!({ "s": "7.0.0" })),
+            "node_modules/b/node_modules/r": entry("r@6.2.2", json!({})),
+            "node_modules/b/node_modules/s": entry("s@7.0.0", s7()),
+            "node_modules/r": entry("r@5.0.1", json!({})),
+            "node_modules/s": entry("s@6.0.0", json!({ "r": "5.0.1" })),
+        },
+    });
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+    project.write("package.json", &npm_lock["packages"][""].to_string());
+    project.write("package-lock.json", &npm_lock.to_string());
+    project.nub(&["install", "--frozen-lockfile"]);
+
+    assert_eq!(project.load("b"), "6.2.2", "b's copy of s resolves r");
+    assert_eq!(project.load("a"), "6.3.0", "a's copy of s resolves r");
+    assert_eq!(project.load("s"), "5.0.1", "the root's s resolves r");
 }
 
 /// Under per-project lockfiles a member's lockfile names only itself, and
@@ -2685,6 +3487,1440 @@ fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
         let shown = String::from_utf8_lossy(&shown);
         let asked = [&npmrcs.url, &globals.url][usize::from(loaded[0] == "2.0.0")];
         assert_eq!(shown.trim(), asked, "{pnpm}, {yaml}{workspace}");
+    }
+}
+
+/// A fresh `package-lock.json` copies what npm copies from a registry
+/// package's manifest, each as declared: a list of licenses, `workspaces`,
+/// `acceptDependencies`, a peer's `{"optional": false}`, a legacy
+/// `engines` array, and `peerDependencies` without a peer named only in
+/// `peerDependenciesMeta`.
+#[test]
+fn a_fresh_package_lock_copies_what_npm_copies_from_a_registry_manifest() {
+    const DECLARED: &str = r#"{
+        "license": [{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"],
+        "workspaces": ["packages/*"],
+        "acceptDependencies": {"peerpkg": "^2.0.0"},
+        "peerDependenciesMeta": {
+            "peerpkg": {"optional": false},
+            "supports-color": {"optional": true}
+        },
+        "engines": ["node >= 0.8.0"],
+        "funding": [{"url": "https://example.com/a"}, "https://example.com/b"],
+        "deprecated": "use another"
+    }"#;
+    let registry = Registry::start(&[
+        Package {
+            spec: "full@1.0.0",
+            peers: &["peerpkg@1.0.0"],
+            source: "module.exports = 'full';",
+            manifest: DECLARED,
+            ..Default::default()
+        },
+        Package {
+            spec: "peerpkg@1.0.0",
+            source: "module.exports = 'peerpkg';",
+            ..Default::default()
+        },
+    ]);
+    let declared: Map<String, Value> = serde_json::from_str(DECLARED).unwrap();
+    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "full": "1.0.0" },
+                "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        project.nub(args);
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let entry =
+            serde_json::from_str::<Value>(&locked).unwrap()["packages"]["node_modules/full"]
+                .clone();
+        for (key, value) in &declared {
+            assert_eq!(&entry[key], value, "nub {args:?} wrote `{key}`:\n{locked}");
+        }
+        assert_eq!(
+            entry["peerDependencies"],
+            json!({ "peerpkg": "1.0.0" }),
+            "nub {args:?} wrote:\n{locked}"
+        );
+    }
+}
+
+/// npm copies the same fields from a package's manifest into its entry
+/// whatever the package's source: the registry, a URL, a `file:` tarball or a
+/// git repository. An alias adds the package's own `name`, and a bare-path
+/// `bin` keeps that name rather than the alias.
+#[test]
+fn a_fresh_package_lock_copies_the_same_manifest_fields_from_every_source() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "full@1.0.0",
+            peers: &["peerpkg@1.0.0"],
+            meta_peers: &["supports-color"],
+            builds: true,
+            source: "module.exports = 'full';",
+            files: &[("cli.js", "#!/usr/bin/env node\n")],
+            manifest: r#"{
+                "license": "MIT",
+                "engines": {"node": ">=18"},
+                "funding": "https://example.com/fund",
+                "bin": "./cli.js",
+                "os": ["darwin", "linux", "win32"],
+                "cpu": ["arm64", "x64"],
+                "workspaces": ["packages/*"],
+                "acceptDependencies": {"peerpkg": "^2.0.0"},
+                "deprecated": "use another"
+            }"#,
+            ..Default::default()
+        },
+        Package {
+            spec: "peerpkg@1.0.0",
+            source: "module.exports = 'peerpkg';",
+            ..Default::default()
+        },
+    ]);
+    let package = registry.root.join("src").join("full@1.0.0");
+    let git = git_repo_of(&registry, "full@1.0.0");
+    let url = format!("{}full/-/full-1.0.0.tgz", registry.url);
+    let entry = |name: &str, spec: &str| {
+        let project = registry.project();
+        std::fs::copy(package.join("package.tgz"), project.dir.join("full.tgz")).unwrap();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { name: spec },
+                "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let mut entry = serde_json::from_str::<Value>(&locked).unwrap()["packages"]
+            [format!("node_modules/{name}")]
+        .take();
+        let entry = entry.as_object_mut().unwrap();
+        for key in ["resolved", "integrity"] {
+            entry.remove(key);
+        }
+        (entry.clone(), locked)
+    };
+
+    let (registry_entry, locked) = entry("full", "1.0.0");
+    for key in [
+        "license",
+        "engines",
+        "funding",
+        "bin",
+        "os",
+        "cpu",
+        "workspaces",
+        "acceptDependencies",
+        "deprecated",
+        "hasInstallScript",
+        "peerDependencies",
+        "peerDependenciesMeta",
+    ] {
+        assert!(
+            registry_entry.contains_key(key),
+            "the registry entry has no `{key}`:\n{locked}"
+        );
+    }
+    for (source, name, spec) in [
+        ("a URL", "full", url.as_str()),
+        ("a file: tarball", "full", "file:full.tgz"),
+        ("a git repository", "full", git.as_str()),
+        ("an aliased URL", "my-full", url.as_str()),
+        ("an aliased file: tarball", "my-full", "file:full.tgz"),
+        ("an aliased git repository", "my-full", git.as_str()),
+    ] {
+        let (mut got, locked) = entry(name, spec);
+        if name != "full" {
+            assert_eq!(
+                got.remove("name"),
+                Some(json!("full")),
+                "{source} under another name:\n{locked}"
+            );
+        }
+        assert_eq!(
+            got, registry_entry,
+            "{source} has the fields of the same package from the registry:\n{locked}"
+        );
+    }
+}
+
+/// A `git+file:` URL of a repository holding the fixture registry's `spec`.
+fn git_repo_of(registry: &Registry, spec: &str) -> String {
+    let repo = registry
+        .root
+        .join(format!("{}-repo", spec.replace('@', "-")));
+    std::fs::create_dir_all(&repo).unwrap();
+    for file in std::fs::read_dir(registry.root.join("src").join(spec).join("package")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), repo.join(file.file_name())).unwrap();
+    }
+    for args in [
+        &["init", "-q", "--template="][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    ] {
+        let status = scratch::command("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", registry.root.join("gitconfig"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    format!(
+        "git+file:///{}",
+        repo.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    )
+}
+
+/// pnpm keys an aliased local package by the package's own name and spells the
+/// dependency `<name>@<source>`, as it does an `npm:` alias. Keyed by the alias,
+/// pnpm refuses the install (the store holds `full`, not `my-full`). Whichever
+/// spelling is read, the alias is linked.
+#[test]
+fn an_aliased_local_package_keeps_its_own_name_in_pnpm_lock() {
+    let registry = Registry::start(&[Package {
+        spec: "full@1.0.0",
+        source: "module.exports = 'full';",
+        ..Default::default()
+    }]);
+    let package = registry.root.join("src").join("full@1.0.0");
+    let git = git_repo_of(&registry, "full@1.0.0");
+    let url = format!("{}full/-/full-1.0.0.tgz", registry.url);
+    for (source, spec) in [
+        ("a URL", url.as_str()),
+        ("a file: tarball", "file:full.tgz"),
+        ("a git repository", git.as_str()),
+        ("a directory", "file:./full"),
+    ] {
+        let project = registry.project();
+        std::fs::copy(package.join("package.tgz"), project.dir.join("full.tgz")).unwrap();
+        std::fs::create_dir_all(project.dir.join("full")).unwrap();
+        for file in std::fs::read_dir(package.join("package")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), project.dir.join("full").join(file.file_name())).unwrap();
+        }
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "my-full": spec },
+                "packageManager": "pnpm@10.34.10",
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let locked = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert!(
+            locked.contains("        version: full@"),
+            "{source}: the importer spells the alias with the package's name:\n{locked}"
+        );
+        assert!(
+            !locked.contains("my-full@"),
+            "{source}: an entry is keyed by the alias:\n{locked}"
+        );
+        project.nub(&["install", "--frozen-lockfile"]);
+        let installed =
+            std::fs::read_to_string(project.dir.join("node_modules/my-full/package.json"))
+                .unwrap_or_else(|e| panic!("{source}: my-full is not installed ({e}):\n{locked}"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&installed).unwrap()["name"],
+            "full",
+            "{source}"
+        );
+    }
+}
+
+/// The compatibility database repairs a package for the isolated layout, which
+/// npm and bun never see: `debug@2.6.9` gets an optional `supports-color` peer,
+/// `redux-thunk@2.3.0` a `redux` peer and `backbone` a link to `jquery`. Their lockfiles record each package as its manifest declares it,
+/// `supports-color`, which only a devDependency reaches for npm, stays `dev`,
+/// and an install from the lockfile makes the repairs again, as does a resolve
+/// that reuses its entries, so each package finds its import in the shared store.
+#[test]
+fn a_fresh_lockfile_leaves_out_the_compatibility_repairs() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package(
+            "debug@2.6.9",
+            "try { module.exports = require('supports-color'); } catch { module.exports = 'none'; }",
+        ),
+        package("supports-color@1.0.0", "module.exports = 'supports-color';"),
+        package(
+            "backbone@1.6.0",
+            "try { module.exports = require('jquery'); } catch { module.exports = 'none'; }",
+        ),
+        package("jquery@3.7.1", "module.exports = 'jquery';"),
+        package(
+            "redux-thunk@2.3.0",
+            "try { module.exports = require('redux'); } catch { module.exports = 'none'; }",
+        ),
+        package("redux@4.2.1", "module.exports = 'redux';"),
+        package("extra@1.0.0", "module.exports = 'extra';"),
+    ]);
+    for (manager, lockfile) in [
+        ("npm@11.6.2", "package-lock.json"),
+        ("bun@1.2.0", "bun.lock"),
+    ] {
+        for args in [&["install"][..], &["install", "--lockfile-only"]] {
+            let project = registry.project();
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": {
+                    "debug": "2.6.9", "backbone": "1.6.0", "jquery": "3.7.1",
+                    "redux-thunk": "2.3.0", "redux": "4.2.1",
+                },
+                "devDependencies": { "supports-color": "1.0.0" },
+                "packageManager": manager,
+            });
+            project.write("package.json", &manifest.to_string());
+            project.nub(args);
+            let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            if lockfile == "bun.lock" {
+                for name in ["debug", "backbone", "redux-thunk"] {
+                    let entry = locked
+                        .lines()
+                        .find(|line| line.contains(&format!("\"{name}@")))
+                        .unwrap();
+                    assert!(
+                        entry.contains(", {}, "),
+                        "nub {args:?} gave {name} more than its manifest:\n{locked}"
+                    );
+                }
+            } else {
+                let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+                for name in ["debug", "backbone", "redux-thunk"] {
+                    let entry = packages[format!("node_modules/{name}")]
+                        .as_object()
+                        .unwrap();
+                    for section in [
+                        "dependencies",
+                        "optionalDependencies",
+                        "peerDependencies",
+                        "peerDependenciesMeta",
+                    ] {
+                        assert!(
+                            !entry.contains_key(section),
+                            "nub {args:?} gave {name} `{section}`:\n{locked}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    packages["node_modules/supports-color"]["dev"], true,
+                    "nub {args:?} wrote:\n{locked}"
+                );
+            }
+            if args.contains(&"--lockfile-only") {
+                project.nub_shared_store(&["install", "--frozen-lockfile"]);
+                let imports = [
+                    ("debug", "supports-color"),
+                    ("backbone", "jquery"),
+                    ("redux-thunk", "redux"),
+                ];
+                for (name, import) in imports {
+                    assert_eq!(project.load(name), import, "{name}, {lockfile}:\n{locked}");
+                }
+                manifest["dependencies"]["extra"] = json!("1.0.0");
+                project.write("package.json", &manifest.to_string());
+                project.nub_shared_store(&["install"]);
+                for (name, import) in imports {
+                    assert_eq!(
+                        project.load(name),
+                        import,
+                        "{name} after a resolve reusing {lockfile}:\n{locked}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// npm's and bun's lockfiles list the peers a package's manifest declares, so
+/// adding an unrelated dependency leaves them as they are: an optional peer
+/// nothing provides, one named only in `peerDependenciesMeta`, and either where
+/// the compatibility database names the same peer (`debug`'s `supports-color`).
+#[test]
+fn adding_a_dependency_keeps_the_peers_a_lockfile_lists() {
+    let package = |spec, manifest| Package {
+        spec,
+        manifest,
+        source: "module.exports = 1;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package(
+            "ws@8.18.0",
+            r#"{
+                "peerDependencies": {"bufferutil": "^4.0.1"},
+                "peerDependenciesMeta": {"bufferutil": {"optional": true}, "utf-8-validate": {"optional": true}}
+            }"#,
+        ),
+        package(
+            "debug@4.3.4",
+            r#"{"peerDependenciesMeta": {"supports-color": {"optional": true}}}"#,
+        ),
+        package(
+            "debug@2.6.8",
+            r#"{
+                "peerDependencies": {"supports-color": "*"},
+                "peerDependenciesMeta": {"supports-color": {"optional": true}}
+            }"#,
+        ),
+        package("extra@1.0.0", "{}"),
+    ]);
+    for (manager, lockfile) in [
+        ("npm@11.6.2", "package-lock.json"),
+        ("bun@1.5.0", "bun.lock"),
+    ] {
+        for debug in ["4.3.4", "2.6.8"] {
+            let project = registry.project();
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "debug": debug, "ws": "8.18.0" },
+                "packageManager": manager,
+            });
+            project.write("package.json", &manifest.to_string());
+            project.nub(&["install", "--lockfile-only"]);
+            let before = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            for peer in ["bufferutil", "utf-8-validate", "supports-color"] {
+                assert!(
+                    before.contains(&format!("\"{peer}\"")),
+                    "{lockfile} does not list {peer}:\n{before}"
+                );
+            }
+
+            // bun writes a lockfile at version 2, and leaves it at the one it has.
+            let before = before.replace("\"lockfileVersion\": 1", "\"lockfileVersion\": 2");
+            project.write(lockfile, &before);
+            manifest["dependencies"]["extra"] = json!("1.0.0");
+            project.write("package.json", &manifest.to_string());
+            project.nub(&["install", "--lockfile-only"]);
+            let after = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            assert!(after.contains("extra-1.0.0") || after.contains("extra@1.0.0"));
+            // Every line but the closing punctuation a neighbor moves.
+            let lines = |text: &str| -> Vec<String> {
+                text.lines()
+                    .map(|line| line.trim_end_matches(',').to_string())
+                    .collect()
+            };
+            let kept = lines(&after);
+            let lost: Vec<String> = lines(&before)
+                .into_iter()
+                .filter(|line| !kept.contains(line))
+                .collect();
+            assert!(
+                lost.is_empty(),
+                "adding a dependency changed {lost:#?} for debug {debug} in {lockfile}:\n{after}"
+            );
+            for name in ["debug", "ws"] {
+                assert_eq!(
+                    package_lines(&before, name),
+                    package_lines(&after, name),
+                    "{name} {debug} in {lockfile}"
+                );
+            }
+        }
+    }
+}
+
+/// What an npm or bun lockfile records for the package `name` at the root.
+fn package_lines(lock: &str, name: &str) -> String {
+    match serde_json::from_str::<Value>(lock) {
+        Ok(lock) => lock["packages"][format!("node_modules/{name}")].to_string(),
+        Err(_) => lock
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("\"{name}\": [")))
+            .unwrap_or_else(|| panic!("no {name}:\n{lock}"))
+            .trim_end_matches(',')
+            .to_string(),
+    }
+}
+
+/// A compatibility repair can name a required peer that nothing the manifests
+/// declare installs: `reactcss@1.2.3` gets `react`, `@parcel/transformer-js`
+/// below `wrapper` gets `@parcel/core`, and `react-draggable@4.4.3` gets
+/// `react` and `react-dom`, which brings its own dependency and peer. A
+/// resolve auto-installs each, as it does for a member's consumer. The lockfile
+/// of npm and bun has the target as an auto-installed peer, so an install from
+/// the lockfile and a resolve that reuses it link the same tree, and one that
+/// lacks the target gains it. The package with the repair lists the peer there,
+/// or npm would take the entry out, and Bun 1.3 refuse the lockfile. If the
+/// project has the peer itself, the package is recorded as its manifest
+/// declares it.
+#[test]
+fn a_lockfile_records_a_peer_only_a_repair_requires() {
+    let package = |spec, dependencies, peers, source| Package {
+        spec,
+        dependencies,
+        peers,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package(
+            "reactcss@1.2.3",
+            &[],
+            &[],
+            "module.exports = 'reactcss+' + require('react');",
+        ),
+        package("react@16.14.0", &[], &[], "module.exports = 'react';"),
+        package(
+            "react-draggable@4.4.3",
+            &[],
+            &[],
+            "module.exports = 'draggable+' + require('react-dom');",
+        ),
+        package(
+            "react-dom@16.14.0",
+            &["scheduler@0.19.1"],
+            &["react@^16.14.0"],
+            "module.exports = require('react') + '+' + require('scheduler');",
+        ),
+        package(
+            "scheduler@0.19.1",
+            &[],
+            &[],
+            "module.exports = 'scheduler';",
+        ),
+        package(
+            "wrapper@1.0.0",
+            &["@parcel/transformer-js@2.4.0"],
+            &[],
+            "module.exports = require('@parcel/transformer-js');",
+        ),
+        package(
+            "@parcel/transformer-js@2.4.0",
+            &[],
+            &[],
+            "module.exports = 'transformer+' + require('@parcel/core');",
+        ),
+        package(
+            "@parcel/core@2.4.0",
+            &["nullthrows@1.1.1"],
+            &[],
+            "module.exports = 'core+' + require('nullthrows');",
+        ),
+        package(
+            "nullthrows@1.1.1",
+            &[],
+            &[],
+            "module.exports = 'nullthrows';",
+        ),
+        package("extra@1.0.0", &[], &[], "module.exports = 'extra';"),
+    ]);
+    // (consumer, the member depending on it, what it loads, the package with the repair,
+    // that one's peers, what those bring)
+    type Shape = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let shapes: [Shape; 4] = [
+        (
+            "reactcss",
+            "",
+            "reactcss+react",
+            "reactcss",
+            &["react"],
+            &[],
+        ),
+        (
+            "wrapper",
+            "",
+            "transformer+core+nullthrows",
+            "@parcel/transformer-js",
+            &["@parcel/core"],
+            &["nullthrows"],
+        ),
+        (
+            "react-draggable",
+            "",
+            "draggable+react+scheduler",
+            "react-draggable",
+            &["react", "react-dom"],
+            &["scheduler"],
+        ),
+        (
+            "reactcss",
+            "packages/member",
+            "reactcss+react",
+            "reactcss",
+            &["react"],
+            &[],
+        ),
+    ];
+    for (manager, lockfile) in [
+        ("bun@1.2.0", "bun.lock"),
+        ("npm@11.6.2", "package-lock.json"),
+    ] {
+        for (consumer, member, loads, repaired, peers, brought) in shapes {
+            let targets = [peers, brought].concat();
+            let project = registry.project();
+            let shape = format!(
+                "{consumer} in {} with {lockfile}",
+                if member.is_empty() {
+                    "the root"
+                } else {
+                    member
+                }
+            );
+            let importer = if member.is_empty() {
+                project.dir.clone()
+            } else {
+                std::fs::create_dir_all(project.dir.join(member)).unwrap();
+                project.write(
+                    "package.json",
+                    &json!({
+                        "name": "root", "version": "1.0.0", "private": true,
+                        "workspaces": ["packages/*"], "packageManager": manager,
+                    })
+                    .to_string(),
+                );
+                project.dir.join(member)
+            };
+            let version = split(registry_spec(consumer)).1;
+            let mut manifest = json!({
+                "name": if member.is_empty() { "app" } else { "member" }, "version": "1.0.0",
+                "dependencies": { consumer: version },
+            });
+            if member.is_empty() {
+                manifest["packageManager"] = json!(manager);
+            }
+            std::fs::write(importer.join("package.json"), manifest.to_string()).unwrap();
+            let at = Project {
+                dir: importer.clone(),
+                home: project.home.clone(),
+            };
+
+            project.nub(&["install", "--lockfile-only"]);
+            let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            assert_records_repair_targets(lockfile, &locked, &targets, &shape);
+            assert_eq!(listed_peers(&locked, repaired), peers, "{shape}:\n{locked}");
+            project.nub_shared_store(&["install", "--frozen-lockfile"]);
+            assert_eq!(at.load(consumer), loads, "{shape}, frozen:\n{locked}");
+
+            // A lockfile without the targets, as an earlier version wrote it.
+            if lockfile == "package-lock.json" {
+                let mut lock: Value = serde_json::from_str(&locked).unwrap();
+                let packages = lock["packages"].as_object_mut().unwrap();
+                packages.retain(|key, _| {
+                    !targets
+                        .iter()
+                        .any(|target| key.ends_with(&format!("node_modules/{target}")))
+                });
+                let repaired = &mut packages[&format!("node_modules/{repaired}")];
+                repaired.as_object_mut().unwrap().remove("peerDependencies");
+                project.write(lockfile, &serde_json::to_string_pretty(&lock).unwrap());
+            }
+            manifest["dependencies"]["extra"] = json!("1.0.0");
+            std::fs::write(importer.join("package.json"), manifest.to_string()).unwrap();
+            project.nub_shared_store(&["install"]);
+            let relocked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            assert_eq!(at.load(consumer), loads, "{shape}, reusing:\n{relocked}");
+            assert_records_repair_targets(lockfile, &relocked, &targets, &shape);
+            let listed = listed_peers(&relocked, repaired);
+            assert_eq!(listed, peers, "{shape}, reusing:\n{relocked}");
+
+            for peer in peers {
+                manifest["dependencies"][peer] = json!("*");
+            }
+            std::fs::write(importer.join("package.json"), manifest.to_string()).unwrap();
+            std::fs::remove_file(project.dir.join(lockfile)).unwrap();
+            project.nub(&["install", "--lockfile-only"]);
+            let with_peers = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            let listed = listed_peers(&with_peers, repaired);
+            assert!(listed.is_empty(), "{shape}, with its peers:\n{with_peers}");
+        }
+    }
+}
+
+/// The peers that an npm or bun lockfile lists for the package `name` at the root.
+fn listed_peers(lock: &str, name: &str) -> Vec<String> {
+    let entry = package_lines(lock, name);
+    let entry = entry
+        .split_once(": [")
+        .map_or(entry.clone(), |(_, row)| format!("[{row}"));
+    let entry: Value = serde_json::from_str(&entry).unwrap();
+    let fields = entry.as_array().map_or(&entry, |row| &row[2]);
+    let peers = fields["peerDependencies"].as_object();
+    let peers = peers.into_iter().flat_map(|peers| peers.keys());
+    peers.cloned().collect()
+}
+
+/// The spec a test registry package is published under, by name.
+fn registry_spec(name: &str) -> &'static str {
+    match name {
+        "reactcss" => "reactcss@1.2.3",
+        "wrapper" => "wrapper@1.0.0",
+        "react-draggable" => "react-draggable@4.4.3",
+        _ => unreachable!("{name}"),
+    }
+}
+
+/// Each of `targets` (a repair's peer, or a package one brings) has its entry; npm's flags
+/// the peers `peer: true`, as it flags a peer it auto-installs.
+fn assert_records_repair_targets(lockfile: &str, locked: &str, targets: &[&str], shape: &str) {
+    if lockfile == "bun.lock" {
+        let entry = |name: &str| {
+            locked
+                .lines()
+                .find(|line| line.trim_start().starts_with(&format!("\"{name}\": [")))
+                .unwrap_or_else(|| panic!("{shape}: bun.lock has no {name}:\n{locked}"))
+        };
+        for target in targets {
+            entry(target);
+        }
+        return;
+    }
+    let packages = &serde_json::from_str::<Value>(locked).unwrap()["packages"];
+    let found = |name: &str| {
+        packages
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| key.ends_with(&format!("node_modules/{name}")))
+            .map(|(_, entry)| entry)
+            .unwrap_or_else(|| panic!("{shape}: package-lock.json has no {name}:\n{locked}"))
+    };
+    for target in targets {
+        let entry = found(target);
+        assert!(
+            entry.get("extraneous").is_none(),
+            "{shape}: {target} is recorded extraneous:\n{locked}"
+        );
+        assert_eq!(
+            entry["peer"], true,
+            "{shape}: {target} is installed for a peer:\n{locked}"
+        );
+    }
+}
+
+/// bun's lockfile copies a package's `bin` as declared: a bare path stays a
+/// string, named commands keep their order and paths, and `directories.bin`
+/// becomes `binDir`. npm's sorts the commands and drops a leading `./`, and
+/// pnpm's records only `hasBin`. The shims an install links are the same from
+/// every lockfile.
+#[test]
+fn a_lockfile_records_bin_as_its_package_manager_does() {
+    let package = |spec, manifest| Package {
+        spec,
+        manifest,
+        source: "module.exports = 1;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("strbin@1.0.0", r#"{"bin": "./index.js"}"#),
+        package(
+            "ordered@1.0.0",
+            r#"{"bin": {"zz": "index.js", "aa": "./index.js"}}"#,
+        ),
+        Package {
+            files: &[("tools/one", "#!/usr/bin/env node\n")],
+            ..package("dirbin@1.0.0", r#"{"directories": {"bin": "./tools"}}"#)
+        },
+    ]);
+    for manager in ["bun@1.2.0", "npm@11.6.2", "pnpm@10.0.0"] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "strbin": "1.0.0", "ordered": "1.0.0", "dirbin": "1.0.0" },
+                "packageManager": manager,
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = match manager.split('@').next().unwrap() {
+            "bun" => "bun.lock",
+            "npm" => "package-lock.json",
+            _ => "pnpm-lock.yaml",
+        };
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        let line = |name: &str| {
+            locked
+                .lines()
+                .find(|line| line.trim_start().starts_with(&format!("\"{name}\": [")))
+                .unwrap_or_else(|| panic!("no {name} in {lockfile}:\n{locked}"))
+                .to_string()
+        };
+        match lockfile {
+            "bun.lock" => {
+                assert!(
+                    line("strbin").contains(r#""bin": "./index.js" }"#),
+                    "a bare path stays a string:\n{locked}"
+                );
+                assert!(
+                    line("ordered").contains(r#""bin": { "zz": "index.js", "aa": "./index.js" }"#),
+                    "named commands keep their order and paths:\n{locked}"
+                );
+                assert!(
+                    line("dirbin").contains(r#"{ "binDir": "./tools" }"#),
+                    "directories.bin is recorded as binDir:\n{locked}"
+                );
+            }
+            "package-lock.json" => {
+                let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+                for (name, bin) in [
+                    ("strbin", r#"{"strbin":"index.js"}"#),
+                    ("ordered", r#"{"aa":"index.js","zz":"index.js"}"#),
+                ] {
+                    let written = packages[format!("node_modules/{name}")]["bin"].to_string();
+                    assert_eq!(
+                        written, bin,
+                        "npm sorts {name}'s bin and strips `./`:\n{locked}"
+                    );
+                }
+            }
+            _ => {
+                assert!(
+                    locked.matches("hasBin: true").count() >= 2,
+                    "pnpm marks each package with a bin:\n{locked}"
+                );
+                assert!(
+                    !locked.contains("index.js"),
+                    "pnpm records no bin paths:\n{locked}"
+                );
+            }
+        }
+        project.nub_shared_store(&["install", "--frozen-lockfile"]);
+        for shim in ["strbin", "zz", "aa", "one"] {
+            assert!(
+                project.dir.join("node_modules/.bin").join(shim).exists(),
+                "no {shim} shim from {lockfile}"
+            );
+        }
+    }
+}
+
+/// `bundleDependencies: true` bundles every dependency. npm's lockfile names
+/// them in the order the manifest declares them and lists their ranges, as it
+/// does for a registry package, and pnpm's keeps `true`. An install from the
+/// lockfile takes the bundled copies.
+#[test]
+fn a_lockfile_records_a_bundle_of_every_dependency_as_declared() {
+    let registry = Registry::start(&[Package {
+        spec: "every@1.0.0",
+        dependencies: &["zeta@1.0.0", "alpha@1.0.0"],
+        bundled: &["zeta@1.0.0", "alpha@1.0.0"],
+        manifest: r#"{"bundleDependencies": true}"#,
+        source: "module.exports = require('zeta') + '+' + require('alpha');",
+        ..Default::default()
+    }]);
+    let tarball = std::fs::read(registry.root.join("src/every@1.0.0/package.tgz")).unwrap();
+    for (manager, lockfile) in [
+        ("npm@11.6.2", "package-lock.json"),
+        ("pnpm@10.0.0", "pnpm-lock.yaml"),
+    ] {
+        let project = registry.project();
+        std::fs::write(project.dir.join("every-1.0.0.tgz"), &tarball).unwrap();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "every": "file:every-1.0.0.tgz" },
+                "packageManager": manager,
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        if lockfile == "package-lock.json" {
+            let entry =
+                &serde_json::from_str::<Value>(&locked).unwrap()["packages"]["node_modules/every"];
+            assert_eq!(
+                entry["bundleDependencies"],
+                json!(["zeta", "alpha"]),
+                "{locked}"
+            );
+            assert_eq!(
+                entry["dependencies"],
+                json!({ "alpha": "1.0.0", "zeta": "1.0.0" }),
+                "{locked}"
+            );
+        } else {
+            assert!(locked.contains("bundledDependencies: true"), "{locked}");
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("every"), "zeta+alpha", "{lockfile}");
+    }
+}
+
+/// npm lists what a dependency's tarball bundles as entries of their own, at
+/// the paths the tarball ships them below the bundler, which only the tarball
+/// can tell. A fresh install and a `--lockfile-only` resolve, which fetches
+/// nothing else, both write them, and the bundle is what gets installed.
+#[test]
+fn a_fresh_package_lock_lists_what_a_dependency_bundles() {
+    let registry = Registry::start(&[Package {
+        spec: "bundler@1.0.0",
+        dependencies: &["inner@1.0.0"],
+        bundled: &["inner@1.0.0", "inner/node_modules/deep@2.0.0"],
+        source: "module.exports = require('inner');",
+        ..Default::default()
+    }]);
+    let expected = json!({
+        "node_modules/bundler/node_modules/inner": {
+            "version": "1.0.0",
+            "inBundle": true,
+            "dependencies": { "deep": "2.0.0" },
+        },
+        "node_modules/bundler/node_modules/inner/node_modules/deep": {
+            "version": "2.0.0",
+            "inBundle": true,
+        },
+    });
+    let runs = NPM_LOCKFILES.map(|lockfile| [(lockfile, false), (lockfile, true)]);
+    for (lockfile, only) in runs.into_iter().flatten() {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "bundler": "1.0.0" },
+                "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        project.name_npm_lockfile(lockfile);
+        let mut args = vec!["install", "--no-frozen-lockfile"];
+        args.extend(only.then_some("--lockfile-only"));
+        project.nub(&args);
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        let packages = serde_json::from_str::<Value>(&locked).unwrap()["packages"].clone();
+        let bundle: Map<String, Value> = packages
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.starts_with("node_modules/bundler/"))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        assert_eq!(
+            Value::Object(bundle),
+            expected,
+            "nub {args:?} wrote to {lockfile}:\n{locked}"
+        );
+        assert_eq!(
+            packages["node_modules/bundler"]["bundleDependencies"],
+            json!(["inner"]),
+            "{locked}"
+        );
+        if !only {
+            assert_eq!(project.load("bundler"), "deep");
+        }
+    }
+}
+
+/// npm copies a bundler's `bundleDependencies` and the sections that declare
+/// them, and flags `optional` what only its optional ones reach, in a fresh
+/// lock and in one re-resolved from it.
+#[test]
+fn a_fresh_package_lock_records_a_bundle_as_its_bundler_declares_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "bundler@1.0.0",
+            dependencies: &["ally@1.0.0"],
+            optional: &["inner@1.0.0"],
+            bundled: &["inner@1.0.0", "inner/node_modules/deep@2.0.0", "ally@1.0.0"],
+            source: "module.exports = require('inner');",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let manifest = |dependencies: &[&str]| {
+        json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": ranges(dependencies),
+            "packageManager": "npm@11.6.2",
+        })
+        .to_string()
+    };
+    let check = |project: &Project, how: &str| {
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+        let bundler = &packages["node_modules/bundler"];
+        assert_eq!(
+            (
+                &bundler["bundleDependencies"],
+                &bundler["dependencies"],
+                &bundler["optionalDependencies"]
+            ),
+            (
+                &json!(["inner", "ally"]),
+                &json!({ "ally": "1.0.0" }),
+                &json!({ "inner": "1.0.0" })
+            ),
+            "{how} wrote:\n{locked}"
+        );
+        for (path, optional) in [
+            ("inner", Some(true)),
+            ("inner/node_modules/deep", Some(true)),
+            ("ally", None),
+        ] {
+            assert_eq!(
+                packages[format!("node_modules/bundler/node_modules/{path}")]["optional"].as_bool(),
+                optional,
+                "{how} wrote `optional` on {path}:\n{locked}"
+            );
+        }
+    };
+    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+        let project = registry.project();
+        project.write("package.json", &manifest(&["bundler@1.0.0"]));
+        project.nub(args);
+        check(&project, &format!("nub {args:?}"));
+        if args == ["install"] {
+            assert_eq!(project.load("bundler"), "deep");
+            project.write("package.json", &manifest(&["bundler@1.0.0", "extra@1.0.0"]));
+            project.nub(&["install", "--lockfile-only"]);
+            check(&project, "a re-resolve from that lock");
+
+            // npm lists none of it for a package that it hasn't unpacked, such as one for
+            // another platform.
+            let mut lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+            let packages = lock["packages"].as_object_mut().unwrap();
+            packages.retain(|path, _| !path.starts_with("node_modules/bundler/"));
+            project.write("package-lock.json", &lock.to_string());
+            project.write("package.json", &manifest(&["bundler@1.0.0"]));
+            project.nub(&["install", "--lockfile-only"]);
+            check(&project, "a re-resolve from a lock without the bundle");
+        }
+    }
+}
+
+/// No override reaches the copy that a package ships in its tarball. An install after one
+/// was added keeps that copy, and the lockfile it writes installs frozen.
+#[test]
+fn an_override_added_beside_a_bundle_installs_frozen() {
+    const DIRECT: &[&str] = &["host@1.0.0", "other@1.0.0"];
+    let requires = |spec| Package {
+        spec,
+        dependencies: &["leaf@1.0.0"],
+        source: "module.exports = require('leaf');",
+        ..Default::default()
+    };
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = 'from the registry';",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            bundled: &["leaf@1.0.0"],
+            ..requires("host@1.0.0")
+        },
+        requires("other@1.0.0"),
+        leaf("leaf@1.0.0"),
+        leaf("leaf@2.0.0"),
+    ]);
+    let url = |spec: &str| {
+        let (name, version) = split(spec);
+        format!("{}{}", registry.url, archive_path(name, version))
+    };
+    let entry = |spec: &str, meta: Value| json!([spec, url(spec), meta, registry.integrity[spec]]);
+    let edge = json!({ "dependencies": { "leaf": "1.0.0" } });
+    // As Bun writes it. Nub has no entry for a bundle in a new `bun.lock`.
+    let bun = json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": "app", "dependencies": ranges(DIRECT) } },
+        "packages": {
+            "host": entry("host@1.0.0", edge.clone()),
+            "leaf": entry("leaf@1.0.0", json!({})),
+            "other": entry("other@1.0.0", edge),
+            "host/leaf": entry("leaf@1.0.0", json!({ "bundled": true })),
+        },
+    });
+    for (manager, field) in [
+        ("npm@11.6.2", "overrides"),
+        ("bun@1.3.14", "overrides"),
+        ("pnpm@10.0.0", "resolutions"),
+    ] {
+        for value in [url("leaf@2.0.0"), "2.0.0".to_string()] {
+            let project = registry.project();
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": ranges(DIRECT),
+            });
+            project.write("package.json", &manifest.to_string());
+            if manager.starts_with("bun") {
+                project.write("bun.lock", &bun.to_string());
+            }
+            project.nub(&["install"]);
+            manifest[field] = json!({ "leaf": value });
+            project.write("package.json", &manifest.to_string());
+            project.nub_outside_ci(&["install"]);
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(project.load("host"), "leaf", "{manager}, {field}: {value}");
+        }
+    }
+}
+
+/// Bun lists what a package depends on itself beside what its tarball ships, and only the
+/// latter stays as it is when the project changes.
+#[test]
+fn what_a_bundler_depends_on_itself_is_locked_anew_in_a_bun_lockfile() {
+    let exports = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            bundled: &["kit@1.0.0"],
+            ..exports(
+                "host@1.0.0",
+                &["kit@1.0.0", "leaf@1.0.0"],
+                "module.exports = require('leaf');",
+            )
+        },
+        // Finds the `leaf` that is installed for `host`.
+        Package {
+            peers: &["leaf@^1.0.0"],
+            meta_peers: &["leaf"],
+            ..exports("kit@1.0.0", &[], "")
+        },
+        exports("other@1.0.0", &[], ""),
+        exports(
+            "leaf@1.0.0",
+            &["twig@1.0.0"],
+            "module.exports = require('twig');",
+        ),
+        exports("leaf@2.0.0", &[], "module.exports = 'leaf 2';"),
+        exports("leaf@3.0.0", &[], "module.exports = 'leaf 3';"),
+        exports("twig@1.0.0", &[], "module.exports = 'twig';"),
+    ]);
+    let entry = |spec: &str, meta: Value| {
+        let (name, version) = split(spec);
+        let url = format!("{}{}", registry.url, archive_path(name, version));
+        json!([spec, url, meta, registry.integrity[spec]])
+    };
+    let kit = json!({
+        "peerDependencies": { "leaf": "^1.0.0" }, "optionalPeers": ["leaf"], "bundled": true,
+    });
+    let direct = json!({ "host": "1.0.0", "leaf": "2.0.0" });
+    let lock = json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": "app", "dependencies": direct } },
+        "packages": {
+            "host": entry("host@1.0.0", json!({
+                "dependencies": { "kit": "1.0.0", "leaf": "1.0.0" },
+            })),
+            "leaf": entry("leaf@2.0.0", json!({})),
+            "twig": entry("twig@1.0.0", json!({})),
+            "host/kit": entry("kit@1.0.0", kit),
+            "host/leaf": entry("leaf@1.0.0", json!({ "dependencies": { "twig": "1.0.0" } })),
+        },
+    });
+    for (field, name, version, loads) in [
+        ("dependencies", "other", "1.0.0", "twig"),
+        ("overrides", "leaf", "3.0.0", "leaf 3"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "bun@1.3.14",
+            "dependencies": direct,
+        });
+        project.write("bun.lock", &lock.to_string());
+        manifest[field][name] = json!(version);
+        project.write("package.json", &manifest.to_string());
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub_outside_ci(args);
+            assert_eq!(project.load("host"), loads, "{field}, {args:?}");
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        }
+        let lock = project.read("bun.lock");
+        assert!(lock.contains(r#""host/kit": ["kit@1.0.0""#), "{lock}");
+    }
+}
+
+/// A tarball can lack what its package lists as bundled. npm installs nothing for that, and
+/// the package loads the copy that something else brings. So the copy stays when what brings
+/// it is left out, also after the lockfile is written anew or for Bun.
+#[test]
+fn a_package_loads_what_it_lists_as_bundled_and_lacks_from_the_lockfile() {
+    let package = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            manifest: r#"{ "bundleDependencies": ["leaf"] }"#,
+            ..package(
+                "lacks@1.0.0",
+                &["leaf@^1.0.0"],
+                "module.exports = require('leaf');",
+            )
+        },
+        package("brings@1.0.0", &["leaf@1.0.0"], ""),
+        package("leaf@1.0.0", &[], "module.exports = 'leaf 1';"),
+        package("other@1.0.0", &[], ""),
+        package("third@1.0.0", &[], ""),
+        Package {
+            runs: true,
+            ..package("bun@1.3.14", &[], "")
+        },
+    ]);
+    for (project_of_it, section, leaves_it_out) in [
+        ("app", "devDependencies", &["--prod"][..]),
+        ("app", "optionalDependencies", &["--no-optional"]),
+        ("lib", "dependencies", &["--filter", "app"]),
+    ] {
+        let project = registry.project();
+        let mut manifests = json!({
+            "app": { "name": "app", "version": "1.0.0", "dependencies": { "lacks": "1.0.0" } },
+            "lib": { "name": "lib", "version": "1.0.0" },
+        });
+        manifests[project_of_it][section]["brings"] = json!("1.0.0");
+        for (name, manifest) in manifests.as_object().unwrap() {
+            project.write(
+                &format!("packages/{name}/package.json"),
+                &manifest.to_string(),
+            );
+        }
+        project.write(
+            "packages/app/index.js",
+            "module.exports = require('lacks');",
+        );
+        project.write(
+            "package.json",
+            r#"{ "name": "root", "private": true, "workspaces": ["packages/*"],
+                "packageManager": "npm@11.21.3" }"#,
+        );
+        let check = |step: &str| {
+            for linker in ["isolated", "hoisted"] {
+                let install = ["install", "--frozen-lockfile", "--node-linker", linker];
+                project.nub(&[&install, leaves_it_out].concat());
+                let loaded = project.load("./packages/app");
+                assert_eq!(
+                    loaded, "leaf 1",
+                    "{section} of {project_of_it}, {step}, {linker}"
+                );
+                for dir in ["", "packages/app/", "packages/lib/"] {
+                    let modules = project.dir.join(format!("{dir}node_modules"));
+                    let _ = std::fs::remove_dir_all(modules);
+                }
+            }
+        };
+        let flags = |step: &str| {
+            let lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+            let flags = |name: &str| {
+                let entry = &lock["packages"][format!("node_modules/{name}")];
+                assert_eq!(entry["version"], "1.0.0", "{lock}");
+                ["dev", "optional", "devOptional"].map(|flag| entry[flag] == true)
+            };
+            let of_it = ["devDependencies", "optionalDependencies", ""].map(|it| it == section);
+            assert_eq!(flags("brings"), of_it, "{section}, {step}: {lock}");
+            assert_eq!(flags("leaf"), [false; 3], "{section}, {step}: {lock}");
+        };
+
+        project.nub(&["install", "--lockfile-only"]);
+        flags("locked");
+        check("locked");
+        project.nub(&["add", "other", "--filter", "app"]);
+        assert_eq!(project.load("./packages/app"), "leaf 1", "{section}, added");
+        flags("rewritten");
+        check("rewritten");
+
+        project.nub(&["pm", "use", "bun@1.3.14"]);
+        let lock = project.read("bun.lock");
+        assert!(
+            lock.contains(r#"{ "dependencies": { "leaf": "^1.0.0" } }"#),
+            "{lock}"
+        );
+        check("converted for Bun");
+        // Bun has an entry for what a package lists, whether its tarball ships that or not.
+        let leaf = lock
+            .lines()
+            .find(|line| line.starts_with(r#"    "leaf": "#))
+            .unwrap();
+        let marked = leaf.replace(r#""leaf": "#, r#""lacks/leaf": "#);
+        let marked = marked.replace("{}", r#"{ "bundled": true }"#);
+        project.write(
+            "bun.lock",
+            &lock.replace(leaf, &format!("{leaf}\n\n{marked}")),
+        );
+        check("locked by Bun");
+        project.nub(&["add", "third", "--filter", "app"]);
+        assert_eq!(project.load("./packages/app"), "leaf 1", "{section}, added");
+        assert!(
+            project.read("bun.lock").contains(&marked),
+            "{}",
+            project.read("bun.lock")
+        );
+        check("locked by Bun, rewritten");
+    }
+
+    // Nothing is locked for it where nothing brings it.
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+            "dependencies": { "lacks": "1.0.0" } }"#,
+    );
+    project.nub(&["install"]);
+    project.nub(&["add", "other"]);
+    let lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+    let paths: Vec<&String> = lock["packages"].as_object().unwrap().keys().collect();
+    assert_eq!(paths, ["", "node_modules/lacks", "node_modules/other"]);
+}
+
+/// A package for another platform isn't unpacked, so its bundle is unknown. npm then counts
+/// the copy that something else brings as the package's own. One whose lockfile it writes
+/// without an install is unpacked, and has its copy.
+#[test]
+fn a_bundler_for_another_platform_needs_the_copy_of_another() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "native@1.0.0",
+            dependencies: &["leaf@^1.0.0"],
+            bundled: &["leaf@1.0.0"],
+            os: &["aix"],
+            ..Default::default()
+        },
+        Package {
+            spec: "brings@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for (args, flag, other) in [
+        (&["install"][..], "devOptional", "dev"),
+        (&["install", "--lockfile-only"], "dev", "devOptional"),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            r#"{ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+                "optionalDependencies": { "native": "1.0.0" },
+                "devDependencies": { "brings": "1.0.0" } }"#,
+        );
+        project.nub(args);
+        for step in ["written", "rewritten"] {
+            let written = project.read("package-lock.json");
+            let lock: Value = serde_json::from_str(&written).unwrap();
+            let leaf = &lock["packages"]["node_modules/leaf"];
+            let flags = (leaf[flag].as_bool(), leaf[other].as_bool());
+            assert_eq!(flags, (Some(true), None), "{args:?}, {step}: {written}");
+            project.nub(&["add", "other"]);
+        }
+    }
+}
+
+/// npm marks what a tarball ships. One can lack what its package lists as bundled, which
+/// then has the project's copy. npm also marks what a package depends on itself, without
+/// listing it, if what it ships needs that too. An override applies to both.
+#[test]
+fn a_conversion_records_an_override_only_where_a_listed_dependency_is_shipped() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            bundled: &["leaf@1.0.0"],
+            ..package("ships@1.0.0", &["leaf@1.0.0"])
+        },
+        Package {
+            manifest: r#"{ "bundleDependencies": ["leaf"] }"#,
+            ..package("lacks@1.0.0", &["leaf@1.0.0"])
+        },
+        Package {
+            manifest: r#"{ "bundleDependencies": ["kit"] }"#,
+            files: &[
+                (
+                    "node_modules/kit/package.json",
+                    r#"{ "name": "kit", "version": "1.0.0", "peerDependencies": { "leaf": "1.0.0" } }"#,
+                ),
+                ("node_modules/kit/index.js", ""),
+            ],
+            ..package("shares@1.0.0", &["kit@1.0.0", "leaf@1.0.0"])
+        },
+        Package {
+            peers: &["leaf@1.0.0"],
+            ..package("kit@1.0.0", &[])
+        },
+        package("leaf@1.0.0", &[]),
+        package("leaf@2.0.0", &[]),
+    ]);
+    for (name, leaf, is_shipped) in [
+        ("ships", "1.0.0", true),
+        ("lacks", "1.0.0", false),
+        ("shares", "2.0.0", false),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+            "dependencies": { name: "1.0.0", "leaf": leaf },
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install"]);
+        let mut lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+        let copy = format!("/packages/node_modules~1{name}~1node_modules~1leaf");
+        assert_eq!(lock.pointer(&copy).is_some(), name != "lacks", "{lock}");
+        if name == "shares" {
+            // Nub leaves out the mark that npm sets here.
+            lock.pointer_mut(&copy).unwrap()["inBundle"] = json!(true);
+            project.write("package-lock.json", &lock.to_string());
+        }
+
+        let selector = format!("{name}>leaf");
+        manifest["overrides"] = json!({ &selector: "2.0.0" });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["pm", "use", "nub"]);
+        let lock = project.read("nub.lock");
+        assert_eq!(lock.contains(&selector), is_shipped, "{lock}");
+        let frozen = ["install", "--frozen-lockfile"];
+        if !is_shipped {
+            project.nub_fails(&frozen);
+            project.nub_outside_ci(&["install"]);
+        }
+        project.nub(&frozen);
     }
 }
 
@@ -5728,20 +7964,38 @@ fn an_npm_lockfile_keeps_a_link_beside_the_registrys_copy() {
             "module.exports = require('lib')",
         ),
         package("other@1.0.0", &[], ""),
+        // The copy with a peer that its key names.
+        Package {
+            peers: &["other@1.0.0"],
+            ..package("lib@3.0.0", &[], "module.exports = 'registry'")
+        },
+        package(
+            "plugin@2.0.0",
+            &["lib@3.0.0"],
+            "module.exports = require('lib')",
+        ),
     ]);
-    let sections = json!({ "dependencies": { "lib": "^1.0.0", "plugin": "1.0.0" } });
-    for args in [&["install"][..], &["add", "-W", "other@1.0.0"]] {
+    let install = &["install"][..];
+    let add = &["add", "-W", "other@1.0.0"][..];
+    for (plugin, args) in [
+        ("1.0.0", install),
+        ("1.0.0", add),
+        ("2.0.0", install),
+        ("2.0.0", add),
+    ] {
+        let sections = json!({ "dependencies": { "lib": "^1.0.0", "plugin": plugin } });
         let project = npm_workspace_with_a_member_as_peer(&registry, &sections);
         let app = Project {
             dir: project.dir.join("packages/app"),
             home: project.home.clone(),
         };
         project.nub(args);
+        assert_eq!(app.load("lib"), "member", "{plugin}, {args:?}");
         std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
         std::fs::remove_dir_all(app.dir.join("node_modules")).unwrap();
         project.nub(&["install", "--frozen-lockfile"]);
-        assert_eq!(app.load("lib"), "member", "{args:?}");
-        assert_eq!(app.load("plugin"), "registry", "{args:?}");
+        assert_eq!(app.load("lib"), "member", "{plugin}, {args:?}");
+        assert_eq!(app.load("plugin"), "registry", "{plugin}, {args:?}");
     }
 }
 
@@ -5837,6 +8091,112 @@ fn a_member_that_an_npm_lockfile_has_as_a_package_is_linked() {
         assert_eq!(loads(), ["member"; 2], "{linker}");
         assert_eq!(locked(), right, "{linker}");
         quiet(&project.nub_outside_ci(&["install"]));
+    }
+}
+
+/// `words` requires another `base` than the root has. `tool` brings both.
+fn registry_with_a_peer_the_root_has_no_place_for() -> Registry {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    Registry::start(&[
+        package("base@1.0.0"),
+        package("base@1.1.0"),
+        package("base@2.0.0"),
+        Package {
+            spec: "words@1.0.0",
+            peers: &["base@^1.0.0"],
+            source: "module.exports = require('base/package.json').version;",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["base@^1.0.0", "words@^1.0.0"],
+            source: "module.exports = require('words');",
+            ..Default::default()
+        },
+    ])
+}
+
+/// npm finds no peer below the package that requires it, so `npm ci` refuses most lockfiles
+/// that have one there. A plain install corrects such a file with the versions it has, and
+/// so does `dedupe`, which ends with one. A frozen install takes the file as it is.
+#[test]
+fn a_plain_install_corrects_a_required_peer_below_its_package() {
+    let registry = registry_with_a_peer_the_root_has_no_place_for();
+    let file = "package-lock.json";
+    let project = registry.project();
+    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+        "dependencies": { "base": "^2.0.0", "tool": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let right = registry.lock_behind(&project, file);
+    let mut older: Value = serde_json::from_str(&right).unwrap();
+    let packages = older["packages"].as_object_mut().unwrap();
+    let words = packages.remove("node_modules/tool/node_modules/words");
+    let base = packages["node_modules/tool/node_modules/base"].clone();
+    packages.insert("node_modules/words".into(), words.expect(&right));
+    packages.insert("node_modules/words/node_modules/base".into(), base);
+    let older = serde_json::to_string_pretty(&older).unwrap() + "\n";
+
+    for corrects in [&["install", "--offline"][..], &["dedupe"]] {
+        // The home that wrote it knows every release. This one has the packages alone.
+        let project = Project {
+            dir: project.dir.clone(),
+            home: registry.root.join(format!("home of {}", corrects[0])),
+        };
+        project.write(file, &older);
+        for leaves in [
+            &["install", "--frozen-lockfile"][..],
+            &["dedupe", "--check"],
+        ] {
+            project.nub(leaves);
+            assert_eq!(project.read(file), older, "{leaves:?}");
+        }
+        assert_eq!(project.load("tool"), "1.0.0", "{corrects:?}");
+        project.nub_outside_ci(corrects);
+        assert_eq!(project.read(file), right, "{corrects:?}");
+        assert_eq!(project.load("tool"), "1.0.0", "{corrects:?}");
+
+        // Then there's nothing left to resolve.
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        registry.asked.lock().unwrap().clear();
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(registry.asked(), [""; 0], "{corrects:?}");
+        assert_eq!(project.read(file), right, "{corrects:?}");
+    }
+}
+
+/// A peer that fits nowhere else stays below its package, as `npm install --force` leaves
+/// it. The lockfile is up to date then, or every install would resolve it again.
+#[test]
+fn a_required_peer_without_another_place_leaves_the_lockfile_up_to_date() {
+    let registry = registry_with_a_peer_the_root_has_no_place_for();
+    let file = "package-lock.json";
+    let project = registry.project();
+    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+        "dependencies": { "base": "^2.0.0", "tool": "1.0.0", "words": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let mut lock: Value = serde_json::from_str(&registry.lock_behind(&project, file)).unwrap();
+    let packages = lock["packages"].as_object_mut().unwrap();
+    let base = packages["node_modules/tool/node_modules/base"].clone();
+    packages.insert("node_modules/words/node_modules/base".into(), base);
+    let lock = serde_json::to_string_pretty(&lock).unwrap() + "\n";
+    project.write(file, &lock);
+
+    let resolves = project
+        .command(&["install", "--lockfile-only"])
+        .env("CI", "false")
+        .output();
+    let said = String::from_utf8(resolves.unwrap().stderr).unwrap();
+    assert!(said.contains("resolution step is skipped"), "{said}");
+    for first in [&["install", "--frozen-lockfile"][..], &["install"]] {
+        let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+        project.nub_outside_ci(first);
+        let said = project.nub_outside_ci(&["install"]);
+        assert!(said.contains("Already up to date"), "{first:?}: {said}");
+        assert_eq!(project.read(file), lock, "{first:?}");
+        assert_eq!(project.load("words"), "1.0.0", "{first:?}");
     }
 }
 
