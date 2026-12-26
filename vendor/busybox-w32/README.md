@@ -43,7 +43,7 @@ system's code page: a file name, an argument or a folder on `PATH` that it can't
 write there reaches a script as `?`. The Unicode build needs Windows 10 1903 and
 exits with an error on an older one, such as Windows Server 2019. So the x64
 package has both, and nub picks one by the Windows version
-(`busybox_candidates` in `crates/nub-cli/src/cli.rs`). `busybox64a.exe` is a
+(`busybox_in` in `crates/nub-cli/src/cli.rs`). `busybox64a.exe` is a
 Unicode build too, and upstream has no other for arm64.
 
 ## Updating

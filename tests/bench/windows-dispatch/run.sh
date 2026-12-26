@@ -3,9 +3,9 @@
 #
 # Every `nub` call from cmd.exe used to be cmd.exe -> nub.cmd (npm's generated shim)
 # -> node -> spawn nub.exe, and the node boot is most of the cost. Since 0.7.0 the
-# launcher hardlinks a real nub.exe beside the shim (npm/nub/bin/launch.js,
-# healWindowsBinDir), which PATHEXT resolves ahead of nub.cmd, so cmd.exe reaches the
-# binary directly. This measures that gap on a real Windows host.
+# launcher puts a nub.exe beside the shim (npm/nub/bin/launch.js, healWindowsBinDir),
+# which PATHEXT resolves ahead of nub.cmd, so cmd.exe skips node. This measures that
+# gap on a real Windows host.
 #
 # Each cell is one command timed by hyperfine under its default Windows shell
 # (cmd.exe, whose own spawn cost hyperfine subtracts). The cells run ROUND-ROBIN,
@@ -69,7 +69,6 @@ case "$BINW" in *" "*) echo "ERROR: npm prefix '$BINW' contains a space; set a p
 rm -f "$BIN/nub.exe"
 MSYS_NO_PATHCONV=1 cmd.exe /C "nub --version" >/dev/null
 [[ -f "$BIN/nub.exe" ]] || { echo "ERROR: the launcher did not place nub.exe beside nub.cmd in $BIN" >&2; exit 1; }
-[[ -f "$BIN/nub-sh/busybox.exe" ]] || { echo "ERROR: the launcher did not stage nub-sh/busybox.exe in $BIN" >&2; exit 1; }
 
 # A project with one script that spawns nothing, so `nub run` times the runner and
 # its shell, not a payload. Installed once so the freshness check has a tree to read.

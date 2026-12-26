@@ -6049,12 +6049,7 @@ enum StreamMode {
     Prefixed,
 }
 
-/// The nub-owned subdirectory the npm launcher carries the bundled shell into when it
-/// relocates `nub.exe`. Must match `SHELL_SUBDIR` in `npm/nub/bin/launch.js`.
-const NUB_SHELL_SUBDIR: &str = "nub-sh";
-
-/// The builds of busybox-w32 a Windows package carries, the preferred one first. Must
-/// match `SHELLS` in `npm/nub/bin/launch.js`.
+/// The builds of busybox-w32 a Windows package carries, the preferred one first.
 ///
 /// The first is upstream's Unicode build for x64. The second reads and writes the
 /// system's code page, so a name or an argument outside it reaches a script as `?`,
@@ -6083,23 +6078,10 @@ pub(crate) const BUSYBOX_SH_ARGS: [&str; 3] = ["sh", "-X", "-c"];
 /// busybox without the release-packaging step; it is NOT a documented user knob
 /// (`--script-shell` is the user-facing override).
 ///
-/// Otherwise it resolves relative to the running executable (canonicalized, matching
-/// `current_nub_binary`), checking TWO layouts in order:
-///
-///   * `<exe dir>/busybox.exe` — how the win32 npm package, the release `.zip` behind
-///     `install.ps1`, and `nub upgrade`'s self-owned `~/.nub/bin` all lay it out.
-///   * `<exe dir>/nub-sh/busybox.exe` — where the npm launcher stages it after
-///     hardlinking `nub.exe` into npm's global bin dir for the PATHEXT fast path
-///     (`healWindowsBinDir`). That directory is on PATH, so the shell goes in a
-///     subdirectory rather than beside the binary: a bare `busybox.exe` on PATH would
-///     shadow a busybox the user installed themselves.
-///
-/// In each, busybox's Unicode build comes first where Windows can run it
-/// ([`BUNDLED_SHELLS`]).
-///
-/// The second layout is what #687 needed. 0.7.0 began relocating the binary and this
-/// resolution had no way to follow it, so every `nub run` on a Windows npm install
-/// failed from the second invocation onward.
+/// Otherwise it stands beside the running executable (canonicalized, matching
+/// `current_nub_binary`): the win32 npm package, the release `.zip` behind
+/// `install.ps1`, and `nub upgrade`'s self-owned `~/.nub/bin` all lay it out so.
+/// busybox's Unicode build comes first where Windows can run it ([`BUNDLED_SHELLS`]).
 ///
 /// A missing sidecar is a clean error, never a panic and never a silent cmd.exe
 /// fallback — that would resurrect the non-POSIX script semantics busybox replaces.
@@ -6127,30 +6109,25 @@ pub(crate) fn resolve_bundled_busybox() -> Result<String> {
     let dir = exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("nub binary has no parent directory"))?;
-    if let Some(found) = busybox_candidates(dir, runs_utf8_programs())
-        .into_iter()
-        .find(|path| path.is_file())
-    {
+    if let Some(found) = busybox_in(dir, runs_utf8_programs()) {
         return to_utf8(found);
     }
     bail!(
         "nub's bundled POSIX shell (busybox.exe) was not found next to the nub \
-         executable — looked in {} and {}. Reinstall nub, or set `script-shell` in \
+         executable — looked in {}. Reinstall nub, or set `script-shell` in \
          .npmrc to a POSIX shell on PATH.",
-        display_path(dir),
-        display_path(&dir.join(NUB_SHELL_SUBDIR))
+        display_path(dir)
     );
 }
 
-/// Where the shell can be, in resolution order, for an executable directory.
-/// Split out from [`resolve_bundled_busybox`] so the ORDER is unit-testable without
-/// having to relocate the test binary's own `current_exe()`.
-fn busybox_candidates(dir: &Path, unicode: bool) -> Vec<PathBuf> {
-    let shells = &BUNDLED_SHELLS[usize::from(!unicode)..];
-    [dir.to_path_buf(), dir.join(NUB_SHELL_SUBDIR)]
+/// The shell in an executable's directory. Split out from [`resolve_bundled_busybox`]
+/// so the choice is unit-testable without having to relocate the test binary's own
+/// `current_exe()`.
+fn busybox_in(dir: &Path, unicode: bool) -> Option<PathBuf> {
+    BUNDLED_SHELLS[usize::from(!unicode)..]
         .iter()
-        .flat_map(|dir| shells.iter().map(|shell| dir.join(shell)))
-        .collect()
+        .map(|shell| dir.join(shell))
+        .find(|shell| shell.is_file())
 }
 
 /// Whether Windows runs a program in UTF-8 when its manifest asks for that. It does from
@@ -15049,63 +15026,18 @@ mod tests {
     }
 
     #[test]
-    fn busybox_resolves_beside_the_binary_before_the_relocated_shell_dir() {
-        // #687: 0.7.0 began hardlinking nub.exe into npm's global bin dir, away from
-        // the `busybox.exe` this resolution had always assumed was its sibling, and
-        // every `nub run` on a Windows npm install broke. The launcher now carries the
-        // shell into a `nub-sh/` subdir beside the relocated binary, so BOTH layouts
-        // must resolve — and the sibling must win, because that is the untouched
-        // packaged layout (win32 package, install.ps1's .zip, `nub upgrade`'s
-        // ~/.nub/bin) and a stale staged copy must never shadow it.
+    fn busybox_unicode_build_wins_where_windows_can_run_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        let beside = root.join("busybox.exe");
-        let staged = root.join(NUB_SHELL_SUBDIR).join("busybox.exe");
+        let [unicode, plain] = BUNDLED_SHELLS.map(|shell| dir.path().join(shell));
+        assert_eq!(busybox_in(dir.path(), true), None);
 
-        assert_eq!(
-            busybox_candidates(root, false),
-            [beside.clone(), staged.clone()],
-            "the sibling sidecar must be probed before the relocated nub-sh/ copy"
-        );
-        // Where Windows can run the Unicode build, it comes first in each layout.
-        assert_eq!(
-            busybox_candidates(root, true),
-            [
-                root.join("busybox-unicode.exe"),
-                beside.clone(),
-                root.join(NUB_SHELL_SUBDIR).join("busybox-unicode.exe"),
-                staged.clone(),
-            ]
-        );
+        // The arm64 package has only this one.
+        std::fs::write(&plain, "").unwrap();
+        assert_eq!(busybox_in(dir.path(), true).as_ref(), Some(&plain));
 
-        // Neither present: the caller bails. Asserting on the candidate list rather
-        // than resolve_bundled_busybox() because that reads the TEST binary's
-        // current_exe(), which no fixture can relocate.
-        assert!(
-            !busybox_candidates(root, true).iter().any(|p| p.is_file()),
-            "an empty dir must offer no resolvable candidate"
-        );
-
-        // Only the relocated copy: found. This is the case that was broken.
-        std::fs::create_dir_all(staged.parent().unwrap()).expect("mkdir nub-sh");
-        std::fs::write(&staged, b"stub").expect("write staged busybox");
-        assert_eq!(
-            busybox_candidates(root, true)
-                .into_iter()
-                .find(|p| p.is_file()),
-            Some(staged.clone()),
-            "a binary relocated away from its sidecar must resolve nub-sh/busybox.exe"
-        );
-
-        // Both present: the sibling wins.
-        std::fs::write(&beside, b"stub").expect("write sibling busybox");
-        assert_eq!(
-            busybox_candidates(root, true)
-                .into_iter()
-                .find(|p| p.is_file()),
-            Some(beside),
-            "the packaged sibling layout must take precedence over the staged copy"
-        );
+        std::fs::write(&unicode, "").unwrap();
+        assert_eq!(busybox_in(dir.path(), true), Some(unicode));
+        assert_eq!(busybox_in(dir.path(), false), Some(plain));
     }
 
     #[test]

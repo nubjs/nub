@@ -141,6 +141,16 @@ Whatever reads that pipe would then wait until the program ends, and a daemon th
 
 On every Unix a new process has all of Nub's open files until it runs its program. Linux runs no file that some process has open for writing and says "Text file busy". A script that is just starting can hold a package's file that way after Nub has written and closed it. So [[crates/nub-given-files/src/lib.rs#start]] lets a program start only once the one before it runs. Linux says that a program runs a moment before it closes the files that came with it, so a file that is still busy gets another try, for up to half a second. Scripts, Git, and the probes of Node all start through it.
 
+## Nub from npm on Windows
+
+npm's command files start Node, which starts Nub. The npm launcher spares cmd that step with an `.exe` of the same name, which cmd prefers.
+
+On the first run, [[npm/nub/bin/launch.js#healWindowsBinDir]] puts `nub.exe`, `nubx.exe` and `nubr.exe` beside npm's files. Each is a copy of one small program, which finds the binary in the npm package ([[crates/nub-alias/src/main.rs#nub_candidates]]) and starts it. It is the same for every version of Nub, so it stays right when npm installs another one, also where npm skips install scripts. The release zip has it as `nubx.exe` and `nubr.exe`.
+
+On Windows Server 2022, a start takes 47 ms through Node, 13 ms through the small program, and 10 ms without either (medians of 200).
+
+PowerShell and Git Bash prefer npm's own files, which Nub leaves alone, so they always go through Node.
+
 ## The shell for scripts on Windows
 
 Windows has no POSIX shell, so Nub ships busybox beside its executable. `nub run` and the package manager run scripts in it, unless `script-shell` names another shell.
