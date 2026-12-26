@@ -157,6 +157,7 @@ pub const WARN_AUBE_NAMED_REGISTRIES_MERGED: &str = "WARN_AUBE_NAMED_REGISTRIES_
 
 // ── linker ──────────────────────────────────────────────────────────
 #[rustfmt::skip] pub const WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER: &str = "WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER";
+pub const WARN_AUBE_DEPENDENCY_NOT_LINKED: &str = "WARN_AUBE_DEPENDENCY_NOT_LINKED";
 
 // ── node runtime ────────────────────────────────────────────────────
 #[rustfmt::skip] pub const WARN_AUBE_RUNTIME_VERSION_MISMATCH: &str = "WARN_AUBE_RUNTIME_VERSION_MISMATCH";
@@ -859,6 +860,12 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: None,
     },
     // Linker
+    CodeMeta {
+        name: WARN_AUBE_DEPENDENCY_NOT_LINKED,
+        category: category::LINKER,
+        description: "After an install, `node_modules` has nothing for a dependency that a project declares, so the project can't load it. What the install leaves out on purpose isn't named, such as an optional dependency for another platform or what `--prod` skips. This is a bug in aube: please report it with the lockfile.",
+        exit_code: None,
+    },
     CodeMeta {
         name: WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER,
         category: category::LINKER,

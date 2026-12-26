@@ -1383,6 +1383,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_DEPENDENCY_NOT_LINKED",
+      "category": "Linker",
+      "description": "After an install, `node_modules` has nothing for a dependency that a project declares, so the project can't load it. What the install leaves out on purpose isn't named, such as an optional dependency for another platform or what `--prod` skips. This is a bug in aube: please report it with the lockfile.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER",
       "category": "Linker",
       "description": "A package declares a bin whose name is also the interpreter that bin needs, so no wrapper can be written for it. The bin is skipped; the rest of the package installs normally.",
