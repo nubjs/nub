@@ -29,17 +29,10 @@ pub fn linked_dir(importer: &str, manifest: &PackageJson) -> String {
 /// the lockfile's names. Nub's own has only what decides how a project is resolved: the
 /// dependencies it asks for a copy of.
 fn fields_of(manifest: &PackageJson, kind: LockfileKind) -> BTreeMap<String, Value> {
-    let mut fields = BTreeMap::new();
     if kind != LockfileKind::Pnpm {
-        let injected = manifest.dependencies_meta_injected();
-        if !injected.is_empty() {
-            let injected = injected
-                .into_iter()
-                .map(|name| (name, json!({ "injected": true })));
-            fields.insert(DEPENDENCIES_META.to_string(), injected.collect());
-        }
-        return fields;
+        return injected_only(manifest.dependencies_meta_injected());
     }
+    let mut fields = BTreeMap::new();
     if let Some(meta) = manifest.dependencies_meta().filter(|it| !it.is_empty()) {
         let meta = Value::Object(meta.clone());
         fields.insert(DEPENDENCIES_META.to_string(), sorted(meta));
@@ -54,6 +47,24 @@ fn fields_of(manifest: &PackageJson, kind: LockfileKind) -> BTreeMap<String, Val
         }
     }
     fields
+}
+
+/// The fields that Nub's own lockfile has for a project that asks for a copy of `names`.
+fn injected_only(names: impl IntoIterator<Item = String>) -> BTreeMap<String, Value> {
+    let copies = names
+        .into_iter()
+        .map(|name| (name, json!({ "injected": true })));
+    let copies: serde_json::Map<_, _> = copies.collect();
+    let fields = (!copies.is_empty()).then(|| (DEPENDENCIES_META.to_string(), copies.into()));
+    fields.into_iter().collect()
+}
+
+/// What Nub's own lockfile would have of the `recorded` fields of a project.
+fn own_fields(recorded: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    let meta = recorded.get(DEPENDENCIES_META).and_then(Value::as_object);
+    let copies = meta.into_iter().flatten();
+    let copies = copies.filter(|(_, it)| it.get("injected") == Some(&Value::Bool(true)));
+    injected_only(copies.map(|(name, _)| name.clone()))
 }
 
 /// `value` with the keys of every object in order, as pnpm writes them.
@@ -163,7 +174,8 @@ impl LockfileGraph {
     /// Why the lockfile no longer says what the `package.json` of its projects do.
     ///
     /// Earlier versions wrote none of these fields, so a `frozen` install goes on
-    /// installing a lockfile that has none.
+    /// installing a lockfile that has none. A `nub.lock` that they converted from pnpm's
+    /// has all of pnpm's, and it takes that one too.
     pub(crate) fn check_project_fields_drift(
         &self,
         manifests: &[(String, PackageJson)],
@@ -179,6 +191,8 @@ impl LockfileGraph {
                 continue;
             }
             let recorded = self.workspace_extra_fields.get(importer).unwrap_or(&none);
+            let own = (frozen && kind != LockfileKind::Pnpm).then(|| own_fields(recorded));
+            let recorded = own.as_ref().unwrap_or(recorded);
             let now = fields_of(manifest, kind);
             let mut fields = PROJECT_FIELDS.into_iter();
             let changed = fields.find(|name| now.get(*name) != recorded.get(*name));

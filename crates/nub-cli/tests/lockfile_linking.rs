@@ -31015,6 +31015,42 @@ fn a_projects_dependencies_meta_is_part_of_its_lockfile() {
     }
 }
 
+/// Up to 0.11.9, a switch from pnpm left all that pnpm's lockfile has of a project in
+/// `nub.lock`. A frozen install goes on taking that one, and the next one that may write
+/// the lockfile leaves out what Nub's doesn't have.
+#[test]
+fn a_frozen_install_takes_the_project_fields_that_a_switch_from_pnpm_left() {
+    let registry = two_releases_of_each();
+    let app = |meta: Value| {
+        json!({ "name": "app", "version": "1.0.0", "dependencies": { "ui": "workspace:*" },
+            "dependenciesMeta": { "ui": meta }, "publishConfig": { "directory": "dist" } })
+    };
+    let members = [("app", app(json!({ "built": true }))), ("ui", json!({}))];
+    let project = registry.workspace("", &json!({}), &members);
+    project.nub(&["install"]);
+    let lockfile = project.read("nub.lock");
+    let importer = "  packages/app:\n";
+    let of_pnpm =
+        "    dependenciesMeta:\n      ui:\n        built: true\n    publishDirectory: dist\n";
+    let switched = lockfile.replace(importer, &format!("{importer}{of_pnpm}"));
+    assert_ne!(switched, lockfile);
+
+    project.write("nub.lock", &switched);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.read("nub.lock"), switched);
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.read("nub.lock"), lockfile);
+
+    // Which projects are copied still counts.
+    project.write("nub.lock", &switched);
+    let copied = app(json!({ "built": true, "injected": true }));
+    project
+        .member("app")
+        .write("package.json", &copied.to_string());
+    let error = one_line(&project.nub_fails(&["install", "--frozen-lockfile"]));
+    assert!(error.contains("its dependenciesMeta changed"), "{error}");
+}
+
 fn peers_and_takers() -> Registry {
     const VERSION: &str = "module.exports = 'peer ' + require('./package.json').version;";
     Registry::start(&[
