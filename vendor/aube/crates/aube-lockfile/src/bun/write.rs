@@ -1149,7 +1149,7 @@ fn bun_local_ident_tail<'a>(
             if LocalSource::path_looks_like_tarball(Path::new(&pkg.version)) {
                 pkg.version.clone()
             } else {
-                target
+                local.path_posix()
             }
         })
 }

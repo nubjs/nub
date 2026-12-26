@@ -2373,6 +2373,44 @@ fn test_parse_picks_buns_archive_when_manifests_spell_one_path() {
     );
 }
 
+/// An archive can stay for a member's optional peer when no manifest names it any more.
+/// Bun 1.3 reads the path from the member then, and Bun 1.5 from the root.
+#[test]
+fn test_parse_finds_the_archive_of_a_members_optional_peer() {
+    for (path, in_root, expected) in [
+        ("./foo.tgz", false, "apps/a/foo.tgz"),
+        ("../../foo.tgz", true, "foo.tgz"),
+        ("./foo.tgz", true, "./foo.tgz"),
+    ] {
+        let project = tempfile::TempDir::new().unwrap();
+        let root = project.path();
+        for member in ["apps/0", "apps/a"] {
+            std::fs::create_dir_all(root.join(member)).unwrap();
+            std::fs::write(root.join(member).join("foo.tgz"), "").unwrap();
+        }
+        if in_root {
+            std::fs::write(root.join("foo.tgz"), "").unwrap();
+        }
+        let content = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{ "name": "root" }},
+    "apps/0": {{ "name": "0" }},
+    "apps/a": {{ "name": "a", "peerDependencies": {{ "foo": "*" }}, "optionalPeers": ["foo"] }}
+  }},
+  "packages": {{ "foo": ["foo@{path}", {{}}] }}
+}}"#
+        );
+        std::fs::write(root.join("bun.lock"), content).unwrap();
+        let graph = parse(&root.join("bun.lock")).unwrap();
+        let foo = graph.packages.values().find(|p| p.name == "foo").unwrap();
+        let expected = LocalSource::Tarball(PathBuf::from(expected));
+        assert_eq!(foo.local_source, Some(expected), "{path}, {in_root}");
+        assert_eq!(graph.importers["apps/a"][0].dep_path, foo.dep_path);
+    }
+}
+
 /// A freshly resolved local package needs bun's local form, or bun looks for
 /// it on the registry.
 #[test]
