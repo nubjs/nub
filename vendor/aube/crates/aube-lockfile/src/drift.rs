@@ -602,7 +602,7 @@ impl LockfileGraph {
         &self,
         kind: LockfileKind,
         effective_paths: &BTreeMap<String, String>,
-        effective_hashes: &BTreeMap<String, String>,
+        effective_hashes: &BTreeMap<String, crate::pnpm::RecordedHash>,
     ) -> DriftStatus {
         if !matches!(
             kind,
@@ -665,7 +665,7 @@ impl LockfileGraph {
             if let (Some(effective_hash), Some(locked_hash)) = (
                 effective_hashes.get(selector),
                 self.patched_dependency_hashes.get(selector),
-            ) && effective_hash != locked_hash
+            ) && !effective_hash.matches(locked_hash)
             {
                 return DriftStatus::Stale {
                     reason: format!(
@@ -691,7 +691,7 @@ impl LockfileGraph {
     fn check_patched_dependency_hashes_drift(
         &self,
         effective_paths: &BTreeMap<String, String>,
-        effective_hashes: &BTreeMap<String, String>,
+        effective_hashes: &BTreeMap<String, crate::pnpm::RecordedHash>,
     ) -> DriftStatus {
         for selector in self
             .patched_dependency_hashes
@@ -728,7 +728,7 @@ impl LockfileGraph {
                         };
                     }
                 },
-                Some(locked_hash) if locked_hash != effective_hash => {
+                Some(locked_hash) if !effective_hash.matches(locked_hash) => {
                     return DriftStatus::Stale {
                         reason: format!(
                             "patchedDependencies.{selector}: patch file contents changed (hash mismatch)"
@@ -962,8 +962,11 @@ impl LockfileGraph {
     /// checksum, under an embedder that stamps it on each one it writes
     /// (`EngineContext::enforce_package_extensions_checksum`); the caller gates
     /// on both.
-    pub fn check_package_extensions_drift(&self, effective_checksum: Option<&str>) -> DriftStatus {
-        if self.package_extensions_checksum.as_deref() == effective_checksum {
+    pub fn check_package_extensions_drift(
+        &self,
+        effective_checksum: Option<&crate::pnpm::RecordedHash>,
+    ) -> DriftStatus {
+        if records_hash(&self.package_extensions_checksum, effective_checksum) {
             DriftStatus::Fresh
         } else {
             DriftStatus::Stale {
@@ -975,8 +978,11 @@ impl LockfileGraph {
     /// Compare the lockfile's recorded `pnpmfileChecksum` against the one the
     /// project's pnpmfiles give now (`None` when none exports hooks): pnpm's
     /// `pnpmfileChecksum` lockfile setting. Only pnpm lockfiles record it.
-    pub fn check_pnpmfile_drift(&self, expected: Option<&str>) -> DriftStatus {
-        if self.pnpmfile_checksum.as_deref() == expected {
+    pub fn check_pnpmfile_drift(
+        &self,
+        expected: Option<&crate::pnpm::RecordedHash>,
+    ) -> DriftStatus {
+        if records_hash(&self.pnpmfile_checksum, expected) {
             DriftStatus::Fresh
         } else {
             DriftStatus::Stale {
@@ -1441,6 +1447,13 @@ impl LockfileGraph {
         }
 
         DriftStatus::Fresh
+    }
+}
+
+fn records_hash(recorded: &Option<String>, expected: Option<&crate::pnpm::RecordedHash>) -> bool {
+    match (recorded, expected) {
+        (Some(recorded), Some(expected)) => expected.matches(recorded),
+        (recorded, expected) => recorded.is_none() && expected.is_none(),
     }
 }
 
@@ -1996,15 +2009,21 @@ mod drift_tests {
     #[test]
     fn package_extensions_drift_fires_on_checksum_mismatch() {
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
-        graph.package_extensions_checksum = Some("sha256-abc".to_string());
+        let [extensions, edited] = ["1.0.0", "2.0.0"].map(|version| {
+            let extension = serde_json::json!({ "dependencies": { "b": version } });
+            crate::pnpm::package_extensions_checksum(
+                &[("a".to_string(), extension)].into_iter().collect(),
+            )
+        });
+        graph.package_extensions_checksum = extensions.as_ref().map(|h| h.written().to_string());
 
         // Match → Fresh; both-absent → Fresh; any divergence → Stale.
         assert_eq!(
-            graph.check_package_extensions_drift(Some("sha256-abc")),
+            graph.check_package_extensions_drift(extensions.as_ref()),
             DriftStatus::Fresh
         );
         assert!(matches!(
-            graph.check_package_extensions_drift(Some("sha256-xyz")),
+            graph.check_package_extensions_drift(edited.as_ref()),
             DriftStatus::Stale { .. }
         ));
         // Extensions removed from the project (effective None) drifts a
@@ -2022,7 +2041,7 @@ mod drift_tests {
             DriftStatus::Fresh
         );
         assert!(matches!(
-            graph.check_package_extensions_drift(Some("sha256-abc")),
+            graph.check_package_extensions_drift(extensions.as_ref()),
             DriftStatus::Stale { .. }
         ));
     }
@@ -4434,6 +4453,21 @@ mod drift_tests {
             .collect()
     }
 
+    /// Each patch's hash, from its text.
+    fn hashes(patches: &[(&str, &str)]) -> BTreeMap<String, crate::pnpm::RecordedHash> {
+        patches
+            .iter()
+            .map(|(key, text)| (key.to_string(), crate::pnpm::patch_hash(text)))
+            .collect()
+    }
+
+    fn recorded(patches: &[(&str, &str)]) -> BTreeMap<String, String> {
+        hashes(patches)
+            .into_iter()
+            .map(|(key, hash)| (key, hash.written().to_string()))
+            .collect()
+    }
+
     // --- patched-dependency drift (issue #15) ---
     //
     // A pnpm lockfile records the patch's per-file *hash* as the
@@ -4445,12 +4479,12 @@ mod drift_tests {
     #[test]
     fn pnpm_patched_dep_fresh_when_hash_matches() {
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         // The project declares the patch (path + freshly computed hash).
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4464,11 +4498,11 @@ mod drift_tests {
     #[test]
     fn pnpm_patched_dep_stale_when_hash_differs() {
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "def456")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "def456")]);
         match graph.check_patched_dependencies_drift(
             LockfileKind::Pnpm,
             &effective_paths,
@@ -4483,7 +4517,7 @@ mod drift_tests {
     fn pnpm_patched_dep_stale_when_declared_but_lockfile_missing() {
         let graph = LockfileGraph::default();
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert!(matches!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4504,7 +4538,7 @@ mod drift_tests {
             patched_dependencies: map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
             ..Default::default()
         };
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4523,7 +4557,7 @@ mod drift_tests {
         }
         // A path-only entry the project no longer declares is stale too.
         assert!(matches!(
-            graph.check_patched_dependencies_drift(LockfileKind::Pnpm, &map(&[]), &map(&[])),
+            graph.check_patched_dependencies_drift(LockfileKind::Pnpm, &map(&[]), &hashes(&[])),
             DriftStatus::Stale { .. }
         ));
     }
@@ -4544,9 +4578,9 @@ mod drift_tests {
         ] {
             let mut dep = LockedPackage::without_version("dep", source.clone());
             dep.version_unrecorded = !is_recorded;
-            let hashes = map(&[(selector, "abc123")]);
+            let hashes = hashes(&[(selector, "abc123")]);
             let graph = LockfileGraph {
-                patched_dependency_hashes: hashes.clone(),
+                patched_dependency_hashes: recorded(&[(selector, "abc123")]),
                 packages: BTreeMap::from([(dep.dep_path.clone(), dep)]),
                 ..Default::default()
             };
@@ -4572,11 +4606,11 @@ mod drift_tests {
         // (which is what the old path-against-empty-map comparison produced
         // for the Aube kind after a `nub pm use nub` conversion).
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Aube,
@@ -4587,13 +4621,13 @@ mod drift_tests {
         );
         // And a changed hash is still Stale under the Aube kind.
         let stale = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         match stale.check_patched_dependencies_drift(
             LockfileKind::Aube,
             &effective_paths,
-            &map(&[("ms@2.1.3", "def456")]),
+            &hashes(&[("ms@2.1.3", "def456")]),
         ) {
             DriftStatus::Stale { reason } => assert!(reason.contains("ms@2.1.3"), "{reason}"),
             other => panic!("expected stale on changed hash, got {other:?}"),
@@ -4610,7 +4644,7 @@ mod drift_tests {
             patched_dependencies: map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
             ..Default::default()
         };
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Bun,
@@ -4636,7 +4670,7 @@ mod drift_tests {
             graph.check_patched_dependencies_drift(
                 LockfileKind::Bun,
                 &map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
-                &map(&[("ms@2.1.3", "abc123")]),
+                &hashes(&[("ms@2.1.3", "abc123")]),
             )
         };
         assert_eq!(declares(&graph), DriftStatus::Fresh);

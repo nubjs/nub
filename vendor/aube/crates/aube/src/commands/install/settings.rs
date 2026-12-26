@@ -941,8 +941,9 @@ pub(crate) async fn stamp_pnpm_config_checksums(
         return;
     }
     let package_extensions = effective_package_extensions(manifest, ctx);
+    let written = |hash: aube_lockfile::pnpm::RecordedHash| hash.written().to_string();
     graph.package_extensions_checksum =
-        aube_lockfile::pnpm::package_extensions_checksum(&package_extensions);
+        aube_lockfile::pnpm::package_extensions_checksum(&package_extensions).map(written);
     if !is_pnpm {
         return;
     }
@@ -960,7 +961,7 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     // aborts pnpm's frozen install with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
     // So gate on the export, not on file existence. The reuse gates compare
     // against the same function's answer.
-    graph.pnpmfile_checksum = pnpmfiles.checksum().await;
+    graph.pnpmfile_checksum = pnpmfiles.checksum().await.map(written);
 }
 
 /// Finalize a freshly resolved graph for the lockfile write paths that
@@ -1603,7 +1604,7 @@ pub(crate) fn configure_resolver(
                 .is_some_and(aube_lockfile::LockfileKind::records_optional_importer_peers),
         )
         .with_peers_suffix_max_length(peers_suffix_max_length)
-        .with_patch_hashes(patch_hashes)
+        .with_patch_hashes(crate::patches::written_patch_hashes(patch_hashes))
         .with_exclude_links_from_lockfile(exclude_links_from_lockfile)
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)

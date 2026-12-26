@@ -256,7 +256,7 @@ The formats don't record the same of a project's dependencies. So a lockfile con
 
 What the database adds is in no converted `package-lock.json` or `bun.lock`: the package's row lists what its manifest has, and an entry needs a row that asks for it. A new lockfile of Nub's has both. npm and Bun take it and leave it as it is.
 
-Between pnpm and Nub the format is the same, so the lockfile is renamed. Then only the overrides, the addresses, the aliases, and [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Injected projects|what it says of the projects]] are adapted. Between two majors of pnpm it stays as it is.
+Between pnpm and Nub the format is the same, so the lockfile is renamed. Then only the overrides, the addresses, the aliases, the [checksums](#settings-pnpm-lockyaml-records) of pnpm 9, and [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Injected projects|what it says of the projects]] are adapted. Between two majors of pnpm it stays as it is.
 
 Yarn 2 and later have a project's patches in its ranges, in a section or in `resolutions`: `patch:foo@npm%3A1.0.0#~/.yarn/patches/foo.patch`. No other package manager reads these, and pnpm, Bun, npm 12, and Nub have `patchedDependencies` instead. So `nub pm use` puts the range from within in the place of each, and the file under the version that `yarn.lock` has ([[crates/nub-cli/src/pm_engine/yarn_patches.rs#YarnPatches]]). An entry of `resolutions` that only added the patch goes away. The files stay where they are. `nub import` leaves `package.json` alone, so it refuses such a project.
 
@@ -304,6 +304,15 @@ pnpm records its overrides, `packageExtensions`, patches, ignored optional depen
 | 9 | `package.json` |
 | 10 | `package.json` if it has the setting, else `pnpm-workspace.yaml`. `resolutions` counts as part of `overrides` |
 | 11 and later | `pnpm-workspace.yaml`. `resolutions` and the `pnpm` object are ignored |
+
+The checksums differ by major too:
+
+| pnpm | A patch | The pnpmfile | `packageExtensions` |
+| --- | --- | --- | --- |
+| 9 | MD5 in base32 | MD5 in base32, of the project's own file alone | MD5 in hex |
+| 10 and later | SHA-256 in hex | `sha256-` and base64 | `sha256-` and base64 |
+
+A frozen install refuses the other form ([[vendor/aube/crates/aube-lockfile/src/pnpm/checksum.rs#RecordedHash]] has both). Nub used to write the newer one in every project. So its frozen install takes that from a pnpm 9 project as well, and the next plain install writes the older one. Where the project doesn't say which pnpm it has, the checksums in the lockfile do.
 
 Overrides apply to a project's own `peerDependencies` too, so the lockfile holds the range that results. With `excludeLinksFromLockfile`, pnpm leaves `link:` dependencies out of the lockfile and takes them from the projects' manifests, as its hook left them.
 
@@ -618,5 +627,6 @@ Revision history.
 - 2026-12-25 — Added what happens to pnpm's denied builds in a switch to another package manager, measured on npm 11.21 and 12.2, Yarn 1.22, and Bun 1.5.
 - 2026-12-25 — Added what a switch from pnpm to Bun does with approved builds, measured on pnpm 10.34, 11.29, and 12.30, and Bun 1.5.
 - 2026-12-25 — Added what the other switches do with approved and denied builds, measured on npm 11.21 and 12.2, pnpm 10.34 and 11.29, Yarn 1.22, 3.8, and 4.19, and Bun 1.5.
+- 2026-12-25 — Added the checksums of pnpm 9, measured on 9.15.9 and 10.34.10.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.

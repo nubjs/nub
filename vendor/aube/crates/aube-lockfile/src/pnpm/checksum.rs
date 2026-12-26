@@ -25,12 +25,110 @@
 //!   `\r\n` normalized to `\n` and hashed to `sha256-<base64>`. A single
 //!   file returns that hash directly; multiple files hash the
 //!   comma-joined per-file hashes (over their sorted paths).
+//!
+//! That is pnpm 10 and later. Up to pnpm 9 they are an MD5: in base32 of the text of a
+//! patch or of the one pnpmfile a project can have, and in hex of the
+//! `packageExtensions` as JSON with sorted keys. [`RecordedHash`] holds both forms.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use md5::Md5;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
+
+/// The hash `pnpm-lock.yaml` records for a patch, the `packageExtensions` or the
+/// pnpmfile, as pnpm 10 and later write it and as pnpm 9 did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedHash {
+    sha256: String,
+    md5: String,
+}
+
+impl RecordedHash {
+    /// The form the project's pnpm writes.
+    pub fn written(&self) -> &str {
+        match aube_util::engine_context().pnpm_9_checksums {
+            true => &self.md5,
+            false => &self.sha256,
+        }
+    }
+
+    /// Whether `recorded` is this hash. SHA-256 counts in every project, because Nub
+    /// used to write it in those with pnpm 9 too.
+    pub fn matches(&self, recorded: &str) -> bool {
+        recorded == self.sha256 || recorded == self.written()
+    }
+
+    /// Whether `recorded` is this hash in either form, as in a lockfile that another
+    /// package manager takes over.
+    pub fn is_either(&self, recorded: &str) -> bool {
+        recorded == self.sha256 || recorded == self.md5
+    }
+}
+
+/// Whether pnpm 9 or older made this checksum: an MD5 has 26 digits in base32 and 32 in hex.
+fn is_pnpm_9(checksum: &str) -> bool {
+    matches!(checksum.len(), 26 | 32)
+}
+
+/// Whether the lockfile at `path` has checksums of pnpm 9 or older. One without any
+/// says nothing.
+pub fn has_pnpm_9_checksums(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let lines = std::io::BufReader::new(file).lines().map_while(Result::ok);
+    let mut header = lines.take_while(|line| line != "importers:");
+    header.any(|line| {
+        let row = line.trim().split_once(": ");
+        row.is_some_and(|(key, checksum)| {
+            matches!(
+                key,
+                "hash" | "packageExtensionsChecksum" | "pnpmfileChecksum"
+            ) && is_pnpm_9(checksum)
+        })
+    })
+}
+
+impl crate::LockfileGraph {
+    /// Whether it records a checksum as pnpm 10 and later make it.
+    pub fn has_pnpm_10_checksums(&self) -> bool {
+        let config = [&self.package_extensions_checksum, &self.pnpmfile_checksum];
+        let patches = self.patched_dependency_hashes.values();
+        let mut checksums = config.into_iter().flatten().chain(patches);
+        checksums.any(|checksum| !is_pnpm_9(checksum))
+    }
+}
+
+/// The value `patchedDependencies` records for a patch: `createHexHashFromFile`,
+/// and pnpm 9's `createBase32HashFromFile`. Both read CRLF as LF.
+pub fn patch_hash(content: &str) -> RecordedHash {
+    let content = content.replace("\r\n", "\n");
+    RecordedHash {
+        sha256: hex(&Sha256::digest(content.as_bytes())),
+        md5: md5_base32(content.as_bytes()),
+    }
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// RFC 4648 base32 of the MD5 of `bytes`, lowercase and without padding.
+fn md5_base32(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    // 128 bits are 25 digits and three bits more, which the last digit pads.
+    let bits = u128::from_be_bytes(Md5::digest(bytes).into());
+    (0..26)
+        .map(|digit| match digit {
+            25 => bits << 2,
+            _ => bits >> (123 - 5 * digit),
+        })
+        .map(|digit| char::from(ALPHABET[(digit & 31) as usize]))
+        .collect()
+}
 
 /// `sha256-<base64>` of `bytes`, matching pnpm's `createHash(...).
 /// digest('base64')` and `object-hash`'s `encoding: 'base64'` with the
@@ -46,13 +144,50 @@ fn sha256_base64_prefixed(bytes: &[u8]) -> String {
 /// yields `undefined` for an empty/absent object and the lockfile field
 /// is omitted. Otherwise serializes the object exactly as `object-hash`
 /// does under pnpm's options and hashes the result.
-pub fn package_extensions_checksum(extensions: &serde_json::Map<String, Value>) -> Option<String> {
+pub fn package_extensions_checksum(
+    extensions: &serde_json::Map<String, Value>,
+) -> Option<RecordedHash> {
     if extensions.is_empty() {
         return None;
     }
     let mut buf = Vec::new();
     write_object_entries(extensions.iter().map(|(k, v)| (k.as_str(), v)), &mut buf);
-    Some(sha256_base64_prefixed(&buf))
+    let mut json = String::new();
+    write_json_object(extensions.iter(), &mut json);
+    Some(RecordedHash {
+        sha256: sha256_base64_prefixed(&buf),
+        md5: hex(&Md5::digest(json)),
+    })
+}
+
+/// `JSON.stringify` of an object after `sort-keys` went through all of it.
+fn write_json_object<'a>(entries: impl Iterator<Item = (&'a String, &'a Value)>, out: &mut String) {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by_key(|(key, _)| *key);
+    out.push('{');
+    for (at, (key, value)) in entries.into_iter().enumerate() {
+        out.push_str(if at == 0 { "" } else { "," });
+        out.push_str(&Value::from(key.as_str()).to_string());
+        out.push(':');
+        write_json(value, out);
+    }
+    out.push('}');
+}
+
+fn write_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => write_json_object(map.iter(), out),
+        Value::Array(items) => {
+            out.push('[');
+            for (at, item) in items.iter().enumerate() {
+                out.push_str(if at == 0 { "" } else { "," });
+                write_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Number(number) => out.push_str(&js_number_string(number)),
+        Value::Null | Value::Bool(_) | Value::String(_) => out.push_str(&value.to_string()),
+    }
 }
 
 /// pnpm's `pnpmfileChecksum` (`createHashFromMultipleFiles`).
@@ -61,27 +196,39 @@ pub fn package_extensions_checksum(extensions: &serde_json::Map<String, Value>) 
 /// pnpm excludes the global pnpmfile. No paths hash as the empty string,
 /// which pnpm records when only the global pnpmfile has hooks. Paths are
 /// sorted before hashing to match pnpm, which sorts the file list first.
-pub fn pnpmfile_checksum(paths: &[PathBuf]) -> std::io::Result<String> {
+///
+/// pnpm 9 reads one local pnpmfile, so it has no form for several.
+pub fn pnpmfile_checksum(paths: &[PathBuf]) -> std::io::Result<RecordedHash> {
     let mut sorted: Vec<&PathBuf> = paths.iter().collect();
     sorted.sort();
-    if sorted.len() == 1 {
-        return hash_pnpmfile(sorted[0]);
-    }
-    let hashes = sorted
+    let mut hashes = sorted
         .iter()
         .map(|p| hash_pnpmfile(p))
-        .collect::<std::io::Result<Vec<String>>>()?;
-    Ok(sha256_base64_prefixed(hashes.join(",").as_bytes()))
+        .collect::<std::io::Result<Vec<RecordedHash>>>()?;
+    if hashes.len() == 1 {
+        return Ok(hashes.remove(0));
+    }
+    let joined = |form: fn(&RecordedHash) -> &str| {
+        let hashes: Vec<&str> = hashes.iter().map(form).collect();
+        hashes.join(",")
+    };
+    Ok(RecordedHash {
+        sha256: sha256_base64_prefixed(joined(|hash| &hash.sha256).as_bytes()),
+        md5: md5_base32(joined(|hash| &hash.md5).as_bytes()),
+    })
 }
 
 /// `@pnpm/crypto.hash`'s `createHashFromFile`: read the file as UTF-8,
 /// normalize CRLF → LF, then hash. Normalization makes the checksum
 /// stable across the line-ending a pnpmfile happens to be checked out
 /// with (Windows vs. POSIX).
-fn hash_pnpmfile(path: &Path) -> std::io::Result<String> {
+fn hash_pnpmfile(path: &Path) -> std::io::Result<RecordedHash> {
     let content = std::fs::read_to_string(path)?;
     let normalized = content.replace("\r\n", "\n");
-    Ok(sha256_base64_prefixed(normalized.as_bytes()))
+    Ok(RecordedHash {
+        sha256: sha256_base64_prefixed(normalized.as_bytes()),
+        md5: md5_base32(normalized.as_bytes()),
+    })
 }
 
 /// `object-hash`'s `dispatch` for a JSON value under pnpm's options
@@ -296,7 +443,7 @@ mod tests {
     fn package_extensions_simple_matches_pnpm() {
         let got = package_extensions_checksum(&pe(r#"{"a":{"dependencies":{"b":"1.0.0"}}}"#));
         assert_eq!(
-            got.as_deref(),
+            got.as_ref().map(|hash| hash.sha256.as_str()),
             Some("sha256-9yDK//Ix13a8CrWmJGIeVC0z1tCnQxNHOLTw47oh10s=")
         );
     }
@@ -305,7 +452,7 @@ mod tests {
     fn package_extensions_bool_and_number_match_pnpm() {
         let got = package_extensions_checksum(&pe(r#"{"k":{"optional":true,"count":3}}"#));
         assert_eq!(
-            got.as_deref(),
+            got.as_ref().map(|hash| hash.sha256.as_str()),
             Some("sha256-EOT4Rq2KGdwdUwAI9FuL2HmoawSWgN2C+QLiGsRhY20=")
         );
     }
@@ -362,7 +509,7 @@ mod tests {
             r#"{"pkg":{"bundledDependencies":["z","a","m"],"dependencies":{"x":"1"}}}"#,
         ));
         assert_eq!(
-            got.as_deref(),
+            got.as_ref().map(|hash| hash.sha256.as_str()),
             Some("sha256-9nkLQlH+XcJg38ygPgoq2a+Lz8cfE7PtUaAbUzni6oA=")
         );
     }
@@ -382,8 +529,9 @@ mod tests {
         // A realistic multi-selector `packageExtensions` block (public
         // packages only) exercising nested dependency maps, peer deps, a
         // `github:` spec, and an out-of-order `bundledDependencies` array.
-        // pnpm hashes objects and arrays unordered, so the same logical
+        // pnpm 10 hashes objects and arrays unordered, so the same logical
         // config written in any key/element order must hash identically.
+        // pnpm 9 sorts the keys only.
         // The exact byte stream is pinned to real object-hash output by
         // the focused vectors above.
         let canonical = package_extensions_checksum(&pe(r#"{
@@ -423,13 +571,48 @@ mod tests {
             "express@*": {"dependencies": {"compression": "1.7.4", "body-parser": "1.20.2"}}
         }"#));
 
-        assert_eq!(canonical, reordered);
+        assert_eq!(canonical.unwrap().sha256, reordered.unwrap().sha256);
+    }
+
+    /// pnpm 9.15.9: `createBase32HashFromFile` for a patch and the pnpmfile, and the
+    /// MD5 of the key-sorted JSON for the extensions.
+    #[test]
+    fn each_hash_has_the_form_pnpm_9_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".pnpmfile.cjs");
+        std::fs::write(&path, "hello\r\n").unwrap();
+        let pnpmfile = pnpmfile_checksum(&[path]).unwrap();
+        let extensions = package_extensions_checksum(&pe(
+            r#"{"b":{"peerDependenciesMeta":{"z":{"optional":true}}},"a@1":{"dependencies":{"y":"1","x":"2"}}}"#,
+        ));
+
+        assert_eq!(patch_hash("hello\n").md5, "wgkgvsjesljdi7dcgw2neyirqq");
+        assert_eq!(pnpmfile.md5, patch_hash("hello\n").md5);
+        assert_eq!(extensions.unwrap().md5, "ca891b32851a1186a444a6227daf8db4");
+        let [typed, printed] = [r#"{"a":{"n":1.0}}"#, r#"{"a":{"n":1}}"#]
+            .map(|json| package_extensions_checksum(&pe(json)).unwrap().md5);
+        assert_eq!(typed, printed, "a number is hashed as JavaScript prints it");
+    }
+
+    #[test]
+    fn a_lockfile_tells_which_pnpm_made_its_checksums() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pnpm-lock.yaml");
+        let patch = patch_hash("");
+        for (hash, is_pnpm_9) in [(&patch.md5, true), (&patch.sha256, false)] {
+            // An override can be for a package called `hash`.
+            let header = format!(
+                "overrides:\n  hash: 1.0.0\n\npatchedDependencies:\n  a@1.0.0:\n    hash: {hash}\n"
+            );
+            std::fs::write(&path, header).unwrap();
+            assert_eq!(has_pnpm_9_checksums(&path), is_pnpm_9, "{hash}");
+        }
     }
 
     #[test]
     fn pnpmfile_checksum_of_no_files_hashes_the_empty_string() {
         assert_eq!(
-            pnpmfile_checksum(&[]).unwrap(),
+            pnpmfile_checksum(&[]).unwrap().sha256,
             "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
         );
     }
@@ -442,7 +625,9 @@ mod tests {
         // sha256-<base64> of the exact bytes above.
         let expected = sha256_base64_prefixed(b"module.exports = { hooks: {} };\n");
         assert_eq!(
-            pnpmfile_checksum(std::slice::from_ref(&path)).unwrap(),
+            pnpmfile_checksum(std::slice::from_ref(&path))
+                .unwrap()
+                .sha256,
             expected
         );
     }
@@ -474,7 +659,7 @@ mod tests {
         let hb = sha256_base64_prefixed(b"second\n");
         let expected = sha256_base64_prefixed(format!("{ha},{hb}").as_bytes());
         assert_eq!(
-            pnpmfile_checksum(&[b.clone(), a.clone()]).unwrap(),
+            pnpmfile_checksum(&[b.clone(), a.clone()]).unwrap().sha256,
             expected
         );
     }

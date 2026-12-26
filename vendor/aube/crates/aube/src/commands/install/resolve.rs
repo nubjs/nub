@@ -597,7 +597,7 @@ pub(super) type InstallSelection<'a> =
 /// The project's own `packageExtensions`, without the bundled databases, whose
 /// entries change with the release and are no edit of the project's.
 pub(super) struct ProjectExtensions<'a> {
-    checksum: Option<String>,
+    checksum: Option<aube_lockfile::pnpm::RecordedHash>,
     entries: Vec<&'a aube_resolver::PackageExtension>,
 }
 
@@ -629,7 +629,7 @@ impl<'a> ProjectExtensions<'a> {
     /// extension adds. One that was removed doesn't show there.
     fn drift(&self, graph: &LockfileGraph, kind: LockfileKind) -> DriftStatus {
         if matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm) {
-            return graph.check_package_extensions_drift(self.checksum.as_deref());
+            return graph.check_package_extensions_drift(self.checksum.as_ref());
         }
         match aube_resolver::unapplied_extension(graph, self.entries.iter().copied()) {
             Some(selector) => DriftStatus::Stale {
@@ -727,6 +727,17 @@ fn lockfile_config_drift(
             only_fields: false,
         }));
     }
+    if !frozen
+        && kind == LockfileKind::Pnpm
+        && aube_util::engine_context().pnpm_9_checksums
+        && graph.has_pnpm_10_checksums()
+    {
+        return Ok(Some(ConfigDrift {
+            what: "checksums",
+            reason: "pnpm 9 refuses the ones that an earlier version wrote".to_string(),
+            only_fields: false,
+        }));
+    }
     let peers = (!frozen).then(|| peers_drift(graph, kind, config.settings, projects.manifests));
     if let Some(reason) = peers.flatten() {
         return Ok(Some(ConfigDrift {
@@ -800,7 +811,7 @@ fn pnpmfile_drift(
 ) -> DriftStatus {
     match expected {
         crate::pnpmfile::LockfileChecksum::Expected(checksum) if kind == LockfileKind::Pnpm => {
-            graph.check_pnpmfile_drift(checksum.as_deref())
+            graph.check_pnpmfile_drift(checksum.as_ref())
         }
         _ => DriftStatus::Fresh,
     }
@@ -965,6 +976,35 @@ pub fn adapt_projects(
     let own = super::workspace::into_workspace_frame(graph, root, dir)?;
     let changed = graph.adapt_projects(&read_projects(root), kind);
     super::workspace::into_project_frame(graph, root, &own);
+    Ok(changed)
+}
+
+/// Give the checksums in `graph`, read from a lockfile that goes over from another package
+/// manager, the form of the one that the project at `root` has now. `true` if one changed.
+/// One of something else stays, so a frozen install still refuses it.
+pub fn adapt_checksums(graph: &mut LockfileGraph, root: &Path) -> miette::Result<bool> {
+    let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
+        .map_err(miette::Report::new)?;
+    let extensions = crate::commands::with_settings_ctx(root, |ctx| {
+        super::settings::effective_package_extensions(&manifest, ctx)
+    });
+    let extensions = aube_lockfile::pnpm::package_extensions_checksum(&extensions);
+    // A patch that can't be read is the next install's error.
+    let (_, patches) = crate::patches::effective_patch_config(root).unwrap_or_default();
+    let recorded_patches = graph.patched_dependency_hashes.iter_mut();
+    let recorded = recorded_patches
+        .map(|(key, recorded)| (recorded, patches.get(key)))
+        .chain((graph.package_extensions_checksum.iter_mut()).map(|it| (it, extensions.as_ref())));
+    let mut changed = false;
+    for (recorded, own) in recorded {
+        if let Some(own) = own
+            && own.is_either(recorded)
+            && own.written() != recorded.as_str()
+        {
+            *recorded = own.written().to_string();
+            changed = true;
+        }
+    }
     Ok(changed)
 }
 
@@ -3676,16 +3716,20 @@ mod tests {
         }
     }
 
-    fn extensions(checksum: Option<&str>) -> ProjectExtensions<'static> {
+    fn hash_of(text: &str) -> aube_lockfile::pnpm::RecordedHash {
+        aube_lockfile::pnpm::patch_hash(text)
+    }
+
+    fn extensions(text: Option<&str>) -> ProjectExtensions<'static> {
         ProjectExtensions {
-            checksum: checksum.map(str::to_string),
+            checksum: text.map(hash_of),
             entries: Vec::new(),
         }
     }
 
-    fn graph_with_checksum(checksum: Option<&str>) -> (LockfileGraph, LockfileKind) {
+    fn graph_with_checksum(text: Option<&str>) -> (LockfileGraph, LockfileKind) {
         let graph = LockfileGraph {
-            package_extensions_checksum: checksum.map(str::to_string),
+            package_extensions_checksum: text.map(|text| hash_of(text).written().to_string()),
             ..Default::default()
         };
         (graph, LockfileKind::Aube)
@@ -3708,9 +3752,9 @@ mod tests {
     #[test]
     fn an_edit_of_the_package_extensions_reads_the_manifests_again() {
         for (written, now, expected) in [
-            (Some("sha256-old"), Some("sha256-edited"), true),
-            (None, Some("sha256-first"), true),
-            (Some("sha256-same"), Some("sha256-same"), false),
+            (Some("old"), Some("edited"), true),
+            (None, Some("first"), true),
+            (Some("same"), Some("same"), false),
             (None, None, false),
         ] {
             let locked = graph_with_checksum(written);
@@ -3718,7 +3762,7 @@ mod tests {
             assert_eq!(reads, expected, "{written:?} -> {now:?}");
         }
         // Without the check of the extensions nothing is out of date.
-        let locked = graph_with_checksum(Some("sha256-written"));
+        let locked = graph_with_checksum(Some("written"));
         assert!(!reads_all(&locked, None, &NO_HOOKS));
     }
 
@@ -3732,7 +3776,7 @@ mod tests {
             ..Default::default()
         }];
         let own = ProjectExtensions {
-            checksum: Some("sha256-extensions".into()),
+            checksum: Some(hash_of("extensions")),
             entries: entries.iter().collect(),
         };
         let reads = |version: &str, dependency: &str| {
@@ -3762,16 +3806,16 @@ mod tests {
     fn a_changed_pnpmfile_reads_the_manifests_again() {
         let locked = (
             LockfileGraph {
-                pnpmfile_checksum: Some("sha256-old-hooks".into()),
+                pnpmfile_checksum: Some(hash_of("old hooks").written().to_string()),
                 ..Default::default()
             },
             LockfileKind::Pnpm,
         );
         let reads = |expected: &LockfileChecksum| reads_all(&locked, None, expected);
-        let hooks = |checksum: &str| LockfileChecksum::Expected(Some(checksum.into()));
-        assert!(reads(&hooks("sha256-new-hooks")));
+        let hooks = |text: &str| LockfileChecksum::Expected(Some(hash_of(text)));
+        assert!(reads(&hooks("new hooks")));
         assert!(reads(&NO_HOOKS), "a removed pnpmfile is a change too");
-        assert!(!reads(&hooks("sha256-old-hooks")));
+        assert!(!reads(&hooks("old hooks")));
         assert!(!reads(&LockfileChecksum::Unchecked));
     }
 

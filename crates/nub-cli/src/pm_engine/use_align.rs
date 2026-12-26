@@ -697,7 +697,8 @@ fn align(
 /// name it is installed under, which pnpm would look up in the registry. A project of
 /// Nub's own can't name one of the registries, so its lockfile needs the addresses.
 /// Only pnpm goes by the directory that a project is published from, and by the pnpm that
-/// its lockfile pins. And a patch that the switch leaves out can't stay in the lockfile.
+/// its lockfile pins. A patch that the switch leaves out can't stay in the lockfile. And
+/// pnpm 9 makes the checksums in another way than pnpm 10 and later, and Nub.
 fn adapt_renamed(dir: &Path, adapts: &Adapts) -> Result<Vec<&'static str>> {
     let Adapts { root, target, .. } = *adapts;
     let (path, kind) = (dir.join(lockfile_name(target)), target_kind(target));
@@ -714,6 +715,9 @@ fn adapt_renamed(dir: &Path, adapts: &Adapts) -> Result<Vec<&'static str>> {
     }
     if (adapts.patches).is_some_and(|patches| patches.leave_unused_out_of(&mut graph)) {
         changed.push("patches");
+    }
+    if aube::commands::install::adapt_checksums(&mut graph, root).map_err(carry)? {
+        changed.push("checksums");
     }
     let recorded = (graph.overrides.clone(), graph.importers.clone());
     aube::commands::install::record_overrides(&mut graph, kind, root, dir).map_err(carry)?;

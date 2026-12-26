@@ -2102,6 +2102,20 @@ fn pnpm_yaml_writer(major: Option<u64>, version: Option<&str>) -> aube_util::Pnp
     }
 }
 
+/// Whether the pnpm of the project at `root` makes the checksums in its lockfile as
+/// pnpm 9 and older do. A pin that admits those and a later one, or no pin, leaves it to
+/// the lockfile.
+fn has_pnpm_9_checksums(declared: Option<&aube_semver::Range>, root: &Path) -> bool {
+    let admits = |range| {
+        let range = aube_semver::Range::parse(range).expect("a valid range");
+        declared.is_none_or(|declared| declared.intersects(&range))
+    };
+    match (admits("<10.0.0-0"), admits(">=10.0.0-0")) {
+        (older, later) if older != later => older,
+        _ => aube_lockfile::pnpm::has_pnpm_9_checksums(&root.join("pnpm-lock.yaml")),
+    }
+}
+
 /// How the exact pnpm pin `version` selects among overlapping overrides, or
 /// `None` for a range, which pins no one release.
 fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
@@ -3273,6 +3287,9 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         ConfigSurface::PnpmOrFresh => TagStandIn::Pnpm,
     };
     let declared_pnpm = pnpm_version.as_deref().and_then(aube_semver::Range::parse);
+    let pnpm_9_checksums = read_branded_pnpm_config
+        && (root.as_deref().or(cwd.as_deref()))
+            .is_some_and(|root| has_pnpm_9_checksums(declared_pnpm.as_ref(), root));
     // pnpm 9 turned `linkWorkspacePackages` off by default.
     let from_9 = aube_semver::Range::parse(">=9.0.0-0").expect("a valid range");
     let reaches_9 = (declared_pnpm.as_ref()).is_none_or(|pin| pin.intersects(&from_9));
@@ -3389,6 +3406,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
             matches!(&surface, ConfigSurface::NonPnpmCompat { role: "bun", .. });
         c.declared_pnpm = declared_pnpm;
         c.takes_deprecated_latest = bun_predates_1_4_4 || !c.pnpm_passes_deprecated();
+        c.pnpm_9_checksums = pnpm_9_checksums;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.patches_record_path = !pnpm_v11_incumbent;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;

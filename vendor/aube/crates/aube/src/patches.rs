@@ -10,6 +10,7 @@
 
 use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::patch_groups::{PatchNames, resolve_patched_by_version};
+use aube_lockfile::pnpm::RecordedHash;
 use miette::{Context, Result, miette};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -39,14 +40,9 @@ pub struct ResolvedPatch {
 }
 
 impl ResolvedPatch {
-    /// sha256 hex digest of the patch content, computed exactly the way
-    /// pnpm computes the `patchedDependencies` lockfile value
-    /// (`createHexHashFromFile`): the file is decoded as UTF-8 (lossy —
-    /// done at read time) and CRLF is normalized to LF before hashing,
-    /// so a patch authored on Windows hashes the same as on POSIX.
-    /// Folded into the graph hash (so a patched node lives at a distinct
-    /// virtual-store path) and written as the lockfile patch value, so
-    /// it must agree with pnpm byte-for-byte for `--frozen-lockfile`.
+    /// The SHA-256 of the patch text, folded into the graph hash so a patched
+    /// package lives at its own virtual-store path. CRLF counts as LF, so a patch
+    /// authored on Windows hashes the same.
     pub fn content_hash(&self) -> String {
         let normalized = self.content.replace("\r\n", "\n");
         let mut h = Sha256::new();
@@ -408,7 +404,7 @@ pub fn upsert_patched_dependency(cwd: &Path, key: &str, rel_patch_path: &str) ->
 }
 
 /// The manifest/workspace-declared patch config — `(selector → rel
-/// path, selector → sha256 hex of the patch file's current contents)`
+/// path, selector → hash of the patch file's current contents)`
 /// — for install's lockfile drift check
 /// ([`aube_lockfile::LockfileGraph::check_patched_dependencies_drift`]).
 /// Deliberately excludes lockfile-carried entries: drift compares the
@@ -416,19 +412,22 @@ pub fn upsert_patched_dependency(cwd: &Path, key: &str, rel_patch_path: &str) ->
 /// Errors on a declared-but-missing patch file, same as the linker.
 pub fn effective_patch_config(
     cwd: &Path,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, RecordedHash>)> {
     let resolved = load_patches_with_lockfile_entries(cwd, &BTreeMap::new())?;
     Ok(paths_and_hashes(&resolved))
 }
 
 fn paths_and_hashes(
     resolved: &BTreeMap<String, ResolvedPatch>,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+) -> (BTreeMap<String, String>, BTreeMap<String, RecordedHash>) {
     let mut paths = BTreeMap::new();
     let mut hashes = BTreeMap::new();
     for patch in resolved.values() {
         paths.insert(patch.key.clone(), patch.rel.clone());
-        hashes.insert(patch.key.clone(), patch.content_hash());
+        hashes.insert(
+            patch.key.clone(),
+            aube_lockfile::pnpm::patch_hash(&patch.content),
+        );
     }
     (paths, hashes)
 }
@@ -526,6 +525,16 @@ fn npm_records_drift(
     Ok(aube_lockfile::DriftStatus::Fresh)
 }
 
+/// The hashes of [`effective_patch_config`] as the project's pnpm writes them.
+pub(crate) fn written_patch_hashes(
+    hashes: BTreeMap<String, RecordedHash>,
+) -> BTreeMap<String, String> {
+    hashes
+        .into_iter()
+        .map(|(key, hash)| (key, hash.written().to_string()))
+        .collect()
+}
+
 /// Record the project's patch configuration on a freshly resolved
 /// graph so the lockfile writers emit it the way the owning package
 /// manager does: pnpm 10's `patchedDependencies: { hash, path }` block
@@ -536,9 +545,8 @@ fn npm_records_drift(
 /// `aube.patchedDependencies`, then workspace yaml — *replaces*
 /// whatever the graph carried: it is the user's intent, and keeping
 /// stale lockfile-carried entries would resurrect patches the user
-/// just `patch-remove`d. The hash is the sha256 hex of the patch file
-/// contents — exactly what pnpm computes and verifies on a frozen
-/// install. `kind` is the format the graph is written in.
+/// just `patch-remove`d. The hash is the one the project's pnpm computes
+/// and verifies on a frozen install. `kind` is the format the graph is written in.
 pub fn record_patches_on_graph(
     cwd: &Path,
     graph: &mut aube_lockfile::LockfileGraph,
@@ -563,7 +571,7 @@ pub fn record_patches_on_graph(
         }
     }
     graph.patched_dependencies = paths;
-    graph.patched_dependency_hashes = hashes;
+    graph.patched_dependency_hashes = written_patch_hashes(hashes);
     record_npm_patches(&resolved, graph, kind)
 }
 
@@ -604,7 +612,7 @@ pub(crate) fn complete_recorded_patches(
     let npms = is_from_npm_12.then(|| npm_records_drift(&resolved, graph));
     if let Some(Ok(aube_lockfile::DriftStatus::Fresh)) = npms {
         graph.patched_dependencies = paths;
-        graph.patched_dependency_hashes = hashes;
+        graph.patched_dependency_hashes = written_patch_hashes(hashes);
         return;
     }
     let recorded = graph.patched_dependencies.keys();
@@ -619,15 +627,14 @@ pub(crate) fn complete_recorded_patches(
         let known = graph.patched_dependencies.entry(key.clone());
         if known.or_insert_with(|| path.clone()) == path {
             let known = graph.patched_dependency_hashes.entry(key);
-            known.or_insert_with(|| hash.clone());
+            known.or_insert_with(|| hash.written().to_string());
         }
     }
-    let recorded = (
-        &graph.patched_dependencies,
-        &graph.patched_dependency_hashes,
-    );
     resolved.retain(|key, _| {
-        recorded.0.get(key) == paths.get(key) && recorded.1.get(key) == hashes.get(key)
+        let recorded = graph.patched_dependency_hashes.get(key);
+        let is_same = |(recorded, hash): (&String, &RecordedHash)| hash.is_either(recorded);
+        graph.patched_dependencies.get(key) == paths.get(key)
+            && recorded.zip(hashes.get(key)).is_some_and(is_same)
     });
     if let Err(error) = record_npm_patches(&resolved, graph, target) {
         tracing::debug!("npm's records of the patches left out: {error}");
