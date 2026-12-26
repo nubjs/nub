@@ -1008,6 +1008,16 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     } else {
         node_gyp_bootstrap::lazy_shim_bin_dir(&project_bin_dir)?
     });
+    if any_jailed && let Some(jail_env) = aube_util::engine_context().jail_env {
+        let project_dir = project_dir.to_path_buf();
+        // Blocking, because the embedder can have to download what it names.
+        let env = tokio::task::spawn_blocking(move || jail_env(&project_dir))
+            .await
+            .into_diagnostic()?;
+        for jail in jobs.iter_mut().filter_map(|job| job.jail.as_mut()) {
+            jail.embedder_env = env.clone();
+        }
+    }
 
     // Pass 2 (dependency-ordered, parallel within each phase): all jobs are
     // registered up front, but a job does not start until every EARLIER phase
@@ -1066,6 +1076,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let modules_dir_name = modules_dir_name.to_string();
     let should_save_side_effects_cache = side_effects_cache.should_save();
     let runs_again = side_effects_cache.runs_again();
+    let open_jail_named = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A required build's failure stops every LATER phase from starting, and
     // nothing else: the jobs already past the gate in the failing job's own
     // phase run to completion, so every failure among them is collected and
@@ -1098,6 +1109,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         let phase_remaining = phase_remaining.clone();
         let abort_after_phase = abort_after_phase.clone();
         let not_started = not_started.clone();
+        let open_jail_named = open_jail_named.clone();
         let task = crate::dep_chain::scope_current(async move {
             // The task owns a `phase_tx` clone until the guard below takes it,
             // so `changed()` can never see every sender dropped and the error
@@ -1211,6 +1223,15 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                     .unwrap_or_default();
                 let jail = job.jail.as_ref();
                 let _jail_home_cleanup = jail.map(aube_scripts::ScriptJailHomeCleanup::new);
+                if jail.is_some()
+                    && !aube_scripts::JAIL_LIMITS_ACCESS
+                    && !open_jail_named.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    tracing::warn!(
+                        code = aube_codes::warnings::WARN_AUBE_JAIL_LIMITS_ONLY_VARIABLES,
+                        "On Windows, `jailBuilds` only keeps environment variables back from install scripts. It doesn't limit their access to files or the network.",
+                    );
+                }
                 let run_hooks = async {
                     let mut ran_here = 0usize;
                     for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {

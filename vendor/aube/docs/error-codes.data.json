@@ -801,6 +801,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_JAIL_LIMITS_ONLY_VARIABLES",
+      "category": "Install lifecycle",
+      "description": "An install with `jailBuilds` ran a dependency's script on Windows. There the jail only keeps environment variables back and gives the script a temporary home. It limits neither files nor the network, as it does on macOS and Linux. Printed once per install, and only when a script runs.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED",
       "category": "Install lifecycle",
       "description": "Jailed builds were requested but node-gyp could not be prepared for them (a jailed script cannot bootstrap it itself). The install continues: builds that don't use node-gyp are unaffected, and one that does will fail with node-gyp's own error.",

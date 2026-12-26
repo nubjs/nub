@@ -28,8 +28,11 @@ use crate::named_registry::NamedRegistries;
 use crate::pkg::{MemberPick, PlainRanges};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
+
+/// See [`EngineContext::jail_env`].
+pub type JailEnv = fn(&Path) -> Vec<(OsString, OsString)>;
 
 /// See [`EngineContext::pending_node`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,6 +700,12 @@ pub struct EngineContext {
     /// dependencies, not for those of the root project and its members.
     pub dep_env: Vec<(OsString, OsString)>,
 
+    /// Further variables for scripts in the build jail. Their `HOME` is a temporary
+    /// folder, so an embedder names here what it keeps in the real one. An install that
+    /// runs such a script calls this once, outside the jail, with the project's folder.
+    /// `None` (default) adds nothing.
+    pub jail_env: Option<JailEnv>,
+
     /// A directory holding a resolvable `node`, supplied by an embedder that
     /// owns Node provisioning itself (`Embedder::runtime_switching = false`) and
     /// therefore leaves aube's runtime resolver inert. When the resolver
@@ -985,6 +994,7 @@ impl Default for EngineContext {
             path_prepends: Vec::new(),
             env_overlay: Vec::new(),
             dep_env: Vec::new(),
+            jail_env: None,
             runtime_node_dir: None,
             runtime_node_bin: None,
             runtime_node_version: None,
