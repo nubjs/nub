@@ -1,7 +1,7 @@
 use super::{jsonc::strip_jsonc, parse, raw::is_integrity_hash, source::split_ident, write};
 use crate::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
-use serde_json::json;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -3010,7 +3010,133 @@ proptest::proptest! {
         std::fs::write(file.path(), written(&graph, serde_json::json!({}))).unwrap();
         proptest::prop_assert_eq!(parse(file.path()).unwrap().overrides, graph.overrides);
     }
+
+    /// `s` and `t` each ship some of the packages and depend on others. The project has all
+    /// of them too, in the same version or in another.
+    #[test]
+    fn prop_what_a_package_ships_stays_with_it(
+        needs in proptest::array::uniform4(proptest::sample::subsequence(&SHIPPED[..], 0..=4)),
+        of_both in proptest::array::uniform2((
+            proptest::sample::subsequence(&SHIPPED[..], 0..=4),
+            proptest::sample::subsequence(&SHIPPED[..], 0..=2),
+        )),
+        is_same in proptest::bool::ANY,
+    ) {
+        let needs: BTreeMap<_, _> = SHIPPED.into_iter().zip(needs).collect();
+        // All that `from` leads to, but for `without` and what only that leads to.
+        let reached = |from: &[&'static str], without: &[&'static str]| {
+            let mut found = BTreeSet::new();
+            let mut queue = from.to_vec();
+            while let Some(name) = queue.pop() {
+                if !without.contains(&name) && found.insert(name) {
+                    queue.extend(&needs[name]);
+                }
+            }
+            found
+        };
+        let entry = |key: &str, version: &str, needs: &[&str], is_marked: bool| {
+            let name = super::source::bun_key_to_alias_name(key);
+            let needs: BTreeMap<_, _> = needs.iter().map(|name| (name, "^1.0.0")).collect();
+            let mut meta = serde_json::Map::new();
+            if !needs.is_empty() {
+                meta.insert("dependencies".into(), json!(needs));
+            }
+            if is_marked {
+                meta.insert("bundled".into(), true.into());
+            }
+            let mut meta = Value::Object(meta).to_string();
+            if meta != "{}" {
+                for (compact, spaced) in [("{", "{ "), ("}", " }"), (":", ": "), (",", ", ")] {
+                    meta = meta.replace(compact, spaced);
+                }
+            }
+            let sri = fake_sri('a');
+            let depth = key.replace("@x/", "").matches('/').count();
+            let row = format!(r#"    "{key}": ["{name}@{version}", "", {meta}, "{sri}"],"#);
+            ((depth, key.to_string()), row)
+        };
+
+        let mut entries = BTreeMap::new();
+        let mut shipped = BTreeMap::new();
+        let of_project = if is_same { "1.0.0" } else { "2.0.0" };
+        entries.extend(needs.iter().map(|(name, needs)| {
+            let needs = if is_same { needs.as_slice() } else { &[] };
+            entry(name, of_project, needs, false)
+        }));
+        for (owner, (ships, depends)) in ["s", "t"].into_iter().zip(&of_both) {
+            let lists = [ships.as_slice(), depends].concat();
+            entries.extend([entry(owner, "1.0.0", &lists, false)]);
+            // What a shipped package needs is beneath the one that ships it, whatever is above.
+            for name in reached(if is_same { ships } else { &lists }, &[]) {
+                let key = format!("{owner}/{name}");
+                entries.extend([entry(&key, "1.0.0", &needs[name], ships.contains(&name))]);
+            }
+            let own = depends.iter().copied().filter(|it| !ships.contains(it));
+            let own: Vec<_> = own.collect();
+            shipped.insert(format!("{owner}@1.0.0"), (reached(ships, &own), own));
+        }
+        let mut dependencies: BTreeMap<_, _> = SHIPPED.map(|name| (name, of_project)).into();
+        dependencies.extend([("s", "1.0.0"), ("t", "1.0.0")]);
+        let declared = dependencies.iter();
+        let declared = declared.map(|(name, range)| format!(r#"        "{name}": "{range}","#));
+        let lock = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+{}
+      }},
+    }},
+  }},
+  "packages": {{
+{}
+  }}
+}}
+"#,
+            declared.collect::<Vec<_>>().join("\n"),
+            entries.into_values().collect::<Vec<_>>().join("\n\n"),
+        );
+        let manifest = json!({ "name": "root", "dependencies": dependencies });
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &lock).unwrap();
+        let read = parse(file.path()).unwrap();
+        for (key, package) in &read.packages {
+            let has = package.bun_bundled.iter().map(|it| it.path.join("/"));
+            let has: BTreeSet<_> = has.collect();
+            let ships = shipped.get(key).into_iter().flat_map(|(ships, _)| ships);
+            let ships = ships.map(|it| it.to_string()).collect();
+            proptest::prop_assert_eq!(has, ships, "{} in\n{}", key, &lock);
+            let is_marked = package.extra_meta.contains_key("bundled");
+            proptest::prop_assert!(!is_marked, "{} in\n{}", key, &lock);
+        }
+        proptest::prop_assert_eq!(written(&read, manifest.clone()), lock.as_str());
+
+        // A resolve doesn't reach what's shipped.
+        let mut resolved = read.clone();
+        resolved.bun_file = Default::default();
+        let mut installed = BTreeSet::from(["s", "t"]);
+        for (key, (_, own)) in &shipped {
+            let owner = resolved.packages.get_mut(key).unwrap();
+            let is_own = |name: &String| own.contains(&name.as_str());
+            let names = owner.dependencies.keys().filter(|it| !is_own(it)).cloned();
+            owner.bundled_dependencies = names.collect();
+            owner.dependencies.retain(|name, _| is_own(name));
+            owner.bun_bundled.clear();
+            installed.extend(reached(own, &[]));
+        }
+        resolved.packages.retain(|_, it| {
+            it.version == of_project || installed.contains(it.name.as_str())
+        });
+        resolved.overlay_metadata_from(&read);
+        proptest::prop_assert_eq!(written(&resolved, manifest), lock);
+    }
 }
+
+const SHIPPED: [&str; 4] = ["@x/a", "b", "c", "d"];
 
 /// Non-registry specifier classes (github:, file:, link:, https:,
 /// workspace:) must parse into `LocalSource` rather than fall

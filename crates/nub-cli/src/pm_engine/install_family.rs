@@ -2956,9 +2956,10 @@ mod tests {
     }
 
     /// Seed nub's OWN canonical lockfile in `dir` so the stamp's "nub wrote its
-    /// neutral format" gate passes deterministically, whichever embedder
-    /// profile the test binary happens to have registered.
+    /// neutral format" gate passes. The profile has the lockfile's name, and a test beside
+    /// this one can register it at any time.
     fn seed_nub_lockfile(dir: &Path) {
+        super::super::identity::register();
         std::fs::write(
             dir.join(aube_lockfile::aube_lock_filename(dir)),
             "lockfileVersion: '9.0'\n",
