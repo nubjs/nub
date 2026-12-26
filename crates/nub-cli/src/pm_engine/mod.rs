@@ -1788,6 +1788,12 @@ fn apply_config_scope_as(
             role.display(),
             &unsupported_config::scan_unsupported_config(role, root),
         );
+        for missing in unsupported_config::missing_settings(role, root) {
+            eprint_dim(&format!(
+                "nub: `{}` ignored — {}.",
+                missing.field, missing.note
+            ));
+        }
     }
     Ok(())
 }
@@ -2198,24 +2204,24 @@ fn pnpm_npmrc_key_policy(major: Option<u64>) -> NpmrcKeyPolicy {
 }
 
 /// Emit one dim warning line per graph-shaping field nub ignored under the
-/// active PM's dialect. Color-gated: dim only when stderr is a terminal (or
-/// `FORCE_COLOR` set) and `NO_COLOR` is unset; otherwise plain. Suppressed
-/// entirely when nothing was ignored (the common, portable case).
+/// active PM's dialect. Suppressed entirely when nothing was ignored (the
+/// common, portable case).
 fn emit_scope_warnings(pm: &str, ignored: &[config_scope::IgnoredField]) {
-    if ignored.is_empty() {
-        return;
-    }
-    let dim = scope_warning_uses_dim();
     for f in ignored {
-        let line = format!(
+        eprint_dim(&format!(
             "nub: `{}` ignored — this project uses {pm}, which doesn't apply it. {}.",
             f.field, f.fix
-        );
-        if dim {
-            eprintln!("\x1b[2m{line}\x1b[0m");
-        } else {
-            eprintln!("{line}");
-        }
+        ));
+    }
+}
+
+/// One line on stderr, dim only when stderr is a terminal (or `FORCE_COLOR` set)
+/// and `NO_COLOR` is unset; otherwise plain.
+fn eprint_dim(line: &str) {
+    if scope_warning_uses_dim() {
+        eprintln!("\x1b[2m{line}\x1b[0m");
+    } else {
+        eprintln!("{line}");
     }
 }
 
