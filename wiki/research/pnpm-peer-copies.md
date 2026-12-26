@@ -212,7 +212,7 @@ Most copies would load the same packages as the project itself, and `dedupeInjec
 
 The link is made after the peers are bound and before equal copies are merged. A project that isn't resolved in this run, under `--filter`, is compared with what the lockfile has for it. With `sharedWorkspaceLockfile: false` every copy stays, because a project's own lockfile doesn't say what the others depend on.
 
-A frozen install in pnpm compares the `dependenciesMeta` of each project with the lockfile, and a plain one resolves again only for a difference. Nub writes the field in `pnpm-lock.yaml` as pnpm does, and in `nub.lock` for the injected dependencies alone. A frozen install takes a lockfile that has the field nowhere, since versions of Nub before the copies were locked wrote none.
+A frozen install in pnpm compares the `dependenciesMeta` of each project with the lockfile, and a plain one resolves again only for a difference. Nub writes the field in `pnpm-lock.yaml` as pnpm does, and in `nub.lock` for the injected dependencies alone. A frozen install takes a lockfile that has the field nowhere, since versions of Nub before the copies were locked wrote none. It also takes a `nub.lock` with the other fields that pnpm has of a project. Up to 0.11.9, a switch from pnpm left them there.
 
 npm, Yarn and Bun have nothing like it. Their lockfiles couldn't say which peers a copy has, so their projects get links.
 
