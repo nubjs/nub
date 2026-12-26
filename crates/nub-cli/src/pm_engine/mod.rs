@@ -600,13 +600,15 @@ pub(crate) fn run_node_gyp_bootstrap(args: &[String]) -> Result<i32> {
         Ok(binary) => {
             // node-gyp runs next, under the project's Node, so put that Node's
             // headers where node-gyp looks before it downloads them
-            // (`nub_core::node::headers`). Plain discovery, never provisioning:
+            // (`nub_core::node::headers`). Nub's own `node` does it too, but with
+            // `--node` a script's `node` isn't Nub. Plain discovery, never provisioning:
             // the version logic fires only where node-version-management puts
             // it. Best effort, since node-gyp's own download stays the fallback.
             if let Ok(node) = nub_core::node::discovery::discover_node(project) {
                 nub_core::node::headers::seed_node_gyp_cache(
                     node.path.as_std_path(),
                     &node.version.to_string(),
+                    &[],
                 );
             }
             println!("{}", binary.display());
@@ -2447,13 +2449,21 @@ fn pending_node(pin: &str) -> aube_util::PendingNode {
 
 /// The Node for scripts in the build jail ([`aube_util::EngineContext::jail_env`]). From
 /// their temporary `HOME` Nub's `node` finds none that Nub or nvm installed, and without
-/// the network it can't download one. Nothing when this fails too: a script that runs
-/// `node` then says why.
+/// the network it can't download one, nor the headers that node-gyp wants for it. Nothing
+/// when this fails too: a script that runs `node` then says why.
 fn jail_env(project: &Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let node =
         nub_core::node::discovery::discover_or_provision_node(&lifecycle_node_anchor(project));
     node.into_iter()
-        .map(|node| ("NODE_EXECUTABLE".into(), node.path.into_string().into()))
+        .flat_map(|node| {
+            [
+                ("NODE_EXECUTABLE".into(), node.path.into_string().into()),
+                (
+                    nub_core::node::headers::TEMPORARY_HOME_ENV.into(),
+                    "1".into(),
+                ),
+            ]
+        })
         .collect()
 }
 
