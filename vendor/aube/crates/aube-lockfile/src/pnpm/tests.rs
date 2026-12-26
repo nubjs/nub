@@ -7840,6 +7840,40 @@ fn npm_to_pnpm_conversion_omits_phantom_member_links_on_empty_root() {
     );
 }
 
+/// The root's peer on a workspace is a dependency like any other to pnpm, which
+/// refuses a lockfile without it. With `autoInstallPeers` off it records none.
+#[test]
+fn a_root_records_the_workspace_it_has_as_a_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = r#"{ "name": "root", "peerDependencies": { "a": "^1.0.0" } }"#;
+    let member = r#"{ "name": "a", "version": "1.0.0" }"#;
+    std::fs::create_dir_all(dir.path().join("packages/a")).unwrap();
+    std::fs::write(dir.path().join("packages/a/package.json"), member).unwrap();
+    let npm_lock = format!(
+        r#"{{ "lockfileVersion": 3, "packages": {{
+            "": {root},
+            "node_modules/a": {{ "resolved": "packages/a", "link": true }},
+            "packages/a": {member}
+        }} }}"#
+    );
+    let npm_path = dir.path().join("package-lock.json");
+    std::fs::write(&npm_path, npm_lock).unwrap();
+    let manifest = aube_manifest::parse_json(Path::new("package.json"), root.into()).unwrap();
+    let mut graph = crate::npm::parse(&npm_path, &manifest).unwrap();
+    for (auto_install_peers, expected) in
+        [(true, Some(("^1.0.0", "link:packages/a"))), (false, None)]
+    {
+        graph.settings.auto_install_peers = auto_install_peers;
+        let out = dir.path().join("pnpm-lock.yaml");
+        write(&out, &graph, &manifest).unwrap();
+        let written: yaml_serde::Value =
+            yaml_serde::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let a = &written["importers"]["."]["dependencies"]["a"];
+        let found = a["specifier"].as_str().zip(a["version"].as_str());
+        assert_eq!(found, expected, "{written:?}");
+    }
+}
+
 /// pnpm resolves an npm-aliased dep to the REAL package's node
 /// (`odd-alias: npm:is-odd@3.0.1` → the `is-odd@3.0.1` snapshot), so a
 /// patch declared on the registry name applies to the aliased install.

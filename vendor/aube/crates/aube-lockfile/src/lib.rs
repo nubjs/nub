@@ -12,6 +12,7 @@ mod override_blocks;
 mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
+mod project_links;
 mod projects;
 mod recorded_projects;
 mod registries;
@@ -39,6 +40,7 @@ pub use merge::{MergeReport, merge_branch_lockfiles, merge_conflicted_lockfile};
 pub use override_blocks::{
     Projects, linked_directories, project_blocks, project_ident, without_peers,
 };
+pub use project_links::{LinkChecks, ProjectChecks};
 pub use projects::{ProjectFold, locked_key};
 pub use recorded_projects::{EditedLockfile, project_label};
 pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registry_in_key};

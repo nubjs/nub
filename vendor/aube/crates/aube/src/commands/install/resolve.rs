@@ -1,11 +1,13 @@
 use crate::commands::locked_versions::{LockedGate, LockedPolicy};
 use crate::progress::InstallProgress;
 use aube_lockfile::{
-    DirectDep, DriftStatus, EditedLockfile, LocalSource, LockfileGraph, LockfileKind,
-    SectionPrecedence, UnlinkedMember, declared_dependencies,
+    DirectDep, DriftStatus, EditedLockfile, LinkChecks, LocalSource, LockfileGraph, LockfileKind,
+    ProjectChecks, SectionPrecedence, UnlinkedMember, declared_dependencies,
 };
 use aube_registry::RegistryPackage;
 use aube_resolver::ReadPackageHook;
+use aube_util::EngineContext;
+use aube_util::pkg::MemberPick;
 use miette::{Context, miette};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1026,6 +1028,9 @@ fn compares_local_manifests(kind: LockfileKind) -> bool {
 /// comparison sees only the specifier, which reads the same after the package
 /// behind it changes.
 ///
+/// A workspace project is first held against the dependencies on it, by what
+/// [`link_checks`] says of its package manager.
+///
 /// Manifests are compared for the pnpm format (`pnpm-lock.yaml` and
 /// `nub.lock`), because a re-resolve can answer drift there, and for
 /// `package-lock.json`, where npm links a `file:` directory and records its
@@ -1073,6 +1078,13 @@ fn local_package_drift(
         let reason = format!("{} is recorded at an absolute path", local.specifier());
         return DriftStatus::Stale { reason };
     }
+    let overrides = overrides_that_apply(manifest, ws_config, graph);
+    let checks = link_checks(&aube_util::engine_context(), kind, frozen.is_some());
+    if let stale @ DriftStatus::Stale { .. } =
+        graph.check_project_links(project.projects(), &overrides, checks)
+    {
+        return stale;
+    }
     if !compares_local_manifests(kind) || frozen.is_some() && frozen_accepts_local_drift(kind) {
         return DriftStatus::Fresh;
     }
@@ -1095,9 +1107,6 @@ fn local_package_drift(
     {
         return DriftStatus::Stale { reason };
     }
-    let mut overrides = manifest.overrides_map();
-    overrides.extend(ws_config.overrides.clone());
-    overrides.extend(graph.overrides.clone());
     let mut ignored_optional = manifest.pnpm_ignored_optional_dependencies();
     ignored_optional.extend(ws_config.ignored_optional_dependencies.iter().cloned());
     ignored_optional.extend(graph.ignored_optional_dependencies.iter().cloned());
@@ -1154,6 +1163,71 @@ async fn frozen_local_drift(
         local_package_drift(graph, kind, project, &packages, None),
         DriftStatus::Stale { .. }
     ))
+}
+
+/// What an install checks of the workspace projects that a lockfile of `kind` links. A
+/// frozen one refuses what the project's own package manager refuses, and any other one
+/// repairs whatever that tool would.
+fn link_checks(ctx: &EngineContext, kind: LockfileKind, frozen: bool) -> LinkChecks {
+    let name_alone = ProjectChecks {
+        version: false,
+        name: true,
+    };
+    match kind {
+        // These have no such links: the reader finds the projects for each range.
+        LockfileKind::Yarn | LockfileKind::YarnBerry => LinkChecks::default(),
+        // As pnpm 12, which leaves these two alone because a Docker build can lack the
+        // folder of a project, and by the catalog's range as well.
+        LockfileKind::Aube => LinkChecks {
+            gone: !frozen,
+            unlisted: !frozen,
+            ..LinkChecks::ALL
+        },
+        LockfileKind::Bun => LinkChecks {
+            catalog: name_alone,
+            peer: name_alone,
+            ..LinkChecks::ALL
+        },
+        // npm links every workspace at the root, whatever range the root has for it, and
+        // `npm ci` also a folder that is gone or not a workspace.
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => LinkChecks {
+            root: name_alone,
+            gone: !frozen,
+            unlisted: !frozen,
+            ..LinkChecks::ALL
+        },
+        // Only a declared release says what CI's pnpm refuses. pnpm 11 has the checks in
+        // its frozen install alone.
+        LockfileKind::Pnpm => {
+            let since_12 = |minor| ctx.declared_pnpm.is_some() && ctx.pnpm_reaches((12, minor, 0));
+            let frozen_11 =
+                frozen && ctx.pnpm_reaches((11, 28, 0)) && !ctx.pnpm_reaches((12, 0, 0));
+            LinkChecks {
+                plain: ProjectChecks {
+                    version: !frozen || frozen_11 || since_12(19),
+                    name: since_12(19),
+                },
+                // pnpm before 12 links a project at any version for these.
+                workspace: ProjectChecks {
+                    version: frozen_11 || since_12(15),
+                    name: since_12(15),
+                },
+                // No frozen install looks into the catalog, and pnpm 12 never does. (From
+                // 11.28 pnpm refuses a link from a catalog even where it fits.)
+                catalog: match frozen || ctx.member_pick == MemberPick::Pnpm12 {
+                    true => ProjectChecks::default(),
+                    false => ProjectChecks::ALL,
+                },
+                root: ProjectChecks::ALL,
+                peer: match frozen_11 {
+                    true => ProjectChecks::default(),
+                    false => ProjectChecks::ALL,
+                },
+                gone: !frozen || frozen_11,
+                unlisted: !frozen,
+            }
+        }
+    }
 }
 
 /// Whether `--frozen-lockfile` installs a lockfile whose local packages'
@@ -1785,6 +1859,18 @@ pub(crate) fn check_patch_drift(
     ))
 }
 
+/// The overrides of the project and those its lockfile was made with.
+fn overrides_that_apply(
+    manifest: &aube_manifest::PackageJson,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    graph: &LockfileGraph,
+) -> aube_util::overrides::OverrideMap {
+    let mut overrides = manifest.overrides_map();
+    overrides.extend(ws_config.overrides.clone());
+    overrides.extend(graph.overrides.clone());
+    overrides
+}
+
 /// Whether the frozen install that follows [`check_patch_drift`]'s caller would refuse the
 /// trimmed `graph` for what the lockfile lacked before.
 pub(crate) fn lacks_what_projects_ask(
@@ -1803,8 +1889,11 @@ pub(crate) fn lacks_what_projects_ask(
         read: &|path| aube_manifest::PackageJson::from_path(path).ok(),
     };
     let asked_by = aube_resolver::AskedBy::Projects;
+    let checks = link_checks(&aube_util::engine_context(), kind, true);
+    let overrides = overrides_that_apply(manifest, ws_config, graph);
     Ok(
         graph.check_frozen_projects(kind, projects) != DriftStatus::Fresh
+            || graph.check_project_links(projects, &overrides, checks) != DriftStatus::Fresh
             || unasked_npm_dependency(graph, kind, projects, ws_config, asked_by).is_some(),
     )
 }
@@ -2582,6 +2671,87 @@ mod tests {
     use crate::pnpmfile::LockfileChecksum;
 
     const NO_HOOKS: LockfileChecksum = LockfileChecksum::Expected(None);
+
+    #[test]
+    fn each_package_manager_checks_the_projects_its_lockfile_links() {
+        let named = |checks: LinkChecks| {
+            let mut found = Vec::new();
+            let mut add = |kind: &str, version: bool, name: bool| match (version, name) {
+                (true, true) => found.push(kind.to_string()),
+                (true, false) => found.push(format!("{kind} version")),
+                (false, true) => found.push(format!("{kind} name")),
+                (false, false) => {}
+            };
+            for (kind, of) in [("plain", checks.plain), ("workspace", checks.workspace)] {
+                add(kind, of.version, of.name);
+            }
+            for (kind, of) in [
+                ("no catalog", checks.catalog),
+                ("no root", checks.root),
+                ("no peer", checks.peer),
+            ] {
+                add(kind, !of.version, !of.name);
+            }
+            found.extend(checks.gone.then(|| "gone".to_string()));
+            found.extend(checks.unlisted.then(|| "unlisted".to_string()));
+            found.join(", ")
+        };
+        let all = "plain, workspace, gone, unlisted";
+        let bun = "plain, workspace, no catalog version, no peer version, gone, unlisted";
+        let before_12 = "plain version, gone, unlisted";
+        for (package_manager, frozen, plain) in [
+            (
+                "npm",
+                "plain, workspace, no root version",
+                "plain, workspace, no root version, gone, unlisted",
+            ),
+            ("bun", bun, bun),
+            ("nub", "plain, workspace", all),
+            ("pnpm", "no catalog", before_12),
+            ("pnpm 10.34.10", "no catalog", before_12),
+            ("pnpm 11.27.1", "no catalog", before_12),
+            (
+                "pnpm 11.28.0",
+                "plain version, workspace version, no catalog, no peer, gone",
+                before_12,
+            ),
+            (
+                "pnpm 12.14.0",
+                "no catalog",
+                "plain version, no catalog, gone, unlisted",
+            ),
+            (
+                "pnpm 12.15.0",
+                "workspace, no catalog",
+                "plain version, workspace, no catalog, gone, unlisted",
+            ),
+            (
+                "pnpm 12.19.0",
+                "plain, workspace, no catalog",
+                "plain, workspace, no catalog, gone, unlisted",
+            ),
+        ] {
+            let pnpm = package_manager.strip_prefix("pnpm ");
+            let ctx = EngineContext {
+                declared_pnpm: pnpm.and_then(aube_semver::Range::parse),
+                member_pick: match pnpm.and_then(|it| it.split('.').next()) {
+                    Some("12") => MemberPick::Pnpm12,
+                    Some("11") => MemberPick::Pnpm11,
+                    _ => MemberPick::Pnpm10,
+                },
+                ..Default::default()
+            };
+            let kind = match package_manager {
+                "npm" => LockfileKind::Npm,
+                "bun" => LockfileKind::Bun,
+                "nub" => LockfileKind::Aube,
+                _ => LockfileKind::Pnpm,
+            };
+            let of = |frozen| named(link_checks(&ctx, kind, frozen));
+            assert_eq!(of(true), frozen, "{package_manager}, frozen");
+            assert_eq!(of(false), plain, "{package_manager}");
+        }
+    }
 
     fn extensions(checksum: Option<&str>) -> ProjectExtensions<'static> {
         ProjectExtensions {

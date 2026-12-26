@@ -62,8 +62,8 @@ impl LockfileGraph {
 
     /// What makes the package manager that writes a `kind` lockfile refuse this one under
     /// `--frozen-lockfile`, of all that [`Self::check_drift`] can't see: a workspace
-    /// project it lacks, or that it has under another name or at a version that a sibling's
-    /// range no longer admits.
+    /// project it lacks, or that it has under another name. [`Self::check_project_links`]
+    /// has the versions.
     ///
     /// Nub installs a lockfile that has too much without that part. Bun refuses one with a
     /// project that left the workspace, and pnpm since 11.28 and 12.8 one with a project
@@ -114,32 +114,6 @@ impl LockfileGraph {
                 return stale(format!(
                     "{importer} is named {name}, which the lockfile doesn't have"
                 ));
-            }
-            let text = |value: Option<&'_ Value>| Some(value?.as_str()?.to_string());
-            let versions = text(change.recorded).zip(text(change.now.as_ref()));
-            let Some((recorded, now)) = versions.filter(|_| change.field == "version") else {
-                continue;
-            };
-            let left_behind = |(path, manifest): &(String, PackageJson)| {
-                let sections = [
-                    &manifest.dependencies,
-                    &manifest.dev_dependencies,
-                    &manifest.optional_dependencies,
-                ];
-                let ranges = sections.into_iter().filter_map(|it| it.get(name));
-                let mut plain = ranges.filter(|range| !range.starts_with("workspace:"));
-                let range = plain.find(|range| binds(range, &recorded) && !binds(range, &now))?;
-                let owner = project_label(path);
-                Some(format!(
-                    "{owner} asks for {name} {range}, but {importer} has version {now}"
-                ))
-            };
-            // npm links a project at the root whatever the root asks for.
-            let mut askers = projects.manifests.iter();
-            let asks =
-                askers.find_map(|it| left_behind(it).filter(|_| !kind.is_npm() || it.0 != "."));
-            if let Some(reason) = asks {
-                return stale(reason);
             }
         }
         DriftStatus::Fresh
