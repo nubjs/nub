@@ -1635,6 +1635,7 @@ fn apply_detached_config_scope() {
         c.database_extends_first = false;
         c.manifest_extensions = None;
         c.legacy_peer_deps = false;
+        c.pnpm_only_settings = &[];
         c.root_path_peers = Default::default();
     });
 }
@@ -1664,6 +1665,7 @@ pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
         // An npm project's `min-release-age` says nothing to pnpm.
         c.npm_release_age = false;
         c.legacy_peer_deps = false;
+        c.pnpm_only_settings = &[];
     });
     apply_config_scope_as(config_scope::Role::Pnpm, root, ConfigScopeNoise::Silent)
 }
@@ -3285,6 +3287,15 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         ConfigSurface::NonPnpmCompat { role: "npm", dir } => Some(npm_source_defaults(dir)),
         _ => None,
     };
+    // Both install the peers that are missing and refuse a lockfile without them. pnpm's
+    // other peer settings are read: the lockfiles they lead to are accepted.
+    let pnpm_only_settings: &[&str] = match &surface {
+        ConfigSurface::NonPnpmCompat {
+            role: "npm" | "bun",
+            ..
+        } => &["autoInstallPeers"],
+        _ => &[],
+    };
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.pnpm_reads_manifest = !pnpm_v11_incumbent;
@@ -3295,6 +3306,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.ci_freezes_preferred_lockfile = pnpm_v11_incumbent;
         c.vendor_variables_mean_ci = read_branded_pnpm_config;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
+        c.pnpm_only_settings = pnpm_only_settings;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
         c.weighs_versions = matches!(&surface, ConfigSurface::PnpmOrFresh);

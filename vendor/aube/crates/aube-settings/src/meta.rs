@@ -238,6 +238,19 @@ pub fn is_layout_npmrc_key(key: &str) -> bool {
         .any(|meta| meta.layout && meta.npmrc_keys.contains(&key) && is_supported(meta.name))
 }
 
+/// Whether `setting` is one of [`aube_util::EngineContext::pnpm_only_settings`].
+pub fn is_pnpm_only(setting: &str) -> bool {
+    let context = aube_util::engine_context();
+    context.pnpm_only_settings.contains(&setting)
+}
+
+/// [`is_pnpm_only`] for an `.npmrc` key, under any of the setting's aliases.
+pub fn is_pnpm_only_npmrc_key(key: &str) -> bool {
+    let context = aube_util::engine_context();
+    let mut settings = context.pnpm_only_settings.iter();
+    settings.any(|name| find(name).is_some_and(|meta| meta.npmrc_keys.contains(&key)))
+}
+
 /// Whether an `.npmrc` key spells a setting that no pnpm release has, under any
 /// of its aliases.
 pub fn is_not_in_pnpm_npmrc_key(key: &str) -> bool {

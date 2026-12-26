@@ -956,6 +956,9 @@ mod config_set {
 
     /// Why a `.npmrc` line for `key` does nothing in the project around `dir`.
     fn not_read(dir: &Path, key: &str) -> String {
+        if aube_settings::is_pnpm_only_npmrc_key(key) {
+            return format!("this project's package manager has no `{key}`");
+        }
         match nub_core::pm::resolve::declared_pm_version(dir, "pnpm") {
             Some(version) if !npmrc_setting_counts(key) => {
                 format!("this project uses pnpm {version}, which doesn't read `{key}` from .npmrc")
@@ -967,6 +970,10 @@ mod config_set {
     /// What sets `meta` where no file does. An `AUBE_*` variable is never offered:
     /// `env_prefix: None` means nub does not read the engine's env family.
     fn for_one_command(meta: &SettingMeta) -> Option<String> {
+        if aube_settings::is_pnpm_only(meta.name) {
+            let npm = engine_context().peer_hoisting == aube_util::PeerHoisting::Npm;
+            return npm.then(|| "set npm's `legacy-peer-deps` instead".to_string());
+        }
         if let Some(flag) = meta.cli_flags.first() {
             return Some(format!("pass `--{flag}=<value>` on the command line"));
         }
@@ -1164,10 +1171,10 @@ mod config_set {
         const KINDS: &[(&str, &[&str])] = &[
             ("", NPMRC),
             ("nub@0.11.8", NPMRC),
-            ("npm@12.2.0", NPMRC),
+            ("npm@12.2.0", NPMRC_WITHOUT_PEERS),
             ("yarn@1.22.22", NPMRC),
             ("yarn@4.9.2", NPMRC),
-            ("bun@1.5.0", NPMRC),
+            ("bun@1.5.0", NPMRC_WITHOUT_PEERS),
             ("deno@2.5.0", NPMRC),
             ("pnpm@9.15.9", NPMRC),
             ("pnpm@10.4.1", NPMRC),
@@ -1179,6 +1186,15 @@ mod config_set {
         const NPMRC: &[&str] = &[
             "addMissingPeerTypes",
             "autoDedupe",
+            "dedupeInjectedDeps",
+            "globalBinDir",
+            "globalDir",
+            "lockfile.includeResolutionSettings",
+        ];
+        const NPMRC_WITHOUT_PEERS: &[&str] = &[
+            "addMissingPeerTypes",
+            "autoDedupe",
+            "autoInstallPeers",
             "dedupeInjectedDeps",
             "globalBinDir",
             "globalDir",

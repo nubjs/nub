@@ -13986,10 +13986,11 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
     ];
     let registry = Registry::start(&packages);
     // An npm lockfile records no peer, so each install works them out again. The root's
-    // names every project too, without its packages.
-    for (manager, file) in [
-        (None, "nub.lock"),
-        (Some("npm@11.0.0"), "package-lock.json"),
+    // names every project too, without its packages. And npm installs the peer that
+    // `needs` lacks, whatever `autoInstallPeers` says.
+    for (manager, file, installs_peers) in [
+        (None, "nub.lock", false),
+        (Some("npm@11.0.0"), "package-lock.json", true),
     ] {
         let project = registry.project();
         let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
@@ -14026,7 +14027,8 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
                 let backend = version_at(&found_from(&needs, "backend"));
                 assert_eq!(backend, version, "{file} {install:?}: {name}");
             }
-            for (name, takes_it) in [("alone", false), ("both", true), ("without", false)] {
+            let without = ("without", installs_peers);
+            for (name, takes_it) in [("alone", false), ("both", true), without] {
                 let dir = project.dir.join(name);
                 let lockfile = std::fs::read_to_string(dir.join(file)).unwrap();
                 let recorded = lockfile.contains("wants@1.0.0(backend@2.0.0)");
@@ -14045,7 +14047,9 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
             .map(|it| it["importer"].as_str().unwrap())
             .collect();
         from.dedup();
-        assert_eq!(from, [".", "both", "high", "low"], "{file}");
+        let mut having = vec![".", "both", "high", "low"];
+        having.extend(installs_peers.then_some("without"));
+        assert_eq!(from, having, "{file}");
     }
 }
 
@@ -25223,6 +25227,7 @@ fn legacy_peers_registry() -> Registry {
                 "#!/usr/bin/env node\nconsole.log(require('host'))",
             )
         },
+        manager("npm@11.21.3"),
         manager("pnpm@11.29.1"),
         manager("yarn@1.22.22"),
         manager("bun@1.5.0"),
@@ -25523,6 +25528,87 @@ fn a_switch_from_npm_says_that_legacy_peer_deps_has_no_effect() {
         project.nub(&["install", "--frozen-lockfile"]);
         assert_eq!(project.load("plugin"), "host 2.0.0", "{to}");
     }
+}
+
+/// npm and Bun refuse a lockfile without the peers that pnpm's `auto-install-peers=false`
+/// leaves out, so it doesn't count in their projects. Only a line in the project's own
+/// `.npmrc` gets a note.
+#[test]
+fn pnpms_auto_install_peers_does_not_count_in_npm_and_bun_projects() {
+    let registry = legacy_peers_registry();
+    let project_of = |manager: &str| {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": manager,
+            "dependencies": { "plugin": "1.0.0" }, "peerDependencies": { "other": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+    let install = |project: &Project, variable: &str| {
+        let mut install = project.command(&["install"]);
+        let install = install.env("CI", "false").env(variable, "false").output();
+        let install = install.expect("spawn nub");
+        let said = String::from_utf8_lossy(&install.stderr).into_owned();
+        assert!(install.status.success(), "{said}");
+        said
+    };
+    let has_peers = |project: &Project, case: &str| {
+        assert_eq!(project.load("plugin"), "host 1.0.0", "{case}");
+        assert_eq!(project.installed("other"), "1.0.0", "{case}");
+    };
+    let users = registry.project().home.join(".npmrc");
+    std::fs::create_dir_all(users.parent().unwrap()).unwrap();
+    const VARIABLE: &str = "npm_config_auto_install_peers";
+    for (manager, lockfile) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("bun@1.5.0", "bun.lock"),
+    ] {
+        for (place, key) in [
+            ("project", "auto-install-peers"),
+            ("project", "autoInstallPeers"),
+            ("user", "auto-install-peers"),
+            ("environment", VARIABLE),
+        ] {
+            let case = format!("{manager}, {key} from the {place}");
+            let project = project_of(manager);
+            match place {
+                "project" => project.configure(&format!("{key}=false")),
+                "user" => std::fs::write(&users, format!("{key}=false\n")).unwrap(),
+                _ => {}
+            }
+            let said = install(&project, if key == VARIABLE { key } else { "UNUSED" });
+            has_peers(&project, &case);
+            let noted = said.contains(&format!("`{key}` ignored"));
+            assert_eq!(noted, place == "project", "{case}: {said}");
+
+            let locked = project.read(lockfile);
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            project.nub(&["install", "--frozen-lockfile"]);
+            has_peers(&project, &case);
+            assert_eq!(project.read(lockfile), locked, "{case}");
+            let _ = std::fs::remove_file(&users);
+        }
+    }
+
+    for manager in [concat!("nub@", env!("CARGO_PKG_VERSION")), "pnpm@10.34.9"] {
+        for variable in ["UNUSED", VARIABLE] {
+            let project = project_of(manager);
+            if variable != VARIABLE {
+                project.configure("auto-install-peers=false");
+            }
+            let said = install(&project, variable);
+            assert_eq!(project.load("plugin"), "no host", "{manager}, {variable}");
+            assert!(!said.contains("ignored"), "{manager}, {variable}: {said}");
+        }
+    }
+
+    // A switch goes by the rules of the package manager the project gets.
+    let project = project_of("pnpm@10.34.9");
+    project.configure("auto-install-peers=false");
+    install(&project, "UNUSED");
+    let said = project.nub(&["pm", "use", "npm@11.21.3"]);
+    assert!(said.contains("doesn't read auto-install-peers"), "{said}");
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.installed("other"), "1.0.0", "after a switch to npm");
 }
 
 /// What a tag stands for while its version is too new, see `aube_util::TagStandIn`.
