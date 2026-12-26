@@ -981,9 +981,11 @@ pub(crate) fn apply_hoisted_peer_contexts(
 ///   written lockfile holds only the repairs its source recorded.
 /// * Nothing is fetched. A peer that pnpm would take from the registry because only the
 ///   root has it, from a path ([`RootPathPeers`]), is left out of the lockfile.
+/// * npm and Bun give a package its own dependency where Yarn 2 and later give it the parent's.
 pub fn peer_pass_for_import(
     mut graph: LockfileGraph,
     kind: LockfileKind,
+    target: LockfileKind,
     project_dir: &std::path::Path,
     lockfile_per_project: bool,
 ) -> LockfileGraph {
@@ -1006,7 +1008,8 @@ pub fn peer_pass_for_import(
     graph.npm_tree.clear();
     graph.kept_npm_copies.clear();
     let options = PeerContextOptions {
-        parent_replaces_dependency: kind == LockfileKind::YarnBerry,
+        parent_replaces_dependency: kind == LockfileKind::YarnBerry
+            && target.records_peer_contexts(),
         root_path_peers: aube_util::engine_context().root_path_peers,
         ..PeerContextOptions::default()
     };
@@ -1049,11 +1052,8 @@ pub fn resolve_lockfile_peers(
     extensions: &[PackageExtension],
     mut filter: impl FnMut(&mut LockfileGraph),
 ) -> LockfileGraph {
-    for pkg in graph.packages.values_mut() {
-        pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
-    }
-    root_path::unlink_own_paths(options.root_path_peers, &mut graph);
     repair_lockfile_peers(&mut graph, extensions);
+    root_path::unlink_own_paths(options.root_path_peers, &mut graph);
     let options = &PeerContextOptions {
         hoisting: PeerHoisting::Placed,
         candidate_peers: CandidatePeers::Needed,

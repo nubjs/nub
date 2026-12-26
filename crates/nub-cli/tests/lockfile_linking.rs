@@ -2529,6 +2529,104 @@ fn a_converted_lockfile_is_what_a_resolve_writes() {
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
+/// npm and Bun look for a peer beside the package and above it, and `npm ci` refuses a lockfile
+/// where that is a version out of range. Yarn's lockfile doesn't say which version a package
+/// gets, so a conversion picks the locked one that a resolve picks.
+#[test]
+fn a_converted_lockfile_has_a_package_where_it_finds_its_peers() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        runs: true,
+        ..package(spec, "")
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["core@1.0.0"],
+            ..package("first@1.0.0", "")
+        },
+        Package {
+            dependencies: &["core@2.0.0", "plugin@1.0.0"],
+            ..package("tool@1.0.0", "module.exports = require('plugin')")
+        },
+        Package {
+            peers: &["core@^2.0.0"],
+            ..package("plugin@1.0.0", "module.exports = require('core')")
+        },
+        Package {
+            dependencies: &["core@2.0.0", "both@1.0.0"],
+            ..package("host@1.0.0", "module.exports = require('both')")
+        },
+        Package {
+            dependencies: &["core@1.0.0"],
+            peers: &["core@*"],
+            ..package("both@1.0.0", "module.exports = require('core')")
+        },
+        package("core@1.0.0", "module.exports = 'one'"),
+        package("core@2.0.0", "module.exports = 'two'"),
+        manager("npm@11.21.3"),
+        manager("pnpm@11.5.0"),
+        manager("bun@1.5.0"),
+    ]);
+    let project = |manager: &str, direct: &[&str]| {
+        let project = registry.project();
+        let mut package = json!({
+            "name": "app", "version": "1.0.0", "private": true, "dependencies": ranges(direct),
+        });
+        if !manager.is_empty() {
+            package["packageManager"] = manager.into();
+        }
+        project.write("package.json", &package.to_string());
+        project
+    };
+    let mut differ = Vec::new();
+    for (to, file) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("pnpm@11.5.0", "pnpm-lock.yaml"),
+        ("nub", "nub.lock"),
+        ("bun@1.5.0", "bun.lock"),
+    ] {
+        // `first` has its `core` at the top, so `plugin` can't be there.
+        let mut direct = vec!["first@1.0.0", "tool@1.0.0"];
+        let mut all = vec!["core@1.0.0", "core@2.0.0", "plugin@1.0.0"];
+        // Yarn 2 and later give such a package what its parent has. npm and Bun don't, and
+        // pnpm's releases differ.
+        let has_own = ["npm@11.21.3", "bun@1.5.0"].contains(&to);
+        if has_own {
+            direct.push("host@1.0.0");
+            all.push("both@1.0.0");
+        }
+        all.extend(&direct);
+        let fresh = project("", &direct);
+        fresh.nub(&["pm", "use", to]);
+        fresh.nub(&["install", "--lockfile-only"]);
+        let expected = fresh.read(file);
+        for (from, kind) in [
+            ("yarn@1.22.22", LockfileKind::Yarn),
+            ("yarn@4.12.0", LockfileKind::YarnBerry),
+        ] {
+            let project = project(from, &direct);
+            project.write("yarn.lock", &registry.lockfile(kind, &direct, &all));
+            project.nub(&["pm", "use", to]);
+            let converted = project.read(file);
+            if converted != expected {
+                differ.push(format!(
+                    "{from} to {to}:\n{converted}\nexpected:\n{expected}"
+                ));
+            }
+            project.nub(&["ci"]);
+            assert_eq!(project.load("tool"), "two", "{from} to {to}");
+            if has_own {
+                assert_eq!(project.load("host"), "one", "{from} to {to}");
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
 /// Bun installs nothing for a project of a workspace that has no name, and it reads no
 /// `bun.lock` that lists one.
 #[test]
@@ -9853,6 +9951,153 @@ fn a_switch_writes_a_folder_as_the_new_package_manager_does() {
     assert_eq!(app.read("package.json"), before);
 }
 
+/// Bun reads the overrides and `packageExtensions` in fields of `package.json`, and pnpm in
+/// settings of its own. pnpm 10 applies `resolutions` too, which Bun ignores beside
+/// `overrides`. Bun also stops over a listed folder without a `package.json`, which pnpm skips.
+#[test]
+fn a_switch_from_pnpm_to_bun_takes_the_overrides_along() {
+    let version = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "host@1.0.0",
+            dependencies: &["below@^1.0.0", "pinned@^1.0.0"],
+            source: "module.exports = ['added', 'below', 'pinned'].map(it => require(it)).join()",
+            ..Default::default()
+        },
+        version("added@1.0.0"),
+        version("added@1.1.0"),
+        version("below@1.0.0"),
+        version("below@1.1.0"),
+        version("pinned@1.0.0"),
+        version("pinned@1.1.0"),
+        manager("pnpm@10.34.10"),
+        manager("pnpm@11.29.1"),
+        manager("bun@1.5.0"),
+    ]);
+    let extensions = json!({ "host@1": { "dependencies": { "added": "1.0.0" } } });
+    let all = json!({ "host>below": "1.0.0", "pinned": "1.0.0" });
+    let in_manifest = json!({
+        "resolutions": { "pinned": "1.0.0" },
+        "pnpm": { "overrides": { "host>below": "1.0.0" }, "packageExtensions": extensions },
+    });
+    let projects = json!(["scripts", "tools"]);
+    let in_yaml = json!({
+        "packages": projects, "overrides": all, "packageExtensions": extensions,
+    });
+    for (pnpm, manifest, yaml) in [
+        (
+            "pnpm@10.34.10",
+            in_manifest,
+            json!({ "packages": projects }),
+        ),
+        ("pnpm@11.29.1", json!({}), in_yaml),
+    ] {
+        let project = registry.project();
+        project.write("scripts/build.js", "");
+        let tools = json!({ "name": "tools", "version": "1.0.0" });
+        project.write("tools/package.json", &tools.to_string());
+        project.write("pnpm-workspace.yaml", &yaml.to_string());
+        let mut package = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": pnpm,
+            "dependencies": { "host": "1.0.0" },
+        });
+        let fields = manifest.as_object().unwrap().clone();
+        package.as_object_mut().unwrap().extend(fields);
+        project.write("package.json", &package.to_string());
+        project.nub(&["install"]);
+        assert_eq!(project.load("host"), "1.0.0,1.0.0,1.0.0", "{pnpm}");
+
+        project.nub(&["pm", "use", "bun@1.5.0"]);
+        let package: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(package["overrides"], all, "{pnpm}");
+        assert_eq!(package["packageExtensions"], extensions, "{pnpm}");
+        assert_eq!(package["workspaces"], json!(["tools"]), "{pnpm}");
+        for left in ["resolutions", "pnpm"] {
+            assert_eq!(package.get(left), None, "{pnpm}");
+        }
+        assert!(!project.dir.join("pnpm-workspace.yaml").exists(), "{pnpm}");
+        let converted = project.read("bun.lock");
+        project.nub(&["ci"]);
+        assert_eq!(project.load("host"), "1.0.0,1.0.0,1.0.0", "{pnpm}");
+        std::fs::remove_file(project.dir.join("bun.lock")).unwrap();
+        project.nub(&["install", "--lockfile-only"]);
+        assert_eq!(converted, project.read("bun.lock"), "{pnpm}");
+    }
+}
+
+/// pnpm keeps a package that only an optional peer leads to by now. Bun keeps one as well,
+/// but not if another package depends on it, such as `helper` on `tool` here: its frozen
+/// install refuses a lockfile that has them.
+#[test]
+fn a_lockfile_converted_for_bun_lacks_what_only_optional_peers_hold() {
+    let optional =
+        r#"{"peerDependenciesMeta": {"leaf": {"optional": true}, "tool": {"optional": true}}}"#;
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            peers: &["leaf@1.0.0", "tool@1.0.0"],
+            manifest: optional,
+            ..package("host@1.0.0")
+        },
+        package("leaf@1.0.0"),
+        Package {
+            dependencies: &["helper@1.0.0"],
+            ..package("tool@1.0.0")
+        },
+        Package {
+            peers: &["tool@1.0.0"],
+            ..package("helper@1.0.0")
+        },
+        Package {
+            runs: true,
+            ..package("bun@1.5.0")
+        },
+    ]);
+    let project = registry.project();
+    let write = |dependencies: Value| {
+        let package = json!({
+            "name": "app", "packageManager": "pnpm@10.34.10", "dependencies": dependencies,
+        });
+        project.write("package.json", &package.to_string());
+    };
+    write(json!({ "host": "1.0.0", "leaf": "1.0.0", "tool": "1.0.0" }));
+    project.nub(&["install", "--lockfile-only"]);
+    let mut locked = project.read("pnpm-lock.yaml");
+    write(json!({ "host": "1.0.0" }));
+    for gone in ["leaf", "tool"] {
+        let row = format!("      {gone}:\n        specifier: 1.0.0\n        version: 1.0.0\n");
+        assert!(locked.contains(&row), "{locked}");
+        locked = locked.replace(&row, "");
+    }
+    assert!(
+        locked.contains("host@1.0.0(leaf@1.0.0)(tool@1.0.0)"),
+        "{locked}"
+    );
+    project.write("pnpm-lock.yaml", &locked);
+    project.nub(&["ci"]);
+
+    project.nub(&["pm", "use", "bun@1.5.0"]);
+    let converted = project.read("bun.lock");
+    let lists = |name: &str| converted.contains(&format!("\"{name}@1.0.0\""));
+    let listed = ["host", "leaf", "tool", "helper"].map(lists);
+    assert_eq!(listed, [true, true, false, false], "{converted}");
+    project.nub(&["ci"]);
+    project.nub(&["install", "--lockfile-only"]);
+    assert_eq!(project.read("bun.lock"), converted);
+}
+
 /// A folder has versions of its own, wherever a lockfile keeps them. What it depends on
 /// stays where it is as long as its range allows that, whatever version the project has: in
 /// an install and an `add`, and in a switch. Only in newer releases of pnpm an `add` moves
@@ -13765,7 +14010,7 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
             yaml.clone(),
             "bun@1.5.0",
             "bun.lock",
-            &[][..],
+            &["\n  \"overrides\": {\n    \"leaf\": \"2.0.0\",\n"][..],
             "2.0.0",
         ),
         (

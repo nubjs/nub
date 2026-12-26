@@ -58,7 +58,7 @@ impl RecordedExtensions {
     /// Applies the rules to the manifest of a package from `source`, `None` for a
     /// registry, and returns what the lockfile records of it. npm extends what it unpacks,
     /// so no folder, and Bun only what comes from a registry.
-    pub(crate) fn extend(
+    pub fn extend(
         &self,
         manifest: &mut VersionMetadata,
         source: Option<&LocalSource>,

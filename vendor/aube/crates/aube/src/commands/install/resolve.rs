@@ -2442,6 +2442,32 @@ fn set_manifest_fields(
     pkg.manifest_peers = peers.unless_same(&pkg.peer_dependencies, &pkg.peer_dependencies_meta);
 }
 
+/// `set` with each manifest as the project's `packageExtensions` leave it, if `rules` has some
+/// for a lockfile that records what they did. A package that lacks what they add was locked
+/// without them.
+fn with_extensions(
+    rules: Option<&aube_resolver::RecordedExtensions>,
+    set: impl Fn(&mut aube_lockfile::LockedPackage, &aube_resolver::LocalManifest) + Sync,
+) -> impl Fn(&mut aube_lockfile::LockedPackage, &aube_resolver::LocalManifest) + Sync {
+    move |pkg, manifest| {
+        let applied = rules.and_then(|rules| {
+            let mut extended = manifest.clone();
+            let source = pkg.local_source.as_ref();
+            let applied = rules.extend(&mut extended, source).ok()??;
+            let mut added = applied.dependencies.iter();
+            let is_locked = added.all(|name| pkg.dependencies.contains_key(name));
+            is_locked.then_some((extended, applied))
+        });
+        match applied {
+            Some((extended, applied)) => {
+                set(pkg, &extended);
+                pkg.applied_extension = Some(applied);
+            }
+            None => set(pkg, manifest),
+        }
+    }
+}
+
 /// Where packages from git and archives are from, with the manifest of each, by its key.
 type Sources = BTreeMap<String, (LocalSource, aube_resolver::LocalManifest)>;
 
@@ -2900,11 +2926,13 @@ pub async fn backfill_imported_graph(
         lacks_manifests || lacks_ranges || lacks_hashes && lacks_its_hash(pkg)
     })
     .await;
+    let extensions = super::settings::recorded_extensions()?;
     if lacks_manifests {
         let set = match graph.records_package_metadata(kind) {
             true => set_manifest_fields,
             false => set_resolved_metadata,
         };
+        let set = with_extensions(extensions.as_ref(), set);
         let unread =
             fill_from_every_manifest(graph, target, &sources, &client, project_dir, set).await?;
         warn_of_unread_manifests(&unread);
@@ -2930,6 +2958,9 @@ pub async fn backfill_imported_graph(
     };
     fill_missing_entries(graph, kind, holes, &manifest, resolver).await?;
     fill_missing_optionals(graph, kind, &manifest, resolver).await;
+    if target == LockfileKind::Bun {
+        graph.drop_what_optional_peers_hold();
+    }
     aube_resolver::refuse_locked_git_workspace_names(graph, project_dir)?;
     let projects = read_projects(project_dir);
     resolver_for(project_dir, target)?.record_sections(graph, target, &projects);
@@ -2937,12 +2968,13 @@ pub async fn backfill_imported_graph(
     crate::patches::complete_recorded_patches(project_dir, graph, target);
     if target.records_declared_ranges() {
         if lacks_ranges {
+            let set = with_extensions(extensions.as_ref(), set_declared_ranges);
             for (key, (_, manifest)) in &sources {
                 if let Some(pkg) = graph.packages.get_mut(key) {
-                    set_declared_ranges(pkg, manifest);
+                    set(pkg, manifest);
                 }
             }
-            fill_declared_ranges(graph, &client, &packument_cache_dir, project_dir).await?;
+            fill_declared_ranges(graph, &client, &packument_cache_dir, project_dir, set).await?;
         }
         graph.pin_excluded_versions();
     }
@@ -2956,9 +2988,13 @@ pub async fn backfill_imported_graph(
             pkg.force_tarball_url |= is_from_another_registry(pkg, &client);
         }
     }
-    if target.records_peer_contexts() {
+    // npm's lockfile and Bun's have each package at a place where it finds its peers. Yarn's
+    // doesn't say which they are.
+    let is_from_yarn = matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry);
+    let has_places = target.is_npm() || target == LockfileKind::Bun;
+    if target.records_peer_contexts() || (is_from_yarn && has_places) {
         let read = std::mem::take(graph);
-        *graph = aube_resolver::peer_pass_for_import(read, kind, project_dir, per_project);
+        *graph = aube_resolver::peer_pass_for_import(read, kind, target, project_dir, per_project);
     }
     if !kind.records_peer_contexts() {
         crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
@@ -3178,17 +3214,17 @@ pub fn record_overrides(
     Ok(())
 }
 
-/// The ranges every package declares, from its own manifest. A package without one
-/// keeps the versions it got, and its peers count as its dependencies.
+/// The ranges every package declares, which `set` takes from its own manifest. A package
+/// without one keeps the versions it got, and its peers count as its dependencies.
 async fn fill_declared_ranges(
     graph: &mut LockfileGraph,
     client: &aube_registry::client::RegistryClient,
     packument_cache_dir: &Path,
     project_dir: &Path,
+    set: impl Fn(&mut aube_lockfile::LockedPackage, &aube_resolver::LocalManifest) + Sync,
 ) -> miette::Result<()> {
     let store = crate::commands::open_store_for_maintenance(project_dir)?;
-    let set = set_declared_ranges;
-    let missing = fill_from_manifests_on_disk(graph, &store, project_dir, set);
+    let missing = fill_from_manifests_on_disk(graph, &store, project_dir, &set);
     let Some(first) = missing.first().and_then(|key| graph.packages.get(key)) else {
         return Ok(());
     };

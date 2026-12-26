@@ -216,6 +216,9 @@ The formats don't record the same of a project's dependencies. So a lockfile con
 - **A dependency in two sections.** `bun.lock` has a row for each section of a workspace's project that declares it. The others have one. npm takes it from `devDependencies`, then `optionalDependencies`, then `dependencies`. pnpm takes it from `optionalDependencies`, then `dependencies`, then `devDependencies`, and refuses a lockfile that has it in another section, or twice.
 - **The root's link to a project** is a production dependency for npm, whichever section declares it. pnpm lists it under the section that does.
 - **A project's own peers** are installed by pnpm, which lists each with its range. Yarn doesn't install them.
+- **The version that a package gets for a peer** is in pnpm's lockfile. npm and Bun find a peer by its place, and `npm ci` refuses one that is out of range there. Yarn's lockfile doesn't say it, so a conversion binds the peers as a resolve does.
+- **A package that only an optional peer leads to** can stay in the lockfiles of pnpm and Yarn. Bun drops it if any other package in the lockfile depends on it, even one that comes with it alone (`held_at_load` in its `lockfile.rs`). One that nothing else names stays, and gets the first free place in Bun's walk. A converted `bun.lock` follows both rules ([[vendor/aube/crates/aube-lockfile/src/declared.rs#LockfileGraph#drop_what_optional_peers_hold]]).
+- **A listed folder without a `package.json`** is skipped by pnpm, npm, and Yarn. Bun stops with `Workspace not found`. So a switch to Bun takes it out of `workspaces` ([[crates/nub-cli/src/pm_engine/use_nub.rs#leave_out_missing_projects]]), but for an empty folder, which can be a submodule that isn't checked out.
 - **A project without a name** gets nothing installed by Bun, and Bun reads no lockfile that lists one (`Expected a string name property`). npm names it by its folder. pnpm, Yarn, and Nub install it as it is. So a converted `bun.lock` leaves it out, with the packages that only it needs.
 - **A patch** is a path in `bun.lock`, a path and a hash in the lockfile of pnpm 9 and 10, and a hash from pnpm 11 on. pnpm 11 also takes the older form. pnpm 10 refuses the newer one. npm 12 puts a path and a sha512 into the entry of each patched package. No earlier npm has patches.
 - **An override with the value `catalog:`** gives a dependency that text as its range in pnpm 9 and 10. From pnpm 11 on it is the range from the catalog.
@@ -255,6 +258,8 @@ Yarn 2 and later have a project's patches in its ranges, in a section or in `res
 - npm 12 looks for the name of the folder, which an alias changes. The others look for the name in the registry.
 
 Where the next package manager would install a package without its patch, the switch stops before it writes anything. npm before 12 and Yarn 1 have no patches, and Yarn 2 and later don't read `patchedDependencies`. npm 12 refuses to patch an archive or a git package, and Bun leaves the patch out without an address in the key. A patch of a package that the lockfile doesn't have stops no switch. It's left out of the project's settings with a note, because the install after it would stop: pnpm, npm 12, and Nub refuse a patch that patches nothing. Bun only warns of one, and leaves it out of `bun.lock`, so a project of Bun's can keep the patch of a version it had before.
+
+Bun reads the keys of pnpm's `overrides`, but not `pnpm-workspace.yaml` or the `pnpm` part of `package.json`. So a switch from pnpm to Bun moves `overrides` and `packageExtensions` to the fields of these names in `package.json` ([[crates/nub-cli/src/pm_engine/use_nub.rs#RulesForBun]]), where Bun's own migration copies them too. Bun ignores `resolutions` beside `overrides`, and pnpm 10 applies both, so they become one. `bun.lock` records what an extension adds to each package, so a conversion applies them to the manifests as it reads them.
 
 A `pnpm-lock.yaml` can open with a document of its own that pins pnpm. pnpm 11 and later write it. `nub.lock` has none. pnpm 9, and 10 before 10.33, can't read a lockfile that has one, and pnpm 10 from 10.33 on writes the file without it. So [[vendor/aube/crates/aube/src/package_manager_pin.rs#record_pnpm_env_lockfile]] takes it off once the project pins a pnpm below 11, whether a switch or an edit changed the pin.
 
@@ -575,5 +580,9 @@ Revision history.
 - 2026-12-25 — Added the projects without a name.
 - 2026-12-25 — Added the addresses that pnpm 11 refuses.
 - 2026-12-25 — Added the ranges that are newer in `package.json` than in npm's or Bun's lockfile.
+- 2026-12-25 — Added what a switch from pnpm to Bun does with the overrides and `packageExtensions`.
+- 2026-12-25 — Added the listed folders without a `package.json`.
+- 2026-12-25 — Added the packages that only optional peers bring in, compared with the lockfiles that Bun 1.5 repaired in five public projects.
+- 2026-12-25 — Added the peers of packages in Yarn's lockfile.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.
