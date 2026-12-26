@@ -4940,6 +4940,67 @@ fn a_yarn_lock_covers_the_projects_its_yarn_finds() {
     }
 }
 
+/// Yarn holds each workspace to the ranges it is locked under in every install, and
+/// `--immutable` refuses a lockfile where one no longer fits.
+#[test]
+fn a_workspace_stands_for_the_ranges_its_version_is_in() {
+    let dir = tempfile::tempdir().unwrap();
+    // Who stands for the range at 2.0.0, and at 2.0.0-beta.1.
+    let ranges = [
+        ("npm:^1.0.0", "", ""),
+        ("npm:^2.0.0", "a root", ""),
+        ("npm:*", "a root", ""),
+        ("workspace:^1.0.0", "", ""),
+        ("workspace:^2.0.0", "a root", ""),
+        ("workspace:*", "a root", "a root"),
+        ("workspace:^", "a root", "a root"),
+        ("workspace:packages/a", "a root", "a root"),
+    ];
+    let locked = |name: &str, at: &str| {
+        let specs = ranges.map(|(range, ..)| format!("{name}@{range}"));
+        let specs = specs.join(", ");
+        format!(
+            "\"{specs}\":\n  version: 0.0.0-use.local\n  \
+             resolution: \"{name}@workspace:{at}\"\n  languageName: unknown\n  linkType: soft\n\n"
+        )
+    };
+    let lockfile = format!(
+        "__metadata:\n  version: 8\n\n{}{}",
+        locked("a", "packages/a"),
+        locked("root", ".")
+    );
+    std::fs::write(dir.path().join("yarn.lock"), lockfile).unwrap();
+    for project in ["packages/a", "packages/b"] {
+        std::fs::create_dir_all(dir.path().join(project)).unwrap();
+    }
+    // The lockfile doesn't have these.
+    let unlocked = [
+        (">=2.0.0", "a", ""),
+        ("workspace:~", "a", "a"),
+        ("link:../a", "a", "a"),
+        ("latest", "", ""),
+    ];
+    for (range, release, prerelease) in ranges.into_iter().chain(unlocked) {
+        for (version, expected) in [("2.0.0", release), ("2.0.0-beta.1", prerelease)] {
+            let declared = range.strip_prefix("npm:").unwrap_or(range);
+            let a = serde_json::json!({ "name": "a", "version": version });
+            let b = serde_json::json!({
+                "name": "b", "dependencies": { "a": declared, "root": declared },
+            });
+            std::fs::write(dir.path().join("packages/a/package.json"), a.to_string()).unwrap();
+            std::fs::write(dir.path().join("packages/b/package.json"), b.to_string()).unwrap();
+            let root = serde_json::json!({
+                "name": "root", "version": version, "workspaces": ["packages/*"],
+            });
+            let root = serde_json::from_value(root).unwrap();
+            let graph = parse(&dir.path().join("yarn.lock"), &root).unwrap();
+            let linked = graph.importers["packages/b"].iter();
+            let linked: Vec<_> = linked.map(|dep| dep.name.as_str()).collect();
+            assert_eq!(linked.join(" "), expected, "{range}, {version}");
+        }
+    }
+}
+
 // ── strict_unsupported_source: gating + classifier ──────────────────────────
 //
 // These run under the DEFAULT (standalone-aube) embedder — `strict_unsupported_source`

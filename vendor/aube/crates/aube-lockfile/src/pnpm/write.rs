@@ -325,7 +325,8 @@ pub(super) fn build(
             // a `workspace_link_dir` match (no package entry) or, on the
             // npm-reader path, as a `LocalSource::Link` package whose
             // target directory is itself a sibling importer. Drop either
-            // form on the root unless the root manifest declares it.
+            // form on the root unless the root manifest declares it, as a
+            // peer only where the install adds those.
             let links_to_sibling_importer = graph
                 .packages
                 .get(&dep.dep_path)
@@ -337,9 +338,9 @@ pub(super) fn build(
                 .is_some_and(|target| graph.importers.contains_key(target));
             if importer_path == "."
                 && (workspace_link_dir.is_some() || links_to_sibling_importer)
-                && !manifest.dependencies.contains_key(&dep.name)
-                && !manifest.dev_dependencies.contains_key(&dep.name)
-                && !manifest.optional_dependencies.contains_key(&dep.name)
+                && manifest.direct_dependency_range(&dep.name).is_none()
+                && !(graph.settings.auto_install_peers
+                    && manifest.peer_dependencies.contains_key(&dep.name))
             {
                 continue;
             }

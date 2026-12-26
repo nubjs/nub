@@ -8421,6 +8421,25 @@ fn an_npm_lockfile_keeps_a_link_beside_the_registrys_copy() {
     }
 }
 
+/// A workspace's root can have a member as a peer. `nub.lock` has it among the root's
+/// dependencies then, and the next frozen install looks for it there.
+#[test]
+fn a_member_that_is_a_peer_of_the_root_is_in_nubs_lockfile() {
+    let registry = registry_with_the_name_of_a_member();
+    let root = json!({ "peerDependencies": { "lib": "^1.0.0" } });
+    let lib = json!({ "version": "1.0.5" });
+    for manager in ["", "npm@11.21.3", "bun@1.5.0"] {
+        let project = registry.workspace(manager, &root, &[("lib", lib.clone())]);
+        project.write("packages/lib/index.js", "module.exports = 'member'");
+        project.nub(&["install"]);
+        if !manager.is_empty() {
+            project.nub(&["pm", "use", "nub"]);
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("lib"), "member", "{manager}");
+    }
+}
+
 /// Nub 0.11.5 to 0.11.7 wrote such a member as a package without an address, and
 /// installed the registry's from that. The member is linked instead: by a frozen
 /// install, which leaves the lockfile, by a plain one, which corrects it, and by the
@@ -18109,6 +18128,7 @@ fn a_workspace_range_admits_what_the_projects_pnpm_lets_it() {
     let link = "linkWorkspacePackages: true";
     for (manager, settings, installs) in [
         ("pnpm@10.34.10", "", true),
+        ("pnpm@11.27.1", "", true),
         ("pnpm@11.29.1", "", true),
         ("pnpm@11.29.1", link, true),
         ("pnpm@12.30.1", "", false),
@@ -18124,7 +18144,13 @@ fn a_workspace_range_admits_what_the_projects_pnpm_lets_it() {
             if installs {
                 project.nub(&["install"]);
                 assert_eq!(project.load("./packages/app"), "member", "{case}");
-                project.nub(&["install", "--frozen-lockfile"]);
+                // From 11.28 pnpm's frozen install compares what its plain one doesn't.
+                if manager == "pnpm@11.29.1" {
+                    let stderr = one_line(&project.nub_fails(&["install", "--frozen-lockfile"]));
+                    assert!(stderr.contains("which is at 1.2.3"), "{case}: {stderr}");
+                } else {
+                    project.nub(&["install", "--frozen-lockfile"]);
+                }
                 project.nub_outside_ci(&["install"]);
             } else {
                 let stderr = project.nub_fails(&["install"]);
@@ -18135,6 +18161,148 @@ fn a_workspace_range_admits_what_the_projects_pnpm_lets_it() {
             }
             assert!(!registry.asked().contains(&"/ui".to_string()), "{case}");
         }
+    }
+}
+
+/// A link in a lockfile names a folder, so nothing there says that the project in it
+/// became another. A frozen install refuses where the project's own package manager
+/// does, and a plain one resolves again.
+#[test]
+fn a_lockfile_is_behind_a_linked_project_that_no_longer_fits() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.0.0",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    }]);
+    let link = "linkWorkspacePackages: true";
+    let changes = ["version", "name", "gone", "unlisted"];
+    // What the frozen install refuses, and what a plain one leaves as it is.
+    for (manager, refused, kept) in [
+        ("npm@12.2.0", "version name", ""),
+        ("bun@1.5.0", "version name gone unlisted", ""),
+        ("pnpm@11.27.1", "", "name"),
+        ("pnpm@11.29.1", "version gone", "name"),
+        ("pnpm@12.30.1", "version name", ""),
+        ("nub@1.0.0", "version name", ""),
+    ] {
+        for change in changes {
+            let case = format!("{manager}, {change}");
+            let project = ui_workspace(&registry, manager, link, "1.0.0");
+            let app = json!({ "name": "app", "dependencies": { "ui": "^1.0.0" } });
+            project.write("packages/app/package.json", &app.to_string());
+            project.nub(&["install"]);
+            assert_eq!(project.load("./packages/app"), "member", "{case}");
+
+            let changed = match change {
+                "version" => json!({ "name": "ui", "version": "2.0.0" }),
+                _ => json!({ "name": "other", "version": "1.0.0" }),
+            };
+            match change {
+                "gone" => std::fs::remove_dir_all(project.dir.join("packages/ui")).unwrap(),
+                "unlisted" => {
+                    for file in ["package.json", "pnpm-workspace.yaml"] {
+                        if project.dir.join(file).exists() {
+                            let listed = project.read(file).replace("packages/*", "packages/app");
+                            project.write(file, &listed);
+                        }
+                    }
+                }
+                _ => project.write("packages/ui/package.json", &changed.to_string()),
+            }
+            if refused.contains(change) {
+                let stderr = one_line(&project.nub_fails(&["ci"]));
+                let reason = match (manager, change) {
+                    ("npm@12.2.0" | "bun@1.5.0", "name") => "packages/ui is named other",
+                    _ => "packages/app: ui: manifest says ^1.0.0",
+                };
+                assert!(stderr.contains(reason), "{case}: {stderr}");
+            } else {
+                project.nub(&["ci"]);
+            }
+
+            let plain = if kept.contains(change) {
+                "member"
+            } else {
+                "registry"
+            };
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(project.load("./packages/app"), plain, "{case}");
+            let again = project.nub_outside_ci(&["install"]);
+            assert!(again.contains("Already up to date"), "{case}: {again}");
+            project.nub(&["ci"]);
+        }
+    }
+}
+
+/// `remove` installs from the lockfile it has trimmed, unless that is behind a project.
+#[test]
+fn a_removal_installs_again_where_a_linked_project_no_longer_fits() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "ui@1.0.0",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+        Package {
+            spec: "gone@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let root = json!({ "name": "root", "packageManager": "pnpm@12.30.1",
+        "dependencies": { "ui": "^1.0.0", "gone": "1.0.0" } });
+    let ui = |version: &str| json!({ "name": "ui", "version": version }).to_string();
+    let settings = "linkWorkspacePackages: true\npackages: [packages/ui]\n";
+    project.write("package.json", &root.to_string());
+    project.write("pnpm-workspace.yaml", settings);
+    project.write("packages/ui/package.json", &ui("1.0.0"));
+    project.nub(&["install"]);
+
+    // `remove` trims a lockfile that lists the root alone.
+    let lockfile = project.read("pnpm-lock.yaml");
+    let unlisted = lockfile.replace("  packages/ui: {}\n", "");
+    assert_ne!(unlisted, lockfile);
+    project.write("pnpm-lock.yaml", &unlisted);
+    project.write("packages/ui/package.json", &ui("2.0.0"));
+    project.nub_outside_ci(&["remove", "gone"]);
+    assert_eq!(project.load("ui"), "registry");
+}
+
+/// npm links each workspace at the root, whatever range the root has for it, and Bun
+/// and pnpm 11 don't compare a peer's range with the project's version.
+#[test]
+fn a_linked_project_can_leave_a_range_its_package_manager_ignores() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.0.0",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    }]);
+    let link = "linkWorkspacePackages: true";
+    for (manager, by_root, group, plain) in [
+        ("npm@12.2.0", true, "devDependencies", "member"),
+        ("bun@1.5.0", false, "peerDependencies", "registry"),
+        ("pnpm@11.29.1", false, "peerDependencies", "registry"),
+        ("pnpm@11.29.1", true, "peerDependencies", "registry"),
+    ] {
+        let project = ui_workspace(&registry, manager, link, "1.0.0");
+        let mut root: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        let mut app = json!({ "name": "app" });
+        let importer = if by_root { &mut root } else { &mut app };
+        importer[group] = json!({ "ui": "^1.0.0" });
+        project.write("package.json", &root.to_string());
+        project.write("packages/app/package.json", &app.to_string());
+        project.nub(&["install"]);
+        let ui = json!({ "name": "ui", "version": "2.0.0" });
+        project.write("packages/ui/package.json", &ui.to_string());
+
+        let from = if by_root { "ui" } else { "./packages/app" };
+        project.nub(&["ci"]);
+        assert_eq!(project.load(from), "member", "{manager}");
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load(from), plain, "{manager}");
+        let again = project.nub_outside_ci(&["install"]);
+        assert!(again.contains("Already up to date"), "{manager}: {again}");
+        project.nub(&["ci"]);
     }
 }
 
@@ -21623,13 +21791,21 @@ fn a_yarn_4_workspace_holds_the_projects_its_projects_list() {
         assert_eq!(root.read("package.json"), manifest);
     }
 
-    // The lockfile's entry for one that isn't listed any more counts for nothing.
+    // The lockfile's entry counts for nothing where the version has left the range, or
+    // the project isn't listed any more.
+    let x = root.read("packages/a/inner/x/package.json");
+    let bumped = x.replace(r#""version": "1.0.0""#, r#""version": "2.0.0""#);
+    root.write("packages/a/inner/x/package.json", &bumped);
+    let refused = root.nub_fails(&["ci"]);
+    let missing = "x@1.0.0 is not satisfied by yarn.lock";
+    assert!(refused.contains(missing), "{refused}");
+    root.write("packages/a/inner/x/package.json", &x);
+    root.nub(&["ci"]);
     root.write(
         "packages/a/package.json",
         r#"{"name": "a", "version": "1.0.0"}"#,
     );
     let refused = root.nub_fails(&["ci"]);
-    let missing = "x@1.0.0 is not satisfied by yarn.lock";
     assert!(refused.contains(missing), "{refused}");
 }
 
@@ -23313,8 +23489,8 @@ fn a_frozen_install_refuses_what_the_projects_package_manager_refuses() {
     let published = json!({ "name": "new", "publishConfig": { "directory": "dist" } });
     let nobody_has = json!({ "name": "new", "optionalDependencies": { "nobody": "^1.0.0" } });
     let renamed = "packages/two is named zwei";
-    let left_behind = "packages/two asks for one ^1.0.0, but packages/one has version 2.0.0";
-    let of_root = "the root project asks for three ^1.0.0, but packages/three has version 2.0.0";
+    let left_behind = "packages/one, which is at 2.0.0";
+    let of_root = "packages/three, which is at 2.0.0";
     let edits = [
         (new, json!({ "name": "new" }), unlisted, npm_and_bun),
         (
@@ -23334,8 +23510,13 @@ fn a_frozen_install_refuses_what_the_projects_package_manager_refuses() {
             &all[..],
         ),
         (two, json!({ "name": "zwei" }), renamed, npm_and_bun),
-        (one, json!({ "version": "2.0.0" }), left_behind, npm_and_bun),
-        (three, json!({ "version": "2.0.0" }), of_root, &all[1..2]),
+        (
+            one,
+            json!({ "version": "2.0.0" }),
+            left_behind,
+            &[npm, bun, nub],
+        ),
+        (three, json!({ "version": "2.0.0" }), of_root, &[bun, nub]),
         (
             one,
             json!({ "version": "1.1.0", "license": "MIT", "bin": "cli.js" }),

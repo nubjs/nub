@@ -286,15 +286,22 @@ pub(super) fn parse_berry_str(
                 // the sibling fallback below key on.
                 //
                 // One that is no longer a member stands for nothing, so what
-                // depends on it is missing from the lockfile, as for Yarn.
-                let version = match member_versions.get(res_name) {
-                    Some(version) => version,
-                    None if res_body == "." => &version,
+                // depends on it is missing from the lockfile, as for Yarn. The same
+                // goes for a range that its version has left.
+                let (version, declared) = match member_versions.get(res_name) {
+                    Some(version) => (version, Some(version)),
+                    None if res_body == "." => (&version, manifest.version.as_ref()),
                     None => continue,
                 };
+                let declared = declared.map_or("0.0.0", String::as_str);
                 let dep_path = format!("{res_name}@{version}");
                 for spec in &specs {
-                    spec_to_dep_path.insert(spec.clone(), dep_path.clone());
+                    let range = spec
+                        .strip_prefix(res_name)
+                        .and_then(|it| it.strip_prefix('@'));
+                    if range.and_then(|range| workspace_accepts(declared, range)) != Some(false) {
+                        spec_to_dep_path.insert(spec.clone(), dep_path.clone());
+                    }
                 }
                 workspace_dirs.insert(dep_path, PathBuf::from(res_body));
                 continue;
@@ -698,24 +705,14 @@ pub(super) fn parse_berry_str(
     // A dep on a workspace SIBLING binds to the local member. Berry usually
     // records the sibling's `workspace:*` descriptor in `spec_to_dep_path`
     // (tried first below), but a bare-semver ref to a member has no such spec,
-    // so fall back to matching the member's on-disk version — the same rule as
-    // the classic reader's `workspace_link`. The emitted `dep_path`
+    // so fall back to matching the member's on-disk version. The emitted `dep_path`
     // (`name@version`) has NO `packages` entry, the convention the linker keys
     // on to symlink the sibling dir.
     let workspace_link = |name: &str, range: &str| -> Option<String> {
         let version = member_versions.get(name)?;
-        let matches = match range
-            .strip_prefix("workspace:")
-            .or_else(|| range.strip_prefix("link:"))
-            .or_else(|| range.strip_prefix("portal:"))
-        {
-            Some("" | "*" | "^" | "~") => true,
-            Some(_) if range.starts_with("link:") || range.starts_with("portal:") => true,
-            Some(rest) => super::version_satisfies(version, rest),
-            None if range.is_empty() || range == "*" => true,
-            None => super::version_satisfies(version, range),
-        };
-        matches.then(|| format!("{name}@{version}"))
+        let by_path = range.starts_with("link:") || range.starts_with("portal:");
+        let binds = by_path || workspace_accepts(version, range) == Some(true);
+        binds.then(|| format!("{name}@{version}"))
     };
 
     // Build one importer's direct deps from a manifest, using the yarn berry
@@ -994,6 +991,18 @@ pub(super) fn parse_berry_spec(spec: &str) -> Option<(&str, &str, &str)> {
     let protocol = &after_at[..colon];
     let body = &after_at[colon + 1..];
     Some((name, protocol, body))
+}
+
+/// Whether a workspace at `version` is in `range`, which Yarn asks again in every
+/// install. `None` for text that is no range, such as the workspace's folder.
+fn workspace_accepts(version: &str, range: &str) -> Option<bool> {
+    let range = match range.strip_prefix("workspace:") {
+        Some("" | "*" | "^" | "~") => return Some(true),
+        Some(range) => range,
+        None => range.strip_prefix("npm:").unwrap_or(range),
+    };
+    let is_range = range.is_empty() || aube_semver::parse_range(range).is_ok();
+    is_range.then(|| super::version_satisfies(version, range))
 }
 
 /// The descriptors `name` with a declared `range` can be locked under: as
