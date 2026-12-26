@@ -381,7 +381,7 @@ During a `nub run`, `node` resolves to Nub. A subprocess that starts `node` gets
 nub run --node test
 ```
 
-Script lookup, workspace selection, `npm_*` variables, `node_modules/.bin` on `PATH`, and lifecycle hooks still apply. Use the flag when a script expects plain Node, or to rule Nub out while you bisect a bug.
+Script lookup, workspace selection, `npm_*` variables, `node_modules/.bin` on `PATH`, and lifecycle hooks still apply. A `node` in the script is the first one on your `PATH`, which may not be the version your project pins. Use the flag when a script expects plain Node, or to rule Nub out while you bisect a bug.
 
 ## Related
 

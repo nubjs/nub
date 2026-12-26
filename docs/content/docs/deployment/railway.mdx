@@ -1,6 +1,6 @@
 ---
 title: Railway
-description: Deploy a Nub web service from a Dockerfile. Railway builds the official Nub image, supplies PORT, and creates a public domain.
+description: Deploy a Nub web service from a Dockerfile. Railway builds it on the official Nub image, supplies PORT, and creates a public domain.
 ---
 
 Railway [detects a root `Dockerfile`](https://docs.railway.com/builds/dockerfiles) and builds it instead of choosing a language buildpack. The official Nub image runs the same Node and Nub in the build and in the service.
@@ -21,7 +21,7 @@ Change `package-lock.json` to the lockfile the project already uses.
 
 ## HTTP endpoint
 
-Railway supplies `PORT`. The start script's server must listen on `0.0.0.0` at that port, because a server on localhost is unreachable from Railway's proxy:
+Railway supplies `PORT`, and its proxy can't reach a server on localhost. The start script's server must listen on `0.0.0.0` at that port:
 
 ```ts title="server.ts"
 import { createServer } from "node:http";
@@ -44,7 +44,7 @@ Deploy from the dashboard or with the Railway CLI. Both build the `Dockerfile` a
 2. Select the service and confirm the build log contains `Using detected Dockerfile!`.
 3. Open **Settings → Networking** and select **Generate Domain**.
 
-Railway redeploys on every push to the connected branch. A service has no public domain until one is generated.
+Railway redeploys on every push to the connected branch. A service has no public domain until you generate one.
 
 ### CLI
 
@@ -61,7 +61,7 @@ curl --fail "$DOMAIN/alive"
 # {"alive":true,"runtime":"nub-on-node"}
 ```
 
-The `railway domain` command creates a free `*.up.railway.app` domain when the service has none, and prints the URL.
+The `railway domain` command prints the service's URL. If the service has no domain, it creates a free `*.up.railway.app` one.
 
 ## Health checks
 
@@ -73,7 +73,7 @@ Read the [full docs](https://docs.railway.com/deployments/healthchecks) on docs.
 
 ## Prebuilt images
 
-Railway can run an application image that [GitHub Actions](/docs/deployment#github-actions-and-registries) published. Point the service at that image instead of the repository to build once in CI rather than again on Railway.
+Railway can run an application image that [GitHub Actions](/docs/deployment#github-actions-and-registries) published. To build once in CI instead of again on Railway, point the service at that image, not the repository.
 
 <Callout>
 Read the [full docs](https://docs.railway.com/services#deploying-a-public-docker-image) on docs.railway.com.

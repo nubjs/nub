@@ -3,7 +3,7 @@ title: Using Nub with Turborepo
 description: Run Turborepo on top of Nub in a monorepo, with TypeScript and env files working inside every task. Keep your package manager for installs, or switch the repo to Nub and Turborepo runs every task with nub run.
 ---
 
-Turborepo schedules and caches tasks across your packages; Nub provisions Node and augments the Node each task runs. You keep your Turborepo setup and launch it through Nub.
+Turborepo schedules and caches tasks across your packages. Nub provisions Node, and augments the Node each task runs. Keep your Turborepo setup, and launch it through Nub.
 
 ## Setup
 
@@ -16,9 +16,9 @@ nubx turbo run build   # or run turbo directly through nubx
 
 ## Installs
 
-For each package that defines a task, Turborepo spawns the repo's package manager with `run <task>`. It picks the manager from the `packageManager` field and the lockfile, so in a pnpm repo every task is `pnpm run build`.
+For each package that defines a task, Turborepo runs the repo's package manager with `run <task>`. It picks the manager from the `packageManager` field and the lockfile, so in a pnpm repo, a `build` task is `pnpm run build`.
 
-That manager expects the `node_modules` tree it built. `nub install` reads and writes the same lockfile but lays `node_modules` out its own way, under `node_modules/.store` where pnpm uses `node_modules/.pnpm`, and pnpm can refuse to run scripts against a tree it didn't build. So choose one:
+That manager expects the `node_modules` tree it built. Nub's installer reads and writes the same lockfile, but lays out `node_modules` its own way, under `node_modules/.store` where pnpm uses `node_modules/.pnpm`. On a tree it didn't build, pnpm can refuse to run scripts. So choose one:
 
 **Keep your package manager** for installs, and run Turborepo under Nub:
 
@@ -35,11 +35,11 @@ nub install
 nub run build
 ```
 
-`nub pm use nub` moves the `pnpm-workspace.yaml` settings into `package.json`, renames the lockfile to `nub.lock`, and pins Nub in `devEngines.packageManager`. Real pnpm then refuses to run in the repo, and `nub pm use pnpm` reverses the switch. See [`nub pm use`](/docs/pm#nub-pm-use).
+The `nub pm use nub` command moves the `pnpm-workspace.yaml` settings into `package.json` and `.npmrc`, renames the lockfile to `nub.lock`, and pins Nub in `devEngines.packageManager`. To switch back, run `nub pm use pnpm`. See [`nub pm use`](/docs/pm#nub-pm-use).
 
 ## TypeScript inside tasks
 
-The package manager Turborepo spawns inherits Turborepo's environment. When Turborepo runs under Nub, that environment carries Nub's augmentation, a `NODE_OPTIONS` preload and a `node` shim on the `PATH`. So the `node` a task's script invokes is Nub's augmented Node.
+The package manager Turborepo starts inherits Turborepo's environment. When Turborepo runs under Nub, that environment carries Nub's augmentation: a `NODE_OPTIONS` preload, and a `node` shim on the `PATH`. So the `node` a task's script runs is Nub's augmented Node.
 
 A build script of plain `node ./build.ts` then runs TypeScript directly and loads that package's `.env`, with no per-package configuration:
 
@@ -69,16 +69,16 @@ nub run build         # root script: "turbo run build"
 ```
 
 <Callout type="warn" title="Launch Turborepo through Nub">
-A `turbo run` started from a plain shell runs tasks on the `node` on your `PATH` with no augmentation, and a `.ts` entry fails to parse. Keep the entry point a `nub run` script or `nubx turbo` so every run goes through Nub.
+If you keep your package manager and start `turbo run` from a plain shell, tasks run on the `node` on your `PATH`, with no augmentation. A `.ts` entry then gets at most Node's own type stripping. To send every run through Nub, start Turborepo from a `nub run` script or with `nubx turbo`.
 </Callout>
 
 ## Node version
 
-Nub provisions the Node your project pins, so every task in the monorepo runs on the same version without nvm or Corepack. Pin it with `.node-version`, `.nvmrc`, `devEngines.runtime`, or `nub node pin`. The package manager Turborepo spawns runs on that Node too, not an older one it finds on the `PATH`.
+Nub provisions the Node your project pins, so every task in the monorepo runs on the same version, without nvm or Corepack. Pin it with `.node-version`, `.nvmrc`, `devEngines.runtime`, or `nub node pin`. The package manager Turborepo starts runs on that Node too, not an older one it finds on the `PATH`.
 
 ## Caching and env files
 
 Turborepo owns the task graph, scheduling, and caching. Nub owns the runtime and env loading under each task.
 
-- **Cache keys** — Turborepo passes `NODE_OPTIONS` through to tasks without hashing it, so adopting Nub does not invalidate your cache.
+- **Cache keys** — Turborepo passes `NODE_OPTIONS` to tasks without hashing it, so adopting Nub doesn't invalidate your cache.
 - **Env files** — each task loads the `.env` for the package it runs in. Turborepo's `env` and `globalEnv` still control cache hashing, so a value that must affect the cache still belongs in `turbo.json`.

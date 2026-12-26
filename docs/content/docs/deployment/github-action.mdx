@@ -1,9 +1,9 @@
 ---
 title: GitHub Action
-description: A drop-in replacement for the official setup-node action. Swap one line in your workflow and Nub installs itself, provisions the project's pinned Node, and fronts it on PATH.
+description: A drop-in replacement for the official setup-node action. Swap one line in your workflow and Nub installs itself, provisions the project's pinned Node, and puts it first on PATH.
 ---
 
-A drop-in for [`actions/setup-node`](https://github.com/actions/setup-node) — swap one line:
+A drop-in for [`actions/setup-node`](https://github.com/actions/setup-node). Swap one line:
 
 ```diff
 steps:
@@ -14,7 +14,7 @@ steps:
   - run: nub run test
 ```
 
-Later steps run the project's pinned Node, the same contract as setup-node. Bare `node`, `npm`, and `npx` resolve to it, because the action puts that Node's bin directory on the runner's `PATH`.
+Later steps run the project's pinned Node, as with setup-node. Bare `node`, `npm`, and `npx` resolve to it, because the action puts that Node's bin directory on the runner's `PATH`.
 
 <Callout>
 Read the [full docs](https://github.com/actions/setup-node#readme) on github.com. This action accepts the same inputs.
@@ -30,11 +30,11 @@ The action reads the project's pin, in this order:
 4. `.tool-versions` (`nodejs` or `node` line)
 5. `package.json#/engines/node`
 
-It provisions that Node during the setup step, before any of your steps run. With no pin, the setup step provisions nothing and Nub provisions Node when it first runs. The pin lives in the repository, so `actions/checkout` must run before this action.
+The action provisions that Node up front, before your later steps run. With no pin, it provisions nothing, and the runner's own Node stays on `PATH`. The pin lives in the repository, so run `actions/checkout` before this action.
 
 ## Beside setup-node
 
-The action also runs after `actions/setup-node` in a workflow that keeps it. Only the install line changes:
+To keep `actions/setup-node`, add this action after it and change the install line:
 
 ```diff
   - uses: actions/setup-node@v4
@@ -49,11 +49,11 @@ The action also runs after `actions/setup-node` in a workflow that keeps it. Onl
   - run: npm test
 ```
 
-Nub reads the existing `package-lock.json` unchanged, and `npm test` runs the real npm as before. With `provision-node: false`, the Node that setup-node put on `PATH` stays in place. The `cache: npm` line can stay; Nub does not read npm's cache, and this action caches Nub's store by default.
+Nub reads the existing `package-lock.json` unchanged, and `npm test` runs the real npm as before. With `provision-node: false`, the Node that setup-node put on `PATH` stays in place. The `cache: npm` line can stay. Nub doesn't read npm's cache, and this action caches Nub's store by default.
 
 ## Companion actions
 
-The Nub repository ships three narrower actions for workflows that keep setup-node.
+The Nub repository also ships three narrower actions.
 
 ### `nubjs/nub/setup-node`
 
@@ -68,14 +68,14 @@ The Nub repository ships three narrower actions for workflows that keep setup-no
 
 Two defaults differ from `nubjs/setup-nub`:
 
-- **Node.** With no `node-version` input, the runner's Node stays when the project's pin allows it or when there is no pin. A pin that excludes the runner's Node is downloaded and put first on `PATH`, with a notice in the job log.
-- **Package-manager shims.** These are on by default, so `npm`, `pnpm`, and `yarn` in later steps run the version the project pins in `packageManager` or `devEngines`, provisioned on demand.
+- **Node.** With no `node-version` input, the runner's Node stays if the project's pin allows it, or if there's no pin. If the pin excludes it, the action downloads the pinned Node and puts it first on `PATH`, with a notice in the job log.
+- **Package-manager shims.** On by default. In later steps, the package manager that `packageManager` or `devEngines` pins runs at that version, provisioned on demand.
 
-Set `provision-node: false` or `shim: false` to turn either off. The inputs are listed in [its README](https://github.com/nubjs/nub/tree/main/setup-node#inputs).
+To turn either off, set `provision-node: false` or `shim: false`. The inputs are listed in [its README](https://github.com/nubjs/nub/tree/main/setup-node#inputs).
 
 ### `nubjs/nub/install`
 
-[This action](https://github.com/nubjs/nub/tree/main/install) replaces the line that runs `npm ci`, `pnpm install --frozen-lockfile`, `yarn install --immutable`, or `bun install --frozen-lockfile`, and changes nothing else:
+[This action](https://github.com/nubjs/nub/tree/main/install) replaces only the line that runs `npm ci`, `pnpm install --frozen-lockfile`, `yarn install --immutable`, or `bun install --frozen-lockfile`:
 
 ```diff
   - uses: actions/setup-node@v4
@@ -87,7 +87,7 @@ Set `provision-node: false` or `shim: false` to turn either off. The inputs are 
   - run: npm test
 ```
 
-Nub reads the lockfile unchanged, installs it with its own layout and [build-script posture](/docs/install#lifecycle-scripts), and caches its store across runs, keyed on the lockfile. Node and the package managers on `PATH` are left alone.
+Nub reads the lockfile unchanged, and installs it with its own layout and [build-script posture](/docs/install#lifecycle-scripts). It caches its store across runs, keyed on the lockfile. The action leaves Node and the package managers on `PATH` alone.
 
 ```yaml
 - uses: nubjs/nub/install@v0
@@ -117,10 +117,10 @@ The inputs are listed in [its README](https://github.com/nubjs/nub/tree/main/ins
 
 - Every package installs at the version and from the `resolved` URL the lockfile records, checked against its `integrity` hash. Nothing is resolved against the registry.
 - The action removes `node_modules` first and hoists the tree as npm lays it out.
-- Every lifecycle script runs as it does under npm, under the job's `node`. A `.nvmrc` or `engines` pin is not consulted, and no Node is downloaded.
-- The install fails when the lockfile and `package.json` disagree.
-- The action hashes the lockfile before and after the install and fails if a byte changed. The hash is its `lockfile-sha256` output.
-- The `args` input takes `npm ci`'s own flags, such as `--omit=dev` or `--ignore-scripts`. A flag the engine does not honor fails the action rather than running npm.
+- Every lifecycle script runs as it does under npm, under the job's `node`. The action ignores a `.nvmrc` or `engines` pin, and downloads no Node.
+- If the lockfile and `package.json` disagree, the install fails.
+- The action hashes the lockfile before and after the install, and fails if a byte changed. The hash is its `lockfile-sha256` output.
+- The `args` input takes `npm ci`'s own flags, such as `--omit=dev` or `--ignore-scripts`. A flag Nub's engine doesn't support fails the action.
 
 The inputs are listed in [its README](https://github.com/nubjs/nub/tree/main/npm-ci#inputs).
 
@@ -131,20 +131,20 @@ The inputs are listed in [its README](https://github.com/nubjs/nub/tree/main/npm
 | `nub-version` | project's pin, else `latest` | Nub version for the whole job: any version, range, or tag npm understands. |
 | `node-version` | | Provision this Node and run the whole job on it, instead of the project's pin. |
 | `node-version-file` | | Read the Node version for the whole job from a file, instead of the project's pin. |
-| `cache` | auto | Cache Nub's store and provisioned Node toolchains. Auto-enables on a lockfile or `packageManager`/`devEngines`; an explicit value wins. |
+| `cache` | auto | Cache Nub's store and provisioned Node toolchains. Turns on by itself with a lockfile or `packageManager`/`devEngines`. An explicit value wins. |
 | `package-manager-cache` | `true` | Set false to turn off the automatic caching above. |
 | `cache-dependency-path` | | Lockfile path(s) whose hash keys the cache. |
 | `cache-key-prefix` | | Prefix injected into the cache key to scope or bust caches independently. |
 | `working-directory` | checkout root | Directory to resolve the pins and lockfile from, for monorepo subdirectories. |
-| `registry-url` | | Registry to set up for auth; writes a temporary user-level `.npmrc` via `NPM_CONFIG_USERCONFIG`. |
-| `scope` | | Scope for a scoped registry; falls back to the repository owner for GitHub Packages. |
+| `registry-url` | | Registry to set up for auth. Writes a temporary user-level `.npmrc` via `NPM_CONFIG_USERCONFIG`. |
+| `scope` | | Scope for a scoped registry. Falls back to the repository owner for GitHub Packages. |
 | `always-auth` | `false` | Write `always-auth=true` into the `.npmrc`, to authenticate on every registry request. |
-| `shim` | `false` | Run `nub pm shim` and put the shims first on PATH, so `npm`, `pnpm`, and `yarn` in later steps run the package manager the project pins. |
-| `provision-node` | `true` | Set false to leave Node alone: nothing provisioned, nothing fronted on PATH, and the `node-version` output empty. |
+| `shim` | `false` | Run `nub pm shim` and put the shims first on PATH, so later steps run the package manager the project pins, at that version. |
+| `provision-node` | `true` | Set false to leave Node alone: nothing provisioned, nothing put on PATH, and the `node-version` output empty. |
 
 ### `nub-version`
 
-By default, the action installs the version the project [pins in `packageManager`](/docs/pm#pinning-nub-itself), or the latest if there is no exact pin. A version set here replaces the pin for the whole job:
+By default, the action installs the version the project [pins in `packageManager`](/docs/pm#pinning-nub-itself), or the latest if there's no exact pin. A version set here replaces the pin for the whole job:
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -154,7 +154,7 @@ By default, the action installs the version the project [pins in `packageManager
 
 ### `node-version`
 
-The action provisions this version, and later steps run it whether they call `node` or `nub`. It replaces the project's pin for the whole job:
+The action provisions this version, and later steps run it for both `node` and `nub`. It replaces the project's pin for the whole job:
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -172,7 +172,7 @@ The version reaches Nub as `NODE_EXECUTABLE`, which Turborepo strips from tasks 
 
 ### `node-version-file`
 
-Accepts `.node-version`, `.nvmrc`, `.tool-versions`, and `package.json`, where it reads `devEngines.runtime` and then `engines.node`:
+Takes a `.node-version`, `.nvmrc`, `.tool-versions`, or `package.json`. In `package.json`, it reads `devEngines.runtime`, then `engines.node`:
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -182,7 +182,7 @@ Accepts `.node-version`, `.nvmrc`, `.tool-versions`, and `package.json`, where i
 
 ### `cache`
 
-Caching is on when the project has a lockfile or a `package.json` that declares `packageManager` or `devEngines`, as with setup-node. The cache key comes from the Node pin and every lockfile the project has:
+Caching is on if the project has a lockfile or a `package.json` that declares `packageManager` or `devEngines`. The cache key comes from the Node pin and every lockfile the project has:
 
 - `nub.lock`
 - `pnpm-lock.yaml`
@@ -200,7 +200,7 @@ Caching is on when the project has a lockfile or a `package.json` that declares 
 
 ### `cache-dependency-path`
 
-Override the detected lockfile with a path, a glob, or a newline-separated list. A `restore-keys` ladder gives a partial warm hit when the lockfile changes.
+Override the detected lockfile with a path, a glob, or a newline-separated list. If the lockfile changes, a `restore-keys` ladder still gives a partial warm hit.
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -212,7 +212,7 @@ Override the detected lockfile with a path, a glob, or a newline-separated list.
 
 ### `cache-key-prefix`
 
-The prefix lands in the cache key as `nub-<os>-<arch>-<prefix>-<hash>`:
+The prefix lands in the cache key after `nub-<os>-<arch>-`:
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -222,7 +222,7 @@ The prefix lands in the cache key as `nub-<os>-<arch>-<prefix>-<hash>`:
 
 ### `working-directory`
 
-Use it in a monorepo where `package.json` and `.node-version` live below the checkout root:
+Use it in a monorepo whose `package.json` and `.node-version` live below the checkout root:
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -260,7 +260,7 @@ Read the [full docs](https://docs.github.com/en/packages/working-with-a-github-p
 
 ### `provision-node`
 
-Use it in a job where `actions/setup-node` already put the wanted Node on `PATH`. Nub still resolves the project's pin when it runs.
+Use it in a job where `actions/setup-node` already put the Node you want on `PATH`. Nub still resolves the project's pin when it runs.
 
 ```yaml
 - uses: actions/setup-node@v4
@@ -273,7 +273,7 @@ Use it in a job where `actions/setup-node` already put the wanted Node on `PATH`
 
 ### `shim`
 
-In a project that pins a package manager through `packageManager` or `devEngines.packageManager`, `npm`, `pnpm`, and `yarn` in later steps run that pinned version, provisioned on demand. In an unpinned project they fall through to the runner's own tool. The shims do not route those commands into Nub's installer; use `nub install` for that.
+If the project pins a package manager through `packageManager` or `devEngines.packageManager`, that one runs at the pinned version in later steps, provisioned on demand. An install or a script run with another one fails. In an unpinned project, `npm`, `pnpm`, and `yarn` run the runner's own tool, or download one if it's missing. The shims don't send those commands to Nub's installer. Use `nub install` for that.
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -287,19 +287,19 @@ In a project that pins a package manager through `packageManager` or `devEngines
 | Output | Description |
 | --- | --- |
 | `nub-version` | The installed Nub version. |
-| `node-version` | The Node version provisioned during setup; empty when nothing was provisioned. |
-| `cache-hit` | Whether an exact store-cache match was restored; empty on a miss, mirroring `actions/cache`. |
+| `node-version` | The Node version provisioned during setup. Empty if nothing was provisioned. |
+| `cache-hit` | Whether an exact store-cache match was restored. `false` on a partial match, and empty on a miss, as in `actions/cache`. |
 | `caching-enabled` | Whether caching is active for this run, independent of whether a cache was hit. |
 
 ## Differences from setup-node
 
-- The `cache` input is a boolean. A package-manager name (`npm`, `pnpm`, `yarn`, `bun`) is accepted and treated as on, since Nub keeps one store for every package manager.
+- The `cache` input is a boolean. A package-manager name (`npm`, `pnpm`, `yarn`, `bun`) also turns it on, because Nub keeps one store for every package manager.
 - The `check-latest`, `architecture`, `mirror`, `mirror-token`, and `token` inputs are accepted and ignored.
 - The `version` input is a deprecated alias for `nub-version` and emits a warning.
 
 ## How it works
 
-The action installs the `nub` CLI from the release archive for the runner's platform into the runner tool cache, verified against the release's sha256 sidecar. If the archive install fails, it falls back to `npm install -g @nubjs/nub`.
+The action installs the `nub` CLI from the release archive into the runner tool cache, and verifies it against the release's sha256 sidecar. If the archive install fails, it falls back to `npm install -g @nubjs/nub`.
 
 ## Related
 

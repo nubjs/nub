@@ -10,11 +10,11 @@ nest start            # before
 nub src/main.ts       # after
 ```
 
-Nub emits the decorator metadata that Nest's dependency injection reads at runtime. Runners built on esbuild do not, so a Nest app under one of them boots and then fails on the first request that needs an injected dependency.
+Nub emits the decorator metadata that Nest's dependency injection reads at runtime. Runners built on esbuild don't. Under one of them, a Nest app boots, then fails on the first request that needs an injected dependency.
 
 ## Decorators and metadata
 
-Nest resolves constructor dependencies by type, reading `design:paramtypes` metadata that the transpiler emits. Two compiler flags control it, and Nub reads both from your tsconfig:
+Nest resolves constructor dependencies by type, from the `design:paramtypes` metadata the transpiler emits. Two compiler flags control it, and Nub reads both from your tsconfig:
 
 ```jsonc
 // tsconfig.json
@@ -27,7 +27,7 @@ Nest resolves constructor dependencies by type, reading `design:paramtypes` meta
 }
 ```
 
-The tsconfig that `nest new` generates sets both. Without `emitDecoratorMetadata`, an injected parameter is `undefined`, and the failure surfaces on the first request that touches it. Without `experimentalDecorators`, Nub refuses the file:
+The tsconfig that `nest new` generates sets both. Without `emitDecoratorMetadata`, an injected parameter is `undefined`, and the first request that touches it fails. Without `experimentalDecorators`, Nub refuses the file:
 
 ```console
 Error: Nub: Stage 3 decorators are not supported by the transpiler yet.
@@ -58,11 +58,11 @@ Change detected in 'src/main.ts'
 Restarting 'src/main.ts'
 ```
 
-Nest's generated tsconfig uses `nodenext` resolution, so relative imports end in `.js` while the files on disk are `.ts`. Nub resolves the `.js` specifier to the `.ts` file.
+Nest's generated tsconfig uses `nodenext` resolution, so relative imports end in `.js`, but the files on disk are `.ts`. Nub resolves the `.js` specifier to the `.ts` file.
 
 ## Nest CLI plugins
 
-The Nest CLI plugins are the one capability you give up. The Swagger and GraphQL plugins are compile-time transforms declared in `nest-cli.json`:
+You give up one thing: the Nest CLI plugins. The Swagger and GraphQL plugins are compile-time transforms, declared in `nest-cli.json`:
 
 ```jsonc
 // nest-cli.json
@@ -73,9 +73,9 @@ The Nest CLI plugins are the one capability you give up. The Swagger and GraphQL
 }
 ```
 
-Only `nest build` and `nest start` run them. Without the Swagger plugin, the generated OpenAPI schema silently loses every DTO property you did not annotate by hand with `@ApiProperty`.
+Only `nest build` and `nest start` run them. Without the Swagger plugin, the generated OpenAPI schema silently loses every DTO property you didn't annotate by hand with `@ApiProperty`.
 
-If your project depends on either plugin, keep `nest build` for the build that produces the schema, or annotate the DTOs explicitly. Nest gives the same guidance for its SWC builder.
+If your project depends on either plugin, keep `nest build` for the build that produces the schema, or annotate the DTOs yourself. Nest gives the same guidance for its SWC builder.
 
 ## Type checking
 
@@ -92,7 +92,7 @@ $ nub src/bad.ts
 ran anyway: not a number
 ```
 
-The Nest CLI type checked as part of building. Without it, add an explicit check:
+The Nest CLI type checks as part of building. Without it, add your own check:
 
 ```jsonc
 // package.json
@@ -105,7 +105,7 @@ The Nest CLI type checked as part of building. Without it, add an explicit check
 
 ## Deploying
 
-Either keep `nest build` and deploy the compiled output, with Nub as your dev loop only, or deploy the source and start it the way you do locally:
+You can keep `nest build`, deploy the compiled output, and use Nub only for development. Or deploy the source, and start it as you do locally:
 
 ```jsonc
 // package.json

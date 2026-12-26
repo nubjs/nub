@@ -1,9 +1,9 @@
 ---
 title: Migrating from Bun to Nub
-description: Move a Bun project onto Node and Nub, from running files and scripts to env files, with a map of every Bun-specific API to its Node or npm replacement.
+description: Move a Bun project onto Node and Nub. Covers running files, scripts, and env files, and maps Bun-specific APIs to their Node or npm replacements.
 ---
 
-Nub runs your TypeScript directly on the Node your project pins, and your package manager and lockfile stay where they are. Most of a migration is replacing the `Bun.*` APIs your code calls, which have no direct Node counterpart.
+Nub runs your TypeScript directly on the Node your project pins. Your package manager and lockfile stay as they are. Most of a migration is replacing the `Bun.*` APIs your code calls.
 
 ```bash
 bun run src/index.ts          # before
@@ -12,9 +12,9 @@ nub src/index.ts              # after
 
 ## Running files
 
-Nub runs TypeScript and JSX on stock Node, including enums, namespaces, parameter properties, and `emitDecoratorMetadata`. There is no build step and no loader to register.
+Nub runs TypeScript and JSX on stock Node, including enums, namespaces, parameter properties, and `emitDecoratorMetadata`. No build step, and no loader to register.
 
-The file runner is `nub <file>`, and `nub run <script>` runs a `package.json` script. There is no `nub run <file>` form:
+To run a file, use `nub <file>`. To run a `package.json` script, use `nub run <script>`. There's no `nub run <file>` form:
 
 ```bash
 nub src/server.ts             # runs the file
@@ -23,13 +23,13 @@ nub run dev                   # runs the "dev" script
 
 ## Choosing a Node version
 
-Bun bundles its own runtime; Nub runs the Node your project pins and provisions it on demand. Pin it with `.node-version`, `.nvmrc`, `devEngines.runtime`, or `nub node pin`:
+Bun bundles its own runtime. Nub runs the Node your project pins, and provisions it on demand. Pin it in `.node-version`, `.nvmrc`, or `devEngines.runtime`, or run `nub node pin`:
 
 ```bash
 nub node pin {{NODE_MAJOR}}   # writes the pin
 ```
 
-Pick a version your dependencies support. A package that needs a newer Node API fails at runtime on an older Node, not at install. A current LTS or the latest release is the safe choice; see [Managing Node versions](/docs/node).
+Pick a version your dependencies support. A package that needs a newer Node API fails at runtime on an older Node, not at install. A current LTS or the latest release is the safe choice. See [Managing Node versions](/docs/node).
 
 ## Package manager and lockfile
 
@@ -42,11 +42,11 @@ bun remove <pkg>              # → nub remove <pkg>
 bunx <pkg>                    # → nubx <pkg>     (fetch: nub dlx <pkg>)
 ```
 
-Nub round-trips your existing `bun.lock`, so the lockfile needs no conversion. It also reads the `bunfig.toml` install settings that map onto Nub's; see [Bun projects](/docs/install/bun).
+Nub reads and writes your existing `bun.lock`, so it needs no conversion. It also reads the `bunfig.toml` install settings that map onto Nub's. See [Bun projects](/docs/install/bun).
 
 ## Scripts: parallel and sequential
 
-Bun's `bun run --parallel` and `--sequential` take a list of script names. Nub follows pnpm's grammar instead, where `nub run a b` runs script `a` with `b` as its argument.
+Bun's `bun run --parallel` and `--sequential` take a list of script names. Nub follows pnpm's grammar, so `nub run a b` runs script `a` with `b` as its argument.
 
 To run several scripts, match their names with a `/regex/` selector. The matched scripts run concurrently:
 
@@ -60,23 +60,23 @@ See [multiple scripts](/docs/run#multiple-scripts). The `run-p` and `run-s` comm
 
 ## Environment files
 
-Nub loads your `.env*` files automatically for file runs, `nub run`, and `nub watch`. Like Bun, it accepts `--env-file`, and an explicit file turns off automatic discovery for that run:
+Nub loads your `.env*` files automatically for file runs, `nub run`, and `nub watch`. Like Bun, it accepts `--env-file`. An explicit file turns off automatic discovery for that run:
 
 ```bash
 bun --env-file=.env.production src/index.ts
 nub --env-file=.env.production src/index.ts
 ```
 
-One difference: Nub expands `${VAR}` references only in the automatic `.env*` files. A file named with `--env-file` loads verbatim, as on Node, while Bun expands it. To keep expansion, load the file another way:
+One difference: a file named with `--env-file` loads verbatim, as on Node. Nub doesn't expand its `${VAR}` references, and Bun does. To keep expansion, load the file another way:
 
-- **[`envFile` in `nub.jsonc`](/docs/config#envfile)** — explicit and expanded, but loads on every run, and every listed file must exist.
-- **A mode** — `APP_ENV=production nub src/index.ts` expands, but loads the full cascade, so a `.env.local` value outranks `.env.production`.
+- **[`envFile` in `nub.jsonc`](/docs/config#envfile)** — explicit and expanded, but it loads on every run, and every listed file must exist.
+- **A mode** — `APP_ENV=production nub src/index.ts` expands, but it loads the full cascade, so a `.env.local` value outranks `.env.production`.
 
 The shell environment still wins over any file. See [Environment files](/docs/runtime/env).
 
 ## Shell commands: `Bun.$`
 
-The closest Node counterpart to Bun's `$` is [`dax`](https://github.com/dsherret/dax). It has the same tagged-template shape, the same chainable output methods, and the same escaping of interpolated values, so most call sites change only their import:
+The closest Node counterpart to Bun's `$` is [`dax`](https://github.com/dsherret/dax). It has the same tagged-template shape and chainable output methods, and escapes interpolated values the same way. Most call sites change only their import:
 
 ```ts
 // before (Bun)
@@ -90,13 +90,13 @@ import { $ } from "dax";
 const out = await $`ls -la ${dir}`.text();
 ```
 
-The dax package runs a real shell language, with pipes, redirects, globs, and `&&`, and ships common commands such as `cat`, `cp`, and `rm` so pipelines run on Windows too. A pipeline like ``$`cat file.txt | grep foo` `` carries over unchanged.
+The dax package runs a real shell language, with pipes, redirects, globs, and `&&`. It ships common commands such as `cat`, `cp`, and `rm`, so pipelines run on Windows too. A pipeline like ``$`cat file.txt | grep foo` `` carries over unchanged.
 
-[`zx`](https://github.com/google/zx) is the more widely used `$` library. For a call that runs one program with an argument array rather than a shell line, [`execa`](https://github.com/sindresorhus/execa) is closer to `Bun.spawn`.
+The more widely used `$` library is [`zx`](https://github.com/google/zx). To run one program with an argument array instead of a shell line, [`execa`](https://github.com/sindresorhus/execa) is closer to `Bun.spawn`.
 
 ## Database access: `Bun.sql`
 
-Bun's Postgres client, `Bun.sql`, is modeled on [postgres.js](https://github.com/porsager/postgres), so that package is the nearest swap. Construct the client yourself and close it on shutdown:
+The `Bun.sql` client is modeled on [postgres.js](https://github.com/porsager/postgres). For Postgres, that package is the nearest swap. Create the client yourself, and close it on shutdown:
 
 ```ts
 import postgres from "postgres";
@@ -105,7 +105,7 @@ const rows = await sql`select * from users where id = ${id}`;
 await sql.end();
 ```
 
-If the project already uses Prisma, whose driver adapters pull in [`pg`](https://github.com/brianc/node-postgres), use `pg` for raw queries instead of adding a second client:
+If Prisma's driver adapter already pulls in [`pg`](https://github.com/brianc/node-postgres), use `pg` for raw queries instead of adding a second client:
 
 ```ts
 import { Pool } from "pg";
@@ -116,41 +116,42 @@ const { rows } = await pool.query(sql, [id]);
 
 ## `import.meta` and CommonJS globals
 
-These are direct renames in ESM:
+In ESM, the replacements are:
 
 | Bun | Node (ESM) |
 | --- | --- |
 | `import.meta.dir` | `import.meta.dirname` |
-| `import.meta.file` | `import.meta.filename` |
-| `import.meta.main` | `import.meta.main` (Node 24+) — otherwise compare `process.argv[1]` to the resolved module path. |
+| `import.meta.path` | `import.meta.filename` |
+| `import.meta.file` | `path.basename(import.meta.filename)` |
+| `import.meta.main` | `import.meta.main` (Node 22.18+ / 24.2+). On older Node, compare `process.argv[1]` to the resolved module path. |
 | `__dirname` (in ESM) | `import.meta.dirname` |
 | `__filename` (in ESM) | `import.meta.filename` |
 
 ## The full `Bun.*` and `bun:*` API map
 
-Standard web APIs such as `fetch`, `WebSocket`, `Blob`, `URL`, `crypto.subtle`, and streams exist on Node too, so they need no change. `Bun.Transpiler` is unnecessary, because Nub runs TypeScript directly. Everything else maps to a Node module or an npm package below, with the `node:*` module first where it covers the call.
+Standard web APIs such as `fetch`, `WebSocket`, `Blob`, `URL`, `crypto.subtle`, and streams exist on Node too, so they need no change. You don't need `Bun.Transpiler`, because Nub runs TypeScript directly. Most other APIs map to a Node module or an npm package below.
 
-For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, one small module that re-exports Node equivalents under the call shapes your code already uses keeps the diff in one file.
+For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, write one small module of Node equivalents that keeps the call shapes your code uses. The diff then stays in one file.
 
 ### Process, shell, and system
 
 | Bun API | Recommended replacement | Notes |
 | --- | --- | --- |
 | `Bun.$` (shell) | [`dax`](https://github.com/dsherret/dax) | See [shell commands](#shell-commands-bun) above. [`execa`](https://github.com/sindresorhus/execa) for non-shell spawning. |
-| `Bun.spawn`, `Bun.spawnSync` | [`execa`](https://github.com/sindresorhus/execa) or `node:child_process` | execa is the promise-based wrapper (streaming, `.pipe()`, typed results); `node:child_process` is the zero-dependency option. Wrap either to reproduce the web-stream `.stdout` shape. |
+| `Bun.spawn`, `Bun.spawnSync` | [`execa`](https://github.com/sindresorhus/execa) or `node:child_process` | execa is the promise-based wrapper (streaming, `.pipe()`, typed results). `node:child_process` is the zero-dependency option. Wrap either to reproduce the web-stream `.stdout` shape. |
 | `Bun.which(cmd)` | [`which`](https://github.com/npm/node-which) | Or resolve manually against `process.env.PATH` with `node:fs`. |
 | `Bun.openInEditor()` | [`open`](https://github.com/sindresorhus/open) or [`launch-editor`](https://github.com/yyx990803/launch-editor) | Opens a file in the user's editor; no Node built-in. |
 | `Bun.env` | `process.env` | Direct rename. |
 | `Bun.argv` | `process.argv` | Direct rename. |
-| `Bun.main` | `process.argv[1]` (resolved) or `import.meta.main` (Node 24+) | The entry module path. |
+| `Bun.main` | `process.argv[1]` (resolved) or `import.meta.main` (Node 22.18+ / 24.2+) | The entry module path. `import.meta.main` only says whether this file is the entry. |
 | `Bun.version`, `Bun.revision` | `process.versions`, `process.version` | Report the Node version. |
 
 ### File system and globbing
 
 | Bun API | Recommended replacement | Notes |
 | --- | --- | --- |
-| `Bun.file(path)` | `node:fs` / `node:fs/promises` (`readFile`, `createReadStream`) | `Bun.file` returns a lazy `Blob`-like handle; the closest Node shape is `fs.openAsBlob(path)` (Node 20+), else `readFile`. |
-| `Bun.write(path, data)` | `node:fs/promises` `writeFile` | `Bun.write` creates parent directories; call `mkdir(dirname, { recursive: true })` first. |
+| `Bun.file(path)` | `node:fs` / `node:fs/promises` (`readFile`, `createReadStream`) | `Bun.file` returns a lazy `Blob`-like handle. The closest Node shape is `fs.openAsBlob(path)` (Node 20+), else `readFile`. |
+| `Bun.write(path, data)` | `node:fs/promises` `writeFile` | `Bun.write` creates parent directories. Call `mkdir(dirname, { recursive: true })` first. |
 | `Bun.stdin`, `Bun.stdout`, `Bun.stderr` | `process.stdin` / `process.stdout` / `process.stderr` | Node streams; wrap them if you read them as web streams. |
 | `Bun.Glob` | [`tinyglobby`](https://github.com/SuperchupuDev/tinyglobby) or [`fast-glob`](https://github.com/mrmlnc/fast-glob) | `node:fs` also has `glob`/`globSync` (Node 22+) for simpler patterns. |
 | `Bun.FileSystemRouter` | [`find-my-way`](https://github.com/delvedor/find-my-way) or a framework's router | Most frameworks (Next, Nitro, Hono with a file-router plugin) provide their own. |
@@ -162,7 +163,7 @@ For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, one sm
 | --- | --- | --- |
 | `Bun.serve` | [`Hono`](https://hono.dev) (`@hono/node-server`), [`Fastify`](https://fastify.dev), or [`Express`](https://expressjs.com) | `node:http` is the raw primitive. Hono is the closest in spirit, with web-standard `Request`/`Response`. |
 | `Bun.serve` WebSocket handler | [`ws`](https://github.com/websockets/ws) | The standard Node WebSocket server. Pair it with your HTTP framework's upgrade handling. |
-| `new WebSocket()` (client) | Built in | The `WebSocket` client global is present under Nub. |
+| `new WebSocket()` (client) | Built in | Present under Nub on Node 20.10+. |
 | `Bun.listen`, `Bun.connect` (TCP) | `node:net` (`createServer`, `connect`) | Direct mapping. |
 | `Bun.udpSocket` | `node:dgram` | Direct mapping. |
 | `Bun.dns.lookup`, `Bun.dns.prefetch` | `node:dns` / `node:dns/promises` | Node has no prefetch; lookups map directly. |
@@ -175,7 +176,7 @@ For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, one sm
 | Bun API | Recommended replacement | Notes |
 | --- | --- | --- |
 | `Bun.sql`, `Bun.SQL` (Postgres) | [`postgres`](https://github.com/porsager/postgres) (postgres.js) or [`pg`](https://github.com/brianc/node-postgres) | See [database access](#database-access-bunsql) above. |
-| `bun:sqlite` | [`better-sqlite3`](https://github.com/WiseLibs/better-sqlite3) or `node:sqlite` (Node 22.5+) | better-sqlite3 has the same synchronous `prepare().get()/.all()/.run()` shape as `bun:sqlite`. `node:sqlite` is the zero-dependency option, still marked experimental. |
+| `bun:sqlite` | [`better-sqlite3`](https://github.com/WiseLibs/better-sqlite3) or `node:sqlite` (Node 22.5+) | better-sqlite3 has the same synchronous `prepare().get()/.all()/.run()` shape as `bun:sqlite`. `node:sqlite` is the zero-dependency option. A release candidate since Node 25.7, experimental before that. |
 | `Bun.redis`, `Bun.RedisClient` | [`ioredis`](https://github.com/redis/ioredis) or [`redis`](https://github.com/redis/node-redis) | Full-featured Redis and Valkey clients. |
 | `Bun.s3`, `Bun.S3Client` | [`@aws-sdk/client-s3`](https://github.com/aws/aws-sdk-js-v3) | The official AWS SDK; works with any S3-compatible store. |
 | `Bun.secrets` | [`@napi-rs/keyring`](https://github.com/Brooooooklyn/keyring-node) | OS credential stores (macOS Keychain, Windows Credential Manager, libsecret). The older `keytar` is archived. |
@@ -187,10 +188,10 @@ For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, one sm
 | `Bun.password.hash`, `Bun.password.verify` | `node:crypto` `scrypt` or [`@node-rs/argon2`](https://github.com/napi-rs/node-rs/tree/main/packages/argon2) | `Bun.password` defaults to argon2id, which `@node-rs/argon2` matches. [`bcrypt`](https://github.com/kelektiv/node.bcrypt.js) if you need bcrypt. |
 | `Bun.hash`, `Bun.hash.*` (non-crypto) | [`xxhash-wasm`](https://github.com/jungomi/xxhash-wasm) or `node:crypto` | `Bun.hash` is a fast non-cryptographic hash (wyhash family). Use `node:crypto` for a cryptographic digest. |
 | `Bun.CryptoHasher` | `node:crypto` `createHash` / `createHmac` | Same streaming `update`/`digest` shape. |
-| `Bun.sha` | `node:crypto` `createHash('sha256')` | One-shot SHA. |
+| `Bun.sha` | `node:crypto` `createHash('sha512-256')` | One-shot SHA-512/256. |
 | `Bun.gzipSync`, `Bun.gunzipSync` | `node:zlib` (`gzipSync`, `gunzipSync`) | Direct mapping. |
-| `Bun.deflateSync`, `Bun.inflateSync` | `node:zlib` (`deflateSync`, `inflateSync`) | Direct mapping. |
-| `Bun.zstdCompressSync`, `Bun.zstdDecompressSync` (+ async) | `node:zlib` zstd (Node 22.15+ / 23.8+) | On older Node, use [`@mongodb-js/zstd`](https://github.com/mongodb-js/zstd) or [`fzstd`](https://github.com/101arrowz/fzstd). |
+| `Bun.deflateSync`, `Bun.inflateSync` | `node:zlib` (`deflateRawSync`, `inflateRawSync`) | Bun's default is raw DEFLATE, with no zlib header. |
+| `Bun.zstdCompressSync`, `Bun.zstdDecompressSync` (+ async) | `node:zlib` zstd (Node 22.15+ / 23.8+) | On older Node, use [`@mongodb-js/zstd`](https://github.com/mongodb-js/zstd), or [`fzstd`](https://github.com/101arrowz/fzstd), which only decompresses. |
 | `crypto.subtle`, `crypto.randomUUID`, `crypto.getRandomValues` | Built in | Standard Web Crypto. |
 
 ### Build, transpile, and modules
@@ -199,9 +200,9 @@ For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, one sm
 | --- | --- | --- |
 | `Bun.Transpiler` | Not needed under Nub | To transpile a string at runtime, use [`oxc-transform`](https://github.com/oxc-project/oxc) or [`esbuild`](https://github.com/evanw/esbuild)'s `transform`. |
 | `Bun.build` | [`esbuild`](https://github.com/evanw/esbuild), [`tsup`](https://github.com/egoist/tsup), or [`rolldown`](https://github.com/rolldown/rolldown) | tsup wraps esbuild for libraries; rolldown is a Rollup-compatible bundler. |
-| `Bun.plugin` (loader plugins) | The bundler's plugin API, or a `module.register()` hook | Bun's runtime-loader plugins have no Node equivalent. |
-| `Bun.resolveSync` | `import.meta.resolve()` or `node:module` `createRequire(...).resolve` | `createRequire().resolve` for CommonJS-style resolution. |
-| `import.meta.dir`, `import.meta.file` | `import.meta.dirname`, `import.meta.filename` | Node 20.11+/21.2+. See [`import.meta`](#importmeta-and-commonjs-globals) above. |
+| `Bun.plugin` (loader plugins) | The bundler's plugin API, or `module.registerHooks()` (Node 22.15+ / 23.5+) | Bun's `onResolve` and `onLoad` become the `resolve` and `load` hooks. |
+| `Bun.resolveSync` | `import.meta.resolve()` or `node:module` `createRequire(...).resolve` | `createRequire(dir + "/").resolve()` returns a path, as Bun does. `import.meta.resolve()` returns a `file:` URL. |
+| `import.meta.dir`, `import.meta.path` | `import.meta.dirname`, `import.meta.filename` | Node 20.11+/21.2+. See [`import.meta`](#importmeta-and-commonjs-globals) above. |
 
 ### Testing
 
@@ -209,7 +210,7 @@ For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, one sm
 | --- | --- | --- |
 | `bun:test` | [`vitest`](https://vitest.dev) or `node:test` | Vitest is the closest in ergonomics (describe/it/expect, watch mode, mocking). `node:test` with `node:assert` is the zero-dependency runner. |
 | `bun:test` mocking (`mock`, `spyOn`) | Vitest's `vi.fn`/`vi.spyOn`, or `node:test`'s `mock` | Vitest's mocking is the nearest match. |
-| `bun:test` snapshots | Vitest snapshots | `node:test` has no snapshot support. |
+| `bun:test` snapshots | Vitest snapshots | Or `t.assert.snapshot()` in `node:test` (Node 22.3+). |
 
 ### FFI and native
 
@@ -226,7 +227,7 @@ For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, one sm
 | `HTMLRewriter` | [`cheerio`](https://github.com/cheeriojs/cheerio) or [`node-html-parser`](https://github.com/taoqf/node-html-parser) | Both parse the whole document rather than streaming it, which covers most rewrites. No maintained npm port of the streaming rewriter exists, and Nub has no built-in one. |
 | `Bun.escapeHTML` | [`escape-html`](https://github.com/component/escape-html) | Single-purpose. |
 | `Bun.stringWidth` | [`string-width`](https://github.com/sindresorhus/string-width) | Terminal display width (wide characters, ANSI). |
-| `Bun.stripANSI` | [`strip-ansi`](https://github.com/chalk/strip-ansi) | Removes ANSI escape codes. |
+| `Bun.stripANSI` | [`strip-ansi`](https://github.com/chalk/strip-ansi) | Or `stripVTControlCharacters()` in `node:util`. |
 | `Bun.wrapAnsi` | [`wrap-ansi`](https://github.com/chalk/wrap-ansi) | ANSI-aware word wrap. |
 | `Bun.markdown` | [`marked`](https://github.com/markedjs/marked) or [`markdown-it`](https://github.com/markdown-it/markdown-it) | Markdown to HTML. |
 | `Bun.color` | [`culori`](https://github.com/Evercoder/culori) or [`color`](https://github.com/Qix-/color) | Color parsing and conversion. |
@@ -240,21 +241,21 @@ For the most-used APIs, such as `Bun.file`, `Bun.write`, and `Bun.spawn`, one sm
 | Bun API | Recommended replacement | Notes |
 | --- | --- | --- |
 | `Bun.inspect` | `node:util` `inspect` | Same depth and colors options. |
-| `Bun.deepEquals`, `Bun.deepMatch` | `node:util` `isDeepStrictEqual`, or [`dequal`](https://github.com/lukeed/dequal) | `isDeepStrictEqual` for strict equality; dequal for a fast loose check. |
+| `Bun.deepEquals`, `Bun.deepMatch` | `node:util` `isDeepStrictEqual`, or [`dequal`](https://github.com/lukeed/dequal) | `isDeepStrictEqual` matches `deepEquals(a, b, true)`. For `deepMatch(subset, a)`, `assert.partialDeepStrictEqual(a, subset)` (Node 22.13+ / 23.4+) throws on a mismatch. |
 | `Bun.sleep`, `Bun.sleepSync` | `node:timers/promises` `setTimeout(ms)` | `await setTimeout(ms)`. For a synchronous sleep, `Atomics.wait` on a `SharedArrayBuffer`. |
 | `Bun.nanoseconds` | `process.hrtime.bigint()` | High-resolution monotonic clock. |
-| `Bun.randomUUIDv7` | [`uuid`](https://github.com/uuidjs/uuid) (`v7`) | `crypto.randomUUID()` emits v4 only. |
+| `Bun.randomUUIDv7` | [`uuid`](https://github.com/uuidjs/uuid) (`v7`) | Or `crypto.randomUUIDv7()` on Node 26.1+. |
 | `Bun.peek` | No equivalent | Reads a settled promise's value synchronously; restructure to `await`. |
 | `Bun.fileURLToPath`, `Bun.pathToFileURL` | `node:url` (`fileURLToPath`, `pathToFileURL`) | Direct mapping. |
 | `Bun.readableStreamTo*` (`Text`, `JSON`, `Blob`, `ArrayBuffer`, `Bytes`, `Array`, `FormData`) | Consume the web stream directly | `new Response(stream).text()` and its siblings cover most; `Readable.fromWeb` bridges to Node streams. |
 | `Bun.ArrayBufferSink`, `Bun.allocUnsafe`, `Bun.concatArrayBuffers` | `Buffer` (`Buffer.allocUnsafe`, `Buffer.concat`) and `node:stream` | A `PassThrough` stream for sink-style accumulation. |
 | `Bun.gc`, `Bun.generateHeapSnapshot` | `node:v8` (`writeHeapSnapshot`, `--expose-gc` for `global.gc`) | Manual GC requires `--expose-gc`. |
-| `Bun.indexOfLine` | `node:readline` | Line scanning over the stream. |
+| `Bun.indexOfLine` | `Buffer` `indexOf("\n", offset)` | Finds the next line break in a buffer. |
 | `Bun.cron` (scheduling) | [`croner`](https://github.com/Hexagon/croner) or [`node-cron`](https://github.com/node-cron/node-cron) | In-process cron scheduling; croner has no dependencies. |
 
 ## Production server and Docker
 
-If your server targets Bun, such as Nitro's `bun` preset, switch to its Node target (`node-server` or `node`). The Docker base image becomes a Node image with Nub installed:
+If your server targets Bun, as Nitro's `bun` preset does, switch to its Node target (`node-server` or `node`). For Docker, use a Node base image with Nub installed:
 
 ```dockerfile
 FROM node:{{NODE_MAJOR}}-slim
@@ -263,16 +264,16 @@ RUN npm install -g @nubjs/nub
 CMD ["node", ".output/server/index.mjs"]
 ```
 
-A built, already-transpiled server bundle runs on plain `node`. Nub does the build-stage work: installing, running scripts, and running TypeScript entry points. See [Docker](/docs/deployment/docker).
+A built, already transpiled server bundle runs on plain `node`. Nub does the build-stage work: installing, running scripts, and running TypeScript entry points. See [Docker](/docs/deployment/docker).
 
 ## CI and Dependabot
 
 - **CI** — replace the Bun setup action with [setup-nub](/docs/deployment/github-action).
-- **Dependabot and Renovate** — neither supports Nub directly. Use `package-ecosystem: "npm"` and add a workflow step that runs `nub install` after the bot's update, so the lockfile stays in sync with `package.json`.
+- **Dependabot and Renovate** — both update `bun.lock`, so they keep working while you keep that lockfile. Neither supports `nub.lock` yet. With `nub.lock`, set Dependabot's `package-ecosystem` to `npm`, and add a workflow step that runs `nub install` after the bot's update.
 
 ## Supply-chain cooldown
 
-Bun's `[install].minimumReleaseAge` refuses package versions newer than a threshold, and Nub honors the same gate. Nub reads it from `bunfig.toml` and converts Bun's seconds to minutes, rounding up. Bun's `minimumReleaseAgeExcludes` maps to Nub's `minimumReleaseAgeExclude`.
+Bun's `[install].minimumReleaseAge` refuses package versions newer than a threshold. Nub honors that too. It reads whole seconds from `bunfig.toml` and converts them to minutes, rounding up. Bun's `minimumReleaseAgeExcludes` maps to Nub's `minimumReleaseAgeExclude`.
 
 In `.npmrc`, the setting is in minutes:
 
@@ -283,5 +284,5 @@ minimum-release-age=1440   # one day
 
 ## Gotchas
 
-- **Bun's `[install].linker` is not read.** Choose a layout with `install.linker` in `nub.jsonc`, `node-linker` in `.npmrc`, or the `--node-linker` flag. See [layout settings](/docs/install#layout-settings).
-- **Memory use is higher.** Node generally uses more memory than Bun for the same parallel fan-out. If heavy tasks such as type checking, linting, and tests hit out-of-memory kills after the move, run fewer at once.
+- **Bun's `[install].linker` isn't read.** Choose a layout with `install.linker` in `nub.jsonc`, `node-linker` in `.npmrc`, or the `--node-linker` flag. See [layout settings](/docs/install#layout-settings).
+- **Memory use is higher.** Node generally uses more memory than Bun for the same parallel work. If heavy tasks such as type checking or tests run out of memory after the move, run fewer at once.

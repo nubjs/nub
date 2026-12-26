@@ -1,13 +1,13 @@
 ---
 title: Vercel
-description: Vercel ships no preinstalled Nub, but the install command is yours to replace, so one line puts the CLI on PATH for the rest of the build.
+description: Vercel doesn't preinstall Nub, but you can replace its install command. Install Nub there, then run the install and the build with it.
 ---
 
-[Vercel](https://vercel.com) does not ship Nub in its build image, but it lets you replace the install command. Nub then runs the install and the build; deployed Functions still run on Vercel's Node runtime.
+[Vercel](https://vercel.com) doesn't ship Nub in its build image, but it lets you replace the install command. Nub then runs the install and the build. Deployed Functions still run on Vercel's Node runtime.
 
 ## Build settings
 
-Set both commands in `vercel.json`. The installer fetches a static binary, then Nub installs the dependencies and runs the build:
+Set both commands in `vercel.json`. The installer fetches a prebuilt binary. Then Nub installs the dependencies and runs the build:
 
 ```json title="vercel.json" wide
 {
@@ -20,7 +20,7 @@ Set both commands in `vercel.json`. The installer fetches a static binary, then 
 The clean install needs a committed lockfile that matches the manifest.
 
 <Callout type="warn" title="Export PATH — don't call the binary by path">
-  Calling `$HOME/.nub/bin/nub` directly leaves Nub off `PATH` for everything it starts, so a script that calls `nub` or `nubx` fails with `nub: command not found`. The install and build commands run in separate shells, so both need the export.
+  If you call `$HOME/.nub/bin/nub` directly, Nub isn't on `PATH` for anything it starts. A script that calls `nub` or `nubx` then fails with `nub: command not found`. The install and build commands run in separate shells, so both need the export.
 </Callout>
 
 <Callout>
@@ -56,7 +56,7 @@ curl --fail https://PROJECT.vercel.app/api/alive
 # {"alive":true,"provider":"vercel","runtime":"vercel-node"}
 ```
 
-The build log shows the Nub version the installer fetched and the Node the build ran on. Here the project's `build` script is `nub build.ts`:
+The build log shows the Nub version the installer fetched and the Node the build ran on. Here, the project's `build` script is `nub build.ts`:
 
 ```console
 Installed nub v{{NUB_VERSION}} (with nubx) to /vercel/.nub/bin/nub
@@ -70,12 +70,12 @@ Build Completed in /vercel/output [4s]
 
 ## Node version
 
-Vercel selects the Node version and Nub runs on it, so pin it on Vercel's side:
+Vercel picks the Node version and Nub runs on it, so pin it on Vercel's side:
 
 - Project Settings → Node.js Version
 - `engines.node` in `package.json`
 
-Nub reads `engines.node` too, so that spelling pins both from one place.
+Nub reads `engines.node` too, so that field pins both from one place.
 
 <Callout>
 Read the [full docs](https://vercel.com/docs/functions/runtimes/node-js) on vercel.com.
@@ -83,7 +83,7 @@ Read the [full docs](https://vercel.com/docs/functions/runtimes/node-js) on verc
 
 ## The devDependency alternative
 
-Adding the CLI as a devDependency also works, leaves `vercel.json` empty, and pins the Nub version in the manifest:
+You can also add the CLI as a devDependency. That leaves `vercel.json` empty, and pins the Nub version in the lockfile:
 
 ```json title="package.json"
 {
@@ -99,11 +99,11 @@ Adding the CLI as a devDependency also works, leaves `vercel.json` empty, and pi
 Vercel's auto-detected install links `nub` and `nubx` into `node_modules/.bin`. See [Managed builders](/docs/deployment#managed-builders) for the full pattern.
 
 <Callout>
-  An install that excludes devDependencies drops the CLI with them. Replace the install command instead when a project builds without devDependencies.
+  An install that skips devDependencies skips the CLI too. If the project builds without devDependencies, replace the install command instead.
 </Callout>
 
 ## Runtime boundary
 
-A deployed Vercel Function runs on Vercel's Node runtime, because Vercel owns the function entrypoint and does not run the project's Dockerfile. Static output and frameworks that emit ordinary Node functions work normally.
+A deployed Vercel Function runs on Vercel's Node runtime, because Vercel owns the function entrypoint and doesn't run the project's Dockerfile. Static output and frameworks that emit ordinary Node functions work as usual.
 
-Use a [container provider](/docs/deployment#container-services) when request-time code needs Nub's runtime augmentation.
+If request-time code needs Nub's runtime augmentation, use a [container provider](/docs/deployment#container-services).

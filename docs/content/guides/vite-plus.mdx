@@ -1,9 +1,9 @@
 ---
 title: Nub vs Vite+
-description: Where Nub and Vite Plus overlap and where they differ. Nub is a package manager and runtime layer on stock Node; Vite Plus is an integrated frontend toolchain.
+description: Where Nub and Vite Plus overlap and where they differ. Nub is a package manager and runtime layer on stock Node. Vite Plus is an integrated frontend toolchain.
 ---
 
-Nub and [Vite+](https://viteplus.dev) overlap on the everyday Node workflow: both run `package.json` scripts and package binaries, and both provision a project's Node version. Beyond that they differ. Nub is a runtime and package manager on stock `node`; Vite+ is the Vite team's integrated frontend toolchain.
+Nub and [Vite+](https://viteplus.dev) overlap on the everyday Node workflow. Both run `package.json` scripts and package binaries, and both provision a project's Node version. Nub is a runtime and package manager on stock `node`. Vite+ is the Vite team's integrated frontend toolchain.
 
 | Functionality | Nub | Vite+ |
 | --- | :-: | :-: |
@@ -31,22 +31,22 @@ vp node app.ts    # plain Node
 
 Nub augments the file it runs, on the stock `node` binary:
 
-- **TypeScript** — the full syntax surface: enums, decorators, parameter properties, `import =`, and extensionless imports
+- **TypeScript** — the full syntax surface: enums, legacy decorators, parameter properties, `import =`, and extensionless imports
 - **JSX** — `.jsx` and `.tsx` run directly, with the runtime resolved from your `tsconfig`
 - **Module resolution** — `paths`, `baseUrl`, and `extends` from `tsconfig`, applied at runtime
 - **Env files** — `.env` and `.env.[mode]` loaded automatically
 - **Data imports** — YAML, TOML, JSON5, JSONC, and text files load like JSON
-- **Polyfilled APIs** — `Worker`, web storage, `Temporal`, `URLPattern`, and other newer globals
+- **Newer APIs** — `Worker`, web storage, `Temporal`, `URLPattern`, and other globals, polyfilled or unflagged
 
 Running a file with `vp node` is unaugmented. It relies on Node's own type stripping, with no `tsconfig`-aware resolution and none of those loaders or polyfills.
 
-Nub transpiles TypeScript but does not type check it; bring your own type checker.
+Nub transpiles TypeScript but doesn't type check it. Bring your own type checker.
 
 ## Package management
 
-Nub is a full package manager, powered by the embedded [aube](https://github.com/jdx/aube) engine. It resolves the dependency graph, links `node_modules`, and round-trips the lockfile your project already uses.
+Nub is a full package manager, powered by the embedded [aube](https://github.com/jdx/aube) engine. It resolves the dependency graph, links `node_modules`, and writes back the lockfile your project already uses, except Yarn's.
 
-Vite+ [passes through](https://viteplus.dev/guide/env) to an existing package manager: in a pnpm project, `vp install` runs pnpm's install.
+Vite+ [passes through](https://viteplus.dev/guide/env) to an existing package manager. In a pnpm project, `vp install` runs pnpm's install.
 
 ## The frontend toolchain
 

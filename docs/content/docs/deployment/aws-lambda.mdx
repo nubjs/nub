@@ -3,7 +3,7 @@ title: AWS Lambda
 description: Run a Nub HTTP server from a Lambda container image by adding the AWS Lambda Web Adapter.
 ---
 
-AWS Lambda runs container images from ECR. Add the [AWS Lambda Web Adapter](https://github.com/aws/aws-lambda-web-adapter) to the official Nub image so Lambda events reach the application's HTTP port.
+AWS Lambda runs container images from ECR. Add the [AWS Lambda Web Adapter](https://github.com/aws/aws-lambda-web-adapter) to the official Nub image, so Lambda events reach the application's HTTP port.
 
 ## Dockerfile
 
@@ -44,7 +44,7 @@ The deploy pushes the image to ECR, creates a function from it, and gives the fu
 
 ### Build and push
 
-[Lambda accepts one architecture per function](https://docs.aws.amazon.com/lambda/latest/dg/images-create.html). Build `linux/amd64` and disable provenance, so ECR receives the image manifest Lambda expects:
+[Lambda accepts one architecture per function](https://docs.aws.amazon.com/lambda/latest/dg/images-create.html). Build `linux/amd64` and turn off provenance, so ECR receives the image manifest Lambda expects:
 
 ```bash
 export AWS_REGION=us-east-1
@@ -70,7 +70,7 @@ docker buildx build \
 docker push "$ECR_IMAGE"
 ```
 
-Skip `create-repository` when the repository already exists.
+If the repository already exists, skip `create-repository`.
 
 <Callout>
 Read the [full docs](https://docs.aws.amazon.com/AmazonECR/latest/userguide/docker-push-ecr-image.html) on docs.aws.amazon.com.
@@ -78,7 +78,7 @@ Read the [full docs](https://docs.aws.amazon.com/AmazonECR/latest/userguide/dock
 
 ### Create the function
 
-Create an execution role that Lambda can assume. This example attaches only Lambda's managed logging policy; add application permissions separately:
+Create an execution role that Lambda can assume. Add application permissions separately. This example attaches only Lambda's managed logging policy:
 
 ```bash
 export LAMBDA_FUNCTION=nub-lambda-app
@@ -109,7 +109,7 @@ aws iam attach-role-policy \
 sleep 10  # let the new role propagate before Lambda assumes it
 ```
 
-Create the function from the image in the same region, then wait until it is active:
+Create the function from the image in the same region, then wait until it's active:
 
 ```bash
 aws lambda create-function \
@@ -161,8 +161,8 @@ curl --fail "${FUNCTION_URL}alive"
 # {"alive":true,"runtime":"nub-on-node"}
 ```
 
-Update the AWS CLI if it does not recognize `--invoked-via-function-url`. Use `AWS_IAM` instead of `NONE` when callers should authenticate.
+If the AWS CLI doesn't recognize `--invoked-via-function-url`, update it. If callers should authenticate, use `AWS_IAM` instead of `NONE`.
 
 ## Prebuilt images
 
-A GitHub Actions workflow can run tests with the setup action before building the image. Deploying from CI still needs AWS authentication, an ECR login, and a Lambda update through AWS's own actions or CLI.
+A GitHub Actions workflow can run tests with the setup action before it builds the image. To deploy from CI, you still need AWS authentication, an ECR login, and a Lambda update, through AWS's own actions or CLI.
