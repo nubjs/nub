@@ -3,17 +3,17 @@ title: JSX
 description: How Nub runs JSX on stock Node, with automatic-runtime defaults, tsconfig-driven configuration, and a per-file import-source pragma for mixing runtimes.
 ---
 
-Files ending in `.jsx` and `.tsx` run directly, with the automatic runtime and `react` as the import source by default. Nub parses plain `.js` as JavaScript, so JSX needs a `.jsx` or `.tsx` extension.
+Files ending in `.jsx` and `.tsx` run directly. They use the automatic runtime and import from `react` unless you configure another. Nub parses `.js` as plain JavaScript by default, so JSX needs one of these extensions.
 
 ```bash
 nub render.tsx
 ```
 
-Preact, Hono, and Vue JSX work through their import source. Solid's JSX needs `babel-preset-solid`'s compiler, which a per-file transpiler cannot run, so run Solid through its bundler (for example `nub run vite`).
+Preact, Hono, and Vue JSX work through their import source. Solid needs `babel-preset-solid`'s compiler, which a per-file transpiler can't run. Run Solid through its bundler instead, with `nub run vite` for example.
 
 ## `nub.jsonc`
 
-Configure the runtime in the project file. The field names match TypeScript's compiler options, and `jsx` accepts the three modes that emit executable JavaScript: `react`, `react-jsx`, and `react-jsxdev`.
+The field names match TypeScript's compiler options. The `jsx` field takes the three modes that emit executable JavaScript: `react`, `react-jsx`, and `react-jsxdev`.
 
 ```jsonc title="nub.jsonc"
 {
@@ -22,7 +22,7 @@ Configure the runtime in the project file. The field names match TypeScript's co
 }
 ```
 
-The classic runtime also takes `jsxFactory` and `jsxFragmentFactory`.
+The classic runtime also takes `jsxFactory` and `jsxFragmentFactory`:
 
 ```jsonc title="nub.jsonc"
 {
@@ -34,7 +34,7 @@ The classic runtime also takes `jsxFactory` and `jsxFragmentFactory`.
 
 ## `tsconfig.json`
 
-Nub reads the same options from `compilerOptions` when `nub.jsonc` does not set them. A field set in `nub.jsonc` wins.
+Nub reads the same options from `compilerOptions`. A field set in `nub.jsonc` wins.
 
 | Option | Effect |
 | --- | --- |
@@ -58,7 +58,7 @@ Read the [full docs](https://www.typescriptlang.org/tsconfig/jsx.html) for `jsx`
 
 ## `@jsxImportSource`
 
-A `/** @jsxImportSource ... */` pragma sets the import source for one file. Use it to mix JSX runtimes in one project, such as a Hono route alongside React components.
+A `/** @jsxImportSource ... */` pragma sets the import source for one file. Use it to mix JSX runtimes in one project, such as a Hono route alongside React components:
 
 ```tsx
 /** @jsxImportSource hono/jsx */

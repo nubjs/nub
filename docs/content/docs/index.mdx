@@ -1,6 +1,6 @@
 ---
 title: Introduction
-description: Nub is an all-in-one Rust toolkit for Node.js. Run TypeScript files and scripts, install dependencies, and manage Node itself — all on stock Node, with no lock-in.
+description: Nub is an all-in-one Rust toolkit for Node.js. Run TypeScript files and scripts, install dependencies, and manage Node itself. All on stock Node, with no lock-in.
 ---
 
 One install puts every command on your `PATH`:
@@ -13,7 +13,7 @@ nub run dev              # run a package.json script
 nubx prisma generate     # run a CLI from node_modules/.bin
 ```
 
-Every augmentation uses Node's own public extension surfaces, and the package manager reads and writes whatever lockfile your project already uses.
+Nub adds to Node only through Node's public extension surfaces. Its package manager keeps the lockfile your project already uses.
 
 ## The toolkit
 
@@ -22,7 +22,7 @@ Every augmentation uses Node's own public extension surfaces, and the package ma
 | [`nub <file>`](/docs/runtime) | Runs JS and TS files, with `.env` loading and modern globals | `node`, `tsx`, `ts-node`, `dotenv-cli` |
 | [`nub run`](/docs/run) | Runs `package.json` scripts, 24× faster than `pnpm run` | `npm run`, `pnpm run`, `yarn run` |
 | [`nubx`](/docs/nubx) | Runs a local CLI, or fetches one from the registry | `npx`, `pnpm dlx`, `pnpm exec`, `yarn dlx` |
-| [`nub install`](/docs/install) | Installs dependencies against your existing npm, pnpm, or bun lockfile | `npm`, `pnpm`, `yarn` |
+| [`nub install`](/docs/install) | Installs dependencies against your existing npm, pnpm, or Bun lockfile | `npm`, `pnpm`, `yarn` |
 | [`nub watch`](/docs/watch) | Restarts on changes to the import graph, `.env*` files, and `tsconfig.json` | `nodemon`, `node --watch`, `tsx watch` |
 | [`nub node`](/docs/node) | Pins a Node version and provisions it from nodejs.org | `nvm`, `fnm`, `n`, `volta` |
 | [`nub pm`](/docs/pm) | Provisions the exact package manager a project pins | `corepack` |
@@ -43,7 +43,7 @@ mise use -g nub                                    # mise
 curl -fsSL https://nubjs.com/install.sh | bash     # install script
 ```
 
-For containers, the official image `ghcr.io/nubjs/nub` is a `node` base with Nub layered on. See [Docker](/docs/deployment/docker).
+For containers, start from the official image, a `node` base with Nub layered on. See [Docker](/docs/deployment/docker).
 
 ```dockerfile
 FROM ghcr.io/nubjs/nub
@@ -60,14 +60,14 @@ Nub runs on macOS (arm64, x64), Linux (x64, arm64), and Windows (x64, arm64). It
 
 ### Install script
 
-The install script puts a native binary in `~/.nub` and adds it to your `PATH`. It verifies the archive against the release's SHA-256 checksum before replacing an existing install.
+Puts a native binary in `~/.nub` and adds it to your `PATH`. It checks the archive against the release's SHA-256 checksum before installing it.
 
 ```bash
 curl -fsSL https://nubjs.com/install.sh | bash          # macOS / Linux
 powershell -c "irm https://nubjs.com/install.ps1 | iex"  # Windows
 ```
 
-Two environment variables customize it. Set them on the shell that runs the script, the right side of the pipe:
+It reads two optional variables. Set them on the shell that runs the script, to the right of the pipe:
 
 ```bash
 # NUB_INSTALL_DIR: install somewhere other than ~/.nub
@@ -89,13 +89,13 @@ nub upgrade                          # install script, mise
 nub upgrade --version <version>      # reinstall or pick a version
 ```
 
-On a mise install, `nub upgrade` runs `mise upgrade --bump nub`, which updates the version in the mise config that selects Nub in the current directory: a project's `mise.toml` or your global config.
+On a mise install, `nub upgrade` runs `mise upgrade --bump nub`. That moves a pinned version in the mise config that selects Nub in the current directory: a project's `mise.toml` or your global config.
 
-Nub and Node version independently. Upgrading Nub does not change the Node your project pins.
+Upgrading Nub doesn't change the Node your project pins.
 
 ## Package management
 
-The installer is pnpm-compatible at the CLI and lockfile-compatible with whatever your project already uses. The npm, pnpm, and bun lockfiles round-trip; yarn's is read-only.
+The installer takes pnpm's commands and flags, and keeps the lockfile your project already uses. The npm, pnpm, and Bun lockfiles round-trip. Yarn's is read-only.
 
 ```bash
 nub install              # resolve + link node_modules, existing lockfile
@@ -105,7 +105,7 @@ nub update
 nub ci                   # frozen-lockfile install
 ```
 
-The installer is optional: keep your existing package manager and use Nub for everything else. See [install](/docs/install) for lockfile fidelity per incumbent, and [pm](/docs/pm) for provisioning the exact package-manager version a project pins.
+The installer is optional. Keep your package manager and use Nub for everything else. See [install](/docs/install) for how Nub treats each lockfile, and [pm](/docs/pm) to run the exact package manager a project pins.
 
 ## Configuration
 
@@ -129,7 +129,7 @@ Unknown keys and invalid values stop the command with an error. See [nub.jsonc](
 
 ## Offline docs
 
-Nub bundles these docs for offline reading. The bare command prints usage and a table of contents.
+Nub ships with a copy of these docs. The bare command prints usage and a table of contents:
 
 ```sh
 nub agent docs

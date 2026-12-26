@@ -3,7 +3,7 @@ title: Decorators
 description: How Nub runs legacy TypeScript decorators and their design-type metadata on stock Node, the form NestJS, TypeORM, and Angular are written against.
 ---
 
-Set the decorator mode to `legacy` in `nub.jsonc` and decorated classes run with no build step. This is the form the dependency-injection and ORM ecosystem (NestJS, TypeORM, Angular) is written against.
+Set the decorator mode to `legacy` in `nub.jsonc` to run decorated classes with no build step. NestJS, TypeORM, Angular, and the rest of the dependency-injection and ORM ecosystem are written against this form.
 
 ```jsonc title="nub.jsonc"
 {
@@ -35,4 +35,4 @@ With `emitDecoratorMetadata` on, Nub emits the `Reflect.metadata(...)` calls tha
 
 ## Stage 3 decorators
 
-Stage 3 decorators, TypeScript 5's default, are not supported. The transform is an [open gap in oxc](https://github.com/oxc-project/oxc/issues/9170), so Nub rejects Stage 3 decorator syntax with a diagnostic that points to `decorators: "legacy"`.
+Stage 3 decorators, TypeScript 5's default, aren't supported. The transform is an [open gap in oxc](https://github.com/oxc-project/oxc/issues/9170). Nub rejects the syntax with an error that points to `decorators: "legacy"`.

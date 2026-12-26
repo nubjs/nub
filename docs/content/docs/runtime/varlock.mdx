@@ -1,9 +1,9 @@
 ---
 title: Varlock
-description: First-party Varlock support, where a project carrying an env-spec schema turns off Nub's own environment loading and defers to Varlock, using whichever Varlock the project or your PATH provides.
+description: First-party Varlock support. When a project has an env-spec schema, Nub turns off its own environment loading and uses the Varlock from the project or your PATH.
 ---
 
-Nub has first-party support for [Varlock](https://varlock.dev), a tool that loads and validates the environment against a declarative schema file, `.env.schema`.
+Nub has first-party support for [Varlock](https://varlock.dev), which loads your environment and validates it against a schema file, `.env.schema`:
 
 ```env-spec title=".env.schema"
 # @defaultSensitive=false
@@ -20,14 +20,14 @@ APP_ENV=development
 DATABASE_URL=
 ```
 
-When Nub finds a `.env.schema`, it turns off its own [environment loading](/docs/runtime/env) and hands the environment to Varlock for every file and script it runs.
+When Nub finds a `.env.schema`, it turns off its own [environment loading](/docs/runtime/env) and hands the environment to Varlock, for every file it runs and every `node` a script starts:
 
 ```sh
 nub index.ts
 nub run dev
 ```
 
-Varlock invocations you write yourself run exactly as written. A script that calls Varlock directly keeps its own flags, and Nub does not add a second Varlock run in front of it.
+A Varlock command you write yourself runs exactly as written. This script keeps its own flags, and Nub doesn't add a second Varlock run in front of it:
 
 ```json title="package.json"
 {
@@ -37,13 +37,13 @@ Varlock invocations you write yourself run exactly as written. A script that cal
 }
 ```
 
-Nub looks for the schema in the package you are running, then walks up to the workspace root. The nearest one wins, so a package with its own schema keeps it.
+Nub looks for the schema in the package you're running, then walks up to the workspace root. The nearest one wins.
 
-A project that depends on [dotenv-extended](https://www.npmjs.com/package/dotenv-extended), which uses the `.env.schema` name for its own format, keeps Nub's own environment loading.
+A project that depends on [dotenv-extended](https://www.npmjs.com/package/dotenv-extended) keeps Nub's own environment loading. That package uses the `.env.schema` name for its own format.
 
 ## Installing Varlock
 
-Nub uses the Varlock already on your machine, checking the project first and then `PATH`. A command that launches your code fails when it finds neither:
+Nub uses the Varlock already on your machine. It checks the project first, then `PATH`. A command that launches your code fails when it finds neither:
 
 ```console
 $ nub index.ts
@@ -53,7 +53,7 @@ Run `nub add -D varlock`.
 
 ## Overriding the hand-over
 
-An explicit [`envFile`](/docs/config#envfile) setting wins over the schema, and Varlock stays out of the chain.
+An explicit [`envFile`](/docs/config#envfile) setting wins over the schema, and Nub doesn't run Varlock:
 
 ```jsonc title="nub.jsonc"
 {
@@ -61,9 +61,9 @@ An explicit [`envFile`](/docs/config#envfile) setting wins over the schema, and 
 }
 ```
 
-The `--env-file` and `--no-env-file` flags do the same for a single run, and also clear the missing-Varlock error. Use them to run a schema project on a machine where Varlock will not install.
+The `--env-file` and `--no-env-file` flags do the same for a single run. They also clear the missing-Varlock error, so a schema project still runs on a machine where Varlock won't install.
 
-The setting works at every scope, so `nub config set --global envFile false` reaches schema projects too. To keep Varlock in one project regardless, select it explicitly.
+The setting works at every scope, so `nub config set --global envFile false` reaches schema projects too. To keep Varlock in one project anyway, select it there:
 
 ```jsonc title="nub.jsonc"
 {
