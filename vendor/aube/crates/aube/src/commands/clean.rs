@@ -56,7 +56,7 @@ fn lockfile_names() -> Vec<&'static str> {
     names
 }
 
-fn is_managed_modules_entry(name: &std::ffi::OsStr) -> bool {
+pub(super) fn is_managed_modules_entry(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     let Some(hidden_name) = name.strip_prefix('.') else {
         return true;

@@ -345,6 +345,7 @@ pub async fn run(
             picks: Default::default(),
             picks_anew: false,
             stays_in_project: false,
+            clean: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,

@@ -78,6 +78,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[gvs-in-ci]] — why the global virtual store stays disabled under CI
 - [[pnpm-filter-grammar]] — the pnpm filter grammar and its resolution algorithm
 - [[frozen-lockfile-checks]] — what each package manager's frozen install refuses, and how Nub follows it
+- [[clean-installs]] — what `ci` deletes in each package manager, and what happens to the packages if it fails
 - [[installs-without-a-lockfile]] — what an install goes by when a project turns its lockfile off, and which lines turn it off
 - [[lockfile-dir]] — where the paths in a lockfile start that `lockfileDir` keeps in another folder, and which files move with it
 - [[lockfile-rewrites]] — which lines of a lockfile npm and Bun change when a dependency is added, and how Nub follows them

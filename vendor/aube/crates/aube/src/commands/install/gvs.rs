@@ -895,13 +895,7 @@ impl PendingModeReset {
             "global virtual store {from} → {to}; removing {} and reinstalling from scratch",
             modules_dir_path.display()
         );
-        let keep = KeepPaths {
-            written: keep.to_vec(),
-            real: keep
-                .iter()
-                .filter_map(|path| std::fs::canonicalize(path).ok())
-                .collect(),
-        };
+        let keep = KeepPaths::of(keep);
         // First, or a reset cut short leaves state that describes what is gone.
         state::remove_state(&self.cwd).map_err(|e| {
             miette!("global virtual store transition: failed to remove install state: {e}")
@@ -924,12 +918,22 @@ impl PendingModeReset {
     }
 }
 
-struct KeepPaths {
+pub(super) struct KeepPaths {
     written: Vec<PathBuf>,
     real: Vec<PathBuf>,
 }
 
 impl KeepPaths {
+    pub(super) fn of(paths: &[PathBuf]) -> Self {
+        let real = paths.iter();
+        Self {
+            written: paths.to_vec(),
+            real: real
+                .filter_map(|path| std::fs::canonicalize(path).ok())
+                .collect(),
+        }
+    }
+
     /// Whether the entry at `written` (real location `real`) is kept or leads
     /// to something kept.
     fn covers(&self, written: &Path, real: &Path) -> bool {
@@ -963,21 +967,30 @@ fn remove_children_except(written: &Path, real: &Path, keep: &KeepPaths) -> std:
     }
     for entry in std::fs::read_dir(written)? {
         let entry = entry?;
-        let (child, child_real) = (entry.path(), real.join(entry.file_name()));
-        let kind = entry.file_type()?;
-        if keep.covers(&child, &child_real) {
-            // A real directory's location is its parent's plus its name; a
-            // symlink is not followed, so that holds for every recursion.
-            if kind.is_dir() {
-                remove_children_except(&child, &child_real, keep)?;
-            }
-        } else if kind.is_dir() {
-            std::fs::remove_dir_all(&child)?;
-        } else {
-            aube_util::fs::remove_link(&child)?;
-        }
+        let real = real.join(entry.file_name());
+        remove_entry_except(&entry.path(), &real, entry.file_type()?, keep)?;
     }
     Ok(())
+}
+
+pub(super) fn remove_entry_except(
+    entry: &Path,
+    real: &Path,
+    kind: std::fs::FileType,
+    keep: &KeepPaths,
+) -> std::io::Result<()> {
+    if keep.covers(entry, real) {
+        // A real directory's location is its parent's plus its name; a
+        // symlink is not followed, so that holds for every recursion.
+        match kind.is_dir() {
+            true => remove_children_except(entry, real, keep),
+            false => Ok(()),
+        }
+    } else if kind.is_dir() {
+        std::fs::remove_dir_all(entry)
+    } else {
+        aube_util::fs::remove_link(entry)
+    }
 }
 
 fn remove_dir_all_if_exists(path: &Path) -> std::io::Result<()> {

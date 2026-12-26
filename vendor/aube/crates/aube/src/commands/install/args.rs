@@ -273,6 +273,7 @@ impl InstallArgs {
             picks: Default::default(),
             picks_anew: false,
             stays_in_project: false,
+            clean: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: self.dry_run,
@@ -387,6 +388,8 @@ pub struct InstallOptions {
     /// there, unless a setting says otherwise. In the store that projects share, everything
     /// would be linked anew.
     pub stays_in_project: bool,
+    /// Set by `ci`: install as into a fresh checkout. See [`super::old_tree::OldTree`].
+    pub clean: bool,
     /// Set by a command that already ran `preResolution` itself and is
     /// now chaining an install to materialize what it resolved — today
     /// only `aube update`. pnpm fires the hook once per install
@@ -619,6 +622,7 @@ impl InstallOptions {
             picks: Default::default(),
             picks_anew: false,
             stays_in_project: false,
+            clean: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,

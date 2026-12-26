@@ -194,6 +194,10 @@ fn reusable_hoisted_placements(
     aube_linker::ReusableHoisted::new(unchanged, &placements)
 }
 
+/// What npm and Yarn record in `node_modules` about the tree they made.
+pub(super) const OTHER_RECORDS: [&str; 3] =
+    [".package-lock.json", ".yarn-integrity", ".yarn-state.yml"];
+
 /// What an install does with entries of `node_modules` it doesn't place. pnpm
 /// takes out what its last install put there and leaves the rest, such as a
 /// fixture the project has committed. npm and Yarn clear everything, and so does
@@ -218,7 +222,7 @@ fn unlisted_entries(cwd: &std::path::Path, modules_dir_name: &str) -> aube_linke
     let placements = crate::state::read_hoisted_placements(cwd, modules_dir_name);
     // Where a package that another tool hoisted, or Nub before it recorded
     // where, looks like a directory of the project's own.
-    let hoisted_by_another = [".package-lock.json", ".yarn-integrity", ".yarn-state.yml"]
+    let hoisted_by_another = OTHER_RECORDS
         .iter()
         .any(|record| modules.join(record).exists());
     let hoisted = pnpm.node_linker.as_deref() == Some("hoisted")

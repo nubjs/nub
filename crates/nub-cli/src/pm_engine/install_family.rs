@@ -1994,23 +1994,13 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
         network.install_overrides();
     }
 
-    // Before the clean: a Yarn project's missing yarn.lock gets the Yarn remedy.
+    // A Yarn project's missing yarn.lock gets the Yarn remedy.
     // Berry's install is immutable under CI, so the lockfile is made elsewhere.
     refuse_fresh_yarn(
         "ci",
         &session,
         "yarn install\n  Run outside CI and commit the yarn.lock this writes: `nub ci` installs only from a committed lockfile.",
     )?;
-    // Clean first, like `aube ci` / `npm ci`, at the root where the lockfile
-    // lives. With no lockfile the strict install below refuses, so leave the
-    // tree alone: npm and pnpm both refuse a lockfile-less frozen install
-    // before touching `node_modules`. Approximation: assumes the default
-    // `node_modules` modulesDir name.
-    if let Some(detected) = session.detected.as_ref().filter(|d| !d.fresh) {
-        remove_node_modules(&detected.dir.join("node_modules"))?;
-    }
-    // pnpm's `ci` cleans before it selects, so a filter that selects no
-    // project still leaves the tree removed; nothing is installed after it.
     if let Some(code) = settled_empty_selection(
         &flags.output,
         &session,
@@ -2069,6 +2059,7 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
         // Workspace scoping (`--filter`/`-r`/…) — same `workspace_filter`
         // channel as `run_install`, into `discover_workspace_plan`.
         workspace_filter: flags.filter.effective_filter(),
+        clean: true,
         ..InstallOptions::with_mode(FrozenMode::Frozen)
     };
 
@@ -2188,8 +2179,8 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
 
 /// Refuse a command that writes the lockfile where the project's `pnpm-lock.yaml` has a
 /// `lockfileVersion` that the engine can't read. The engine refuses it too, but only once
-/// it gets to the lockfile, and by then `nub ci` has deleted `node_modules` and `nub add`
-/// has asked the registry. Whatever else is wrong with the file is the engine's to say.
+/// it gets to the lockfile, and by then `nub add` has asked the registry. Whatever else is
+/// wrong with the file is the engine's to say.
 fn refuse_unread_lockfile(session: &EngineSession) -> Result<()> {
     let Some(detected) = &session.detected else {
         return Ok(());
@@ -2275,41 +2266,9 @@ fn default_install_args() -> InstallArgs {
         .args
 }
 
-/// Symlink-aware `node_modules` removal, mirroring `aube ci`'s
-/// `remove_existing`: a symlinked node_modules is unlinked (not followed —
-/// `remove_dir_all` on a symlink-to-dir would wipe the *target*).
-fn remove_node_modules(nm: &Path) -> Result<()> {
-    use anyhow::Context as _;
-    let Ok(meta) = nm.symlink_metadata() else {
-        return Ok(()); // nothing to remove
-    };
-    present::info("Removing existing node_modules...");
-    if meta.file_type().is_symlink() {
-        aube_util::fs::remove_link(nm)
-    } else {
-        std::fs::remove_dir_all(nm)
-    }
-    .with_context(|| format!("failed to remove {}", nm.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_linked_node_modules_is_removed_and_its_target_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("shared-modules");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("keep.txt"), b"keep me").unwrap();
-        let nm = dir.path().join("node_modules");
-        aube_linker::create_dir_link(&target, &nm).unwrap();
-
-        remove_node_modules(&nm).unwrap();
-
-        assert!(nm.symlink_metadata().is_err());
-        assert!(target.join("keep.txt").exists());
-    }
 
     #[test]
     fn yarn_update_remedy_keeps_manifest_ranges_unless_latest() {
