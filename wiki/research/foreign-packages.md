@@ -31,6 +31,24 @@ pnpm marks in the `snapshots` of its lockfile what only optional dependencies ne
 
 npm, Yarn and Bun lockfiles reach pnpm's format through [[vendor/aube/crates/aube/src/commands/install/resolve.rs#backfill_imported_graph]]. It ends with the passes that a resolve ends with, so a converted lockfile has the same `snapshots` as one that pnpm writes for the project.
 
+## What npm's short metadata leaves out
+
+npm's registry has a package's metadata in a full and in a short form. The short one is for installs. It has the `os` and `cpu` of each version, but no `libc`, and no `license` either.
+
+That was so for all versions of eleven packages in December 2026: 274 had a `libc` in the full form and 6,221 a `license`, and none had either in the short one. So a binary for musl looks like one that runs on any Linux.
+
+| Request | `os`, `cpu` | `libc`, `license` | Compressed |
+| --- | --- | --- | --- |
+| `/<name>` with `Accept: application/vnd.npm.install-v1+json` | Yes | No | 86 KB, the mean of 521 packages |
+| `/<name>` | Yes | Yes | Up to many MB |
+| `/<name>/<version>` | Yes | Yes | 1.3 KB, the mean of the same |
+
+npm always reads the full form. pnpm 10 and 11 read it for optional dependencies, for the sake of `libc` ([pnpm/pnpm#9950](https://github.com/pnpm/pnpm/issues/9950)). A resolve in Nub needs the publish times for its checks of a release's age, which only the full form has.
+
+Where the lockfile doesn't say where a package runs, an install reads the short form. For an optional package for Linux whose `os` and `cpu` fit, it asks for the version's own document as well, before it downloads the package. A registry without such documents is asked for the full form. One that has too much to do (`429`, `502`, `503`, `504`) is asked again later, and then not at all, since a lockfile can do without the answer. The answer stays in the cache, so an offline install has it too.
+
+[[vendor/aube/crates/aube-registry/src/client/packument.rs#RegistryClient#fetch_packument_completed]] does it.
+
 ## How Nub answers
 
 In a Bun or Yarn project Nub leaves out what the project's package manager does. In every other project it installs the package, as pnpm does, also where npm and Yarn 1 would refuse.
@@ -47,3 +65,5 @@ Revision history.
 
 - 2026-12-23 — Added the mark on optional packages in pnpm's lockfile, measured on pnpm 10.34 and 12.30.
 - 2026-12-23 — Initial publication.
+- 2026-12-25 — Added what Nub does without when a registry is too busy.
+- 2026-12-25 — Added what npm's short metadata leaves out, and what Nub asks for instead.

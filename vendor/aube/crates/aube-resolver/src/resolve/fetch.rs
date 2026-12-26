@@ -612,9 +612,9 @@ async fn fetch_manifest(inputs: FetchInputs, version: String) -> Result<FetchRes
             } else {
                 permit.record_cancelled();
             }
-            // What the lockfile records can stand, so with no network nothing waits
-            // for the retries of the larger request.
-            if e.is_unreachable() {
+            // What the lockfile records can stand, so a registry that is out of reach or has
+            // too much to do gets no larger request.
+            if !e.may_lack_version_documents() {
                 return Err(Error::Registry(package.name().to_string(), e.to_string()));
             }
             fetch_exact_optional_packument(inputs, version).await
@@ -735,6 +735,13 @@ mod tests {
     async fn serve_registry_responses(
         bodies: Vec<Vec<u8>>,
     ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        serve_answers("200 OK", bodies).await
+    }
+
+    async fn serve_answers(
+        status: &'static str,
+        bodies: Vec<Vec<u8>>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let registry = format!("http://{}/", listener.local_addr().unwrap());
         let requests = Arc::new(AtomicUsize::new(0));
@@ -751,7 +758,7 @@ mod tests {
                         let mut buf = [0_u8; 2048];
                         let _ = socket.read(&mut buf).await;
                         let response = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                             body.len()
                         );
                         socket.write_all(response.as_bytes()).await.unwrap();
@@ -936,6 +943,25 @@ mod tests {
         assert_eq!((&*missing.name, &*missing.range), ("shared", "2.0.0"));
         assert_eq!(missing.available, ["1.0.0"]);
         assert_eq!(requests.load(Ordering::Relaxed), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_busy_registry_gets_no_larger_request_than_the_one_for_a_manifest() {
+        let answer = serve_answers("429 Too Many Requests", vec![Vec::new()]).await;
+        let (registry, requests, server) = answer;
+        let client = RegistryClient::new(&registry).without_retries();
+        let resolver = Resolver::new(Arc::new(client));
+        let mut scheduler =
+            FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), PackumentNeed::Time);
+
+        scheduler.ensure_manifest_fetch(&RegistryPackage::configured("shared"), "1.0.0");
+        let Some(Ok((FetchKey::Manifest(..), Err(Error::Registry(..))))) =
+            scheduler.join_next().await
+        else {
+            panic!("the lockfile's own record was not left to stand");
+        };
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
         server.abort();
     }
 

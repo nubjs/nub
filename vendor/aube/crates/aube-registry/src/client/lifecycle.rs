@@ -81,6 +81,7 @@ impl RegistryClient {
             config,
             network_mode: NetworkMode::Online,
             distrusted: Mutex::default(),
+            busy_registries: Mutex::default(),
             fetch_policy,
             named_registries: NamedRegistries::default(),
             asked_registries: Default::default(),

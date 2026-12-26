@@ -2259,45 +2259,61 @@ async fn fill_from_registry_manifests(
     keys: impl IntoIterator<Item = String>,
     client: &aube_registry::client::RegistryClient,
     packument_cache_dir: &Path,
+    wants_all: impl Fn(&aube_registry::VersionMetadata) -> bool,
     set: impl Fn(&mut aube_lockfile::LockedPackage, &aube_resolver::LocalManifest),
 ) {
-    for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
+    let set = |pkg: &mut aube_lockfile::LockedPackage, meta: &aube_registry::VersionMetadata| {
         if describes_locked_artifact(meta, pkg) {
             set(pkg, meta);
         }
-    })
-    .await;
+    };
+    for_each_locked_version(graph, keys, client, packument_cache_dir, wants_all, set).await;
+}
+
+/// Whether to ask for the `libc` of a version, which npm's abbreviated packument leaves out.
+/// Packages for other systems have none.
+fn lacks_libc(meta: &aube_registry::VersionMetadata) -> bool {
+    meta.libc.is_unset() && meta.os.as_slice().iter().any(|os| os == "linux")
 }
 
 /// Run `f` on each package of `keys` with the (cached) packument's entry for
-/// the version it is locked to, if there is one.
+/// the version it is locked to, if there is one. The packument is npm's abbreviated one, and
+/// the entries that `wants_all` picks also have what that leaves out.
 async fn for_each_locked_version(
     graph: &mut LockfileGraph,
     keys: impl IntoIterator<Item = String>,
     client: &aube_registry::client::RegistryClient,
     packument_cache_dir: &Path,
+    wants_all: impl Fn(&aube_registry::VersionMetadata) -> bool,
     mut f: impl FnMut(&mut aube_lockfile::LockedPackage, &aube_registry::VersionMetadata),
 ) {
     use futures_util::StreamExt;
 
-    let mut by_package: std::collections::BTreeMap<RegistryPackage, Vec<String>> =
+    let mut by_package: std::collections::BTreeMap<RegistryPackage, Vec<(String, String)>> =
         std::collections::BTreeMap::new();
     for key in keys {
         if let Some(pkg) = graph.packages.get(&key)
             && let Ok(package) = crate::commands::locked_package(client, pkg)
         {
-            by_package.entry(package).or_default().push(key);
+            let locked = (key, pkg.version.clone());
+            by_package.entry(package).or_default().push(locked);
         }
     }
+    let wants_all = &wants_all;
     let mut fetched = futures_util::stream::iter(by_package)
-        .map(|(package, keys)| async move {
+        .map(|(package, locked)| async move {
+            let is_locked = |meta: &aube_registry::VersionMetadata| {
+                locked.iter().any(|(_, version)| *version == meta.version)
+            };
             let result = client
-                .fetch_packument_cached(&package, packument_cache_dir)
+                .fetch_packument_completed(&package, packument_cache_dir, |meta| {
+                    is_locked(meta) && wants_all(meta)
+                })
                 .await;
-            (package, keys, result)
+            (package, locked, result)
         })
         .buffer_unordered(64);
-    while let Some((package, keys, result)) = fetched.next().await {
+    while let Some((package, locked, result)) = fetched.next().await {
         let packument = match result {
             Ok(packument) => packument,
             Err(e) => {
@@ -2305,9 +2321,9 @@ async fn for_each_locked_version(
                 continue;
             }
         };
-        for key in keys {
+        for (key, version) in locked {
             if let Some(pkg) = graph.packages.get_mut(&key)
-                && let Some(meta) = packument.versions.get(&pkg.version)
+                && let Some(meta) = packument.versions.get(&version)
             {
                 f(pkg, meta);
             }
@@ -2317,16 +2333,21 @@ async fn for_each_locked_version(
 
 /// The metadata an install needs before it knows what to download. Every
 /// package it can read from disk is filled in; an optional one it can't is
-/// filled in from the registry, so a binding for another platform is never
-/// downloaded to find that out. Returns the keys still without a manifest,
-/// for the install to download and read.
+/// filled in from the registry, so a binding for another platform than those
+/// `supported` is never downloaded to find that out. Returns the keys still
+/// without a manifest, for the install to download and read.
 pub(super) async fn fill_package_metadata_before_fetch(
     graph: &mut LockfileGraph,
     client: &aube_registry::client::RegistryClient,
     packument_cache_dir: &Path,
     store: &aube_store::Store,
     project_dir: &Path,
+    supported: &aube_resolver::SupportedArchitectures,
 ) -> std::collections::BTreeSet<String> {
+    // One that doesn't run here anyway needs no further question.
+    let wants_all = |meta: &aube_registry::VersionMetadata| {
+        lacks_libc(meta) && aube_resolver::is_supported(&meta.os, &meta.cpu, &[], supported)
+    };
     let missing = fill_package_metadata_from_disk(graph, store, project_dir);
     let optional = optional_targets(graph);
     let optional: Vec<String> = missing.intersection(&optional).cloned().collect();
@@ -2335,6 +2356,7 @@ pub(super) async fn fill_package_metadata_before_fetch(
         optional,
         client,
         packument_cache_dir,
+        wants_all,
         set_package_metadata,
     )
     .await;
@@ -2535,7 +2557,15 @@ pub async fn backfill_imported_graph(
         let store = crate::commands::open_store_for_maintenance(project_dir)?;
         let missing = fill_package_metadata_from_disk(graph, &store, project_dir);
         let set = set_package_metadata;
-        fill_from_registry_manifests(graph, missing, &client, &packument_cache_dir, set).await;
+        fill_from_registry_manifests(
+            graph,
+            missing,
+            &client,
+            &packument_cache_dir,
+            |_| false,
+            set,
+        )
+        .await;
     }
     if target.records_declared_ranges() {
         if !kind.records_declared_ranges() {
@@ -2620,14 +2650,15 @@ async fn drop_yarns_node_gyp(
     if with_it.is_empty() {
         return;
     }
-    fill_from_registry_manifests(graph, with_it, client, packument_cache_dir, |pkg, own| {
+    let set = |pkg: &mut aube_lockfile::LockedPackage, own: &aube_resolver::LocalManifest| {
         let own = [&own.dependencies, &own.optional_dependencies];
         if !own.iter().any(|section| section.contains_key(NODE_GYP)) {
             pkg.declared_dependencies.remove(NODE_GYP);
             pkg.dependencies.remove(NODE_GYP);
         }
-    })
-    .await;
+    };
+    let cache = packument_cache_dir;
+    fill_from_registry_manifests(graph, with_it, client, cache, |_| false, set).await;
     graph.retain_reached();
 }
 
@@ -2730,7 +2761,8 @@ async fn fill_declared_ranges(
         .await;
     use aube_registry::Error::{Http, NetworkDenied};
     if !matches!(probe, Err(Http(_) | NetworkDenied(_))) {
-        fill_from_registry_manifests(graph, missing, client, packument_cache_dir, set).await;
+        let cache = packument_cache_dir;
+        fill_from_registry_manifests(graph, missing, client, cache, |_| false, set).await;
     }
     let unread = |pkg: &aube_lockfile::LockedPackage| {
         pkg.local_source.is_none() && !pkg.declared_dependencies_known
@@ -2768,7 +2800,7 @@ async fn fill_integrity_from_registry(
         .filter(|(_, pkg)| unpinned(pkg))
         .map(|(key, _)| key.clone())
         .collect();
-    for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
+    let set = |pkg: &mut aube_lockfile::LockedPackage, meta: &aube_registry::VersionMetadata| {
         let (name, version) = (pkg.registry_name(), &pkg.version);
         if let (Some(dist), Some(_)) = (&meta.dist, &pkg.yarn_archive_url)
             && aube_lockfile::registry_tarball_url_is_not_derivable(name, version, &dist.tarball)
@@ -2788,8 +2820,8 @@ async fn fill_integrity_from_registry(
                 .clone()
                 .or_else(|| shasum.and_then(aube_store::shasum_to_sri));
         }
-    })
-    .await;
+    };
+    for_each_locked_version(graph, keys, client, packument_cache_dir, |_| false, set).await;
     let unpinned: Vec<&str> = graph
         .packages
         .iter()

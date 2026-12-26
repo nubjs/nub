@@ -1,7 +1,7 @@
 use crate::config::{FetchPolicy, NpmConfig};
 use crate::{NetworkMode, RegistryPackage};
 use aube_util::NamedRegistries;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 mod access;
@@ -100,6 +100,9 @@ pub struct RegistryClient {
     network_mode: NetworkMode,
     /// See [`RegistryClient::distrust_cached`].
     distrusted: Mutex<BTreeMap<RegistryPackage, u64>>,
+    /// The registries that kept asking for fewer requests. See
+    /// [`RegistryClient::fetch_single_version_metadata`].
+    busy_registries: Mutex<BTreeSet<String>>,
     fetch_policy: FetchPolicy,
     /// See [`RegistryClient::with_named_registries`].
     named_registries: NamedRegistries,

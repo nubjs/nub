@@ -354,7 +354,7 @@ impl CiState {
         // even if a counter race over-credited `reused`. Trim reused,
         // never downloaded — downloaded reflects real network work.
         // Mirrors the live bar's `clamped_completed` clamp and the
-        // `clamp_reused_to` rebase `set_total` applies.
+        // `rebase` that `set_total` applies.
         snap.reused = snap
             .reused
             .min(snap.resolved.saturating_sub(snap.downloaded));

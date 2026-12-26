@@ -474,6 +474,61 @@ async fn retries_on_429_rate_limit() {
     assert_eq!(requests.len(), 2);
 }
 
+/// A registry can refuse the document of one version in many ways. Only one that has too much
+/// to do gets no larger request then, and soon none for such documents at all.
+#[tokio::test]
+async fn a_busy_registry_is_not_asked_for_a_full_packument() {
+    for (status, asks_for_full) in [
+        (400, true),
+        (404, true),
+        (405, true),
+        (429, false),
+        (503, false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(move |request: &wiremock::Request| {
+                if request.url.path() != "/demo" {
+                    return ResponseTemplate::new(status).insert_header("Retry-After", "0");
+                }
+                let of = |version| match request.headers.get("Accept") {
+                    Some(accept) if accept == PACKUMENT_FULL_ACCEPT => {
+                        serde_json::json!({ "name": "demo", "version": version, "libc": ["musl"] })
+                    }
+                    _ => serde_json::json!({ "name": "demo", "version": version }),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": "demo",
+                    "versions": { "1.0.0": of("1.0.0"), "2.0.0": of("2.0.0") },
+                    "dist-tags": { "latest": "2.0.0" },
+                }))
+            })
+            .mount(&server)
+            .await;
+        let policy = FetchPolicy {
+            retries: 2,
+            ..FetchPolicy::default()
+        };
+        let client = client_with(&server, policy);
+        let cache = tempfile::tempdir().unwrap();
+        let packument = client
+            .fetch_packument_completed(&RegistryPackage::configured("demo"), cache.path(), |_| true)
+            .await
+            .expect("the packument is there without the document");
+
+        let known = packument.versions.values().filter(|it| !it.libc.is_unset());
+        assert_eq!(known.count(), if asks_for_full { 2 } else { 0 }, "{status}");
+        let requests = server.received_requests().await.unwrap();
+        let asked: Vec<&str> = requests.iter().map(|it| it.url.path()).collect();
+        let expected = if asks_for_full {
+            ["/demo", "/demo/1.0.0", "/demo", "/demo/2.0.0", "/demo"].as_slice()
+        } else {
+            &["/demo", "/demo/1.0.0", "/demo/1.0.0", "/demo/1.0.0"]
+        };
+        assert_eq!(asked, expected, "{status}");
+    }
+}
+
 /// A clone brings what the archive of a commit does, so a host that asks for a wait
 /// before it serves the archive is not asked again.
 #[tokio::test]

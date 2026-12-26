@@ -31,6 +31,8 @@ struct Package {
     os: &'static [&'static str],
     /// The `cpu` list its manifest declares.
     cpu: &'static [&'static str],
+    /// The `libc` list its manifest declares.
+    libc: &'static [&'static str],
     /// The commands it provides, each of them its `index.js`.
     bin: &'static [&'static str],
     /// The `engines.node` its manifest declares.
@@ -78,6 +80,25 @@ impl Package {
             true => format!("download/{name}/{version}"),
             false => archive_path(name, version),
         }
+    }
+}
+
+/// The `conditions` that Yarn 2 and later lock a package with.
+fn conditions(pkg: &Package) -> String {
+    let lists = [("os", pkg.os), ("cpu", pkg.cpu), ("libc", pkg.libc)];
+    let lists = lists.iter().filter(|(_, list)| !list.is_empty());
+    let all: Vec<String> = lists
+        .map(|(field, list)| {
+            let any: Vec<String> = list.iter().map(|it| format!("{field}={it}")).collect();
+            match &any[..] {
+                [one] => one.clone(),
+                any => format!("({})", any.join(" | ")),
+            }
+        })
+        .collect();
+    match all.is_empty() {
+        true => String::new(),
+        false => format!("  conditions: {}\n", all.join(" & ")),
     }
 }
 
@@ -164,6 +185,9 @@ impl Registry {
             if !pkg.cpu.is_empty() {
                 manifest["cpu"] = json!(pkg.cpu);
             }
+            if !pkg.libc.is_empty() {
+                manifest["libc"] = json!(pkg.libc);
+            }
             if !pkg.bin.is_empty() {
                 manifest["bin"] = pkg.bin.iter().map(|name| (*name, "index.js")).collect();
             }
@@ -238,7 +262,11 @@ impl Registry {
             );
             let path = pkg.archive();
             manifest["hasInstallScript"] = (pkg.builds || !pkg.postinstall.is_empty()).into();
-            manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
+            manifest["dist"] = json!({
+                "tarball": format!("{url}{path}"),
+                "shasum": hex::encode(Sha1::digest(&tarball)),
+                "integrity": integrity,
+            });
             if pkg.deprecated {
                 manifest["deprecated"] = "Gone".into();
             }
@@ -408,10 +436,7 @@ impl Registry {
                                 pkg.optional.iter().map(|spec| split(spec).0).collect(),
                             ),
                             optional("peerDependenciesMeta", pkg.meta_peers.to_vec()),
-                            match pkg.os {
-                                [] => String::new(),
-                                _ => format!("  conditions: os={}\n", pkg.os.join(" | os=")),
-                            },
+                            conditions(pkg),
                         )
                     })
                     .collect();
@@ -620,6 +645,7 @@ fn serve_one(
         (Some((_, 200)), _) => (200, another_archive(&path)),
         (Some((_, status)), _) => (*status, b"broken".to_vec()),
         (_, Some(all)) if path == ADVISORIES => (200, advisories_for(all, posted.unwrap_or(&[]))),
+        (_, Some(all)) if headers.contains(SHORT_METADATA) => (200, shortened(all)),
         (_, Some(body)) => (200, body.clone()),
         _ => (404, b"not found".to_vec()),
     };
@@ -633,6 +659,22 @@ fn serve_one(
     stream.shutdown(Shutdown::Write)?;
     while stream.read(&mut buf)? > 0 {}
     Ok(())
+}
+
+/// What a request for a package's metadata accepts when it wants only what an install needs.
+const SHORT_METADATA: &str = "application/vnd.npm.install-v1+json";
+
+/// The metadata `all` as npm's registry answers a request for [`SHORT_METADATA`], though
+/// with the publish times, as some registries have them there.
+fn shortened(all: &[u8]) -> Vec<u8> {
+    let mut packument: Value = serde_json::from_slice(all).unwrap();
+    for manifest in packument["versions"].as_object_mut().unwrap().values_mut() {
+        let manifest = manifest.as_object_mut().unwrap();
+        for field in ["libc", "license", "scripts", "workspaces", "_npmUser"] {
+            manifest.shift_remove(field);
+        }
+    }
+    serde_json::to_vec(&packument).unwrap()
 }
 
 /// An archive that is none of the registry's, though it says that it's the one at `path`.
@@ -3771,22 +3813,26 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
     }
 }
 
-/// The native bindings of `tool`, one for each platform, as esbuild has them. One of
+/// The native bindings of `tool`, one for each platform, as Rollup has them. One of
 /// them is this host's wherever the tests run.
-const BINDINGS: [&str; 6] = [
+const BINDINGS: [&str; 8] = [
     "@tool/darwin-arm64@1.0.0",
     "@tool/darwin-x64@1.0.0",
-    "@tool/linux-arm64@1.0.0",
-    "@tool/linux-x64@1.0.0",
+    "@tool/linux-arm64-gnu@1.0.0",
+    "@tool/linux-arm64-musl@1.0.0",
+    "@tool/linux-x64-gnu@1.0.0",
+    "@tool/linux-x64-musl@1.0.0",
     "@tool/win32-arm64@1.0.0",
     "@tool/win32-x64@1.0.0",
 ];
 
 fn tool_and_bindings() -> Vec<Package> {
-    let binding = |spec, os: &'static [&'static str], cpu: &'static [&'static str]| Package {
+    type Names = &'static [&'static str];
+    let binding = |spec, os: Names, cpu: Names, libc: Names| Package {
         spec,
         os,
         cpu,
+        libc,
         ..Default::default()
     };
     vec![
@@ -3795,12 +3841,14 @@ fn tool_and_bindings() -> Vec<Package> {
             optional: &BINDINGS,
             ..Default::default()
         },
-        binding(BINDINGS[0], &["darwin"], &["arm64"]),
-        binding(BINDINGS[1], &["darwin"], &["x64"]),
-        binding(BINDINGS[2], &["linux"], &["arm64"]),
-        binding(BINDINGS[3], &["linux"], &["x64"]),
-        binding(BINDINGS[4], &["win32"], &["arm64"]),
-        binding(BINDINGS[5], &["win32"], &["x64"]),
+        binding(BINDINGS[0], &["darwin"], &["arm64"], &[]),
+        binding(BINDINGS[1], &["darwin"], &["x64"], &[]),
+        binding(BINDINGS[2], &["linux"], &["arm64"], &["glibc"]),
+        binding(BINDINGS[3], &["linux"], &["arm64"], &["musl"]),
+        binding(BINDINGS[4], &["linux"], &["x64"], &["glibc"]),
+        binding(BINDINGS[5], &["linux"], &["x64"], &["musl"]),
+        binding(BINDINGS[6], &["win32"], &["arm64"], &[]),
+        binding(BINDINGS[7], &["win32"], &["x64"], &[]),
     ]
 }
 
@@ -3816,7 +3864,12 @@ fn host_binding() -> String {
         "x86_64" => "x64",
         cpu => cpu,
     };
-    format!("@tool/{os}-{cpu}@1.0.0")
+    let libc = match os {
+        "linux" if cfg!(target_env = "musl") => "-musl",
+        "linux" => "-gnu",
+        _ => "",
+    };
+    format!("@tool/{os}-{cpu}{libc}@1.0.0")
 }
 
 /// Which of [`BINDINGS`] the project has installed, next to `tool` itself.
@@ -3868,8 +3921,8 @@ fn a_yarn_berry_lockfile_links_transitive_deps_and_only_the_host_binding() {
     for pkg in &packages[1..=BINDINGS.len()] {
         let (name, version) = split(pkg.spec);
         lock.push_str(&format!(
-            "\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n  conditions: os={} & cpu={}\n  languageName: node\n  linkType: hard\n\n",
-            pkg.os[0], pkg.cpu[0]
+            "\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n{}  languageName: node\n  linkType: hard\n\n",
+            conditions(pkg)
         ));
     }
     lock.push_str(
@@ -3953,33 +4006,49 @@ const TOOL_APP: &str =
 
 /// A Yarn 1 lockfile has every platform's binding under `optionalDependencies:` and says
 /// nothing of platforms, so the install has to read those edges, then take only the
-/// host's binding, and none with `--no-optional` (nubjs/nub#1153).
+/// host's binding, and none with `--no-optional` (nubjs/nub#1153). npm's short metadata has
+/// no `libc`, so a binding for musl looks like one for this host until its own document or
+/// the full metadata is read. Not every registry has such documents.
 #[test]
 fn a_yarn_classic_lockfile_installs_only_the_host_binding() {
-    let registry = Registry::start(&tool_and_bindings());
-    let lock = yarn_lockfile_of_bindings(|spec| {
-        let integrity = &registry.integrity[spec];
-        (String::new(), format!("  integrity {integrity}\n"))
-    });
-    // `--no-optional` first, because the two installs share a store.
-    for (args, expected) in [
-        (&["install", "--no-optional"][..], vec![]),
-        (&["install"], vec![host_binding()]),
+    for missing in [
+        &[][..],
+        &["@tool/linux-arm64-musl/1.0.0", "@tool/linux-x64-musl/1.0.0"],
     ] {
-        let project = registry.project();
-        project.write("package.json", TOOL_APP);
-        project.write("yarn.lock", &lock);
-        project.nub_outside_ci(args);
-        assert_eq!(installed_bindings(&project), expected, "{args:?}");
-        assert_eq!(downloaded_bindings(&registry), expected, "{args:?}");
-        let locked = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
-        assert_eq!(locked, lock, "{args:?} must not change yarn.lock");
+        let registry = Registry::start(&tool_and_bindings());
+        registry.answer(404, missing);
+        let lock = yarn_lockfile_of_bindings(|spec| {
+            let integrity = &registry.integrity[spec];
+            (String::new(), format!("  integrity {integrity}\n"))
+        });
+        // `--no-optional` first, because the two installs share a store.
+        for (args, expected) in [
+            (&["install", "--no-optional"][..], vec![]),
+            (&["install"], vec![host_binding()]),
+        ] {
+            let project = registry.project();
+            project.write("package.json", TOOL_APP);
+            project.write("yarn.lock", &lock);
+            project.nub_outside_ci(args);
+            let context = format!("{args:?}, without {missing:?}");
+            assert_eq!(installed_bindings(&project), expected, "{context}");
+            assert_eq!(downloaded_bindings(&registry), expected, "{context}");
+            let locked = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+            assert_eq!(locked, lock, "{context} must not change yarn.lock");
+        }
+        // A binding for another CPU can't run here, whatever its `libc` is.
+        let host = host_binding();
+        let cpu = host.split('-').nth(1).unwrap();
+        let asked = registry.asked.lock().unwrap();
+        let mut documents = asked.iter().filter(|it| it.ends_with("/1.0.0"));
+        assert!(documents.all(|it| it.contains(cpu)), "{asked:?}");
     }
 }
 
 /// An older Yarn 1 lockfile tells a tarball only by the `#<sha1>` on its address. It
 /// installs the same binding, and an offline install finds that one in the store, going
-/// by the stored package over cached registry metadata that disagrees.
+/// by the stored package over cached registry metadata that disagrees. It misses none of the
+/// others, since the cache says that they don't fit.
 #[test]
 fn an_offline_install_finds_the_host_binding_of_an_old_yarn_lockfile() {
     let registry = Registry::start(&tool_and_bindings());
@@ -3994,6 +4063,7 @@ fn an_offline_install_finds_the_host_binding_of_an_old_yarn_lockfile() {
 
     project.nub_outside_ci(&["install"]);
     assert_eq!(installed_bindings(&project), [host_binding()]);
+    assert_eq!(downloaded_bindings(&registry), [host_binding()]);
 
     let host = host_binding();
     assert!(

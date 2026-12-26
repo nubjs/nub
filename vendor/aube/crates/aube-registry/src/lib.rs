@@ -664,6 +664,14 @@ impl From<VersionMetadataRaw> for VersionMetadata {
 }
 
 impl VersionMetadata {
+    /// Take what a lockfile records and npm's abbreviated packument leaves out from `own`,
+    /// the document that the registry has of this version alone.
+    pub(crate) fn complete(&mut self, own: Self) {
+        self.libc = own.libc;
+        self.license = own.license;
+        self.npm_only = own.npm_only;
+    }
+
     /// The `bundledDependencies` names, in the order the manifest declares
     /// them, which npm's and pnpm's lockfiles copy.
     pub fn bundled_names(&self) -> Vec<String> {
@@ -1249,6 +1257,11 @@ pub enum Error {
     #[error("offline: {0} is not available in the local cache")]
     #[diagnostic(code(ERR_AUBE_OFFLINE))]
     Offline(String),
+    /// Not asked for, since the registry kept asking for fewer requests. See
+    /// [`RegistryClient::fetch_single_version_metadata`].
+    #[error("the registry asks for fewer requests, so {0} was not asked for")]
+    #[diagnostic(code(ERR_AUBE_REGISTRY_ERROR))]
+    Busy(String),
     /// The caller passed a package name that does not match the npm
     /// name grammar. Returned eagerly (before any I/O) so a hostile
     /// packument or manifest cannot use the cache-path builder as an
@@ -1278,6 +1291,11 @@ fn render_locator(locator: &str) -> String {
     } else {
         format!(" — {locator}")
     }
+}
+
+/// Whether a registry that answers so has too much to do right now.
+fn is_backpressure(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
 }
 
 fn redact_http_error(e: &reqwest::Error) -> String {
@@ -1345,6 +1363,16 @@ impl Error {
         }
     }
 
+    /// True when a registry that was asked for the document of one version may have none, so
+    /// that its packument, which can be thousands of times larger, is worth asking for.
+    /// Registries say so in many ways, a 400, a 404 and a 405 among them. One that didn't
+    /// answer, or that has too much to do, didn't say so.
+    pub fn may_lack_version_documents(&self) -> bool {
+        !matches!(self, Error::Offline(_) | Error::Busy(_))
+            && !self.is_unreachable()
+            && !self.is_throttle()
+    }
+
     /// True when the error represents an upstream backpressure
     /// signal worth feeding into [`aube_util::adaptive::AdaptiveLimit::record_throttle`].
     /// HTTP 429 / 502 / 503 / 504 and request timeouts qualify.
@@ -1358,10 +1386,7 @@ impl Error {
                 if e.is_timeout() {
                     return true;
                 }
-                matches!(
-                    e.status().map(|s| s.as_u16()),
-                    Some(429) | Some(502) | Some(503) | Some(504)
-                )
+                e.status().is_some_and(is_backpressure)
             }
             Error::RegistryWrite { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
             _ => false,
