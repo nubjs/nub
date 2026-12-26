@@ -34,7 +34,16 @@ pub fn is_own_token(token: &str) -> bool {
 /// A free name beside `final_path`, without the final name in it: one near the
 /// file system's limit has no room for a suffix.
 pub fn sibling_tempdir(final_path: &Path) -> PathBuf {
-    final_path.with_file_name(format!(".tmp.{}", unique_token()))
+    final_path.with_file_name(format!("{SIBLING_PREFIX}{}", unique_token()))
+}
+
+const SIBLING_PREFIX: &str = ".tmp.";
+
+/// Whether [`sibling_tempdir`] gave this process the file `name`. An install writes a
+/// project's lockfile while it copies that project's folder for another one, so whatever
+/// lists the files of a folder has to pass over these: they are gone a moment later.
+pub fn is_own_sibling(name: &str) -> bool {
+    name.strip_prefix(SIBLING_PREFIX).is_some_and(is_own_token)
 }
 
 /// `std::fs::rename`, retrying the errors Windows reports while another process
@@ -348,6 +357,10 @@ mod tests {
         assert_eq!(a.parent(), base.parent());
         assert_eq!(b.parent(), base.parent());
         assert!(a.file_name().unwrap().len() < 255);
+        assert!(is_own_sibling(a.file_name().unwrap().to_str().unwrap()));
+        for name in [".tmp.0123456789abcdef-0", ".tmp.notes", "a"] {
+            assert!(!is_own_sibling(name), "{name}");
+        }
     }
 
     /// Two containers on one cache volume share pids, so a pid in the token

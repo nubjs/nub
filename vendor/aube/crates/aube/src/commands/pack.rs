@@ -810,7 +810,9 @@ impl<'a> Walk<'a> {
             } else {
                 format!("{rel_dir}/{name}")
             };
-            if is_never_packed(&rel) || (self.entries.is_none() && is_left_out(&name, self.purpose))
+            if is_never_packed(&rel)
+                || aube_util::fs_atomic::is_own_sibling(&name)
+                || (self.entries.is_none() && is_left_out(&name, self.purpose))
             {
                 continue;
             }
