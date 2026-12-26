@@ -376,7 +376,7 @@ pub fn find_bin(name: &str, cwd: &Path) -> Option<PathBuf> {
 pub(crate) fn npmrc_value(project_root: &Path, key: &str) -> Option<String> {
     let mut candidates = crate::workspace::npmrc::project_npmrc_paths(project_root);
     candidates.reverse();
-    candidates.extend(dirs_next::home_dir().map(|h| h.join(".npmrc")));
+    candidates.extend(crate::incumbent::npmrc_home(project_root).map(|home| home.join(".npmrc")));
 
     for path in &candidates {
         if let Ok(content) = fs::read_to_string(path) {

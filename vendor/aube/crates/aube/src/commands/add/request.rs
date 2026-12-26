@@ -4,6 +4,7 @@
 use super::manifest::AddManifestOptions;
 use super::spec::{ParsedPkgSpec, parse_pkg_spec_with};
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
+use crate::commands::member_versions::MemberVersions;
 use crate::commands::specifier;
 use aube_lockfile::DepType;
 use aube_manifest::PackageJson;
@@ -20,6 +21,8 @@ pub(super) struct Project<'a> {
     pub(super) named_registries: &'a NamedRegistries,
     /// See [`parse_pkg_spec_with`].
     pub(super) links_directories: bool,
+    /// Set where every package has to be one of these.
+    pub(super) members: Option<&'a MemberVersions>,
 }
 
 /// One package of the command, as one project takes it.
@@ -103,6 +106,10 @@ impl Request {
             AddConvention::Bun => None,
         }
         .cloned();
+        if let Some(members) = project.members {
+            request.take_from(members, &key)?;
+            return Ok(request);
+        }
 
         let catalogs = project.catalogs;
         let listed = catalogs.listed(&request.to_save())?.map(str::to_string);
@@ -129,6 +136,21 @@ impl Request {
         }
         request.route(project, &key);
         Ok(request)
+    }
+
+    /// Ask for the project of that name. As in pnpm, it's the one that the project has linked
+    /// or gets from elsewhere already, by the same operator, or else by `*`.
+    fn take_from(&mut self, members: &MemberVersions, key: &str) -> miette::Result<()> {
+        members.version_of(key)?;
+        if self.spec.git_spec.is_some() || self.spec.local_spec.is_some() {
+            return Err(members.not_found(&self.text));
+        }
+        let range = self.asked.as_deref().or(self.declared.as_deref());
+        let range = range.unwrap_or("*");
+        self.spec.range = format!("workspace:{}", specifier::member_range(range));
+        self.spec.has_explicit_range = true;
+        self.text = format!("{key}@{}", self.spec.range);
+        Ok(())
     }
 
     /// Have `add` look up what `key` is declared as. An empty range asks for what
@@ -240,12 +262,14 @@ pub(super) fn new_to_some<'a>(
 ) -> miette::Result<Vec<String>> {
     let mut specs = Vec::new();
     for dir in dirs {
+        let members = opts.members(dir)?;
         let project = Project {
             manifest: &crate::commands::load_manifest(&dir.join("package.json"))?,
             catalogs: &opts.catalogs(dir)?,
             named_registries: &aube_util::engine_context().named_registries,
             // What a path is saved as says nothing about a name.
             links_directories: true,
+            members: members.as_ref(),
         };
         for typed in packages {
             // What fails here fails again when it is added.
@@ -323,7 +347,7 @@ impl Placement {
         let is_peer = manifest.peer_dependencies.contains_key(name);
         let updates_peer = match section {
             None => true,
-            // npm keeps a dev dependency and its peer range together.
+            // npm moves the peer range of a dev dependency too, see `place`.
             Some(DepType::Dev) => opts.convention == AddConvention::Npm,
             Some(_) => false,
         };
@@ -336,7 +360,8 @@ impl Placement {
 
 /// Save `name` as `specifier` in the section it belongs to and drop it from the
 /// others. An entry in `peerDependencies` stays: it is what the project asks of
-/// its own dependents.
+/// its own dependents. Beside a dev dependency npm moves it only where the new
+/// range has nothing in common with it.
 pub(super) fn place(
     manifest: &mut PackageJson,
     name: &str,
@@ -344,7 +369,14 @@ pub(super) fn place(
     opts: &AddManifestOptions,
 ) {
     let Placement { section, peer } = Placement::of(manifest, name, opts);
-    if peer {
+    let still_holds = |declared: &String| {
+        let range = |spec: &str| aube_semver::parse_range(spec).ok();
+        let ranges = range(&specifier).zip(range(declared));
+        ranges.is_some_and(|(new, declared)| new.intersects(&declared))
+    };
+    let declared = manifest.peer_dependencies.get(name);
+    let stays = section.is_some() && !opts.save_peer && declared.is_some_and(still_holds);
+    if peer && !stays {
         manifest
             .peer_dependencies
             .insert(name.to_string(), specifier.clone());
@@ -399,6 +431,7 @@ mod tests {
             catalogs: &CatalogSaving::for_test(CatalogMode::Manual, None, CatalogMap::new()),
             named_registries: &NamedRegistries::default(),
             links_directories: true,
+            members: None,
         };
         Request::new(&project, typed, opts).unwrap()
     }
@@ -490,6 +523,25 @@ mod tests {
                     "{convention:?}, {had:?}, flag {flag:?}, {section}"
                 );
             }
+        }
+    }
+
+    /// npm's `updateNodes`, in arborist's `reify.js`.
+    #[test]
+    fn npm_moves_a_dev_dependencys_peer_range_only_where_the_new_one_left_it() {
+        for (declared, flag, saved, peer) in [
+            (">=1.0.0", "", "^2.1.0", ">=1.0.0"),
+            ("^1.0.0 || ^2.0.0", "", "^2.1.0", "^1.0.0 || ^2.0.0"),
+            ("^1.0.0", "", "^2.1.0", "^2.1.0"),
+            (">=1.0.0", "", "file:../x", "file:../x"),
+            (">=1.0.0", "P", "^2.1.0", "^2.1.0"),
+        ] {
+            let mut manifest = manifest("DP");
+            let peers = &mut manifest.peer_dependencies;
+            peers.insert("x".to_string(), declared.to_string());
+            place(&mut manifest, "x", saved.to_string(), &options(flag, Npm));
+            assert_eq!(manifest.dev_dependencies["x"], saved, "{declared}");
+            assert_eq!(manifest.peer_dependencies["x"], peer, "{declared}");
         }
     }
 }

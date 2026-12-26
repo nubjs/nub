@@ -16,11 +16,10 @@ use crate::{
 };
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::catalog_range;
-use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, Section};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
 
 impl LockfileGraph {
     /// Whether `self`, a lockfile read with [`crate::parse_lockfile_for_projects`],
@@ -82,8 +81,11 @@ impl LockfileGraph {
             let dependencies =
                 crate::declared_dependencies(manifest, ignored, precedence, |_| false)
                     .map(|dep| (dep.name, dep.range, Some(dep.section)));
-            let peers = manifest
-                .non_optional_peer_dependencies()
+            // npm's `legacy-peer-deps` installs none.
+            let peers = (self.settings.auto_install_peers)
+                .then(|| manifest.non_optional_peer_dependencies())
+                .into_iter()
+                .flatten()
                 .filter(|(name, _)| {
                     !manifest.dependencies.contains_key(*name)
                         && !manifest.dev_dependencies.contains_key(*name)
@@ -113,13 +115,20 @@ impl LockfileGraph {
                     continue;
                 }
                 let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
-                let range = selections
+                let declared_in = section.map_or(Section::Peer, Section::from);
+                let declared = Declared::new(name, spec, Some(declared_in)).with_range(range);
+                let overridden = selections
                     .iter()
-                    .find_map(|s| s.pick(&rules, name, spec, range, above))
-                    .unwrap_or(range);
+                    .find_map(|it| Some((it, it.pick(&rules, declared, above)?)));
+                // Where a path starts.
+                let (range, folder) = match overridden {
+                    Some((it, value)) if it.starts_at_root(value) => (value, "."),
+                    Some((_, value)) => (value, importer.as_str()),
+                    None => (range, importer.as_str()),
+                };
                 let recorded = was.clone().find(|was| was.name == *name);
                 let recorded = recorded.and_then(|was| was.specifier.as_deref());
-                if !self.admits(dep, range, recorded, importer, projects, kind) {
+                if !self.admits(dep, range, recorded, folder, workspace, kind) {
                     let locked = self.packages.get(&dep.dep_path);
                     let locked = locked.map_or("nothing", |package| package.version.as_str());
                     return stale(
@@ -163,12 +172,41 @@ impl LockfileGraph {
         if abandoned.is_empty() {
             return;
         }
+        self.unlink_optional_peers(|target| abandoned.contains(target));
+    }
+
+    /// Drops each package that only optional peers bring in and that another one depends on,
+    /// such as its own plugin. Bun drops it from a lockfile (`held_at_load` in its
+    /// `lockfile.rs`), so its frozen install refuses one that has it. It keeps a package that
+    /// nothing but an optional peer names.
+    pub fn drop_what_optional_peers_hold(&mut self) {
+        let key =
+            |target: &LockedPackage| crate::npm::canonical_key_from_dep_path(&target.dep_path);
+        let mut held: HashSet<String> = HashSet::new();
+        for package in self.packages.values() {
+            let names = package.dependencies.keys();
+            let names = names.filter(|name| !is_optional_peer(package, name));
+            held.extend(names.filter_map(|name| self.dependency(package, name).map(key)));
+        }
+        let direct = self.importers.values().flatten();
+        let kept = self.closure_along(direct.map(|dep| dep.dep_path.as_str()), |package, name| {
+            let is_held = |target: &LockedPackage| held.contains(&key(target));
+            !is_optional_peer(package, name) || !self.dependency(package, name).is_some_and(is_held)
+        });
+        if kept.len() < self.packages.len() {
+            self.unlink_optional_peers(|target| !kept.contains(target));
+            self.retain_reached();
+        }
+    }
+
+    /// Unlinks the optional peers that are one of the packages `gone`.
+    fn unlink_optional_peers(&mut self, gone: impl Fn(&str) -> bool) {
         let mut unlinked = Vec::new();
         for (dep_path, package) in &self.packages {
             for (name, value) in &package.dependencies {
                 if is_optional_peer(package, name)
                     && let Some(target) = self.edge_target(name, value)
-                    && abandoned.contains(&target)
+                    && gone(&target)
                 {
                     unlinked.push((dep_path.clone(), name.clone()));
                 }
@@ -201,16 +239,16 @@ impl LockfileGraph {
         )
     }
 
-    /// Whether `range`, declared by the project at `importer`, admits the package
-    /// the lockfile places for `dep`: Arborist's `depValid`. `recorded` is what the
-    /// lockfile says that the project declared.
+    /// Whether `range`, in which a path starts at `folder`, admits the package the lockfile
+    /// places for `dep`: Arborist's `depValid`. `recorded` is what the lockfile says that the
+    /// project declared.
     fn admits(
         &self,
         dep: &DirectDep,
         range: &str,
         recorded: Option<&str>,
-        importer: &str,
-        projects: &[(String, PackageJson)],
+        folder: &str,
+        projects: Projects<'_>,
         kind: LockfileKind,
     ) -> bool {
         let Some(package) = self.packages.get(&dep.dep_path) else {
@@ -227,17 +265,13 @@ impl LockfileGraph {
         if range.starts_with("workspace:") {
             return matches!(package.local_source, Some(LocalSource::Link(_)));
         }
-        if let Some(path) = range
-            .strip_prefix("file:")
-            .or_else(|| range.strip_prefix("link:"))
-            .or_else(|| aube_util::pkg::is_path_spec(range).then_some(range))
+        if ["file:", "link:"].iter().any(|it| range.starts_with(it))
+            || aube_util::pkg::is_path_spec(range)
         {
-            let path = Path::new(importer).join(path);
-            return package.local_source.as_ref().is_some_and(|source| {
-                source.path().is_some()
-                    && normalize_dep_path(&source.path_posix())
-                        == normalize_dep_path(&path.to_string_lossy())
-            });
+            let folder = projects.root.join(folder);
+            let asked = LocalSource::declared(range, &folder, projects.root);
+            let held = package.local_source.as_ref().zip(asked);
+            return held.is_some_and(|(held, asked)| held.has_path_of(&asked, projects.root));
         }
         let project = match &package.local_source {
             Some(LocalSource::RemoteTarball(tarball)) if tarball.url == range => return true,
@@ -246,7 +280,10 @@ impl LockfileGraph {
             }
             Some(source @ LocalSource::Link(_)) => {
                 let path = normalize_dep_path(&source.path_posix());
-                projects.iter().find(|(importer, _)| *importer == path)
+                projects
+                    .manifests
+                    .iter()
+                    .find(|(importer, _)| *importer == path)
             }
             Some(_) if !kind.is_npm() => return false,
             _ => None,
@@ -357,7 +394,7 @@ mod tests {
 }"#;
 
     /// `lock` as it was written and as it reads for these projects, and why a frozen
-    /// install of them refuses it, if it does.
+    /// install of them refuses it, if it does. `{root}` in a manifest is the folder they are in.
     fn read(
         kind: LockfileKind,
         lock: &str,
@@ -366,12 +403,14 @@ mod tests {
     ) -> (LockfileGraph, LockfileGraph, Option<String>) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(kind.filename()), lock).unwrap();
+        let folder = dir.path().to_str().unwrap().replace('\\', "/");
         let on_disk = |projects: &[(&str, Value)]| -> Vec<(String, PackageJson)> {
             let write = |(path, manifest): &(&str, Value)| {
                 let project = dir.path().join(path);
                 std::fs::create_dir_all(&project).unwrap();
-                std::fs::write(project.join("package.json"), manifest.to_string()).unwrap();
-                let manifest = serde_json::from_value(manifest.clone()).unwrap();
+                let manifest = manifest.to_string().replace("{root}", &folder);
+                std::fs::write(project.join("package.json"), &manifest).unwrap();
+                let manifest = serde_json::from_str(&manifest).unwrap();
                 ((*path).to_string(), manifest)
             };
             projects.iter().map(write).collect()
@@ -384,7 +423,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
         let none = OverrideMap::new();
-        let projects = Projects::unlinked(&projects);
+        let projects = Projects {
+            root: dir.path(),
+            ..Projects::unlinked(&projects)
+        };
         let refusal = match declared.check_declared(
             &recorded,
             projects,
@@ -645,6 +687,43 @@ mod tests {
             });
             let got = refusal(LockfileKind::Npm, &lock, &[(".", root)]);
             assert_eq!(got.is_some(), refused, "{recorded} to {declared}: {got:?}");
+        }
+    }
+
+    /// It starts at the project that has it, and in an override at the root.
+    #[test]
+    fn a_path_in_an_npm_project_is_compared_from_where_it_starts() {
+        let lock = json!({ "lockfileVersion": 3, "packages": {
+            "": { "workspaces": ["pkgs/one"], "dependencies": { "lib": "file:gone" } },
+            "libs/lib": { "version": "1.0.0" },
+            "node_modules/lib": { "resolved": "libs/lib", "link": true },
+            "node_modules/one": { "resolved": "pkgs/one", "link": true },
+            "pkgs/one": { "version": "1.0.0", "dependencies": { "lib": "file:gone" } },
+        } });
+        let lock = lock.to_string();
+        for (in_root, in_member, overridden, refused) in [
+            ("file:libs/lib", "file:../../libs/lib", None, false),
+            ("file:{root}/libs/lib", "{root}/libs/lib", None, false),
+            ("{root}/pkgs/../libs/lib", "*", None, false),
+            ("file:{root}/libs/other", "*", None, true),
+            ("*", "file:{root}/libs/other", None, true),
+            ("*", "file:libs/lib", None, true),
+            ("^1.0.0", "^1.0.0", Some("file:libs/lib"), false),
+            ("^1.0.0", "^1.0.0", Some("file:{root}/libs/lib"), false),
+            ("^1.0.0", "^1.0.0", Some("file:../../libs/lib"), true),
+            ("^1.0.0", "^1.0.0", Some("file:{root}/libs/other"), true),
+        ] {
+            let overrides: BTreeMap<_, _> = overridden.map(|it| ("lib", it)).into_iter().collect();
+            let root = json!({
+                "workspaces": ["pkgs/one"],
+                "dependencies": { "lib": in_root },
+                "overrides": overrides,
+            });
+            let one =
+                json!({ "name": "one", "version": "1.0.0", "dependencies": { "lib": in_member } });
+            let got = refusal(LockfileKind::Npm, &lock, &[(".", root), ("pkgs/one", one)]);
+            let case = format!("{in_root}, {in_member}, {overridden:?}");
+            assert_eq!(got.is_some(), refused, "{case}: {got:?}");
         }
     }
 

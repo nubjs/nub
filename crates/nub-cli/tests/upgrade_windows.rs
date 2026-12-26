@@ -352,3 +352,92 @@ fn npm_upgrade_starts_the_npm_on_path_with_the_range_as_typed() {
     left.sort();
     assert_eq!(left, ["npm.bat", "npm.cmd"]);
 }
+
+/// The npm launcher puts `nub.exe`, `nubx.exe` and `nubr.exe` beside npm's own files, and
+/// cmd starts those from then on. They have to run the Nub that npm installed, and the
+/// one it installs next.
+#[test]
+fn cmd_runs_and_upgrades_the_nub_that_npm_installed() {
+    let prefix = tmp("cmd");
+    let package = prefix.join(r"node_modules\@nubjs\nub");
+    let platform = package
+        .join(r"node_modules\@nubjs")
+        .join(format!("nub-{}", target_token()));
+    let tools = prefix.join("tools");
+    for dir in ["bin", "alias"].map(|dir| platform.join(dir)) {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [package.join("bin"), tools.clone(), prefix.join("nub-sh")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in ["platform.js", "bin/launch.js", "bin/nub", "bin/nubx"] {
+        std::fs::copy(repo.join("npm/nub").join(file), package.join(file)).unwrap();
+    }
+    let compile = |source: &Path, program: &Path| {
+        let built = scratch::command("rustc")
+            .args(["--edition", "2024", "-o"])
+            .args([program, source])
+            .status()
+            .expect("run rustc");
+        assert!(built.success(), "{} did not compile", source.display());
+    };
+    let binary = platform.join(r"bin\nub.exe");
+    std::fs::copy(scratch::nub_binary(), &binary).unwrap();
+    compile(
+        &repo.join("crates/nub-alias/src/main.rs"),
+        &platform.join(r"alias\nub-alias.exe"),
+    );
+    for verb in ["nub", "nubx"] {
+        let shim = format!(
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\n\
+             SETLOCAL\r\nCALL :find_dp0\r\n\
+             \"node\"  \"%dp0%\\node_modules\\@nubjs\\nub\\bin\\{verb}\" %*\r\n"
+        );
+        std::fs::write(prefix.join(format!("{verb}.cmd")), shim).unwrap();
+    }
+    // An older version left itself there.
+    std::fs::write(prefix.join("nub.exe"), "an older nub").unwrap();
+
+    let path = std::env::var_os("PATH").unwrap();
+    let path = [tools.clone(), prefix.clone()]
+        .into_iter()
+        .chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(path).unwrap();
+    let run = |program: &str, args: &[&str]| {
+        let out = scratch::command(program)
+            .args(args)
+            .env("PATH", &path)
+            .current_dir(&tools)
+            .output()
+            .unwrap();
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+
+    // PowerShell and Git Bash take npm's own files, which start the launcher.
+    let launcher = package.join(r"bin\nub");
+    let version = run("node", &[launcher.to_str().unwrap(), "--version"]);
+    assert!(!prefix.join("nub-sh").exists());
+    assert_eq!(run("cmd", &["/d", "/c", "nub --version"]), version);
+    let help = run("cmd", &["/d", "/c", "nubx --help"]);
+    assert!(prefix.join("nubx.exe").exists());
+    assert!(help.contains("Usage: nubx "), "{help}");
+
+    std::fs::write(tools.join("npm.cmd"), "@> \"%~dp0started.txt\" echo %*\r\n").unwrap();
+    let upgrade = run("cmd", &["/d", "/c", "nub upgrade --version 9.9.9"]);
+    let started = std::fs::read_to_string(tools.join("started.txt")).unwrap_or_default();
+    assert_eq!(
+        started.trim_end(),
+        "install -g @nubjs/nub@9.9.9",
+        "{upgrade}"
+    );
+
+    let next = tools.join("next.rs");
+    std::fs::write(&next, r#"fn main() { println!("the next nub"); }"#).unwrap();
+    compile(&next, &binary);
+    assert_eq!(run("cmd", &["/d", "/c", "nub"]), "the next nub\n");
+
+    std::fs::remove_file(&binary).unwrap();
+    let gone = run("cmd", &["/d", "/c", "nub"]);
+    assert!(gone.contains("nub isn't installed here any more"), "{gone}");
+}

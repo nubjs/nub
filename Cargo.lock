@@ -214,6 +214,7 @@ dependencies = [
  "miette",
  "node-semver",
  "nub-given-files",
+ "nub-output",
  "pathdiff",
  "pluralizer",
  "rayon",
@@ -289,6 +290,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "glob",
+ "md-5",
  "memchr",
  "miette",
  "node-semver",
@@ -309,6 +311,7 @@ dependencies = [
  "aube-codes",
  "aube-settings",
  "aube-util",
+ "indexmap 2.14.0",
  "miette",
  "pathdiff",
  "serde",
@@ -363,12 +366,11 @@ dependencies = [
  "aube-semver",
  "aube-store",
  "aube-util",
- "base64 0.23.1",
+ "aube-workspace",
  "flate2",
  "miette",
  "node-semver",
  "pathdiff",
- "serde",
  "serde_json",
  "sha2 0.11.0",
  "smallvec",
@@ -418,6 +420,7 @@ dependencies = [
  "libc",
  "miette",
  "nub-given-files",
+ "nub-output",
  "regex",
  "seccompiler",
  "serde",
@@ -487,7 +490,9 @@ dependencies = [
  "indexmap 2.14.0",
  "libc",
  "node-semver",
+ "nub-home",
  "nub-host-guard",
+ "nub-output",
  "nub-package-json",
  "reflink-copy",
  "reqwest",
@@ -2480,6 +2485,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2729,7 +2744,7 @@ dependencies = [
  "clx",
  "console",
  "demand",
- "dirs-next",
+ "flate2",
  "glob-match",
  "hex",
  "jsonc-parser",
@@ -2741,6 +2756,7 @@ dependencies = [
  "nub-core",
  "nub-data-formats",
  "nub-json-guard",
+ "nub-output",
  "nub-phantom-core",
  "nub-phantom-scan",
  "nub-tsconfig",
@@ -2766,6 +2782,7 @@ dependencies = [
  "sha2 0.11.0",
  "shlex",
  "string_wizard",
+ "tar",
  "tempfile",
  "tokio",
  "toml",
@@ -2797,7 +2814,9 @@ dependencies = [
  "libc",
  "liblzma",
  "nub-given-files",
+ "nub-home",
  "nub-host-guard",
+ "nub-output",
  "nub-package-json",
  "num_cpus",
  "regex",
@@ -2839,12 +2858,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nub-home"
+version = "0.1.0"
+dependencies = [
+ "dirs-next",
+]
+
+[[package]]
 name = "nub-host-guard"
 version = "0.1.0"
 
 [[package]]
 name = "nub-json-guard"
 version = "0.1.0"
+
+[[package]]
+name = "nub-output"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "nub-package-json"
@@ -2882,6 +2915,7 @@ version = "0.1.0"
 dependencies = [
  "jsonc-parser",
  "nub-json-guard",
+ "nub-output",
  "serde_json",
  "tempfile",
 ]

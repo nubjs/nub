@@ -111,6 +111,8 @@ How far the job reaches depends on the child. Node already puts its own children
 
 A batch file is the one child Nub does not wait out. After Ctrl+C `cmd` asks whether to terminate the job and holds the terminal, so once the program it ran has gone, Nub ends `cmd` as well.
 
+When Nub has no console, as under `detached` of Node's `spawn`, Windows would open a window with one for the program. Plain Node opens none there, so [[crates/nub-given-files/src/windows.rs#console_flags]] asks for a start without a window.
+
 The same rule holds for the wrappers in front of Nub on Windows. The `nubx.exe` stub holds `nub.exe` in a job of its own, and the npm launcher outlives Ctrl+C without passing it on, because Node's `kill` on Windows ends the target at once.
 
 ### The terminal on Linux and macOS
@@ -140,6 +142,40 @@ macOS opens a pipe first and marks it as not inherited second, so a program that
 Whatever reads that pipe would then wait until the program ends, and a daemon that a lifecycle script leaves running may never end. [[crates/nub-given-files/src/lib.rs#only]] marks everything else in the new process, just before it becomes the program. `nub run` and the package manager both start programs through it. Linux and Windows have no such gap.
 
 On every Unix a new process has all of Nub's open files until it runs its program. Linux runs no file that some process has open for writing and says "Text file busy". A script that is just starting can hold a package's file that way after Nub has written and closed it. So [[crates/nub-given-files/src/lib.rs#start]] lets a program start only once the one before it runs. Linux says that a program runs a moment before it closes the files that came with it, so a file that is still busy gets another try, for up to half a second. Scripts, Git, and the probes of Node all start through it.
+
+### An output that several programs share
+
+What Nub prints waits until the reader has room, even when another program has switched the shared output to non-blocking. Node does that to every pipe it gets, and it then holds for all programs that write to the same one.
+
+A write that finds no room fails there instead of waiting. Rust's `println!` panics on that, and text whose errors are ignored is lost. So Nub prints through [[crates/nub-output/src/lib.rs#Waiting]], which asks the system when there is room again and goes on from there. The macros of that crate replace the standard four in every crate that prints. `scripts/output-writes.test.mts` fails if something writes past it.
+
+Giving each script a pipe of its own would cover less. The program that switched the output can also be the one that started Nub, or another one in the same pipeline. It would also change the order in which a script's two outputs arrive.
+
+On Windows a program is handed its stdio and nothing else. Files past that, such as the message channel of Node's `fork`, travel in a table that the C runtime of the parent writes into the start and the one in the program reads. Rust's `Command` leaves the table empty. Nub keeps the one it was started with ([[crates/nub-given-files/src/lib.rs#remember]]), and only when there is one does it start the program with a `CreateProcessW` of its own ([[crates/nub-given-files/src/windows.rs#start]]). Every other start stays Rust's.
+
+`cmd` keeps the table to itself, so a tool that comes as a `.cmd` is then started by the shell script beside it, as `nub run` always does. With `script-shell=cmd` the files are lost, under Nub as under plain Node.
+
+A parent sees that a program closed a pipe once nobody else has it open. Where Nub replaces itself with the program on Unix, it closes its copies on Windows ([[crates/nub-core/src/node/spawn.rs#run_in_place]]).
+
+## Nub from npm on Windows
+
+npm's command files start Node, which starts Nub. The npm launcher spares cmd that step with an `.exe` of the same name, which cmd prefers.
+
+On the first run, [[npm/nub/bin/launch.js#healWindowsBinDir]] puts `nub.exe`, `nubx.exe` and `nubr.exe` beside npm's files. Each is a copy of one small program, which finds the binary in the npm package ([[crates/nub-alias/src/main.rs#nub_candidates]]) and starts it. It is the same for every version of Nub, so it stays right when npm installs another one, also where npm skips install scripts. The release zip has it as `nubx.exe` and `nubr.exe`.
+
+On Windows Server 2022, a start takes 47 ms through Node, 13 ms through the small program, and 10 ms without either (medians of 200).
+
+PowerShell and Git Bash prefer npm's own files, which Nub leaves alone, so they always go through Node.
+
+## Shims follow the installed Nub
+
+The commands that `nub pm shim` and `nub node shim` create are hard links to the binary, and an update puts a new file in its place. So each shim folder records its binary, and a shim that starts checks it.
+
+The record is a file named `.nub-binary` with the binary's path, size and modification time ([[crates/nub-core/src/pm/shim_origin.rs#RECORD]]). If those have changed, the shim links the whole folder again and starts itself anew ([[crates/nub-core/src/pm/shim_origin.rs#renewed]]), so the first command after an update already runs in the new version. For Homebrew the path is the one below `opt`, which leads to the current version.
+
+A folder without a record, or with the record of a Nub elsewhere, is taken over by the next global install: by its install script, or where none runs, as with npm 12 and pnpm, by the first `nub` ([[crates/nub-cli/src/shim_renewal.rs#at_start]]). A project's own Nub never does that. mise keeps each version in a folder of its own and picks one per project, so its shims stay on the version that made them until the command is repeated.
+
+A symlink would need no record, but three things break. npm 12 leaves the binary without its executable bit until the first `nub`, so `pnpm` and `node` would fail after every update. Homebrew and mise remove the folder of an old version. And on Linux a process that was started through a symlink sees only the binary's own path, while the `node` shim has to know that it is one, as it adds nothing to the Node it runs.
 
 ## The shell for scripts on Windows
 

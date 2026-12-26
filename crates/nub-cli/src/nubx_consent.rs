@@ -108,7 +108,7 @@ pub fn gate(specs: &[String], yes: bool) -> Decision {
     // No `-y`. CI → always fail closed (a human can't intervene; the blast radius
     // is largest). The ledger is deliberately not checked — "CI → fail closed" is
     // unconditional.
-    if is_ci() {
+    if nub_core::is_ci() {
         eprintln!(
             "nubx: refusing to download {} in CI.\n\
              \x20\x20A CI job should declare the tool as a dependency, or pass -y to fetch it.",
@@ -318,19 +318,6 @@ fn is_exact_semver(v: &str) -> bool {
 }
 
 // ─────────────────────────── context probes ───────────────────────────
-
-/// Truthy `CI` detection. CI providers set `CI` to a truthy value; we refuse to
-/// download in CI regardless of provider. A literal `0`/`false`/empty is treated
-/// as "not CI" so a deliberate `CI=0` local shell isn't locked out.
-fn is_ci() -> bool {
-    match std::env::var("CI") {
-        Ok(v) => {
-            let v = v.trim();
-            !(v.is_empty() || v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false"))
-        }
-        Err(_) => false,
-    }
-}
 
 /// The three outcomes of the interactive consent select.
 enum Consent {

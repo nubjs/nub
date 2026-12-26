@@ -2,7 +2,7 @@
 
 This directory is the working system for nub's behavior when a registry accepts a connection and then goes quiet. It exists because the defect class here is invisible to unit tests: a stalled stream is not an error, so nothing fails, nothing logs, and the resolver simply blocks at 0% CPU until some bound expires. The bug that motivated it ([#715](https://github.com/nubjs/nub/issues/715)) presented as "`nub install` hangs forever" and was really a 970-second wait — a distinction only wall-clock can make.
 
-`wiki/` carries no decision record for this; the mechanism is documented in `vendor/aube/crates/aube-registry/src/client/retry_policy.rs` and the `fetchStallTimeout` entry in `vendor/aube/crates/aube-settings/settings.toml`. This README documents the *loop*.
+`wiki/` carries no decision record for this; the mechanism is documented in `vendor/aube/crates/aube-registry/src/client/retry_policy.rs` and the `fetchTimeout` entry in `vendor/aube/crates/aube-settings/settings.toml`. This README documents the *loop*.
 
 ## The loop
 
@@ -21,10 +21,10 @@ Every case pins a *different* bound, so the number is the test. A bound that sil
 
 | Case | Pins | Fails if |
 | --- | --- | --- |
-| `default-60s` | `fetchStallTimeout` default (60s) fires on a silent connection | the idle bound is gone; falls back to the 300s `fetchTimeout` |
+| `default-60s` | the `fetchTimeout` default (60s) fires on a silent connection | the default changed, or the limit is gone |
 | `npmrc-5s` | the `.npmrc` key reaches the client | settings plumbing breaks between `settings.toml` and `FetchPolicy` |
-| `env-20s` | `npm_config_fetch_stall_timeout` reaches the client | the env route is dropped, or only an `AUBE_*` alias is declared (inert under nub, whose `env_prefix` is `None`) |
-| `disabled-falls-back` | `0` disables the idle bound and `fetchTimeout` alone applies | `0` is treated as a real value, or the disable path stops falling back |
+| `env-20s` | `npm_config_fetch_stall_timeout`, the older name, reaches the client | the env route is dropped, or only an `AUBE_*` alias is declared (inert under nub, whose `env_prefix` is `None`) |
+| `disabled-falls-back` | `0` in the older name leaves the limit to `fetchTimeout` | `0` is treated as a real value, or as no limit at all |
 | `warn-disabled` | `fetchWarnTimeoutMs=0` silences the in-flight line without moving the bound | the "still waiting" ticker ignores the documented disable |
 
 The last one guards a real regression: the first implementation of the ticker turned `fetchWarnTimeoutMs=0` into *one warning every 10 seconds*, the exact inverse of what the setting documents.
@@ -46,4 +46,4 @@ The last one guards a real regression: the first implementation of the ticker tu
 
 ## What this cannot test
 
-`reqwest`'s read timeout resets on every delivered frame, so a large-but-progressing response is never cut off. Neither mode here proves that: the blackhole delivers nothing, and the proxy stalls permanently rather than dribbling. A genuine test of the per-frame reset needs a server that spaces body frames on a timer, which neither `wiremock` (used by the Rust unit tests) nor this proxy does. The positive control for it is a real cold resolve of a workspace pulling a multi-megabyte packument — `@remotion/google-fonts` is ~11.7 MB and is the one to watch.
+The limit starts anew with every part of a body that arrives, so a large response that keeps moving is never cut off. Neither mode here proves that: the blackhole delivers nothing, and the proxy stalls permanently rather than dribbling. Two unit tests in `vendor/aube/crates/aube-registry/src/client/retry_tests.rs` do, with a server that spaces the parts: `a_body_that_keeps_arriving_outlives_the_fetch_timeout`, and `a_reader_slower_than_the_fetch_timeout_keeps_its_download` for an install that writes slower than it downloads.

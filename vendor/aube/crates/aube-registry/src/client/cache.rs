@@ -46,7 +46,6 @@ pub(super) struct CachedFullPackument {
 #[derive(Debug, Default)]
 pub struct CachedPackumentLookup {
     pub packument: Option<Packument>,
-    pub stale: bool,
     /// `packument` is from an entry an older parse wrote
     /// ([`PACKUMENT_CACHE_FORMAT`]), served only because the registry
     /// cannot be asked: anything current should answer first.
@@ -101,6 +100,13 @@ impl CacheTrust {
             }
         }
     }
+}
+
+/// Whether the registry served an entry. Older versions also saved metadata that
+/// came with the binary here, with a fetch time of 0. That lacks versions the
+/// registry has, so such an entry counts as no entry.
+fn was_fetched(fetched_at: u64) -> bool {
+    fetched_at != 0
 }
 
 pub(super) fn now_secs() -> u64 {
@@ -192,6 +198,9 @@ pub(super) fn read_cached_packument(path: &Path) -> Option<CachedPackument> {
     // doesn't need to be kept mutable for the parse to be zero-copy.
     let content = std::fs::read(path).ok()?;
     let mut cached: CachedPackument = sonic_rs::from_slice(&content).ok()?;
+    if !was_fetched(cached.fetched_at) {
+        return None;
+    }
     if cached.is_outdated() {
         cached.etag = None;
         cached.last_modified = None;
@@ -226,7 +235,7 @@ pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> s
     // [`Packument`] reaches `serde_json::Value` through the fields it keeps as
     // declared (`engines`, `funding`, `license`, `os`, ...) and through
     // `dist.attestations.provenance`, `_npmUser.trustedPublisher` and
-    // `approver`. Those three are trust-policy evidence, so a corrupted one
+    // `_npmUser.approver`. Those three are trust-policy evidence, so a corrupted one
     // degrades a security decision silently rather than failing a parse.
     let json = to_cache_bytes(cached)?;
     aube_util::fs_atomic::atomic_write(path, &json)
@@ -274,7 +283,9 @@ pub(super) fn write_cached_trust_history(
 
 pub(super) fn read_cached_full_packument(path: &Path) -> Option<CachedFullPackument> {
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    sonic_rs::from_slice(&content)
+        .ok()
+        .filter(|cached: &CachedFullPackument| was_fetched(cached.fetched_at))
 }
 
 /// Typed fast-path read used by `fetch_packument_with_time_cached`
@@ -282,9 +293,9 @@ pub(super) fn read_cached_full_packument(path: &Path) -> Option<CachedFullPackum
 /// to deserialize the cached wrapper directly into a tiny typed struct
 /// holding `fetched_at` plus a fully-typed [`Packument`].
 ///
-/// Returns a missing lookup on file/parse errors, and a stale lookup
-/// when revalidation is needed, so callers can decide whether a primer
-/// fallback is safe without reading the cache a second time.
+/// Returns a missing lookup on file/parse errors, and one without a packument
+/// but with the cached entry when revalidation is needed, so the fetch does not
+/// read the cache a second time.
 pub(super) fn read_cached_full_packument_typed_lookup(
     path: &Path,
     trust: CacheTrust,
@@ -305,6 +316,9 @@ pub(super) fn read_cached_full_packument_typed_lookup(
     let Ok(typed) = sonic_rs::from_slice::<Typed>(&content) else {
         return CachedPackumentLookup::default();
     };
+    if !was_fetched(typed.fetched_at) {
+        return CachedPackumentLookup::default();
+    }
     let typed = CachedFullPackumentTyped {
         etag: typed.etag,
         last_modified: typed.last_modified,
@@ -315,14 +329,12 @@ pub(super) fn read_cached_full_packument_typed_lookup(
     if !trust.admits(typed.fetched_at, typed.max_age_secs) {
         return CachedPackumentLookup {
             packument: None,
-            stale: true,
             outdated: false,
             cached: Some(CachedPackumentLookupEntry::Full(typed)),
         };
     }
     CachedPackumentLookup {
         packument: Some(typed.packument),
-        stale: false,
         outdated: false,
         cached: None,
     }

@@ -15,6 +15,7 @@ use usage_rs::argv::{Command, Flag};
 
 use crate::cli::{Cli, GROUPS, SUBCOMMANDS};
 use crate::pm_engine::{ENGINE_VERBS, lookup_verb};
+use crate::setting_options;
 use crate::switches::option_width;
 
 type Table = &'static Command<'static>;
@@ -116,9 +117,49 @@ pub(crate) fn command_first(args: &[String]) -> Option<Vec<String>> {
     last.unwrap_or(first).line
 }
 
+/// Where a line names a script in the place of a command, as in `-r test`. pnpm runs that script.
+/// Nub reads the line as one for Node, so a name counts only behind options that `run` has, and
+/// where Node finds nothing to load by it.
+pub(crate) fn script_place(args: &[String]) -> Option<ScriptPlace> {
+    let run = [String::from("run")];
+    let (at, reading) = (1..args.len())
+        .filter(|&at| !args[at].starts_with('-'))
+        .find_map(|at| {
+            Some((
+                at,
+                lead_with(&[&args[..at], &run, &args[at..]].concat(), at)?,
+            ))
+        })?;
+    let name = &args[at];
+    let path = Path::new(name);
+    // What `-r` names is a package, unless it is a path. That is no script, and the check of
+    // the file saves a run with `-r ./setup.ts` from reading the whole workspace.
+    let is_nodes = if args[at - 1] == "-r" && !name.starts_with('.') && !path.is_absolute() {
+        let cwd = std::env::current_dir().ok()?;
+        let paths = std::env::var_os("NODE_PATH").unwrap_or_default();
+        let mut dirs = cwd
+            .ancestors()
+            .map(|dir| dir.join("node_modules"))
+            .chain(std::env::split_paths(&paths));
+        dirs.any(|dir| names_a_file(&dir.join(name)))
+            || cwd.ancestors().any(|dir| dir.join(".pnp.cjs").is_file())
+    } else {
+        names_a_file(path)
+    };
+    let dir = reading.cwd.unwrap_or_default();
+    (!reading.unknown && !is_nodes).then_some(ScriptPlace { at, dir })
+}
+
+pub(crate) struct ScriptPlace {
+    pub(crate) at: usize,
+    /// The folder that the options name, or the current one if empty.
+    pub(crate) dir: String,
+}
+
 struct Reading {
     /// The command first, or `None` when the line stays as it is.
     line: Option<Vec<String>>,
+    cwd: Option<String>,
     /// Whether the command lacks one of the options.
     unknown: bool,
 }
@@ -156,7 +197,7 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
             continue;
         }
         let own = OwnOption::read(word);
-        let known = option_width(&flags, word);
+        let known = option_width(&flags, word).or_else(|| setting_options::span(&args[i..at]));
         // `run` has a reporter that the other commands lack, so a command with the
         // option reads it itself.
         let moves = |option| match option {
@@ -206,7 +247,8 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
     };
     let stays = (moved.is_empty() && !has_dir) || (unknown && node_runs_it());
     let line = (!stays).then(|| [&ahead, &args[at..end], &moved, &args[end..]].concat());
-    Some(Reading { line, unknown })
+    let cwd = cwd.map(str::to_string);
+    Some(Reading { line, cwd, unknown })
 }
 
 /// The options of the command at `at`, and where its name ends: behind the name of
@@ -313,6 +355,8 @@ mod tests {
             ("--save-dev install pkg", "install --save-dev pkg"),
             ("-Dw add pkg", "add -Dw pkg"),
             ("--depth 1 list", "list --depth 1"),
+            ("--store-dir add install", "install --store-dir add"),
+            ("--no-lockfile add pkg", "add --no-lockfile pkg"),
             ("--json view pkg version", "view --json pkg version"),
             (
                 "--package a --package=b -c dlx a|b",

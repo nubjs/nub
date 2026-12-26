@@ -24,6 +24,7 @@ on:
       - 'tests/compile-hide-console/**'
       - 'tests/lib/**'
       - 'scripts/elf-needs.mts'
+      - 'scripts/pe-imports.mts'
       - '.github/workflows/compile-native.yml'
   pull_request:
     # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
@@ -47,6 +48,7 @@ on:
       - 'tests/compile-hide-console/**'
       - 'tests/lib/**'
       - 'scripts/elf-needs.mts'
+      - 'scripts/pe-imports.mts'
       - '.github/workflows/compile-native.yml'
   workflow_dispatch:
 
@@ -132,16 +134,7 @@ jobs:
             Linux) cp "target/$out/libnub_native.so" runtime/addons/nub-native.node ;;
             *) echo "::error::unsupported runner OS: $RUNNER_OS"; exit 1 ;;
           esac
-          # On Windows, build the same LINKAGE the release ships: a dynamic MSVC CRT
-          # leaves VCRUNTIME140.dll in the import table and the binary dies at
-          # 0xC0000135 on a machine without the redistributable. Scoped to this command
-          # so it never reaches the nub-native cdylib built above, which must stay
-          # dynamic — `+crt-static` is sticky and cannot be undone once applied.
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            RUSTFLAGS="-C target-feature=+crt-static" cargo build -p nub-cli --release --features embed-runtime,compile
-          else
-            "${build[@]}" -p nub-cli --release --features embed-runtime,compile
-          fi
+          "${build[@]}" -p nub-cli --release --features embed-runtime,compile
           (cd crates/nub-launcher && "${build[@]}" --locked --release)
           if [ "$RUNNER_OS" = Linux ]; then
             # Where the steps below look on every host.
@@ -158,26 +151,12 @@ jobs:
           set -euo pipefail
           node scripts/elf-needs.mts target/release/nub crates/nub-launcher/target/release/nub-launcher runtime/addons
           docker run --rm -v "$PWD/target/release:/nub:ro" almalinux:8 /nub/nub --version
-      # This job is the only place BOTH MSVC targets are built on real hardware
-      # (windows-latest for x64, windows-11-arm for arm64), so it is where the
-      # self-contained linkage contract is checked for each of them. The runner
-      # already has the VC++ redistributable, so nothing else here can tell the
-      # difference — the artifact has to be inspected directly.
-      #
-      # The check walks the PE import directory instead of searching the file for
-      # `VCRUNTIME140.dll` — the shortcut that looks equivalent and is not, since a DLL
-      # name is ordinary ASCII and any copy anywhere in the file matches. It also refuses
-      # a binary whose import table it could not read, so the gate cannot pass by finding
-      # nothing.
-      - name: Verify no VC++ redistributable dependency
+      # The check release.yml makes, for both architectures. The runners have the Visual C++
+      # redistributable, so no test here notices a file that needs it.
+      - name: Check that no file needs the Visual C++ redistributable
         if: runner.os == 'Windows'
         shell: bash
-        run: |
-          set -euo pipefail
-          for f in target/release/nub.exe crates/nub-launcher/target/release/nub-launcher.exe; do
-            test -f "$f" || { echo "::error::$f not found on ${{ matrix.platform }} — this gate must not be skipped silently"; exit 1; }
-            node scripts/pe-imports.mjs --check "$f" > /dev/null
-          done
+        run: node scripts/pe-imports.mts target/release/nub.exe runtime crates/nub-launcher/target/release/nub-launcher.exe
       # Fixture contract (owned by tests/compile-native-islands):
       # - `run.sh` receives exactly the freshly built candidate and launcher.
       # - `--mode prebuilt` must install exactly sharp@0.35.3 using that

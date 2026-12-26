@@ -81,6 +81,7 @@ impl RegistryClient {
             config,
             network_mode: NetworkMode::Online,
             distrusted: Mutex::default(),
+            busy_registries: Mutex::default(),
             fetch_policy,
             named_registries: NamedRegistries::default(),
             asked_registries: Default::default(),
@@ -123,6 +124,20 @@ impl RegistryClient {
     /// `--prefer-offline`.
     pub fn with_network_mode(mut self, mode: NetworkMode) -> Self {
         self.network_mode = mode;
+        self
+    }
+
+    /// Ask again `retries` times at the most, and soon, for an answer that the caller can do
+    /// without.
+    pub fn with_quick_retries(mut self, retries: u32) -> Self {
+        let policy = &mut self.fetch_policy;
+        policy.retries = policy.retries.min(retries);
+        for timeout in [
+            &mut policy.retry_min_timeout_ms,
+            &mut policy.retry_max_timeout_ms,
+        ] {
+            *timeout = (*timeout).min(1000);
+        }
         self
     }
 

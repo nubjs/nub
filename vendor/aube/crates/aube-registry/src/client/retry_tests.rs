@@ -6,6 +6,7 @@
 //! Each test spins up a fresh `MockServer` and a `RegistryClient`
 //! pointing at it, then asserts request counts + returned values.
 //! Timeouts use sub-second values so the suite stays fast.
+use super::cache::{packument_full_cache_path, write_cached_full_packument};
 use super::*;
 use crate::config::FetchPolicy;
 use crate::{Error, Packument, RegistryPackage};
@@ -472,6 +473,61 @@ async fn retries_on_429_rate_limit() {
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
+}
+
+/// A registry can refuse the document of one version in many ways. Only one that has too much
+/// to do gets no larger request then, and soon none for such documents at all.
+#[tokio::test]
+async fn a_busy_registry_is_not_asked_for_a_full_packument() {
+    for (status, asks_for_full) in [
+        (400, true),
+        (404, true),
+        (405, true),
+        (429, false),
+        (503, false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(move |request: &wiremock::Request| {
+                if request.url.path() != "/demo" {
+                    return ResponseTemplate::new(status).insert_header("Retry-After", "0");
+                }
+                let of = |version| match request.headers.get("Accept") {
+                    Some(accept) if accept == PACKUMENT_FULL_ACCEPT => {
+                        serde_json::json!({ "name": "demo", "version": version, "libc": ["musl"] })
+                    }
+                    _ => serde_json::json!({ "name": "demo", "version": version }),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": "demo",
+                    "versions": { "1.0.0": of("1.0.0"), "2.0.0": of("2.0.0") },
+                    "dist-tags": { "latest": "2.0.0" },
+                }))
+            })
+            .mount(&server)
+            .await;
+        let policy = FetchPolicy {
+            retries: 2,
+            ..FetchPolicy::default()
+        };
+        let client = client_with(&server, policy);
+        let cache = tempfile::tempdir().unwrap();
+        let packument = client
+            .fetch_packument_completed(&RegistryPackage::configured("demo"), cache.path(), |_| true)
+            .await
+            .expect("the packument is there without the document");
+
+        let known = packument.versions.values().filter(|it| !it.libc.is_unset());
+        assert_eq!(known.count(), if asks_for_full { 2 } else { 0 }, "{status}");
+        let requests = server.received_requests().await.unwrap();
+        let asked: Vec<&str> = requests.iter().map(|it| it.url.path()).collect();
+        let expected = if asks_for_full {
+            ["/demo", "/demo/1.0.0", "/demo", "/demo/2.0.0", "/demo"].as_slice()
+        } else {
+            &["/demo", "/demo/1.0.0", "/demo/1.0.0", "/demo/1.0.0"]
+        };
+        assert_eq!(asked, expected, "{status}");
+    }
 }
 
 /// A clone brings what the archive of a commit does, so a host that asks for a wait
@@ -1000,19 +1056,20 @@ async fn concurrent_typed_revalidations_for_same_name_coalesce_to_one_request() 
         dist_tags: BTreeMap::new(),
         time: BTreeMap::new(),
     };
-    client.seed_full_packument_cache(
-        &RegistryPackage::configured("demo"),
-        &dir,
-        &seed,
-        None,
-        None,
-        false,
-    );
+    let demo = RegistryPackage::configured("demo");
+    let entry = packument_full_cache_path(&dir, "demo", &client.registry_url_for(&demo)).unwrap();
+    write_cached_full_packument(&entry, None, None, 1, None, &serde_json::json!(seed)).unwrap();
 
-    let lookup1 = client.cached_packument_lookup(&RegistryPackage::configured("demo"), &dir);
-    let lookup2 = client.cached_packument_lookup(&RegistryPackage::configured("demo"), &dir);
-    assert!(lookup1.stale, "seed should be reported as stale");
-    assert!(lookup2.stale, "seed should be reported as stale");
+    let lookup1 = client.cached_packument_lookup(&demo, &dir);
+    let lookup2 = client.cached_packument_lookup(&demo, &dir);
+    assert!(
+        lookup1.packument.is_none(),
+        "the entry should need revalidation"
+    );
+    assert!(
+        lookup2.packument.is_none(),
+        "the entry should need revalidation"
+    );
 
     let c1 = std::sync::Arc::clone(&client);
     let c2 = std::sync::Arc::clone(&client);
@@ -1194,9 +1251,6 @@ async fn packument_timeout_retries_at_most_once_even_with_high_retry_budget() {
 
     let policy = FetchPolicy {
         timeout_ms: 150,
-        // Isolate the whole-request timeout: this test is about the
-        // retry budget, not about which bound trips first.
-        stall_timeout_ms: 0,
         retries: 5,
         retry_factor: 1,
         retry_min_timeout_ms: 1,
@@ -1218,80 +1272,99 @@ async fn packument_timeout_retries_at_most_once_even_with_high_retry_budget() {
     );
 }
 
-#[tokio::test]
-async fn packument_stall_timeout_trips_well_before_fetch_timeout() {
-    // `fetchTimeout` is a whole-request budget, so on its own it lets a
-    // silent connection hold the resolver for the full 5 minutes.
-    // `fetchStallTimeout` is the idle bound that catches it. Here the
-    // whole-request budget is 60s and the idle bound is 200ms; the call
-    // must come back on the idle bound.
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/demo"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(make_packument_json())
-                .set_delay(std::time::Duration::from_secs(30)),
-        )
-        .mount(&server)
-        .await;
+/// A registry that answers every request with `parts`, `pause` apart.
+/// wiremock can only send a response whole. Returns its address.
+async fn registry_in_parts(parts: Vec<Vec<u8>>, pause: std::time::Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let policy = FetchPolicy {
-        timeout_ms: 60_000,
-        stall_timeout_ms: 200,
-        retries: 0,
-        ..FetchPolicy::default()
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/", listener.local_addr().unwrap());
+    let parts = std::sync::Arc::new(parts);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let parts = parts.clone();
+            tokio::spawn(async move {
+                let _ = socket.read(&mut [0u8; 4096]).await;
+                let length: usize = parts.iter().map(Vec::len).sum();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {length}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                for part in parts.iter() {
+                    let _ = socket.write_all(part).await;
+                    tokio::time::sleep(pause).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+/// One attempt with a limit of a second: long enough for a busy test machine,
+/// and short enough to be outlived by a test.
+fn one_attempt(registry: &str) -> RegistryClient {
+    let config = NpmConfig {
+        registry: registry.to_string(),
+        ..Default::default()
     };
-    let client = client_with(&server, policy);
-    let started = std::time::Instant::now();
-    client
-        .fetch_packument(&RegistryPackage::configured("demo"))
-        .await
-        .expect_err("a stalled response must fail on the idle bound");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "stall timeout must bound the wait, but the call took {elapsed:?} against a 60s fetchTimeout",
-    );
+    RegistryClient::from_config_with_policy(
+        config,
+        FetchPolicy {
+            timeout_ms: 1_000,
+            retries: 0,
+            ..FetchPolicy::default()
+        },
+    )
 }
 
 #[tokio::test]
-async fn packument_under_the_stall_bound_is_not_aborted() {
-    // The positive control for the test above: a response slower than
-    // nothing, but inside the bound, must still succeed. Without it,
-    // "stalls now fail fast" could ship alongside "everything now fails"
-    // and the stall test would not notice.
-    //
-    // Scope, deliberately stated: `set_delay` withholds the whole
-    // response until the head, so the body lands as a single frame.
-    // This pins "a 300ms wait under a 2s bound is not aborted" and
-    // nothing more — it does NOT exercise reqwest's per-frame clock
-    // reset, because wiremock cannot space body frames. A real test of
-    // the reset needs a raw TCP or hyper stub that dribbles bytes.
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/demo"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(make_packument_json())
-                // Delay is under the stall bound, so the response is
-                // slow but never idle for longer than the bound allows.
-                .set_delay(std::time::Duration::from_millis(300)),
-        )
-        .mount(&server)
-        .await;
+async fn a_body_that_keeps_arriving_outlives_the_fetch_timeout() {
+    let body = make_packument_json().to_string().into_bytes();
+    let parts: Vec<_> = body
+        .chunks(body.len().div_ceil(8))
+        .map(<[u8]>::to_vec)
+        .collect();
+    let pause = std::time::Duration::from_millis(250);
+    let registry = registry_in_parts(parts, pause).await;
+    let client = one_attempt(&registry);
 
-    let policy = FetchPolicy {
-        timeout_ms: 60_000,
-        stall_timeout_ms: 2_000,
-        retries: 0,
-        ..FetchPolicy::default()
-    };
-    let client = client_with(&server, policy);
-    client
-        .fetch_packument(&RegistryPackage::configured("demo"))
+    let started = std::time::Instant::now();
+    let package = RegistryPackage::configured("demo");
+    let url = format!("{registry}pkg.tgz");
+    let (packument, tarball) = tokio::join!(
+        client.fetch_packument(&package),
+        client.fetch_tarball_bytes(&url)
+    );
+    assert!(started.elapsed() > std::time::Duration::from_millis(1_000));
+    packument.expect("metadata that keeps arriving must not be cut off");
+    let tarball = tarball.expect("a package that keeps arriving must not be cut off");
+    assert_eq!(tarball, body);
+}
+
+#[tokio::test]
+async fn a_reader_slower_than_the_fetch_timeout_keeps_its_download() {
+    // An install takes the next part off the connection once it has written
+    // the files of the last one, which a slow disk can hold up for minutes.
+    // More than a socket buffers, so that the registry has to wait as well.
+    const LENGTH: usize = 32 << 20;
+    let registry = registry_in_parts(vec![vec![7; LENGTH]], std::time::Duration::ZERO).await;
+    let client = one_attempt(&registry);
+
+    let mut response = client
+        .start_tarball_stream(&format!("{registry}pkg.tgz"))
         .await
-        .expect("a slow but progressing response must not be cut off");
+        .unwrap();
+    let mut read = response.chunk().await.unwrap().unwrap().len();
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .expect("the time a reader takes must not count as the registry's silence")
+    {
+        read += chunk.len();
+    }
+    assert_eq!(read, LENGTH);
 }
 
 #[tokio::test]

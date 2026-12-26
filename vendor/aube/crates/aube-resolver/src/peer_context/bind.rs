@@ -14,10 +14,15 @@
 //! can then hold copies that turn out equal, and [`Binding::distinct`] merges
 //! those, so a finer key costs time and never an extra copy.
 
-use super::{AutoInstalledPeers, canonical_tail, highest_version, peer_candidates};
+use super::recorded::Pins;
+use super::root_path::{is_shared, own_paths};
+use super::{
+    AutoInstalledPeers, canonical_tail, highest_version, peer_candidates, root_admits, root_range,
+};
+use crate::semver_util::version_satisfies;
 use crate::{FxHashMap, FxHashSet, satisfies_peer};
 use aube_lockfile::{LockedPackage, LockfileGraph};
-use aube_util::PeerHoisting;
+use aube_util::{PeerHoisting, RootPathPeers};
 use std::collections::BTreeSet;
 
 type PackageId = usize;
@@ -34,6 +39,8 @@ const NONE: u32 = u32::MAX;
 enum Frame {
     Importer(ImporterId),
     Copy(CopyId),
+    /// Nothing: what a package goes on with for a peer ([`Pins`]).
+    Pinned,
 }
 
 /// A named dependency of an importer or a package.
@@ -73,6 +80,8 @@ pub(super) struct Package<'g> {
     peers: Vec<DeclaredPeer<'g>>,
     /// Whether it can be reached from its own dependencies.
     on_cycle: bool,
+    /// Whether it can provide a peer in a project that doesn't have it.
+    pub is_shared: bool,
 }
 
 struct Importer<'g> {
@@ -94,8 +103,10 @@ struct Place {
     state: State,
 }
 
-struct PackageCopy {
+struct PackageCopy<'g> {
     package: PackageId,
+    /// What the lockfile has in its place, where that can matter ([`Pins`]).
+    locked: Option<&'g LockedPackage>,
     /// The first place that held it, which leads to the frames above it.
     place: PlaceId,
     first_place: PlaceId,
@@ -116,9 +127,9 @@ enum Identity {
 }
 
 /// A package, and the provider in scope for each peer that escapes it with whether that
-/// one outranks the package's own copy. [`Binding::provider`] goes by nothing else, so
-/// copies with equal keys bind alike.
-type CopyKey = (PackageId, Vec<(Peer, Identity, bool)>);
+/// one outranks the package's own copy, and the key of [`PackageCopy::locked`].
+/// [`Binding::provider`] goes by nothing else, so copies with equal keys bind alike.
+type CopyKey<'g> = (PackageId, Option<&'g str>, Vec<(Peer, Identity, bool)>);
 
 /// What a dependency edge or a peer leads to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,7 +187,8 @@ pub(super) struct Rules {
     /// Leave a required peer nothing but its path to bind from, as an optional
     /// one has: neither the copy the resolver installed beside the package nor a
     /// version from elsewhere in the graph. What is then unbound is what pnpm
-    /// finds missing.
+    /// finds missing. What a package holds for an optional peer, as a lockfile
+    /// records it, leads nowhere for pnpm until that peer is hoisted.
     pub path_only: bool,
     /// Whose rules bind. Under pnpm's, each set of providers gets its own copy of a
     /// package that only passes them on, where npm and Bun place one for the whole
@@ -184,11 +196,13 @@ pub(super) struct Rules {
     /// And what sits above a package outranks the package's own copy
     /// ([`Binding::provider`]).
     pub hoisting: PeerHoisting,
+    pub root_path_peers: RootPathPeers,
     pub auto_install_peers: bool,
     pub parent_replaces_dependency: bool,
 }
 
 pub(super) struct Binding<'g> {
+    graph: &'g LockfileGraph,
     packages: Vec<Package<'g>>,
     peer_names: Vec<&'g str>,
     /// Bit sets over [`Peer`], `words` long, by package.
@@ -198,10 +212,19 @@ pub(super) struct Binding<'g> {
     /// The graph's, then one of its own for each package [`Self::place_alone`] placed.
     importers: Vec<Importer<'g>>,
     root: Option<ImporterId>,
+    /// The peers that the root has from a path of its own.
+    root_paths: FxHashSet<Peer>,
+    root_path_peers: RootPathPeers,
     hoisting: PeerHoisting,
+    pins: Option<Pins<'g>>,
+    /// The entries of the [`Frame::Pinned`] places, and the place of each package there.
+    pinned: Vec<Entry<'g>>,
+    pinned_places: FxHashMap<PackageId, PlaceId>,
+    /// The packages that something depends on, if anything is picked for a project.
+    depended_on: FxHashSet<PackageId>,
     places: Vec<Place>,
-    copies: Vec<PackageCopy>,
-    by_identity: FxHashMap<CopyKey, CopyId>,
+    copies: Vec<PackageCopy<'g>>,
+    by_identity: FxHashMap<CopyKey<'g>, CopyId>,
 }
 
 impl<'g> Binding<'g> {
@@ -210,6 +233,7 @@ impl<'g> Binding<'g> {
         graph: &'g LockfileGraph,
         auto_installed: &AutoInstalledPeers,
         rules: &Rules,
+        pins: Option<Pins<'g>>,
     ) -> Self {
         let ids: FxHashMap<&str, PackageId> = graph
             .packages
@@ -238,7 +262,9 @@ impl<'g> Binding<'g> {
             depended_on,
         };
         let providers = graph.packages.values();
-        let providers = providers.filter(|pkg| peers.contains_key(pkg.name.as_str()));
+        let providers = providers
+            .filter(|pkg| peers.contains_key(pkg.name.as_str()))
+            .filter(|pkg| is_shared(rules.root_path_peers, graph, pkg));
         let versions = peer_candidates(providers, rules.hoisting);
 
         let mut packages: Vec<Package<'g>> = Vec::with_capacity(ids.len());
@@ -250,7 +276,10 @@ impl<'g> Binding<'g> {
                     .is_some_and(|meta| meta.optional)
             };
             let hidden = |name: &str| {
-                rules.path_only && locked.peer_dependencies.contains_key(name) && !is_optional(name)
+                rules.path_only
+                    && locked.peer_dependencies.contains_key(name)
+                    && (!is_optional(name)
+                        || rules.hoisting.is_pnpm() && !locked.is_own_dependency(name))
             };
             let mut entries: Vec<Entry<'g>> = locked
                 .dependencies
@@ -305,6 +334,7 @@ impl<'g> Binding<'g> {
                 dependencies,
                 peers: declared,
                 on_cycle: false,
+                is_shared: is_shared(rules.root_path_peers, graph, locked),
             });
         }
         let edges: Vec<Vec<usize>> = packages
@@ -350,10 +380,21 @@ impl<'g> Binding<'g> {
             .iter()
             .position(|path| *path == ".")
             .filter(|_| rules.resolve_from_workspace_root);
+        let root_paths = own_paths(rules.root_path_peers, graph);
+        let root_paths = root_paths
+            .filter_map(|name| peers.get(name).copied())
+            .collect();
 
+        let of_packages = packages.iter().flat_map(|package| &package.entries);
+        let of_projects = importers.iter().flat_map(|project| &project.entries);
+        let depended_on = (of_packages.chain(of_projects))
+            .filter(|entry| entry.depended_on && pins.is_some_and(Pins::has_picks))
+            .filter_map(|entry| entry.package)
+            .collect();
         let words = peer_names.len().div_ceil(64);
         let escaping = escaping_peers(&packages, words, rules.hoisting.is_pnpm());
         let mut binding = Self {
+            graph,
             packages,
             peer_names,
             escaping,
@@ -361,7 +402,13 @@ impl<'g> Binding<'g> {
             importer_paths,
             importers,
             root,
+            root_paths,
+            root_path_peers: rules.root_path_peers,
             hoisting: rules.hoisting,
+            pins,
+            pinned: Vec::new(),
+            pinned_places: FxHashMap::default(),
+            depended_on,
             places,
             copies: Vec::new(),
             by_identity: FxHashMap::default(),
@@ -405,6 +452,14 @@ impl<'g> Binding<'g> {
         self.place_from(first);
     }
 
+    /// The packages that no importer leads to.
+    pub fn unplaced(&self) -> Vec<&'g str> {
+        let placed: FxHashSet<PackageId> = self.copies.iter().map(|copy| copy.package).collect();
+        let packages = self.packages.iter().enumerate();
+        let unplaced = packages.filter(|(package, _)| !placed.contains(package));
+        unplaced.map(|(_, package)| package.key).collect()
+    }
+
     /// The peers that a package or anything below it can take from above the
     /// package, which are those that tell two copies of it apart.
     fn escaping(&self, package: PackageId) -> impl Iterator<Item = Peer> + use<> {
@@ -444,6 +499,7 @@ impl<'g> Binding<'g> {
         match frame {
             Frame::Importer(id) => &self.importers[id].entries[entry as usize],
             Frame::Copy(id) => &self.packages[self.copies[id].package].entries[entry as usize],
+            Frame::Pinned => &self.pinned[entry as usize],
         }
     }
 
@@ -451,6 +507,7 @@ impl<'g> Binding<'g> {
     fn lookup(&self, frame: Frame, peer: Peer) -> Option<PlaceId> {
         match frame {
             Frame::Importer(id) => self.importer_place(id, peer),
+            Frame::Pinned => None,
             Frame::Copy(id) => {
                 let copy = &self.copies[id];
                 find(&copy.bound, peer)
@@ -511,10 +568,11 @@ impl<'g> Binding<'g> {
         }
         self.places[place].state = State::Placing;
         let frame = self.places[place].frame;
+        let mut locked = None;
         let mut scope = Vec::new();
         let mut identity = Vec::new();
         for peer in self.escaping(package) {
-            let Some(provider) = self.lookup(frame, peer) else {
+            let Some(mut provider) = self.lookup(frame, peer) else {
                 continue;
             };
             let mut declared = self.packages[package].peers.iter();
@@ -522,6 +580,13 @@ impl<'g> Binding<'g> {
                 && !self.provides(frame, peer, provider)
             {
                 continue;
+            }
+            if self.pins.is_some() && self.is_hoisted(provider) {
+                let locked = *locked.get_or_insert_with(|| self.locked_at(place, package));
+                let is_picked = self.is_picked(provider);
+                let pinned = locked.and_then(|locked| self.pin(package, peer, locked));
+                let pinned = pinned.filter(|place| !is_picked || self.is_depended_on(*place));
+                provider = pinned.unwrap_or(provider);
             }
             let id = if provider == place {
                 Identity::Own
@@ -532,17 +597,98 @@ impl<'g> Binding<'g> {
             scope.push((peer, provider));
             identity.push((peer, id, self.outranks_own(provider)));
         }
-        let key = (package, identity);
+        let locked = locked.flatten();
+        let key = (package, locked.map(|it| it.dep_path.as_str()), identity);
         let copy = match self.by_identity.get(&key) {
             Some(copy) => *copy,
             None => {
-                let copy = self.add_copy(package, place, scope);
+                let copy = self.add_copy(package, locked, place, scope);
                 self.by_identity.insert(key, copy);
                 copy
             }
         };
         self.places[place].state = State::Holds(copy);
         Some(copy)
+    }
+
+    /// Whether `place` holds what is there for the peers of the packages below only.
+    fn is_hoisted(&self, place: PlaceId) -> bool {
+        !matches!(self.places[place].frame, Frame::Copy(_)) && !self.entry(place).depended_on
+    }
+
+    /// Whether `place` holds what was picked for a project in the range of all its packages.
+    fn is_picked(&self, place: PlaceId) -> bool {
+        let Frame::Importer(id) = self.places[place].frame else {
+            return false;
+        };
+        let project = self.importer_paths[id];
+        (self.pins).is_some_and(|pins| pins.is_picked(project, self.entry(place).name))
+    }
+
+    /// Whether anything depends on the package at `place`, and doesn't only have it for a
+    /// peer. pnpm goes on with no other (`lockedPeerProviderIsStable`).
+    fn is_depended_on(&self, place: PlaceId) -> bool {
+        let package = self.entry(place).package;
+        package.is_some_and(|package| self.depended_on.contains(&package))
+    }
+
+    /// What the lockfile has at `place`, which holds `package`.
+    fn locked_at(&self, place: PlaceId, package: PackageId) -> Option<&'g LockedPackage> {
+        let pins = self.pins?;
+        let now = self.packages[package].locked;
+        let Place { frame, entry, .. } = self.places[place];
+        match frame {
+            Frame::Importer(id) => {
+                let project = self.importer_paths[id];
+                let row = self.graph.importers.get(project)?.get(entry as usize)?;
+                pins.direct(project, row, now)
+            }
+            Frame::Copy(id) => pins.below(self.copies[id].locked?, self.entry(place).name, now),
+            Frame::Pinned => None,
+        }
+    }
+
+    /// The place of what `package` goes on with for `peer`, given what the lockfile has in
+    /// its place. The graph has to hold it, which it doesn't for a provider that had peers
+    /// of its own, and the ranges to admit it.
+    fn pin(
+        &mut self,
+        package: PackageId,
+        peer: Peer,
+        locked: &'g LockedPackage,
+    ) -> Option<PlaceId> {
+        let name = self.peer_names[peer as usize];
+        let mut declared = self.packages[package].peers.iter();
+        let range = declared.find(|declared| declared.peer == peer)?.range;
+        let provider = self.pins?.provider(locked, name)?;
+        let by_key = |package: &Package<'g>| package.key.cmp(&provider.dep_path);
+        let id = self.packages.binary_search_by(by_key).ok()?;
+        let rule = self.root_path_peers;
+        let of_root = self.root.and_then(|_| root_range(self.graph, rule, name));
+        if !self.packages[id].is_shared
+            || !satisfies_peer(&provider.version, range)
+            || of_root.is_some_and(|range| !version_satisfies(&provider.version, &range))
+        {
+            return None;
+        }
+        if let Some(place) = self.pinned_places.get(&id) {
+            return Some(*place);
+        }
+        let place = self.places.len();
+        self.pinned_places.insert(id, place);
+        self.places.push(Place {
+            frame: Frame::Pinned,
+            entry: self.pinned.len() as u32,
+            state: State::Empty,
+        });
+        self.pinned.push(Entry {
+            name,
+            tail: &self.packages[id].key[name.len() + 1..],
+            package: Some(id),
+            peer: None,
+            depended_on: false,
+        });
+        Some(place)
     }
 
     /// The copy to link back to when `package` recurs below itself. Two packages on
@@ -570,6 +716,7 @@ impl<'g> Binding<'g> {
     fn add_copy(
         &mut self,
         package: PackageId,
+        locked: Option<&'g LockedPackage>,
         place: PlaceId,
         scope: Vec<(Peer, PlaceId)>,
     ) -> CopyId {
@@ -584,6 +731,7 @@ impl<'g> Binding<'g> {
         );
         self.copies.push(PackageCopy {
             package,
+            locked,
             place,
             first_place,
             scope,
@@ -600,22 +748,27 @@ impl<'g> Binding<'g> {
 
     /// The place that provides a declared peer:
     ///
-    /// 1. the nearest one above the package, and for a required peer the workspace
-    ///    root's. pnpm takes one that its owner depends on whatever the range, and
-    ///    warns, for an optional peer as well (#937). It drops the package's own
-    ///    dependency of that name;
+    /// 1. the nearest one above the package, or in place of one that is only hoisted there,
+    ///    the one it goes on with ([`Pins`]). pnpm takes one that its owner depends on
+    ///    whatever the range, and warns, for an optional peer as well (#937). It drops
+    ///    the package's own dependency of that name. Then the workspace root's, where
+    ///    that would be hoisted first ([`PeerHoisting::takes_root_first`]) and the
+    ///    package has none that the root's range admits as well;
     /// 2. the package's own copy, in range. The resolver installs a required peer
     ///    there for the paths that provide none. It also outranks one out of range
     ///    that is above for another package's peer only: pnpm installs neither when
     ///    the ranges exclude each other. So does the version step 5 would take, since
     ///    a relock keeps the copy as no more than a version the lockfile holds. pnpm
-    ///    10 has no such version: it hoists the highest there is for every range;
+    ///    10 has no such version: it hoists the highest there is for every range. A
+    ///    dependency that the peer has replaced outranks nothing;
     /// 3. the nearest one above and then its own, out of range;
     /// 4. the workspace root's, in range;
     /// 5. for a required peer, the highest version in range anywhere in the graph. An
     ///    optional one gets there only by being hoisted to the importer
     ///    (`hoist_missing_peers`), which weighs every package missing it at once;
     /// 6. the workspace root's, out of range.
+    ///
+    /// What the root has from a path may be its own alone ([`RootPathPeers`]).
     ///
     /// npm and Bun place a package's own copy because the one above doesn't fit, so
     /// under their rules only one in range comes first.
@@ -632,16 +785,32 @@ impl<'g> Binding<'g> {
         }
         let root = self
             .root
+            .filter(|_| !self.root_paths.contains(&declared.peer))
             .and_then(|root| self.importer_place(root, declared.peer));
+        let held = own.filter(|place| in_range(place) && !declared.replaces_own);
+        let suits_root = || {
+            let name = self.peer_names[declared.peer as usize];
+            held.is_some_and(|held| {
+                let version = self.provided_version(held);
+                root_admits(self.graph, self.root_path_peers, name, version)
+            })
+        };
         let elsewhere = declared
             .fallback
             .filter(|_| !declared.optional)
             .map(|entry| self.copies[copy].first_place + entry);
         above
             .filter(|place| in_range(place) || self.outranks_own(*place))
-            .or(root.filter(|place| !declared.optional && self.outranks_own(*place)))
-            .or(own.filter(in_range))
-            .or(elsewhere.filter(|_| self.hoisting == PeerHoisting::Pnpm11 && above.is_some()))
+            .or(root.filter(|place| {
+                let (rules, optional) = (self.hoisting, declared.optional);
+                let comes_first = match rules.is_pnpm() {
+                    true => rules.takes_root_first(optional, in_range(place)) && !suits_root(),
+                    false => !optional,
+                };
+                comes_first && self.outranks_own(*place)
+            }))
+            .or(held)
+            .or(elsewhere.filter(|_| self.hoisting.is_pnpm_11() && above.is_some()))
             .or(above)
             .or(own)
             .or(root.filter(in_range))

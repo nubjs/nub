@@ -217,10 +217,12 @@ fn a_state_without_a_coverage_record_counts_as_covering_the_root_only() {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let fields = state.as_object_mut().unwrap();
         assert!(
-            fields.remove("workspace_selection_recorded").is_some(),
+            fields
+                .shift_remove("workspace_selection_recorded")
+                .is_some(),
             "{file} records its coverage"
         );
-        fields.remove("workspace_selection");
+        fields.shift_remove("workspace_selection");
         std::fs::write(&path, state.to_string()).unwrap();
     }
     nub(&dir, &["install"]);

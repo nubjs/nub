@@ -10,20 +10,12 @@
 /// the reqwest boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchPolicy {
-    /// `fetchTimeout` — per-request HTTP timeout. Applied via
-    /// `reqwest::ClientBuilder::timeout` so it covers the whole
-    /// response (headers + body).
+    /// `fetchTimeout` and `fetchStallTimeout` — how long the registry may
+    /// stay silent before a request fails, for the headers as for each part of
+    /// the body. npm, pnpm and Bun count the same: nobody limits the whole
+    /// transfer, which would also count a slow link's steady progress and the
+    /// time an install spends writing the files it unpacks. `0` disables it.
     pub timeout_ms: u64,
-    /// `fetchStallTimeout` — idle timeout. Applied via
-    /// `reqwest::ClientBuilder::read_timeout`, which resets on every
-    /// delivered chunk, so it bounds a *silent* connection without
-    /// capping a large-but-progressing transfer. Covers the wait for
-    /// response headers too. `0` disables it.
-    ///
-    /// This is the bound that matters for a stalled stream:
-    /// [`Self::timeout_ms`] is a whole-request budget, so without an
-    /// idle timeout a stall burns the entire budget before failing.
-    pub stall_timeout_ms: u64,
     /// `fetchRetries` — number of *additional* attempts on transient
     /// failure. `retries = 2` means up to 3 total attempts, matching
     /// pnpm / `make-fetch-happen`.
@@ -63,8 +55,7 @@ impl Default for FetchPolicy {
     /// sensible retry + timeout behavior.
     fn default() -> Self {
         Self {
-            timeout_ms: 300_000,
-            stall_timeout_ms: 60_000,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
             retries: 2,
             retry_factor: 10,
             retry_min_timeout_ms: 10_000,
@@ -86,8 +77,10 @@ impl FetchPolicy {
     /// bespoke parsing.
     pub fn from_ctx(ctx: &aube_settings::ResolveCtx<'_>) -> Self {
         Self {
-            timeout_ms: aube_settings::resolved::fetch_timeout(ctx),
-            stall_timeout_ms: aube_settings::resolved::fetch_stall_timeout(ctx),
+            timeout_ms: silence_limit(
+                aube_settings::resolved::fetch_timeout_explicit(ctx),
+                aube_settings::resolved::fetch_stall_timeout(ctx),
+            ),
             retries: clamp_u32(aube_settings::resolved::fetch_retries(ctx)),
             retry_factor: clamp_u32(aube_settings::resolved::fetch_retry_factor(ctx)),
             retry_min_timeout_ms: aube_settings::resolved::fetch_retry_mintimeout(ctx),
@@ -124,6 +117,19 @@ impl FetchPolicy {
             .max(self.retry_min_timeout_ms)
             .min(self.retry_max_timeout_ms);
         std::time::Duration::from_millis(clamped)
+    }
+}
+
+/// pnpm's `fetchTimeout`. npm and Bun wait five minutes, which looks like a hang.
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
+/// The one limit two settings describe: the shorter of them. A `0` in the older
+/// one leaves it to `fetchTimeout`, so only a `0` there waits forever.
+fn silence_limit(fetch_timeout: Option<u64>, stall_timeout: Option<u64>) -> u64 {
+    match (fetch_timeout, stall_timeout.filter(|limit| *limit > 0)) {
+        (None, None) => DEFAULT_TIMEOUT_MS,
+        (Some(limit), None) | (None | Some(0), Some(limit)) => limit,
+        (Some(a), Some(b)) => a.min(b),
     }
 }
 

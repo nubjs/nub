@@ -20,10 +20,6 @@ use std::path::{Path, PathBuf};
 const PUBLISH_TIMES_SUBDIR: &str = "publish-times-v1";
 const TRUSTED_VERSIONS_SUBDIR: &str = "trusted-versions-v1";
 
-/// What [`TRUSTED_VERSIONS_SUBDIR`] says of a version. A check that counts
-/// evidence in another way needs another word for it.
-const NO_DOWNGRADE: &str = "no-downgrade";
-
 /// An instant in the registry's spelling, `2020-01-31T12:00:00.000Z`, so that
 /// two of them compare as strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,9 +42,9 @@ impl PublishTime {
 /// What a packument says about when its versions were published.
 #[derive(Debug, Default, Deserialize)]
 pub struct PublishedVersions {
-    #[serde(default, deserialize_with = "crate::tolerant_string")]
+    #[serde(default, deserialize_with = "crate::non_empty_string")]
     modified: Option<String>,
-    #[serde(default, deserialize_with = "crate::non_string_tolerant_map")]
+    #[serde(default, deserialize_with = "crate::publish_times")]
     time: BTreeMap<String, String>,
     #[serde(default)]
     versions: BTreeMap<String, IgnoredAny>,
@@ -124,15 +120,17 @@ impl RegistryClient {
     }
 
     /// Which of `versions` this machine has found to carry evidence at least as
-    /// strong as every release before them, by [`RegistryPackage::at`].
+    /// strong as every release before them, by [`RegistryPackage::at`]. `rules` is
+    /// the word for how that check counts evidence.
     pub fn known_trusted<'a>(
         &self,
         cache_dir: &Path,
+        rules: &str,
         versions: impl IntoIterator<Item = VersionOf<'a>>,
     ) -> BTreeSet<String> {
         let kept = self.read_kept(cache_dir, TRUSTED_VERSIONS_SUBDIR, versions);
         kept.into_iter()
-            .filter(|(_, fact)| fact == NO_DOWNGRADE)
+            .filter(|(_, fact)| fact == rules)
             .map(|((package, version), _)| package.at(version))
             .collect()
     }
@@ -141,10 +139,11 @@ impl RegistryClient {
     pub fn record_trusted<'a>(
         &self,
         cache_dir: &Path,
+        rules: &str,
         versions: impl IntoIterator<Item = VersionOf<'a>>,
     ) {
         let facts = versions.into_iter();
-        let facts = facts.map(|version| (version, NO_DOWNGRADE.to_string()));
+        let facts = facts.map(|version| (version, rules.to_string()));
         self.keep(cache_dir, TRUSTED_VERSIONS_SUBDIR, facts);
     }
 

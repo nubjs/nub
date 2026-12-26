@@ -1,6 +1,7 @@
 use super::install;
 use super::locked_versions::{LockedPolicy, check_locked_versions};
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -18,14 +19,20 @@ pub struct RemoveArgs {
     /// Skip the project's lifecycle scripts.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
+    /// Update `package.json` and the lockfile, and leave `node_modules` alone.
+    #[usage(long)]
+    pub lockfile_only: bool,
     /// Remove from the workspace root package.
     ///
     /// Applies regardless of the current working directory: walks up
     /// from cwd looking for `aube-workspace.yaml`, `pnpm-workspace.yaml`,
     /// or a `package.json` with a `workspaces` field and runs the
     /// remove against that directory. Takes precedence over `--filter`
-    /// when both are supplied (same as `add --workspace`).
+    /// when both are supplied (same as `add --workspace-root`).
     #[usage(short = 'w', long, conflicts = "--global")]
+    pub workspace_root: bool,
+    /// The name `--workspace-root` had here before `add` got its own `--workspace`.
+    #[usage(long, conflicts = "--global", hide)]
     pub workspace: bool,
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
@@ -62,7 +69,8 @@ pub async fn run(
         ));
     }
 
-    if !filter.is_empty() && !args.global && !args.workspace {
+    let in_root = args.workspace_root || args.workspace;
+    if !filter.is_empty() && !args.global && !in_root {
         return run_filtered(args, &filter).await;
     }
 
@@ -70,13 +78,13 @@ pub async fn run(
         return run_global(packages);
     }
 
-    // `--workspace` / `-w`: redirect the remove at the workspace root
+    // `--workspace-root` / `-w`: redirect the remove at the workspace root
     // before anything reads `dirs::cwd()`.
-    if args.workspace {
+    if in_root {
         let start = std::env::current_dir()
             .into_diagnostic()
             .wrap_err("failed to read current dir")?;
-        let root = super::find_workspace_root(&start).wrap_err("--workspace")?;
+        let root = super::find_workspace_root(&start).wrap_err("--workspace-root")?;
         if root != start {
             std::env::set_current_dir(&root)
                 .into_diagnostic()
@@ -87,7 +95,7 @@ pub async fn run(
 
     let cwd = crate::dirs::project_root()?;
     let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
-    install::run_dev_preinstall(scripts, &cwd, false, false, Some("remove")).await?;
+    install::run_dev_preinstall(scripts, &cwd, false, args.lockfile_only, Some("remove")).await?;
     remove_from_project(args, None).await
 }
 
@@ -97,7 +105,7 @@ pub async fn run(
 /// itself, across every project, and says in `filtered` whether it has checked
 /// the versions that stay ([`check_remaining_versions`]).
 async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette::Result<()> {
-    let uninstall_hooks = filtered.is_none();
+    let uninstall_hooks = filtered.is_none() && !args.lockfile_only;
     let packages = &args.packages[..];
     let cwd = crate::dirs::project_root()?;
     let lock = super::take_install_project_lock(&cwd)?;
@@ -144,7 +152,17 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // Build and validate resolver configuration before persisting the
     // manifest mutation. A malformed policy must leave package.json and
     // the installed graph in their original, consistent state.
-    let existing = aube_lockfile::parse_lockfile(&cwd, &manifest).ok();
+    //
+    // So does a lockfile that the install below couldn't read. It merges a conflicted one.
+    let home = super::lockfile_project_dir(&cwd);
+    let existing = if home == cwd {
+        let read = install::lockfile_to_update(&cwd, ".", &manifest)?;
+        read.parsed.filter(|_| !read.conflicted)
+    } else {
+        install::lockfile_to_update(&home, ".", &super::load_manifest_or_default(&home)?)?;
+        None
+    };
+    let existing = existing.map(|(graph, _)| graph);
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
     // Built for its validation alone — the removal path never resolves
     // standalone, so a malformed policy still fails before package.json
@@ -175,6 +193,50 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         .await?;
     }
 
+    let mut snapshot = super::rollback::Snapshot::default();
+    snapshot.capture_project(&cwd)?;
+    snapshot.capture_install_root(lock.project_dir())?;
+    let installed = remove_and_install(
+        &args,
+        &lock,
+        &manifest,
+        existing.as_ref(),
+        &workspace_catalogs,
+        locked_versions_checked,
+    )
+    .await;
+    // pnpm runs `postuninstall` before it reports an unapproved build.
+    let mut ignored_builds = None;
+    if let Err(error) = install::defer_ignored_builds(installed, &mut ignored_builds) {
+        snapshot.restore_after_failure();
+        return Err(error);
+    }
+    if uninstall_hooks {
+        run_uninstall_hooks(
+            scripts,
+            &cwd,
+            &[(cwd.clone(), manifest)],
+            &aube_scripts::POST_UNINSTALL_HOOKS,
+        )
+        .await?;
+    }
+
+    ignored_builds.map_or(Ok(()), Err)
+}
+
+/// Take `args.packages` out of the `package.json` and the lockfile, and install. `manifest` is
+/// the project's without them, and `existing` its lockfile, if it's one that can be edited.
+async fn remove_and_install(
+    args: &RemoveArgs,
+    lock: &super::project_lock::ProjectLock,
+    manifest: &aube_manifest::PackageJson,
+    existing: Option<&aube_lockfile::LockfileGraph>,
+    workspace_catalogs: &super::CatalogMap,
+    locked_versions_checked: bool,
+) -> miette::Result<()> {
+    let packages = &args.packages[..];
+    let cwd = crate::dirs::project_root()?;
+
     // Write updated package.json atomically. Crash mid-write would
     // otherwise truncate the user manifest, worst-case aube failure
     // mode. Tempfile + persist keeps the swap atomic.
@@ -198,7 +260,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
             "peerDependencies",
         ]
     };
-    super::update_manifest_json_object(&manifest_path, |obj| {
+    super::update_manifest_json_object(&cwd.join("package.json"), |obj| {
         for section_key in dep_sections {
             let Some(section) = obj.get_mut(*section_key).and_then(|v| v.as_object_mut()) else {
                 continue;
@@ -229,51 +291,62 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // that importer's roots and garbage-collect packages that are no longer
     // reachable. Anything that path declines — a shared-workspace graph, a
     // surviving package that took a peer from the removed one, patch or
-    // catalog drift, a package from the wrong registry — falls through to
-    // the install pipeline below.
+    // catalog drift, a package from the wrong registry, a lockfile that was
+    // behind the projects already — falls through to the install pipeline
+    // below. So does a pnpm project, whose pnpm decides there whether it
+    // resolves (`install::resolve::Reuse`).
     let workspace_config = aube_manifest::WorkspaceConfig::load(&cwd)
         .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let lockfile_kind = aube_lockfile::detect_existing_lockfile_kind(&cwd)
         .unwrap_or(aube_lockfile::LockfileKind::Aube);
     let patch_status = existing
-        .as_ref()
-        .map(|graph| install::check_patch_drift(&cwd, graph, lockfile_kind))
+        .map(|graph| crate::patches::patch_drift(&cwd, graph, lockfile_kind, false))
         .transpose()?;
     let mut graph = existing
-        .as_ref()
-        .and_then(|graph| prune_removed_dependencies(graph, &manifest, packages))
+        .filter(|_| !aube_util::engine_context().read_branded_pnpm_config)
+        .and_then(|graph| prune_removed_dependencies(graph, manifest, packages))
         .filter(|graph| {
             matches!(patch_status, Some(aube_lockfile::DriftStatus::Fresh))
                 && matches!(
                     graph.check_drift_for_kind(
-                        &manifest,
+                        manifest,
                         &workspace_config.overrides,
                         &workspace_config.ignored_optional_dependencies,
-                        &workspace_catalogs,
+                        workspace_catalogs,
                         lockfile_kind,
                     ),
                     aube_lockfile::DriftStatus::Fresh
                 )
                 && matches!(
-                    graph.check_catalogs_drift(&workspace_catalogs),
+                    graph.check_catalogs_drift(workspace_catalogs),
                     aube_lockfile::DriftStatus::Fresh
                 )
                 && super::misplaced_packages(&cwd, graph).is_empty()
+                && install::lacks_what_projects_ask(
+                    &cwd,
+                    manifest,
+                    &workspace_config,
+                    graph,
+                    lockfile_kind,
+                )
+                .is_ok_and(|lacks| !lacks)
         });
     let used_lockfile_prune = graph.is_some();
     if let Some(graph) = graph.as_mut() {
         graph.drop_unasked_catalog_entries(lockfile_kind);
-        eprintln!("Pruned lockfile to {} packages", graph.packages.len());
-        install::finalize_lockfile_graph(&cwd, graph, &manifest, &Default::default()).await?;
-        super::write_and_log_lockfile(&cwd, graph, &manifest)?;
+        if aube_lockfile::kept_lockfile_dir(&cwd).is_none() {
+            eprintln!("Pruned lockfile to {} packages", graph.packages.len());
+        }
+        install::finalize_lockfile_graph(&cwd, graph, manifest, &Default::default()).await?;
+        super::write_and_log_lockfile(&cwd, graph, manifest)?;
     }
 
     // Without the fast path, re-resolve + relink through the install
     // pipeline, the same way `add` chains into `install::run` after mutating
     // the manifest. The pipeline is the only path that seeds the resolver
     // with the local workspace packages (`discover_workspace_plan` →
-    // `resolve_workspace` with `ws_package_versions`), so a sibling dep
+    // `resolve_workspace` with its `members`), so a sibling dep
     // declared `workspace:*` resolves to its local copy instead of being
     // looked up on the registry. Resolving standalone here passes a single
     // `.` importer and an empty workspace map, which makes any surviving
@@ -285,13 +358,21 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // the removed entry (and anything that depended on it) drops out —
     // matching `add`'s post-mutation contract. `with_mode()` already
     // skips the root lifecycle hooks (chained-call contract).
-    let mode = if used_lockfile_prune {
-        install::FrozenMode::Frozen
-    } else {
-        super::chained_frozen_mode(install::FrozenMode::Fix)
+    //
+    // After a prune it is frozen, unless npm's lockfile lacks optional
+    // packages. Then it adds those that the registry has, as npm does.
+    let is_complete = graph
+        .as_ref()
+        .is_some_and(|graph| aube_resolver::missing_optionals(graph).is_empty());
+    let mode = match used_lockfile_prune {
+        true if is_complete => install::FrozenMode::Frozen,
+        true => install::FrozenMode::Prefer,
+        false => super::chained_frozen_mode(install::FrozenMode::Fix),
     };
     let mut opts = install::InstallOptions::with_mode(mode);
     opts.set_ignore_scripts(args.ignore_scripts);
+    opts.lockfile_only = args.lockfile_only;
+    opts.peer_check = install::PeerCheck::None;
     opts.locked_versions_checked = locked_versions_checked;
     if let Some(graph) = graph.as_ref() {
         // A verified index means every referenced CAS shard exists. Keep the
@@ -303,6 +384,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         let store = super::open_store(&cwd)?;
         let whole = install::per_project_lockfile_root(&cwd).is_none();
         let fully_cached = whole
+            && is_complete
             && graph.packages.values().all(|pkg| {
                 pkg.local_source.as_ref().map_or_else(
                     || {
@@ -329,23 +411,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     if used_lockfile_prune {
         install::sync_package_manager_pin(&cwd, opts.network_mode).await;
     }
-    // pnpm runs `postuninstall` before it reports an unapproved build.
-    let mut ignored_builds = None;
-    install::defer_ignored_builds(
-        install::run_with_project_lock(opts, &lock).await,
-        &mut ignored_builds,
-    )?;
-    if uninstall_hooks {
-        run_uninstall_hooks(
-            scripts,
-            &cwd,
-            &[(cwd.clone(), manifest)],
-            &aube_scripts::POST_UNINSTALL_HOOKS,
-        )
-        .await?;
-    }
-
-    ignored_builds.map_or(Ok(()), Err)
+    install::run_with_project_lock(opts, lock).await
 }
 
 /// Check the versions that stay in the lockfile once each project
@@ -369,7 +435,7 @@ async fn check_remaining_versions(
         if !remaining.contains_key(home) {
             let manifest = aube_manifest::PackageJson::from_path(&home.join("package.json"));
             let manifest = manifest.unwrap_or_default();
-            let Ok(graph) = install::read_active_lockfile(home, &manifest) else {
+            let Ok(graph) = aube_lockfile::parse_lockfile(home, &manifest) else {
                 return Ok(false);
             };
             remaining.insert(home, graph);
@@ -537,7 +603,10 @@ async fn run_filtered(
             continue;
         }
         let importer = super::workspace_importer_path(&root, &pkg.dir)?;
-        hook_order.push((importer.clone(), pkg.manifest));
+        // With `--lockfile-only` nothing is uninstalled, so that no such script runs.
+        if !args.lockfile_only {
+            hook_order.push((importer.clone(), pkg.manifest));
+        }
         plan.push((importer, pkg.dir, present));
     }
     // pnpm runs every project's `preuninstall`/`uninstall` before it
@@ -562,7 +631,8 @@ async fn run_filtered(
         .collect();
     let locked_versions_checked = check_remaining_versions(&root, &removed, args.save_dev).await?;
     let result = async {
-        install::run_dev_preinstall(scripts, &root, false, false, Some("remove")).await?;
+        install::run_dev_preinstall(scripts, &root, false, args.lockfile_only, Some("remove"))
+            .await?;
         run_uninstall_hooks(
             scripts,
             &root,
@@ -763,12 +833,12 @@ fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) 
         // Map-shape fields: key is package name.
         for map_key in ["allowBuilds", "overrides", "peerDependencyRules"] {
             if let Some(inner) = obj.get_mut(map_key).and_then(|v| v.as_object_mut()) {
-                inner.remove(name);
+                inner.shift_remove(name);
                 // peerDependencyRules has nested allowedVersions,
                 // ignoreMissing. Only clean the outer pkg-keyed
                 // entries, deeper structures are author-controlled.
                 if inner.is_empty() {
-                    obj.remove(map_key);
+                    obj.shift_remove(map_key);
                 }
             }
         }
@@ -789,7 +859,7 @@ fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) 
                     None => true,
                 });
                 if arr.is_empty() {
-                    obj.remove(arr_key);
+                    obj.shift_remove(arr_key);
                 }
             }
         }
@@ -806,7 +876,7 @@ fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) 
             .get_mut(top_key)
             .and_then(|v| v.as_object_mut())
         {
-            top.remove(name);
+            top.shift_remove(name);
             if top.is_empty() {
                 manifest.extra.remove(top_key);
             }

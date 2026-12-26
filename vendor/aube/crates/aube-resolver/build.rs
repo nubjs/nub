@@ -1,399 +1,92 @@
-use std::collections::BTreeMap;
-use std::io::Cursor;
+//! Embeds the names of the most downloaded npm packages, which the
+//! similar-name check on `add` compares a new dependency with.
+//!
+//! `AUBE_POPULAR_NAMES_PATH` names a file made earlier, relative to this crate,
+//! and the build fails without it. Otherwise the build downloads the list once
+//! with `scripts/generate-popular-names.mjs` and keeps it in `data/`. That needs
+//! `node` and the network. A build that has neither works, without the check.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-#[allow(dead_code)]
-#[path = "src/primer_pack.rs"]
-mod primer_pack;
-#[allow(dead_code)]
-#[path = "src/primer_schema.rs"]
-mod primer_schema;
-
-use primer_pack::NameIndex;
-use primer_schema::Seed;
-
-const DEV_TOP: usize = 100;
-const RELEASE_TOP: usize = 2000;
-// 100 covers ≥97% of resolved versions across our 7 benchmark fixtures
-// (aube-bench plus the vlt-benchmarks set: astro, babylon, large, next,
-// svelte, vue). Bumping back to v=1000 only buys ~1.1pp of aggregate
-// hit-rate for +10.6 MB on the embedded primer (9.04 MB vs ~19.6 MB,
-// both measured locally with PRIMER_DATA_SCHEMA=2). Misses fall back
-// cleanly via `PickResult::NoMatch` in resolve.rs — one extra packument
-// fetch per long-tail version pick, typically old `react-is`, hoisted
-// `@typescript-eslint/*`, or stale `core-js@2.x` style versions.
-//
-// On top of the cap, `generate-primer.mjs` prunes versions older than 3
-// years unless they are the highest of their `major.minor` line or a dist-tag
-// target (`--prune-age-days`), and flags such a seed `sparse` so the resolver
-// refetches any pick a dropped version could outrank
-// (`semver_util::sparse_pick_needs_refetch`). Measured 2026-09-03 on the
-// top-2000 primer: 97,292 -> 58,806 versions, compressed 10.05 MB -> 6.35 MB,
-// and a cold resolve of the 84-dependency bench fixture (1,120 packuments)
-// served the same 862 from the primer with and without the prune — zero extra
-// fetches. The per-version SHA-512 is the primer's dominant byte cost and does
-// not compress, so version count, not compression level, is the size lever.
-const DEFAULT_VERSION_CAP: usize = 100;
+const COUNT: usize = 100_000;
 const COMPRESSION_LEVEL: i32 = 19;
-const POPULAR_NAMES_TOP: usize = 100_000;
-const POPULAR_NAMES_FORMAT: u32 = 1;
-// Part of the name of the on-disk `primer-topN-vM-sK.json`, so bump it when
-// `generate-primer.mjs` writes something the previous build script would read
-// wrong. The file is gitignored: an older `sK` one is left alone, and the next
-// build generates the new one.
-const PRIMER_DATA_SCHEMA: u32 = 10;
-/// zstd's own default. Twice the size saves nothing on the release primer once
-/// the dictionary is counted, half the size costs it 2%.
-const DICTIONARY_LEN: usize = 112_640;
 
 fn main() {
-    let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let source = std::env::var_os("AUBE_PRIMER_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let top = primer_top();
-            let version_cap = version_cap();
-            manifest_dir.join("data").join(format!(
-                "primer-top{top}-v{version_cap}-s{PRIMER_DATA_SCHEMA}.json"
-            ))
-        });
-    let popular_names_source = std::env::var_os("AUBE_POPULAR_NAMES_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            manifest_dir.join("data").join(format!(
-                "popular-top{POPULAR_NAMES_TOP}-v{POPULAR_NAMES_FORMAT}.json"
-            ))
-        });
-
-    println!("cargo:rerun-if-env-changed=AUBE_PRIMER_PATH");
     println!("cargo:rerun-if-env-changed=AUBE_POPULAR_NAMES_PATH");
-    println!("cargo:rerun-if-env-changed=AUBE_PRIMER_TOP");
-    println!("cargo:rerun-if-env-changed=AUBE_PRIMER_VERSION_CAP");
-    println!("cargo:rerun-if-env-changed=AUBE_REQUIRE_PRIMER");
-    println!("cargo:rerun-if-changed={}", source.display());
-
-    if !source.is_file() {
-        if std::env::var_os("AUBE_PRIMER_PATH").is_some() {
-            panic!(
-                "AUBE_PRIMER_PATH does not point to a file: {}",
-                source.display()
-            );
-        }
-        let script = manifest_dir
-            .parent()
-            .and_then(Path::parent)
-            .map(|w| w.join("scripts/generate-primer.mjs"));
-        let generated = matches!(&script, Some(s) if s.is_file())
-            && generate(&manifest_dir, &source, primer_top());
-        if !generated {
-            if primer_required() {
-                panic!(
-                    "metadata primer is required, but {} was missing and could not be generated",
-                    source.display()
-                );
-            }
-            // No primer data file and no working generator. Three cases:
-            //   1. published crate / downstream consumer (no script),
-            //   2. cross-rs Docker container building Linux release
-            //      binaries (script visible via mount, but no `node`),
-            //   3. Fedora COPR mock chroot building the SRPM (script in
-            //      tarball, but no `node`).
-            // Ship an empty primer; runtime falls back to network packument
-            // fetches.
-            let fallback_names = write_package_blob(&out_dir, &BTreeMap::new());
-            write_popular_names_blob(&out_dir, &popular_names_source, &fallback_names);
-            return;
-        }
-    }
-
-    let generated_at = std::fs::metadata(&source)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-        })
-        .as_secs();
-    println!("cargo:rustc-env=AUBE_PRIMER_GENERATED_AT={generated_at}");
-
-    let bytes = std::fs::read(&source)
-        .unwrap_or_else(|e| panic!("failed to read primer {}: {e}", source.display()));
-    let primer: BTreeMap<String, Seed> = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|e| panic!("failed to parse primer {}: {e}", source.display()));
-    let fallback_names = write_package_blob(&out_dir, &primer);
-    write_popular_names_blob(&out_dir, &popular_names_source, &fallback_names);
-}
-
-fn primer_top() -> usize {
-    if let Some(top) = std::env::var_os("AUBE_PRIMER_TOP") {
-        return top
-            .to_string_lossy()
-            .parse()
-            .expect("AUBE_PRIMER_TOP must be a positive integer");
-    }
-    match std::env::var("PROFILE").as_deref() {
-        Ok("release" | "release-native" | "release-pgo") => RELEASE_TOP,
-        _ => DEV_TOP,
-    }
-}
-
-fn version_cap() -> usize {
-    if let Some(cap) = std::env::var_os("AUBE_PRIMER_VERSION_CAP") {
-        return cap
-            .to_string_lossy()
-            .parse()
-            .expect("AUBE_PRIMER_VERSION_CAP must be a positive integer");
-    }
-    DEFAULT_VERSION_CAP
-}
-
-fn generate(manifest_dir: &Path, source: &Path, top: usize) -> bool {
-    let workspace = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("resolver crate lives under crates/aube-resolver");
-    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-    // Renamed once complete, for the reason `generate_popular_names` gives.
-    let tmp = source.with_extension("partial.json");
-
-    let status = match Command::new("node")
-        .arg(workspace.join("scripts/generate-primer.mjs"))
-        .arg("--top")
-        .arg(top.to_string())
-        .arg("--versions")
-        .arg(version_cap().to_string())
-        .arg("--out")
-        .arg(&tmp)
-        .status()
-    {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!(
-                "cargo:warning=node not found in PATH; shipping empty primer \
-                 (runtime falls back to network packument fetches)"
-            );
-            return false;
-        }
-        Err(e) => {
-            if primer_required() {
-                panic!("failed to run scripts/generate-primer.mjs: {e}");
-            }
-            println!(
-                "cargo:warning=failed to run scripts/generate-primer.mjs: {e}; \
-                 shipping empty primer (runtime falls back to network packument fetches)"
-            );
-            return false;
-        }
-    };
-    if !status.success() {
-        if primer_required() {
-            panic!("scripts/generate-primer.mjs failed");
-        }
-        println!(
-            "cargo:warning=scripts/generate-primer.mjs failed; shipping empty primer \
-             (runtime falls back to network packument fetches)"
-        );
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-
-    generate_popular_names(workspace, manifest_dir);
-
-    std::fs::rename(&tmp, source)
-        .unwrap_or_else(|e| panic!("failed to write primer {}: {e}", source.display()));
-    true
-}
-
-/// Emit the download-ranked popular-names corpus alongside a primer we just
-/// built from source. Best-effort by design: see the failure note below.
-///
-/// Release builds ship this file in the primer artifact, so they never reach
-/// `generate()` at all. Every SOURCE build does — homebrew-core, the Nix flake,
-/// Fedora, AUR — and without the file `write_popular_names_blob` falls back to
-/// primer-derived names and leaves `AUBE_POPULAR_NAMES_RANKED` unset. That does
-/// not merely degrade the similar-name gate in `aube add`, it turns it OFF:
-/// the fallback list is alphabetical, so "absent from the corpus" stops meaning
-/// "nobody installs this" and the gate declines to run rather than report an
-/// alphabetical position as a popularity rank. A source-built binary therefore
-/// accepts a typosquat that a release binary refuses.
-///
-/// Three deliberate properties, each of which is what keeps this from being a
-/// regression risk:
-///
-/// 1. It runs only AFTER the primer command succeeded. An offline or
-///    network-blocked build has already failed that fetch and returned, so it
-///    never pays for this call.
-/// 2. Its failure is swallowed. The outcome is exactly the prior behaviour — no
-///    corpus, gate declines to run — so this cannot turn a working build into a
-///    broken one, and cannot degrade the primer it was called after.
-/// 3. It fetches from the same host the primer path already requires
-///    (`raw.githubusercontent.com`), so it introduces no new network dependency.
-///
-/// `--popular-names-only` makes the script write the corpus and exit before any
-/// packument work, so the cost is a single request.
-fn generate_popular_names(workspace: &Path, manifest_dir: &Path) {
-    // Honour the override rather than writing a file main() will not read.
-    if std::env::var_os("AUBE_POPULAR_NAMES_PATH").is_some() {
-        return;
-    }
-    let data = manifest_dir.join("data");
-    let dest = data.join(format!(
-        "popular-top{POPULAR_NAMES_TOP}-v{POPULAR_NAMES_FORMAT}.json"
-    ));
-    if dest.is_file() {
-        return;
-    }
-    // Write a sibling and rename, so `dest` only ever exists complete. The
-    // generator writes ~2 MB with a single non-atomic `writeFile`, and the guard
-    // above trusts existence — without the rename, a build interrupted mid-write
-    // (Ctrl-C, OOM, a cancelled CI job) leaves truncated JSON that is never
-    // regenerated and that `write_popular_names_blob` PANICS on, so every later
-    // build fails until someone hand-deletes a gitignored file. The `.partial.`
-    // name still matches the `popular-top*.json` ignore rule, so an interrupted
-    // run cannot leave an untracked file behind either.
-    let tmp = data.join(format!(
-        "popular-top{POPULAR_NAMES_TOP}-v{POPULAR_NAMES_FORMAT}.partial.json"
-    ));
-    let ok = Command::new("node")
-        .arg(workspace.join("scripts/generate-primer.mjs"))
-        .arg("--popular-names-only")
-        .arg("--popular-names-out")
-        .arg(&tmp)
-        .status()
-        .is_ok_and(|s| s.success())
-        && std::fs::rename(&tmp, &dest).is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
-        println!(
-            "cargo:warning=could not generate the popular package-name corpus; the similar-name \
-             check on `add` stays disabled in this build (resolution and installs are unaffected)"
-        );
-    }
-}
-
-fn write_package_blob(out_dir: &Path, primer: &BTreeMap<String, Seed>) -> Vec<String> {
-    let mut packages = Vec::new();
-    for (name, seed) in primer {
-        let packed = primer_pack::pack(seed);
-        if primer_pack::unpack(name, &packed.body, &packed.fixed).as_ref() == Some(seed) {
-            packages.push((name, packed));
-        } else {
-            println!("cargo:warning=the metadata primer cannot store {name:?}; leaving it out");
-        }
-    }
-    // One odd package is the registry's data. More than that is a bug here.
-    assert!(
-        packages.len() * 100 >= primer.len() * 99,
-        "the metadata primer can store only {} of {} packages",
-        packages.len(),
-        primer.len()
+    let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let given = std::env::var_os("AUBE_POPULAR_NAMES_PATH");
+    let source = crate_dir.join(
+        given
+            .as_deref()
+            .unwrap_or(OsStr::new("data/popular-names.json")),
     );
-    if primer_required() && packages.is_empty() {
-        panic!("metadata primer is required, but the embedded primer is empty");
-    }
-
-    // Training fails on too few samples. No dictionary is an empty one.
-    let bodies: Vec<&[u8]> = packages.iter().map(|(_, p)| &p.body[..]).collect();
-    let dictionary = zstd::dict::from_samples(&bodies, DICTIONARY_LEN).unwrap_or_default();
-    let mut compressor =
-        zstd::bulk::Compressor::with_dictionary(COMPRESSION_LEVEL, &dictionary).unwrap();
-    // There is one dictionary, so a frame need not say which.
-    compressor.include_dictid(false).unwrap();
-    let mut blob = Vec::new();
-    let mut entries = Vec::new();
-    for (name, packed) in &packages {
-        let start = blob.len();
-        primer_pack::put_entry(&mut blob, packed, &mut compressor).unwrap();
-        entries.push((name.as_str(), blob.len() - start));
-    }
-    let index = NameIndex::new(entries.iter().copied());
-    let dictionary = zstd::bulk::compress(&dictionary, COMPRESSION_LEVEL).unwrap();
-    std::fs::write(out_dir.join("primer-packages.bin"), blob).unwrap();
-    std::fs::write(out_dir.join("primer-names.bin"), index.names).unwrap();
-    std::fs::write(out_dir.join("primer-dictionary.bin"), dictionary).unwrap();
-    std::fs::write(
-        out_dir.join("primer_index.rs"),
-        format!(
-            "static PRIMER_BLOCKS: &[(u32, u32)] = &{:?};\n",
-            index.blocks
-        ),
-    )
-    .unwrap();
-    packages.into_iter().map(|(name, _)| name.clone()).collect()
-}
-
-/// Emit the popularity corpus, and tell the crate whether what it got is a real
-/// DOWNLOAD-RANKED list or the degraded fallback.
-///
-/// The distinction is load-bearing, not cosmetic. The real file is ordered
-/// most-downloaded first, so a name's index IS its popularity rank. The fallback
-/// is `fallback_names`, which `write_package_blob` derives by iterating a
-/// `BTreeMap` — i.e. ALPHABETICALLY — and holds only `primer_top()` entries (100
-/// in dev, 2000 in release). Reporting an alphabetical position in a 100-name
-/// list as a "top-100,000 popularity rank" is a lie, and every consumer that
-/// reasons about relative popularity is wrong on it, so the similar-name gate
-/// gates itself on this flag instead.
-fn write_popular_names_blob(out_dir: &Path, source: &Path, fallback_names: &[String]) {
-    // Nothing fetches the corpus once the primer exists, so a build without it waits for one to
-    // appear in the directory: watching the missing file itself would rerun this script every time.
-    let watched = if source.is_file() {
-        println!("cargo:rustc-env=AUBE_POPULAR_NAMES_RANKED=1");
-        source
+    let found = source.is_file() || (given.is_none() && download(&crate_dir, &source));
+    // Watching a missing file would run this script on every build, so watch
+    // for one to appear in its directory.
+    let watched = if found {
+        &source
     } else {
-        source.parent().expect("the corpus is inside a directory")
+        source.parent().unwrap()
     };
     println!("cargo:rerun-if-changed={}", watched.display());
-    let names = if source.is_file() {
-        let input = std::fs::read(source).unwrap_or_else(|e| {
-            panic!(
-                "failed to read popular package names {}: {e}",
-                source.display()
-            )
-        });
-        serde_json::from_slice::<Vec<String>>(&input).unwrap_or_else(|e| {
-            panic!(
-                "failed to parse popular package names {}: {e}",
-                source.display()
-            )
-        })
-    } else {
-        if std::env::var_os("AUBE_POPULAR_NAMES_PATH").is_some() || primer_required() {
-            panic!(
-                "popular package names are required, but {} was missing",
-                source.display()
-            );
-        }
-        fallback_names.to_vec()
-    };
-    if primer_required() && names.len() != POPULAR_NAMES_TOP {
+
+    let embedded = if found {
+        compress(&source)
+    } else if given.is_some() {
         panic!(
-            "popular package names must contain exactly {POPULAR_NAMES_TOP} entries, found {}",
-            names.len()
+            "AUBE_POPULAR_NAMES_PATH names no file: {}",
+            source.display()
         );
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for name in &names {
-        if name.is_empty()
-            || name.bytes().any(|byte| byte.is_ascii_whitespace())
-            || !seen.insert(name)
-        {
-            panic!("popular package names contain an invalid or duplicate entry: {name:?}");
-        }
-    }
-    let joined = names.join("\n");
-    let compressed =
-        zstd::stream::encode_all(Cursor::new(joined.as_bytes()), COMPRESSION_LEVEL).unwrap();
-    std::fs::write(out_dir.join("popular-names.bin"), compressed).unwrap();
+    } else {
+        println!(
+            "cargo:warning=no list of popular package names, so the similar-name check on `add` \
+             is off in this build. It needs `node` and the network, or AUBE_POPULAR_NAMES_PATH."
+        );
+        Vec::new()
+    };
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("popular-names.bin"), embedded).unwrap();
 }
 
-fn primer_required() -> bool {
-    matches!(
-        std::env::var("AUBE_REQUIRE_PRIMER").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes" | "YES")
-    )
+/// Download the list to `dest`, which only ever exists complete: an interrupted
+/// download is a file of another name. Each build has a name of its own, as Nub's
+/// and the engine's can run at once in one checkout.
+fn download(crate_dir: &Path, dest: &Path) -> bool {
+    let script = crate_dir.join("../../scripts/generate-popular-names.mjs");
+    // A published crate has no script.
+    if !script.is_file() || std::fs::create_dir_all(dest.parent().unwrap()).is_err() {
+        return false;
+    }
+    let partial = dest.with_extension(format!("partial-{}.json", std::process::id()));
+    let done = Command::new("node")
+        .arg(&script)
+        .arg(&partial)
+        .status()
+        .is_ok_and(|status| status.success())
+        && std::fs::rename(&partial, dest).is_ok();
+    if !done {
+        let _ = std::fs::remove_file(&partial);
+    }
+    done
+}
+
+fn compress(source: &Path) -> Vec<u8> {
+    let json = std::fs::read(source)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", source.display()));
+    let names: Vec<String> = serde_json::from_slice(&json)
+        .unwrap_or_else(|e| panic!("{} is not a list of names: {e}", source.display()));
+    // A name's position is its rank, and they are stored one per line.
+    let mut seen = BTreeSet::new();
+    for name in &names {
+        assert!(
+            !name.is_empty() && !name.contains(char::is_whitespace) && seen.insert(name),
+            "{} has an invalid or repeated name: {name:?}",
+            source.display()
+        );
+    }
+    assert_eq!(names.len(), COUNT, "names in {}", source.display());
+    zstd::bulk::compress(names.join("\n").as_bytes(), COMPRESSION_LEVEL).unwrap()
 }

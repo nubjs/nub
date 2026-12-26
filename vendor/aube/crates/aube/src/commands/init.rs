@@ -4,7 +4,8 @@
 //! `package.json` (or a bare one with `--bare`) and exits. Fails if a
 //! `package.json` already exists — like pnpm, we never clobber.
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::io::Write as _;
 
 #[derive(Debug, usage_rs::Args)]

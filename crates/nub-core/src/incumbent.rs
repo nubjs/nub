@@ -26,6 +26,9 @@ pub struct IncumbentProbe {
     pub enclosing_workspace: fn(&Path) -> Option<PathBuf>,
     /// Whether a member's own `.npmrc` layers over the workspace root's.
     pub member_npmrc: fn(&Path) -> MemberNpmrc,
+    /// The folder of the user's `.npmrc`, by the rule of the package manager of the
+    /// project a command at `dir` acts on.
+    pub npmrc_home: fn(&Path) -> Option<PathBuf>,
     /// The user-level `.npmrc` the engine reads (`NPM_CONFIG_USERCONFIG` or
     /// `~/.npmrc`), so the package-manager download reads the same file.
     pub user_npmrc: fn() -> Option<PathBuf>,
@@ -34,10 +37,10 @@ pub struct IncumbentProbe {
     /// case, and the incumbent's own variables): the default `registry` and the
     /// auth that goes with it.
     pub env_config: fn() -> Vec<(String, String)>,
-    /// The integrity `<dir>/pnpm-lock.yaml` records for the pinned pnpm at a
-    /// version (its `packageManagerDependencies`), as an SRI string.
+    /// The integrity the `pnpm-lock.yaml` of the project at `dir` records for the
+    /// pinned pnpm at a version (its `packageManagerDependencies`), as an SRI string.
     pub pnpm_lockfile_integrity: fn(&Path, &str) -> Option<String>,
-    /// The pnpm version `<dir>/pnpm-lock.yaml` records in its
+    /// The pnpm version the `pnpm-lock.yaml` of the project at `dir` records in its
     /// `packageManagerDependencies`.
     pub pnpm_lockfile_version: fn(&Path) -> Option<String>,
 }
@@ -78,11 +81,19 @@ pub(crate) fn member_npmrc(dir: &Path) -> MemberNpmrc {
         .map_or(MemberNpmrc::Layered, |p| (p.member_npmrc)(dir))
 }
 
+/// See [`IncumbentProbe::npmrc_home`]. Unregistered, npm's rule.
+pub(crate) fn npmrc_home(dir: &Path) -> Option<PathBuf> {
+    match PROBE.get() {
+        Some(p) => (p.npmrc_home)(dir),
+        None => crate::home::npm_home(),
+    }
+}
+
 /// See [`IncumbentProbe::user_npmrc`]. Unregistered, `~/.npmrc`.
 pub(crate) fn user_npmrc() -> Option<PathBuf> {
     match PROBE.get() {
         Some(p) => (p.user_npmrc)(),
-        None => dirs_next::home_dir().map(|h| h.join(".npmrc")),
+        None => crate::home::npm_home().map(|home| home.join(".npmrc")),
     }
 }
 

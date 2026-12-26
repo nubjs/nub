@@ -51,7 +51,7 @@
 //! directory without recomputing the tree.
 
 use crate::pool::with_link_pool;
-use crate::{Error, HoistingLimits, LinkStats, Linker, apply_multi_file_patch};
+use crate::{Error, HoistingLimits, LinkStats, Linker};
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_store::PackageIndex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -785,9 +785,9 @@ pub(crate) fn plan_workspace(
             };
             // A `link:` workspace sibling stays in the requiring member's
             // own `node_modules` (its target owns its deps; Node resolves
-            // through the live symlink), matching pnpm's hoistWorkspacePackages
-            // layout — do NOT hoist it to the shared root. A registry dep gets
-            // `floor = root` so it hoists workspace-wide.
+            // through the live symlink), matching pnpm's layout — do NOT hoist
+            // it to the shared root. A registry dep gets `floor = root` so it
+            // hoists workspace-wide.
             let floor =
                 if !*reachable || matches!(pkg.local_source.as_ref(), Some(LocalSource::Link(_))) {
                     *importer_idx
@@ -982,7 +982,6 @@ fn materialize_hoisted_node(
     pkg: &LockedPackage,
     package_indices: &BTreeMap<String, PackageIndex>,
     root_dir: &Path,
-    nm: &Path,
 ) -> Result<NodeOutcome, Error> {
     let mut stats = LinkStats::default();
 
@@ -1002,10 +1001,7 @@ fn materialize_hoisted_node(
             crate::mkdirp(parent)?;
         }
         crate::try_remove_entry(&pkg_dir);
-        let link_parent = pkg_dir.parent().unwrap_or(nm);
-        let rel_target = pathdiff::diff_paths(&abs_target, link_parent).unwrap_or(abs_target);
-        crate::sys::create_dir_link(&rel_target, &pkg_dir)
-            .map_err(|e| Error::Io(pkg_dir.clone(), e))?;
+        crate::sys::link_folder(&pkg.name, &abs_target, &pkg_dir)?;
         return Ok(NodeOutcome {
             stats,
             placement: Some((dep_path.to_string(), pkg_dir)),
@@ -1106,9 +1102,10 @@ fn materialize_hoisted_node(
         // directory in one pass, then link each file.
         let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
         parents.insert(pkg_dir.clone());
+        let files_dir = aube_util::path::dir_for_files(&pkg_dir, index.keys());
         for rel_path in index.keys() {
             crate::validate_index_key(rel_path)?;
-            let target = pkg_dir.join(rel_path);
+            let target = files_dir.join(rel_path);
             if let Some(parent) = target.parent() {
                 parents.insert(parent.to_path_buf());
             }
@@ -1128,7 +1125,7 @@ fn materialize_hoisted_node(
         for (rel_path, stored) in index {
             // Key already validated in the parent-collection loop above;
             // the index is immutable between the two.
-            let target = pkg_dir.join(rel_path);
+            let target = files_dir.join(rel_path);
             if let Err(e) = linker.link_file_fresh(stored, rel_path, &target, pkg_dir_fd.as_ref()) {
                 if let Error::MissingStoreFile { .. } = &e {
                     crate::invalidate_stale_index_for_package(
@@ -1148,8 +1145,9 @@ fn materialize_hoisted_node(
         }
     }
 
-    if let Some((patch_key, patch_text)) = pkg.lookup_patch(&linker.patches) {
-        apply_multi_file_patch(&pkg_dir, patch_text).map_err(|msg| Error::Patch(patch_key, msg))?;
+    if let Some((package, patch)) = pkg.lookup_patch(&linker.patches) {
+        let applied = patch.apply(&pkg_dir, &package);
+        applied.map_err(|e| Error::Patch(package, e))?;
     }
 
     // Same seam as the isolated linker: after the last step that can
@@ -1247,9 +1245,6 @@ pub(crate) fn materialize_plan(
         }
     }
 
-    // Fallback `nm` for the (unreachable) `link:` node whose `pkg_dir` has
-    // no parent; every real placement lives under an importer's tree.
-    let root_nm = plan.nodes[plan.root_idx].nm_dir.clone();
     // An importer's own directory is never refilled.
     let mut reused: Vec<bool> = plan.nodes.iter().map(|n| n.pkg_dir.is_none()).collect();
     let parallelism = linker.link_parallelism();
@@ -1260,13 +1255,20 @@ pub(crate) fn materialize_plan(
             let (Some(target), Some(pkg_dir)) = (&node.link, &node.pkg_dir) else {
                 continue;
             };
-            let link_parent = pkg_dir.parent().unwrap_or(&root_nm);
-            crate::mkdirp(link_parent)?;
+            let parent = node.parent.unwrap_or(plan.root_idx);
+            let name = pkg_dir.strip_prefix(&plan.nodes[parent].nm_dir);
+            let name = name.unwrap_or(pkg_dir).to_string_lossy();
+            crate::mkdirp(pkg_dir.parent().unwrap_or(pkg_dir))?;
             crate::try_remove_entry(pkg_dir);
-            let rel_target =
-                pathdiff::diff_paths(target, link_parent).unwrap_or_else(|| target.clone());
-            crate::sys::create_dir_link(&rel_target, pkg_dir)
-                .map_err(|e| Error::Io(pkg_dir.clone(), e))?;
+            match crate::sys::link_folder(&name, target, pkg_dir) {
+                // npm links each project of a workspace, whether anything uses it or not.
+                Err(Error::NoFolderLinks { .. })
+                    if !crate::sys::needed_links(graph).any(|(needed, _)| needed == name) =>
+                {
+                    continue;
+                }
+                made => made?,
+            }
             for dep_path in node.dep_path.iter().chain(&node.more_dep_paths) {
                 placements.record(dep_path, pkg_dir.clone());
             }
@@ -1308,7 +1310,6 @@ pub(crate) fn materialize_plan(
                         pkg,
                         package_indices,
                         root_dir,
-                        &root_nm,
                     )
                 })
                 .collect()
@@ -1562,8 +1563,8 @@ mod tests {
     fn workspace_link_sibling_stays_member_local() {
         // A `link:` workspace sibling must NOT hoist to the shared root: it
         // is symlinked into the requiring member's own `node_modules` (its
-        // target owns its deps), matching pnpm's hoistWorkspacePackages
-        // layout. A registry dep of the same member still hoists to root.
+        // target owns its deps), matching pnpm's layout. A registry dep of
+        // the same member still hoists to root.
         // Regression guard: an earlier revision hoisted `link:` siblings to
         // the workspace root, emptying the member's `node_modules` and
         // diverging from pnpm (issue #484 super-calendar: @super-calendar/*

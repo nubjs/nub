@@ -16,6 +16,16 @@ fn manifest_dir() -> PathBuf {
 fn main() {
     napi_build::setup();
 
+    // On Windows the Visual C++ runtime is linked in (`.cargo/config.toml` at the repo root), and
+    // the static C library would come with it. The addon runs inside node.exe, beside other
+    // addons, so it uses the one that is part of Windows instead: memory keeps coming from, and
+    // going back to, the same heap. Microsoft calls this setup the hybrid CRT:
+    // https://github.com/microsoft/WindowsAppSDK/blob/main/docs/Coding-Guidelines/HybridCRT.md
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-cdylib-link-arg=/NODEFAULTLIB:libucrt.lib");
+        println!("cargo:rustc-cdylib-link-arg=/DEFAULTLIB:ucrt.lib");
+    }
+
     // Stamp a compile-time build-id into the cache key (consumed in cache.rs as
     // `env!("NUB_NATIVE_BUILD_ID")`). This replaces the old runtime
     // `current_exe()` read+hash, which — because nub-native is a cdylib loaded

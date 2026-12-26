@@ -4,11 +4,11 @@
 - **Usage:** `aube cache prune [--age-days <AGE_DAYS>] [--dry-run]`
 - **Effect:** modifies state
 
-Remove stale extracted primer files from the metadata cache.
+Delete files that older versions left in the metadata cache.
 
 ## Flags
-- **`--age-days <AGE_DAYS>`** — Minimum age in days before an old primer file is removed.
+- **`--age-days <AGE_DAYS>`** — Delete files older than this many days.
 
   **Default:** `30`
-- **`--dry-run`** — Do not actually delete anything.
+- **`--dry-run`** — Print what would be deleted without deleting it.
 - **`-h --help`** — Print help

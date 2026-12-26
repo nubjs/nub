@@ -2,12 +2,12 @@
 //!
 //! Implements pnpm's `merge-git-branch-lockfiles` workflow for aube.
 //! When `gitBranchLockfile: true` is set, each branch writes its
-//! lockfile to `aube-lock.<branch>.yaml`. When the user lands on a
-//! collapse branch (e.g. `main` or `release/*`, configured via
-//! `mergeGitBranchLockfilesBranchPattern`), or when they pass
-//! `--merge-git-branch-lockfiles`, aube globs the branch-specific
-//! files, unions their package graphs into `aube-lock.yaml`, and
-//! deletes the branch files.
+//! lockfile to `aube-lock.<branch>.yaml`, or `pnpm-lock.<branch>.yaml` in a
+//! pnpm project. When the user lands on a collapse branch (e.g. `main` or
+//! `release/*`, configured via `mergeGitBranchLockfilesBranchPattern`), or
+//! when they pass `--merge-git-branch-lockfiles`, aube finds the
+//! branch-specific files of the project's lockfile, unions their package
+//! graphs into it, and deletes the branch files.
 //!
 //! Conflict rule: when two branch files record the same `dep_path`
 //! with different `version`/`integrity`, the entry whose `version`
@@ -17,8 +17,8 @@
 
 use crate::io::parse_one;
 use crate::{
-    DirectDep, Error, LockfileGraph, LockfileKind, ParseOptions, lockfile_to_read, pnpm,
-    read_lockfile,
+    DirectDep, Error, LockfileGraph, LockfileKind, ParseOptions, detect_existing_lockfile_kind,
+    lockfile_to_read, on_disk, pnpm, read_lockfile,
 };
 use aube_util::named_registry::plain_version;
 use std::collections::BTreeMap;
@@ -37,10 +37,10 @@ pub struct MergeReport {
     pub conflicts: Vec<String>,
 }
 
-/// Glob all `aube-lock.*.yaml` files in `project_dir` (excluding plain
-/// `aube-lock.yaml`), parse each, merge them into the base
-/// `aube-lock.yaml` (or an empty graph if no base exists), write the
-/// merged result, and delete each successfully-merged branch file.
+/// Merge every branch lockfile in `project_dir` into its base, `pnpm-lock.yaml`
+/// for `pnpm-lock.<branch>.yaml` in a pnpm project and the tool's own lockfile
+/// otherwise (or an empty graph if no base exists), write the merged result,
+/// and delete each successfully-merged branch file.
 ///
 /// Returns a [`MergeReport`] describing what happened. If no branch
 /// files are found, the report is empty and no files are written.
@@ -50,13 +50,14 @@ pub fn merge_branch_lockfiles(
 ) -> Result<MergeReport, crate::Error> {
     let mut report = MergeReport::default();
 
-    let branch_paths = discover_branch_lockfiles(project_dir);
+    let (stem, ext) = merge_target(project_dir);
+    let branch_paths = discover_branch_lockfiles(project_dir, (stem, ext));
     if branch_paths.is_empty() {
         return Ok(report);
     }
 
-    let base_path = project_dir.join(aube_util::embedder().lockfile_basename);
-    let mut merged = if base_path.exists() {
+    let base_path = project_dir.join(format!("{stem}.{ext}"));
+    let mut merged = if on_disk(&base_path).exists() {
         or_empty(pnpm::parse(&base_path))?
     } else {
         LockfileGraph::default()
@@ -76,22 +77,13 @@ pub fn merge_branch_lockfiles(
         report.merged_files.push(path);
     }
 
-    // Write out the combined graph as `aube-lock.yaml` (plain filename,
-    // not branch-scoped).
-    //
-    // KNOWN LIMITATION: this is a pure parse→write merge with no
-    // resolve-finalize pass, so `force_tarball_url` (set only during
-    // finalize for a named-registry package on a non-default host) is never
-    // set here. A CUSTOM (non-`gh:`) named registry serving STANDARD-suffix
-    // (`/-/name-ver.tgz`) tarball paths on a non-default host could therefore
-    // lose its persisted tarball URL across a `gitBranchLockfile` merge,
-    // making a later frozen install re-derive the URL against the default
-    // registry. The built-in `gh:` alias is unaffected — GitHub Packages uses
-    // non-derivable `/download/…` URLs that are always preserved.
+    // Write out the combined graph under the base's plain name, not branch-scoped. A
+    // merge resolves nothing: an archive's address and a key that names its registry come
+    // back as the branch file recorded them.
     pnpm::write(&base_path, &merged, manifest)?;
 
     for path in &report.merged_files {
-        if let Err(err) = std::fs::remove_file(path) {
+        if let Err(err) = std::fs::remove_file(on_disk(path)) {
             // Non-fatal: the merged graph is already written. Surface
             // a warning so the user can clean up manually if needed.
             tracing::warn!(
@@ -158,11 +150,9 @@ fn conflict_sides(content: &str) -> Option<[String; 2]> {
     conflicted.then_some(sides)
 }
 
-/// Return whether the current git branch (if any) matches the
-/// user-provided pattern list. A match occurs when *any* positive
-/// pattern matches AND *no* negative (`!`-prefixed) pattern matches.
-/// Returns `false` if we can't determine a branch (no git, detached
-/// HEAD, etc.) or the pattern list is empty.
+/// Whether the current git branch matches `patterns`, as pnpm's name matcher
+/// reads them (`?` is one character from pnpm 11). `false` without a branch:
+/// no git, a detached HEAD, or no patterns.
 pub fn current_branch_matches(project_dir: &Path, patterns: &[String]) -> bool {
     if patterns.is_empty() {
         return false;
@@ -170,57 +160,43 @@ pub fn current_branch_matches(project_dir: &Path, patterns: &[String]) -> bool {
     let Some(branch) = crate::current_git_branch(project_dir) else {
         return false;
     };
-    branch_matches_patterns(&branch, patterns)
+    aube_util::name_match::NameMatcher::for_project(patterns).matches(&branch)
 }
 
-/// Pattern-matching logic split out so we can unit-test it without a
-/// real git repo.
-fn branch_matches_patterns(branch: &str, patterns: &[String]) -> bool {
-    let mut any_positive = false;
-    let mut any_positive_match = false;
-    for raw in patterns {
-        if let Some(neg) = raw.strip_prefix('!') {
-            if let Ok(pat) = glob::Pattern::new(neg)
-                && pat.matches(branch)
-            {
-                // Explicit negation wins.
-                return false;
-            }
-        } else {
-            any_positive = true;
-            if let Ok(pat) = glob::Pattern::new(raw)
-                && pat.matches(branch)
-            {
-                any_positive_match = true;
-            }
-        }
-    }
-    // "Only negations" (no positives) is treated as no match, matching
-    // pnpm's behavior — the setting is opt-in, so at least one
-    // positive pattern is required to enable merging.
-    any_positive && any_positive_match
+/// Whether `project_dir` has branch lockfiles of the lockfile an install reads.
+pub fn has_branch_lockfiles(project_dir: &Path) -> bool {
+    !discover_branch_lockfiles(project_dir, merge_target(project_dir)).is_empty()
 }
 
-fn discover_branch_lockfiles(project_dir: &Path) -> Vec<PathBuf> {
-    // `glob` needs a string pattern. Project dirs with non-UTF-8
-    // segments can't be matched; fall back to empty (aube doesn't
-    // support non-UTF-8 project roots elsewhere either).
-    let Some(dir_str) = project_dir.to_str() else {
-        return Vec::new();
+/// The lockfile that branch lockfiles merge into, as `(stem, extension)`: pnpm's
+/// in a project that has one, as the install reads it, else the tool's own.
+fn merge_target(project_dir: &Path) -> (&'static str, &'static str) {
+    let pnpm = match detect_existing_lockfile_kind(project_dir) {
+        Some(kind) => kind == LockfileKind::Pnpm,
+        None => aube_util::engine_context().read_branded_pnpm_config,
     };
     let basename = aube_util::embedder().lockfile_basename;
-    let (stem, ext) = basename.rsplit_once('.').unwrap_or((basename, "yaml"));
-    let pattern = format!("{dir_str}/{stem}.*.{ext}");
-    let mut out: Vec<PathBuf> = glob::glob(&pattern)
-        .ok()
-        .into_iter()
-        .flatten()
+    match pnpm {
+        true => ("pnpm-lock", "yaml"),
+        false => basename.rsplit_once('.').unwrap_or((basename, "yaml")),
+    }
+}
+
+/// The branch lockfiles `<stem>.<branch>.<extension>` of `project_dir`, sorted.
+fn discover_branch_lockfiles(project_dir: &Path, (stem, ext): (&str, &str)) -> Vec<PathBuf> {
+    let base = project_dir.join(format!("{stem}.{ext}"));
+    let Some(Ok(entries)) = on_disk(&base).parent().map(std::fs::read_dir) else {
+        return Vec::new();
+    };
+    let is_branch_file = |name: &str| {
+        let branch = name.strip_prefix(stem).and_then(|it| it.strip_prefix('.'));
+        let branch = branch.and_then(|it| it.strip_suffix(ext)?.strip_suffix('.'));
+        branch.is_some_and(|branch| !branch.is_empty())
+    };
+    let mut out: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
-        .filter(|p| {
-            // `<stem>.*.<ext>` also matches the plain canonical lockfile
-            // itself on some implementations; filter it out explicitly.
-            p.file_name().and_then(|n| n.to_str()) != Some(basename)
-        })
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_branch_file))
+        .map(|entry| project_dir.join(entry.file_name()))
         .collect();
     out.sort();
     out
@@ -544,38 +520,40 @@ mod tests {
     use super::*;
     use crate::LockedPackage;
 
+    /// Branch lockfiles merge into the lockfile an install reads, `pnpm-lock.yaml` in a
+    /// project that has it, and those of the other kind stay.
     #[test]
-    fn branch_matches_patterns_basic() {
-        let patterns = vec!["main".to_string(), "release/*".to_string()];
-        assert!(branch_matches_patterns("main", &patterns));
-        assert!(branch_matches_patterns("release/v1", &patterns));
-        assert!(!branch_matches_patterns("feature/x", &patterns));
-    }
-
-    #[test]
-    fn branch_matches_patterns_negation_wins() {
-        let patterns = vec![
-            "main".to_string(),
-            "release/*".to_string(),
-            "!release/legacy-*".to_string(),
-        ];
-        assert!(branch_matches_patterns("release/v1", &patterns));
-        assert!(!branch_matches_patterns("release/legacy-v0", &patterns));
-        assert!(branch_matches_patterns("main", &patterns));
-    }
-
-    #[test]
-    fn branch_matches_patterns_only_negations_is_false() {
-        // A list with only `!x` patterns means "never merge" — matches
-        // pnpm, which requires at least one positive pattern.
-        let patterns = vec!["!feature/*".to_string()];
-        assert!(!branch_matches_patterns("main", &patterns));
-        assert!(!branch_matches_patterns("feature/x", &patterns));
-    }
-
-    #[test]
-    fn branch_matches_patterns_empty_is_false() {
-        assert!(!branch_matches_patterns("main", &[]));
+    fn branch_lockfiles_merge_into_the_projects_own() {
+        let empty = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n";
+        let branch = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+                      ms:\n        specifier: 2.1.3\n        version: 2.1.3\n\npackages:\n\n  \
+                      ms@2.1.3:\n    resolution: {integrity: sha512-AAAA}\n\nsnapshots:\n\n  \
+                      ms@2.1.3: {}\n";
+        let manifest: aube_manifest::PackageJson =
+            serde_json::from_str(r#"{"dependencies":{"ms":"2.1.3"}}"#).unwrap();
+        for (base, merged, left) in [
+            (
+                "pnpm-lock.yaml",
+                "pnpm-lock.feature.yaml",
+                "aube-lock.feature.yaml",
+            ),
+            (
+                "aube-lock.yaml",
+                "aube-lock.feature.yaml",
+                "pnpm-lock.feature.yaml",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(base), empty).unwrap();
+            for file in [merged, left] {
+                std::fs::write(dir.path().join(file), branch).unwrap();
+            }
+            let report = merge_branch_lockfiles(dir.path(), &manifest).unwrap();
+            assert_eq!(report.merged_files, [dir.path().join(merged)], "{base}");
+            assert!(dir.path().join(left).exists(), "{base}");
+            let written = std::fs::read_to_string(dir.path().join(base)).unwrap();
+            assert!(written.contains("ms@2.1.3"), "{base}: {written}");
+        }
     }
 
     #[test]

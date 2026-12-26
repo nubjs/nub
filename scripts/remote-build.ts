@@ -742,10 +742,8 @@ process.stdout.write(sha(text) + "\n");
 // which is what a build script watching that directory looks at.
 //
 // It also puts back what the bake generated inside src/, which git ignores and no sync carries:
-// aube-resolver's package data, which its build script otherwise fetches from the npm registry on
-// every job, and the placeholder addon. The script stamps the data's file time into the crate as
-// the data's age, so the data is dated SOURCE_TIME only when nothing that could run the script
-// again has changed, and keeps its own time otherwise. A changed generator generates afresh.
+// aube-resolver's list of popular package names, which its build script otherwise downloads on
+// every job, and the placeholder addon. A tree that changes how the list is made makes its own.
 export const TIMES_MJS = String.raw`import { copyFileSync, existsSync, lstatSync, lutimesSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { dirname, join } from "node:path";
 const SOURCE_TIME = new Date("${SOURCE_TIME}");
@@ -766,18 +764,16 @@ for (const path of changed) {
   times.set(dir, now);
 }
 const RESOLVER = "vendor/aube/crates/aube-resolver/";
-const generators = [RESOLVER + "build.rs", RESOLVER + "src/primer_schema.rs", "vendor/aube/scripts/generate-primer.mjs"];
-const scriptRunsAgain = [...changed].some((p) => p.startsWith(RESOLVER) || /(^|\/)(Cargo\.(toml|lock)|config\.toml)$/.test(p));
+const generators = [RESOLVER + "build.rs", "vendor/aube/scripts/generate-popular-names.mjs"];
 const generated = baked && existsSync("baked/generated") ? readdirSync("baked/generated", { recursive: true, withFileTypes: true }) : [];
 for (const entry of generated) {
   if (!entry.isFile()) continue;
   const from = join(entry.parentPath, entry.name);
   const path = from.slice("baked/generated/".length);
-  const data = path.startsWith(RESOLVER);
-  if (existsSync(join("src", path)) || (data && generators.some((p) => changed.has(p)))) continue;
+  if (existsSync(join("src", path)) || (path.startsWith(RESOLVER) && generators.some((p) => changed.has(p)))) continue;
   mkdirSync(join("src", dirname(path)), { recursive: true });
   copyFileSync(from, join("src", path));
-  times.set(path, data && scriptRunsAgain ? lstatSync(from).mtime : SOURCE_TIME);
+  times.set(path, SOURCE_TIME);
   for (let dir = dirname(path); dir !== "."; dir = dirname(dir)) if (!times.has(dir)) times.set(dir, SOURCE_TIME);
 }
 for (const [path, time] of times) {
@@ -980,9 +976,10 @@ async function syncSource(name: string, source: string, ip: string, key: string,
 //     The placeholder only has to exist and hash — it is never loaded for a build/clippy/test.
 //     The same build.rs also requires the vendored runtime node_modules, which these gates
 //     opt out of below rather than vendor npm packages onto the builder.
-//   - Without `node` on PATH, aube-resolver/build.rs emits "shipping empty primer" and
-//     produces a SILENTLY DEGRADED binary. The golden image installs Node for this reason;
-//     this check fails loudly if a caller points at a hand-rolled box that lacks it.
+//   - Without `node` on PATH, aube-resolver/build.rs has nothing to download the popular package
+//     names with, and the binary silently does without the similar-name check on `add`. The golden
+//     image installs Node for this reason; this check fails loudly if a caller points at a
+//     hand-rolled box that lacks it.
 const PREPARE = `set -euo pipefail
 # sshd runs \`bash -s\` NON-interactively, so it reads neither /etc/profile nor (thanks to
 # Ubuntu's early \`case $- in *i*) ;; *) return\`) ~/.bashrc. rustup's PATH line therefore
@@ -993,15 +990,6 @@ const PREPARE = `set -euo pipefail
 # \`rm -rf ~/src\`, so a target dir INSIDE ~/src would be destroyed with it and every
 # builder would pay a full cold compile despite the image claiming otherwise.
 export CARGO_TARGET_DIR="$HOME/.cargo-shared-target"
-# DELIBERATELY NOT SET: AUBE_REQUIRE_PRIMER. aube-resolver/build.rs silently ships an EMPTY
-# primer when scripts/generate-primer.mjs is missing or fails, and release.yml sets that var
-# so a SHIPPED binary fails loud instead. That is a RELEASE concern: a lint/test gate ships
-# nothing, and ci.yml never sets it. Setting it here made every remote gate die in build.rs
-# with "popular package names are required, but …popular-top100000-v1.json was missing" —
-# unsatisfiably, because that JSON is gitignored (vendor/aube/.gitignore) so the
-# \`git ls-files\`-driven sync can never carry it, and regenerating it needs the networked
-# npm-registry crawl that only release.yml's dedicated \`primer\` job performs. This is why
-# the tool had never completed a clippy or test run.
 cd ~/src
 # As on CI's runners. Ubuntu's 002 makes every directory group-writable, and nub's launcher
 # keeps no cache in one, so tests that look for its files there fail.
@@ -1014,7 +1002,7 @@ export __NUB_DISPOSABLE_HOST=1
 # A lint/test gate ships nothing, so it opts out of the vendored-runtime requirement exactly as
 # ci.yml's clippy job does. Same reasoning as the placeholder addon staged below.
 export NUB_ALLOW_INCOMPLETE_RUNTIME=1
-command -v node >/dev/null || { echo "remote-build: node missing on builder (would silently degrade the primer)" >&2; exit 3; }
+command -v node >/dev/null || { echo "remote-build: node missing on builder (the similar-name check would silently be off)" >&2; exit 3; }
 mkdir -p runtime/addons
 [ -s runtime/addons/nub-native.node ] || printf 'placeholder' > runtime/addons/nub-native.node
 [ -d node_modules ] || npm install --no-audit --no-fund --loglevel=error
@@ -1631,9 +1619,8 @@ cd "$HOME/src"
 ${WARMED.join("\nrm -rf $INCREMENTAL\n")}
 EOF
 settle() {
-  # -u, so that the copy keeps the time the data was generated: later passes find it dated SOURCE_TIME.
   mkdir -p "$HOME/baked/generated"
-  cp --parents -rpu runtime/addons/nub-native.node ${data} "$HOME/baked/generated/"
+  cp --parents runtime/addons/nub-native.node ${data}/*.json "$HOME/baked/generated/"
   find "$HOME/src" "$HOME/.cargo/registry/src" -exec touch -h -d ${SOURCE_TIME} {} +
   find "$CARGO_TARGET_DIR" "${ENGINE_TARGET}" -exec touch -h -d ${BAKED_TIME} {} +
 }

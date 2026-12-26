@@ -88,6 +88,19 @@ impl AgeLimit {
     }
 }
 
+/// Which locked registry packages a resolve reads from the registry again. Each keeps its
+/// version, and its dependencies keep theirs where what it declares admits them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LockedReads {
+    #[default]
+    None,
+    /// Those without an integrity, so that the lockfile gets one.
+    WithoutIntegrity,
+    /// All of them, for a `readPackage` hook or a package extension that the lockfile was
+    /// written without: both apply to the manifests.
+    All,
+}
+
 /// Supply-chain mitigation: forbid versions younger than `limit`
 /// unless the package (or specific version) is exempted by `exclude`.
 /// Mirrors pnpm's `minimumReleaseAge` / `minimumReleaseAgeExclude` /
@@ -106,6 +119,51 @@ pub struct MinimumReleaseAge {
     /// resolver falls back to the lowest satisfying version, ignoring
     /// the cutoff for that pick only.
     pub strict: bool,
+    /// See [`Self::undated`].
+    pub undated: UndatedVersions,
+}
+
+/// What a limit does with a version whose publish time the registry doesn't give.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UndatedVersions {
+    /// No limit admits it: a version of unknown age could be a minute old. pnpm 10 has
+    /// the same rule.
+    #[default]
+    Refused,
+    /// It passes, as in npm and Bun.
+    Passed,
+    /// The rule of pnpm 11: some registries date only what they published themselves, and
+    /// one that leaves out a single version of a package counts as one without times. All
+    /// versions of the package pass then, or none does.
+    ByPackage { pass: bool },
+}
+
+impl UndatedVersions {
+    pub(crate) fn pass(self) -> bool {
+        match self {
+            Self::Refused => false,
+            Self::Passed => true,
+            Self::ByPackage { pass } => pass,
+        }
+    }
+
+    /// Whether a setting refuses what the project's package manager takes.
+    pub(crate) fn is_off(self) -> bool {
+        self == Self::ByPackage { pass: false }
+    }
+
+    /// Whether the registry keeps publish times, by what a packument with these
+    /// `versions` says.
+    pub(crate) fn dates<'a>(
+        self,
+        time: &BTreeMap<String, String>,
+        versions: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        match self {
+            Self::ByPackage { .. } => aube_registry::dates_all_versions(time, versions),
+            Self::Refused | Self::Passed => aube_registry::dates_versions(time),
+        }
+    }
 }
 
 impl Default for MinimumReleaseAge {
@@ -117,6 +175,7 @@ impl Default for MinimumReleaseAge {
             limit: AgeLimit::Minutes(0),
             exclude: crate::trust::PackageVersionPolicy::empty(),
             strict: false,
+            undated: UndatedVersions::default(),
         }
     }
 }
@@ -124,21 +183,34 @@ impl Default for MinimumReleaseAge {
 #[derive(Debug, Clone)]
 pub struct DependencyPolicy {
     pub package_extensions: Vec<PackageExtension>,
+    /// Set where the project's npm or Bun has `packageExtensions` of its own, without any
+    /// rules too: the lockfile can have what earlier ones did.
+    pub recorded_extensions: Option<crate::RecordedExtensions>,
+    /// pnpm 12's `addMissingPeerTypes`: every package gets an optional peer on the types
+    /// of each peer it has.
+    pub add_missing_peer_types: bool,
     pub allowed_deprecated_versions: BTreeMap<String, String>,
     /// `trustPolicy: no-downgrade`, or `None` for `off`.
     pub trust_check: Option<crate::trust::TrustCheck>,
     pub block_exotic_subdeps: bool,
+    pub allowed_sources: aube_util::AllowedSources,
+    /// Whether that includes one the lockfile has already.
+    pub block_locked_exotic_subdeps: bool,
 }
 
 impl Default for DependencyPolicy {
     fn default() -> Self {
         Self {
             package_extensions: Vec::new(),
+            recorded_extensions: None,
+            add_missing_peer_types: false,
             allowed_deprecated_versions: BTreeMap::new(),
             // As in `crates/aube-settings/settings.toml`, for a library consumer
             // that builds a `Resolver` without the settings.
             trust_check: Some(crate::trust::TrustCheck::default()),
             block_exotic_subdeps: true,
+            allowed_sources: aube_util::AllowedSources::default(),
+            block_locked_exotic_subdeps: false,
         }
     }
 }
@@ -157,6 +229,17 @@ pub struct PackageExtension {
     /// they are part of no resolve.
     /// See [`crate::DatabasePeers`].
     pub database_peers: BTreeMap<String, String>,
+    pub reach: ExtensionReach,
+}
+
+/// Whose manifests a [`PackageExtension`] rewrites.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExtensionReach {
+    /// Every dependency's, whatever it is taken from.
+    #[default]
+    Dependencies,
+    /// The projects' own as well, as pnpm and Yarn apply what the project sets.
+    Projects,
 }
 
 impl MinimumReleaseAge {
@@ -166,6 +249,15 @@ impl MinimumReleaseAge {
     /// raw strings doubles as an instant compare.
     pub fn cutoff(&self) -> Option<String> {
         self.limit.latest().map(format_instant)
+    }
+
+    /// What the limit does with versions that the registry doesn't date. A lenient one
+    /// falls back rather than fail, so it takes them.
+    pub fn undated(&self) -> UndatedVersions {
+        match self.undated {
+            UndatedVersions::Refused if !self.strict => UndatedVersions::Passed,
+            undated => undated,
+        }
     }
 
     /// Whether `exclude` lets `name@version` past the limit. `parsed` saves parsing
@@ -325,6 +417,18 @@ impl ResolvedPackage {
     }
 }
 
+/// Whose dependencies on workspace projects are copies: pnpm's `injected` ones. A linked
+/// project loads the peers it has itself. A copy is a package, `ui@file:ui`, and binds
+/// its peers where it is installed.
+#[derive(Debug, Clone, Copy)]
+pub struct InjectedProjects {
+    /// `injectWorkspacePackages`: everybody's. Otherwise those that `dependenciesMeta`
+    /// marks as `injected`.
+    pub all: bool,
+    /// `dedupeInjectedDeps`: link the project after all where a copy would be the same.
+    pub dedupe: bool,
+}
+
 /// Which version-picking strategy the resolver uses for a workspace.
 /// Mirrors pnpm's `resolution-mode` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -348,10 +452,24 @@ pub enum ResolutionMode {
 /// What a command picked for a dependency before the resolve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
-    Version(String),
+    Version {
+        version: String,
+        /// What the command asks for, which takes more than the range that's saved for the
+        /// version. In an npm project a peer can bring about another version in it.
+        asked: String,
+    },
     /// The newest commit a git dependency's spec leads to, whichever one the lockfile
     /// holds.
     NewestCommit,
+}
+
+impl Pick {
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Version { version, .. } => Some(version),
+            Self::NewestCommit => None,
+        }
+    }
 }
 
 /// See [`Resolver::with_picks`](crate::Resolver::with_picks). The inner maps go by the name in `package.json`.

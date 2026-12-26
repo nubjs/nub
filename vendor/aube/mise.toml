@@ -81,7 +81,6 @@ env = {
   BENCH_HERMETIC = "1",
   BENCH_BANDWIDTH = "500mbit",
   BENCH_LATENCY = "50ms",
-  AUBE_FORCE_METADATA_PRIMER = "true",
 }
 run = [
   "cargo build --release",
@@ -99,7 +98,6 @@ env = {
   BENCH_TOOLS = "aube,bun,pnpm",
   BENCH_SCENARIOS = "gvs-warm,gvs-cold",
   BENCH_PHASES = "0",
-  AUBE_FORCE_METADATA_PRIMER = "true",
 }
 run = [
   "cargo build --release",
@@ -123,7 +121,6 @@ env = {
   BENCH_HERMETIC = "1",
   BENCH_BANDWIDTH = "500mbit",
   BENCH_LATENCY = "50ms",
-  AUBE_FORCE_METADATA_PRIMER = "true",
 }
 run = [
   "if [ -z \"${AUBE_BIN:-}\" ]; then cargo build --release; fi",

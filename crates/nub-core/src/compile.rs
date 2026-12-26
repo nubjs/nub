@@ -1183,11 +1183,11 @@ mod tests {
         manifest
             .as_object_mut()
             .unwrap()
-            .remove("smol_exact_target");
+            .shift_remove("smol_exact_target");
         manifest
             .as_object_mut()
             .unwrap()
-            .remove("smol_version_range");
+            .shift_remove("smol_version_range");
         let manifest = serde_json::to_vec(&manifest).unwrap();
         let mut app = Vec::new();
         app.extend_from_slice(&1u32.to_le_bytes());

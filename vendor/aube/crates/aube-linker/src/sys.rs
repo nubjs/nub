@@ -53,6 +53,8 @@
 //! `cmd-shim`, and it avoids the need for Developer Mode or admin
 //! rights entirely.
 
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -91,6 +93,23 @@ fn create_or_replace(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> i
         std::fs::remove_dir(path).map_err(|_| refused)?;
         return create(path);
     }
+    replace(path, create)
+}
+
+/// [`create_dir_link`] where other installs may be at work on the same link.
+/// Windows makes a junction in two steps, an empty folder first, so the link is
+/// made beside `link` and appears there whole. A folder there is refused.
+pub(crate) fn replace_dir_link(target: &Path, link: &Path) -> io::Result<()> {
+    replace(link, |link| create_dir_link_once(target, link))
+}
+
+/// Make an entry with `create` beside `path` and rename it over what is there.
+///
+/// Projects share the packages in the global store, and their installs can run
+/// at the same time. So there, nobody deletes a file that another install may
+/// use, a file with the right contents stays, and a different one is replaced
+/// through here.
+fn replace(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let staged = aube_util::fs_atomic::sibling_tempdir(path);
     let placed = create(&staged).and_then(|()| rename_over(&staged, path));
     if placed.is_err() {
@@ -120,6 +139,129 @@ fn rename_over(staged: &Path, path: &Path) -> io::Result<()> {
         return placed;
     }
     rename_with_retry(staged, path)
+}
+
+/// Whether an install into the folder `from` can use folder links there, and to a
+/// store at `to`. Neither has to be there yet.
+///
+/// Many drives have no links: exFAT, FAT32, most shares, and the shared folders of
+/// a virtual machine. On a Windows share a junction can be made and still lead
+/// nowhere, since the server looks for its target on its own disks. So this makes
+/// some and looks through them.
+pub fn dir_links_work(from: &Path, to: &Path) -> bool {
+    let works = probe_dir_links(from, to);
+    #[cfg(windows)]
+    let works = works.or_else(|error| {
+        // A virus scanner can get in the way once.
+        if is_retriable_link_error(&error) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            return probe_dir_links(from, to);
+        }
+        Err(error)
+    });
+    works.unwrap_or(false)
+}
+
+/// One try of [`dir_links_work`]. True too where a folder can't be made, so that
+/// whoever writes there next reports that.
+pub fn probe_dir_links(from: &Path, to: &Path) -> io::Result<bool> {
+    let probe = |dir: &Path| {
+        let name = format!(".{}-links-", aube_util::prog());
+        let there = dir.ancestors().find(|it| it.is_dir()).unwrap_or(dir);
+        tempfile::Builder::new().prefix(&name).tempdir_in(there)
+    };
+    let (Ok(store), Ok(project)) = (probe(to), probe(from)) else {
+        return Ok(true);
+    };
+    let target = store.path().join("target");
+    if std::fs::create_dir_all(target.join("inside")).is_err() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    use junction::create as make;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as make;
+    // The way to a package, from its end: in the store, to there, and in the project.
+    let links = [
+        store.path().join("link"),
+        project.path().join("entry"),
+        project.path().join("link"),
+    ];
+    let made = (links.iter()).try_fold(&target, |target, link| make(target, link).map(|()| link));
+    let works = made.map(|link| link.join("inside").is_dir());
+    for link in &links {
+        let _ = aube_util::fs::remove_link(link);
+    }
+    works
+}
+
+/// What `graph` depends on that only a link can bring in, by name: a `link:` folder, with
+/// its path, and another project, which may have no package here.
+pub(crate) fn needed_links(graph: &LockfileGraph) -> impl Iterator<Item = (&str, Option<&Path>)> {
+    let folder = move |dep_path: &str| match graph.packages.get(dep_path) {
+        None => Some(None),
+        Some(pkg) => match &pkg.local_source {
+            Some(LocalSource::Link(folder)) => Some(Some(folder.as_path())),
+            _ => None,
+        },
+    };
+    let rows = graph.importers.values().flatten();
+    let of_projects = rows
+        .filter(move |dep| !graph.links_undeclared_project(dep))
+        .filter_map(move |dep| Some((dep.name.as_str(), folder(&dep.dep_path)?)));
+
+    let is_link = |pkg: &&LockedPackage| matches!(pkg.local_source, Some(LocalSource::Link(_)));
+    let links = graph.packages.values().filter(is_link);
+    let links: BTreeSet<&str> = links.map(|pkg| pkg.name.as_str()).collect();
+    let packages = graph.packages.values().filter(move |pkg| !is_link(pkg));
+    let edges = packages.flat_map(|pkg| &pkg.dependencies);
+    let of_packages = edges
+        .filter(move |(name, _)| links.contains(name.as_str()))
+        .filter_map(move |(name, tail)| {
+            Some((name.as_str(), folder(&graph.edge_target(name, tail)?)?))
+        });
+    of_projects.chain(of_packages)
+}
+
+/// Refuse early what the flat layout of `graph` needs a link for, in a folder where links
+/// don't work. [`link_folder`] has the last word.
+pub fn check_folder_links(
+    root_dir: &Path,
+    graph: &LockfileGraph,
+    workspace_dirs: &BTreeMap<String, PathBuf>,
+) -> Result<(), crate::Error> {
+    let mut targets = needed_links(graph).filter_map(|(name, folder)| {
+        let target = match folder {
+            Some(folder) => root_dir.join(folder),
+            None => workspace_dirs.get(name)?.clone(),
+        };
+        Some((name, target))
+    });
+    match targets.find(|(_, target)| target.is_dir()) {
+        Some((name, target)) if !dir_links_work(root_dir, root_dir) => {
+            let name = name.to_string();
+            Err(crate::Error::NoFolderLinks { name, target })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Link `link` to `target`, a folder that nothing but a link can bring in.
+pub(crate) fn link_folder(name: &str, target: &Path, link: &Path) -> Result<(), crate::Error> {
+    let parent = link.parent().unwrap_or(link);
+    let relative = pathdiff::diff_paths(target, parent).unwrap_or_else(|| target.to_path_buf());
+    let made = create_dir_link(&relative, link);
+    if made.is_ok() && (link.exists() || !target.exists()) {
+        return Ok(());
+    }
+    if !dir_links_work(parent, parent) {
+        let _ = aube_util::fs::remove_link(link);
+        return Err(crate::Error::NoFolderLinks {
+            name: name.to_string(),
+            target: target.to_path_buf(),
+        });
+    }
+    made.map_err(|error| crate::Error::Io(link.to_path_buf(), error))
 }
 
 fn create_dir_link_once(target: &Path, link: &Path) -> io::Result<()> {
@@ -261,16 +403,24 @@ pub fn create_bin_shim(
                 return Ok(());
             }
             let shim = generate_posix_shim(&launch, &rel, node_path.as_deref());
-            create_or_replace(&link_path, |path| write_shim_file(path, shim.as_bytes()))?;
+            put_shim_file(&link_path, shim.as_bytes())?;
             use std::os::unix::fs::PermissionsExt;
             if matches!(launch, BinLaunch::Direct) && target.exists() {
                 let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
             }
         } else {
             let link_target = symlink_bin_target(link_parent, target);
-            create_or_replace(&link_path, |path| {
+            let linked = create_or_replace(&link_path, |path| {
                 std::os::unix::fs::symlink(&link_target, path)
-            })?;
+            });
+            if linked.is_err() {
+                // A drive without links holds a script.
+                let script = BinShimOptions {
+                    prefer_symlinked_executables: Some(false),
+                    ..opts
+                };
+                return create_bin_shim(bin_dir, name, target, script);
+            }
             use std::os::unix::fs::PermissionsExt;
             if target.exists() {
                 let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
@@ -324,7 +474,7 @@ pub fn create_bin_shim(
         let ps1 = generate_ps1_shim(&launch, &rel_fwdslash, node_path_fwdslash.as_deref());
         let sh = generate_sh_shim(&launch, &rel_fwdslash, node_path_fwdslash.as_deref());
         for (path, shim) in [(cmd_path, cmd), (ps1_path, ps1), (sh_path, sh)] {
-            create_or_replace(&path, |path| write_shim_file(path, shim.as_bytes()))?;
+            put_shim_file(&path, shim.as_bytes())?;
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -502,6 +652,19 @@ pub fn remove_bin_shim(bin_dir: &Path, name: &str) {
     }
 }
 
+/// Put one executable wrapper script at `path`. It appears there whole and
+/// closed, since Linux refuses to run a file that somebody has open for writing,
+/// and one that is already there can be running.
+fn put_shim_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if is_shim_file(path, contents) {
+        return Ok(());
+    }
+    if aube_util::fs::is_real_dir(path) {
+        std::fs::remove_dir(path)?;
+    }
+    replace(path, |at| write_shim_file(at, contents))
+}
+
 /// Write one executable wrapper script at `path`, which must be free: through
 /// a symlink left there, it would overwrite the package's own file.
 fn write_shim_file(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -510,6 +673,17 @@ fn write_shim_file(path: &Path, contents: &[u8]) -> io::Result<()> {
         WriteOutcome::Created => Ok(()),
         WriteOutcome::AlreadyExists => Err(io::ErrorKind::AlreadyExists.into()),
     }
+}
+
+/// Whether the file at `path` is an executable script with these `contents`.
+fn is_shim_file(path: &Path, contents: &[u8]) -> bool {
+    path.symlink_metadata().is_ok_and(|there| {
+        #[cfg(unix)]
+        let runs = std::os::unix::fs::PermissionsExt::mode(&there.permissions()) & 0o111 == 0o111;
+        #[cfg(not(unix))]
+        let runs = true;
+        there.is_file() && runs && std::fs::read(path).is_ok_and(|there| there == contents)
+    })
 }
 
 /// What stood where [`create_bin_shim`] is about to write, read beforehand so
@@ -618,7 +792,7 @@ pub fn win_shim_paths(bin_dir: &Path, name: &str) -> [PathBuf; 3] {
 /// `\\?\C:\…` target makes `pathdiff` treat the two `Component::Prefix`
 /// values as distinct (`Disk` != `VerbatimDisk`) and fall back to
 /// returning the raw absolute target. The raw target then gets
-/// interpolated into the `.cmd` shim as `"%~dp0\\\\?\\<target>"`, which
+/// interpolated into the `.cmd` shim as `"%dp0%\\\\?\\<target>"`, which
 /// `cmd.exe` + Node surface as the classic `Cannot find module
 /// '<bin>\\?\\<target>'` error. Stripping on both sides keeps the
 /// prefix components equal so `pathdiff` produces the expected
@@ -668,11 +842,28 @@ fn symlink_bin_target(link_parent: &Path, target: &Path) -> std::path::PathBuf {
 }
 
 /// What a shim puts in front of a path stored relative to its own directory.
-/// cmd's `%~dp0` ends in a backslash of its own; the second one in a quoted
-/// target is harmless, and a `NODE_PATH` entry goes without it.
-const CMD_BASE: &str = "%~dp0\\";
-const CMD_NODE_PATH_BASE: &str = "%~dp0";
+/// `%dp0%` ends in a backslash of its own; the second one in a quoted target is
+/// harmless, and a `NODE_PATH` entry goes without it.
+const CMD_BASE: &str = "%dp0%\\";
+const CMD_NODE_PATH_BASE: &str = "%dp0%";
 const SH_BASE: &str = "$basedir/";
+
+/// The same in a `.cmd` without [`CMD_HEAD`]: ours before it, pnpm's, and yarn's.
+const BARE_CMD_BASE: &str = "%~dp0\\";
+const BARE_CMD_NODE_PATH_BASE: &str = "%~dp0";
+
+/// How every `.cmd` of ours begins: it keeps the script's own directory in
+/// `%dp0%`. cmd's `%~dp0` names that directory, but not where cmd found the
+/// script on `PATH` by a quoted name, as `npx` in npm 11.21 starts one. There
+/// it's the current directory, except in a subroutine. npm's scripts do the same
+/// under the same name, which its own reader looks for.
+const CMD_HEAD: &str = "@SETLOCAL\r\n\
+    @GOTO start\r\n\
+    :find_dp0\r\n\
+    @SET \"dp0=%~dp0\"\r\n\
+    @EXIT /B\r\n\
+    :start\r\n\
+    @CALL :find_dp0\r\n";
 
 /// The text a shim stores for `path`: behind `base`, or as it is when
 /// absolute, which is what [`relative_bin_target`] returns for a file on
@@ -925,8 +1116,8 @@ fn safe_prog(prog: &str) -> &str {
 /// directory or absolute.
 ///
 /// Both shapes `create_bin_shim` emits, the direct-exec wrapper for a native
-/// binary (`@"%~dp0\<rel>" %*`) and the interpreter wrapper, end the command
-/// line with the quoted target and `%*`.
+/// binary and the interpreter wrapper, end the command line with the quoted
+/// target and `%*`.
 ///
 /// The SINGLE reader of this format: every caller that asks whose wrapper a file
 /// is goes through [`shim_target`], so a change to the writer cannot leave one
@@ -934,15 +1125,20 @@ fn safe_prog(prog: &str) -> &str {
 /// testable without a Windows runner.
 ///
 /// Recovering a target does NOT prove the shim is ours. pnpm and yarn classic
-/// use `@zkochan/cmd-shim`, which emits the same `"%~dp0\<target>"` shape this
-/// crate does, so their wrappers parse here too — ownership is decided by where
-/// the recovered target RESOLVES, never by the shape. npm's own `cmd-shim` is
-/// structurally different: it assigns `SET dp0=%~dp0` once and builds every path
-/// from `%dp0%`, so `%~dp0\` never appears and it yields `None`.
+/// use `@zkochan/cmd-shim`, which emits the `"%~dp0\<target>"` this crate once
+/// did, so their wrappers parse here too — ownership is decided by where the
+/// recovered target RESOLVES, never by the shape. npm's own `cmd-shim` builds
+/// every path from `%dp0%` as ours do, but without [`CMD_HEAD`], so it yields
+/// `None`.
 pub fn parse_win_shim_target(content: &str) -> Option<&str> {
+    let base = if content.starts_with(CMD_HEAD) {
+        CMD_BASE
+    } else {
+        BARE_CMD_BASE
+    };
     content
         .lines()
-        .find_map(|line| parse_shim_path(CMD_BASE, quoted_before("%*", line)?))
+        .find_map(|line| parse_shim_path(base, quoted_before("%*", line)?))
 }
 
 /// The quoted text in front of `args`, which ends the line that starts a shim's
@@ -954,47 +1150,36 @@ fn quoted_before<'a>(args: &str, line: &'a str) -> Option<&'a str> {
 
 /// Render the `.cmd` wrapper text for a Windows bin shim.
 ///
-/// Deliberately NOT `#[cfg(windows)]`, and public: this is pure string
-/// formatting with no platform API, and the ownership guard's parser has to be
-/// testable against what this actually emits. Gating it to Windows is what
-/// forced that test onto hand-written fixtures, and a parser checked only
-/// against invented input is how the writer and the reader drifted apart in the
-/// first place.
+/// The program is the last command of the last line, outside any `(…)`, where a
+/// `)` in an argument would end the block. cmd fills in a line's variables before
+/// it runs the line, so the program doesn't get those of the script.
 ///
-/// `cfg(test)` keeps it out of a non-Windows release build, where nothing but
-/// the round-trip test calls it.
-#[cfg(any(windows, test))]
+/// Built on every platform, since [`parse_cmd_shim_target`] recognizes a shim by
+/// writing it again.
 fn generate_cmd_shim(
     launch: &BinLaunch,
     rel_target_backslash: &str,
     node_path_value: Option<&str>,
 ) -> String {
     let target = shim_path_text(CMD_BASE, rel_target_backslash);
-    if matches!(launch, BinLaunch::Direct) {
-        let node_path =
-            node_path_value.map_or(String::new(), |val| format!("@SET \"NODE_PATH={val}\"\r\n"));
-        return format!(
-            "@SETLOCAL\r\n\
-             {node_path}\
-             @\"{target}\" %*\r\n"
-        );
-    }
-    let BinLaunch::Interpreter(prog) = launch else {
-        unreachable!();
-    };
-    let prog = safe_prog(prog);
     let node_path =
         node_path_value.map_or(String::new(), |val| format!("@SET \"NODE_PATH={val}\"\r\n"));
+    let BinLaunch::Interpreter(prog) = launch else {
+        return format!("{CMD_HEAD}{node_path}@SET \"dp0=\" & \"{target}\" %*\r\n");
+    };
+    let prog = safe_prog(prog);
     format!(
-        "@SETLOCAL\r\n\
-         {node_path}\
-         @IF EXIST \"%~dp0\\{prog}.exe\" (\r\n\
-         \x20 \"%~dp0\\{prog}.exe\" \"{target}\" %*\r\n\
-         ) ELSE (\r\n\
-         \x20 @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
-         \x20 {prog} \"{target}\" %*\r\n\
-         )\r\n"
+        "{CMD_HEAD}{node_path}\
+         @IF EXIST \"%dp0%\\{prog}.exe\" (SET _prog=\"%dp0%\\{prog}.exe\") \
+         ELSE (SET _prog={prog}& SET PATHEXT=%PATHEXT:;.JS;=;%)\r\n\
+         @SET \"dp0=\" & SET \"_prog=\" & %_prog% \"{target}\" %*\r\n"
     )
+}
+
+/// A `.cmd` that runs the Node script `name` in its own directory, for a script
+/// that belongs to no package.
+pub fn cmd_shim_beside(name: &str) -> String {
+    generate_cmd_shim(&BinLaunch::Interpreter("node".into()), name, None)
 }
 
 #[cfg(any(windows, test))]
@@ -1166,6 +1351,7 @@ pub const POSIX_SHIM_MARKER_PREFIX: &str = "# aube-bin-shim v2 target=";
 /// Resolve the invoked shim through absolute and relative symlink hops before
 /// deriving `$basedir`. The 40-hop cap matches the Linux kernel's `ELOOP`
 /// limit and prevents a user-created symlink cycle from hanging execution.
+#[cfg(unix)]
 const POSIX_SHIM_BASEDIR: &str = "link=\"$0\"\n\
 hops=0\n\
 while [ -L \"$link\" ] && [ \"$hops\" -lt 40 ]; do\n\
@@ -1356,6 +1542,24 @@ fn cmd_node_path(line: &str) -> Option<&str> {
 }
 
 fn parse_cmd_shim_target(content: &str) -> Option<&str> {
+    if !content.starts_with(CMD_HEAD) {
+        return parse_bare_cmd_shim_target(content);
+    }
+    let target = parse_win_shim_target(content)?;
+    let program = content.lines().find_map(|line| {
+        let rest = line.strip_prefix("@IF EXIST \"%dp0%\\")?;
+        Some(rest.split_once(".exe\"")?.0).filter(|program| is_safe_prog(program))
+    })?;
+    let shim = generate_cmd_shim(
+        &BinLaunch::Interpreter(program.to_string()),
+        target,
+        content.lines().find_map(cmd_node_path),
+    );
+    (shim == content).then_some(target)
+}
+
+/// [`parse_cmd_shim_target`] for the shims we wrote before [`CMD_HEAD`].
+fn parse_bare_cmd_shim_target(content: &str) -> Option<&str> {
     let mut lines = content.lines();
     if lines.next()?.trim_end_matches('\r') != "@SETLOCAL" {
         return None;
@@ -1397,7 +1601,7 @@ fn parse_cmd_shim_target(content: &str) -> Option<&str> {
     if lines.next().is_some() {
         return None;
     }
-    parse_shim_path(CMD_BASE, target)
+    parse_shim_path(BARE_CMD_BASE, target)
 }
 
 fn resolve_shim_path(parent: &Path, path: &str, style: BinShimStyle) -> Option<PathBuf> {
@@ -1424,13 +1628,21 @@ fn resolve_shim_node_path(parent: &Path, value: &str, style: BinShimStyle) -> Op
     if matches!(style, BinShimStyle::Posix) && value.contains(';') {
         return None;
     }
-    let (separator, base) = match style {
-        BinShimStyle::Posix => (':', SH_BASE),
-        BinShimStyle::Cmd => (';', CMD_NODE_PATH_BASE),
+    let separator = match style {
+        BinShimStyle::Posix => ':',
+        BinShimStyle::Cmd => ';',
     };
     let paths = value
         .split(separator)
-        .map(|entry| resolve_shim_path(parent, parse_shim_path(base, entry)?, style))
+        .map(|entry| {
+            let path = match style {
+                BinShimStyle::Posix => parse_shim_path(SH_BASE, entry),
+                BinShimStyle::Cmd => entry
+                    .strip_prefix(BARE_CMD_NODE_PATH_BASE)
+                    .or_else(|| parse_shim_path(CMD_NODE_PATH_BASE, entry)),
+            };
+            resolve_shim_path(parent, path?, style)
+        })
         .collect::<Option<Vec<_>>>()?;
     std::env::join_paths(paths).ok()
 }
@@ -1698,7 +1910,7 @@ mod tests {
         // `base_dir`, `pathdiff` sees `Disk` vs `VerbatimDisk` prefix
         // components and falls back to the absolute target — which
         // then gets spliced into the `.cmd` shim as
-        // `%~dp0\\?\<target>` and surfaces as Node's
+        // `%dp0%\\?\<target>` and surfaces as Node's
         // `Cannot find module '<bin>\?\<target>'`.
         let base = Path::new(r"C:\pkg\bin");
         let target = Path::new(r"\\?\C:\pkg\global-aube\abc\node_modules\p\bin\p.cjs");
@@ -1991,6 +2203,37 @@ mod tests {
 
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_shim_that_says_the_same_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join(".bin");
+        let opts = BinShimOptions {
+            prefer_symlinked_executables: Some(false),
+            ..Default::default()
+        };
+        let link = |target: &str| {
+            let target = dir.path().join(target);
+            std::fs::write(&target, "#!/usr/bin/env node\n").unwrap();
+            create_bin_shim(&bin_dir, "tool", &target, opts).unwrap();
+        };
+        link("cli.js");
+        // A second name for the file, which a new file in its place wouldn't have.
+        let (shim, same) = (bin_dir.join("tool"), dir.path().join("same"));
+        std::fs::hard_link(&shim, &same).unwrap();
+        let is_same = || {
+            std::fs::write(&same, "marked").unwrap();
+            std::fs::read(&shim).unwrap() == b"marked"
+        };
+
+        let script = std::fs::read(&shim).unwrap();
+        link("cli.js");
+        assert!(is_same());
+
+        std::fs::write(&same, script).unwrap();
+        link("other.js");
+        assert!(!is_same());
     }
 
     /// No room for a suffix on the name of the entry made beside it.
@@ -2651,11 +2894,19 @@ mod tests {
         let bin_dir = dir.path().join("node_modules/.bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let shim = bin_dir.join("tool.cmd");
+        let modules = dir.path().join("node_modules");
+        let decoded = Some(ResolvedBinShim {
+            target: modules.join("pkg/tool.exe"),
+            node_path: std::env::join_paths([
+                modules.clone(),
+                modules.join(".aube").join("node_modules"),
+            ])
+            .ok(),
+        });
+        // As it was written before, and before that.
         let node_path = r"NODE_PATH=%~dp0..;%~dp0..\.aube\node_modules";
-        // As it is written today, and as it was before.
-        for assignment in [format!("\"{node_path}\""), node_path.to_string()] {
-            std::fs::write(
-                &shim,
+        let mut written = [format!("\"{node_path}\""), node_path.to_string()]
+            .map(|assignment| {
                 format!(
                     "@SETLOCAL\r\n\
                      @SET {assignment}\r\n\
@@ -2665,23 +2916,20 @@ mod tests {
                      \x20 @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
                      \x20 node \"%~dp0\\..\\pkg\\tool.exe\" %*\r\n\
                      )\r\n"
-                ),
-            )
-            .unwrap();
-
-            let modules = dir.path().join("node_modules");
-            assert_eq!(
-                resolve_bin_shim(&shim).unwrap(),
-                Some(ResolvedBinShim {
-                    target: modules.join("pkg/tool.exe"),
-                    node_path: std::env::join_paths([
-                        modules.clone(),
-                        modules.join(".aube").join("node_modules"),
-                    ])
-                    .ok(),
-                }),
-                "{assignment}"
-            );
+                )
+            })
+            .to_vec();
+        written.push(generate_cmd_shim(
+            &BinLaunch::Interpreter("node".to_string()),
+            r"..\pkg\tool.exe",
+            Some(r"%dp0%..;%dp0%..\.aube\node_modules"),
+        ));
+        for content in written {
+            std::fs::write(&shim, &content).unwrap();
+            assert_eq!(resolve_bin_shim(&shim).unwrap(), decoded, "{content}");
+            // One that does something else as well isn't ours to take apart.
+            std::fs::write(&shim, content + "@ECHO more\r\n").unwrap();
+            assert_eq!(resolve_bin_shim(&shim).unwrap(), None);
         }
     }
 
@@ -2811,7 +3059,7 @@ mod tests {
         .unwrap();
 
         let cmd = std::fs::read_to_string(bin_dir.join("mycli.cmd")).unwrap();
-        assert!(cmd.contains("@SET \"NODE_PATH=%~dp0..\""));
+        assert!(cmd.contains("@SET \"NODE_PATH=%dp0%..\""));
         let ps1 = std::fs::read_to_string(bin_dir.join("mycli.ps1")).unwrap();
         assert!(ps1.contains("$env:NODE_PATH=\"$basedir/..\""));
         let sh = std::fs::read_to_string(bin_dir.join("mycli")).unwrap();
@@ -2850,7 +3098,7 @@ mod tests {
 
         let cmd = std::fs::read_to_string(bin_dir.join("mycli.cmd")).unwrap();
         assert!(
-            cmd.contains("@SET \"NODE_PATH=%~dp0..;%~dp0..\\.aube\\node_modules\""),
+            cmd.contains("@SET \"NODE_PATH=%dp0%..;%dp0%..\\.aube\\node_modules\""),
             "cmd shim should join with `;` and use backslashes:\n{cmd}"
         );
         let ps1 = std::fs::read_to_string(bin_dir.join("mycli.ps1")).unwrap();
@@ -2988,7 +3236,7 @@ mod tests {
     #[test]
     fn detect_interpreter_absolute_path_with_cmd_injection_falls_back() {
         // The classic payload. Without sanitization the generated
-        // .cmd shim would contain `"%~dp0\node"&calc&".exe"` which
+        // .cmd shim would contain `"%dp0%\node"&calc&".exe"` which
         // cmd.exe parses as an `&calc&` command sequence.
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("cli.js");
@@ -3112,7 +3360,7 @@ mod tests {
     #[test]
     fn windows_direct_shims_execute_the_target_without_node() {
         let cmd = generate_cmd_shim(&BinLaunch::Direct, "..\\pkg\\native.exe", None);
-        assert!(cmd.contains("@\"%~dp0\\..\\pkg\\native.exe\" %*"));
+        assert!(cmd.contains("& \"%dp0%\\..\\pkg\\native.exe\" %*"));
         assert!(!cmd.contains("node"));
 
         let ps1 = generate_ps1_shim(&BinLaunch::Direct, "../pkg/native.exe", None);
@@ -3216,18 +3464,16 @@ mod tests {
             ] {
                 assert!(shim.contains(target), "no {target} in:\n{shim}");
                 assert!(
-                    !shim.contains(r"%~dp0\D:") && !shim.contains("$basedir/D:"),
+                    !shim.contains(r"%dp0%\D:") && !shim.contains("$basedir/D:"),
                     "absolute path behind the shim's directory:\n{shim}"
                 );
             }
-
-            let once = cmd.replace(r#""D:"#, r#""%~dp0\D:"#);
-            assert_eq!(
-                parse_win_shim_target(&once),
-                Some(r"D:\pkg\tool.exe"),
-                "a shim from before this form is still ours to repair"
-            );
         }
+        assert_eq!(
+            parse_win_shim_target("@SETLOCAL\r\n@\"%~dp0\\D:\\pkg\\tool.exe\" %*\r\n"),
+            Some(r"D:\pkg\tool.exe"),
+            "a shim from before this form is still ours to repair"
+        );
         assert_eq!(
             resolve_shim_path(Path::new("bin"), r"D:\pkg\tool.exe", BinShimStyle::Cmd).is_some(),
             cfg!(windows),
@@ -3259,8 +3505,8 @@ mod tests {
         for (file, node_path, launch) in [
             (
                 "tool.cmd",
-                r#"@SET "NODE_PATH=%~dp0..;Q:\store\node_modules""#,
-                r#"node "Q:\store\pkg\cli.js" %*"#,
+                r#"@SET "NODE_PATH=%dp0%..;Q:\store\node_modules""#,
+                r#"%_prog% "Q:\store\pkg\cli.js" %*"#,
             ),
             (
                 "tool.ps1",
@@ -3293,13 +3539,8 @@ mod tests {
     ///
     /// Asserted against npm's REAL `cmd-shim` output, not an invented string.
     /// A hand-written fixture is the correct instrument here and nowhere else,
-    /// because that writer lives in another repo: it assigns `SET dp0=%~dp0`
-    /// once and builds every path from `%dp0%`, so the literal `%~dp0\` this
-    /// parser keys on never appears.
-    ///
-    /// Its last line has the shape this parser reads, a quoted target before
-    /// `%*`, so what keeps it out is the target's own text: neither behind
-    /// `%~dp0\` nor absolute.
+    /// because that writer lives in another repo. Its last line is one of ours,
+    /// so what keeps it out is how it begins.
     #[test]
     fn parse_win_shim_target_rejects_an_npm_cmd_shim() {
         assert_eq!(
@@ -3375,14 +3616,14 @@ mod tests {
         assert_eq!(any_shim_target(&shim), None);
     }
 
-    /// The NODE_PATH line comes first and carries `%~dp0` paths too.
+    /// The NODE_PATH line comes first and carries `%dp0%` paths too.
     #[test]
     fn parse_win_shim_target_ignores_the_node_path_line() {
         let rel = r"..\pkg\cli.js";
         let text = generate_cmd_shim(
             &BinLaunch::Interpreter("node".to_string()),
             rel,
-            Some("%~dp0\\..\\node_modules"),
+            Some("%dp0%..\\node_modules"),
         );
         assert_eq!(parse_win_shim_target(&text), Some(rel));
     }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/nub-cache-key", "crates/nub-cli", "crates/nub-core", "crates/nub-data-formats", "crates/nub-given-files", "crates/nub-host-guard", "crates/nub-json-guard", "crates/nub-package-json", "crates/nub-phantom-core", "crates/nub-phantom-scan", "crates/nub-tsconfig"]
+members = ["crates/nub-cache-key", "crates/nub-cli", "crates/nub-core", "crates/nub-data-formats", "crates/nub-given-files", "crates/nub-home", "crates/nub-host-guard", "crates/nub-json-guard", "crates/nub-output", "crates/nub-package-json", "crates/nub-phantom-core", "crates/nub-phantom-scan", "crates/nub-tsconfig"]
 # vendor/aube is its own Cargo workspace (the vendored aube package manager,
 # plain in-tree files vendored from nubjs/aube). The exclude is load-bearing: nub crates
 # take `path` dependencies into vendor/aube/crates/*, and cargo auto-adopts
@@ -129,7 +129,6 @@ libc = "0.2"
 # engine verbs compose aube's own `usage_rs::Args` types statically and the binary
 # links one parser. Same major as vendor/aube/Cargo.toml.
 usage-rs = { version = "6" }
-dirs-next = "2"
 json5 = "0.4"
 # Reads (`serde`) + comment/order-preserving read-modify-write (`cst`) of JSONC —
 # the transpiler's tsconfig parsing and nub's own global config file

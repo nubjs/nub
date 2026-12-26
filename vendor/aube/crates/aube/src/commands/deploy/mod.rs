@@ -343,6 +343,9 @@ pub async fn run(
             // A fresh install into the deploy target, not a stage
             // chained after one — it runs the hook itself.
             picks: Default::default(),
+            picks_anew: false,
+            stays_in_project: false,
+            clean: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,
@@ -370,6 +373,7 @@ pub async fn run(
             project_stages: install::ProjectStages::Install,
             run_dev_preinstall: true,
             script_command: "install",
+            peer_check: crate::commands::install::PeerCheck::Every,
             // Deploys are lockfile-driven by definition. Don't
             // force the live API; install::run's fresh-resolution
             // detection still kicks in if the resolver picks a

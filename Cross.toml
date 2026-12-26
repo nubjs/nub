@@ -3,7 +3,7 @@
 # cross does not pass arbitrary host env into the build container by default, so
 # anything the build needs from the workflow env must be whitelisted here.
 # cross reads the Cross.toml in the BUILD CWD (the nub repo root), NOT
-# vendor/aube/Cross.toml — so the primer/RUSTFLAGS passthroughs the aube fork
+# vendor/aube/Cross.toml — so the passthroughs the aube fork
 # declares for its OWN cross builds are invisible to nub's `cross build`. They
 # must be duplicated here.
 #
@@ -13,20 +13,12 @@
 #   flag is silently dropped and the musl addon build fails with "cannot produce
 #   cdylib ... musl does not support these crate types".
 #
-# - AUBE_PRIMER_TOP / AUBE_PRIMER_VERSION_CAP / AUBE_REQUIRE_PRIMER: vendor/aube's
-#   build.rs embeds the metadata primer. The primer file is downloaded into
-#   vendor/aube/crates/aube-resolver/data BEFORE the cross build (see the build
-#   job's "Download metadata primer" step). These env vars tell build.rs which
-#   primer-top{TOP}-v{CAP}-s<schema> file to embed, and AUBE_REQUIRE_PRIMER=1 makes
-#   it FAIL LOUD on an empty/missing primer. WITHOUT this passthrough they are
-#   dropped inside the cross container and the require guard never fires for the
-#   musl/arm cross targets — the exact platforms that silently shipped an empty
-#   primer in 0.0.37. The whole cross-build primer fix hinges on this line.
-#   See .github/workflows/release.yml.
+# - AUBE_POPULAR_NAMES_PATH: the list of popular package names that the release
+#   workflow downloads before the build. With it, vendor/aube's build.rs fails when
+#   the file is missing. Without it, the build goes on and the similar-name check on
+#   `add` is off, which nothing else would notice.
 [build.env]
 passthrough = [
     "RUSTFLAGS",
-    "AUBE_PRIMER_TOP",
-    "AUBE_PRIMER_VERSION_CAP",
-    "AUBE_REQUIRE_PRIMER",
+    "AUBE_POPULAR_NAMES_PATH",
 ]

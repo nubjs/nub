@@ -24,6 +24,7 @@ use aube_manifest::PackageJson;
 use serde_json::{Map, Value};
 
 use super::dep_path::remove_suffix;
+use crate::place::Frame;
 use crate::{Error, LockfileGraph, LockfileSettings};
 
 /// pnpm's own `LOCKFILE_VERSION` for the v9 schema, mirrored here so the
@@ -88,7 +89,11 @@ pub fn lockfile_object_with_keys(
 ///
 /// The file leaves `peersSuffixMaxLength` out at its default. This object
 /// always carries it, as pnpm's does.
-pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSettings) -> Value {
+pub fn empty_lockfile_object(
+    project_dir: &std::path::Path,
+    importer_ids: &[String],
+    settings: &LockfileSettings,
+) -> Value {
     let root = [".".to_string()];
     let importer_ids = if importer_ids.is_empty() {
         &root[..]
@@ -96,9 +101,10 @@ pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSetting
         importer_ids
     };
     let mut importers = Map::new();
+    let frame = Frame::writing(&project_dir.join("pnpm-lock.yaml"));
     for id in importer_ids {
         importers.insert(
-            id.clone(),
+            frame.as_ref().map_or_else(|| id.clone(), |it| it.path(id)),
             Value::Object(Map::from_iter([
                 ("dependencies".to_string(), Value::Object(Map::new())),
                 ("specifiers".to_string(), Value::Object(Map::new())),
@@ -119,6 +125,7 @@ pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSetting
         Value::Number(settings.peers_suffix_max_length.into()),
     );
     for (name, set) in [
+        ("addMissingPeerTypes", settings.add_missing_peer_types),
         ("dedupePeers", settings.dedupe_peers),
         (
             "injectWorkspacePackages",
@@ -168,11 +175,11 @@ pub fn is_empty(lockfile: &Value) -> bool {
 /// `packages:` entry no snapshot references drops out, exactly as in
 /// pnpm.
 fn merge_snapshots_into_packages(root: &mut Map<String, Value>) {
-    let snapshots = match root.remove("snapshots") {
+    let snapshots = match root.shift_remove("snapshots") {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
-    let packages = match root.remove("packages") {
+    let packages = match root.shift_remove("packages") {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
@@ -233,7 +240,7 @@ fn revert_importers(root: &mut Map<String, Value>) {
         let Value::Object(importer) = importer else {
             continue;
         };
-        importer.remove("skippedOptionalDependencies");
+        importer.shift_remove("skippedOptionalDependencies");
         let mut specifiers = Map::new();
         for block in BLOCKS {
             let Some(Value::Object(deps)) = importer.get(block) else {
@@ -278,6 +285,7 @@ mod tests {
     #[test]
     fn empty_object_has_no_packages_key() {
         let value = empty_lockfile_object(
+            std::path::Path::new("/app"),
             &[".".to_string()],
             &LockfileSettings {
                 auto_install_peers: true,

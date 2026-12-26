@@ -1,5 +1,9 @@
-use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, UnlinkedMember};
+use crate::{
+    DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, LockfileSettings,
+    UnlinkedMember,
+};
 use serde::Deserialize;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +30,24 @@ pub(crate) fn parse_str(
 ) -> Result<LockfileGraph, Error> {
     let raw = parse_raw(path, content, manifest)?;
     build_graph(path, content, raw, manifest, None)
+}
+
+/// Whether the lockfile at `path` has an entry that is there for a peer's sake alone, so
+/// that npm made it without `legacy-peer-deps`.
+pub fn marks_peers(path: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Marks {
+        #[serde(default)]
+        packages: BTreeMap<String, Mark>,
+    }
+    #[derive(Deserialize)]
+    struct Mark {
+        #[serde(default)]
+        peer: bool,
+    }
+    let marks = crate::read_lockfile(path).ok();
+    let marks = marks.and_then(|content| serde_json::from_str::<Marks>(&content).ok());
+    marks.is_some_and(|marks| marks.packages.values().any(|entry| entry.peer))
 }
 
 /// [`parse`], with what each of the workspace's `projects`, and of the `linked`
@@ -61,7 +83,8 @@ pub fn parse_for_projects(
                 .collect();
         }
     }
-    relink_file_dependencies(&mut raw, projects.iter().chain(linked));
+    let root = path.parent().unwrap_or(Path::new(""));
+    relink_file_dependencies(&mut raw, projects.iter().chain(linked), root);
     let members = projects.iter().map(|(importer, _)| importer.as_str());
     build_graph(path, &content, raw, manifest, Some(&members.collect()))
 }
@@ -73,6 +96,7 @@ pub fn parse_for_projects(
 fn relink_file_dependencies<'a>(
     raw: &mut RawNpmLockfile,
     projects: impl Iterator<Item = &'a (String, aube_manifest::PackageJson)>,
+    root: &Path,
 ) {
     let mut relinked: Vec<(String, String)> = Vec::new();
     for (importer, project) in projects {
@@ -83,12 +107,13 @@ fn relink_file_dependencies<'a>(
             .chain(&project.dev_dependencies)
             .chain(&project.optional_dependencies)
         {
-            let path = aube_util::pkg::is_path_spec(spec).then_some(spec.as_str());
-            let Some(target) = spec.strip_prefix("file:").or(path) else {
+            if !spec.starts_with("file:") && !aube_util::pkg::is_path_spec(spec) {
+                continue;
+            }
+            let Some(target) = LocalSource::declared(spec, &root.join(importer), root) else {
                 continue;
             };
-            let target = Path::new(dir).join(target);
-            let target = aube_util::path::normalize_dep_path(&target.to_string_lossy());
+            let target = target.pnpm_path();
             if let Some(link) = crate::npm::layout::resolve_nested(dir, name, &raw.packages)
                 && raw.packages.contains_key(&target)
                 && raw
@@ -105,6 +130,28 @@ fn relink_file_dependencies<'a>(
             entry.resolved = Some(target);
         }
     }
+}
+
+/// Whether the lockfile at `path` says which `packageExtensions` or patches it was written
+/// with, which npm 12 began. Version 4 doesn't tell: an older npm keeps it and drops both.
+pub fn is_from_npm_12(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Lockfile {
+        packages: BTreeMap<String, Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        package_extensions_hash: Option<serde::de::IgnoredAny>,
+        patched: Option<serde::de::IgnoredAny>,
+    }
+    let Ok(content) = crate::read_lockfile(path) else {
+        return false;
+    };
+    let is_newer =
+        |entry: &Entry| entry.package_extensions_hash.is_some() || entry.patched.is_some();
+    serde_json::from_str::<Lockfile>(&content)
+        .is_ok_and(|file| file.packages.values().any(is_newer))
 }
 
 fn parse_raw(
@@ -124,7 +171,11 @@ fn parse_raw(
     // importer pipeline reused verbatim.
     if raw.lockfile_version.unwrap_or(1) < 2 {
         let legacy: RawNpmLegacyLockfile = crate::parse_json(path, content)?;
-        raw = lift_legacy_to_packages(&legacy, manifest);
+        raw = RawNpmLockfile {
+            name: raw.name,
+            version: raw.version,
+            ..lift_legacy_to_packages(&legacy, manifest)
+        };
     }
 
     // `npm install --prefix <proj>` (run from a different cwd than the
@@ -141,7 +192,10 @@ fn parse_raw(
     // `"packages": {}`. Normalize each key/target down to its canonical
     // project-relative form (everything from the first `node_modules/`
     // segment) up front so the rest of the reader is climb-prefix-blind.
-    normalize_install_path_prefixes(&mut raw);
+    normalize_install_path_prefixes(&mut raw.packages, |entry| match entry.link {
+        true => entry.resolved.as_mut(),
+        false => None,
+    });
     Ok(raw)
 }
 
@@ -154,31 +208,45 @@ fn build_graph(
     manifest: &aube_manifest::PackageJson,
     members: Option<&BTreeSet<&str>>,
 ) -> Result<LockfileGraph, Error> {
-    // A legacy lockfile records no declarations: the root entry lifted from it is the
-    // manifest itself.
-    let lifted = raw.lockfile_version.unwrap_or(1) < 2;
-    let member_patterns = member_patterns(&raw, manifest);
+    let workspaces = workspaces_of(&raw, manifest);
+    let member_patterns = workspaces.as_ref().map_or(&[][..], |it| it.patterns());
     let is_member = |target: &str| match members {
         Some(members) => members.contains(target),
         None => {
             !member_patterns.is_empty()
-                && aube_workspace::matches_member_patterns(target, &member_patterns)
+                && aube_workspace::matches_member_patterns(target, member_patterns)
         }
     };
 
+    // Under `legacy-peer-deps` npm gives no package an edge to a peer.
+    let has_peers = !aube_util::engine_context().legacy_peer_deps;
     let mut graph = LockfileGraph {
         importers: BTreeMap::new(),
         packages: BTreeMap::new(),
         unlinked_members: link_members(&mut raw, is_member),
+        npm_header: crate::NpmHeader {
+            lockfile_version: raw.lockfile_version,
+            name: raw.name.clone(),
+            version: raw.version.clone(),
+            package_extensions_hash: raw
+                .packages
+                .get("")
+                .and_then(|root| root.package_extensions_hash.clone()),
+        },
+        settings: LockfileSettings {
+            auto_install_peers: has_peers,
+            ..Default::default()
+        },
         nested_peers: nested_peers(&raw),
         ..Default::default()
     };
 
     // npm does not tag remote-tarball package entries separately from
     // registry packages: both use an HTTP(S) `resolved` URL. The declared
-    // dependency specifier is the discriminator. Collect every URL spec so
-    // matching entries retain their non-registry identity instead of later
-    // being sent through packument validation.
+    // dependency specifier is the discriminator, or the override in its place.
+    // Collect every URL spec so matching entries retain their non-registry
+    // identity instead of later being sent through packument validation.
+    let overrides = manifest.overrides_map();
     let remote_tarball_specs: BTreeSet<&str> = raw
         .packages
         .values()
@@ -189,6 +257,7 @@ fn build_graph(
                 .chain(entry.dev_dependencies.values())
                 .chain(entry.optional_dependencies.values())
         })
+        .chain(overrides.values())
         .map(String::as_str)
         .filter(|spec| LocalSource::looks_like_remote_tarball_url(spec))
         .collect();
@@ -456,6 +525,10 @@ fn build_graph(
                 has_shrinkwrap: package_entry.has_shrinkwrap,
                 in_bundle: shipped,
                 deprecated: package_entry.deprecated.clone(),
+                applied_extension: (package_entry.package_extensions_applied.as_ref())
+                    .map(|record| Box::new(crate::AppliedExtension::from_npm(record))),
+                npm_patch: (package_entry.patched.clone())
+                    .and_then(|record| serde_json::from_value(record).ok()),
                 bundled_dependencies: package_entry.bundle_dependencies.clone(),
                 ..Default::default()
             },
@@ -608,7 +681,7 @@ fn build_graph(
         // reachable keeps that classification and platform pruning can still
         // drop it.
         for peer_name in package_entry.peer_dependencies.keys() {
-            if resolved.contains_key(peer_name) {
+            if !has_peers || resolved.contains_key(peer_name) {
                 continue;
             }
             if let Some(target_install_path) =
@@ -676,14 +749,21 @@ fn build_graph(
     // The root's link to a member under the member's own name, which npm
     // installs whatever section declares it, `--omit=dev` included
     // (`aube_lockfile::declared_dependencies`). Another name linked to the
-    // member is an ordinary dependency.
+    // member is an ordinary dependency. So is the link to the root itself, which npm records
+    // with an empty target, unless `workspaces` lists the root.
+    let lists_root = workspaces.as_ref().is_some_and(|it| it.lists_root());
     let links_a_member = |dep_name: &str| {
         raw.packages
             .get(&format!("node_modules/{dep_name}"))
             .filter(|entry| entry.link)
             .and_then(|entry| entry.resolved.as_deref())
-            .filter(|target| !target.is_empty() && is_member(target))
-            .is_some_and(|target| directory_name(target, raw.packages.get(target)) == dep_name)
+            .is_some_and(|target| match target {
+                "" => lists_root && raw.name.as_deref() == Some(dep_name),
+                _ => {
+                    is_member(target)
+                        && directory_name(target, raw.packages.get(target)) == dep_name
+                }
+            })
     };
     for (dep_name, specifier) in root
         .dependencies
@@ -703,7 +783,7 @@ fn build_graph(
     for (dep_name, specifier) in &root.dependencies {
         push_direct(dep_name, specifier, DepType::Production, &mut direct);
     }
-    for (dep_name, specifier) in required_peers_not_declared(&root) {
+    for (dep_name, specifier) in required_peers_not_declared(&root, has_peers) {
         push_direct(dep_name, specifier, DepType::Production, &mut direct);
     }
 
@@ -726,8 +806,7 @@ fn build_graph(
     // its dependent (a member's dev alias of another member under
     // `--omit=dev`). The root sees it when it declares it, which `direct`
     // covers, and a fresh resolve gives the root no other edge to it. Nor a
-    // member's link back to the root itself, which npm records with an empty
-    // target.
+    // member's link back to a root that `workspaces` doesn't list.
     let file_targets = file_dependency_targets(&raw, &link_targets, &install_path_info);
     let already_added: BTreeSet<&str> = direct.iter().map(|d| d.name.as_str()).collect();
     let mut workspace_links: Vec<DirectDep> = Vec::new();
@@ -739,12 +818,11 @@ fn build_graph(
             continue;
         };
         if raw_entry.resolved.as_ref().is_some_and(|target| {
-            target.is_empty()
-                || if is_member(target) {
-                    !links_a_member(rest)
-                } else {
-                    members.is_some() || file_targets.contains(target)
-                }
+            if target.is_empty() || is_member(target) {
+                !links_a_member(rest)
+            } else {
+                members.is_some() || file_targets.contains(target)
+            }
         }) {
             continue;
         }
@@ -777,10 +855,9 @@ fn build_graph(
     direct.extend(workspace_links);
 
     graph.importers.insert(".".to_string(), direct);
-    if !lifted && raw.packages.contains_key("") {
-        graph
-            .recorded_declarations
-            .insert(".".to_string(), recorded_declarations(&root));
+    if let Some(entry) = root.as_recorded {
+        let recorded = super::write::recorded_fields("", entry);
+        graph.recorded_projects.insert(".".to_string(), recorded);
     }
 
     // Importers: npm records a linked directory twice. `node_modules/<name>`
@@ -836,7 +913,7 @@ fn build_graph(
                     .map(|(name, spec)| (name, spec, DepType::Production)),
             )
             .chain(
-                required_peers_not_declared(package_entry)
+                required_peers_not_declared(package_entry, has_peers)
                     .map(|(name, spec)| (name, spec, DepType::Production)),
             )
         {
@@ -854,10 +931,22 @@ fn build_graph(
             }
         }
         graph.importers.insert(target.clone(), direct);
-        if !lifted {
-            graph
-                .recorded_declarations
-                .insert(target.clone(), recorded_declarations(package_entry));
+        if let Some(entry) = package_entry.as_recorded.clone() {
+            let recorded = super::write::recorded_fields(target, entry);
+            graph.recorded_projects.insert(target.clone(), recorded);
+        }
+    }
+    // A member that has lost its link to a package of its name is listed all the same.
+    for (path, entry) in &raw.packages {
+        if !path.is_empty()
+            && !entry.link
+            && crate::npm::layout::package_name_from_install_path(path).is_none()
+            && is_member(path)
+            && !graph.recorded_projects.contains_key(path)
+            && let Some(entry) = entry.as_recorded.clone()
+        {
+            let recorded = super::write::recorded_fields(path, entry);
+            graph.recorded_projects.insert(path.clone(), recorded);
         }
     }
     Ok(graph)
@@ -866,25 +955,23 @@ fn build_graph(
 /// [`LockfileGraph::unlinked_members`] of the npm lockfile at `path` alone.
 pub fn unlinked_members(path: &Path) -> Result<BTreeSet<UnlinkedMember>, Error> {
     let mut raw: RawNpmLockfile = crate::parse_json(path, &crate::read_lockfile(path)?)?;
-    let patterns = member_patterns(&raw, &Default::default());
+    let workspaces = workspaces_of(&raw, &Default::default());
+    let patterns = workspaces.as_ref().map_or(&[][..], |it| it.patterns());
     Ok(link_members(&mut raw, |path| {
-        aube_workspace::matches_member_patterns(path, &patterns)
+        aube_workspace::matches_member_patterns(path, patterns)
     }))
 }
 
-/// The patterns of the workspace's members, from the lockfile's own copy of them
-/// where it has one.
-fn member_patterns(raw: &RawNpmLockfile, manifest: &aube_manifest::PackageJson) -> Vec<String> {
-    let recorded = raw
-        .packages
+/// The root's `workspaces`, from the lockfile's own copy where it has one.
+fn workspaces_of(
+    raw: &RawNpmLockfile,
+    manifest: &aube_manifest::PackageJson,
+) -> Option<aube_manifest::Workspaces> {
+    raw.packages
         .get("")
         .and_then(|root| root.workspaces.as_ref())
-        .and_then(|declared| aube_manifest::Workspaces::deserialize(declared).ok());
-    recorded
-        .as_ref()
-        .or(manifest.workspaces.as_ref())
-        .map(|workspaces| workspaces.patterns().to_vec())
-        .unwrap_or_default()
+        .and_then(|declared| aube_manifest::Workspaces::deserialize(declared).ok())
+        .or_else(|| manifest.workspaces.clone())
 }
 
 /// The package name of the directory at `path`, which npm records in its entry
@@ -892,7 +979,7 @@ fn member_patterns(raw: &RawNpmLockfile, manifest: &aube_manifest::PackageJson) 
 fn directory_name<'a>(path: &'a str, entry: Option<&'a RawNpmPackage>) -> &'a str {
     entry
         .and_then(|entry| entry.name.as_deref())
-        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+        .unwrap_or_else(|| super::folder_name(path))
 }
 
 /// Turn the entries of [`LockfileGraph::unlinked_members`] into the links npm has
@@ -994,23 +1081,6 @@ fn nested_peers(raw: &RawNpmLockfile) -> BTreeSet<String> {
     nested.map(|(path, _)| path.clone()).collect()
 }
 
-/// The dependencies `entry` declares, by section: npm writes each one an
-/// importer's `package.json` declares, as npm reads it.
-fn recorded_declarations(entry: &RawNpmPackage) -> BTreeMap<(DepType, String), String> {
-    [
-        (DepType::Production, &entry.dependencies),
-        (DepType::Dev, &entry.dev_dependencies),
-        (DepType::Optional, &entry.optional_dependencies),
-    ]
-    .into_iter()
-    .flat_map(|(section, declared)| {
-        declared
-            .iter()
-            .map(move |(name, spec)| ((section, name.clone()), spec.clone()))
-    })
-    .collect()
-}
-
 /// The link targets of the `file:` dependencies the project declares, in the
 /// root entry and each target entry inside the project, which hold the
 /// declarations: what the link each one resolves to from its directory
@@ -1053,6 +1123,15 @@ pub(super) fn inside_project(path: &str) -> bool {
     !path.starts_with("../") && path != ".." && !Path::new(path).is_absolute()
 }
 
+/// Whether npm links the folder at `path`, from the project root, that `spec` asks for, and
+/// doesn't copy it. Under `install-links` it links only what lies inside the project, and
+/// only for a specifier that starts with a dot (`#nodeFromSpec` in arborist). A workspace's
+/// projects are linked whatever this says.
+pub fn links_folder(spec: &str, path: &str) -> bool {
+    !aube_util::engine_context().npm_copies_folders
+        || (spec.starts_with("file:./") || spec.starts_with("file:../")) && inside_project(path)
+}
+
 /// An importer's required peers that no dependency section already
 /// declares, as (name, range) — the ones npm 7+ auto-installs into an
 /// ancestor `node_modules/` and that aube's own resolver seeds onto the
@@ -1063,11 +1142,14 @@ pub(super) fn inside_project(path: &str) -> bool {
 /// workspace member with a peer as `manifest adds <peer>@<range>` under
 /// `--frozen-lockfile` (apollo-server's `@apollo/cache-control-types`,
 /// socket.io's cluster adapter). An optional peer (`peerDependenciesMeta`)
-/// is never auto-installed, so it stays out.
+/// is never auto-installed, so it stays out, and so does every peer without
+/// `has_peers`.
 fn required_peers_not_declared(
     entry: &RawNpmPackage,
+    has_peers: bool,
 ) -> impl Iterator<Item = (&String, &String)> + '_ {
-    entry.peer_dependencies.iter().filter(|(name, _)| {
+    let peers = has_peers.then_some(&entry.peer_dependencies);
+    peers.into_iter().flatten().filter(|(name, _)| {
         !entry
             .peer_dependencies_meta
             .get(*name)
@@ -1156,6 +1238,8 @@ pub(super) fn lift_legacy_to_packages(
 
     RawNpmLockfile {
         lockfile_version: Some(1),
+        name: None,
+        version: None,
         packages,
     }
 }
@@ -1304,6 +1388,31 @@ fn lift_legacy_tree(
         out.entry(location.clone()).or_insert(entry);
         lift_legacy_tree(&dep.dependencies, &location, children_in_folder, out);
     }
+}
+
+/// Where the tree of a version 1 lockfile has each package and link, as the entries of a later
+/// one. They have what tells a copy, and nothing else.
+pub(super) fn version_1_places(
+    dependencies: &serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<String, super::existing::Entry> {
+    let mut packages = BTreeMap::new();
+    let tree = serde_json::Value::Object(dependencies.clone());
+    if let Ok(tree) = serde_json::from_value(tree) {
+        lift_legacy_tree(&tree, "", false, &mut packages);
+    }
+    let places = packages.into_iter().map(|(at, package)| {
+        let entry = if package.link {
+            json!({ "resolved": package.resolved, "link": true })
+        } else {
+            // The graph has a package without a version under this one too.
+            let version = package.version.as_deref().unwrap_or("0.0.0");
+            json!({ "version": version, "inBundle": package.in_bundle })
+        };
+        (at, entry)
+    });
+    places
+        .filter_map(|(at, entry)| Some((at, entry.as_object()?.clone())))
+        .collect()
 }
 
 /// What npm 5 and 6 write as the `version` of an entry that isn't the registry's
@@ -1467,37 +1576,33 @@ impl<'de: 'a, 'a> serde::Deserialize<'de> for Members<'a> {
     }
 }
 
-/// Rewrite every `packages` key and every `link.resolved` target to its
-/// canonical project-relative form (see [`canonical_install_path`]) so
+/// Rewrite every `packages` key and every link's target to its canonical
+/// project-relative form (see [`canonical_install_path`]) so
 /// `--prefix`-written lockfiles read identically to in-directory ones.
 /// A no-op where npm wrote project-relative paths. There a path that climbs
 /// belongs to a linked folder outside the project, whose own
 /// `../shared/node_modules/foo` must not pass for the project's `foo`.
-pub(super) fn normalize_install_path_prefixes(raw: &mut super::raw::RawNpmLockfile) {
-    let mut installed = raw
-        .packages
+///
+/// `link_target` gives the `resolved` of a link. That of any other package is an address,
+/// which stays as it is.
+pub(super) fn normalize_install_path_prefixes<E>(
+    packages: &mut BTreeMap<String, E>,
+    link_target: impl Fn(&mut E) -> Option<&mut String>,
+) {
+    let mut installed = packages
         .keys()
         .filter(|path| path.contains("node_modules/"));
     if installed.any(|path| canonical_install_path(path) == path.as_str()) {
         return;
     }
-
-    let old = std::mem::take(&mut raw.packages);
-    for (key, mut pkg) in old {
-        // Only `link.resolved` is an install-path target that must be
-        // canonicalized to match the rewritten keys. A non-link
-        // `resolved` is a tarball URL and must be left verbatim.
-        if pkg.link
-            && let Some(resolved) = pkg.resolved.as_deref()
-        {
-            let canonical = canonical_install_path(resolved);
-            if canonical != resolved {
-                pkg.resolved = Some(canonical.to_string());
-            }
+    for (path, mut entry) in std::mem::take(packages) {
+        if let Some(target) = link_target(&mut entry) {
+            *target = canonical_install_path(target).to_string();
         }
-        let canonical_key = canonical_install_path(&key).to_string();
         // First write wins, mirroring the rest of the reader's
         // dedupe-by-canonical-path behavior.
-        raw.packages.entry(canonical_key).or_insert(pkg);
+        packages
+            .entry(canonical_install_path(&path).to_string())
+            .or_insert(entry);
     }
 }

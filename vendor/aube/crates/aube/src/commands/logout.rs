@@ -1,4 +1,4 @@
-//! `aube logout` — remove a registry auth token from the user's `~/.npmrc`.
+//! `aube logout` — remove a registry auth token from the user's `.npmrc`.
 //!
 //! Inverse of `aube login`. Strips `//host/:_authToken` or
 //! `//host/:@scope:_authToken` (and, when a `--scope` is passed, the
@@ -59,11 +59,13 @@ pub async fn run(args: LogoutArgs) -> miette::Result<()> {
     let places = NpmConfig::login_places(&cwd, &registry, args.scope.as_deref());
     match (removed, places.is_empty()) {
         (true, true) => eprintln!("Logged out of {registry}"),
-        (true, false) => eprintln!("Removed the login for {registry} from ~/.npmrc"),
+        (true, false) => {
+            eprintln!("Removed the login for {registry} from {}", path.display())
+        }
         (false, true) if had_npmrc => {
             eprintln!("No credentials found for {registry}; nothing to do")
         }
-        (false, true) => eprintln!("No ~/.npmrc to edit; nothing to do"),
+        (false, true) => eprintln!("No {} to edit; nothing to do", path.display()),
         (false, false) => {}
     }
     for place in places {

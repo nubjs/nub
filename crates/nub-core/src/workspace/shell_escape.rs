@@ -85,6 +85,36 @@ fn strip_leading_empty_quote_pairs(s: &str) -> String {
     s[2 * strip..].to_string()
 }
 
+/// Double quotes around an argument, which a Windows program takes off again. Backslash and
+/// quote handling per
+/// blogs.msdn.microsoft.com/.../everyone-quotes-command-line-arguments-the-wrong-way.
+fn double_quoted(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut r = String::from("\"");
+    let mut i = 0;
+    loop {
+        let mut slash_count = 0;
+        while i < chars.len() && chars[i] == '\\' {
+            i += 1;
+            slash_count += 1;
+        }
+        if i == chars.len() {
+            r.push_str(&"\\".repeat(slash_count * 2));
+            break;
+        }
+        if chars[i] == '"' {
+            r.push_str(&"\\".repeat(slash_count * 2 + 1));
+            r.push('"');
+        } else {
+            r.push_str(&"\\".repeat(slash_count));
+            r.push(chars[i]);
+        }
+        i += 1;
+    }
+    r.push('"');
+    r
+}
+
 /// `cmd.exe` single-argument escape, ported from npm's `escape.cmd`. Quotes
 /// whitespace/`"` per the MS command-line rules, then prefixes cmd metacharacters
 /// with `^`. `double_escape` repeats the `^` pass — npm does this when the script
@@ -94,39 +124,11 @@ fn cmd(input: &str, double_escape: bool) -> String {
         return "\"\"".to_string();
     }
 
-    let chars: Vec<char> = input.chars().collect();
-    let needs_quotes = chars
-        .iter()
-        .any(|&c| matches!(c, ' ' | '\t' | '\n' | '\u{0B}' | '"'));
-
-    let mut result = if !needs_quotes {
-        input.to_string()
+    let needs_quotes = input.contains([' ', '\t', '\n', '\u{0B}', '"']);
+    let mut result = if needs_quotes {
+        double_quoted(input)
     } else {
-        // Backslash/quote handling per
-        // blogs.msdn.microsoft.com/.../everyone-quotes-command-line-arguments-the-wrong-way.
-        let mut r = String::from("\"");
-        let mut i = 0;
-        loop {
-            let mut slash_count = 0;
-            while i < chars.len() && chars[i] == '\\' {
-                i += 1;
-                slash_count += 1;
-            }
-            if i == chars.len() {
-                r.push_str(&"\\".repeat(slash_count * 2));
-                break;
-            }
-            if chars[i] == '"' {
-                r.push_str(&"\\".repeat(slash_count * 2 + 1));
-                r.push('"');
-            } else {
-                r.push_str(&"\\".repeat(slash_count));
-                r.push(chars[i]);
-            }
-            i += 1;
-        }
-        r.push('"');
-        r
+        input.to_string()
     };
 
     result = caret_escape(&result);
@@ -173,6 +175,32 @@ pub fn splice_args(body: &str, args: &[String], is_cmd: bool, path: &OsStr) -> S
         }
     }
     full
+}
+
+/// A command for somebody to copy into their own shell: `program`, and each of `args` as
+/// one word, so that the `>` of a version range isn't read as a redirect.
+pub fn command_to_copy(program: &str, args: &[impl AsRef<str>]) -> String {
+    let words = args
+        .iter()
+        .map(|arg| word_to_copy(arg.as_ref(), cfg!(windows)));
+    std::iter::once(program.to_string())
+        .chain(words)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// On Windows the shell is `cmd`, PowerShell or Git Bash, and double quotes are all that
+/// the three read the same way.
+fn word_to_copy(arg: &str, windows: bool) -> String {
+    if !windows {
+        return sh(arg);
+    }
+    let special = |c: char| c.is_whitespace() || "&|<>^(){};,'`$\"#*?~".contains(c);
+    if arg.is_empty() || arg.contains(special) {
+        double_quoted(arg)
+    } else {
+        arg.to_string()
+    }
 }
 
 /// Does a script body start a `.cmd` or `.bat` file, as every program in
@@ -252,6 +280,25 @@ mod tests {
     #[test]
     fn cmd_empty_string_is_quoted_empty() {
         assert_eq!(cmd("", false), "\"\"");
+    }
+
+    #[test]
+    fn a_word_to_copy_is_quoted_for_the_shells_of_the_system() {
+        for (arg, unix, windows) in [
+            (
+                "@nubjs/nub@latest",
+                "@nubjs/nub@latest",
+                "@nubjs/nub@latest",
+            ),
+            ("ms@>=2", "'ms@>=2'", r#""ms@>=2""#),
+            ("^1 || ^2", "'^1 || ^2'", r#""^1 || ^2""#),
+            (r"C:\my app\", r"'C:\my app\'", r#""C:\my app\\""#),
+            ("", "''", "\"\""),
+        ] {
+            assert_eq!(word_to_copy(arg, false), unix);
+            assert_eq!(word_to_copy(arg, true), windows);
+        }
+        assert_eq!(command_to_copy("nub", &["add", "ms"]), "nub add ms");
     }
 
     #[test]

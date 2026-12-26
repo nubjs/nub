@@ -244,7 +244,7 @@ fn apply_publish_config_overrides(manifest_json: &mut serde_json::Value) -> bool
         return false;
     }
     if config.is_empty() {
-        root.remove("publishConfig");
+        root.shift_remove("publishConfig");
     }
     root.extend(overrides);
     true

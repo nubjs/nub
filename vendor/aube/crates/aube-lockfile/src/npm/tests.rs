@@ -2776,6 +2776,37 @@ fn test_write_byte_identical_to_native_npm_with_importer_peers() {
     }
 }
 
+/// npm 12.2.3's lockfile of a project that patches a dependency, a package below two others,
+/// and one by a range: each has the patch in its entry, and the version is 4.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_patches() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/npm-native-patched.json");
+    let original = std::fs::read_to_string(&fixture)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let graph = parse(&fixture).unwrap();
+    let manifest: aube_manifest::PackageJson = serde_json::from_str(
+        r#"{
+            "name": "p",
+            "version": "1.0.0",
+            "dependencies": {
+                "react": "18.3.1",
+                "react-dom": "18.3.1",
+                "use-sync-external-store": "1.2.0"
+            }
+        }"#,
+    )
+    .unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    write(tmp.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(tmp.path()).unwrap();
+    assert!(
+        written == original,
+        "expected:\n{original}\ngot:\n{written}"
+    );
+}
+
 /// npm formats a lockfile as it finds the project's `package.json`, whatever
 /// the lockfile it replaces had: with its indentation and line ending, or with
 /// two spaces and `\n` where that is on one line.
@@ -5657,6 +5688,59 @@ fn test_npm_workspace_root_gaining_its_first_dependency_is_drift() {
     }
 }
 
+/// npm links the root into its own `node_modules` where `workspaces` lists it as `.`, and
+/// `npm ci` refuses a lockfile without that link (npm 11.21.3 and 12.2.3).
+#[test]
+fn the_root_links_itself_where_the_workspace_lists_it() {
+    let project = |workspaces: &str| {
+        format!(r#"{{"name":"app","version":"1.0.0","workspaces":{workspaces}}}"#)
+    };
+    let manifest = |json: &str| serde_json::from_str::<aube_manifest::PackageJson>(json).unwrap();
+    let unlisted = r#"["./","packages/*"]"#;
+    for (workspaces, is_listed) in [
+        (r#"[".","packages/*"]"#, true),
+        (r#"{"packages":[".","packages/*"]}"#, true),
+        (unlisted, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package-lock.json");
+        std::fs::create_dir_all(dir.path().join("packages/one")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/one/package.json"),
+            r#"{"name":"one","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let root = manifest(&project(workspaces));
+        let importers = [".", "packages/one"].map(|it| (it.to_string(), Vec::new()));
+        let graph = LockfileGraph {
+            importers: importers.into(),
+            ..Default::default()
+        };
+        write(&path, &graph, &root).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let locked: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let link = locked["packages"].get("node_modules/app");
+        let own = serde_json::json!({ "resolved": "", "link": true });
+        assert_eq!(link, is_listed.then_some(&own), "{text}");
+
+        let graph = super::read::parse(&path, &root).unwrap();
+        let rows = graph.importers["."].iter();
+        let rows: Vec<_> = rows
+            .map(|row| (row.name.as_str(), graph.link_importer(row)))
+            .collect();
+        let expected = [("app", Some(".")), ("one", Some("packages/one"))];
+        assert_eq!(rows, expected[usize::from(!is_listed)..], "{workspaces}");
+        assert_eq!(graph.check_root_link(&root), DriftStatus::Fresh);
+        let other = if is_listed { unlisted } else { r#"["."]"# };
+        assert_ne!(
+            graph.check_root_link(&manifest(&project(other))),
+            DriftStatus::Fresh,
+            "{workspaces} to {other}"
+        );
+    }
+}
+
 /// A root link holds its name at the root: npm nests every other package of
 /// that name under what depends on it, here a linked directory's `^6` and a
 /// registry package's `^3`. Two names for one directory each get a link, and
@@ -6536,14 +6620,15 @@ fn test_a_member_s_link_to_another_member_is_its_own_edge() {
             [(link.to_string(), Dev, Some("packages/b".to_string()))],
             "{fixture}"
         );
-        let recorded: BTreeMap<(DepType, String), String> = recorded
-            .iter()
-            .map(|(section, name, spec)| ((*section, name.to_string()), spec.to_string()))
-            .collect();
-        assert_eq!(
-            graph.recorded_declarations["packages/a"], recorded,
-            "{fixture}"
-        );
+        let entry = &graph.recorded_projects["packages/a"];
+        for (section, field) in [(Production, "dependencies"), (Dev, "devDependencies")] {
+            let declared = recorded.iter().filter(|(of, ..)| *of == section);
+            let declared: serde_json::Map<_, _> = declared
+                .map(|(_, name, spec)| (name.to_string(), serde_json::json!(spec)))
+                .collect();
+            let recorded = entry.get(field).and_then(|it| it.as_object());
+            assert_eq!(recorded.cloned().unwrap_or_default(), declared, "{fixture}");
+        }
         if rewrite {
             assert_writes_native_npm(&path, &manifest);
         }
@@ -7748,6 +7833,142 @@ fn test_write_orders_directories_outside_ascii_as_npm_does() {
     }
 }
 
+/// A lockfile can say more of one copy than of another, and the graph has one record of
+/// both. npm leaves each as it is, whatever the registry says of the version today.
+#[test]
+fn a_rewrite_leaves_each_copy_as_the_lockfile_has_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("package-lock.json");
+    let lock = serde_json::json!({
+        "name": "app",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "dependencies": { "a": "1.0.0", "b": "2.0.0", "c": "1.0.0" } },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "b": "^1.0.0" } },
+            "node_modules/a/node_modules/b": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/b/-/b-1.0.0.tgz",
+                "integrity": "sha1-qqqqqqqqqqqqqqqqqqqqqqqqqqo=",
+                "license": "MIT",
+            },
+            "node_modules/b": { "version": "2.0.0" },
+            "node_modules/c": { "version": "1.0.0", "dependencies": { "b": "^1.0.0" } },
+            "node_modules/c/node_modules/b": { "version": "1.0.0" },
+        },
+    });
+    let rewritten = |edit: &dyn Fn(&mut LockedPackage)| -> serde_json::Value {
+        let mut before = lock.clone();
+        // The tree says otherwise.
+        before["packages"]["node_modules/c/node_modules/b"]["dev"] = true.into();
+        std::fs::write(&path, before.to_string()).unwrap();
+        let mut graph = parse(&path).unwrap();
+        edit(graph.packages.get_mut("b@1.0.0").unwrap());
+        let manifest = serde_json::from_value(lock["packages"][""].clone()).unwrap();
+        write(&path, &graph, &manifest).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+    };
+
+    let deprecated = |b: &mut LockedPackage| b.deprecated = Some("no longer kept up".into());
+    assert_eq!(rewritten(&deprecated), lock);
+
+    // What an install has found out is news for both.
+    let found = "sha512-ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddQ==";
+    let repaired = rewritten(&|b| b.integrity = Some(found.into()));
+    for copy in ["node_modules/a", "node_modules/c"] {
+        let b = &repaired["packages"][format!("{copy}/node_modules/b")];
+        assert_eq!(b["integrity"], found, "{copy}");
+    }
+    let mirror = "https://npm.example.com/b/-/b-1.0.0.tgz";
+    let moved = rewritten(&|b| b.tarball_url = Some(mirror.into()));
+    let b = &moved["packages"]["node_modules/a/node_modules/b"];
+    assert_eq!(b["resolved"], mirror);
+    let needs = rewritten(&|b| {
+        b.dependencies.insert("c".into(), "1.0.0".into());
+        b.declared_dependencies.insert("c".into(), "^1.0.0".into());
+    });
+    let b = &needs["packages"]["node_modules/a/node_modules/b"];
+    assert_eq!(b["dependencies"], serde_json::json!({ "c": "^1.0.0" }));
+
+    // A rule of the project's can change nothing but this.
+    let ruled = rewritten(&|b| {
+        b.applied_extension = Some(Box::new(crate::AppliedExtension {
+            selector: Some("b@1".to_string()),
+            peer_dependencies_meta: vec!["p".to_string()],
+            ..Default::default()
+        }));
+    });
+    let b = &ruled["packages"]["node_modules/a/node_modules/b"];
+    let applied = serde_json::json!({ "peerDependenciesMeta": ["p"], "selector": "b@1" });
+    assert_eq!(b["packageExtensionsApplied"], applied);
+}
+
+/// Version 4 has fields that go with others, which the writer does not know.
+#[test]
+fn an_entry_of_version_4_is_written_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("package-lock.json");
+    let lock = serde_json::json!({
+        "lockfileVersion": 4,
+        "packages": {
+            "": { "dependencies": { "a": "1.0.0" } },
+            "node_modules/a": { "version": "1.0.0", "patched": { "path": "patches/a.patch" } },
+        },
+    });
+    std::fs::write(&path, lock.to_string()).unwrap();
+    let manifest = serde_json::from_value(lock["packages"][""].clone()).unwrap();
+    write(&path, &parse(&path).unwrap(), &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(written["lockfileVersion"], 4);
+    let entry = &written["packages"]["node_modules/a"];
+    assert_eq!(*entry, serde_json::json!({ "version": "1.0.0" }));
+}
+
+/// npm leaves a version 2 lockfile as one, with the older `dependencies` section beside the
+/// entries (`npm-native-version-2.json`, by npm 11). That section has the range that an
+/// override makes of a dependency's, which the entries lack.
+#[test]
+fn test_rewrite_keeps_version_2_and_its_older_section() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-version-2.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"a":"^1.0.0","b":"^2.0.0","b-old":"npm:b@1.0.0","fold":"file:./fold","needs":"1.0.0"},"devDependencies":{"d":"1.0.0","dd":"1.0.0"},"optionalDependencies":{"@s/x":"^1.0.0"},"overrides":{"c":"1.0.0"}}"#,
+            ),
+            (
+                "fold",
+                r#"{"name":"fold","version":"1.0.0","dependencies":{"b":"1.0.0"},"devDependencies":{"dd":"1.0.0"}}"#,
+            ),
+            (
+                "packages/one",
+                r#"{"name":"one","version":"1.0.0","dependencies":{"b":"^1.0.0","two":"^1.0.0"},"devDependencies":{"dd":"1.0.0"}}"#,
+            ),
+            (
+                "packages/two",
+                r#"{"name":"two","version":"1.0.0","peerDependencies":{"b":"*"}}"#,
+            ),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    // Where the section isn't there to take them from, the ranges are the packages' own.
+    let mut lock: serde_json::Value = serde_json::from_str(&original).unwrap();
+    let mut want = lock.clone();
+    want["dependencies"]["b"]["requires"]["c"] = "1.x".into();
+    want["dependencies"]["dd"]["requires"]["c"] = "*".into();
+    lock.as_object_mut().unwrap().shift_remove("dependencies");
+    std::fs::write(&path, lock.to_string()).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written, want);
+}
+
 fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {
     let original = std::fs::read_to_string(path).unwrap();
     let graph = super::read::parse(path, manifest).unwrap();
@@ -7827,6 +8048,80 @@ proptest::proptest! {
             .map(|dep| dep.name.as_str())
             .collect();
         proptest::prop_assert_eq!(rows, ["is-number"], "{}", spec);
+    }
+}
+
+/// The checksum of a repository's archive depends on who made it, and npm leaves it out of
+/// some entries. The commit says whether the package is still the same.
+#[test]
+fn a_rewrite_keeps_the_entry_of_a_repository_at_the_same_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let manifest = manifest_with_deps(&[("repo", "github:acme/repo")]);
+    let entry = |commit: &str, integrity: Option<&str>| {
+        let commit = commit.repeat(40);
+        let mut entry = serde_json::json!({
+            "version": "1.0.0",
+            "resolved": format!("git+ssh://git@github.com/acme/repo.git#{commit}"),
+        });
+        if let Some(integrity) = integrity {
+            entry["integrity"] = integrity.into();
+        }
+        entry
+    };
+    let lock = |entry: &serde_json::Value| {
+        let root = serde_json::json!({ "dependencies": { "repo": "github:acme/repo" } });
+        let packages = serde_json::json!({ "": root, "node_modules/repo": entry });
+        let lock = serde_json::json!({ "lockfileVersion": 3, "packages": packages });
+        std::fs::write(&path, lock.to_string()).unwrap();
+    };
+    for checksum in [None, Some("sha512-npm")] {
+        for commit in ["a", "b"] {
+            let (recorded, resolved) = (entry("a", checksum), entry(commit, Some("sha512-nub")));
+            lock(&resolved);
+            let graph = parse(&path).unwrap();
+            lock(&recorded);
+            write(&path, &graph, &manifest).unwrap();
+            let written = lock_packages(&std::fs::read_to_string(&path).unwrap());
+            let expected = if commit == "a" { recorded } else { resolved };
+            assert_eq!(written["node_modules/repo"], expected);
+        }
+    }
+}
+
+/// npm links the folder that a project's manifest names, wherever its lockfile has the
+/// link going, and the manifest can have the whole path.
+#[test]
+fn a_link_leads_to_the_folder_that_the_manifest_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let content = r#"{
+  "name": "root",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "root" },
+    "libs/lib": { "version": "1.0.0" },
+    "node_modules/lib": { "resolved": "../lib", "link": true }
+  }
+}"#;
+    std::fs::write(&path, content).unwrap();
+    let whole = tmp.path().join("libs").join("lib").display().to_string();
+    let declared = [
+        "./libs/lib",
+        "file:libs/lib",
+        &whole,
+        &format!("file:{whole}"),
+    ];
+    for spec in declared.map(String::from) {
+        let manifest = aube_manifest::PackageJson {
+            dependencies: [("lib".to_string(), spec.clone())].into(),
+            ..Default::default()
+        };
+        let projects = [(".".to_string(), manifest.clone())];
+        let graph = parse_for_projects(&path, &manifest, &projects, &[]).unwrap();
+        let lib = &graph.packages[&graph.importers["."][0].dep_path];
+        let link = LocalSource::Link("libs/lib".into());
+        assert_eq!(lib.local_source, Some(link), "{spec}");
     }
 }
 
@@ -8014,6 +8309,49 @@ fn test_write_puts_a_plug_above_a_package_that_needs_other_versions_of_its_peers
         "node_modules/r 2.0.0",
     ];
     assert_eq!(write_with("2.0.0"), one);
+}
+
+/// `pass` brings a plug and has the plug's peer itself. The plug goes by what suits `pass`,
+/// though that isn't in its range. npm leaves such a peer as it is, and `npm ci` takes it.
+#[test]
+fn test_write_puts_a_plug_by_the_peer_of_the_package_that_brings_it() {
+    let root = [("mid", "1.0.0"), ("needs", "1.0.0"), ("old", "1.0.0")];
+    let mut graph = registry_graph(
+        &[
+            ("h", "1.1.0", &[]),
+            ("h", "1.4.0", &[]),
+            ("mid", "1.0.0", &[("pass", "1.0.0")]),
+            ("needs", "1.0.0", &[("h", "1.4.0")]),
+            ("old", "1.0.0", &[]),
+            ("pass", "1.0.0", &[("plug", "1.0.0")]),
+            ("plug", "1.0.0", &[]),
+        ],
+        &root,
+    );
+    for (name, range, version) in [
+        ("old", "<1.2.0", "1.1.0"),
+        ("pass", "^1.0.0", "1.1.0"),
+        ("plug", ">=1.4.0", "1.4.0"),
+    ] {
+        let package = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
+        package.dependencies.insert("h".into(), version.into());
+        package.peer_dependencies.insert("h".into(), range.into());
+    }
+    let needs = graph.packages.get_mut("needs@1.0.0").unwrap();
+    let declared = &mut needs.declared_dependencies;
+    declared.insert("h".into(), "^1.0.0".into());
+    assert_eq!(
+        fresh_npm_write(&graph, &root).1,
+        [
+            "node_modules/h 1.1.0",
+            "node_modules/mid 1.0.0",
+            "node_modules/needs 1.0.0",
+            "node_modules/needs/node_modules/h 1.4.0",
+            "node_modules/old 1.0.0",
+            "node_modules/pass 1.0.0",
+            "node_modules/plug 1.0.0",
+        ]
+    );
 }
 
 /// npm 11.19.0's lock for crossing peer sets in nested members: `t` takes
@@ -8864,7 +9202,8 @@ fn misresolved(graph: &LockfileGraph, written: &str) -> Vec<String> {
 /// unmet, with a warning or under `--force`, where a copy that something
 /// else takes is in its way. Which of the two came first is history the tree
 /// does not record, so a peer edge is wrong only where it finds nothing or a
-/// copy no other edge takes. The count is of the other unmet ones.
+/// copy no other edge takes. An optional one can find nothing, as npm installs
+/// nothing for it. The count is of the other unmet ones.
 fn misresolved_edges(graph: &LockfileGraph, written: &str, peers: bool) -> (Vec<String>, usize) {
     let doc: serde_json::Value = serde_json::from_str(written).unwrap();
     let packages: BTreeMap<String, serde_json::Value> = doc["packages"]
@@ -8892,13 +9231,14 @@ fn misresolved_edges(graph: &LockfileGraph, written: &str, peers: bool) -> (Vec<
     // What each entry's edges take, and which of them are peer edges: of
     // every copy, an extraneous one too, whose edges npm counts while it
     // places the rest though nothing it takes is checked.
-    let edges: Vec<(&String, BTreeMap<String, String>, BTreeSet<String>)> = packages
+    type Edges<'a> = (&'a String, BTreeMap<String, String>, BTreeMap<String, bool>);
+    let edges: Vec<Edges> = packages
         .iter()
         .filter(|(_, entry)| entry["link"] != true)
         .map(|(path, entry)| {
             if !path.contains("node_modules/") {
                 let wants = importers[if path.is_empty() { "." } else { path }].clone();
-                return (path, wants, BTreeSet::new());
+                return (path, wants, BTreeMap::new());
             }
             let name = package_name_from_install_path(path).unwrap();
             let pkg = &graph.packages[&format!("{name}@{}", entry["version"].as_str().unwrap())];
@@ -8906,7 +9246,10 @@ fn misresolved_edges(graph: &LockfileGraph, written: &str, peers: bool) -> (Vec<
                 .peer_dependencies
                 .keys()
                 .filter(|peer| !pkg.declared_dependencies.contains_key(*peer))
-                .cloned()
+                .map(|peer| {
+                    let meta = pkg.peer_dependencies_meta.get(peer);
+                    (peer.clone(), meta.is_some_and(|meta| meta.optional))
+                })
                 .collect();
             let wants = pkg
                 .dependencies
@@ -8935,7 +9278,7 @@ fn misresolved_edges(graph: &LockfileGraph, written: &str, peers: bool) -> (Vec<
     for (path, wants, peer_edges) in &edges {
         let extraneous = packages[path.as_str()]["extraneous"] == true;
         for (dep, want) in wants {
-            let peer = peer_edges.contains(dep);
+            let peer = peer_edges.contains_key(dep);
             if !peers && peer {
                 continue;
             }
@@ -8950,7 +9293,8 @@ fn misresolved_edges(graph: &LockfileGraph, written: &str, peers: bool) -> (Vec<
             if got == *want {
                 continue;
             }
-            if peer && (extraneous || displaced(path, dep, &got)) {
+            let left_out = got == "nothing" && peer_edges.get(dep) == Some(&true);
+            if left_out || peer && (extraneous || displaced(path, dep, &got)) {
                 conflicts += 1;
             } else if !extraneous {
                 wrong.push(format!("{path:?} -> {dep}: wants {want}, resolves {got}"));
@@ -9348,8 +9692,8 @@ fn kinds() -> impl proptest::strategy::Strategy<Value = Kinds> {
 
 /// Makes some edges of a workspace [`generated_workspace`] built optional or
 /// dev: of the package with index `i`, the edge to name `n` of `p q r s t`
-/// an optional dependency, or where `optional_peers` holds an optional peer,
-/// where `kinds.0[i * 5 + n]` is 3; of the root and then each member, its
+/// an optional dependency, or for a peer an optional peer, where
+/// `kinds.0[i * 5 + n]` is 3; of the root and then each member, its
 /// row of name `n` (5 for a link) a devDependency where `kinds.1[k * 6 + n]`
 /// is 1 and an optional one where it is 2. The manifests follow the rows.
 fn with_kinds(
@@ -9357,7 +9701,6 @@ fn with_kinds(
     graph: &mut LockfileGraph,
     manifest: &mut aube_manifest::PackageJson,
     (packages, importers): &Kinds,
-    optional_peers: bool,
 ) {
     const NAMES: [&str; 5] = ["p", "q", "r", "s", "t"];
     let index = |name: &str| NAMES.iter().position(|n| *n == name).unwrap();
@@ -9372,10 +9715,8 @@ fn with_kinds(
                 continue;
             }
             if pkg.peer_dependencies.contains_key(&dep) {
-                if optional_peers {
-                    pkg.peer_dependencies_meta
-                        .insert(dep, crate::PeerDepMeta { optional: true });
-                }
+                pkg.peer_dependencies_meta
+                    .insert(dep, crate::PeerDepMeta { optional: true });
             } else {
                 pkg.optional_dependencies.insert(dep.clone(), value);
                 pkg.declared_optional.insert(dep);
@@ -9416,6 +9757,15 @@ fn with_kinds(
             std::fs::write(dir.join(path).join("package.json"), json.to_string()).unwrap();
         }
     }
+}
+
+fn without_flags(written: &str) -> serde_json::Value {
+    let mut doc: serde_json::Value = serde_json::from_str(written).unwrap();
+    for entry in doc["packages"].as_object_mut().unwrap().values_mut() {
+        let entry = entry.as_object_mut().unwrap();
+        entry.retain(|field, _| !["dev", "devOptional", "optional"].contains(&field.as_str()));
+    }
+    doc
 }
 
 /// That every copy in the lockfile at `path` carries the flags the paths to
@@ -9679,11 +10029,60 @@ fn test_rewrite_leaves_a_peer_unmet_that_the_file_leaves_so() {
     let mut npm: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let entries = npm["packages"].as_object_mut().unwrap();
-    entries.remove("node_modules/s").unwrap();
+    entries.shift_remove("node_modules/s").unwrap();
     std::fs::write(&path, npm.to_string()).unwrap();
     write(&path, &graph, &manifest).unwrap();
     let written = std::fs::read_to_string(&path).unwrap();
     assert_eq!(copies_of("s", &written), Vec::<String>::new());
+}
+
+/// The required peers in `written` that a package finds in another version than `graph` has for
+/// it, each with whether a project asks for the package. npm can stop at one of those.
+fn refused_peers(graph: &LockfileGraph, written: &str) -> Vec<(bool, String)> {
+    let packages = lock_packages(written);
+    let projects = packages
+        .iter()
+        .filter(|(path, _)| !path.contains("node_modules/"));
+    let asked_for: BTreeSet<String> = projects
+        .flat_map(|(path, entry)| {
+            let sections = ["dependencies", "devDependencies", "optionalDependencies"];
+            let needs = sections
+                .map(|it| entry[it].as_object())
+                .into_iter()
+                .flatten();
+            let names = needs.flat_map(|needs| needs.keys());
+            names.filter_map(|name| super::layout::resolve_nested(path, name, &packages))
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for (path, entry) in &packages {
+        let Some(package) = package_name_from_install_path(path)
+            .and_then(|name| Some(format!("{name}@{}", entry["version"].as_str()?)))
+        else {
+            continue;
+        };
+        let package = &graph.packages[&package];
+        for (peer, _) in package.manifest_peer_dependencies() {
+            let meta = package.peer_dependencies_meta.get(peer);
+            let found = super::layout::resolve_nested(path, peer, &packages).map(|slot| {
+                // A link there can lead to a copy above.
+                let above = packages[&slot]["resolved"].as_str();
+                let above = above.and_then(|it| packages.get(it));
+                above.unwrap_or(&packages[&slot])["version"].clone()
+            });
+            if meta.is_none_or(|it| !it.optional)
+                && !package.declared_dependencies.contains_key(peer)
+                && let (Some(found), Some(version)) = (found, package.dependencies.get(peer))
+                && found != **version
+            {
+                refused.push((
+                    asked_for.contains(path),
+                    format!("{path} has the peer {peer} {version}, finds {found}"),
+                ));
+            }
+        }
+    }
+    refused
 }
 
 /// Where a lockfile has copies of `name`, each with its version, and links.
@@ -9769,23 +10168,22 @@ fn test_rewrite_moves_copies_as_npm_does() {
             "r",
             &["node_modules/r 3.0.0", "packages/t/node_modules/r 2.0.0"],
         ),
-        // The `s` 3 stays that hides an older one from `inner`'s `q` 1,
-        // whose peer that is.
+        // npm keeps the `s` 3 that hides an older one from `inner`'s `q` 1,
+        // whose peer that is. Nothing else needs the 3, so here it goes.
         (
             &[(3, &[(3, 2, true)])],
             [&[], &[(3, 2)], &[], &[(3, 3)]],
             [&[(1, 2)], &[], &[], &[(1, 1)]],
             "s",
-            &["packages/t/node_modules/s 3.0.0"],
+            &["node_modules/s 2.0.0"],
         ),
-        // The `q` 3 that `t` 2 has as a peer is not placed where the `q` 2
-        // beside it hides it.
+        // So it does with the `q` 2 beside `t` 2, whose peer `q` 3 is.
         (
             &[(7, &[(1, 2, false)]), (13, &[(1, 3, true)])],
             [&[], &[(1, 1)], &[(2, 3)], &[(2, 2)]],
             [&[], &[], &[(4, 2)], &[]],
             "q",
-            &["packages/t/node_modules/q 2.0.0"],
+            &["packages/t/node_modules/q 3.0.0"],
         ),
         // `a`'s `t` 1 and `inner` share the root's `p` 1. Pruned by path, the
         // copies would leave one below `inner`.
@@ -10224,7 +10622,7 @@ fn test_rewrite_drops_what_nothing_needs_whatever_is_left_of_the_file() {
             members.map(<[_]>::to_vec).into(),
         );
         let (mut graph, mut manifest) = generated_workspace(tmp.path(), &spec);
-        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds, true);
+        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds);
         write(&path, &graph, &manifest).unwrap();
         flagged_extraneous(&std::fs::read_to_string(&path).unwrap())
     };
@@ -10247,20 +10645,37 @@ fn assert_rewrite_holds(
 ) -> Result<(), proptest::test_runner::TestCaseError> {
     let dir = path.parent().unwrap();
     let (mut graph, mut manifest) = generated_workspace(dir, after);
-    with_kinds(dir, &mut graph, &mut manifest, kinds, false);
+    with_kinds(dir, &mut graph, &mut manifest, kinds);
     // As after a resolve. What the file has and nothing needs any more is gone.
     graph.retain_reached();
     write(path, &graph, &manifest).unwrap();
     assert_holds(&graph, &manifest, path, false)?;
     let written = std::fs::read_to_string(path).unwrap();
     proptest::prop_assert_eq!(flagged_extraneous(&written), Vec::<String>::new());
+    std::fs::remove_file(path).unwrap();
+    write(path, &graph, &manifest).unwrap();
+    let fresh = std::fs::read_to_string(path).unwrap();
+    let refused = refused_peers(&graph, &written);
+    let anew = refused_peers(&graph, &fresh);
+    let asked_for = |refused: &[(bool, String)]| refused.iter().filter(|it| it.0).count();
+    proptest::prop_assert!(
+        refused.len() <= anew.len() || asked_for(&refused) < asked_for(&anew),
+        "{:#?}\nin\n{}\nfrom nothing\n{}",
+        refused,
+        written,
+        fresh
+    );
     Ok(())
 }
 
 /// Inputs of the property below that a random one meets once in thousands of runs. In two, a copy
 /// goes when all is placed, and what needed it finds one that nobody has asked for its
-/// dependencies yet. In the third, a package loses what it was given. In the last, one is asked
-/// for what npm leaves until all is placed, and gets it only then.
+/// dependencies yet. In the third, a package loses what it was given. In the fourth, one is
+/// asked for what npm leaves until all is placed, and gets it only then. In the fifth, one has two
+/// peers in the way, and room for one. In the sixth, a copy comes upon the new version once what
+/// was in the way has gone, and the other copy needs it as well. In the seventh, two that nothing
+/// needs any more hold each other in the folder of a new package. In the last, only asking again
+/// helps, and no new tree.
 #[test]
 fn test_rewrite_asks_again_after_a_late_change() {
     // Each package by its index, with the name and the version that it needs; then its peers,
@@ -10293,6 +10708,58 @@ fn test_rewrite_asks_again_after_a_late_change() {
             [&[], &[], &[], &[(1, 3), (4, 3)]],
             &[(12, 1, 1)],
             [&[(0, 1), (1, 3)], &[(1, 2)], &[], &[(0, 3)]],
+        ),
+        (
+            &[(11, 0, 1), (11, 2, 3)],
+            &[(0, 3, 3), (7, 0, 2), (7, 3, 1)],
+            [&[(2, 3)], &[(2, 2)], &[], &[]],
+            &[(11, 0, 3), (11, 2, 2)],
+            [&[], &[(0, 1)], &[], &[]],
+        ),
+        (
+            &[
+                (1, 1, 2),
+                (1, 3, 3),
+                (4, 4, 2),
+                (5, 4, 3),
+                (7, 0, 2),
+                (13, 3, 3),
+            ],
+            &[(14, 3, 1)],
+            [&[(1, 3)], &[(0, 2)], &[], &[(1, 2)]],
+            &[(13, 3, 1)],
+            [&[], &[], &[], &[(4, 3), (2, 2)]],
+        ),
+        (
+            &[
+                (1, 1, 1),
+                (2, 3, 2),
+                (3, 2, 1),
+                (6, 3, 3),
+                (9, 1, 2),
+                (10, 1, 2),
+                (12, 2, 2),
+            ],
+            &[(3, 3, 1)],
+            [&[(3, 1)], &[], &[(4, 1)], &[(0, 2)]],
+            &[(6, 3, 2), (9, 1, 1), (10, 1, 1)],
+            [&[(3, 3)], &[], &[], &[(0, 3)]],
+        ),
+        (
+            &[
+                (1, 1, 3),
+                (1, 3, 1),
+                (3, 3, 3),
+                (5, 2, 1),
+                (6, 0, 2),
+                (11, 0, 2),
+                (12, 2, 1),
+                (14, 1, 1),
+            ],
+            &[(5, 3, 2), (9, 4, 3)],
+            [&[], &[(0, 2)], &[(0, 3)], &[(0, 2)]],
+            &[],
+            [&[(3, 1)], &[(0, 1)], &[(2, 2)], &[(4, 1), (1, 3)]],
         ),
     ] {
         let workspace =
@@ -10333,7 +10800,7 @@ proptest::proptest! {
     fn prop_fresh_npm_write_keeps_every_resolution(spec in generated(), kinds in kinds()) {
         let tmp = tempfile::tempdir().unwrap();
         let (mut graph, mut manifest) = generated_workspace(tmp.path(), &spec);
-        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds, true);
+        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds);
         let path = tmp.path().join("package-lock.json");
         let tree = super::tree(&path, &graph, &manifest);
         write(&path, &graph, &manifest).unwrap();
@@ -10346,15 +10813,14 @@ proptest::proptest! {
     /// A rewrite for changed importers keeps every resolution of the new
     /// graph but a peer's, which npm leaves unmet with a warning where the
     /// tree it starts from holds the peer's dependent where the peer cannot
-    /// go, and leaves nothing behind it no longer reaches; a rewrite of an
-    /// unchanged graph drops only what the first write left extraneous, as
-    /// npm's does, then changes nothing. A package keeps its
-    /// dependencies, as a published version does, but an update can give it other
-    /// versions of them. No peer is optional: npm's next install
-    /// leaves an optional peer a rewrite pruned missing, where a rewrite of
-    /// the same graph, which still resolves it, places it again
-    /// (`test_rewrite_prunes_what_only_an_optional_peer_reaches_once_flagged`
-    /// covers the prune).
+    /// go (but never more of them than a lockfile from nothing that npm
+    /// takes), and leaves nothing behind it no longer reaches; a rewrite of
+    /// an unchanged graph drops only what the first write left extraneous,
+    /// as npm's does, or finds room for a peer. The next one flags what an
+    /// optional peer finds in place of a copy that went, and leaves out one
+    /// that only an extraneous one made necessary, and then nothing changes.
+    /// A package keeps its dependencies, as a published version does, but an
+    /// update can give it other versions of them.
     #[test]
     fn prop_npm_rewrite_keeps_every_resolution(
         before in generated(),
@@ -10365,20 +10831,35 @@ proptest::proptest! {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("package-lock.json");
         let (mut graph, mut manifest) = generated_workspace(tmp.path(), &before);
-        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds, false);
+        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds);
         write(&path, &graph, &manifest).unwrap();
         let first = std::fs::read_to_string(&path).unwrap();
         let pruned = npm_pruned(&first);
         write(&path, &graph, &manifest).unwrap();
         let second = std::fs::read_to_string(&path).unwrap();
-        proptest::prop_assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&second).unwrap(),
-            pruned,
-            "{}",
-            first
-        );
+        // Two packages can push each other's peer out of one place, until one goes without.
+        if refused_peers(&graph, &second).len() >= refused_peers(&graph, &first).len() {
+            proptest::prop_assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&second).unwrap(),
+                pruned,
+                "{}",
+                first
+            );
+        }
         write(&path, &graph, &manifest).unwrap();
-        proptest::prop_assert_eq!(&std::fs::read_to_string(&path).unwrap(), &second);
+        let third = std::fs::read_to_string(&path).unwrap();
+        let extraneous = flagged_extraneous(&first);
+        let mut left = without_flags(&second);
+        let kept = lock_packages(&third);
+        left["packages"].as_object_mut().unwrap().retain(|place, _| {
+            let name = package_name_from_install_path(place);
+            let is_of = |other: &String| package_name_from_install_path(other) == name;
+            kept.contains_key(place) || !extraneous.iter().any(is_of)
+        });
+        proptest::prop_assert_eq!(without_flags(&third), left);
+        assert_holds(&graph, &manifest, &path, false)?;
+        write(&path, &graph, &manifest).unwrap();
+        proptest::prop_assert_eq!(&std::fs::read_to_string(&path).unwrap(), &third);
         let mut packages = before.0;
         for (deps, by) in packages.iter_mut().zip(moves) {
             for (_, version, _) in deps.iter_mut().filter(|(.., peer)| !peer) {

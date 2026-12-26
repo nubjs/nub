@@ -144,6 +144,97 @@ impl Materialization {
     }
 }
 
+/// `ctx` with what somebody chose alone: a host's own defaults are nobody's choice.
+fn chosen<'a>(ctx: &aube_settings::ResolveCtx<'a>) -> aube_settings::ResolveCtx<'a> {
+    aube_settings::ResolveCtx {
+        embedder_defaults: &[],
+        ..*ctx
+    }
+}
+
+/// Whether somebody chose the isolated layout, for which no other one stands in.
+pub(super) fn chose_isolated(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    use aube_settings::resolved::{NodeLinker, node_linker_explicit};
+    matches!(
+        node_linker_explicit(&chosen(ctx)),
+        Some(NodeLinker::Isolated)
+    )
+}
+
+/// The layout an install makes.
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub(super) node_linker: aube_linker::NodeLinker,
+    /// Whether its packages are links into the shared store.
+    pub(super) shared_store: bool,
+}
+
+impl Layout {
+    /// The layout that the project's drive can hold. The isolated one is made of
+    /// links. Where they don't work it gives way, unless somebody chose it: to
+    /// packages in the project if only the shared store is out of reach, else to
+    /// the flat layout.
+    pub(super) fn fit_to_drive(
+        self,
+        modules_dir: &Path,
+        virtual_store: &Path,
+        shared_virtual_store: &Path,
+        ctx: &aube_settings::ResolveCtx<'_>,
+    ) -> miette::Result<Self> {
+        use aube_codes::{errors, warnings};
+        use aube_linker::{NodeLinker, sys::dir_links_work};
+
+        if self.node_linker == NodeLinker::Hoisted {
+            return Ok(self);
+        }
+        let project_links_work = || dir_links_work(modules_dir, virtual_store);
+        let links_work = if self.shared_store {
+            dir_links_work(modules_dir, shared_virtual_store)
+        } else {
+            project_links_work()
+        };
+        if links_work {
+            return Ok(self);
+        }
+
+        let chose_shared =
+            aube_settings::resolved::enable_global_virtual_store(&chosen(ctx)) == Some(true);
+        if self.shared_store && project_links_work() {
+            let store = shared_virtual_store.display();
+            if chose_shared {
+                return Err(miette!(
+                    code = errors::ERR_AUBE_FOLDER_LINKS_UNSUPPORTED,
+                    help = "Set `enable-global-virtual-store=false` to keep the packages in the project.",
+                    "links from this folder to the shared store at {store} don't work"
+                ));
+            }
+            tracing::warn!(
+                code = warnings::WARN_AUBE_FOLDER_LINKS_UNSUPPORTED,
+                "Links from this folder to the shared store at {store} don't work, so the packages are in the project."
+            );
+            return Ok(Self {
+                shared_store: false,
+                ..self
+            });
+        }
+        if chose_shared || chose_isolated(ctx) {
+            return Err(miette!(
+                code = errors::ERR_AUBE_FOLDER_LINKS_UNSUPPORTED,
+                help = "Install with `--node-linker hoisted`, which needs no links.",
+                "the chosen `node_modules` layout is made of links, and links don't work in this folder"
+            ));
+        }
+        tracing::warn!(
+            code = warnings::WARN_AUBE_FOLDER_LINKS_UNSUPPORTED,
+            "Links don't work in this folder, so `node_modules` is flat, as with `node-linker=hoisted`."
+        );
+        Ok(Self {
+            node_linker: NodeLinker::Hoisted,
+            shared_store: false,
+        })
+    }
+}
+
 /// Reject the contradictory explicit request `enableGlobalVirtualStore=true`
 /// together with a layout that structurally excludes the shared store — an
 /// explicit `hoist=true` (which needs the project-local hidden tree) or
@@ -279,6 +370,11 @@ fn upsert_modules_metadata(
     existing: &[u8],
     fields: &[(&'static str, String)],
 ) -> std::io::Result<Vec<u8>> {
+    // An empty one says nothing that could be kept.
+    let existing = match existing.trim_ascii() {
+        [] => &b"{}"[..],
+        _ => existing,
+    };
     if let Ok(mut metadata) =
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(existing)
     {
@@ -804,17 +900,12 @@ impl PendingModeReset {
             "global virtual store {from} → {to}; removing {} and reinstalling from scratch",
             modules_dir_path.display()
         );
-        let keep = KeepPaths {
-            written: keep.to_vec(),
-            real: keep
-                .iter()
-                .filter_map(|path| std::fs::canonicalize(path).ok())
-                .collect(),
-        };
+        let keep = KeepPaths::of(keep);
         // First, or a reset cut short leaves state that describes what is gone.
         state::remove_state(&self.cwd).map_err(|e| {
             miette!("global virtual store transition: failed to remove install state: {e}")
         })?;
+        remove_packages(&self.aube_dir, &keep)?;
         remove_dir_all_except(&modules_dir_path, &keep).map_err(|e| {
             miette!(
                 "global virtual store transition: failed to remove {}: {e}",
@@ -833,12 +924,22 @@ impl PendingModeReset {
     }
 }
 
-struct KeepPaths {
+pub(super) struct KeepPaths {
     written: Vec<PathBuf>,
     real: Vec<PathBuf>,
 }
 
 impl KeepPaths {
+    pub(super) fn of(paths: &[PathBuf]) -> Self {
+        let real = paths.iter();
+        Self {
+            written: paths.to_vec(),
+            real: real
+                .filter_map(|path| std::fs::canonicalize(path).ok())
+                .collect(),
+        }
+    }
+
     /// Whether the entry at `written` (real location `real`) is kept or leads
     /// to something kept.
     fn covers(&self, written: &Path, real: &Path) -> bool {
@@ -849,6 +950,25 @@ impl KeepPaths {
     fn is_kept(&self, written: &Path, real: &Path) -> bool {
         self.written.iter().any(|k| k == written) || self.real.iter().any(|k| k == real)
     }
+}
+
+/// Remove the packages of the virtual store `aube_dir`, ahead of the tree that they are in. If
+/// that is cut short, the next install finds each package either whole or not at all.
+pub(super) fn remove_packages(aube_dir: &Path, keep: &KeepPaths) -> miette::Result<()> {
+    let real = std::fs::canonicalize(aube_dir).unwrap_or_else(|_| aube_dir.to_path_buf());
+    for (name, dir) in aube_store::entries_in(aube_dir) {
+        if keep.covers(&dir, &real.join(name)) {
+            continue;
+        }
+        aube_store::remove_entry(&dir).map_err(|error| {
+            let removed = format!("failed to remove {}: {error}", dir.display());
+            match aube_linker::still_open_help(&error) {
+                Some(help) => miette!(help = help, "{removed}"),
+                None => miette!("{removed}"),
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// [`remove_dir_all_if_exists`], sparing every kept path and the entries
@@ -872,21 +992,30 @@ fn remove_children_except(written: &Path, real: &Path, keep: &KeepPaths) -> std:
     }
     for entry in std::fs::read_dir(written)? {
         let entry = entry?;
-        let (child, child_real) = (entry.path(), real.join(entry.file_name()));
-        let kind = entry.file_type()?;
-        if keep.covers(&child, &child_real) {
-            // A real directory's location is its parent's plus its name; a
-            // symlink is not followed, so that holds for every recursion.
-            if kind.is_dir() {
-                remove_children_except(&child, &child_real, keep)?;
-            }
-        } else if kind.is_dir() {
-            std::fs::remove_dir_all(&child)?;
-        } else {
-            aube_util::fs::remove_link(&child)?;
-        }
+        let real = real.join(entry.file_name());
+        remove_entry_except(&entry.path(), &real, entry.file_type()?, keep)?;
     }
     Ok(())
+}
+
+pub(super) fn remove_entry_except(
+    entry: &Path,
+    real: &Path,
+    kind: std::fs::FileType,
+    keep: &KeepPaths,
+) -> std::io::Result<()> {
+    if keep.covers(entry, real) {
+        // A real directory's location is its parent's plus its name; a
+        // symlink is not followed, so that holds for every recursion.
+        match kind.is_dir() {
+            true => remove_children_except(entry, real, keep),
+            false => Ok(()),
+        }
+    } else if kind.is_dir() {
+        std::fs::remove_dir_all(entry)
+    } else {
+        aube_util::fs::remove_link(entry)
+    }
 }
 
 fn remove_dir_all_if_exists(path: &Path) -> std::io::Result<()> {
@@ -1247,6 +1376,15 @@ mod tests {
             "node_modules",
             Some(&store)
         ));
+    }
+
+    #[test]
+    fn metadata_that_lost_its_content_is_written_anew() {
+        let fields = owned_modules_metadata("/shared/store");
+        assert_eq!(
+            upsert_modules_metadata(b"", &fields).unwrap(),
+            upsert_modules_metadata(b"{}", &fields).unwrap()
+        );
     }
 
     #[test]

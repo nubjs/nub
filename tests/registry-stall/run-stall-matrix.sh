@@ -36,7 +36,7 @@ if [ ! -x "$NUB" ]; then
   exit 2
 fi
 
-# A binary that predates the stall bound is the failure mode this harness is
+# A binary that predates `fetchStallTimeout` is the failure mode this harness is
 # most likely to hit in practice, because the wrapper's target dir is a
 # content-hashed bucket that moves when a depended-on crate changes — so a
 # stale artifact can sit at the expected path looking perfectly valid. It would
@@ -126,15 +126,15 @@ run_case() {
 echo "nub: $NUB"
 echo
 
-# The default idle bound. Without fetchStallTimeout this took the whole
-# 300s fetchTimeout, which is what made #715 look like a permanent hang.
+# The default. It was 300s once, which is what made #715 look like a
+# permanent hang.
 run_case "default-60s"        "fetch-retries=0"                                        "" 55  90  some
 # Proves the .npmrc key reaches the client. Only a changed elapsed shows that.
-run_case "npmrc-5s"           "fetch-retries=0\nfetch-stall-timeout=5000"               "" 3   15  none
-# Same, via env. The AUBE_* spelling is inert under nub (env_prefix is None),
+run_case "npmrc-5s"           "fetch-retries=0\nfetch-timeout=5000"                     "" 3   15  none
+# Same, via env and the older name. The AUBE_* spelling is inert under nub (env_prefix is None),
 # so npm_config_* is the only env route and this is what guards it.
 run_case "env-20s"            "fetch-retries=0"     "npm_config_fetch_stall_timeout=20000" 17  40  some
-# 0 must DISABLE the idle bound and fall back to fetchTimeout alone.
+# 0 in the older name leaves the limit to fetchTimeout.
 run_case "disabled-falls-back" "fetch-retries=0\nfetch-stall-timeout=0\nfetch-timeout=30000" "" 27 55 some
 # fetchWarnTimeoutMs=0 is documented as disabling the warning; it must silence
 # the in-flight line too, without touching the bound.

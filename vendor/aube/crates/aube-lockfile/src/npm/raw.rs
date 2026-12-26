@@ -1,4 +1,5 @@
-use serde::Deserialize;
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
@@ -19,7 +20,45 @@ pub(super) struct RawNpmLockfile {
     #[serde(rename = "lockfileVersion", default)]
     pub(super) lockfile_version: Option<u32>,
     #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default)]
+    pub(super) version: Option<String>,
+    #[serde(default, deserialize_with = "entries")]
     pub(super) packages: BTreeMap<String, RawNpmPackage>,
+}
+
+/// The entries by install path, a project's with all it says
+/// ([`RawNpmPackage::as_recorded`]).
+fn entries<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, RawNpmPackage>, D::Error> {
+    struct Entries;
+    impl<'de> Visitor<'de> for Entries {
+        type Value = BTreeMap<String, RawNpmPackage>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of lockfile entries")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some(path) = map.next_key::<String>()? {
+                let entry = if path.contains("node_modules/") {
+                    map.next_value()?
+                } else {
+                    let recorded: serde_json::Map<_, _> = map.next_value()?;
+                    let entry = RawNpmPackage::deserialize(&recorded).map_err(A::Error::custom)?;
+                    RawNpmPackage {
+                        as_recorded: Some(recorded),
+                        ..entry
+                    }
+                };
+                entries.insert(path, entry);
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Entries)
 }
 
 /// Pre-npm-7 lockfile shape: `package-lock.json` `lockfileVersion 1`
@@ -88,6 +127,10 @@ impl RawNpmLegacyDep {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RawNpmPackage {
+    /// The whole entry of a project: the root, a member or a linked folder. `None`
+    /// for an entry that was lifted from an older format.
+    #[serde(skip)]
+    pub(super) as_recorded: Option<serde_json::Map<String, serde_json::Value>>,
     /// npm emits this field only when the entry is an npm-alias
     /// (`"h3-v2": "npm:h3@..."` resolves to `node_modules/h3-v2` with
     /// `name: "h3"`). For non-aliased packages the name is recoverable
@@ -107,6 +150,15 @@ pub(super) struct RawNpmPackage {
     /// can round-trip `resolved:` faithfully when we write back.
     #[serde(default)]
     pub(super) resolved: Option<String>,
+    /// On the root's entry, from npm 12 on: see [`crate::NpmHeader`].
+    #[serde(default)]
+    pub(super) package_extensions_hash: Option<String>,
+    /// See [`crate::AppliedExtension`].
+    #[serde(default)]
+    pub(super) package_extensions_applied: Option<serde_json::Value>,
+    /// See [`crate::NpmPatch`].
+    #[serde(default)]
+    pub(super) patched: Option<serde_json::Value>,
     /// `resolved` is known to be an archive's own address and not a registry's,
     /// which only an entry of a `lockfileVersion: 1` file says.
     #[serde(skip)]

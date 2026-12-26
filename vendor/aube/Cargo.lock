@@ -264,6 +264,7 @@ dependencies = [
  "mimalloc",
  "node-semver",
  "nub-given-files",
+ "nub-output",
  "pathdiff",
  "pluralizer",
  "predicates",
@@ -357,6 +358,7 @@ dependencies = [
  "blake3",
  "criterion",
  "glob",
+ "md-5",
  "memchr",
  "miette",
  "node-semver",
@@ -377,8 +379,10 @@ name = "aube-manifest"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-semver",
  "aube-settings",
  "aube-util",
+ "indexmap 2.14.0",
  "miette",
  "pathdiff",
  "serde",
@@ -456,13 +460,12 @@ dependencies = [
  "aube-semver",
  "aube-store",
  "aube-util",
- "base64 0.23.1",
+ "aube-workspace",
  "criterion",
  "flate2",
  "miette",
  "node-semver",
  "pathdiff",
- "serde",
  "serde_json",
  "sha2 0.11.0",
  "smallvec",
@@ -513,6 +516,7 @@ dependencies = [
  "libc",
  "miette",
  "nub-given-files",
+ "nub-output",
  "regex",
  "seccompiler",
  "serde",
@@ -586,7 +590,9 @@ dependencies = [
  "indexmap 2.14.0",
  "libc",
  "node-semver",
+ "nub-home",
  "nub-host-guard",
+ "nub-output",
  "nub-package-json",
  "reflink-copy",
  "reqwest",
@@ -1470,6 +1476,27 @@ dependencies = [
  "block-buffer 0.12.2",
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
+]
+
+[[package]]
+name = "dirs-next"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b98cf8ebf19c3d1b223e151f99a4f9f0690dca41414773390fc824184ac833e1"
+dependencies = [
+ "cfg-if",
+ "dirs-sys-next",
+]
+
+[[package]]
+name = "dirs-sys-next"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ebda144c4fe02d1f7ea1a7d9641b6fc6b580adcfa024ae48797ecdeb6825b4d"
+dependencies = [
+ "libc",
+ "redox_users",
+ "winapi",
 ]
 
 [[package]]
@@ -2482,6 +2509,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libredox"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "libyaml-rs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2561,6 +2597,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
+]
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -2806,8 +2852,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nub-home"
+version = "0.1.0"
+dependencies = [
+ "dirs-next",
+]
+
+[[package]]
 name = "nub-host-guard"
 version = "0.1.0"
+
+[[package]]
+name = "nub-output"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "nub-package-json"
@@ -3479,6 +3539,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags 2.13.1",
+]
+
+[[package]]
+name = "redox_users"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba009ff324d1fc1b900bd1fdb31564febe58a8ccc8a6fdbb93b543d33b13ca43"
+dependencies = [
+ "getrandom 0.2.17",
+ "libredox",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

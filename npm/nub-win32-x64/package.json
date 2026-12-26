@@ -11,6 +11,7 @@
     "x64"
   ],
   "files": [
+    "alias",
     "bin",
     "share"
   ]

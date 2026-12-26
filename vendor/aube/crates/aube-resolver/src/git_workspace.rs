@@ -9,13 +9,13 @@ use aube_lockfile::{
     git_workspace_name, with_declared_subpath,
 };
 use aube_manifest::PackageJson;
-use aube_util::overrides::target_name;
+use aube_util::overrides::{Segment, target};
 use aube_util::pkg::catalog_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Context attached to a `GitWorkspaceName` error.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GitWorkspaceDetails {
     /// Without a login.
     pub spec: String,
@@ -59,11 +59,11 @@ pub fn refuse_locked_git_workspace_names(
         PackageJson::from_path(&project_dir.join(importer).join("package.json")).ok()
     };
     let of_project = manifest_of(".").map(|manifest| manifest.overrides_map());
-    let overrides: Vec<(String, &String)> = graph
+    let overrides: Vec<(Segment, &String)> = graph
         .overrides
         .iter()
         .chain(of_project.iter().flatten())
-        .filter_map(|(key, spec)| Some((target_name(key)?, spec)))
+        .filter_map(|(key, spec)| Some((target(key)?, spec)))
         .collect();
     let refuse = |spec: &str, importer: &str, held: Option<&LocalSource>| {
         // Older versions wrote the root even where the specifier has a `cwd=` too.
@@ -114,11 +114,13 @@ pub fn refuse_locked_git_workspace_names(
 /// dependency `name`: its `own`, or that of an override, or the catalog entry behind it.
 fn names_asked<'a>(
     graph: &'a LockfileGraph,
-    overrides: &'a [(String, &'a String)],
+    overrides: &'a [(Segment, &'a String)],
     name: &'a str,
     own: Option<&'a String>,
 ) -> impl Iterator<Item = &'a String> {
-    let replaced = overrides.iter().filter(move |(target, _)| target == name);
+    let replaced = overrides
+        .iter()
+        .filter(move |(target, _)| target.names(name));
     own.into_iter()
         .chain(replaced.map(|(_, spec)| *spec))
         .map(move |spec| {

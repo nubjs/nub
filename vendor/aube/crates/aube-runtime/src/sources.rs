@@ -18,7 +18,7 @@ use std::path::Path;
 /// logged and treated as absent rather than failing the command — a
 /// stray `.nvmrc` containing prose shouldn't break `aubr test`.
 pub fn find_version_file(start_dir: &Path) -> Option<NodeRequest> {
-    let home = aube_util::env::home_dir();
+    let home = aube_util::home::user_home();
     let mut dir = Some(start_dir);
     while let Some(d) = dir {
         for (file, source) in [

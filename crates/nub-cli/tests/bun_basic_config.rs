@@ -240,3 +240,23 @@ fn non_bun_incumbents_do_not_read_project_or_global_bunfig() {
         );
     }
 }
+
+#[test]
+fn an_install_says_that_buns_security_scanner_did_not_run() {
+    let install = |package_manager: &str| {
+        let manifest =
+            format!(r#"{{"name":"app","version":"1.0.0","packageManager":"{package_manager}"}}"#);
+        let bunfig = "[install.security]\nscanner = \"acme-scanner\"\n";
+        let files = [("package.json", manifest.as_str()), ("bunfig.toml", bunfig)];
+        let dir = temp_project("scanner", &files);
+        let (_, stderr, code) = run_with_xdg_config(&dir, &dir, &["install"]);
+        assert_eq!(code, 0, "{package_manager}: {stderr}");
+        stderr
+    };
+    let line = "nub: `install.security.scanner` ignored — Nub doesn't run Bun's security scanner. \
+                Run `bun pm scan` to check `bun.lock`.\n";
+    let bun = install("bun@1.5.0");
+    assert!(bun.contains(line), "{bun}");
+    let npm = install("npm@11.0.0");
+    assert!(!npm.contains("scanner"), "{npm}");
+}

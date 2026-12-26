@@ -42,7 +42,6 @@ test-support = []
 anyhow = "1"
 camino = "1"
 libc = "0.2"
-dirs-next = "2"
 # `zlib-rs`, not `zlib-ng`: the same algorithms, ported to Rust, so the gzip hot
 # path keeps its speed without a C toolchain. `zlib-ng` reaches us through
 # `libz-ng-sys`, which builds via CMake — and CMake defaults MSVC to the DYNAMIC
@@ -86,6 +85,10 @@ aube-npmrc = { path = "../../vendor/aube/crates/aube-npmrc" }
 nub-host-guard = { path = "../nub-host-guard" }
 # The files a program gets from nub, which the engine's scripts share.
 nub-given-files = { path = "../nub-given-files" }
+# Where a home folder is, one name per question.
+nub-home = { path = "../nub-home" }
+# Printing that waits for a slow reader.
+nub-output = { path = "../nub-output" }
 # The one reader of every `package.json`, shared with the vendored engine.
 nub-package-json = { path = "../nub-package-json" }
 serde = { version = "1", features = ["derive"] }
@@ -138,6 +141,8 @@ blake3 = "1"
 num_cpus = "1"
 
 [target.'cfg(windows)'.dependencies]
+# The cache and config folders of the account. Home folders come from `nub-home`.
+dirs-next = "2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",

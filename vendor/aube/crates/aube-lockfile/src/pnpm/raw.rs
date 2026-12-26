@@ -295,6 +295,8 @@ pub(super) struct RawSettings {
     #[serde(default)]
     pub(super) dedupe_peers: Option<bool>,
     #[serde(default)]
+    pub(super) add_missing_peer_types: Option<bool>,
+    #[serde(default)]
     pub(super) peers_suffix_max_length: Option<u64>,
     #[serde(default)]
     pub(super) inject_workspace_packages: Option<bool>,

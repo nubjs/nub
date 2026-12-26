@@ -17,6 +17,7 @@ pub mod provision;
 pub mod registry;
 pub mod resolve;
 pub mod shim;
+pub mod shim_origin;
 
 use std::fmt;
 

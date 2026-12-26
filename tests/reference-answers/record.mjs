@@ -66,28 +66,31 @@ async function pool(items, fn) {
   return results;
 }
 
-/** The project directories `pnpm <args> exec pwd` runs in, in order, or its error. */
-function pnpmRuns(version, root, args) {
+/** What `pnpm <argv>` prints, and its error if it fails. */
+function pnpm(version, options, argv) {
   const manifest = installed(version);
   const bin = path.join(tools, "node_modules", version, manifest.bin.pnpm ?? manifest.bin);
   const js = /\.[cm]?js$/.test(bin);
-  const argv = [...args, "--workspace-concurrency=1", "exec", "pwd"];
   return new Promise((resolve, reject) => {
-    const child = spawn(js ? process.execPath : bin, js ? [bin, ...argv] : argv, { cwd: root, env });
+    const child = spawn(js ? process.execPath : bin, js ? [bin, ...argv] : argv, { env, ...options });
     let stdout = "";
     let all = "";
     child.stdout.on("data", (d) => ((stdout += d), (all += d)));
     child.stderr.on("data", (d) => (all += d));
     child.on("error", reject);
     child.on("close", (status) => {
-      if (status !== 0) {
-        const error = /ERR_PNPM_\w+/.exec(all)?.[0] ?? /\berror\b\W+(.+)/i.exec(all)?.[1] ?? all;
-        return resolve(error.trim());
-      }
-      const dirs = stdout.split("\n").filter((line) => line.startsWith(path.dirname(root)));
-      resolve(dirs.map((dir) => path.relative(root, dir)).filter((dir) => dir !== ""));
+      const error = /ERR_PNPM_\w+/.exec(all)?.[0] ?? /\berror\b\W+(.+)/i.exec(all)?.[1] ?? all;
+      resolve({ stdout, error: status === 0 ? undefined : error.trim() });
     });
   });
+}
+
+/** The project directories `pnpm <args> exec pwd` runs in, in order, or its error. */
+async function pnpmRuns(version, root, args) {
+  const { stdout, error } = await pnpm(version, { cwd: root }, [...args, "--workspace-concurrency=1", "exec", "pwd"]);
+  if (error !== undefined) return error;
+  const dirs = stdout.split("\n").filter((line) => line.startsWith(path.dirname(root)));
+  return dirs.map((dir) => path.relative(root, dir)).filter((dir) => dir !== "");
 }
 
 const put = (file, text) => {
@@ -180,7 +183,22 @@ async function settingAnswers() {
     settings.push(/rename = "(\w+)"/.exec(attributes)?.[1] ?? field.replace(/_(\w)/g, (_, letter) => letter.toUpperCase()));
   }
   if (settings.length < 200) throw new Error(`only ${settings.length} settings in ${url}`);
-  write("settings", { recorded: `pnpm ${version}` }, { settings: settings.sort() });
+  settings.sort();
+  // The ones that `pnpm config set --global` refuses to put in pnpm's own config.yaml.
+  const majors = ["pnpm11", "pnpm12"];
+  const asked = settings.flatMap((name) => majors.map((major) => [major, name]));
+  const refused = await pool(asked, async ([major, name], i) => {
+    const cwd = path.join(tmp, "global", String(i));
+    fs.mkdirSync(cwd, { recursive: true });
+    const { error } = await pnpm(major, { cwd, env: { ...env, XDG_CONFIG_HOME: cwd } }, ["config", "set", "--global", name, "true"]);
+    return error === "ERR_PNPM_CONFIG_SET_UNSUPPORTED_YAML_CONFIG_KEY" && name;
+  });
+  const notGlobal = settings.filter((name) => refused.includes(name));
+  if (!notGlobal.includes("autoInstallPeers") || notGlobal.includes("scriptShell")) {
+    throw new Error(`refused globally: ${notGlobal.join(" ")}`);
+  }
+  const recorded = majors.map((major) => `pnpm ${installed(major).version}`).join(", ");
+  write("settings", { recorded }, { settings, notGlobal });
 }
 
 const versions = () => ["@npmcli/map-workspaces", ...PNPM].map((name) => `${installed(name).name} ${installed(name).version}`);

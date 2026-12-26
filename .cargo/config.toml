@@ -27,3 +27,13 @@ global-min-publish-age = "7 days"
 # files found above the working directory.
 [profile.dev]
 debug = "line-tables-only"
+
+# Link the Visual C++ runtime into every Windows binary. Rust loads it from
+# VCRUNTIME140.dll by default, which a stock Windows doesn't have: an executable
+# then dies at 0xC0000135 before any code runs, with nothing on stderr, and the
+# native addon fails to load. The addon still shares the C library, and with it
+# the heap, that comes with Windows (crates/nub-native/build.rs). A `RUSTFLAGS`
+# in the environment replaces this setting, and scripts/pe-imports.mts checks
+# every file that ships.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

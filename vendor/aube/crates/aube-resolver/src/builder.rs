@@ -1,7 +1,7 @@
 use crate::{
-    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, Picks, ReadPackageHook,
-    ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked, locked_commits,
-    override_rule,
+    DependencyPolicy, InjectedProjects, LinkedManifestReader, LockedReads, MinimumReleaseAge,
+    Picks, ReadPackageHook, ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures,
+    UnfetchedOptionals, Unlocked, locked_commits, override_rule,
 };
 use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
@@ -47,20 +47,23 @@ impl Resolver {
             prefer_members: false,
             resolution_mode: ResolutionMode::Highest,
             project_root: PathBuf::from("."),
-            workspace_member_importers: BTreeMap::new(),
-            workspace_root_name: None,
             ignore_scripts: false,
             minimum_release_age: None,
             catalogs: BTreeMap::new(),
             read_package_hook: None,
             dependency_policy: DependencyPolicy::default(),
             highest_locked_version: false,
-            missing_integrity_read: false,
+            archives_by_version: false,
+            locked_tags: false,
+            locked_reads: LockedReads::None,
+            peers_unlocked: false,
             preferred_versions: BTreeMap::new(),
             registries_in_keys: false,
+            recorded_lockfile: None,
             kept_versions: BTreeMap::new(),
             manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
+            version_weights: aube_util::engine_context().install_weights(),
             locked_commits: Default::default(),
             npm_links: false,
             linked_paths: false,
@@ -68,7 +71,6 @@ impl Resolver {
             linked_directories: BTreeSet::new(),
             linked_manifest_reader: None,
             unlocked: BTreeMap::new(),
-            workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
             picks: Picks::default(),
             git_shallow_hosts: Vec::new(),
@@ -79,12 +81,15 @@ impl Resolver {
             dedupe_peer_dependents: true,
             dedupe_peers: false,
             recorded_settings: Default::default(),
+            injected_projects: None,
             peer_hoisting: aube_util::engine_context().peer_hoisting,
+            root_path_peers: aube_util::engine_context().root_path_peers,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
+            unfetched_optionals: Default::default(),
+            overrides_projects: true,
             registry_supports_time_field: false,
             full_metadata: false,
-            force_metadata_primer: false,
             packument_network_concurrency: None,
         }
     }
@@ -123,20 +128,23 @@ impl Resolver {
                 prefer_members: false,
                 resolution_mode: ResolutionMode::Highest,
                 project_root: PathBuf::from("."),
-                workspace_member_importers: BTreeMap::new(),
-                workspace_root_name: None,
                 ignore_scripts: false,
                 minimum_release_age: None,
                 catalogs: BTreeMap::new(),
                 read_package_hook: None,
                 dependency_policy: DependencyPolicy::default(),
                 highest_locked_version: false,
-                missing_integrity_read: false,
+                archives_by_version: false,
+                locked_tags: false,
+                locked_reads: LockedReads::None,
+                peers_unlocked: false,
                 preferred_versions: BTreeMap::new(),
                 registries_in_keys: false,
+                recorded_lockfile: None,
                 kept_versions: BTreeMap::new(),
                 manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
+                version_weights: aube_util::engine_context().install_weights(),
                 locked_commits: Default::default(),
                 npm_links: false,
                 linked_paths: false,
@@ -144,7 +152,6 @@ impl Resolver {
                 linked_directories: BTreeSet::new(),
                 linked_manifest_reader: None,
                 unlocked: BTreeMap::new(),
-                workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
                 picks: Picks::default(),
                 git_shallow_hosts: Vec::new(),
@@ -155,12 +162,15 @@ impl Resolver {
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
                 recorded_settings: Default::default(),
+                injected_projects: None,
                 peer_hoisting: aube_util::engine_context().peer_hoisting,
+                root_path_peers: aube_util::engine_context().root_path_peers,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
+                unfetched_optionals: Default::default(),
+                overrides_projects: true,
                 registry_supports_time_field: false,
                 full_metadata: false,
-                force_metadata_primer: false,
                 packument_network_concurrency: None,
             },
             rx,
@@ -297,10 +307,24 @@ impl Resolver {
         self
     }
 
+    /// Give projects copies of the workspace projects they depend on, as pnpm does for
+    /// its `injected` dependencies. By default every such dependency is a link.
+    pub fn with_injected_projects(mut self, value: Option<InjectedProjects>) -> Self {
+        self.injected_projects = value;
+        self
+    }
+
     /// Whose rules a resolve hoists missing peers by. Defaults to the engine
     /// context's, which an embedder mirroring another package manager sets.
     pub fn with_peer_hoisting(mut self, value: PeerHoisting) -> Self {
         self.peer_hoisting = value;
+        self
+    }
+
+    /// What a path that the workspace's root depends on is to the other projects.
+    /// Defaults to the engine context's.
+    pub fn with_root_path_peers(mut self, value: aube_util::RootPathPeers) -> Self {
+        self.root_path_peers = value;
         self
     }
 
@@ -317,6 +341,18 @@ impl Resolver {
     /// Whether each project has a lockfile of its own.
     pub fn with_lockfile_per_project(mut self, value: bool) -> Self {
         self.lockfile_per_project = value;
+        self
+    }
+
+    pub fn with_unfetched_optionals(mut self, value: UnfetchedOptionals) -> Self {
+        self.unfetched_optionals = value;
+        self
+    }
+
+    /// Whether an override is for what a project itself depends on as well. Yarn 1's are only
+    /// for the dependencies of packages.
+    pub fn with_overridden_projects(mut self, value: bool) -> Self {
+        self.overrides_projects = value;
         self
     }
 
@@ -338,14 +374,6 @@ impl Resolver {
     /// leaves out.
     pub fn with_full_metadata(mut self, value: bool) -> Self {
         self.full_metadata = value;
-        self
-    }
-
-    /// Force the bundled metadata primer on for npm-compatible
-    /// mirrors. Normally the primer only seeds npmjs.org cache entries
-    /// because it was generated from npmjs metadata.
-    pub fn with_force_metadata_primer(mut self, value: bool) -> Self {
-        self.force_metadata_primer = value;
         self
     }
 
@@ -409,26 +437,6 @@ impl Resolver {
         self
     }
 
-    /// Seed the workspace member `name` → importer-path map for a
-    /// caller that resolves only a subset of the workspace's
-    /// manifests, so a `workspace:<name>@<range>` alias can still find
-    /// a member the `manifests` slice omits. Paths are relative to the
-    /// project root, matching the importer keys.
-    pub fn with_workspace_member_importers(
-        mut self,
-        workspace_member_importers: BTreeMap<String, String>,
-    ) -> Self {
-        self.workspace_member_importers = workspace_member_importers;
-        self
-    }
-
-    /// The name of the workspace root, which [`PlainRanges`](aube_util::pkg::PlainRanges)
-    /// can tell from the other projects.
-    pub fn with_workspace_root_name(mut self, name: Option<String>) -> Self {
-        self.workspace_root_name = name;
-        self
-    }
-
     pub fn with_ignore_scripts(mut self, ignore_scripts: bool) -> Self {
         self.ignore_scripts = ignore_scripts;
         self
@@ -487,39 +495,73 @@ impl Resolver {
         self
     }
 
-    /// Read the metadata of a locked registry package that records no
-    /// integrity, instead of reusing its entry, so the lockfile gets one. The
-    /// package keeps its version.
-    pub fn with_missing_integrity_read(mut self, value: bool) -> Self {
-        self.missing_integrity_read = value;
+    /// Ask the registry for the package and version that a dependency names by the address of
+    /// its archive there, so the lockfile has them under that version, as pnpm's does.
+    pub fn with_archives_by_version(mut self, value: bool) -> Self {
+        self.archives_by_version = value;
         self
     }
 
-    /// Pick, for a range, the highest of `graph`'s versions that satisfies it,
-    /// as pnpm's and Yarn's dedupe prefer the versions their lockfile holds.
-    /// Unlike an existing lockfile, the graph is reused for nothing else: each
-    /// package comes from its packument, with the dependencies it declares.
+    /// Whether each locked package gets its peers as a fresh one does, for a lockfile that
+    /// npm made with `legacy-peer-deps` once the setting is off.
+    pub fn with_peers_unlocked(mut self, value: bool) -> Self {
+        self.peers_unlocked = value;
+        self
+    }
+
+    /// Keep the version that a dependency on a tag, such as `latest`, is locked at, although the
+    /// tag may name another by now. An override can give one too. An update still moves it.
+    pub fn with_locked_tags(mut self, value: bool) -> Self {
+        self.locked_tags = value;
+        self
+    }
+
+    /// Read some locked packages from the registry instead of reusing their entries.
+    pub fn with_locked_reads(mut self, value: LockedReads) -> Self {
+        self.locked_reads = value;
+        self
+    }
+
+    /// Prefer the versions of `graph` for a range, as a dedupe does those of the
+    /// lockfile. Unlike an existing lockfile, the graph is reused for nothing else:
+    /// each package comes from its packument, with the dependencies it declares.
     pub fn with_preferred_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
         self.registries_in_keys |= graph.registries_in_keys;
         add_registry_versions(&mut self.preferred_versions, graph, &self.client);
         self
     }
 
+    /// For a resolve that replaces `lockfile` without reusing its entries. If an optional
+    /// package of it can't be had, the resolve stops or says so. Optional peers stay at the
+    /// versions they have there, where the weights of [`Self::with_version_weights`] do so. A
+    /// resolve with an existing lockfile does both anyway.
+    pub fn with_recorded_lockfile(mut self, lockfile: Arc<aube_lockfile::LockfileGraph>) -> Self {
+        self.recorded_lockfile = Some(lockfile);
+        self
+    }
+
     /// Let the highest preferred version within a range outrank a version this
     /// resolve already settled the name on, as Yarn's dedupe moves each range
     /// to the highest version its lockfile holds. Without this a range dedupes
-    /// onto a settled version that satisfies it, as pnpm's does onto a version
-    /// a project manifest names.
+    /// onto a settled version that satisfies it.
     pub fn with_highest_preferred_version(mut self, value: bool) -> Self {
         self.highest_preferred_version = value;
         self
     }
 
-    /// Weigh what every importer's manifest specifies, as pnpm seeds its preferred
-    /// versions from all project manifests before it resolves anything. A range then
-    /// dedupes onto a version another manifest names whichever importer the resolve
-    /// reaches first, so a root `^1.0.0` locked to 1.1.1 moves onto a member's exact
-    /// `1.0.0` just as a member's range moves onto the root's.
+    /// Give each range the version that pnpm would, by what `weights` prefers. `None`
+    /// puts it onto any version of the tree that it admits, as npm, Yarn and Bun do. The
+    /// versions of [`Self::with_preferred_versions`] weigh as locked ones.
+    pub fn with_version_weights(mut self, weights: Option<aube_util::VersionWeights>) -> Self {
+        self.version_weights = weights;
+        self
+    }
+
+    /// Weigh what every importer's manifest specifies above the versions of
+    /// [`Self::with_preferred_versions`]. A range then dedupes onto a version another
+    /// manifest names whichever importer the resolve reaches first, so a root `^1.0.0`
+    /// locked to 1.1.1 moves onto a member's exact `1.0.0` just as a member's range moves
+    /// onto the root's. Without effect beside [`Self::with_version_weights`].
     pub fn with_manifest_preferences<'m>(
         mut self,
         manifests: impl IntoIterator<Item = &'m aube_manifest::PackageJson>,
@@ -547,12 +589,12 @@ impl Resolver {
         self
     }
 
-    /// The preferred version for `task`, weighed as pnpm's resolver does: each
+    /// The versions to prefer for `task` where no [`aube_util::VersionWeights`] are set: each
     /// manifest specifier other than its range itself adds a million to every version
-    /// it admits, a version the lockfile holds adds one, and the heaviest wins, the
-    /// higher on a tie. Without manifest preferences that is the highest version the
+    /// it admits, a version the lockfile holds adds one, and the heaviest comes first,
+    /// the higher on a tie. Without manifest preferences those are the versions the
     /// lockfile holds. A plain specifier says nothing of a named registry's versions.
-    pub(crate) fn preferred_version(&self, task: &crate::ResolveTask) -> Option<String> {
+    pub(crate) fn preferred_versions(&self, task: &crate::ResolveTask) -> Vec<String> {
         use crate::semver_util::version_satisfies;
         let (name, range) = (task.registry_name(), task.range.as_str());
         let locked = self.preferred_versions.get(name).into_iter().flatten();
@@ -563,10 +605,7 @@ impl Resolver {
             .filter(|_| !task.names_registry)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let named = specifiers
-            .iter()
-            .map(String::as_str)
-            .filter(|spec| node_semver::Version::parse(spec).is_ok());
+        let named = specifiers.iter().map(String::as_str);
         let weight = |version: &str| {
             let admitting = specifiers
                 .iter()
@@ -574,23 +613,17 @@ impl Resolver {
                 .count() as u64;
             admitting * 1_000_000 + u64::from(locked.contains(&version))
         };
-        locked
-            .iter()
-            .copied()
-            .chain(named)
-            .filter(|version| version_satisfies(version, range))
-            .max_by(|a, b| {
-                weight(a).cmp(&weight(b)).then_with(|| {
-                    match (
-                        node_semver::Version::parse(a),
-                        node_semver::Version::parse(b),
-                    ) {
-                        (Ok(a), Ok(b)) => a.cmp(&b),
-                        _ => a.cmp(b),
-                    }
-                })
-            })
-            .map(str::to_string)
+        let versions = locked.iter().copied().chain(named);
+        let mut versions: Vec<_> = versions
+            .filter_map(|version| Some((version, node_semver::Version::parse(version).ok()?)))
+            .filter(|(version, _)| version_satisfies(version, range))
+            .collect();
+        versions.sort_by_cached_key(|(version, parsed)| {
+            std::cmp::Reverse((weight(version), parsed.clone()))
+        });
+        versions.dedup();
+        let versions = versions.into_iter();
+        versions.map(|(version, _)| version.to_string()).collect()
     }
 
     /// Keep the git dependencies of `graph` at their commits, in a resolve without an
