@@ -924,6 +924,12 @@ impl EngineContext {
         self.pnpm_has_change((28, 0), (6, 0)) && !self.pnpm_reaches((12, 30, 0))
     }
 
+    /// Whether an install holds a lockfile it takes as it is to `blockExoticSubdeps`.
+    /// pnpm 11.29 and 12.23 began that.
+    pub fn checks_locked_subdependencies(&self) -> bool {
+        self.checks_locked_versions && self.pnpm_has_change((29, 0), (23, 0))
+    }
+
     /// Whether the project's pnpm installs without an optional dependency when its trust
     /// policy refuses every version, as pnpm 12 does. One that a project or a local package
     /// declares (`own`) stops the install since 12.30.

@@ -372,15 +372,20 @@ pub(crate) fn should_block_exotic_subdep(
             .parent
             .as_ref()
             .and_then(|parent| resolved.get(parent))
-            .is_some_and(|pkg| {
-                matches!(
-                    pkg.local_source,
-                    Some(LocalSource::Directory(_))
-                        | Some(LocalSource::Link(_))
-                        | Some(LocalSource::Portal(_))
-                        | Some(LocalSource::Exec(_))
-                )
-            })
+            .is_some_and(is_folder_or_script)
+}
+
+/// Whether `package` is on this disk, where it may depend on anything.
+pub(crate) fn is_folder_or_script(package: &LockedPackage) -> bool {
+    matches!(
+        package.local_source,
+        Some(
+            LocalSource::Directory(_)
+                | LocalSource::Link(_)
+                | LocalSource::Portal(_)
+                | LocalSource::Exec(_)
+        )
+    )
 }
 
 /// Pick the lockfile source representation for a *resolved* hosted-git

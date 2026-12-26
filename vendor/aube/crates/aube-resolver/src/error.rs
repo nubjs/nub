@@ -35,7 +35,7 @@ pub enum Error {
     )]
     UnknownCatalogEntry(Box<CatalogDetails>),
     #[error(
-        "blocked exotic transitive dependency {}@{} from {} (blockExoticSubdeps=true; set blockExoticSubdeps=false to allow trusted git/file/tarball subdeps)",
+        "blocked exotic transitive dependency {}@{} from {} (blockExoticSubdeps=true)",
         .0.name, .0.spec, .0.parent
     )]
     BlockedExoticSubdep(Box<ExoticSubdepDetails>),
@@ -770,8 +770,9 @@ fn format_exotic_subdep_help(d: &ExoticSubdepDetails) -> String {
     push_importer(&mut s, &d.importer);
     push_chain(&mut s, &d.ancestors, &d.name);
     s.push_str(&format!(
-        "to allow: either pin `{}` in your root package.json (moves the exotic spec out of the transitive graph), or set `blockExoticSubdeps=false` in .npmrc / settings.toml to trust every transitive git/file/tarball dep",
-        d.name
+        "to install another version instead: add an override for `{}`\nto allow every such dependency: run `{} blockExoticSubdeps false`",
+        d.name,
+        aube_util::cmd("config set")
     ));
     s
 }

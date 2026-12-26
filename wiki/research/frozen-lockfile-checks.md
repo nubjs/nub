@@ -88,6 +88,27 @@ Two more steps come before the comparison. The pnpmfile's `readPackage` hook run
 
 Since 11.28.7 pnpm also compares the manifest of a `file:` folder with what the lockfile records for it, after its own changes to that manifest: the hook, the overrides, `packageExtensions`, and in pnpm 12 the `@types` peers that `addMissingPeerTypes` adds. So a lockfile can hold peers and optional dependencies that the folder's `package.json` doesn't have, and [[vendor/aube/crates/aube-resolver/src/local_drift.rs#local_dependency_drift]] doesn't count those as a change.
 
+## What a locked package may depend on
+
+pnpm keeps a package from bringing in an archive, a git repository, or a folder. Since 11.29.0 and 12.23.0 it holds the lockfile to that as well, in a plain install as in a frozen one.
+
+Measured with pnpm 10.34.4, 11.28.12, 11.29.0, 11.29.1, 12.22.0, 12.23.0, and 12.30.1, on lockfiles that an older one had written:
+
+| A package from the registry is locked with | pnpm from those releases on |
+| --- | --- |
+| a link to a project of the workspace | installs it |
+| a link or `file:` to another folder | refuses it (`LOCAL_SUBDEP_NOT_ALLOWED`), unless an override, `packageExtensions`, or the pnpmfile asks for that folder |
+| an archive or a git repository | refuses it (`EXOTIC_SUBDEP`), unless `blockExoticSubdeps` is off or `trustLockfile` is on |
+| any of these for a peer that the project provides | installs it |
+
+The first row holds even where the package was published with that link, which a resolve refuses: the lockfile doesn't say where a link comes from. The settings in the third row make no difference to the second.
+
+In a project that declares such a pnpm, [[vendor/aube/crates/aube-resolver/src/locked_subdeps.rs#refuse_locked_exotic_subdeps]] does the same, with three differences that follow from how Nub resolves:
+
+- `blockExoticSubdeps: false` turns off the check for folders too.
+- An override may bring in an archive or a repository. pnpm refuses that in a resolve as well.
+- In a project with a pnpmfile, any folder passes. pnpm runs the hook again to see whether it asks for that one.
+
 ## How Nub checks
 
 Nub applies the rule of the package manager a project uses, at the major it declares, and compares text first since that settles most installs.
@@ -111,11 +132,12 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
+- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added what becomes of a listed package that the tarball lacks.
 - 2026-12-24 — Added the required peers that `package-lock.json` has below the package that needs them.
-- 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
+- 2026-12-25 — Added the hash beside a Git package.
