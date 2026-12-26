@@ -1,10 +1,8 @@
 use crate::Error;
+pub(crate) use aube_store::STAGING_PREFIX;
+use aube_store::copy_stays;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-
-/// Marks a directory that is being built or deleted. Nothing looks packages up
-/// under this prefix, so a tree that carries it may be incomplete.
-pub(crate) const STAGING_PREFIX: &str = ".tmp-";
 
 /// Sweep orphan staging directories in a project's virtual store.
 ///
@@ -212,6 +210,11 @@ pub(crate) fn try_remove_entry(path: &Path) {
     // which clears well inside a second.
     let _ = with_transient_retry_bounded(4, || std::fs::remove_dir_all(path));
     let _ = std::fs::remove_file(path);
+}
+
+/// [`try_remove_entry`] for an entry of a virtual store, whose name says that it's whole.
+pub(crate) fn try_remove_store_entry(path: &Path) {
+    let _ = with_transient_retry_bounded(4, || aube_store::remove_entry(path));
 }
 
 /// Recursive directory creation, retried through Windows' transient
@@ -435,13 +438,13 @@ fn sweep_dead_hidden_hoist_entry(path: &Path) {
 /// Classify `link_path` against `expected` without the double-check
 /// (`read_link` then `exists`) that ate ~1.4k ENOENT syscalls per
 /// install on the medium fixture. Fresh means "points at expected
-/// AND the target still exists"; everything else is Missing or
-/// Stale. The fast path returns without touching disk a second time.
+/// AND the target still exists" and may stay; everything else is Missing
+/// or Stale.
 #[inline]
 pub(crate) fn classify_entry_state(link_path: &Path, expected: &Path) -> EntryState {
     match std::fs::read_link(link_path) {
         Ok(existing) if existing == expected => {
-            if link_path.exists() {
+            if copy_stays(link_path) {
                 EntryState::Fresh
             } else {
                 EntryState::Stale
@@ -457,8 +460,8 @@ pub(crate) fn classify_entry_state(link_path: &Path, expected: &Path) -> EntrySt
 }
 
 /// Classify a project-local virtual-store entry. A real directory is
-/// already materialized and reusable; symlinks and other file types are
-/// stale shapes left by a different layout mode.
+/// already materialized and reusable, unless it is one to replace; symlinks
+/// and other file types are stale shapes left by a different layout mode.
 #[inline]
 pub(crate) fn classify_local_entry_state(path: &Path) -> EntryState {
     match std::fs::symlink_metadata(path) {
@@ -474,7 +477,7 @@ pub(crate) fn classify_local_entry_state(path: &Path) -> EntryState {
                     return EntryState::Stale;
                 }
             }
-            if metadata.file_type().is_dir() {
+            if metadata.file_type().is_dir() && copy_stays(path) {
                 EntryState::Fresh
             } else {
                 EntryState::Stale

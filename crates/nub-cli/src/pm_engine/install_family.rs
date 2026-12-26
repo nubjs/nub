@@ -1968,11 +1968,11 @@ fn offline_mirror_preflight(
 /// `commands::ci::run`. (Historical reason: the ci entry point's empty
 /// `cli_flags` bag left no channel for the layout policy, which then rode the
 /// CLI tier. The policy now rides the embedder-defaults tier, so the mirror
-/// persists to keep the nub-side yarn drift pre-flight and the clean step
-/// explicit — `commands::ci::run` would be equivalent otherwise.) Semantics
-/// shipped: delete `node_modules`, then install with `FrozenMode::Frozen` +
-/// `strict_no_lockfile` (drift or no lockfile ⇒ hard error), root lifecycle
-/// hooks on unless `--ignore-scripts`.
+/// persists to keep the nub-side yarn drift pre-flight explicit —
+/// `commands::ci::run` would be equivalent otherwise.) Semantics shipped: an
+/// install with `FrozenMode::Frozen` + `strict_no_lockfile` (drift or no
+/// lockfile ⇒ hard error) and `clean`, which drops the old packages right before
+/// the new ones are linked. Root lifecycle hooks on unless `--ignore-scripts`.
 pub fn run_ci(flags: CiFlags) -> Result<i32> {
     super::note_project_lockfile_is_named();
     // `engine_session_ci` forces a project-local virtual store (GVS off) so

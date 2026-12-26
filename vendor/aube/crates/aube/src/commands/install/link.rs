@@ -181,11 +181,16 @@ fn reusable_hoisted_placements(
                 .is_some_and(aube_lockfile::LocalSource::is_git_prepared)
         })
     };
-    let unchanged: std::collections::HashSet<String> = current
+    let mut unchanged: std::collections::HashSet<String> = current
         .into_iter()
         .filter(|(dep_path, hash)| prior.get(dep_path) == Some(hash) && !is_git_prepared(dep_path))
         .map(|(dep_path, _)| dep_path)
         .collect();
+    for (dep_path, dir) in placements.iter() {
+        if !aube_store::copy_stays(dir) {
+            unchanged.remove(dep_path);
+        }
+    }
     tracing::debug!(
         "hoisted: {} of {} packages unchanged (rest wiped + refilled)",
         unchanged.len(),

@@ -250,35 +250,23 @@ fn check_manifest_engines(
 /// `engines.node` mismatches. Runs in parallel via rayon — each
 /// read is small and independent.
 ///
-/// Reads `package.json` from the materialized location at
-/// `node_modules/.aube/<escaped dep_path>/node_modules/<name>/package.json`,
-/// not from `indices[dep_path]`. The fetch phase's `AlreadyLinked`
-/// fast path skips `load_index` for packages whose virtual-store
-/// entry already exists (which is every package on a warm
-/// re-install), so the `indices` map is sparse and a lookup-through
-/// pattern would silently drop every already-linked package. That's
-/// dangerous for the engine-strict use case: switching Node
-/// versions (e.g. via nvm) and running `aube install` would
-/// *appear* to succeed while missing every `engines.node` check
-/// except the root. Reading the hardlinked file avoids that trap —
-/// same bytes the CAS would point us at, with zero dependency on
-/// the sparse indices map.
+/// `indices` has the packages that this install puts in place, and
+/// those are read from the store: what the tree has of one, if
+/// anything, is about to go, and can be damaged. The fetch phase's
+/// `AlreadyLinked` fast path leaves every other package out of the
+/// map, which on a warm re-install is all of them, so those are read
+/// where they are, at
+/// `node_modules/.aube/<escaped dep_path>/node_modules/<name>/package.json`.
+/// Skipping them would drop every `engines.node` check but the root's
+/// for someone who switches Node versions and installs again.
 ///
-/// `indices` is still plumbed through because the CAS-pathed read
-/// is a viable fallback for packages whose virtual-store entry is
-/// missing or in the middle of being materialized (e.g. under
-/// `aube install --lockfile-only`, where the linker never runs).
-///
-/// Error policy: `NotFound` on the materialized read falls through
-/// to the CAS fallback; `NotFound` on the CAS fallback means we
-/// have no `package.json` to check and we skip the dep. Any other
-/// I/O error (permission denied, disk corruption, partial read) on
-/// **either** path propagates as `miette::Error` so the user sees
-/// the real problem — swallowing it would silently turn
+/// Error policy: `NotFound` means there is no `package.json` to check
+/// and we skip the dep. Any other I/O error (permission denied, disk
+/// corruption, partial read) propagates as `miette::Error` so the user
+/// sees the real problem — swallowing it would silently turn
 /// `engine-strict` into a no-op on the affected package, which is
 /// exactly the trap `run_dep_lifecycle_scripts` and
-/// `read_materialized_pkg_json` already closed elsewhere in the
-/// PR.
+/// `read_materialized_pkg_json` already closed elsewhere.
 ///
 /// Only `engines.node` is read here. `engines.aube` is not checked on
 /// transitive deps — that field is for the project's own toolchain
@@ -303,68 +291,42 @@ pub fn collect_dep_mismatches(
         .packages
         .par_iter()
         .map(|(dep_path, pkg)| -> miette::Result<Option<Mismatch>> {
-            // Primary read path: materialized `package.json`. The
-            // `virtual_store_dir_max_length` must match the value
-            // the linker was built with — see `install::run` for
-            // the single source of truth — or long `dep_path`s that
-            // trip `dep_path_to_filename`'s truncate-and-hash
-            // fallback will encode to a different filename than the
-            // linker wrote and we'll silently miss the check.
-            // `aube_dir` is the resolved `virtualStoreDir` — the
-            // install driver threads it in via
-            // `commands::resolve_virtual_store_dir` so custom
-            // overrides land on the same path the linker wrote to.
+            // A package this install puts in place is read from the store,
+            // by the index it was handed for that: what the tree has of the
+            // package, if anything, goes. Any other is read where it is.
             //
-            // `None` reads the fetched index only: the virtual store on
-            // disk is not this install's (a mode reset still pending), and a
-            // `file:` package keeps its dep_path while its contents change.
-            let materialized = aube_dir.map(|dir| {
-                dir.join(dep_path_to_filename(dep_path, virtual_store_dir_max_length))
+            // The `virtual_store_dir_max_length` must match the value the
+            // linker was built with — see `install::run` for the single
+            // source of truth — or long `dep_path`s that trip
+            // `dep_path_to_filename`'s truncate-and-hash fallback will
+            // encode to a different filename than the linker wrote and
+            // we'll silently miss the check. `aube_dir` is the resolved
+            // `virtualStoreDir`, and `None` when the virtual store on disk
+            // is not this install's (a mode reset still pending).
+            let stored = indices
+                .get(dep_path)
+                .and_then(|index| index.get("package.json"));
+            let path = match (stored, aube_dir) {
+                (Some(stored), _) => stored.store_path.clone(),
+                (None, Some(dir)) => dir
+                    .join(dep_path_to_filename(dep_path, virtual_store_dir_max_length))
                     .join("node_modules")
                     .join(&pkg.name)
-                    .join("package.json")
-            });
-            let read = match &materialized {
-                Some(path) => aube_util::package_json::read(path),
-                None => Err(std::io::ErrorKind::NotFound.into()),
+                    .join("package.json"),
+                (None, None) => return Ok(None),
             };
-            let content = match read {
-                Ok(s) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Fallback: CAS read via the package index, which
-                    // is still populated for packages whose
-                    // virtual-store entry hadn't been created at
-                    // fetch time (e.g. `--lockfile-only`).
-                    let Some(stored) = indices
-                        .get(dep_path)
-                        .and_then(|idx| idx.get("package.json"))
-                    else {
-                        // No materialized file *and* no CAS entry —
-                        // nothing to check against, skip the dep.
-                        // This happens legitimately for `link:` deps
-                        // and for packages that ship without a
-                        // top-level `package.json`.
-                        return Ok(None);
-                    };
-                    match aube_util::package_json::read(&stored.store_path) {
-                        Ok(s) => s,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                        Err(e) => {
-                            return Err(miette!(
-                                "failed to read CAS `package.json` for {}@{} at {}: {e}",
-                                pkg.name,
-                                pkg.version,
-                                stored.store_path.display()
-                            ));
-                        }
-                    }
-                }
+            let content = match aube_util::package_json::read(&path) {
+                Ok(content) => content,
+                // Nothing to check against. This happens legitimately for
+                // `link:` deps and for packages that ship without a
+                // top-level `package.json`.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => {
                     return Err(miette!(
-                        "failed to read materialized `package.json` for {}@{} at {}: {e}",
+                        "failed to read `package.json` for {}@{} at {}: {e}",
                         pkg.name,
                         pkg.version,
-                        materialized.as_deref().unwrap_or(Path::new("")).display()
+                        path.display()
                     ));
                 }
             };
@@ -374,6 +336,10 @@ pub fn collect_dep_mismatches(
             let parsed: serde_json::Value =
                 aube_util::package_json::parse(&content).map_err(|e| {
                     miette!(
+                        help = format!(
+                            "If the file is damaged, `{}` puts the package in place again.",
+                            aube_util::cmd("install --force")
+                        ),
                         "failed to parse `package.json` for {}@{}: {e}",
                         pkg.name,
                         pkg.version
@@ -692,13 +658,11 @@ mod tests {
         // asdf, mise) and re-running `aube install --engine-strict`
         // would silently pass.
         //
-        // The fix is to read each dep's `package.json` from its
-        // materialized `.aube/<escaped>/node_modules/<name>/` path
-        // first, and only fall back to the CAS via `indices` for
-        // packages that aren't linked on disk yet. This test sets up
-        // a materialized `package.json` with `engines.node: ">=99"`,
-        // passes an **empty** indices map, and asserts the mismatch
-        // is still found.
+        // The fix is to read a dep that `indices` lacks from its
+        // materialized `.aube/<escaped>/node_modules/<name>/` path.
+        // This test sets up a materialized `package.json` with
+        // `engines.node: ">=99"`, passes an **empty** indices map, and
+        // asserts the mismatch is still found.
         use aube_lockfile::dep_path_filename::DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH;
         use aube_lockfile::{DepType, DirectDep, LockedPackage};
         use std::collections::BTreeMap;
@@ -755,6 +719,24 @@ mod tests {
         assert_eq!(mismatches[0].package, "pkg@1.0.0");
         assert_eq!(mismatches[0].declared, ">=99");
         assert_eq!(mismatches[0].engine, Engine::Node);
+
+        // What this install puts in place comes from the store, and what is
+        // there of it can be damaged.
+        let store = aube_store::Store::at(tmp.path().join("files"));
+        let manifest = store.import_bytes(br#"{"engines":{"node":">=98"}}"#, false);
+        let mut index = PackageIndex::default();
+        index.insert("package.json".to_string(), manifest.unwrap());
+        let indices = BTreeMap::from([(dep_path.to_string(), index)]);
+        std::fs::write(pkg_dir.join("package.json"), "").unwrap();
+        let mismatches = collect_dep_mismatches(
+            Some(&aube_dir),
+            &graph,
+            &indices,
+            "18.0.0",
+            DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH,
+        )
+        .unwrap();
+        assert_eq!(mismatches[0].declared, ">=98");
     }
 
     // Guard against regressing the error-propagation fix. Unix-only

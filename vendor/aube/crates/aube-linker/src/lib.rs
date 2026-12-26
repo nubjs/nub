@@ -47,6 +47,7 @@ pub use sweep::{
 };
 pub(crate) use sweep::{
     shipped_by_linked_directories, sweep_stale_top_level_entries, try_remove_entry,
+    try_remove_store_entry,
 };
 #[cfg(windows)]
 pub use sys::win_shim_paths;

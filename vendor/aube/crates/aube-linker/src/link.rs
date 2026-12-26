@@ -5,11 +5,11 @@ use crate::pool::with_link_pool;
 use crate::sweep::{
     EntryState, classify_entry_state, classify_local_entry_state, is_physical_importer, mkdirp,
     remove_hidden_hoist_tree, sweep_dead_hidden_hoist_entries, sweep_stale_tmp_dirs,
-    sweep_stale_top_level_entries, try_remove_entry,
+    sweep_stale_top_level_entries, try_remove_entry, try_remove_store_entry,
 };
 use crate::{Error, HoistedPlacements, LinkStats, Linker, NodeLinker, hoisted, sys};
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
-use aube_store::PackageIndex;
+use aube_store::{PackageIndex, copy_stays};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -259,7 +259,7 @@ impl Linker {
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
             if replaced_on_full_install(local) {
-                try_remove_entry(&aube_entry);
+                try_remove_store_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
                         aube_entry,
@@ -269,7 +269,7 @@ impl Linker {
                     ));
                 }
             }
-            if aube_entry.exists() {
+            if copy_stays(&aube_entry) {
                 stats.packages_cached += 1;
                 crate::quarantine::strip_cached_entry(&aube_entry, &pkg.name, index);
             } else {
@@ -395,7 +395,7 @@ impl Linker {
                         .map(|(dep_path, pkg)| {
                             let mut local_stats = LinkStats::default();
                             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-                            if aube_entry.exists() {
+                            if copy_stays(&aube_entry) {
                                 // Already in place from a previous run —
                                 // count as cached. `install.rs`
                                 // deliberately omits this dep_path from
@@ -843,7 +843,7 @@ impl Linker {
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
             if replaced_on_full_install(local) {
-                try_remove_entry(&aube_entry);
+                try_remove_store_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
                         aube_entry,
@@ -853,7 +853,7 @@ impl Linker {
                     ));
                 }
             }
-            if aube_entry.exists() {
+            if copy_stays(&aube_entry) {
                 stats.packages_cached += 1;
                 crate::quarantine::strip_cached_entry(&aube_entry, &pkg.name, index);
                 continue;
@@ -954,7 +954,7 @@ impl Linker {
                         .map(|(dep_path, pkg)| {
                             let mut local_stats = LinkStats::default();
                             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-                            if aube_entry.exists() {
+                            if copy_stays(&aube_entry) {
                                 self.reconcile_aube_dir_entry(
                                     &aube_dir,
                                     dep_path,
@@ -1444,13 +1444,10 @@ impl Linker {
             // store copy is reflinked/CoW and is exactly what a
             // non-disk-materialized install writes, so this only
             // RESTORES it — it is not a second full byte copy.
-            let store_pkg_dir = self
-                .virtual_store
-                .join(subdir)
-                .join("node_modules")
-                .join(&pkg.name);
-            let local_is_real_dir = aube_util::fs::is_real_dir(&local_aube_entry);
-            if store_pkg_dir.exists() && local_is_real_dir {
+            let store_pkg_dir = global_entry.join("node_modules").join(&pkg.name);
+            let local_is_real_dir =
+                aube_util::fs::is_real_dir(&local_aube_entry) && copy_stays(&local_aube_entry);
+            if store_pkg_dir.exists() && copy_stays(&global_entry) && local_is_real_dir {
                 // Both placements already correct.
                 self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
                 local_stats.packages_cached += 1;
@@ -1511,7 +1508,7 @@ impl Linker {
             // what disk-materialize exists to prevent. Fail loudly
             // instead.
             if std::fs::read_link(&local_aube_entry).is_ok() {
-                try_remove_entry(&local_aube_entry);
+                try_remove_store_entry(&local_aube_entry);
                 if std::fs::symlink_metadata(&local_aube_entry).is_ok() {
                     return Err(Error::Io(
                         local_aube_entry.clone(),
@@ -1589,7 +1586,7 @@ impl Linker {
         };
         if project_local {
             if !matches!(state, EntryState::Missing) {
-                try_remove_entry(&local_aube_entry);
+                try_remove_store_entry(&local_aube_entry);
             }
             self.materialize_into(
                 aube_dir,
@@ -1624,11 +1621,11 @@ impl Linker {
         // non-recursive `remove_dir` cannot clear that, and
         // the swallowed error then resurfaces as EEXIST /
         // os-183 from the junction/symlink creation below.
-        // `try_remove_entry` clears dir, symlink, junction,
+        // `try_remove_store_entry` clears dir, symlink, junction,
         // and dangling-link shapes alike — the same call
         // the git/tarball sibling path already uses.
         if matches!(state, EntryState::Stale) {
-            try_remove_entry(&local_aube_entry);
+            try_remove_store_entry(&local_aube_entry);
         }
         // Parent dirs were pre-created above the
         // par_iter; no per-package `mkdirp` here.

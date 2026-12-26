@@ -7001,6 +7001,227 @@ fn a_patch_that_a_script_applies_stays_in_its_project() {
     }
 }
 
+/// The ways that an install puts its packages in place, with what turns each on.
+type Layout = (&'static str, &'static str, &'static str);
+const LAYOUTS: [Layout; 3] = [
+    ("shared store", "false", ""),
+    ("own copies", "true", ""),
+    ("hoisted", "true", "node-linker=hoisted\n"),
+];
+
+/// What the projects of [`Registry::installed_in`] can load: `tool` and `user`, which loads it,
+/// what the script of `addon` made, and `source` from everywhere but the registry.
+const INSTALLED: [&str; 7] = [
+    "tool",
+    "user",
+    "addon",
+    "addon/built",
+    "packed",
+    "folder",
+    "committed",
+];
+
+impl Registry {
+    /// A project in each of `layouts`, installed.
+    fn installed_in<const N: usize>(&self, layouts: [Layout; N]) -> [Project; N] {
+        let source = self.root.join("src/source@1.0.0");
+        let commit = git_repo_of(self, "source@1.0.0");
+        layouts.map(|(_, ci, npmrc)| {
+            let project = self.project();
+            project.write(".npmrc", &format!("{}{npmrc}", project.read(".npmrc")));
+            std::fs::copy(source.join("package.tgz"), project.dir.join("source.tgz")).unwrap();
+            for file in ["package.json", "index.js"] {
+                let text = std::fs::read_to_string(source.join("package").join(file)).unwrap();
+                project.write(&format!("source/{file}"), &text);
+            }
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "allowScripts": { "addon": true },
+                "dependencies": {
+                    "tool": "1.0.0", "user": "1.0.0", "addon": "1.0.0", "packed": "file:source.tgz",
+                    "folder": "file:./source", "committed": commit,
+                },
+            });
+            project.write("package.json", &manifest.to_string());
+            project.nub_with_ci(ci, &["install"]);
+            project
+        })
+    }
+}
+
+impl Project {
+    fn nub_with_ci(&self, ci: &str, args: &[&str]) {
+        let out = self.command(args).env("CI", ci).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "nub {args:?} failed:\n{stderr}");
+    }
+
+    /// The files of the store, of the shared packages, and of `node_modules`, but not Git's own.
+    fn installed_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut dirs = vec![self.home.clone(), self.dir.join("node_modules")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() && entry.file_name() != ".git" {
+                    dirs.push(entry.path());
+                } else if kind.is_file() {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files
+    }
+
+    fn lose_node_modules(&self) {
+        std::fs::remove_dir_all(self.dir.join("node_modules")).unwrap();
+    }
+
+    fn assert_published(&self, when: &str) {
+        for name in INSTALLED {
+            assert_eq!(self.load(name), "published", "{name} {when}");
+        }
+    }
+}
+
+const PUBLISHED: &str = "module.exports = 'published';";
+
+/// No two of them have the same file, which they would share in the store.
+fn installed_packages() -> [Package; 4] {
+    [
+        Package {
+            spec: "tool@1.0.0",
+            source: "module.exports = 'published'; /* tool */\n",
+            ..Default::default()
+        },
+        Package {
+            spec: "user@1.0.0",
+            dependencies: &["tool@1.0.0"],
+            source: "module.exports = require('tool');\n",
+            ..Default::default()
+        },
+        Package {
+            spec: "addon@1.0.0",
+            source: "module.exports = 'published'; /* addon */\n",
+            postinstall: "require('fs').writeFileSync('built.js', \"module.exports = 'published';\");",
+            ..Default::default()
+        },
+        Package {
+            spec: "source@1.0.0",
+            source: "module.exports = 'published'; /* source */\n",
+            ..Default::default()
+        },
+    ]
+}
+
+/// A power cut leaves the files empty that were written shortly before it, in the store and in
+/// `node_modules` alike.
+#[test]
+fn an_install_fills_a_store_again_that_lost_its_content() {
+    for layout in LAYOUTS {
+        for (args, keeps_tree) in [
+            (&["install"][..], true),
+            (&["install"], false),
+            (&["install", "--force"], true),
+        ] {
+            let when = format!("({}, {args:?}, node_modules kept: {keeps_tree})", layout.0);
+            let registry = Registry::start(&installed_packages());
+            let [project, other, sharing] = registry.installed_in([layout, layout, LAYOUTS[0]]);
+            let projects = [&project, &other, &sharing];
+            for project in projects {
+                project.assert_published(&when);
+            }
+            for file in projects
+                .iter()
+                .flat_map(|project| project.installed_files())
+            {
+                std::fs::write(file, "").unwrap();
+            }
+            if !keeps_tree {
+                project.lose_node_modules();
+            }
+
+            project.nub_with_ci(layout.1, args);
+            project.assert_published(&when);
+            // These meet a store that is whole again, and what was made of it before.
+            for (other, ci) in [(&other, layout.1), (&sharing, LAYOUTS[0].1)] {
+                other.nub_with_ci(ci, &["install"]);
+                other.assert_published(&format!("in another project {when}"));
+            }
+        }
+    }
+}
+
+/// A file that has other content of the same length looks like the one that was installed. The
+/// store has the right one for `tool`.
+#[test]
+fn a_forced_install_replaces_what_differs_from_the_published_package() {
+    for layout in LAYOUTS {
+        let when = format!("({})", layout.0);
+        let registry = Registry::start(&installed_packages());
+        let [project, other] = registry.installed_in([layout; 2]);
+        for project in [&project, &other] {
+            for file in project.installed_files() {
+                let content = std::fs::read(&file).unwrap();
+                if !content.starts_with(PUBLISHED.as_bytes()) {
+                    continue;
+                }
+                let content = String::from_utf8(content).unwrap();
+                if content.contains("/* tool */") {
+                    if file.iter().any(|part| part == "files") {
+                        continue;
+                    }
+                    std::fs::remove_file(&file).unwrap();
+                }
+                std::fs::write(file, content.replace("published", "publiSHed")).unwrap();
+            }
+        }
+        assert_eq!(project.load("user"), "publiSHed", "{when}");
+
+        project.nub_with_ci(layout.1, &["install", "--force"]);
+        project.assert_published(&when);
+        other.lose_node_modules();
+        other.nub_with_ci(layout.1, &["install"]);
+        other.assert_published(&format!("in the other project {when}"));
+    }
+}
+
+/// An earlier version let `patch-package` write into the store. The patch is applied to the
+/// published package again, and no other project has it.
+#[test]
+fn a_patch_that_is_in_the_store_is_taken_out_of_it() {
+    const PATCH: &str = "require('fs').appendFileSync('node_modules/tool/index.js', '//\\n')";
+    for layout in LAYOUTS {
+        for keeps_tree in [true, false] {
+            let when = format!("({}, node_modules kept: {keeps_tree})", layout.0);
+            let registry = Registry::start(&installed_packages());
+            let [patched, other] = registry.installed_in([layout; 2]);
+            for project in [&patched, &other] {
+                for file in project.installed_files() {
+                    let mut content = std::fs::read(&file).unwrap();
+                    if content.ends_with(b"/* tool */\n") {
+                        content.extend(b"//\n");
+                        std::fs::write(file, content).unwrap();
+                    }
+                }
+            }
+            if !keeps_tree {
+                patched.lose_node_modules();
+            }
+            other.lose_node_modules();
+            let mut manifest: Value = serde_json::from_str(&patched.read("package.json")).unwrap();
+            manifest["scripts"] = json!({ "postinstall": format!("node -e \"{PATCH}\"") });
+            patched.write("package.json", &manifest.to_string());
+            patched.write("patches/tool+1.0.0.patch", "");
+
+            for (project, patches) in [(&patched, 1), (&other, 0)] {
+                project.nub_with_ci(layout.1, &["install"]);
+                let source = project.read("node_modules/tool/index.js");
+                assert_eq!(source.matches("//").count(), patches, "{when}");
+            }
+        }
+    }
+}
+
 /// The projects build in one directory, the package's in the shared store.
 #[test]
 fn installs_that_need_the_same_build_run_it_once() {
@@ -8729,6 +8950,75 @@ fn an_unreadable_lockfile_of_the_workspace_stops_a_command_in_a_project() {
             assert!(refused, "{file} {args:?}:\n{stderr}");
             assert_eq!(project.read(file), truncated, "{file} {args:?}");
             assert_eq!(a.read("package.json"), manifest, "{file} {args:?}");
+        }
+    }
+}
+
+/// A command that is stopped while it removes the packages leaves none under its name that
+/// lacks a file, since the next install would take it for whole. A folder that can't be
+/// emptied stands in for the end of the process.
+#[cfg(unix)]
+#[test]
+fn an_install_replaces_a_package_that_was_removed_halfway() {
+    use std::os::unix::fs::PermissionsExt;
+    fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+        let entries = std::fs::read_dir(dir).ok()?.flatten();
+        let dirs = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+        dirs.map(|entry| entry.path()).find_map(|path| {
+            if path.ends_with(name) {
+                Some(path)
+            } else {
+                find(&path, name)
+            }
+        })
+    }
+    let allow = |dir: &Path, mode| {
+        std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+    };
+    let registry = two_releases_of_each();
+    for (_, manager) in FORMATS {
+        for (args, ci, then) in [
+            (&["ci"][..], "true", &["install"][..]),
+            // The packages move from the project into the shared store.
+            (&["add", "right"], "false", &["install"]),
+            (&["prune"], "true", &["add", "left"]),
+            // It sweeps what nobody has used for a week.
+            (&["remove", "left"], "true", &["add", "left"]),
+        ] {
+            let case = format!("{manager} {args:?}");
+            let tidies = then == ["add", "left"];
+            let project = registry.project();
+            project.depend(manager, &["direct", "left"]);
+            project.nub(&["install"]);
+            if args == ["prune"] {
+                project.nub(&["remove", "left"]);
+            }
+
+            let package = find(
+                &project.dir.join("node_modules/.store"),
+                "node_modules/left",
+            );
+            let package = package.unwrap();
+            let entry = std::fs::File::open(package.ancestors().nth(2).unwrap()).unwrap();
+            entry.set_modified(std::time::UNIX_EPOCH).unwrap();
+            let held = package.join("held");
+            std::fs::create_dir(&held).unwrap();
+            std::fs::write(held.join("file"), "").unwrap();
+            allow(&held, 0o555);
+            // Root removes it all the same.
+            if std::fs::write(held.join("more"), "").is_ok() {
+                return;
+            }
+            let out = project.command(args).env("CI", ci).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), tidies, "{case}: {stderr}");
+            let left = find(&project.dir, "held").unwrap();
+            assert_ne!(left, held, "{case}");
+            allow(&left, 0o755);
+
+            project.nub(then);
+            assert_eq!(project.load("left"), "1.1.0", "{case}");
+            assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{case}");
         }
     }
 }
@@ -26009,6 +26299,10 @@ impl Registry {
             }
             if !flag.is_empty() {
                 entry[flag] = true.into();
+            }
+            if flag == "inBundle" {
+                let entry = entry.as_object_mut().unwrap();
+                entry.retain(|field, _| !["resolved", "integrity"].contains(&field.as_str()));
             }
             packages.insert(path, entry);
         }

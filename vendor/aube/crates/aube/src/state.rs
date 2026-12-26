@@ -2737,6 +2737,36 @@ fn parse_state(state_path: &Path) -> Option<InstallState> {
     serde_json::from_str(&content).ok()
 }
 
+/// What there is of the last install's record of the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeRecord {
+    Readable,
+    /// None, as before the first install and after one that didn't finish.
+    Missing,
+    /// It lost what was in it, as a power cut does to a file written shortly before, and so
+    /// may the packages that were put in the tree at that time.
+    Damaged,
+}
+
+pub fn tree_record(project_dir: &Path) -> TreeRecord {
+    let state_path = state_dir(project_dir);
+    let is_empty = |name| {
+        state_path
+            .join(name)
+            .metadata()
+            .is_ok_and(|file| file.len() == 0)
+    };
+    if is_empty(UNFINISHED_FILE_NAME) {
+        TreeRecord::Damaged
+    } else if parse_state(&state_path).is_some() {
+        TreeRecord::Readable
+    } else if install_state_file(&state_path).exists() {
+        TreeRecord::Damaged
+    } else {
+        TreeRecord::Missing
+    }
+}
+
 fn install_state_file(state_path: &Path) -> PathBuf {
     state_path.join(INSTALL_STATE_FILE_NAME)
 }
@@ -3760,13 +3790,14 @@ fn empty_blake3_hash() -> &'static str {
 mod tests {
     use super::{
         InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState, LINKS_REVISION,
-        WriteStateInput, WriteStateLayout, deferred_dep_builds_stale, empty_blake3_hash,
-        fresh_state_file, gvs_nested_links_are_current, hash_file, hash_release_age_settings,
-        hash_release_policy, hash_settings, install_state_file, linked_graph, links_outdated,
-        member_lockfiles_stale, names_a_registry, new_workspace_member, outdated_links_lockfile,
-        package_json_reads, patch_package, preview_list, read_hoisted_placements,
-        read_or_migrate_fresh_state, read_state, read_state_startup_snapshot,
-        relative_path_or_original, release_policy_changed_since_last_run, remove_state, state_dir,
+        TreeChange, TreeRecord, UNFINISHED_FILE_NAME, WriteStateInput, WriteStateLayout,
+        deferred_dep_builds_stale, empty_blake3_hash, fresh_state_file,
+        gvs_nested_links_are_current, hash_file, hash_release_age_settings, hash_release_policy,
+        hash_settings, install_state_file, linked_graph, links_outdated, member_lockfiles_stale,
+        names_a_registry, new_workspace_member, outdated_links_lockfile, package_json_reads,
+        patch_package, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
+        read_state, read_state_startup_snapshot, relative_path_or_original,
+        release_policy_changed_since_last_run, remove_state, state_dir, tree_record,
         verify_install_layout, write_build_keys, write_hoisted_placements, write_linked_graph,
         write_state,
     };
@@ -5545,6 +5576,24 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_lost_its_content_is_a_damaged_one() {
+        for file in [
+            install_state_file(Path::new("")),
+            UNFINISHED_FILE_NAME.into(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = state_dir(dir.path()).join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            assert_eq!(tree_record(dir.path()), TreeRecord::Damaged, "{path:?}");
+        }
+        // A link phase that was cut short has a name in its mark, and wrote no record.
+        let dir = tempfile::tempdir().unwrap();
+        std::mem::forget(TreeChange::begin(dir.path()).unwrap());
+        assert_eq!(tree_record(dir.path()), TreeRecord::Missing);
+    }
+
+    #[test]
     fn recorded_release_policy_hash_round_trips_through_write_state() {
         // The narrowing only works if the hash `write_state` records is the one
         // `release_policy_changed_since_last_run` later compares against. If
@@ -5599,7 +5648,9 @@ mod tests {
             )
             .expect("state should write");
         };
+        assert_eq!(tree_record(&dir), TreeRecord::Missing);
         write(&dir);
+        assert_eq!(tree_record(&dir), TreeRecord::Readable);
 
         assert!(
             !release_policy_changed_since_last_run(&dir, &[]),
