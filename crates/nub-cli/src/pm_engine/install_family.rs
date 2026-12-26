@@ -1726,8 +1726,9 @@ fn install_in(session: &EngineSession, flags: InstallFlags) -> Result<Exit> {
     }
 
     // Config-derived install knobs (the IMPLEMENT wins): the active PM's
-    // persistent config can pin a dep-axis (`omit`/`production`), or request a
-    // frozen install (bun `frozenLockfile` / yarn `--immutable`). Resolved here, applied
+    // persistent config can pin a dep-axis (`omit`/`production`), request a
+    // frozen install (bun `frozenLockfile` / yarn `--immutable`), or disable
+    // all build scripts (yarn `enableScripts: false`). Resolved here, applied
     // below — the explicit CLI flag always wins (it's OR'd in, never overridden).
     let config = super::install_config_signals(session);
 
@@ -1820,6 +1821,12 @@ fn install_in(session: &EngineSession, flags: InstallFlags) -> Result<Exit> {
     opts.revalidate_release_policy = true;
     if flags.npm_lifecycle {
         opts.project_stages = aube::commands::install::ProjectStages::Npm;
+    }
+    // yarn `enableScripts: false` — honor the security opt-out by forcing a
+    // block-all-builds policy that overrides even nub's curated default-trust floor.
+    if config.scripts_disabled {
+        opts.build_policy_override =
+            Some(std::sync::Arc::new(aube_scripts::BuildPolicy::deny_all()));
     }
     // Workspace scoping (`--filter`/`-r`/…) rides the engine's own
     // `workspace_filter` — the same field `aube install --filter` sets in

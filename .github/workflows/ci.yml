@@ -1273,8 +1273,9 @@ jobs:
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
       # The offline Verdaccio test registry (pre-seeded storage committed under
       # tests/registry/storage/) for the suites that install from it, on every OS.
+      # `lockfile_linking` brings a registry of its own.
       - name: Start offline Verdaccio test registry
-        if: matrix.part != 'compile' && matrix.node == '24'
+        if: "!matrix.part && matrix.node == '24'"
         shell: bash
         run: |
           (cd tests/registry && npm ci && npm test)
