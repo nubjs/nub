@@ -2,10 +2,10 @@
 //! `dependenciesMeta`, and the directory it is published and linked from. pnpm's
 //! frozen install compares each with the project's `package.json`.
 
-use crate::{DirectDep, LocalSource, LockfileGraph, Projects};
+use crate::{LockfileGraph, LockfileKind};
 use aube_manifest::PackageJson;
 use aube_util::path::normalize_dep_path;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub(super) const DEPENDENCIES_META: &str = "dependenciesMeta";
@@ -25,9 +25,21 @@ pub fn linked_dir(importer: &str, manifest: &PackageJson) -> String {
     }
 }
 
-/// The fields of a project with this `package.json`, by the lockfile's names.
-fn fields_of(manifest: &PackageJson) -> BTreeMap<String, Value> {
+/// The fields that a lockfile of `kind` has for a project with this `package.json`, by
+/// the lockfile's names. Nub's own has only what decides how a project is resolved: the
+/// dependencies it asks for a copy of.
+fn fields_of(manifest: &PackageJson, kind: LockfileKind) -> BTreeMap<String, Value> {
     let mut fields = BTreeMap::new();
+    if kind != LockfileKind::Pnpm {
+        let injected = manifest.dependencies_meta_injected();
+        if !injected.is_empty() {
+            let injected = injected
+                .into_iter()
+                .map(|name| (name, json!({ "injected": true })));
+            fields.insert(DEPENDENCIES_META.to_string(), injected.collect());
+        }
+        return fields;
+    }
     if let Some(meta) = manifest.dependencies_meta().filter(|it| !it.is_empty()) {
         let meta = Value::Object(meta.clone());
         fields.insert(DEPENDENCIES_META.to_string(), sorted(meta));
@@ -71,74 +83,20 @@ impl LockfileGraph {
         })
     }
 
-    /// The dependencies `importer` asks for a copy of, with `dependenciesMeta`.
-    fn injected<'a>(
-        &'a self,
-        importer: &str,
-        manifest: &PackageJson,
-    ) -> impl Iterator<Item = &'a DirectDep> {
-        let injected = manifest.dependencies_meta_injected();
-        let deps = self.importers.get(importer).into_iter().flatten();
-        deps.filter(move |dep| injected.contains(&dep.name))
-    }
-
-    /// Whether `importer` asks for a copy of a project and has a link where pnpm has
-    /// the copy: the project's peers may differ between the two, or it is published
-    /// from another directory than its own.
-    fn lacks_a_copy(&self, importer: &str, manifest: &PackageJson, projects: Projects<'_>) -> bool {
-        self.injected(importer, manifest).any(|dep| {
-            let has_peers = |it: &PackageJson| !it.peer_dependencies.is_empty();
-            let mut all = projects.manifests.iter();
-            match self.packages.get(&dep.dep_path).map(|it| &it.local_source) {
-                // pnpm goes by the project's own `package.json`, not by the one in the
-                // directory it is published from.
-                Some(Some(LocalSource::Link(dir))) => {
-                    match all.find(|(importer, it)| linked_dir(importer, it) == *dir) {
-                        Some((importer, project)) => importer != dir || has_peers(project),
-                        None => {
-                            let path = projects.root.join(dir).join("package.json");
-                            (projects.read)(&path).is_some_and(|it| has_peers(&it))
-                        }
-                    }
-                }
-                Some(_) => false,
-                // A project the resolver linked has no package.
-                None => all
-                    .find(|(_, it)| it.name.as_ref() == Some(&dep.name))
-                    .is_some_and(|(_, it)| has_peers(it)),
-            }
-        })
-    }
-
-    /// Record what the `package.json` of each project says now. `replaced` is the
-    /// lockfile this graph goes over.
-    ///
-    /// With `dependenciesMeta` on record pnpm keeps a link that a resolve here put in
-    /// place of a copy. Without it, its next install adds the copy, so it is left out
-    /// there unless pnpm chose the link itself.
-    pub(crate) fn record_project_fields(
+    /// Record what the `package.json` of each project says now, for a lockfile of `kind`.
+    pub fn record_project_fields(
         &mut self,
-        projects: Projects<'_>,
-        replaced: Option<&LockfileGraph>,
+        manifests: &[(String, PackageJson)],
+        kind: LockfileKind,
     ) {
-        for (importer, manifest) in projects.manifests {
-            let mut fields = fields_of(manifest);
-            let linked_by_pnpm = || {
-                let Some(replaced) = replaced else {
-                    return false;
-                };
-                let recorded = replaced.workspace_extra_fields.get(importer);
-                recorded.is_some_and(|it| it.contains_key(DEPENDENCIES_META))
-                    && replaced.lacks_a_copy(importer, manifest, projects)
-            };
-            if fields.contains_key(DEPENDENCIES_META)
-                && self.lacks_a_copy(importer, manifest, projects)
-                && !linked_by_pnpm()
-            {
-                fields.remove(DEPENDENCIES_META);
-            }
-            self.workspace_extra_fields.insert(importer.clone(), fields);
+        if !kind.records_peer_contexts() {
+            return;
         }
+        let fields = manifests.iter().map(|(importer, manifest)| {
+            let fields = fields_of(manifest, kind);
+            (importer.clone(), fields)
+        });
+        self.workspace_extra_fields.extend(fields);
         let importers = &self.importers;
         self.workspace_extra_fields
             .retain(|importer, fields| importers.contains_key(importer) && !fields.is_empty());
@@ -150,25 +108,22 @@ impl LockfileGraph {
     /// installing a lockfile that has none.
     pub fn check_project_fields_drift(
         &self,
-        projects: Projects<'_>,
+        manifests: &[(String, PackageJson)],
+        kind: LockfileKind,
         frozen: bool,
     ) -> crate::DriftStatus {
         if frozen && self.workspace_extra_fields.is_empty() {
             return crate::DriftStatus::Fresh;
         }
         let none = BTreeMap::new();
-        for (importer, manifest) in projects.manifests {
+        for (importer, manifest) in manifests {
             if !self.importers.contains_key(importer) {
                 continue;
             }
             let recorded = self.workspace_extra_fields.get(importer).unwrap_or(&none);
-            let now = fields_of(manifest);
-            let changed = PROJECT_FIELDS.into_iter().find(|name| {
-                now.get(*name) != recorded.get(*name)
-                    && !(*name == DEPENDENCIES_META
-                        && !recorded.contains_key(*name)
-                        && self.lacks_a_copy(importer, manifest, projects))
-            });
+            let now = fields_of(manifest, kind);
+            let mut fields = PROJECT_FIELDS.into_iter();
+            let changed = fields.find(|name| now.get(*name) != recorded.get(*name));
             if let Some(name) = changed {
                 return crate::DriftStatus::Stale {
                     reason: format!("{importer}: its {name} changed"),

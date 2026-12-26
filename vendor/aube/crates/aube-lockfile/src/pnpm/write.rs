@@ -291,7 +291,7 @@ pub(super) fn build(
     for (importer_path, deps) in &graph.importers {
         let field = |name: &str| {
             let fields = graph.workspace_extra_fields.get(importer_path)?;
-            fields.get(name).filter(|_| native_pnpm_aliases).cloned()
+            fields.get(name).cloned()
         };
         let mut importer = WritableImporter {
             dependencies_first,

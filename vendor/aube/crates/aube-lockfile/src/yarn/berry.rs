@@ -1254,20 +1254,6 @@ fn unpatched(resolution: &str) -> Option<String> {
     Some(source)
 }
 
-/// Whether the `lockfile` text holds a package that the project patched in Yarn 2 or later
-/// and that isn't the registry's package of the same name.
-pub fn names_patched_source(lockfile: &str) -> bool {
-    let resolutions = lockfile
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("resolution: "));
-    resolutions
-        .map(|resolution| resolution.trim_matches('"'))
-        .filter_map(|resolution| Some((parse_berry_spec(resolution)?, unpatched(resolution)?)))
-        .any(|((name, protocol, _), source)| {
-            protocol == "patch" && !source.starts_with(&format!("{name}@npm:"))
-        })
-}
-
 /// `spec` as it stands in a block's key, and without the `::a=1&b=2` that Yarn adds there,
 /// as what depends on it has it.
 fn with_and_without_qualifiers(spec: &str) -> impl Iterator<Item = &str> {

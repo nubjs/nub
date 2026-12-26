@@ -480,7 +480,7 @@ fn write_lockfile_with(
         let trusted = trusted_now(&graph, project_dir, manifest);
         graph.to_mut().trusted_dependencies = trusted;
     }
-    if kind == LockfileKind::Pnpm {
+    if kind.records_peer_contexts() {
         let importers = graph.importers.keys();
         let manifests: Vec<_> = importers
             .filter_map(|importer| {
@@ -488,24 +488,7 @@ fn write_lockfile_with(
                 Some((importer.clone(), own.into_owned()))
             })
             .collect();
-        let projects = crate::Projects {
-            root: project_dir,
-            manifests: &manifests,
-            read: &|path: &Path| aube_manifest::PackageJson::from_path(path).ok(),
-        };
-        let graph = graph.to_mut();
-        graph.record_project_fields(projects, existing.as_ref());
-    }
-    // With the line, pnpm takes every link in the file for good. Without it, its next
-    // install adds the copies again that a resolve here replaced with links.
-    let keeps_copies = |existing: &LockfileGraph| {
-        existing.settings.inject_workspace_packages
-            && existing
-                .project_copies()
-                .all(|copy| graph.packages.contains_key(copy))
-    };
-    if graph.settings.inject_workspace_packages && !existing.as_ref().is_some_and(keeps_copies) {
-        graph.to_mut().settings.inject_workspace_packages = false;
+        graph.to_mut().record_project_fields(&manifests, kind);
     }
     let graph = &*graph;
 

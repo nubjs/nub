@@ -15728,74 +15728,34 @@ fn a_pnpm_lockfile_records_peers_as_pnpm_does() {
 }
 
 /// pnpm records `injectWorkspacePackages`, and its frozen install refuses a
-/// lockfile without the line. The line also says that each project has the copies
-/// it needs, so it goes where Nub writes a link in place of one.
+/// lockfile without the line.
 #[test]
-fn a_pnpm_lockfile_keeps_the_line_for_injected_projects_until_a_copy_is_lost() {
-    let registry = Registry::start(&[
-        Package {
-            spec: "lib@1.0.0",
-            ..Default::default()
-        },
-        Package {
-            spec: "extra@1.0.0",
-            ..Default::default()
-        },
-    ]);
-    let project = registry.project();
-    let root = json!({
-        "name": "root", "version": "1.0.0", "private": true, "packageManager": "pnpm@11.29.1",
-        "dependencies": ranges(&["lib@1.0.0"]),
-    });
-    let root = root.to_string();
-    project.write("package.json", &root);
-    project.write(
-        "pnpm-workspace.yaml",
-        "packages: [app, ui]\ninjectWorkspacePackages: true\n",
-    );
-    for (name, manifest) in [
-        ("ui", json!({ "name": "ui", "version": "1.0.0" })),
+fn a_pnpm_lockfile_has_the_line_for_injected_projects_as_long_as_the_setting_is_on() {
+    let registry = peers_and_takers();
+    let app = json!({ "dependencies": { "ui": "workspace:*", "peer": "1.0.0" } });
+    let members = [("app", app), ("ui", ui_with_a_peer("2.0.0"))];
+    let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+    let line = "\n  excludeLinksFromLockfile: false\n  injectWorkspacePackages: true\n";
+    for (yaml, version) in [
+        ("", "link:../ui"),
         (
-            "app",
-            json!({ "name": "app", "dependencies": { "ui": "workspace:*" } }),
+            "injectWorkspacePackages: true\n",
+            "file:packages/ui(peer@1.0.0)",
         ),
+        ("", "link:../ui"),
     ] {
-        std::fs::create_dir(project.dir.join(name)).unwrap();
-        project.write(&format!("{name}/package.json"), &manifest.to_string());
+        project.write(
+            "pnpm-workspace.yaml",
+            &format!("packages: ['packages/*']\n{yaml}"),
+        );
+        project.nub_outside_ci(&["install"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert_eq!(lockfile.contains(line), !yaml.is_empty(), "{lockfile}");
+        assert!(
+            lockfile.contains(&format!("version: {version}\n")),
+            "{yaml:?}:\n{lockfile}"
+        );
     }
-    let lockfile = || std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
-    let above = "\n  excludeLinksFromLockfile: false\n";
-    let with_line = format!("{above}  injectWorkspacePackages: true\n");
-
-    project.nub(&["install", "--no-frozen-lockfile"]);
-    let fresh = lockfile();
-    assert!(!fresh.contains(&with_line), "{fresh}");
-    let linked = fresh.replace(above, &with_line);
-    let copied = linked
-        .replace("version: link:../ui\n", "version: file:ui\n")
-        .replace(
-            "\npackages:\n",
-            "\npackages:\n\n  ui@file:ui:\n    resolution: {directory: ui, type: directory}\n",
-        )
-        .replace("\nsnapshots:\n", "\nsnapshots:\n\n  ui@file:ui: {}\n");
-    assert_eq!(copied.matches("file:ui").count(), 3, "{copied}");
-
-    for (recorded, keeps) in [(&linked, true), (&copied, false)] {
-        project.write("package.json", &root);
-        project.write("pnpm-lock.yaml", recorded);
-        project.nub(&["install", "--frozen-lockfile"]);
-        project.nub_shared_store(&["add", "-w", "extra@1.0.0"]);
-        let added = lockfile();
-        assert!(added.contains("  extra@1.0.0:"), "{added}");
-        assert!(added.contains("version: link:../ui\n"), "{added}");
-        assert_eq!(added.contains(&with_line), keeps, "{added}");
-    }
-
-    project.write("package.json", &root);
-    project.write("pnpm-lock.yaml", &linked);
-    project.write("pnpm-workspace.yaml", "packages: [app, ui]\n");
-    project.nub_shared_store(&["install"]);
-    assert_eq!(lockfile(), fresh);
 }
 
 /// pnpm 12's `lockfile.includeResolutionSettings`: its frozen install refuses a
@@ -16505,7 +16465,7 @@ fn an_injected_copy_follows_the_scripts_of_its_member() {
         const fs = require('fs');
         fs.mkdirSync('dist', { recursive: true });
         fs.writeFileSync('dist/index.js', `module.exports = '${fs.readFileSync('src.txt', 'utf8')}';`);
-        fs.writeFileSync('dist/package.json', '{ "name": "ui", "version": "1.0.0" }');
+        fs.writeFileSync('dist/package.json', '{ "name": "ui", "version": "1.0.0", "bin": "index.js" }');
         fs.rmSync('old.js', { force: true });
     "#;
     let up_to_date = "Already up to date";
@@ -16523,6 +16483,10 @@ fn an_injected_copy_follows_the_scripts_of_its_member() {
         });
         let members = [("app", app), ("ui", ui)];
         let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+        project.write(
+            "pnpm-workspace.yaml",
+            "packages: ['packages/*']\ndedupeInjectedDeps: false\n",
+        );
         project.write("packages/ui/build.js", build);
         for text in ["one", "two"] {
             project.write("packages/ui/src.txt", text);
@@ -16540,6 +16504,8 @@ fn an_injected_copy_follows_the_scripts_of_its_member() {
                     .starts_with(own.canonicalize().unwrap()),
                 "{what}: a copy, not a link"
             );
+            let commands = project.member("app").commands();
+            assert_eq!(commands.is_empty(), !directory, "{what}: {commands:?}");
         }
         // A build that writes to the same file reaches the copy, as in pnpm.
         project.write("packages/ui/src.txt", "three");
@@ -19065,55 +19031,184 @@ fn a_projects_dependencies_meta_is_part_of_its_lockfile() {
     }
 }
 
-/// pnpm locks a copy of an injected project apart from the project, with the peers of
-/// whoever asked for it. Nub locks a link. With the field on record pnpm would keep
-/// that link, so it is left out where the two can differ. They always do for a project
-/// published from another directory, which pnpm never links there.
+fn peers_and_takers() -> Registry {
+    const VERSION: &str = "module.exports = 'peer ' + require('./package.json').version;";
+    Registry::start(&[
+        Package {
+            spec: "peer@1.0.0",
+            source: VERSION,
+            ..Default::default()
+        },
+        Package {
+            spec: "peer@2.0.0",
+            source: VERSION,
+            ..Default::default()
+        },
+        Package {
+            spec: "takes@1.0.0",
+            peers: &["peer@*"],
+            source: "module.exports = require('peer');",
+            ..Default::default()
+        },
+        Package {
+            spec: "wants@1.0.0",
+            dependencies: &["ui@^1.0.0"],
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        },
+    ])
+}
+
+/// A project that has `peer` as a peer, and in `version` for its own work.
+fn ui_with_a_peer(version: &str) -> Value {
+    json!({ "peerDependencies": { "peer": "*" }, "devDependencies": { "peer": version } })
+}
+
+/// pnpm 10, 11 and 12 lock a copy of an injected project with the peers of the one that
+/// asks for it, and a link where the copy would load the same packages. A copy depends
+/// on what the project's own `package.json` says, not on the one it is published with.
 #[test]
-fn an_injected_project_with_peers_leaves_the_copy_to_pnpm() {
-    let registry = Registry::start(&["peer@1.0.0", "leaf@1.0.0"].map(|spec| Package {
+fn an_injected_project_is_a_copy_where_it_would_load_other_packages() {
+    let registry = peers_and_takers();
+    let keep = "dedupeInjectedDeps: false\n";
+    let takes =
+        json!({ "dependencies": { "takes": "1.0.0" }, "devDependencies": { "peer": "2.0.0" } });
+    let own = json!({ "dependencies": { "peer": "2.0.0" } });
+    let sibling = json!({ "dependencies": { "peer": "2.0.0", "util": "workspace:*" } });
+    let published =
+        json!({ "dependencies": { "peer": "2.0.0" }, "publishConfig": { "directory": "dist" } });
+    for (ui, yaml, version, through, loads) in [
+        (
+            ui_with_a_peer("2.0.0"),
+            "",
+            "file:packages/ui(peer@1.0.0)",
+            "peer",
+            "peer 1.0.0",
+        ),
+        (
+            ui_with_a_peer("1.0.0"),
+            "",
+            "link:../ui",
+            "peer",
+            "peer 1.0.0",
+        ),
+        (
+            takes,
+            "",
+            "file:packages/ui(peer@1.0.0)",
+            "takes",
+            "peer 1.0.0",
+        ),
+        (own.clone(), "", "link:../ui", "peer", "peer 2.0.0"),
+        (own, keep, "file:packages/ui", "peer", "peer 2.0.0"),
+        (sibling, "", "file:packages/ui", "peer", "peer 2.0.0"),
+        (published, "", "file:packages/ui/dist", "peer", "peer 2.0.0"),
+    ] {
+        for (manager, file) in [
+            ("pnpm@10.34.4", "pnpm-lock.yaml"),
+            ("pnpm@11.29.1", "pnpm-lock.yaml"),
+            ("pnpm@12.30.1", "pnpm-lock.yaml"),
+            ("", "nub.lock"),
+        ] {
+            if manager.is_empty() && (!yaml.is_empty() || version.ends_with("dist")) {
+                continue;
+            }
+            let app = json!({
+                "dependencies": { "ui": "workspace:*", "peer": "1.0.0", "leaf": "1.0.0" },
+                "dependenciesMeta": { "ui": { "injected": true } },
+            });
+            let members = [("app", app), ("ui", ui.clone()), ("util", json!({}))];
+            let project = registry.workspace(manager, &json!({}), &members);
+            if !manager.is_empty() {
+                let yaml = format!("packages: ['packages/*']\n{yaml}");
+                project.write("pnpm-workspace.yaml", &yaml);
+            }
+            let source = format!("module.exports = require('{through}');");
+            let dist = json!({ "name": "ui", "version": "1.0.0" }).to_string();
+            for (path, text) in [
+                ("index.js", source.as_str()),
+                ("dist/index.js", source.as_str()),
+                ("dist/package.json", dist.as_str()),
+            ] {
+                project.member("ui").write(path, text);
+            }
+            let what = format!("{manager:?}, {ui}, {yaml:?}");
+            let is_as_expected = |after: &str| {
+                let lockfile = project.read(file);
+                for line in [
+                    format!("version: {version}\n"),
+                    "    dependenciesMeta:\n      ui:\n        injected: true\n".to_string(),
+                ] {
+                    assert!(lockfile.contains(&line), "{what}, {after}:\n{lockfile}");
+                }
+                let loaded = project.load("./packages/app/node_modules/ui");
+                assert_eq!(loaded, loads, "{what}, {after}");
+                lockfile
+            };
+            project.nub_outside_ci(&["install"]);
+            let lockfile = is_as_expected("an install");
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            project.nub(&["install", "--frozen-lockfile"]);
+            is_as_expected("a frozen install");
+            project.nub_outside_ci(&["install", "--force"]);
+            assert_eq!(is_as_expected("another install"), lockfile, "{what}");
+            project.nub_outside_ci(&["add", "leaf@1.0.0", "--filter", "util"]);
+            is_as_expected("an add");
+            // Only `app` is resolved here, so `ui` counts as it is in the lockfile.
+            project.nub_outside_ci(&["update", "leaf", "--filter", "app"]);
+            is_as_expected("an update");
+        }
+    }
+}
+
+/// npm, Yarn and Bun have no copies of a workspace project, so a switch gives them the
+/// lockfile that they would get for a project without `injected`.
+#[test]
+fn a_switch_from_pnpm_links_an_injected_project() {
+    let package = |spec| Package {
         spec,
         ..Default::default()
-    }));
-    for (ui, recorded) in [
-        (json!({}), true),
-        (json!({ "peerDependencies": { "peer": "*" } }), false),
-        // The built `package.json` says nothing about peers.
-        (
-            json!({ "peerDependencies": { "peer": "*" }, "publishConfig": { "directory": "dist" } }),
-            false,
-        ),
-        (json!({ "publishConfig": { "directory": "dist" } }), false),
-        (
-            json!({ "publishConfig": { "directory": "dist", "linkDirectory": false } }),
-            true,
-        ),
+    };
+    let manager = |spec| Package {
+        runs: true,
+        ..package(spec)
+    };
+    let registry = Registry::start(&[
+        package("peer@1.0.0"),
+        package("peer@2.0.0"),
+        manager("npm@11.21.3"),
+        manager("bun@1.3.0"),
+        manager("yarn@1.22.22"),
+    ]);
+    for (target, file) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("bun@1.3.0", "bun.lock"),
+        ("yarn@1.22.22", "yarn.lock"),
     ] {
-        let app = json!({ "dependencies": { "ui": "workspace:*", "peer": "1.0.0" },
-            "dependenciesMeta": { "ui": { "injected": true } } });
-        let members = [("app", app), ("ui", ui.clone())];
-        let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
-        let dist = json!({ "name": "ui", "version": "1.0.0" }).to_string();
-        project.member("ui").write("dist/package.json", &dist);
-        project.nub(&["install"]);
-        let lockfile = project.read("pnpm-lock.yaml");
-        assert_eq!(
-            lockfile.contains("dependenciesMeta"),
-            recorded,
-            "{ui}:\n{lockfile}"
-        );
-        project.nub(&["install", "--frozen-lockfile"]);
-
-        // pnpm records the field beside a link where the peers are the same.
-        if !recorded {
-            let meta = "    dependenciesMeta:\n      ui:\n        injected: true\n";
-            let by_pnpm =
-                lockfile.replace("  packages/app:\n", &format!("  packages/app:\n{meta}"));
-            assert_ne!(by_pnpm, lockfile);
-            project.write("pnpm-lock.yaml", &by_pnpm);
-            project.nub(&["add", "-w", "leaf@1.0.0"]);
-            assert!(project.read("pnpm-lock.yaml").contains(meta), "{ui}");
-        }
+        let [copied, linked] = [true, false].map(|injected| {
+            let app = json!({
+                "dependencies": { "ui": "^1.0.0", "peer": "1.0.0" },
+                "dependenciesMeta": { "ui": { "injected": injected } },
+            });
+            let members = [("app", app), ("ui", ui_with_a_peer("2.0.0"))];
+            let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+            let yaml = "packages: ['packages/*']\nlinkWorkspacePackages: true\n";
+            project.write("pnpm-workspace.yaml", yaml);
+            project.nub_outside_ci(&["install"]);
+            let lockfile = project.read("pnpm-lock.yaml");
+            let version = match injected {
+                true => "version: file:packages/ui(peer@1.0.0)\n",
+                false => "version: link:../ui\n",
+            };
+            assert!(lockfile.contains(version), "{lockfile}");
+            project.nub_outside_ci(&["pm", "use", target]);
+            project.read(file)
+        });
+        assert_eq!(copied, linked, "{target}");
     }
 }
 
@@ -19214,6 +19309,200 @@ fn the_package_managers_output_takes_the_color_option() {
             assert_eq!(stderr.contains("\u{1b}["), colored, "{args:?}\n{stderr}");
         }
     }
+}
+
+/// Every project decides for its own dependencies. A lockfile of npm, Yarn or Bun has
+/// no place for a copy, so projects with one get links.
+#[test]
+fn only_who_asks_gets_a_copy_of_a_project() {
+    let registry = peers_and_takers();
+    let asks = |peer: &str, spec: &str, injected: bool| {
+        json!({ "dependencies": { "ui": spec, "peer": peer },
+            "dependenciesMeta": { "ui": { "injected": injected } } })
+    };
+    for (manager, yaml, spec, expected) in [
+        (
+            "pnpm@11.29.1",
+            "",
+            "workspace:*",
+            ["peer 1.0.0", "peer 2.0.0", "peer 2.0.0"],
+        ),
+        (
+            "pnpm@11.29.1",
+            "injectWorkspacePackages: true\n",
+            "workspace:*",
+            ["peer 1.0.0", "peer 2.0.0", "peer 1.0.0"],
+        ),
+        // A path to a project is as good as asking.
+        (
+            "pnpm@11.29.1",
+            "",
+            "file:../ui",
+            ["peer 1.0.0", "peer 2.0.0", "peer 1.0.0"],
+        ),
+        ("npm@11.0.0", "", "*", ["peer 2.0.0"; 3]),
+    ] {
+        let members = [
+            ("one", asks("1.0.0", spec, true)),
+            ("two", asks("2.0.0", spec, true)),
+            ("three", asks("1.0.0", spec, false)),
+            ("ui", ui_with_a_peer("2.0.0")),
+        ];
+        let project = registry.workspace(manager, &json!({}), &members);
+        if manager.starts_with("pnpm") {
+            let yaml = format!("packages: ['packages/*']\n{yaml}");
+            project.write("pnpm-workspace.yaml", &yaml);
+        }
+        project
+            .member("ui")
+            .write("index.js", "module.exports = require('peer');");
+        for name in ["one", "two", "three"] {
+            project
+                .member(name)
+                .write("index.js", "module.exports = require('ui');");
+        }
+        project.nub(&["install"]);
+        let loaded = ["one", "two", "three"].map(|it| project.load(&format!("./packages/{it}")));
+        assert_eq!(loaded, expected, "{manager}, {yaml:?}, {spec}");
+    }
+}
+
+/// A package that an override leads to a project has a copy of it too, and keeps it when
+/// something else changes.
+#[test]
+fn a_package_can_depend_on_a_copy_of_a_project() {
+    let registry = peers_and_takers();
+    let app = json!({ "dependencies": { "wants": "1.0.0", "peer": "1.0.0" } });
+    let members = [("app", app), ("ui", ui_with_a_peer("2.0.0"))];
+    let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+    project.write(
+        "pnpm-workspace.yaml",
+        "packages: ['packages/*']\ninjectWorkspacePackages: true\noverrides: { ui: 'workspace:*' }\n",
+    );
+    project
+        .member("ui")
+        .write("index.js", "module.exports = require('peer');");
+    for args in [
+        &["install"][..],
+        &["add", "leaf@1.0.0", "--filter", "app"],
+        &["install", "--frozen-lockfile"],
+    ] {
+        project.nub_outside_ci(args);
+        let lockfile = project.read("pnpm-lock.yaml");
+        let copy = "ui: file:packages/ui(peer@1.0.0)\n";
+        assert!(lockfile.contains(copy), "{args:?}:\n{lockfile}");
+        let loaded = project.load("./packages/app/node_modules/wants");
+        assert_eq!(loaded, "peer 1.0.0", "{args:?}");
+    }
+}
+
+/// Such a project doesn't know what another depends on, so pnpm copies it either way.
+#[test]
+fn a_project_with_a_lockfile_of_its_own_gets_a_copy_of_every_injected_one() {
+    let registry = Registry::start(&[]);
+    let app = json!({ "dependencies": { "ui": "workspace:*" },
+        "dependenciesMeta": { "ui": { "injected": true } } });
+    let members = [("app", app), ("ui", json!({}))];
+    let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+    project.write(
+        "pnpm-workspace.yaml",
+        "packages: ['packages/*']\nsharedWorkspaceLockfile: false\n",
+    );
+    for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        project.nub_outside_ci(args);
+        let lockfile = project.read("packages/app/pnpm-lock.yaml");
+        assert!(lockfile.contains("version: file:../ui\n"), "{lockfile}");
+        let ui = project.dir.join("packages/app/node_modules/ui");
+        let own = project.dir.join("packages/ui");
+        assert_ne!(ui.canonicalize().unwrap(), own.canonicalize().unwrap());
+    }
+}
+
+/// A copy depends on what the pnpmfile makes of its project's `package.json`, also where
+/// the project itself isn't resolved. A path to a project is as good as asking for a copy.
+#[test]
+fn a_copy_has_the_dependencies_that_a_hook_gives_its_project() {
+    let registry = peers_and_takers();
+    for spec in ["workspace:*", "file:../ui"] {
+        let app = json!({ "dependencies": { "ui": spec, "peer": "1.0.0", "takes": "1.0.0" },
+            "dependenciesMeta": { "ui": { "injected": spec.starts_with("workspace:") } } });
+        let members = [("app", app), ("ui", ui_with_a_peer("2.0.0"))];
+        let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+        project.write(
+            ".pnpmfile.cjs",
+            "module.exports = { hooks: { readPackage(pkg) {
+               if (pkg.name === 'ui') pkg.dependencies = { leaf: '1.0.0' };
+               return pkg;
+             } } };",
+        );
+        for args in [&["install"][..], &["update", "takes", "--filter", "app"]] {
+            project.nub_outside_ci(args);
+            let lockfile = project.read("pnpm-lock.yaml");
+            let copy =
+                "\n  ui@file:packages/ui(peer@1.0.0):\n    dependencies:\n      leaf: 1.0.0\n";
+            assert!(lockfile.contains(copy), "{spec}, {args:?}:\n{lockfile}");
+        }
+    }
+}
+
+/// An install brings a copy in line with its project. A command that only needs the
+/// packages to be there doesn't wait for one.
+#[test]
+fn an_install_updates_the_copy_of_a_project_that_changed() {
+    let registry = peers_and_takers();
+    let app = json!({ "dependencies": { "ui": "workspace:*", "peer": "1.0.0" },
+        "dependenciesMeta": { "ui": { "injected": true } } });
+    let members = [("app", app), ("ui", ui_with_a_peer("2.0.0"))];
+    let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+    let has = |name: &str| {
+        project
+            .dir
+            .join("packages/app/node_modules/ui")
+            .join(name)
+            .exists()
+    };
+    project.member("ui").write("old.js", "");
+    project.nub_outside_ci(&["install"]);
+    assert!(has("old.js"));
+
+    project.member("ui").write("new.js", "");
+    std::fs::remove_file(project.dir.join("packages/ui/old.js")).unwrap();
+    project.nub_outside_ci(&["patch", "peer@1.0.0"]);
+    assert_eq!((has("old.js"), has("new.js")), (true, false));
+    project.nub_outside_ci(&["install"]);
+    assert_eq!((has("old.js"), has("new.js")), (false, true));
+    let stderr = project.nub_outside_ci(&["install"]);
+    assert!(stderr.contains("Already up to date\n"), "{stderr}");
+}
+
+/// Earlier versions made the copy beside the lockfile, with the project's own peers.
+#[test]
+fn a_tree_with_copies_from_before_they_were_locked_is_linked_again() {
+    let registry = peers_and_takers();
+    let app = json!({ "dependencies": { "ui": "workspace:*", "peer": "1.0.0" },
+        "dependenciesMeta": { "ui": { "injected": true } } });
+    let members = [("app", app), ("ui", ui_with_a_peer("2.0.0"))];
+    let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+    project
+        .member("ui")
+        .write("index.js", "module.exports = require('peer');");
+    project.nub_outside_ci(&["install"]);
+    let copy = project.dir.join("packages/app/node_modules/ui/index.js");
+    std::fs::remove_file(&copy).unwrap();
+    let state = project
+        .dir
+        .join("node_modules/.store/.nub-state/fresh.json");
+    let mut older: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    older["layout"]["links_revision"] = json!(8);
+    std::fs::write(&state, older.to_string()).unwrap();
+    project.nub_outside_ci(&["install"]);
+    assert!(!copy.exists(), "nothing says that the tree is out of date");
+
+    std::fs::write(&state, older.to_string()).unwrap();
+    let before = "node_modules/.store/ui@1.0.0+inject_0123456789";
+    std::fs::create_dir(project.dir.join(before)).unwrap();
+    project.nub_outside_ci(&["install"]);
+    assert!(copy.exists());
 }
 
 /// `--frozen-lockfile` holds with `--lockfile-only` too, and `frozenLockfile: true`

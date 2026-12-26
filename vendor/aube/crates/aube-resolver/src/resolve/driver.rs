@@ -33,6 +33,7 @@ use crate::locked_index::LockedIndex;
 use crate::locked_versions::warn_undated;
 use crate::named_registry::{abandoned_packages, is_from, misplaced_packages};
 use crate::package_ext::apply_package_extensions;
+use crate::peer_context::ProjectCopies;
 use crate::semver_util::{
     AgeGateCause, AgeVerdict, PickResult, PublishTimes, Regime, classify_regime, is_newer,
     is_semver_range, peer_version_range, pick_version, range_resolves_via_dist_tag,
@@ -153,6 +154,8 @@ pub(crate) struct ResolveDriver<'a> {
     /// See [`abandoned_packages`].
     abandoned: FxHashSet<&'a str>,
     workspace_packages: &'a HashMap<String, String>,
+    /// The `package.json` of each project, by importer path. `readPackage` has seen it.
+    projects: FxHashMap<&'a str, &'a PackageJson>,
     /// Workspace member name → its importer path (`packages/card`).
     /// `workspace_packages` carries versions only, and the `workspace:`
     /// alias rewrite needs the DIRECTORY to synthesize a `link:` target.
@@ -415,6 +418,11 @@ impl<'a> ResolveDriver<'a> {
             .iter()
             .map(|(path, manifest)| (path.clone(), linked_dir(path, manifest)))
             .collect();
+        let projects = workspace
+            .manifests
+            .iter()
+            .map(|(path, manifest)| (path.as_str(), manifest))
+            .collect();
         // ISO-8601 UTC cutoff string. npm's registry `time` map uses
         // `Z`-suffixed UTC timestamps throughout, which sort
         // lexicographically — so a raw `String` doubles as a
@@ -538,6 +546,7 @@ impl<'a> ResolveDriver<'a> {
             registries_in_keys,
             keys_go_by_address: aube_lockfile::keys_go_by_address(registries_in_keys),
             workspace_packages: workspace.packages,
+            projects,
             workspace_member_importers,
             linked_dirs,
             unlinked_sibling: None,
@@ -644,6 +653,20 @@ impl<'a> ResolveDriver<'a> {
             )
         });
 
+        let injected = self.resolver.injected_projects;
+        // With a lockfile of its own, a project doesn't see what the others depend on, so
+        // it keeps its copies.
+        let copies = injected
+            .filter(|injected| injected.dedupe && !self.resolver.lockfile_per_project)
+            .map(|_| ProjectCopies {
+                projects: self
+                    .workspace_member_importers
+                    .values()
+                    .map(String::as_str)
+                    .filter(|importer| *importer != ".")
+                    .collect(),
+                locked: self.existing,
+            });
         let contextualized = self.resolver.finalize_resolved_graph(
             self.importers,
             self.resolved,
@@ -652,6 +675,7 @@ impl<'a> ResolveDriver<'a> {
             self.skipped_optional_dependencies,
             self.catalog_picks,
             &self.importer_member_links,
+            copies.as_ref(),
             self.registries_in_keys,
         )?;
         if let Some((state, sem)) = self.packument_persist_handle {
@@ -2511,7 +2535,7 @@ impl<'a> ResolveDriver<'a> {
     /// package into `resolved`, streams to the early-fetch consumer,
     /// and enqueues the local package's transitives (except for
     /// `link:`, whose transitives are the target's responsibility).
-    async fn handle_local_source_task(&mut self, mut task: ResolveTask) -> Result<(), Error> {
+    async fn handle_local_source_task(&mut self, task: ResolveTask) -> Result<(), Error> {
         // Root-declared `pnpm.overrides` opts the user into the
         // rewritten `link:`/`file:` target by name, so they bypass
         // the exotic-subdep block — otherwise an override aimed at a
@@ -2649,7 +2673,7 @@ impl<'a> ResolveDriver<'a> {
             self.skip_optional(&task);
             return Ok(());
         }
-        let (mut local, manifest, integrity) = if let LocalSource::Git(ref g) = raw_local {
+        let (local, manifest, integrity) = if let LocalSource::Git(ref g) = raw_local {
             let locked = self.locked_commit(&task);
             let mut resolved = self.resolve_git(&task, g, locked.as_ref()).await;
             if let (Some(commit), Err(Error::GitCommitMissing(..))) = (&locked, &resolved) {
@@ -2742,6 +2766,10 @@ impl<'a> ResolveDriver<'a> {
                     ));
                 }
                 resolve_exec_manifest(&task.name, &local, &self.resolver.project_root).await?
+            } else if let LocalSource::Directory(_) = &local
+                && let Some(project) = self.projects.get(local.path_posix().as_str())
+            {
+                LocalManifest::from_package_json((*project).clone())
             } else {
                 read_local_manifest(&raw_local, &importer_root)
                     .unwrap_or_else(|_| LocalManifest::from_package_json(Default::default()))
@@ -2756,6 +2784,18 @@ impl<'a> ResolveDriver<'a> {
             };
             (local, manifest, integrity)
         };
+        self.take_local_package(task, local, manifest, integrity)
+            .await
+    }
+
+    /// Resolve `task` to the package at `local`, whose `package.json` says `manifest`.
+    async fn take_local_package(
+        &mut self,
+        mut task: ResolveTask,
+        mut local: LocalSource,
+        manifest: LocalManifest,
+        integrity: Option<String>,
+    ) -> Result<(), Error> {
         let own_name = Some(manifest.name.clone()).filter(|name| !name.is_empty());
         let fields = manifest_fields(&manifest, own_name.as_deref().unwrap_or(&task.name));
         let LocalManifest {
@@ -2920,8 +2960,12 @@ impl<'a> ResolveDriver<'a> {
                     ..fields
                 },
             );
+            // The copy of a project can still give way to a link.
+            let is_settled =
+                self.resolver.injected_projects.is_none() || self.copied_project(&local).is_none();
             if let Some(ref tx) = self.resolver.resolved_tx
                 && revisited.is_none()
+                && is_settled
                 && first_sent(&mut self.resolver.streamed, &dep_path, integrity.as_deref())
             {
                 let pending = self.queue.len()
@@ -3490,7 +3534,12 @@ impl<'a> ResolveDriver<'a> {
             // `link:` at the importer — the same anchor pnpm uses.
             Some(WorkspaceSpec::Path(path)) => {
                 if task.is_root || task.range_from_override {
-                    task.range = format!("link:{path}");
+                    let protocol = if self.is_injected(task) {
+                        "file"
+                    } else {
+                        "link"
+                    };
+                    task.range = format!("{protocol}:{path}");
                 }
                 return Ok(None);
             }
@@ -3510,7 +3559,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(member_importer) = self.workspace_member_importers.get(target) else {
             return Err(self.workspace_pkg_not_found(task, target));
         };
-        if !task.is_root && !task.range_from_override {
+        if !task.is_root && !task.range_from_override || self.is_injected(task) {
             return Ok(Some(target.to_string()));
         }
         let dir = self.member_dir(member_importer);
@@ -3555,20 +3604,24 @@ impl<'a> ResolveDriver<'a> {
         }))
     }
 
-    /// The member that an installed package's `link:` or `portal:` leads to:
+    /// The member that an installed package's `link:`, `portal:` or `file:` leads to:
     /// the one in that directory, or else the one the dependency is named
     /// after. A lockfile holds the path from the project root, and records a
     /// package's edge to a member this way, be it a peer
     /// (`vue@link:packages/vue`) or a dependency that a hook swapped for the
     /// member.
     fn linked_member(&self, task: &ResolveTask) -> Option<String> {
-        let path = linked_path(&task.range)?;
         // One that a local package declares starts at that package.
         let from_project_root = task
             .parent
             .as_ref()
             .and_then(|parent| self.resolved.get(parent))
             .is_none_or(|parent| parent.local_source.is_none());
+        // The lockfile's edge to a copy of the member.
+        if let Some(path) = task.range.strip_prefix("file:") {
+            return self.member_at(path).filter(|_| from_project_root).cloned();
+        }
+        let path = linked_path(&task.range)?;
         self.member_at(path)
             .filter(|_| from_project_root)
             .or_else(|| Some(self.workspace_packages.get_key_value(&task.name)?.0))
@@ -3673,7 +3726,41 @@ impl<'a> ResolveDriver<'a> {
         })
     }
 
-    /// Wire `task` to `member`'s local copy.
+    /// The project that `local` is a copy of, or of the directory it is published from.
+    fn copied_project(&self, local: &LocalSource) -> Option<&'a PackageJson> {
+        let LocalSource::Directory(_) = local else {
+            return None;
+        };
+        let dir = local.path_posix();
+        let published = || {
+            let (importer, _) = self.linked_dirs.iter().find(|(_, it)| **it == dir)?;
+            self.projects.get(importer.as_str())
+        };
+        self.projects.get(dir.as_str()).or_else(published).copied()
+    }
+
+    /// Whether `task`, which leads to a workspace project, gets a copy of it: see
+    /// [`InjectedProjects`](crate::InjectedProjects). What a copy depends on goes by the
+    /// `package.json` of its project.
+    fn is_injected(&self, task: &ResolveTask) -> bool {
+        let Some(injected) = self.resolver.injected_projects else {
+            return false;
+        };
+        if task.range.starts_with("link:") || task.range.starts_with("portal:") {
+            return false;
+        }
+        if injected.all || task.auto_peer {
+            return injected.all;
+        }
+        let asking = match &task.parent {
+            None => self.projects.get(task.importer.as_str()).copied(),
+            Some(parent) => (self.resolved.get(parent))
+                .and_then(|parent| self.copied_project(parent.local_source.as_ref()?)),
+        };
+        asking.is_some_and(|it| it.dependencies_meta_injected().contains(&task.name))
+    }
+
+    /// Wire `task` to the workspace project `member`: a link to it, or a copy of it.
     async fn link_member(&mut self, mut task: ResolveTask, member: &str) -> Result<(), Error> {
         let version = self
             .workspace_packages
@@ -3685,6 +3772,13 @@ impl<'a> ResolveDriver<'a> {
             return Ok(());
         };
         let dir = self.member_dir(&importer);
+        if self.is_injected(&task)
+            && let Some(project) = self.projects.get(importer.as_str())
+        {
+            let manifest = LocalManifest::from_package_json((*project).clone());
+            let local = LocalSource::Directory(dir.into());
+            return self.take_local_package(task, local, manifest, None).await;
+        }
         if task.is_root && member != task.name {
             let rel = aube_lockfile::link_from_importer(&task.importer, &dir);
             task.range = format!("link:{rel}");

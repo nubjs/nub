@@ -1107,6 +1107,19 @@ pub struct BunBundled {
 }
 
 impl LockedPackage {
+    /// A link to the folder that this package is a copy of, for a dependency called `name`.
+    pub fn linked_as(&self, name: &str) -> LockedPackage {
+        let dir = self.local_source.as_ref().map(LocalSource::path_posix);
+        let local = LocalSource::Link(dir.unwrap_or_default().into());
+        LockedPackage {
+            name: name.to_string(),
+            version: self.version.clone(),
+            dep_path: local.dep_path(name),
+            local_source: Some(local),
+            ..Default::default()
+        }
+    }
+
     /// The entry of a package from `source` for which a lockfile records no version.
     pub fn without_version(name: &str, source: LocalSource) -> Self {
         Self {
@@ -2776,14 +2789,47 @@ impl LockfileGraph {
         }
     }
 
-    /// The keys of the copies that projects of the workspace have of one another.
-    pub(crate) fn project_copies(&self) -> impl Iterator<Item = &String> {
-        self.packages.iter().filter_map(|(key, pkg)| {
-            let Some(LocalSource::Directory(dir)) = &pkg.local_source else {
-                return None;
-            };
-            self.project_at(&dir.to_string_lossy()).map(|_| key)
-        })
+    /// Link each workspace project that something here depends on a copy of, for a package
+    /// manager without such copies. A dependency that names the folder itself keeps it.
+    pub fn link_project_copies(&mut self) {
+        let is_copy = |pkg: &LockedPackage| match &pkg.local_source {
+            Some(source @ LocalSource::Directory(_)) => {
+                self.project_at(&source.path_posix()).is_some()
+            }
+            _ => false,
+        };
+        let mut links = BTreeMap::new();
+        let mut link = |name: &str, key: &str| {
+            let copy = self.packages.get(key).filter(|pkg| is_copy(pkg))?;
+            let link = copy.linked_as(name);
+            let key = link.dep_path.clone();
+            links.insert(key.clone(), link);
+            Some(key)
+        };
+        let mut linked = self.clone();
+        for dep in linked.importers.values_mut().flatten() {
+            let specifier = dep.specifier.as_deref().unwrap_or_default();
+            if !specifier.starts_with("file:")
+                && let Some(key) = link(&dep.name, &dep.dep_path)
+            {
+                dep.dep_path = key;
+            }
+        }
+        for pkg in linked.packages.values_mut() {
+            for edges in [&mut pkg.dependencies, &mut pkg.optional_dependencies] {
+                for (name, value) in edges {
+                    let target = self.edge_target(name, value);
+                    if let Some(key) = target.and_then(|key| link(name, &key)) {
+                        *value = key[name.len() + 1..].to_string();
+                    }
+                }
+            }
+        }
+        if !links.is_empty() {
+            linked.packages.extend(links);
+            linked.retain_reached();
+            *self = linked;
+        }
     }
 
     /// Overlay per-package metadata fields from `prior` onto `self`

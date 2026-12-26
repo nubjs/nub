@@ -32,9 +32,12 @@
 //! `detect_unmet_peers`.
 
 mod bind;
+mod copies;
 mod database;
 mod name;
 mod own;
+
+pub(crate) use copies::ProjectCopies;
 
 use crate::satisfies_peer;
 use crate::{FxHashMap, FxHashSet, PackageExtension};
@@ -722,21 +725,23 @@ impl PeerContextOptions {
 /// siblings). Fresh resolves call it internally from
 /// `Resolver::resolve`.
 pub fn apply_peer_contexts(graph: LockfileGraph, options: &PeerContextOptions) -> LockfileGraph {
-    apply_hoisted_peer_contexts(graph, &AutoInstalledPeers::new(), options)
+    apply_hoisted_peer_contexts(graph, &AutoInstalledPeers::new(), options, None)
 }
 
-/// [`apply_peer_contexts`] over a graph whose importers also hold `auto_installed`.
+/// [`apply_peer_contexts`] over a graph whose importers also hold `auto_installed`. With
+/// `copies`, a copy of a project gives way to a link where that comes to the same.
 pub(crate) fn apply_hoisted_peer_contexts(
     mut canonical: LockfileGraph,
     auto_installed: &AutoInstalledPeers,
     options: &PeerContextOptions,
+    copies: Option<&ProjectCopies<'_>>,
 ) -> LockfileGraph {
     // npm's tree can install a version no edge of the graph reaches: the graph keeps one
     // copy's edges per version, and another copy resolves a dependency from where it sits.
     let only_in_tree = canonical.only_reached_through_npm_tree();
     let mut binding = Binding::new(&canonical, auto_installed, &options.rules());
     binding.place_alone(only_in_tree.iter().map(String::as_str));
-    let named = name::contextualize(binding.distinct(), &canonical, options);
+    let named = name::contextualize(binding.distinct(), &canonical, options, copies);
     (canonical.importers, canonical.packages) = named;
     canonical
 }
@@ -832,7 +837,7 @@ pub fn resolve_lockfile_peers(
         let mut graph = hoist_missing_peers(graph, &mut auto_installed, options);
         let links = crate::resolve::link_workspace_members(&mut graph, &importer_member_links);
         member_links.extend(links);
-        let mut graph = apply_hoisted_peer_contexts(graph, &auto_installed, options);
+        let mut graph = apply_hoisted_peer_contexts(graph, &auto_installed, options, None);
         // The hoisted importer entries were scaffolding for the passes above; pnpm
         // never surfaces auto-installed peers as importer deps.
         remove_auto_installed_peers(&mut graph, &auto_installed);

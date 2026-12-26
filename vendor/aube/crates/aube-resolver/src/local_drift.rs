@@ -44,6 +44,9 @@ pub struct LocalDependencyContext<'a> {
     /// lockfile records the replacement; a changed override is drift of its own.
     pub overrides: &'a OverrideMap,
     pub ignored_optional: &'a BTreeSet<String>,
+    /// The workspace's projects by the directory a copy of one is made from. A copy depends
+    /// on what the project's own `package.json` says, wherever it is published from.
+    pub projects: &'a BTreeMap<String, &'a aube_manifest::PackageJson>,
     /// Workspace member names, which a plain range may link instead of resolving.
     pub workspace_packages: &'a BTreeSet<String>,
     /// What a `--frozen-lockfile` install links, when the comparison is for one. It accepts an
@@ -159,8 +162,15 @@ pub fn local_dependency_drift(
         {
             return None;
         }
-        // A missing or unreadable target fails the fetch with its own error.
-        let manifest = read_local_manifest(local, context.project_root).ok()?;
+        let project = match local {
+            LocalSource::Directory(_) => context.projects.get(&local.path_posix()),
+            _ => None,
+        };
+        let manifest = match project {
+            Some(project) => LocalManifest::from_package_json((*project).clone()),
+            // A missing or unreadable target fails the fetch with its own error.
+            None => read_local_manifest(local, context.project_root).ok()?,
+        };
         package_drift(graph, pkg, manifest, &overridden, context)
             .map(|reason| format!("{} ({}): {reason}", pkg.name, local.specifier()))
     })
@@ -478,6 +488,7 @@ mod tests {
             package_extensions,
             overrides: &overrides,
             ignored_optional: &BTreeSet::new(),
+            projects: &BTreeMap::new(),
             workspace_packages: &workspace.iter().map(ToString::to_string).collect(),
             frozen: None,
         };

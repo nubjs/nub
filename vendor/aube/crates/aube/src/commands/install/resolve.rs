@@ -632,16 +632,16 @@ fn lockfile_config_drift(
             reason,
         }));
     }
-    let (projects, frozen) = (config.projects, config.frozen);
-    if kind == LockfileKind::Pnpm
-        && let Some(reason) = stale(graph.check_project_fields_drift(projects, frozen))
+    let (manifests, frozen) = (config.projects.manifests, config.frozen);
+    if kind.records_peer_contexts()
+        && let Some(reason) = stale(graph.check_project_fields_drift(manifests, kind, frozen))
     {
         return Ok(Some(ConfigDrift {
             what: "package.json",
             reason,
         }));
     }
-    let peers = (!frozen).then(|| peers_drift(graph, kind, config.settings, projects.manifests));
+    let peers = (!frozen).then(|| peers_drift(graph, kind, config.settings, manifests));
     Ok(peers.flatten().map(|reason| ConfigDrift {
         what: "peer settings",
         reason,
@@ -666,14 +666,13 @@ fn peers_drift(
             settings.exclude_links_from_lockfile,
             settings.dedupe_peers,
             settings.peers_suffix_max_length,
+            settings.inject_workspace_packages,
         )
     };
-    // A setting switched on asks for copies, which this engine can't add.
-    let dropped = graph.settings.inject_workspace_packages && !settings.inject_workspace_packages;
     // Lines the project no longer asks for say nothing false.
     let resolution =
         settings.resolution.is_some() && graph.settings.resolution != settings.resolution;
-    if dropped || resolution || recorded(&graph.settings) != recorded(settings) {
+    if resolution || recorded(&graph.settings) != recorded(settings) {
         return Some("the settings in the lockfile's header changed".to_string());
     }
     // A removal, a hook or a link that isn't written can each account for a
@@ -1023,11 +1022,17 @@ fn local_package_drift(
         .iter()
         .filter_map(|(_, member)| member.name.clone())
         .collect();
+    let mut projects = BTreeMap::new();
+    for (importer, project) in manifests {
+        projects.insert(aube_lockfile::pnpm::linked_dir(importer, project), project);
+        projects.insert(importer.clone(), project);
+    }
     let context = aube_resolver::LocalDependencyContext {
         project_root: cwd,
         package_extensions,
         overrides: &overrides,
         ignored_optional: &ignored_optional,
+        projects: &projects,
         workspace_packages: &workspace_packages,
         frozen,
     };

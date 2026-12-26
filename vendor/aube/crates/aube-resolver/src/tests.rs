@@ -4720,7 +4720,8 @@ fn apply_peer_contexts_per_range_satisfaction() {
         ..Default::default()
     };
     let hoisted = [(".".to_string(), BTreeSet::from(["react".to_string()]))];
-    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), &PeerContextOptions::default());
+    let options = PeerContextOptions::default();
+    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), &options, None);
 
     // consumer17 should be suffixed with react@17 (satisfies ^17).
     assert!(
