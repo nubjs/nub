@@ -31,6 +31,17 @@ pub(super) fn resolve_nested_by(
     dep_name: &str,
     holds: impl Fn(&str) -> bool,
 ) -> Option<String> {
+    find_nested(pkg_install_path, dep_name, |path| {
+        holds(path).then(|| std::mem::take(path))
+    })
+}
+
+/// What `at` has for the first install path on that walk that it has something for.
+pub(super) fn find_nested<T>(
+    pkg_install_path: &str,
+    dep_name: &str,
+    at: impl Fn(&mut String) -> Option<T>,
+) -> Option<T> {
     const SEGMENT: &str = "/node_modules/";
     let mut base = pkg_install_path;
     let mut candidate = String::with_capacity(base.len() + SEGMENT.len() + dep_name.len());
@@ -43,8 +54,8 @@ pub(super) fn resolve_nested_by(
             SEGMENT
         });
         candidate.push_str(dep_name);
-        if holds(&candidate) {
-            return Some(candidate);
+        if let Some(found) = at(&mut candidate) {
+            return Some(found);
         }
         if base.is_empty() {
             return None;

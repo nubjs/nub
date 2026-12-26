@@ -8020,6 +8020,44 @@ proptest::proptest! {
     }
 }
 
+/// The checksum of a repository's archive depends on who made it, and npm leaves it out of
+/// some entries. The commit says whether the package is still the same.
+#[test]
+fn a_rewrite_keeps_the_entry_of_a_repository_at_the_same_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let manifest = manifest_with_deps(&[("repo", "github:acme/repo")]);
+    let entry = |commit: &str, integrity: Option<&str>| {
+        let commit = commit.repeat(40);
+        let mut entry = serde_json::json!({
+            "version": "1.0.0",
+            "resolved": format!("git+ssh://git@github.com/acme/repo.git#{commit}"),
+        });
+        if let Some(integrity) = integrity {
+            entry["integrity"] = integrity.into();
+        }
+        entry
+    };
+    let lock = |entry: &serde_json::Value| {
+        let root = serde_json::json!({ "dependencies": { "repo": "github:acme/repo" } });
+        let packages = serde_json::json!({ "": root, "node_modules/repo": entry });
+        let lock = serde_json::json!({ "lockfileVersion": 3, "packages": packages });
+        std::fs::write(&path, lock.to_string()).unwrap();
+    };
+    for checksum in [None, Some("sha512-npm")] {
+        for commit in ["a", "b"] {
+            let (recorded, resolved) = (entry("a", checksum), entry(commit, Some("sha512-nub")));
+            lock(&resolved);
+            let graph = parse(&path).unwrap();
+            lock(&recorded);
+            write(&path, &graph, &manifest).unwrap();
+            let written = lock_packages(&std::fs::read_to_string(&path).unwrap());
+            let expected = if commit == "a" { recorded } else { resolved };
+            assert_eq!(written["node_modules/repo"], expected);
+        }
+    }
+}
+
 /// npm links the folder that a project's manifest names, wherever its lockfile has the
 /// link going, and the manifest can have the whole path.
 #[test]

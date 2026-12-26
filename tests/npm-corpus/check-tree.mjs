@@ -30,6 +30,12 @@
 // same dependent resolves to is accepted and counted as collapsed; a version no placement
 // resolves to is a mismatch.
 //
+// One repair, which is npm's own: a tool that edits the lockfile by hand can leave a copy that
+// its dependent's range rules out, below a newer one that fits. `npm ci` of npm 11 and 12 takes
+// such a file and installs the newer one in its place, so an edge may resolve to that one here
+// too (bruno's lockfile has qs 6.14.1 in three members that ask for ^6.15.2, and 6.15.3 at the
+// root).
+//
 //   node tests/npm-corpus/check-tree.mjs <project-dir>
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -58,11 +64,12 @@ const linked = new Set(
 const importers = Object.keys(packages).filter((key) => key === "" || linked.has(key));
 
 // The lockfile keys mirror the walk: <from>/node_modules/<name>, then each ancestor of <from>.
-function lockResolve(from, name) {
+// `without` leaves out one key, for what would be found if that copy weren't there.
+function lockResolve(from, name, without) {
   let dir = from;
   for (;;) {
     const key = dir === "" ? `node_modules/${name}` : `${dir}/node_modules/${name}`;
-    if (packages[key]) return { key, entry: packages[key] };
+    if (packages[key] && key !== without) return { key, entry: packages[key] };
     if (dir === "") return null;
     const cut = dir.lastIndexOf("/");
     dir = cut === -1 ? "" : dir.slice(0, cut);
@@ -165,6 +172,7 @@ const missing = [];
 const mismatched = [];
 const unpinned = [];
 let collapsed = 0;
+let repaired = 0;
 let peersByContext = 0;
 let edges = 0;
 let nodes = 0;
@@ -224,6 +232,16 @@ function check(lockKey, realDir, isImporter) {
       missing.push(`${where} → ${name}@${want.version ?? "?"} (${kind})`);
       continue;
     }
+    const range = entry.dependencies?.[name] ?? (isImporter ? entry.devDependencies?.[name] : undefined);
+    if (range && want.version && have.version && !satisfies(want.version, range) && satisfies(have.version, range)) {
+      const above = lockResolve(lockKey, name, pinned.key);
+      const isNewer = satisfies(have.version, `>${want.version}`);
+      if (isNewer && above && lockVersion(above).version === have.version) {
+        repaired += 1;
+        enqueue(above.key, have.dir);
+        continue;
+      }
+    }
     if (want.version && have.version !== want.version) {
       const dependent = lockKey === "" ? null : `${entry.name ?? lockKey.slice(lockKey.lastIndexOf("node_modules/") + "node_modules/".length)}@${entry.version}`;
       const elsewhere = dependent ? placements.get(`${dependent}\0${name}`) : undefined;
@@ -253,7 +271,7 @@ for (let i = 0; i < queue.length; i += 1) {
 console.log(
   `check-tree: ${importers.length} importer(s), ${nodes} package(s) reached over ${edges} lockfile edge(s); ` +
     `${missing.length} missing, ${mismatched.length} at another version, ${unpinned.length} declared but unpinned` +
-    ` (skipped ${optionalSkipped} optional, ${transitiveUnpinned} unpinned transitive or peer; ${collapsed} collapsed placement(s), ${peersByContext} peer(s) resolved by context)`,
+    ` (skipped ${optionalSkipped} optional, ${transitiveUnpinned} unpinned transitive or peer; ${collapsed} collapsed placement(s), ${repaired} out-of-range copy(ies) replaced by a newer one, ${peersByContext} peer(s) resolved by context)`,
 );
 for (const line of missing) console.log(`  missing     ${line}`);
 for (const line of mismatched) console.log(`  mismatched  ${line}`);

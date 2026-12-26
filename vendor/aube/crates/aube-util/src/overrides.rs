@@ -55,6 +55,12 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// In [`Blocks`], a package that is overridden and holds no object.
+    const HOLDS_NOTHING: Self = Self {
+        name: String::new(),
+        version_req: None,
+    };
+
     /// Bun's reading of `parent` or `child` in `parent>child`. A parent is matched by
     /// its installed version, so its range names no alias or `catalog:`.
     fn read_as_bun(mut self, parent: bool) -> Option<Self> {
@@ -239,6 +245,20 @@ impl Blocks {
 
     pub fn join(&self, other: &Self) -> Self {
         Self::new([&self.0[..], &other.0].concat())
+    }
+
+    /// Those of each path alone.
+    pub fn apart(&self) -> impl Iterator<Item = Self> {
+        self.each().map(|block| Self::new(vec![block.to_vec()]))
+    }
+
+    /// Without what only [`OverrideSelection::enter_as_npm`] tells apart.
+    pub fn holding(&self) -> Self {
+        let mut blocks = self.0.clone();
+        for block in &mut blocks {
+            block.retain(|holder| *holder != Segment::HOLDS_NOTHING);
+        }
+        Self::new(blocks)
     }
 
     fn each(&self) -> impl Iterator<Item = &[Segment]> {
@@ -781,12 +801,38 @@ impl OverrideSelection {
         above: Above<'_>,
     ) -> (Option<&'a OverrideRule>, Blocks) {
         let declared = if self.catalog_ranges { range } else { spec };
-        let (rule, below) = self.decide(rules, name, above, |rule| self.claims(rule, declared));
+        let claims = |rule: &OverrideRule| self.claims(rule, declared);
+        let below = |rule: &OverrideRule| rule.block_below(rules);
+        let (rule, below) = self.decide(rules, name, above, claims, below);
         let directory = crate::pkg::is_link_spec(spec)
             || crate::pkg::is_file_spec(spec)
             || crate::pkg::is_workspace_spec(spec);
         let rule = rule.filter(|rule| !directory || !rule.raw_key.is_empty());
         (rule, below)
+    }
+
+    /// The blocks below a dependency as npm tells them apart, for [`Blocks::apart`]. To npm, a
+    /// package that is overridden is one even if it holds nothing. Where different ones meet
+    /// at a package, npm goes by what is around them all.
+    pub fn enter_as_npm(
+        self,
+        rules: &[OverrideRule],
+        name: &str,
+        range: &str,
+        above: Above<'_>,
+    ) -> Blocks {
+        if rules.iter().all(|rule| rule.block.is_empty()) {
+            return Blocks::NONE;
+        }
+        let claims = |rule: &OverrideRule| self.claims(rule, range);
+        let below = |rule: &OverrideRule| {
+            let mut below = rule.block_below(rules);
+            if below == rule.block {
+                below.push(Segment::HOLDS_NOTHING);
+            }
+            below
+        };
+        self.decide(rules, name, above, claims, below).1
     }
 
     /// The blocks in force below a package of which a lockfile holds only the
@@ -847,13 +893,17 @@ impl OverrideSelection {
         name: &str,
         above: Above<'_>,
         claims: impl Fn(&OverrideRule) -> bool,
+        block_below: impl Fn(&OverrideRule) -> Vec<Segment>,
     ) -> (Option<&'a OverrideRule>, Blocks) {
+        if rules.iter().all(|rule| rule.target.name != name) {
+            return (None, above.blocks.clone());
+        }
         let frames = ancestor_frames(above.parents);
         let mut decided: Vec<&OverrideRule> = Vec::new();
         let mut below = Vec::new();
         for block in above.blocks.each() {
             let rule = self.deciding(rules, name, &frames, block, &claims);
-            below.push(rule.map_or_else(|| block.to_vec(), |rule| rule.block_below(rules)));
+            below.push(rule.map_or_else(|| block.to_vec(), &block_below));
             decided.extend(rule);
         }
         // Paths that meet here and disagree take the first declared.

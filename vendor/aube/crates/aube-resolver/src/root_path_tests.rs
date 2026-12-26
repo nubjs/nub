@@ -7,7 +7,6 @@ use super::*;
 use crate::tests::make_packument;
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::RootPathPeers::{Copy, FolderVersion, Version};
-use std::collections::HashMap;
 
 type Projects<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
 
@@ -68,7 +67,11 @@ async fn lock(
         graph
     });
     resolver
-        .resolve_workspace(&manifests, locked.as_ref(), &HashMap::new())
+        .resolve_workspace(
+            &manifests,
+            locked.as_ref(),
+            &aube_workspace::Members::default(),
+        )
         .await
 }
 

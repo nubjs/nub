@@ -2389,8 +2389,8 @@ fn depth(loc: &str) -> usize {
     loc.matches("node_modules/").count()
 }
 
-/// The root importer's key is `.`, its location the empty path.
-fn location(importer: &str) -> &str {
+/// Where npm's tree has a project. The root importer's key is `.`, its location the empty path.
+pub fn location(importer: &str) -> &str {
     if importer == "." { "" } else { importer }
 }
 

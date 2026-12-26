@@ -1448,20 +1448,6 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) cache_full_packuments: bool,
 }
 
-/// The name of the workspace root, from the project at `cwd` and its `manifest`.
-fn workspace_root_name(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-) -> Option<String> {
-    match crate::dirs::find_workspace_root(cwd) {
-        Some(root) if root != cwd => {
-            let manifest = crate::commands::load_manifest_or_default(&root).ok()?;
-            manifest.name
-        }
-        _ => manifest.name.clone(),
-    }
-}
-
 pub(crate) fn configure_resolver(
     resolver: aube_resolver::Resolver,
     cwd: &std::path::Path,
@@ -1626,7 +1612,6 @@ pub(crate) fn configure_resolver(
         .with_minimum_release_age(minimum_release_age)
         .with_catalogs(workspace_catalogs.clone())
         .with_project_root(cwd.to_path_buf())
-        .with_workspace_root_name(workspace_root_name(cwd, manifest))
         .with_ignore_scripts(crate::commands::LifecycleScripts::resolve(settings_ctx).ignored())
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)

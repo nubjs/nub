@@ -68,16 +68,8 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
 
     let mut manifests: Vec<(String, aube_manifest::PackageJson)> =
         vec![(".".to_string(), manifest.clone())];
-    let (members, mut ws_package_versions) = member_manifests(&cwd, &workspace_packages)?;
-    manifests.extend(members);
-    // A project can depend on the workspace root too. A member that has the root's name
-    // comes before it.
-    if let Some(name) = &manifest.name {
-        let version = manifest.version.as_deref().unwrap_or("0.0.0");
-        ws_package_versions
-            .entry(name.clone())
-            .or_insert_with(|| version.to_string());
-    }
+    manifests.extend(member_manifests(&cwd, &workspace_packages)?);
+    let members = aube_workspace::Members::new(&manifests, ".");
 
     // With a lockfile per project, each is deduped on its own versions and its own
     // project's ranges, as pnpm does: one project's version moves no other's.
@@ -126,12 +118,6 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             args.ignore_scripts,
             kind,
         )?;
-        if per_project {
-            let folders = manifests.iter().filter_map(|(importer, manifest)| {
-                Some((manifest.name.clone()?, importer.clone()))
-            });
-            resolver = resolver.with_workspace_member_importers(folders.collect());
-        }
         if let Some((locked, kind)) = &existing {
             resolver = resolver
                 .with_preferred_versions(locked)
@@ -161,7 +147,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             super::ResolveHooks::attach(resolver, &cwd, &Default::default(), locked, project)
                 .await?;
         let mut graph = resolver
-            .resolve_workspace(projects, None, &ws_package_versions)
+            .resolve_workspace(projects, None, &members)
             .await
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies")?;
@@ -456,9 +442,8 @@ mod tests {
             r#"{"name":"m","version":"1.0.0"}"#,
         )
         .unwrap();
-        let (manifests, versions) = member_manifests(dir.path(), &[member]).unwrap();
+        let manifests = member_manifests(dir.path(), &[member]).unwrap();
         assert_eq!(manifests[0].0, "packages/m");
-        assert_eq!(versions["m"], "1.0.0");
     }
 
     fn pkg(dep_path: &str, name: &str, version: &str, alias_of: Option<&str>) -> LockedPackage {

@@ -21,7 +21,7 @@
 //! the edges of one copy. A copy only a production package reaches can need a
 //! version that, by the graph's edges, only a dev dependency reaches.
 
-use super::layout::{resolve_nested, resolve_nested_by};
+use super::layout::resolve_nested_by;
 use crate::{DirectDep, LocalSource, LockedPackage, LockfileGraph, NpmNode};
 use aube_util::collections::FxMap;
 use std::collections::{BTreeMap, VecDeque};
@@ -68,32 +68,6 @@ pub(crate) fn reached(
         importers.keys().map(String::as_str),
     )?;
     Some(slots.into_values().flat_map(|slot| slot.dep_paths))
-}
-
-impl LockfileGraph {
-    /// Whether a copy of `package` in npm's tree finds a `name` there that `fits`. The
-    /// package's own edges are those of one copy.
-    pub fn an_npm_copy_finds(
-        &self,
-        package: &str,
-        name: &str,
-        fits: impl Fn(&LockedPackage) -> bool,
-    ) -> bool {
-        let package = super::canonical_key_from_dep_path(package);
-        let is_copy = |node: &NpmNode| matches!(node, NpmNode::Package(key) if *key == package);
-        let mut copies = self.npm_tree.iter().filter(|(_, node)| is_copy(node));
-        copies.any(|(at, _)| {
-            let slot = resolve_nested(at, name, &self.npm_tree);
-            let node = match slot.and_then(|slot| self.npm_tree.get(&slot)) {
-                Some(NpmNode::Link(target)) => self.npm_tree.get(target),
-                node => node,
-            };
-            let Some(NpmNode::Package(key)) = node else {
-                return false;
-            };
-            self.packages.get(key).is_some_and(&fits)
-        })
-    }
 }
 
 fn walk<'g, 'a>(

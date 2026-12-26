@@ -291,7 +291,7 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
             .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
         let mut manifests = vec![(".".to_string(), manifest)];
-        manifests.extend(super::member_manifests(cwd, &members)?.0);
+        manifests.extend(super::member_manifests(cwd, &members)?);
         let declared = super::load_workspace_catalogs(cwd)?;
         super::with_settings_ctx(cwd, |ctx| {
             super::install::maybe_cleanup_unused_catalogs(

@@ -10,7 +10,7 @@ use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{EngineContext, LockfileEdits};
 use miette::{Context, miette};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::args::InstallOptions;
@@ -179,7 +179,7 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub global_pnpmfile: Option<&'a Path>,
     pub pnpmfile: Option<&'a Path>,
     pub minimum_release_age_override: Option<u64>,
-    pub ws_package_versions: &'a HashMap<String, String>,
+    pub members: &'a aube_workspace::Members,
     pub write_lockfile: bool,
     pub rewrite_lockfile: bool,
     /// See [`aube_resolver::Resolver::with_peers_unlocked`].
@@ -220,7 +220,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
         global_pnpmfile,
         pnpmfile,
         minimum_release_age_override,
-        ws_package_versions,
+        members,
         write_lockfile,
         peers_unlocked,
         picks,
@@ -382,7 +382,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     .with_picks(picks.clone());
     let mut graph = if has_workspace {
         resolver
-            .resolve_workspace(manifests, start.graph, ws_package_versions)
+            .resolve_workspace(manifests, start.graph, members)
             .await
     } else {
         resolver.resolve(manifest, start.graph).await
@@ -1119,19 +1119,18 @@ impl<'a> LocalDriftProject<'a> {
     }
 }
 
-/// The first dependency that npm's lockfile has at another version than is asked for, under
-/// the overrides in effect. Every other format records its overrides.
+/// How npm's lockfile differs from what is asked for, under the overrides in effect. Every
+/// other format records its overrides.
 fn unasked_npm_dependency(
     graph: &LockfileGraph,
     kind: LockfileKind,
     projects: aube_lockfile::Projects<'_>,
     ws_config: &aube_manifest::workspace::WorkspaceConfig,
-    asked_by: aube_resolver::AskedBy,
-) -> Option<String> {
+) -> Option<aube_resolver::Unasked> {
     let selection = aube_util::engine_context().override_selections[0];
     let unasked = || {
         let overrides = &ws_config.overrides;
-        aube_resolver::unasked_dependency(graph, projects, overrides, selection, asked_by)
+        aube_resolver::unasked_dependency(graph, projects, overrides, selection)
     };
     kind.is_npm().then(unasked).flatten()
 }
@@ -1269,13 +1268,6 @@ fn local_package_drift(
         )
     {
         return stale;
-    }
-    let asked_by = aube_resolver::AskedBy::Anything;
-    if frozen.is_none()
-        && let Some(reason) =
-            unasked_npm_dependency(graph, kind, project.projects(), ws_config, asked_by)
-    {
-        return DriftStatus::Stale { reason };
     }
     let mut ignored_optional = manifest.pnpm_ignored_optional_dependencies();
     ignored_optional.extend(ws_config.ignored_optional_dependencies.iter().cloned());
@@ -1719,9 +1711,14 @@ async fn accept_frozen_lockfile(
             kind.filename()
         ));
     }
-    let asked_by = aube_resolver::AskedBy::Projects;
-    if let Some(reason) = unasked_npm_dependency(&graph, kind, projects, ws_config, asked_by) {
-        return Err(not_committed(reason));
+    // Again after each change, since what takes a copy's place can be gone as well.
+    while let Some(unasked) = unasked_npm_dependency(&graph, kind, projects, ws_config) {
+        behind = true;
+        match unasked.at_npm_ci {
+            aube_resolver::AtNpmCi::Refuses(reason) => return Err(not_committed(reason)),
+            aube_resolver::AtNpmCi::Installs(places) if places.is_empty() => break,
+            aube_resolver::AtNpmCi::Installs(places) => graph.drop_npm_places(&places),
+        }
     }
     let lockfile = project.lockfile_dir.join(kind.filename());
     behind |= !graph.unlinked_members.is_empty()
@@ -1896,7 +1893,11 @@ async fn lockfile_verdict(
         }
     };
     let packages = LocalPackages::read(graph, kind, project, hook).await?;
-    let local = stale(local_package_drift(graph, kind, project, &packages, None));
+    let unasked = || {
+        let unasked = unasked_npm_dependency(graph, kind, project.projects(), project.ws_config);
+        unasked.map(|unasked| unasked.reason)
+    };
+    let local = stale(local_package_drift(graph, kind, project, &packages, None)).or_else(unasked);
     let reason = match local {
         None => stale(misplaced_package_drift(
             cwd,
@@ -2108,8 +2109,8 @@ fn overrides_that_apply(
     overrides
 }
 
-/// Whether the frozen install that follows [`check_patch_drift`]'s caller would refuse the
-/// trimmed `graph` for what the lockfile lacked before.
+/// Whether the trimmed `graph` has to be resolved for what the lockfile lacked before. The
+/// frozen install that follows a `remove` would refuse it, or a plain one repair it.
 pub(crate) fn lacks_what_projects_ask(
     cwd: &Path,
     manifest: &aube_manifest::PackageJson,
@@ -2119,20 +2120,19 @@ pub(crate) fn lacks_what_projects_ask(
 ) -> miette::Result<bool> {
     let members = aube_workspace::find_workspace_packages(cwd).map_err(miette::Report::new)?;
     let mut manifests = vec![(".".to_string(), manifest.clone())];
-    manifests.extend(crate::commands::member_manifests(cwd, &members)?.0);
+    manifests.extend(crate::commands::member_manifests(cwd, &members)?);
     let projects = aube_lockfile::Projects {
         root: cwd,
         manifests: &manifests,
         read: &|path| aube_manifest::PackageJson::from_path(path).ok(),
     };
-    let asked_by = aube_resolver::AskedBy::Projects;
     let plain_ranges = crate::commands::with_settings_ctx(cwd, crate::commands::plain_ranges);
     let checks = link_checks(&aube_util::engine_context(), kind, plain_ranges, true);
     let overrides = overrides_that_apply(manifest, ws_config, graph);
     Ok(
         graph.check_frozen_projects(kind, projects) != DriftStatus::Fresh
             || graph.check_project_links(projects, &overrides, checks) != DriftStatus::Fresh
-            || unasked_npm_dependency(graph, kind, projects, ws_config, asked_by).is_some(),
+            || unasked_npm_dependency(graph, kind, projects, ws_config).is_some(),
     )
 }
 

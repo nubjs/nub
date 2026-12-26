@@ -34,7 +34,7 @@ mod types;
 mod workspace_spec;
 
 pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse_new_source};
-pub use asked::{AskedBy, unasked_dependency};
+pub use asked::{AtNpmCi, Unasked, unasked_dependency};
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails,
@@ -209,18 +209,6 @@ pub struct Resolver {
     /// target directory. Defaults to the current working directory;
     /// callers set it via `with_project_root`.
     project_root: PathBuf,
-    /// Workspace member `name` → importer path, for a caller that
-    /// resolves a SUBSET of the workspace's manifests. The driver
-    /// otherwise derives this map from the `manifests` slice, which is
-    /// only complete when the caller passes every member — true for
-    /// install, false for an `update` scoped to one member. Without it
-    /// a `workspace:<name>@<range>` alias naming some *other* member
-    /// cannot find that member's directory. Manifest-derived entries
-    /// are overlaid on top, so a caller passing the full set is
-    /// unaffected.
-    workspace_member_importers: BTreeMap<String, String>,
-    /// See [`Resolver::with_workspace_root_name`].
-    workspace_root_name: Option<String>,
     /// When true, resolver-time `exec:` generators are blocked the
     /// same way fetch-time execution is blocked.
     ignore_scripts: bool,
@@ -281,11 +269,6 @@ pub struct Resolver {
     linked_manifest_reader: Option<LinkedManifestReader>,
     /// See [`Resolver::with_unlocked`].
     unlocked: BTreeMap<String, Unlocked>,
-    /// Each workspace member's name and directory. An npm root links a
-    /// member's name to the member, whatever section declares it and with
-    /// whatever specifier. Set by each resolve from its importers and
-    /// `workspace_member_importers`.
-    workspace_members: BTreeMap<String, String>,
     /// Advisory ranges to avoid when resolving audit fixes. The map is
     /// keyed by registry package name and values are npm semver ranges
     /// from `vulnerable_versions`. When a clean satisfying version
