@@ -1169,6 +1169,114 @@ fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
     }
 }
 
+/// `react_ujs@3.3.0` depends on `react_ujs@^2.7.1`, which is another version of itself. It
+/// gets that one in every layout, from every lockfile, and in a tree that an older version
+/// linked without it.
+#[test]
+fn a_package_loads_the_other_version_of_itself_that_it_depends_on() {
+    let older = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        source: "module.exports = `1.0.0 with ${require(require('./package.json').name)}`;",
+        ..Default::default()
+    };
+    let newer = |spec| Package {
+        spec,
+        source: "module.exports = '1.1.0';",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        older("lib@1.0.0", &["lib@1.1.0"]),
+        newer("lib@1.1.0"),
+        older("@acme/lib@1.0.0", &["@acme/lib@1.1.0"]),
+        newer("@acme/lib@1.1.0"),
+        // This one depends on the very version that it is.
+        Package {
+            spec: "same@1.0.0",
+            dependencies: &["same@1.0.0"],
+            source: "module.exports = 'same';",
+            ..Default::default()
+        },
+    ]);
+    let direct = ["lib@1.0.0", "@acme/lib@1.0.0", "same@1.0.0"];
+    let assert_loads = |project: &Project, at: &str| {
+        for name in ["lib", "@acme/lib"] {
+            assert_eq!(project.load(name), "1.0.0 with 1.1.0", "{name} {at}");
+        }
+        assert_eq!(project.load("same"), "same", "{at}");
+        let inside = project.dir.join("node_modules/same/node_modules");
+        assert!(!inside.exists(), "a link from `same` to itself {at}");
+    };
+    for (manager, lockfile) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("bun@1.5.0", "bun.lock"),
+        ("yarn@1.22.22", "yarn.lock"),
+        ("pnpm@9.15.9", "pnpm-lock.yaml"),
+        ("pnpm@12.30.1", "pnpm-lock.yaml"),
+        (concat!("nub@", env!("CARGO_PKG_VERSION")), "nub.lock"),
+    ] {
+        let new_project = || {
+            let project = registry.project();
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": ranges(&direct),
+            });
+            project.write("package.json", &manifest.to_string());
+            project
+        };
+        // Nub writes no yarn.lock.
+        let locked = if lockfile == "yarn.lock" {
+            let others = ["lib@1.1.0", "@acme/lib@1.1.0"];
+            registry.lockfile(LockfileKind::Yarn, &[], &[&direct[..], &others].concat())
+        } else {
+            let project = new_project();
+            project.nub_outside_ci(&["install"]);
+            assert_loads(&project, &format!("resolved for {manager}"));
+            std::fs::read_to_string(project.dir.join(lockfile)).unwrap()
+        };
+        for layout in ["shared store", "own store", "hoisted"] {
+            let at = format!("from {lockfile} of {manager}, {layout}");
+            let project = new_project();
+            project.write(lockfile, &locked);
+            match layout {
+                "shared store" => project.nub_shared_store(&["install", "--frozen-lockfile"]),
+                "own store" => drop(project.nub(&["install"])),
+                _ => drop(project.nub(&["install", "--node-linker", "hoisted"])),
+            }
+            assert_loads(&project, &at);
+            // An install checks its links into the shared store each time, and all of them
+            // after an update of Nub.
+            let gone: &[&str] = match layout {
+                "shared store" => &["the link", "the link and its record"],
+                "own store" => &["the link and its record"],
+                _ => &[],
+            };
+            for gone in gone {
+                for name in ["lib", "@acme/lib"] {
+                    let own = project.dir.join("node_modules").join(name);
+                    std::fs::remove_dir_all(own.join("node_modules")).unwrap();
+                }
+                if *gone == "the link and its record" {
+                    let state = project.entry(".nub-state/fresh.json");
+                    let text = std::fs::read(&state).unwrap();
+                    let mut json: Value = serde_json::from_slice(&text).unwrap();
+                    json["layout"]["links_revision"] = 8.into();
+                    if let Value::Object(links) = &mut json["layout"]["gvs_nested_links"] {
+                        links.retain(|path, _| !path.contains("lib/node_modules/"));
+                    }
+                    std::fs::write(&state, json.to_string()).unwrap();
+                }
+                assert_ne!(project.load("lib"), "1.0.0 with 1.1.0", "{at}");
+                match layout {
+                    "shared store" => project.nub_shared_store(&["install"]),
+                    _ => drop(project.nub(&["install"])),
+                }
+                assert_loads(&project, &format!("{at}, without {gone}"));
+            }
+        }
+    }
+}
+
 /// `public-hoist-pattern` links the packages it matches into the root
 /// `node_modules`, a workspace member nothing depends on included, and
 /// `prune` keeps them there.
@@ -13384,7 +13492,6 @@ fn a_plain_range_links_a_member_with_the_name_of_the_root() {
             let from_lib = json!({ "dependencies": { "lib": "^1.0.0" } });
             let mut manifest = json!({ "name": "lib", "workspaces": workspaces });
             if gets == "member" {
-                manifest["version"] = "0.0.0".into();
                 manifest["dependencies"] = from_lib["dependencies"].clone();
             }
             let members = [("app", from_lib), ("lib", json!({}))];

@@ -652,10 +652,13 @@ fn links_outdated(
     // 9: the copy that a project had of another one was made beside the lockfile, and
     // had that one's peers. And a package whose build this project allows has a new path,
     // and a new build, since its scripts could run on another Node than the one it was
-    // filed under.
+    // filed under. And a package that depends on another version of itself was not
+    // linked to it.
+    let is_unlinked = aube_lockfile::pnpm::has_dependent_on_itself;
     revision < 9
         && (has_copies_beside_the_lockfile(project_dir)
-            || read_build_keys(project_dir).is_none_or(|keys| keys.names_any()))
+            || read_build_keys(project_dir).is_none_or(|keys| keys.names_any())
+            || some_lockfile(project_dir, member_lockfiles, is_unlinked))
 }
 
 /// Whether the virtual store has a copy of a workspace project from before the lockfile
@@ -1510,9 +1513,13 @@ fn collect_gvs_nested_links(
             let node_modules_dir =
                 crate::commands::install::dep_modules_dir_for(&package_dir, &pkg.name);
             let mut links = Vec::with_capacity(pkg.dependencies.len());
-            for dep_name in pkg.dependencies.keys().filter(|name| *name != &pkg.name) {
-                let link_path = node_modules_dir.join(dep_name);
+            for dep_name in pkg.dependencies.keys() {
+                let link_path = aube_linker::dep_link_path(&node_modules_dir, &pkg.name, dep_name);
                 let Ok(target) = std::fs::read_link(&link_path) else {
+                    // There is none back to the package itself.
+                    if dep_name == &pkg.name {
+                        continue;
+                    }
                     tracing::debug!(
                         path = %link_path.display(),
                         "global virtual store link topology is not recordable"
@@ -3991,6 +3998,23 @@ mod tests {
             assert!(!outdated(kind, &layout));
             assert!(asks(&layout));
         }
+        // Revision 9 also changed what a package gets that depends on another version of
+        // itself.
+        layout.links_revision = 8;
+        let lockfile = project_dir.join("pnpm-lock.yaml");
+        for (package, dependency, is_outdated) in [
+            ("lib@1.0.0", "lib", true),
+            ("'@acme/lib@1.0.0(react@19.0.0)'", "'@acme/lib'", true),
+            ("/lib/1.0.0", "lib", true),
+            ("lib@1.0.0", "lib-core", false),
+            ("lib-core@1.0.0", "lib", false),
+        ] {
+            let text = format!("  {package}:\n    dependencies:\n      {dependency}: 1.1.0\n");
+            std::fs::write(&lockfile, text).expect("lockfile should write");
+            assert_eq!(outdated(kind, &layout), is_outdated, "{package}");
+        }
+        std::fs::remove_file(lockfile).expect("lockfile should remove");
+
         // Revision 6 changed only trees of projects that each have a lockfile.
         layout.links_revision = 5;
         assert!(!outdated(kind, &layout));
