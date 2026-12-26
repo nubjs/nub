@@ -102,6 +102,7 @@ struct ReusedEdge {
     /// are matched against again.
     decided: Option<Blocks>,
     range_from_override: bool,
+    locked_for: Option<String>,
     /// Set for a peer, which waits for [`ResolveDriver::settle_recorded_peer`].
     peer: Option<RecordedBinding>,
 }
@@ -114,6 +115,7 @@ impl ReusedEdge {
             real_name: None,
             decided: None,
             range_from_override: false,
+            locked_for: None,
             peer: None,
         }
     }
@@ -1606,14 +1608,15 @@ impl<'a> ResolveDriver<'a> {
         // `linkWorkspacePackages` is `deep`: a package's own semver dependency on
         // that name comes from the registry. A local package is first-party code,
         // so its dependency still links, and a missing peer is installed as if
-        // the importer declared it. Bun links what a package declares by the same rule.
+        // the importer declared it. Bun links what a package declares by the same rule, once: a
+        // version that the lockfile has for it stays.
         let parent_is_local = task
             .parent
             .as_ref()
             .and_then(|parent| self.resolved.get(parent))
             .is_some_and(|parent| parent.local_source.is_some());
         let deep = self.resolver.plain_ranges == PlainRanges::ProjectsDeep
-            || self.resolver.peer_hoisting == PeerHoisting::Bun;
+            || self.resolver.peer_hoisting == PeerHoisting::Bun && task.locked_for.is_none();
         let mut sibling = None;
         if task.is_root
             || task.auto_peer
@@ -1622,12 +1625,16 @@ impl<'a> ResolveDriver<'a> {
             || deep
         {
             if let Some(member) = self.named_member(&task) {
-                return self.link_member(task, &member).await;
+                let link = LocalSource::Link(self.member_dir(&member.importer).into());
+                if !self.stays_beside(&task, ".", &link.dep_path(&task.name)) {
+                    return self.link_member(task, &member).await;
+                }
             }
             sibling = self.sibling_to_weigh(&task);
         }
         if task.real_name.is_none()
             && let Some(given) = self.given_by_root(&task.name, &task.range)
+            && !self.stays_beside(&task, ".", &dep_path_for(&task.name, &given))
         {
             self.link_to_existing_version(&task, &given);
             return Ok(());
@@ -3415,6 +3422,24 @@ impl<'a> ResolveDriver<'a> {
         true
     }
 
+    /// The lockfile of an npm project, for the projects that an update leaves as they are.
+    fn left_locked(&self) -> Option<&'a LockfileGraph> {
+        let npm = self.resolver.peer_hoisting == PeerHoisting::Npm;
+        self.existing.filter(|_| npm)
+    }
+
+    /// Whether npm leaves the version that the lockfile has for `task`, although the project at
+    /// `importer` has the package at `key` for it. npm moves nothing that is in its range, so a
+    /// local copy only takes the place of others when it's new, not when its version changes.
+    fn stays_beside(&self, task: &ResolveTask, importer: &str, key: &str) -> bool {
+        let Some(locked) = self.left_locked() else {
+            return false;
+        };
+        let is_locked = task.locked_for.is_some() || self.importer_pin(task).is_some();
+        let mut rows = locked.importers.get(importer).into_iter().flatten();
+        is_locked && rows.any(|row| row.name == task.name && row.dep_path == key)
+    }
+
     /// What the root of an npm project has under `name` from a folder, an archive, a URL, or a
     /// repository, if its version is in `range`. It has a link to every workspace package as
     /// well. npm puts all of that at the top of `node_modules`, where whatever else asks for
@@ -4487,6 +4512,7 @@ impl<'a> ResolveDriver<'a> {
                 edge.override_decided = override_decided;
                 edge.range_from_override = reused.range_from_override;
                 edge.is_locked = reused.peer.is_none();
+                edge.locked_for = reused.locked_for;
                 if let Some(binding) = reused.peer
                     && let Some(range) = peer_dependencies.get(dep_name)
                 {
@@ -5530,27 +5556,35 @@ impl<'a> ResolveDriver<'a> {
     ) -> Option<ReusedEdge> {
         let foreign_source = edge_names_a_source(edge) && self.members.get(name).is_none();
         let section = Some(locked_pkg.section_of(name));
+        let npm = self.resolver.peer_hoisting == PeerHoisting::Npm;
+        let bun = self.resolver.peer_hoisting == PeerHoisting::Bun;
+        let locked = |asked: Option<&str>, below| ReusedEdge {
+            locked_for: asked.filter(|_| npm || bun).map(str::to_string),
+            ..self.reused_edge(name, edge, below)
+        };
         let Some(declared) = locked_pkg.declared_dependencies.get(name) else {
             let asked = Declared::new(name, edge, section);
-            return (!foreign_source || self.enter_override(asked, above).0.is_some())
-                .then(|| self.reused_edge(name, edge, None));
+            let is_overridden = self.enter_override(asked, above).0.is_some();
+            let range = locked_pkg.peer_dependencies.get(name);
+            let range = range.filter(|_| npm && !is_overridden);
+            let range = range.map(String::as_str);
+            return (!foreign_source || is_overridden).then(|| locked(range, None));
         };
         let asked = Declared::new(name, declared, section);
         let (picked, below) = self.enter_override(asked, above);
         let selection = self.resolver.override_selection;
         let previous = selection.pick(&self.previous_override_rules, asked, above);
         let package = self.locked_index.alias_target(name, edge).unwrap_or(name);
-        let npm = self.resolver.peer_hoisting == PeerHoisting::Npm;
         let held = || self.existing?.dependency(locked_pkg, name);
         // npm's lockfile records no overrides, and npm leaves any version that the one in
-        // effect can have picked. What a tag names now says nothing about the version it was
-        // locked at.
+        // effect can have picked. Bun does where that one hasn't changed. What a tag names now
+        // says nothing about the version it was locked at.
         let stays = |value: &str| {
             let is_the_tag = self.resolver.locked_tags
                 && aube_util::pkg::is_tag(value)
                 && previous == Some(value);
             let held = held().filter(|it| it.local_source.is_none() && it.registry_name() == name);
-            held.is_some_and(|held| match npm {
+            held.is_some_and(|held| match npm || bun && previous == Some(value) {
                 true => self.has_what_is_asked(held, name, declared, above),
                 false => is_the_tag,
             })
@@ -5564,9 +5598,22 @@ impl<'a> ResolveDriver<'a> {
             return Some(ReusedEdge::declared(declared));
         }
         if picked.is_some() {
-            return Some(self.reused_edge(name, edge, Some(below)));
+            return Some(locked(picked, Some(below)));
         }
-        if self.given_by_root(name, declared).is_some() {
+        // As in [`Self::stays_beside`], a registry's package gives way only to what is new.
+        let is_new = |given: &str| {
+            let given = dep_path_for(name, given);
+            let root = self
+                .left_locked()
+                .and_then(|locked| locked.importers.get("."));
+            let mut rows = root.into_iter().flatten().filter(|row| row.name == name);
+            held().is_none_or(|held| held.local_source.is_some())
+                || !rows.any(|row| row.dep_path == given)
+        };
+        if self
+            .given_by_root(name, declared)
+            .is_some_and(|given| is_new(&given))
+        {
             return Some(ReusedEdge::declared(declared));
         }
         // One that is gone shows in a package that the declared range can't have picked.
@@ -5584,7 +5631,7 @@ impl<'a> ResolveDriver<'a> {
                 .is_some_and(|held| source_matches_declaration(&held, declared))
         };
         (!was_overridden && (!foreign_source || declares_the_source()))
-            .then(|| self.reused_edge(name, edge, Some(below)))
+            .then(|| locked(Some(declared.as_str()), Some(below)))
     }
 
     /// Whether npm leaves `held` for a dependency on `name` at `range`, as
@@ -5679,6 +5726,7 @@ impl<'a> ResolveDriver<'a> {
                 .map(str::to_string),
             decided,
             range_from_override: false,
+            locked_for: None,
             peer: None,
         }
     }
