@@ -1974,29 +1974,7 @@ pub(crate) fn reconcile_top_level_link(
 ) -> Result<bool, Error> {
     #[cfg(windows)]
     {
-        // NTFS junctions store normalized absolute targets
-        // (sometimes `\\?\`-prefixed), so comparing against the
-        // relative `pathdiff::diff_paths` output the callers compute
-        // would never match. Compare the canonical forms instead: if
-        // the junction resolves to the same directory
-        // `expected_target` points at, the link is fresh. Anything
-        // else (dangling, wrong target, not a reparse point) falls
-        // through to a best-effort reclaim.
-        //
-        // The canonical forms are recomputed on every call, never memoized:
-        // the destination is mutable DURING reconciliation and a concurrent
-        // install can repair it, so a cached answer can report a link fresh
-        // that another process has since repointed.
-        let expected_abs = if expected_target.is_absolute() {
-            expected_target.to_path_buf()
-        } else {
-            let parent = link_path.parent().unwrap_or_else(|| Path::new(""));
-            parent.join(expected_target)
-        };
-        if let Ok(link_canon) = link_path.canonicalize()
-            && let Ok(exp_canon) = expected_abs.canonicalize()
-            && link_canon == exp_canon
-        {
+        if crate::sweep::dir_link_is_current(link_path, expected_target) {
             return Ok(true);
         }
         if link_path.symlink_metadata().is_err() {

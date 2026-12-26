@@ -93,6 +93,23 @@ fn create_or_replace(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> i
         std::fs::remove_dir(path).map_err(|_| refused)?;
         return create(path);
     }
+    replace(path, create)
+}
+
+/// [`create_dir_link`] where other installs may be at work on the same link.
+/// Windows makes a junction in two steps, an empty folder first, so the link is
+/// made beside `link` and appears there whole. A folder there is refused.
+pub(crate) fn replace_dir_link(target: &Path, link: &Path) -> io::Result<()> {
+    replace(link, |link| create_dir_link_once(target, link))
+}
+
+/// Make an entry with `create` beside `path` and rename it over what is there.
+///
+/// Projects share the packages in the global store, and their installs can run
+/// at the same time. So there, nobody deletes a file that another install may
+/// use, a file with the right contents stays, and a different one is replaced
+/// through here.
+fn replace(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let staged = aube_util::fs_atomic::sibling_tempdir(path);
     let placed = create(&staged).and_then(|()| rename_over(&staged, path));
     if placed.is_err() {
@@ -386,7 +403,7 @@ pub fn create_bin_shim(
                 return Ok(());
             }
             let shim = generate_posix_shim(&launch, &rel, node_path.as_deref());
-            create_or_replace(&link_path, |path| write_shim_file(path, shim.as_bytes()))?;
+            put_shim_file(&link_path, shim.as_bytes())?;
             use std::os::unix::fs::PermissionsExt;
             if matches!(launch, BinLaunch::Direct) && target.exists() {
                 let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
@@ -457,7 +474,7 @@ pub fn create_bin_shim(
         let ps1 = generate_ps1_shim(&launch, &rel_fwdslash, node_path_fwdslash.as_deref());
         let sh = generate_sh_shim(&launch, &rel_fwdslash, node_path_fwdslash.as_deref());
         for (path, shim) in [(cmd_path, cmd), (ps1_path, ps1), (sh_path, sh)] {
-            create_or_replace(&path, |path| write_shim_file(path, shim.as_bytes()))?;
+            put_shim_file(&path, shim.as_bytes())?;
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -635,6 +652,19 @@ pub fn remove_bin_shim(bin_dir: &Path, name: &str) {
     }
 }
 
+/// Put one executable wrapper script at `path`. It appears there whole and
+/// closed, since Linux refuses to run a file that somebody has open for writing,
+/// and one that is already there can be running.
+fn put_shim_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if is_shim_file(path, contents) {
+        return Ok(());
+    }
+    if aube_util::fs::is_real_dir(path) {
+        std::fs::remove_dir(path)?;
+    }
+    replace(path, |at| write_shim_file(at, contents))
+}
+
 /// Write one executable wrapper script at `path`, which must be free: through
 /// a symlink left there, it would overwrite the package's own file.
 fn write_shim_file(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -643,6 +673,17 @@ fn write_shim_file(path: &Path, contents: &[u8]) -> io::Result<()> {
         WriteOutcome::Created => Ok(()),
         WriteOutcome::AlreadyExists => Err(io::ErrorKind::AlreadyExists.into()),
     }
+}
+
+/// Whether the file at `path` is an executable script with these `contents`.
+fn is_shim_file(path: &Path, contents: &[u8]) -> bool {
+    path.symlink_metadata().is_ok_and(|there| {
+        #[cfg(unix)]
+        let runs = std::os::unix::fs::PermissionsExt::mode(&there.permissions()) & 0o111 == 0o111;
+        #[cfg(not(unix))]
+        let runs = true;
+        there.is_file() && runs && std::fs::read(path).is_ok_and(|there| there == contents)
+    })
 }
 
 /// What stood where [`create_bin_shim`] is about to write, read beforehand so
@@ -2155,6 +2196,37 @@ mod tests {
 
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_shim_that_says_the_same_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join(".bin");
+        let opts = BinShimOptions {
+            prefer_symlinked_executables: Some(false),
+            ..Default::default()
+        };
+        let link = |target: &str| {
+            let target = dir.path().join(target);
+            std::fs::write(&target, "#!/usr/bin/env node\n").unwrap();
+            create_bin_shim(&bin_dir, "tool", &target, opts).unwrap();
+        };
+        link("cli.js");
+        // A second name for the file, which a new file in its place wouldn't have.
+        let (shim, same) = (bin_dir.join("tool"), dir.path().join("same"));
+        std::fs::hard_link(&shim, &same).unwrap();
+        let is_same = || {
+            std::fs::write(&same, "marked").unwrap();
+            std::fs::read(&shim).unwrap() == b"marked"
+        };
+
+        let script = std::fs::read(&shim).unwrap();
+        link("cli.js");
+        assert!(is_same());
+
+        std::fs::write(&same, script).unwrap();
+        link("other.js");
+        assert!(!is_same());
     }
 
     /// No room for a suffix on the name of the entry made beside it.
