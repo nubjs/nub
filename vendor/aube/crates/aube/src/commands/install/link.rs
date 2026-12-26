@@ -43,6 +43,30 @@ pub(super) fn resolve_node_linker(
     }
 }
 
+/// Names the dependencies that a link has brought nothing for, each with its project.
+fn unlinked_message(unlinked: &[(&str, &str)]) -> Option<String> {
+    const SHOWN: usize = 3;
+    let missing = match unlinked.len() {
+        0 => return None,
+        1 => "1 dependency is".to_string(),
+        count => format!("{count} dependencies are"),
+    };
+    let shown = unlinked.iter().take(SHOWN).map(|(importer, name)| {
+        let project = aube_lockfile::project_label(importer);
+        format!("{name} of {project}")
+    });
+    let shown = shown.collect::<Vec<_>>().join(", ");
+    let more = match unlinked.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(", and {more} more"),
+    };
+    let prog = aube_util::prog();
+    Some(format!(
+        "{missing} missing from node_modules after this install: {shown}{more}. This looks like \
+         a bug in {prog}. Please report it with the lockfile"
+    ))
+}
+
 pub(super) struct LinkPhaseInput<'a> {
     pub(super) cwd: &'a std::path::Path,
     /// The tree holds what an install that never finished left of it.
@@ -540,6 +564,14 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             return Err(miette::Report::new(error)).wrap_err(context);
         }
     };
+    let unlinked = linker.unlinked(cwd, graph_for_link, ws_dirs);
+    if let Some(message) = unlinked_message(&unlinked) {
+        debug_assert!(false, "{message}");
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_DEPENDENCY_NOT_LINKED,
+            "{message}"
+        );
+    }
     if linker.uses_global_virtual_store() {
         super::super::gvs_registry::register_project(&store.virtual_store_dir(), cwd, aube_dir)
             .wrap_err("failed to record project entries in the global virtual store")?;
@@ -640,4 +672,37 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         managed_bin_links,
         injected_copies,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unlinked_message;
+
+    #[test]
+    fn a_dependency_that_nothing_was_linked_for_is_named_with_its_project() {
+        let unlinked = [
+            ("packages/app", "card"),
+            (".", "lib"),
+            ("packages/ui", "card"),
+            ("packages/ui", "tag"),
+        ];
+        let said = |count: usize| unlinked_message(&unlinked[..count]);
+        assert_eq!(said(0), None);
+        let one = said(1).unwrap();
+        assert!(
+            one.starts_with(
+                "1 dependency is missing from node_modules after this install: card of \
+                 packages/app. "
+            ),
+            "{one}"
+        );
+        let all = said(4).unwrap();
+        assert!(all.starts_with("4 dependencies are missing "), "{all}");
+        assert!(
+            all.contains(
+                ": card of packages/app, lib of the root project, card of packages/ui, and 1 more. "
+            ),
+            "{all}"
+        );
+    }
 }

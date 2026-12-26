@@ -8,7 +8,7 @@ use crate::sweep::{
     sweep_stale_top_level_entries, try_remove_entry,
 };
 use crate::{Error, HoistedPlacements, LinkStats, Linker, NodeLinker, hoisted, sys};
-use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_store::PackageIndex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1320,6 +1320,52 @@ impl Linker {
 
         record_applied_patches(&root_nm, &curr_applied);
         Ok(stats)
+    }
+
+    /// What the projects in `graph` depend on and don't find after a link, each after its
+    /// project: no `node_modules` from there up to `root_dir` has it, or only a link to nothing.
+    /// All that an install leaves out on purpose is gone from the `graph` it links, with the
+    /// project's row.
+    pub fn unlinked<'a>(
+        &self,
+        root_dir: &Path,
+        graph: &'a LockfileGraph,
+        workspace_dirs: &BTreeMap<String, PathBuf>,
+    ) -> Vec<(&'a str, &'a str)> {
+        let root_dir = aube_util::path::normalize_lexical(root_dir);
+        let is_project = |dep: &DirectDep| {
+            workspace_dirs.contains_key(&dep.name) && !graph.packages.contains_key(&dep.dep_path)
+        };
+        let is_wanted = |dep: &&DirectDep| {
+            !graph.links_undeclared_project(dep)
+                && (self.hoist_workspace_packages || !is_project(dep))
+        };
+        // The folder that a `link:` names is the user's, and can come later.
+        let is_folder = |dep: &DirectDep| {
+            let package = graph.packages.get(&dep.dep_path);
+            let source = package.and_then(|package| package.local_source.as_ref());
+            matches!(source, Some(LocalSource::Link(_)))
+        };
+        let is_linked = |project: &Path, dep: &DirectDep| {
+            let above = project.ancestors().skip(1);
+            let above = above.take_while(|dir| dir.starts_with(&root_dir));
+            std::iter::once(project).chain(above).any(|dir| {
+                let link = dir.join(&self.modules_dir_name).join(&dep.name);
+                link.exists() || is_folder(dep) && link.symlink_metadata().is_ok()
+            })
+        };
+        let projects = graph.importers.iter();
+        let projects = projects
+            .filter(|(importer, _)| !self.virtual_store_only && is_physical_importer(importer));
+        projects
+            .flat_map(|(importer, deps)| {
+                let project = aube_util::path::normalize_lexical(&root_dir.join(importer));
+                deps.iter()
+                    .filter(is_wanted)
+                    .filter(move |dep| !is_linked(&project, dep))
+                    .map(move |dep| (importer.as_str(), dep.name.as_str()))
+            })
+            .collect()
     }
 
     /// One registry package's GVS-populate decision: eject it project-local when

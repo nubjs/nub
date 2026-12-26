@@ -209,6 +209,16 @@ Nub goes on where the project's package manager does, with a warning ([[vendor/a
 - The next `nub install` fetches the archive again.
 - A new lockfile needs a checksum for each package. If the registry's metadata has none, it comes from the archive, and an install that can't fetch that stops.
 
+### Dependencies that nothing was linked for
+
+After each link, Nub looks in `node_modules` for every dependency of every project that it installed ([[vendor/aube/crates/aube-linker/src/link.rs#Linker#unlinked]]).
+
+A mistake in a lockfile reader or in a linker can leave a project without a package that the lockfile has. Without this check, the install would end with exit code 0, and only `require` would fail.
+
+- The check runs for the isolated and the hoisted layout alike, and looks at the folders rather than at the plan. A dependency also counts as linked if a `node_modules` further up has it, up to the root of the workspace. A link to nothing doesn't count, unless the project asks for that folder itself with `link:`.
+- There's no list of exceptions. What an install leaves out on purpose is taken out of the graph before the link, together with the project's row: an optional dependency for another platform, one that couldn't be fetched, and what `--prod`, `--no-optional`, or a filter skips.
+- A debug build stops at the first install that lacks something, so every test that installs also tests this. A release build prints `WARN_NUB_DEPENDENCY_NOT_LINKED` with the dependency and its project, and keeps exit code 0.
+
 ## What a switch to another package manager changes
 
 The formats don't record the same of a project's dependencies. So a lockfile converted word for word can be refused by a frozen install of the next package manager, although every version in it fits.
@@ -536,19 +546,20 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
-- 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
+- 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added which manifests a project rewrites.
 - 2026-12-23 — Added the `packageExtensions` of npm 12 and Bun 1.4.4.
-- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
-- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what a plain install updates, projects without a name, and how an npm project's overrides are compared.
 - 2026-12-24 — Added which changes to a workspace's projects are refused, and which wrong copies `npm ci` accepts.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
 - 2026-12-24 — Added the document that pins pnpm.
+- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
+- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
+- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
 - 2026-12-24 — Added a registry package in the place of a workspace's project.
 - 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
@@ -567,7 +578,6 @@ Revision history.
 - 2026-12-24 — Several of Yarn's patches on a package are applied now, not refused.
 - 2026-12-24 — Added what a switch does with `patchedDependencies`.
 - 2026-12-24 — **REVERSAL:** `npm ci` does look at the packages below the root, and refuses a lockfile in which one lacks an override. The page said that it looks only at what the projects declare. That holds below a link. Added which wrong copies `npm ci` takes, what npm does where nested overrides meet, and how many projects need a record for each copy.
-- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added the `file:` folders that npm copies under `install-links`.
@@ -584,5 +594,6 @@ Revision history.
 - 2026-12-25 — Added the listed folders without a `package.json`.
 - 2026-12-25 — Added the packages that only optional peers bring in, compared with the lockfiles that Bun 1.5 repaired in five public projects.
 - 2026-12-25 — Added the peers of packages in Yarn's lockfile.
+- 2026-12-25 — Added what happens if an install links nothing for a dependency.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.

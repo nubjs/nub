@@ -3574,6 +3574,74 @@ fn public_hoist_surfaces_workspace_members_in_the_root_modules_dir() {
     );
 }
 
+#[test]
+fn a_link_names_what_projects_depend_on_and_do_not_find() {
+    let row = |name: &str, specifier: Option<&str>| DirectDep {
+        name: name.to_string(),
+        dep_path: format!("{name}@1.0.0"),
+        dep_type: DepType::Production,
+        specifier: specifier.map(str::to_string),
+    };
+    for layout in [NodeLinker::Isolated, NodeLinker::Hoisted] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        for project in ["packages/app", "packages/lib"] {
+            std::fs::create_dir_all(root.join(project)).unwrap();
+        }
+        let projects = BTreeMap::from([("lib".to_string(), root.join("packages/lib"))]);
+        let (store, indices) = setup_store_with_files(dir.path());
+        let mut graph = make_graph();
+        let app = ["foo", "later", "lib", "gone"].map(|name| row(name, Some("^1.0.0")));
+        graph.importers.insert("packages/app".into(), app.into());
+        let later = LockedPackage {
+            name: "later".to_string(),
+            dep_path: "later@1.0.0".to_string(),
+            local_source: Some(aube_lockfile::LocalSource::Link("packages/later".into())),
+            ..Default::default()
+        };
+        graph.packages.insert(later.dep_path.clone(), later);
+
+        let linker = Linker::new(&store, LinkStrategy::Copy).with_node_linker(layout);
+        linker
+            .link_workspace(&root, &graph, &indices, &projects)
+            .unwrap();
+        // Found, but not by this link.
+        std::fs::create_dir_all(dir.path().join("node_modules/gone")).unwrap();
+        let gone = ("packages/app", "gone");
+        assert_eq!(linker.unlinked(&root, &graph, &projects), [gone]);
+
+        // One layout has a link for each project, to here. The other shares the root's package.
+        let foo = match layout {
+            NodeLinker::Isolated => "node_modules/.aube/foo@1.0.0",
+            NodeLinker::Hoisted => "node_modules/foo",
+        };
+        std::fs::remove_dir_all(root.join(foo)).unwrap();
+        let found = linker.unlinked(&root, &graph, &projects);
+        assert_eq!(found, [(".", "foo"), ("packages/app", "foo"), gone]);
+
+        // Nobody asked for these links.
+        std::fs::remove_dir_all(root.join("packages/app/node_modules")).unwrap();
+        graph.importers.remove(".");
+        graph
+            .importers
+            .insert("packages/app".into(), vec![row("lib", Some("^1.0.0"))]);
+        let found = linker.unlinked(&root, &graph, &projects);
+        assert_eq!(found, [("packages/app", "lib")]);
+        let linker = linker.with_hoist_workspace_packages(false);
+        assert!(linker.unlinked(&root, &graph, &projects).is_empty());
+        let of_npm = aube_lockfile::NpmNode::Link("packages/lib".into());
+        graph.npm_tree = [("node_modules/lib".to_string(), of_npm)].into();
+        graph.importers.insert(".".into(), vec![row("gone", None)]);
+        assert!(linker.unlinked(&root, &graph, &projects).is_empty());
+        graph
+            .importers
+            .insert(".".into(), vec![row("gone", Some("^1.0.0"))]);
+        assert_eq!(linker.unlinked(&root, &graph, &projects), [(".", "gone")]);
+        let linker = linker.with_virtual_store_only(true);
+        assert!(linker.unlinked(&root, &graph, &projects).is_empty());
+    }
+}
+
 // Under the global virtual store a disk-materialized or project-local package
 // is a real directory named by dep_path alone, so a changed patch never moved
 // it. The patch-change wipe used to run only without the global store, so
