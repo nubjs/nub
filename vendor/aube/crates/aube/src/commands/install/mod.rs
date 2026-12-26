@@ -521,14 +521,69 @@ pub(crate) fn build_may_key_engine(
     }
 }
 
+/// How this project's packages are hashed ([`aube_lockfile::graph_hash`]). The hash
+/// names a package's entry in the shared store, and its build in the side-effects cache
+/// in every layout. The phases of an install hash for themselves, and take what an earlier
+/// one wrote under the same name, so all of them have to hash the same.
+#[derive(Clone, Copy)]
+pub(crate) struct GraphHashing<'a> {
+    pub(crate) project_dir: &'a std::path::Path,
+    pub(crate) build_policy: &'a aube_scripts::BuildPolicy,
+    pub(crate) default_trust_enabled: bool,
+    pub(crate) node_version: Option<&'a str>,
+    /// By `name@version`.
+    pub(crate) patch_hashes: &'a BTreeMap<String, String>,
+}
+
+impl GraphHashing<'_> {
+    /// `contents` has the fingerprints of the packages that a lockfile names by their
+    /// source, by dep path. See [`aube_lockfile::graph_hash::ContentHashFn`].
+    pub(crate) fn hash(
+        &self,
+        graph: &aube_lockfile::LockfileGraph,
+        contents: &aube_util::collections::FxMap<String, String>,
+    ) -> aube_lockfile::graph_hash::GraphHashes {
+        self.hash_below(graph.packages.keys(), graph, contents)
+    }
+
+    /// [`Self::hash`] for `packages` and what they depend on alone.
+    pub(crate) fn hash_below<'g>(
+        &self,
+        packages: impl IntoIterator<Item = &'g String>,
+        graph: &'g aube_lockfile::LockfileGraph,
+        contents: &aube_util::collections::FxMap<String, String>,
+    ) -> aube_lockfile::graph_hash::GraphHashes {
+        let unnamed = crate::state::no_integrity_sources(self.project_dir);
+        aube_lockfile::graph_hash::compute_graph_hashes_below(
+            packages,
+            graph,
+            &|pkg| build_may_key_engine(self.build_policy, pkg, self.default_trust_enabled),
+            Some(&aube_lockfile::graph_hash::engine_name(self.node_version)),
+            &|name, version| {
+                let key = format!("{name}@{version}");
+                self.patch_hashes.get(&key).cloned()
+            },
+            &|dep_path| {
+                let content = contents.get(dep_path).cloned();
+                content.or_else(|| unnamed(&graph.packages[dep_path]))
+            },
+        )
+    }
+}
+
 /// The installed packages that sit on a path of their own in the shared store
 /// because their build is allowed ([`build_may_key_engine`]), by graph key.
 /// Recorded when a tree is linked, so `rebuild` can tell that a package it is
-/// about to build still sits on the path of every project that does not.
+/// about to build still sits on the path of every project that does not, and
+/// can file its build under the name the next install looks for.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BuildKeys {
     engine: String,
     packages: BTreeSet<String>,
+    /// The hash of each that names its build in the side-effects cache. A package from Git
+    /// goes by its commit there.
+    #[serde(default)]
+    pub(crate) hashes: BTreeMap<String, String>,
     /// The ones on the default-trust list that passed every gate of the install,
     /// for `rebuild`, which runs none.
     #[serde(default)]
@@ -540,10 +595,8 @@ pub(crate) struct BuildKeys {
 impl BuildKeys {
     pub(crate) fn new(
         linked: &aube_lockfile::LockfileGraph,
-        policy: &aube_scripts::BuildPolicy,
-        default_trust_enabled: bool,
+        hashing: &GraphHashing<'_>,
         floor: &DefaultTrustFloor,
-        node_version: Option<&str>,
         source_scripts: bool,
     ) -> Self {
         let keys_where = |applies: &dyn Fn(&aube_lockfile::LockedPackage) -> bool| {
@@ -553,9 +606,16 @@ impl BuildKeys {
                 .map(|(dep_path, _)| dep_path.clone())
                 .collect()
         };
+        let packages: BTreeSet<String> = keys_where(&|pkg| {
+            build_may_key_engine(hashing.build_policy, pkg, hashing.default_trust_enabled)
+        });
+        let hashes = hashing.hash_below(&packages, linked, &Default::default());
+        let mut hashes = hashes.node_hash;
+        hashes.retain(|dep_path, _| packages.contains(dep_path));
         Self {
-            engine: aube_lockfile::graph_hash::engine_name(node_version).0,
-            packages: keys_where(&|pkg| build_may_key_engine(policy, pkg, default_trust_enabled)),
+            engine: aube_lockfile::graph_hash::engine_name(hashing.node_version).0,
+            packages,
+            hashes,
             trusted: keys_where(&|pkg| floor.trusts(pkg, &linked.times)),
             source_scripts,
         }
@@ -568,6 +628,8 @@ impl BuildKeys {
         if earlier.engine == self.engine {
             self.packages
                 .extend(earlier.packages.into_iter().filter(is_kept));
+            self.hashes
+                .extend(earlier.hashes.into_iter().filter(|(key, _)| is_kept(key)));
         }
         self.trusted
             .extend(earlier.trusted.into_iter().filter(is_kept));
@@ -582,6 +644,16 @@ impl BuildKeys {
     pub(crate) fn covers(&self, dep_path: &str, node_version: Option<&str>) -> bool {
         self.engine == aube_lockfile::graph_hash::engine_name(node_version).0
             && self.packages.contains(dep_path)
+    }
+
+    /// The hashes, if they were made for the engine of `node_version`.
+    pub(crate) fn hashes_on(self, node_version: Option<&str>) -> BTreeMap<String, String> {
+        let is_same = self.engine == aube_lockfile::graph_hash::engine_name(node_version).0;
+        if is_same {
+            self.hashes
+        } else {
+            BTreeMap::new()
+        }
     }
 }
 
@@ -4061,121 +4133,44 @@ mod build_may_key_engine_tests {
     }
 }
 
-/// The GVS prewarm ([`materialize`]) and the link phase ([`link`]) hash the same
-/// graph independently, and link REUSES the prewarm's hashes whenever the key
-/// sets match — its filter compares key presence and count, never hash VALUES.
-/// So a gate that folds the engine in one phase but not the other never surfaces
-/// as a mismatch: link silently serves the prewarm's hashes, and a native addon
-/// lands at a virtual-store path shared across Node majors. Nothing at runtime
-/// can catch that, which is why it is pinned here.
 #[cfg(test)]
-mod engine_fold_agreement_tests {
+mod graph_hashing_tests {
     use super::*;
 
-    const LINK_SRC: &str = include_str!("link.rs");
-    const PREWARM_SRC: &str = include_str!("materialize.rs");
-
-    /// The engine-fold gate's arguments at a file's graph-hash site, minus the
-    /// leading policy binding (each phase holds the policy differently) and with
-    /// whitespace collapsed.
-    fn engine_fold_gate(src: &str, file: &str) -> String {
-        let mut calls = src.match_indices("build_may_key_engine(");
-        let (idx, marker) = calls.next().unwrap_or_else(|| {
-            panic!(
-                "{file} no longer gates its graph-hash `allow` closure on \
-                 `build_may_key_engine`; the two phases must agree or link serves \
-                 wrong-ABI hashes"
-            )
-        });
-        assert!(
-            calls.next().is_none(),
-            "{file} gained a second `build_may_key_engine` call — this check only \
-             knows how to compare one graph-hash site per phase"
-        );
-        let open = idx + marker.len();
-        let args = &src[open..open + src[open..].find(')').expect("unterminated call")];
-        let (_policy, rest) = args
-            .split_once(',')
-            .expect("engine-fold gate takes (policy, pkg, default_trust_enabled)");
-        rest.split_whitespace().collect()
-    }
-
     #[test]
-    fn the_prewarm_and_the_link_phase_gate_the_engine_fold_identically() {
-        assert_eq!(
-            engine_fold_gate(PREWARM_SRC, "materialize.rs"),
-            engine_fold_gate(LINK_SRC, "link.rs"),
-            "the prewarm and the link phase disagree on which packages fold the \
-             engine into their virtual-store path; link reuses the prewarm's \
-             hashes on a key-set match without comparing values, so this ships as \
-             a wrong-ABI store path rather than a failure"
-        );
-    }
-
-    #[test]
-    fn a_floor_built_package_taints_its_dependents_under_both_phases_hashers() {
-        // `better-sqlite3` builds off the `defaultTrust` floor rather than an
-        // explicit allow — the case #548 fixed, and the one link's reuse path
-        // hits on a plain warm install.
+    fn a_floor_built_package_keys_its_dependents_to_the_engine() {
+        // `better-sqlite3` builds off the `defaultTrust` floor, without an explicit allow.
         let mut graph = aube_lockfile::LockfileGraph::default();
         let mut consumer = locked("app-db");
         consumer
             .dependencies
             .insert("better-sqlite3".into(), "1.0.0".into());
-        graph.packages.insert("app-db@1.0.0".into(), consumer);
-        graph
-            .packages
-            .insert("better-sqlite3@1.0.0".into(), locked("better-sqlite3"));
-
-        let policy = aube_scripts::BuildPolicy::from_config(&BTreeMap::new(), &[], &[], false).0;
-        let engine = aube_lockfile::graph_hash::engine_name_default("22.15.0");
-        let no_patch = |_: &str, _: &str| -> Option<String> { None };
-        // Link only reuses the prewarm's hashes when it has no content
-        // fingerprints of its own, so this is the shape that matters.
-        let no_content = |_: &str| -> Option<String> { None };
-
-        let allow = |pkg: &aube_lockfile::LockedPackage| build_may_key_engine(&policy, pkg, true);
-        let prewarm = aube_lockfile::graph_hash::compute_graph_hashes_with_patches(
-            &graph,
-            &allow,
-            Some(&engine),
-            &no_patch,
-        );
-        let link = aube_lockfile::graph_hash::compute_graph_hashes_full(
-            &graph,
-            &allow,
-            Some(&engine),
-            &no_patch,
-            &no_content,
-        );
-        assert_eq!(
-            prewarm.node_hash, link.node_hash,
-            "the prewarm's hashes are reused verbatim by the link phase; they must \
-             be byte-identical to what link would have computed itself"
-        );
-
-        // Control: without the floor nothing in this graph may build, so the
-        // hashes stay engine-agnostic. That the two differ is what proves the
-        // assertion above compared engine-KEYED hashes rather than passing
-        // vacuously.
-        let floor_off =
-            |pkg: &aube_lockfile::LockedPackage| build_may_key_engine(&policy, pkg, false);
-        let unkeyed = aube_lockfile::graph_hash::compute_graph_hashes_with_patches(
-            &graph,
-            &floor_off,
-            Some(&engine),
-            &no_patch,
-        );
-        assert_ne!(
-            prewarm.node_hash["better-sqlite3@1.0.0"], unkeyed.node_hash["better-sqlite3@1.0.0"],
-            "a floor-built native package must not share one virtual-store path \
-             across Node majors"
-        );
-        assert_ne!(
-            prewarm.node_hash["app-db@1.0.0"], unkeyed.node_hash["app-db@1.0.0"],
-            "the engine taint must cascade to every dependent, or a consumer's \
-             path points at an ABI it did not key"
-        );
+        for pkg in [consumer, locked("better-sqlite3"), locked("left-pad")] {
+            graph.packages.insert(pkg.dep_path.clone(), pkg);
+        }
+        let build_policy = aube_scripts::BuildPolicy::default();
+        let hash = |node, default_trust_enabled| {
+            GraphHashing {
+                project_dir: std::path::Path::new("."),
+                build_policy: &build_policy,
+                default_trust_enabled,
+                node_version: Some(node),
+                patch_hashes: &BTreeMap::new(),
+            }
+            .hash(&graph, &Default::default())
+            .node_hash
+        };
+        let changed = |default_trust_enabled| {
+            let (node22, node24) = (
+                hash("22.15.0", default_trust_enabled),
+                hash("24.0.0", default_trust_enabled),
+            );
+            let packages = graph.packages.keys();
+            let changed = packages.filter(|&dep_path| node22[dep_path] != node24[dep_path]);
+            changed.map(String::as_str).collect::<Vec<_>>()
+        };
+        assert_eq!(changed(true), ["app-db@1.0.0", "better-sqlite3@1.0.0"]);
+        assert!(changed(false).is_empty(), "nothing in this graph may build");
     }
 
     #[test]
@@ -4210,7 +4205,14 @@ mod engine_fold_agreement_tests {
                 .collect();
             let policy = aube_scripts::BuildPolicy::from_config(&rules, &[], &[], false).0;
             let floor = DefaultTrustFloor::rebuilding(["a@1.0.0".to_string()].into());
-            BuildKeys::new(linked, &policy, false, &floor, Some(node), true)
+            let hashing = GraphHashing {
+                project_dir: std::path::Path::new(""),
+                build_policy: &policy,
+                default_trust_enabled: false,
+                node_version: Some(node),
+                patch_hashes: &BTreeMap::new(),
+            };
+            BuildKeys::new(linked, &hashing, &floor, true)
         };
         let (all, only_b) = (graph(&["a", "b", "c"]), graph(&["b"]));
 
@@ -4224,9 +4226,12 @@ mod engine_fold_agreement_tests {
         assert!(filtered.covers("a@1.0.0", Some("22.15.0")));
         assert!(!filtered.covers("b@1.0.0", Some("22.15.0")));
         assert!(!filtered.covers("c@1.0.0", Some("22.15.0")), "not relinked");
+        assert!(filtered.hashes.keys().eq(&filtered.packages));
         let switched = keys(&only_b, &["b"], "24.0.0").keeping(filtered, &only_b);
         assert!(!switched.covers("a@1.0.0", Some("24.0.0")));
         assert_eq!(switched.trusted, ["a@1.0.0".to_string()].into());
+        assert!(switched.hashes.keys().eq(&switched.packages));
+        assert!(switched.hashes_on(Some("22.15.0")).is_empty());
     }
 
     fn locked(name: &str) -> aube_lockfile::LockedPackage {

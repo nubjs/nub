@@ -102,8 +102,8 @@ impl VirtualStorePlan {
 }
 
 /// Everything [`plan_virtual_store`] needs to name each package's
-/// virtual-store subdir. Mirrors the inputs the link phase folds into
-/// `compute_graph_hashes_full`, minus the content fingerprints of
+/// virtual-store subdir. These are the link phase's inputs to
+/// [`super::GraphHashing`], minus the content fingerprints of
 /// source-backed deps — those depend on trees the fetch phase hasn't
 /// imported yet, so such a dep and its ancestors simply miss the
 /// already-linked shortcut and take the verified path instead.
@@ -120,8 +120,7 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     pub build_policy: std::sync::Arc<aube_scripts::BuildPolicy>,
     /// See [`super::link::removes_outdated_entries`].
     pub removes_outdated_entries: bool,
-    /// See [`super::build_may_key_engine`] — the plan must key exactly as the
-    /// link phase will, or link discards these hashes and recomputes.
+    /// See [`super::build_may_key_engine`].
     pub default_trust_enabled: bool,
 }
 
@@ -178,7 +177,6 @@ pub(super) async fn plan_virtual_store(
     }
     let virtual_store = store.virtual_store_dir();
 
-    let engine = aube_lockfile::graph_hash::engine_name(node_version.as_deref());
     let graph = graph.clone();
     aube_util::diag::instant(
         aube_util::diag::Category::Materialize,
@@ -193,21 +191,14 @@ pub(super) async fn plan_virtual_store(
             aube_util::diag::Category::Materialize,
             "graph_hash_compute",
         );
-        let allow = |pkg: &aube_lockfile::LockedPackage| {
-            super::build_may_key_engine(&build_policy, pkg, default_trust_enabled)
-        };
-        let patch_hash_fn = |name: &str, version: &str| -> Option<String> {
-            let key = format!("{name}@{version}");
-            patch_hashes.get(&key).cloned()
-        };
-        let sources = crate::state::no_integrity_sources(&cwd, &graph);
-        aube_lockfile::graph_hash::compute_graph_hashes_full(
-            &graph,
-            &allow,
-            Some(&engine),
-            &patch_hash_fn,
-            &|dep_path| sources.get(dep_path).cloned(),
-        )
+        super::GraphHashing {
+            project_dir: &cwd,
+            build_policy: &build_policy,
+            default_trust_enabled,
+            node_version: node_version.as_deref(),
+            patch_hashes: &patch_hashes,
+        }
+        .hash(&graph, &Default::default())
     })
     .await
     .into_diagnostic()

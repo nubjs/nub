@@ -201,7 +201,8 @@ async fn rebuild_with(
                 &aube_dir, dep_path, &pkg.name, max_length, placements,
             )
         };
-        let default_trust_floor = if aube_settings::resolved::default_trust(&settings_ctx) {
+        let default_trust_enabled = aube_settings::resolved::default_trust(&settings_ctx);
+        let default_trust_floor = if default_trust_enabled {
             let last_install = crate::state::read_build_keys(&cwd).unwrap_or_default();
             super::install::DefaultTrustFloor::rebuilding(last_install.trusted)
         } else {
@@ -220,7 +221,7 @@ async fn rebuild_with(
                 let dir = dir_of(dep_path, pkg);
                 if is_allowed(pkg)
                     && dir.exists()
-                    && super::install::build_ended(&dir, &pkg.name)? == built
+                    && super::install::build_ended(&dir, &pkg.name) == built
                 {
                     found.insert(dep_path.clone());
                 }
@@ -330,6 +331,19 @@ async fn rebuild_with(
                 managed: &mut managed_bin_links,
                 preserved: None,
             })?;
+            let (_, patch_hashes) = crate::patches::load_patches_for_linker(&cwd, &graph)?;
+            let hashing = super::install::GraphHashing {
+                project_dir: &cwd,
+                build_policy: &policy,
+                default_trust_enabled,
+                node_version: node_version.as_deref(),
+                patch_hashes: &patch_hashes,
+            };
+            // Each build goes where the next install looks for it. An install links more
+            // than the lockfile says, so what it recorded counts.
+            let mut graph_hashes = hashing.hash(&graph, &Default::default()).node_hash;
+            let recorded = crate::state::read_build_keys(&cwd).unwrap_or_default();
+            graph_hashes.extend(recorded.hashes_on(node_version.as_deref()));
             super::install::run_dep_lifecycle_scripts(
                 super::LifecycleScripts::REQUESTED,
                 &cwd,
@@ -337,6 +351,7 @@ async fn rebuild_with(
                 &aube_dir,
                 &graph,
                 &policy,
+                &graph_hashes,
                 &default_trust_floor,
                 max_length,
                 canonicalize_package_dir,

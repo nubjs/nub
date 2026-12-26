@@ -2685,31 +2685,23 @@ fn no_integrity_source(
     }
 }
 
-/// The [`no_integrity_source`] of each registry package without a checksum, by dep path.
-/// It takes the checksum's part in the name of the package's folder in the global
-/// virtual store: two registries can hold other bytes for one version, and the
-/// name has to be known before the download.
+/// The [`no_integrity_source`] of a registry package without a checksum. It takes the
+/// checksum's part in the name of the package's folder in the global virtual store: two
+/// registries can hold other bytes for one version, and the name has to be known before
+/// the download.
 pub fn no_integrity_sources(
     project_dir: &Path,
-    graph: &aube_lockfile::LockfileGraph,
-) -> BTreeMap<String, String> {
-    let mut packages = graph
-        .packages
-        .iter()
-        .filter(|(_, pkg)| pkg.integrity.is_none() && pkg.local_source.is_none())
-        .peekable();
-    if packages.peek().is_none() {
-        return BTreeMap::new();
+) -> impl Fn(&aube_lockfile::LockedPackage) -> Option<String> {
+    let client = std::cell::OnceCell::new();
+    move |pkg| {
+        if pkg.integrity.is_some() || pkg.local_source.is_some() {
+            return None;
+        }
+        let client = client.get_or_init(|| crate::commands::make_client(project_dir));
+        let package = crate::commands::locked_package(client, pkg).ok()?;
+        let pinned = pkg.tarball_url.as_deref();
+        Some(no_integrity_source(client, &package, &pkg.version, pinned))
     }
-    let client = crate::commands::make_client(project_dir);
-    packages
-        .filter_map(|(dep_path, pkg)| {
-            let pinned = pkg.tarball_url.as_deref();
-            let package = crate::commands::locked_package(&client, pkg).ok()?;
-            let source = no_integrity_source(&client, &package, &pkg.version, pinned);
-            Some((dep_path.clone(), source))
-        })
-        .collect()
 }
 
 /// Read the global no-integrity binding for one resolved tarball `url`: the
@@ -4929,16 +4921,13 @@ mod tests {
         let tarball = |registry| format!("https://reg.test/{registry}/foo/-/foo-1.0.0.tgz");
         let mut pkg = no_integrity_pkg();
         pkg.tarball_url = Some(tarball("one"));
-        let mut graph = aube_lockfile::LockfileGraph::default();
-        graph.packages.insert(pkg.dep_path.clone(), pkg.clone());
         for (project, checksum, source) in [
             (&one, Some("sha512-one"), tarball("one")),
             (&two, None, format!("{} {}", tarball("two"), tarball("one"))),
         ] {
             let bound = super::read_no_integrity_index_for(project, [&pkg]);
             assert_eq!(bound.get("foo@1.0.0").map(String::as_str), checksum);
-            let sources = super::no_integrity_sources(project, &graph);
-            assert_eq!(sources["foo@1.0.0"], source);
+            assert_eq!(super::no_integrity_sources(project)(&pkg), Some(source));
         }
     }
 

@@ -3,16 +3,6 @@ use aube_util::tree_lock::{Attempt, TreeLock};
 use miette::{Context, miette};
 use sha2::Digest;
 
-/// Filename prefix of the installer-owned marker the side-effects cache
-/// stamps beside each package. Brand-scoped to the active embedder because
-/// the marker lands inside a consumer's `node_modules` — a hardcoded `aube`
-/// leaf puts the engine's brand in an embedder's user-visible tree. `prog()`
-/// is `"aube"` under the default profile, so standalone aube's on-disk name
-/// is unchanged.
-fn side_effects_cache_marker_prefix() -> String {
-    format!(".{}-side-effects-cache", aube_util::prog())
-}
-
 /// True for a LEGACY in-package marker under ANY brand —
 /// `.<tool>-side-effects-cache`. Markers now live beside the package rather
 /// than inside it; the directory hash still skips the old spelling so a tree
@@ -93,6 +83,8 @@ pub(super) struct BuildRecord {
     marker_path: std::path::PathBuf,
     /// Cached builds of this package for this engine. `None` when the cache is off.
     cache_dir: Option<std::path::PathBuf>,
+    /// What the package is linked to, all the way down. See [`super::GraphHashing`].
+    graph_hash: String,
 }
 
 pub(super) enum BuildTurn {
@@ -147,8 +139,9 @@ impl BuildRecord {
         config: SideEffectsCacheConfig<'_>,
         name: &str,
         version: &str,
+        graph_hash: &str,
         package_dir: &std::path::Path,
-    ) -> miette::Result<Self> {
+    ) -> Self {
         // `input_hash` fingerprints the package *before* its scripts run,
         // so it can never stand in for the engine. Reuse the virtual
         // store's own engine name rather than a second spelling of it, so
@@ -157,14 +150,15 @@ impl BuildRecord {
         let shell_id = aube_scripts::resolved_shell_id();
         let engine = keyed_on_shell(engine, &shell_id);
         let safe_name = name.replace('/', "__");
-        Ok(Self {
-            marker_path: side_effects_marker_path(package_dir, name)?,
+        Self {
+            marker_path: aube_linker::build_marker_path(package_dir, name),
             cache_dir: config
                 .root()
                 .map(|root| root.join(format!("{safe_name}@{version}")).join(&engine)),
             engine,
             shell_id,
-        })
+            graph_hash: graph_hash.to_owned(),
+        }
     }
 
     /// Whether the package is built, asked without a turn. A marker is there only
@@ -273,6 +267,7 @@ impl BuildRecord {
     }
 
     /// A build for `engine` of what `input_hash` names, in the cache or in the shared store.
+    /// It is from a version of Nub that filed builds under that alone.
     fn build_for(
         &self,
         engine: &str,
@@ -331,8 +326,17 @@ impl BuildRecord {
 
 impl SideEffectsCacheEntry {
     /// The cached build, `None` when the cache is off.
+    ///
+    /// Its name covers the package as it was before the build, and what it is linked to:
+    /// a script can load any of that. The marker says nothing of the links. Where those of
+    /// an isolated package change, its directory is replaced or loses the marker. In a
+    /// hoisted tree the package stays, and so does its build, as under npm and pnpm.
     fn path(&self) -> Option<std::path::PathBuf> {
-        Some(self.record.cache_dir.as_ref()?.join(&self.input_hash))
+        let mut hasher = sha2::Sha512::new();
+        hasher.update(&self.input_hash);
+        hasher.update(&self.record.graph_hash);
+        let name = hex::encode(hasher.finalize());
+        Some(self.record.cache_dir.as_ref()?.join(name))
     }
 
     /// Keep a copy of the package for as long as its scripts work on it.
@@ -536,10 +540,9 @@ impl SideEffectsCacheEntry {
 
 /// Drop the copy of a package whose directory the linker has filled anew. It is
 /// of whatever version was there before.
-pub(super) fn forget_unbuilt(package_dir: &std::path::Path, name: &str) -> miette::Result<()> {
-    let unbuilt = beside_marker(&side_effects_marker_path(package_dir, name)?, "unbuilt");
-    let _ = aube_linker::remove_published_dir(&unbuilt);
-    Ok(())
+pub(super) fn forget_unbuilt(package_dir: &std::path::Path, name: &str) {
+    let marker = aube_linker::build_marker_path(package_dir, name);
+    let _ = aube_linker::remove_published_dir(&beside_marker(&marker, "unbuilt"));
 }
 
 /// Where a package can be read: the copy from before its build while a build is
@@ -547,12 +550,13 @@ pub(super) fn forget_unbuilt(package_dir: &std::path::Path, name: &str) -> miett
 pub(super) fn readable_dir(
     package_dir: &std::path::Path,
     name: &str,
-) -> miette::Result<Option<std::path::PathBuf>> {
-    let unbuilt = beside_marker(&side_effects_marker_path(package_dir, name)?, "unbuilt");
-    Ok([&unbuilt, package_dir, &unbuilt]
+) -> Option<std::path::PathBuf> {
+    let marker = aube_linker::build_marker_path(package_dir, name);
+    let unbuilt = beside_marker(&marker, "unbuilt");
+    [&unbuilt, package_dir, &unbuilt]
         .into_iter()
         .find(|dir| dir.exists())
-        .map(std::path::Path::to_path_buf))
+        .map(std::path::Path::to_path_buf)
 }
 
 fn beside_marker(marker_path: &std::path::Path, what: &str) -> std::path::PathBuf {
@@ -571,8 +575,8 @@ fn rename_dir(from: &std::path::Path, to: &std::path::Path) -> miette::Result<()
 /// Whether the build of a package ended, however it ended. A package that was
 /// put in place again, after the shared store lost it or the project moved, has
 /// no marker and still needs its build.
-pub(crate) fn build_ended(package_dir: &std::path::Path, name: &str) -> miette::Result<bool> {
-    Ok(side_effects_marker_path(package_dir, name)?.exists())
+pub(crate) fn build_ended(package_dir: &std::path::Path, name: &str) -> bool {
+    aube_linker::build_marker_path(package_dir, name).exists()
 }
 
 fn sweep_stale_side_effects_tmp_dirs(parent: &std::path::Path) {
@@ -681,24 +685,6 @@ pub(crate) fn side_effects_cache_root(store: &aube_store::Store) -> std::path::P
         .parent()
         .unwrap_or_else(|| store.root())
         .join("side-effects-v1")
-}
-
-fn side_effects_marker_path(
-    package_dir: &std::path::Path,
-    name: &str,
-) -> miette::Result<std::path::PathBuf> {
-    let parent = package_dir.parent().ok_or_else(|| {
-        miette!(
-            "package directory has no parent for side effects marker: {}",
-            package_dir.display()
-        )
-    })?;
-    let name_hash = sha2::Sha256::digest(name.as_bytes());
-    Ok(parent.join(format!(
-        "{}-{}",
-        side_effects_cache_marker_prefix(),
-        hex::encode(name_hash)
-    )))
 }
 
 /// Parsed marker contents. `engine` is compared, never joined into a path —
@@ -961,7 +947,7 @@ mod tests {
     ) -> BuildRecord {
         let cache =
             SideEffectsCacheConfig::RestoreAndSave(SideEffectsCacheLocation { root, node_version });
-        BuildRecord::new(cache, "p", "1.0.0", package_dir).unwrap()
+        BuildRecord::new(cache, "p", "1.0.0", "links", package_dir)
     }
 
     fn entry_path(
@@ -1142,6 +1128,33 @@ mod tests {
         );
     }
 
+    /// A script can load what its package depends on, so a build is right only for the
+    /// links it was made with.
+    #[test]
+    fn a_build_is_restored_only_for_the_links_it_was_made_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let restore = |project: &str, links: &str| {
+            let pkg = package_fixture(&dir.path().join(project));
+            let mut record = record(&root, &pkg, None);
+            record.graph_hash = links.to_owned();
+            let entry = record.open(&pkg).unwrap();
+            match entry.restore_if_available(&pkg).unwrap() {
+                SideEffectsCacheRestore::Restored => {}
+                SideEffectsCacheRestore::AlreadyApplied => panic!("{project} is new"),
+                SideEffectsCacheRestore::Miss => {
+                    std::fs::write(pkg.join("built"), project).unwrap();
+                    entry.save(&pkg, false).unwrap();
+                }
+            }
+            std::fs::read_to_string(pkg.join("built")).unwrap()
+        };
+        assert_eq!(restore("first", "host@1"), "first");
+        assert_eq!(restore("second", "host@2"), "second");
+        assert_eq!(restore("third", "host@1"), "first");
+        assert_eq!(restore("fourth", "host@2"), "second");
+    }
+
     #[test]
     fn engineless_marker_restores_rather_than_skipping() {
         let dir = tempfile::tempdir().unwrap();
@@ -1152,7 +1165,7 @@ mod tests {
         saved.save(&pkg, false).unwrap();
         // Downgrade the marker to the engine-less form an older build wrote.
         std::fs::write(
-            side_effects_marker_path(&pkg, "p").unwrap(),
+            aube_linker::build_marker_path(&pkg, "p"),
             format!("v1\n{}\n{}\n", saved.input_hash, saved.input_hash),
         )
         .unwrap();
@@ -1184,11 +1197,11 @@ mod tests {
     fn a_failed_build_has_ended_but_vouches_for_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = package_fixture(dir.path());
-        assert!(!build_ended(&pkg, "p").unwrap());
+        assert!(!build_ended(&pkg, "p"));
 
         record(dir.path(), &pkg, None).record_failed();
 
-        assert!(build_ended(&pkg, "p").unwrap());
+        assert!(build_ended(&pkg, "p"));
         assert!(matches!(
             entry(dir.path(), &pkg, None)
                 .restore_if_available(&pkg)
@@ -1206,7 +1219,7 @@ mod tests {
             let pkg = package_fixture(dir.path());
             let root = dir.path().join("cache");
             let before = hash_dir_for_side_effects_cache(&pkg).unwrap();
-            let copying = beside_marker(&side_effects_marker_path(&pkg, "p").unwrap(), "copying");
+            let copying = beside_marker(&aube_linker::build_marker_path(&pkg, "p"), "copying");
 
             if killed_before_the_copy {
                 std::fs::create_dir(&copying).unwrap();
@@ -1217,7 +1230,6 @@ mod tests {
             std::fs::remove_file(pkg.join("package.json")).unwrap();
             assert!(
                 readable_dir(&pkg, "p")
-                    .unwrap()
                     .unwrap()
                     .join("package.json")
                     .exists()
@@ -1269,6 +1281,9 @@ mod tests {
             before.begin_build(&old).unwrap();
             std::fs::write(old.join("built"), "before").unwrap();
             before.save(&old, false).unwrap();
+            let filed_before = root.join("p@0.0.0").join(&before.record.engine);
+            let filed_before = filed_before.join(&before.input_hash);
+            std::fs::rename(before.path().unwrap(), filed_before).unwrap();
 
             let pkg = if from == "in place" {
                 old.clone()
@@ -1319,7 +1334,7 @@ mod tests {
         built.begin_build(&pkg).unwrap();
         std::fs::write(pkg.join("built"), "").unwrap();
         built.save(&pkg, false).unwrap();
-        std::fs::remove_file(side_effects_marker_path(&pkg, "p").unwrap()).unwrap();
+        std::fs::remove_file(aube_linker::build_marker_path(&pkg, "p")).unwrap();
         std::fs::remove_file(pkg.join("built")).unwrap();
         // Copied before `package.json`, and unreadable, so the copy stops there.
         let unreadable = built.path().unwrap().join("a");
@@ -1496,7 +1511,7 @@ mod tests {
         // A tarball that ships the LEGACY in-package marker name must not be
         // able to claim its own build is already applied.
         std::fs::write(
-            pkg.join(side_effects_cache_marker_prefix()),
+            pkg.join(".nub-side-effects-cache"),
             format!("v2\nany-engine\n{}\n{}\n", "a".repeat(128), "b".repeat(128)),
         )
         .unwrap();

@@ -381,11 +381,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     //     deps)` under different node / arch combos from stomping on
     //     each other; pure-JS packages with no build-allowed
     //     descendants get engine-agnostic hashes and stay shared.
-    let patch_hash_fn = |name: &str, version: &str| -> Option<String> {
-        let key = format!("{name}@{version}");
-        patch_hashes.get(&key).cloned()
-    };
-
     if linker.uses_global_virtual_store() {
         // Source-backed deps that get shared globally (git / remote
         // tarball) carry no registry integrity, so their graph-hash
@@ -456,22 +451,14 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         let graph_hashes = if let Some(arc) = cached_hashes {
             arc.as_ref().clone()
         } else {
-            let engine = aube_lockfile::graph_hash::engine_name(node_version);
-            let allow = |pkg: &aube_lockfile::LockedPackage| {
-                super::build_may_key_engine(build_policy, pkg, default_trust_enabled)
-            };
-            let sources = crate::state::no_integrity_sources(cwd, graph_for_link);
-            let content_hash_fn = |dep_path: &str| -> Option<String> {
-                let known = content_hashes.get(dep_path);
-                known.or_else(|| sources.get(dep_path)).cloned()
-            };
-            aube_lockfile::graph_hash::compute_graph_hashes_full(
-                graph_for_link,
-                &allow,
-                Some(&engine),
-                &patch_hash_fn,
-                &content_hash_fn,
-            )
+            super::GraphHashing {
+                project_dir: cwd,
+                build_policy,
+                default_trust_enabled,
+                node_version,
+                patch_hashes: &patch_hashes,
+            }
+            .hash(graph_for_link, &content_hashes)
         };
         linker = linker.with_graph_hashes(graph_hashes);
     }

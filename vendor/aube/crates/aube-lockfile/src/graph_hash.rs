@@ -219,10 +219,23 @@ pub fn compute_graph_hashes_full(
     patch_hash: PatchHashFn<'_>,
     content_hash: ContentHashFn<'_>,
 ) -> GraphHashes {
+    let all = graph.packages.keys();
+    compute_graph_hashes_below(all, graph, allow_build, engine, patch_hash, content_hash)
+}
+
+/// [`compute_graph_hashes_full`] for the packages `roots` and what they depend on alone.
+pub fn compute_graph_hashes_below<'g>(
+    roots: impl IntoIterator<Item = &'g String>,
+    graph: &'g LockfileGraph,
+    allow_build: AllowBuildFn<'_>,
+    engine: Option<&EngineName>,
+    patch_hash: PatchHashFn<'_>,
+    content_hash: ContentHashFn<'_>,
+) -> GraphHashes {
     let mut deps_hash: FxHashMap<String, String> = FxHashMap::default();
-    for cycle in dependency_cycles(graph) {
+    for cycle in dependency_cycles_below(roots, graph) {
         // Two entries of one version differ by their mark alone, so it stays where both
-        // are in the cycle (`npm::link_peers`).
+        // are in the cycle (`npm::link_by_tree`).
         let locked: BTreeSet<&str> = cycle.iter().map(|key| locked_key(key)).collect();
         let marked = locked.len() < cycle.len();
         let own: BTreeMap<&str, String> = cycle
@@ -374,10 +387,17 @@ pub fn graph_identity_hash(graph: &LockfileGraph, allow_build: AllowBuildFn<'_>)
 /// iterative because deep peer-suffix chains blew the stack on a recursive
 /// port during early aube-resolver work.
 pub fn dependency_cycles(graph: &LockfileGraph) -> Vec<Vec<String>> {
+    dependency_cycles_below(graph.packages.keys(), graph)
+}
+
+/// [`dependency_cycles`] of the packages `roots` and what they depend on alone.
+fn dependency_cycles_below<'g>(
+    roots: impl IntoIterator<Item = &'g String>,
+    graph: &'g LockfileGraph,
+) -> Vec<Vec<String>> {
     // Dense indices keep bookkeeping off BTreeMap's String keys.
     let nodes: Vec<&String> = graph.packages.keys().collect();
-    let index_of: BTreeMap<&String, usize> =
-        nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+    let index_of = |key: &String| nodes.binary_search(&key).ok();
     let n = nodes.len();
     let mut index = vec![usize::MAX; n];
     let mut lowlink = vec![0usize; n];
@@ -385,44 +405,38 @@ pub fn dependency_cycles(graph: &LockfileGraph) -> Vec<Vec<String>> {
     let mut stack: Vec<usize> = Vec::new();
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut next_index = 0usize;
-    // Per-node child iterator. Lets us resume after recursing.
-    let mut child_iters: Vec<Vec<usize>> = (0..n)
-        .map(|i| {
-            let pkg = graph.packages.get(nodes[i]).unwrap();
-            pkg.dependencies
-                .iter()
-                .filter_map(|(child_name, child_tail)| {
-                    let child_dep_path = resolve_dep_edge(child_name, child_tail, |k| {
-                        graph.packages.contains_key(k)
-                    })?;
-                    index_of.get(&child_dep_path).copied()
-                })
-                .collect()
-        })
-        .collect();
-    // Reversed once so `pop()` walks children in original order.
-    for iter in child_iters.iter_mut() {
-        iter.reverse();
-    }
-    for start in 0..n {
+    // Reversed, so `pop()` walks children in original order.
+    let children = |i: usize| -> Vec<usize> {
+        let edges = graph.packages[nodes[i]].dependencies.iter().rev();
+        edges
+            .filter_map(|(child_name, child_tail)| {
+                let child_dep_path =
+                    resolve_dep_edge(child_name, child_tail, |k| graph.packages.contains_key(k))?;
+                index_of(&child_dep_path)
+            })
+            .collect()
+    };
+    for start in roots.into_iter().filter_map(index_of) {
         if index[start] != usize::MAX {
             continue;
         }
-        let mut call_stack: Vec<usize> = vec![start];
+        // Each package with the children still to visit, to resume after recursing.
+        let mut call_stack: Vec<(usize, Vec<usize>)> = vec![(start, children(start))];
         index[start] = next_index;
         lowlink[start] = next_index;
         next_index += 1;
         stack.push(start);
         on_stack[start] = true;
-        while let Some(&v) = call_stack.last() {
-            if let Some(w) = child_iters[v].pop() {
+        while let Some((v, rest)) = call_stack.last_mut() {
+            let v = *v;
+            if let Some(w) = rest.pop() {
                 if index[w] == usize::MAX {
                     index[w] = next_index;
                     lowlink[w] = next_index;
                     next_index += 1;
                     stack.push(w);
                     on_stack[w] = true;
-                    call_stack.push(w);
+                    call_stack.push((w, children(w)));
                 } else if on_stack[w] {
                     lowlink[v] = lowlink[v].min(index[w]);
                 }
@@ -440,7 +454,7 @@ pub fn dependency_cycles(graph: &LockfileGraph) -> Vec<Vec<String>> {
                     out.push(component);
                 }
                 call_stack.pop();
-                if let Some(&parent) = call_stack.last() {
+                if let Some(&(parent, _)) = call_stack.last() {
                     lowlink[parent] = lowlink[parent].min(lowlink[v]);
                 }
             }
@@ -807,6 +821,39 @@ mod tests {
                     "{changed} patched: {member}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_graph_hashes_as_in_the_whole() {
+        let mut g = empty_graph();
+        for (name, deps) in [
+            ("a", &["b"][..]),
+            ("b", &["a", "c"]),
+            ("c", &[]),
+            ("top", &["a"]),
+        ] {
+            let mut pkg = mk_pkg(name, "1.0.0", Some("sha512-X"));
+            for dep in deps {
+                pkg.dependencies.insert(dep.to_string(), "1.0.0".into());
+            }
+            g.packages.insert(format!("{name}@1.0.0"), pkg);
+        }
+        let whole = compute_graph_hashes(&g, &|_| false, None).node_hash;
+        for (root, part) in [
+            ("b@1.0.0", &["a@1.0.0", "b@1.0.0", "c@1.0.0"][..]),
+            ("c@1.0.0", &["c@1.0.0"]),
+        ] {
+            let roots = [root.to_string()];
+            let hashes =
+                compute_graph_hashes_below(&roots, &g, &|_| false, None, &|_, _| None, &|_| None);
+            assert!(hashes.node_hash.keys().eq(part), "{root}");
+            assert!(
+                hashes
+                    .node_hash
+                    .iter()
+                    .all(|(key, hash)| whole[key] == *hash)
+            );
         }
     }
 
