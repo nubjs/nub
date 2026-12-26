@@ -13670,7 +13670,8 @@ fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
 
 /// A release moves a member into a range that had the registry's package. pnpm's and npm's
 /// lockfiles keep that one until an update. Bun's frozen install refuses it, and so does
-/// that of a project of Nub's own, where any other install links the member.
+/// that of a project of Nub's own, where any other install links the member. An installed
+/// package keeps its own in all four, and in npm and Bun a new one gets the member.
 #[test]
 fn a_release_that_fits_takes_the_place_of_a_registrys_package() {
     let release = |spec| Package {
@@ -13678,12 +13679,31 @@ fn a_release_that_fits_takes_the_place_of_a_registrys_package() {
         source: "module.exports = 'registry';",
         ..Default::default()
     };
-    let registry = Registry::start(&[release("lib@1.5.0"), release("lib@2.0.0")]);
-    for (file, manager) in FORMATS {
+    let tool = |spec| Package {
+        spec,
+        dependencies: &["lib@^2.0.0"],
+        source: "module.exports = require('lib');",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        release("lib@1.5.0"),
+        release("lib@2.0.0"),
+        tool("tool@1.0.0"),
+        tool("other@1.0.0"),
+    ]);
+    let runs = FORMATS
+        .into_iter()
+        .flat_map(|format| ["2.0.0", "2.1.0"].map(|version| (format, version, json!({}))));
+    // npm refuses an override for the name of a member.
+    let overridden = (FORMATS[3], "2.1.0", json!({ "lib": "^2.0.0" }));
+    for ((file, manager), version, overrides) in runs.chain([overridden]) {
         let app = json!({ "dependencies": { "lib": "^2.0.0" } });
         let user = json!({ "peerDependencies": { "lib": "^2.0.0" } });
         let members = [("app", app), ("lib", json!({})), ("user", user)];
-        let root = json!({ "dependencies": { "lib": "*" } });
+        let root = json!({
+            "dependencies": { "lib": "*", "tool": "1.0.0" },
+            "overrides": overrides,
+        });
         let project = registry.workspace(manager, &root, &members);
         project.nub(&["install"]);
         let locked = project.read(file);
@@ -13691,10 +13711,18 @@ fn a_release_that_fits_takes_the_place_of_a_registrys_package() {
 
         let released = project
             .read("packages/lib/package.json")
-            .replace("1.0.0", "2.1.0");
+            .replace("1.0.0", version);
         project.write("packages/lib/package.json", &released);
         project.write("packages/lib/index.js", "module.exports = 'member';");
-        let loads = if matches!(file, "bun.lock" | "nub.lock") {
+        let check = |command: &str, app: &str, tool: &str| {
+            let loads = [project.member("app").load("lib"), project.load("tool")];
+            assert_eq!(
+                loads,
+                [app, tool],
+                "{file}, {version}, {overrides}, {command}"
+            );
+        };
+        let app = if matches!(file, "bun.lock" | "nub.lock") {
             project.nub_fails(&["install", "--frozen-lockfile"]);
             project.nub_outside_ci(&["install"]);
             "member"
@@ -13703,7 +13731,29 @@ fn a_release_that_fits_takes_the_place_of_a_registrys_package() {
             assert_eq!(project.read(file), locked);
             "registry"
         };
-        assert_eq!(project.member("app").load("lib"), loads, "{file}");
+        check("install", app, "registry");
+        if !matches!(file, "bun.lock" | "package-lock.json") {
+            continue;
+        }
+        for command in [
+            &["install", "--no-frozen-lockfile"][..],
+            &["add", "-W", "other@1.0.0"],
+            &["update", "-r", "other"],
+        ] {
+            project.nub_outside_ci(command);
+            check(command[0], app, "registry");
+            project.nub(&["ci"]);
+            check("ci", app, "registry");
+        }
+        assert_eq!(
+            project.load("other"),
+            "member",
+            "{file}, {version}, {overrides}"
+        );
+        if file == "package-lock.json" {
+            project.nub(&["update", "-r"]);
+            check("update", "member", "member");
+        }
     }
 }
 

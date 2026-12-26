@@ -431,6 +431,10 @@ pub(crate) struct ResolveTask {
     /// `range` is the version that the lockfile has for this dependency of a package that
     /// stays.
     is_locked: bool,
+    /// The range that the package declares, if `range` is the version that npm's or Bun's
+    /// lockfile has. In npm, something new at the root comes before that, and it's all there
+    /// only once the project's own dependencies are resolved.
+    locked_for: Option<String>,
     /// The one of the project's `namedRegistries` that is asked, by its name in keys.
     registry: Option<Arc<NamedRegistry>>,
     /// The specifier names that registry, so no member stands in. A plain one can lead to
@@ -544,6 +548,7 @@ impl ResolveTask {
             override_decided: false,
             auto_peer: false,
             is_locked: false,
+            locked_for: None,
             registry: None,
             names_registry: false,
         }
@@ -578,6 +583,7 @@ impl ResolveTask {
             override_decided: false,
             auto_peer: false,
             is_locked: false,
+            locked_for: None,
             registry: None,
             names_registry: false,
         }
