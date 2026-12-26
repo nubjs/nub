@@ -1791,7 +1791,7 @@ async fn run_inner(
         std::collections::HashMap::new();
 
     // What the prewarm put into the store, for a check in debug builds.
-    let prewarmed_graph: Option<std::sync::Arc<aube_lockfile::LockfileGraph>>;
+    let mut prewarmed_graph: Option<std::sync::Arc<aube_lockfile::LockfileGraph>>;
     // Captures the prewarm task's `compute_graph_hashes` output so the
     // link phase can reuse it instead of recomputing the same 4-pass
     // BLAKE3 walk over `graph.packages`. Populated by the no-lockfile
@@ -3291,8 +3291,11 @@ async fn run_inner(
                 if lockfile_include_tarball_url {
                     crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
                 }
-                if write_kind.is_npm() {
-                    bundles::record_bundled_packages(&mut graph, &indices);
+                // What a tarball ships isn't linked beside its package, and what it lacks
+                // is. The prewarm didn't know that.
+                if write_kind.is_npm() && bundles::record_bundled_packages(&mut graph, &indices) {
+                    prewarmed_graph = None;
+                    prewarm_graph_hashes = None;
                 }
                 // Record/refresh the devEngines runtime pin before the
                 // graph hits disk (pnpm 10.14+ parity).

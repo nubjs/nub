@@ -3,7 +3,7 @@
 //! A phantom is a bare `import`/`require` in a package's PUBLISHED, reachable
 //! code that is not covered by any of: the package's own `dependencies` /
 //! `optionalDependencies` / `peerDependencies` (including optional peers), Node
-//! builtins, a self reference, or a bundled dep. The pipeline:
+//! builtins, a self reference, or a bundled dep that the package ships. The pipeline:
 //!
 //!   fetch tarball → walk the module graph from `exports`/`main`/`bin` → extract
 //!   import/require specifiers (oxc) → classify each against the declared surface.
@@ -89,9 +89,7 @@ impl PackageReport {
 /// Analyze an already-extracted package tree rooted at `root` (the dir holding
 /// `package.json`). Separated from `fetch` so it is testable offline.
 pub fn analyze_extracted(root: &Path, version: &str) -> Result<PackageReport, String> {
-    let raw = nub_package_json::read(root.join("package.json"))
-        .map_err(|e| format!("read package.json: {e}"))?;
-    let manifest = Manifest::parse(raw.as_bytes()).ok_or("unparseable package.json / no name")?;
+    let manifest = Manifest::of_tree(root).ok_or("no readable package.json with a name")?;
     // An `exports` map is the authoritative public surface, so a package that has
     // one is walked from it alone. Without one, Node's legacy resolution lets a
     // consumer import ANY published file by deep path — `redux-persist` ships no

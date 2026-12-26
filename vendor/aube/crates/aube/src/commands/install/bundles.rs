@@ -26,10 +26,12 @@ fn is_unread_bundler(pkg: &LockedPackage) -> bool {
 /// reused for it. The record of a bundler this run did not fetch, such as an
 /// optional dependency for another platform, is empty, as npm records nothing
 /// for a package it does not extract.
+///
+/// Returns whether one of them turns out to ship something else than the graph had.
 pub(super) fn record_bundled_packages(
     graph: &mut LockfileGraph,
     indices: &BTreeMap<String, PackageIndex>,
-) {
+) -> bool {
     let mut read: BTreeMap<(String, Option<String>), Vec<BundledPackage>> = BTreeMap::new();
     let unread = graph.packages.iter();
     for (dep_path, pkg) in unread.filter(|(_, pkg)| is_unread_bundler(pkg)) {
@@ -40,11 +42,15 @@ pub(super) fn record_bundled_packages(
             read.insert(key, bundle_in(pkg, index));
         }
     }
+    let mut is_new = false;
     let unread = graph.packages.values_mut();
     for pkg in unread.filter(|pkg| is_unread_bundler(pkg)) {
         let bundle = read.get(&(pkg.spec_key(), pkg.integrity.clone()));
+        let shipped_before = pkg.shipped().count();
         pkg.bundled_packages = Some(bundle.cloned().unwrap_or_default());
+        is_new |= bundle.is_some() && pkg.shipped().count() != shipped_before;
     }
+    is_new
 }
 
 /// `--lockfile-only` fetches nothing else, but npm's `--package-lock-only`
@@ -81,7 +87,9 @@ pub(super) async fn fetch_and_record_bundled_packages(
         Err(err) => Err(err),
     };
     match fetched {
-        Ok(indices) => record_bundled_packages(graph, &indices),
+        Ok(indices) => {
+            record_bundled_packages(graph, &indices);
+        }
         Err(err) => tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED,
             "could not fetch packages to read what they bundle, so the lockfile leaves those out: {err}"
