@@ -7,30 +7,26 @@
 //! disk: a spec it cannot judge offline (a tag, a git or tarball URL, `workspace:`, `catalog:`,
 //! an overridden name) counts as up to date.
 
-use crate::PackageExtension;
 use crate::local_source::{LocalManifest, read_local_manifest};
-use crate::package_ext::{apply_package_extensions_to_deps, package_selector_matches};
+use crate::manifest_rewrite::rewrite_dependency;
 use crate::semver_util::{is_semver_range, strip_alias_prefix, version_satisfies};
+use crate::{DependencyPolicy, Error, ReadPackageHook};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use aube_util::name_match::NamePatternSet;
 use aube_util::overrides::OverrideMap;
 use aube_util::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// The dependencies a non-registry package's manifest contributes, after the rewrites every
-/// resolve applies. The resolver enqueues these and [`local_dependency_drift`] expects them.
-pub(crate) fn apply_local_manifest_rules(
-    name: &str,
-    version: &str,
+/// Leave only the dependencies of a local package that a resolve looks for: what the package
+/// ships isn't among them, nor an optional one the project ignores. The resolver enqueues these
+/// and [`local_dependency_drift`] expects them.
+pub(crate) fn drop_unresolved(
     dependencies: &mut BTreeMap<String, String>,
     optional_dependencies: &mut BTreeMap<String, String>,
     bundled: &[String],
-    package_extensions: &[PackageExtension],
     ignored_optional: &BTreeSet<String>,
 ) {
-    apply_package_extensions_to_deps(name, version, dependencies, package_extensions);
-    aube_registry::drop_optional_overlap(dependencies, optional_dependencies);
     dependencies.retain(|dep, _| !bundled.contains(dep));
     optional_dependencies
         .retain(|dep, _| !bundled.contains(dep) && !ignored_optional.matches_name(dep));
@@ -40,19 +36,112 @@ pub(crate) fn apply_local_manifest_rules(
 pub struct LocalDependencyContext<'a> {
     /// The directory lockfile paths are relative to.
     pub project_root: &'a Path,
-    pub package_extensions: &'a [PackageExtension],
+    pub manifests: &'a LocalManifests,
     /// Override selectors in effect. A dependency one of them targets is not compared, since the
     /// lockfile records the replacement; a changed override is drift of its own.
     pub overrides: &'a OverrideMap,
     pub ignored_optional: &'a BTreeSet<String>,
-    /// The workspace's projects by the directory a copy of one is made from. A copy depends
-    /// on what the project's own `package.json` says, wherever it is published from.
-    pub projects: &'a BTreeMap<String, &'a aube_manifest::PackageJson>,
     /// Workspace member names, which a plain range may link instead of resolving.
     pub workspace_packages: &'a BTreeSet<String>,
     /// What a `--frozen-lockfile` install links, when the comparison is for one. It accepts an
-    /// optional dependency the lockfile lacks, since one that failed to resolve is never recorded.
+    /// optional dependency the lockfile lacks, since one that failed to resolve is never recorded,
+    /// and whatever a rewrite adds, since versions up to 0.11.9 left most of that out.
     pub frozen: Option<&'a LockfileGraph>,
+    /// The lockfile lists the peers that a package declares, and none that a rewrite adds: npm's.
+    pub declared_peers_only: bool,
+}
+
+/// The manifest of each local package a lockfile holds, as a resolve rewrites it. The
+/// `readPackage` hook runs in a process of its own, so every verdict an install draws about the
+/// manifests reads this one value.
+#[derive(Default)]
+pub struct LocalManifests(BTreeMap<PathBuf, ReadManifest>);
+
+struct ReadManifest {
+    manifest: LocalManifest,
+    /// The names that a rewrite added to one of the dependency maps.
+    added: BTreeSet<String>,
+}
+
+impl LocalManifests {
+    /// `projects` has the importer path of each workspace project by the directory a copy of
+    /// it is made from. A copy depends on what the project's own `package.json` says, wherever
+    /// it is published from.
+    pub async fn read(
+        graph: &LockfileGraph,
+        project_root: &Path,
+        projects: &BTreeMap<String, &str>,
+        policy: &DependencyPolicy,
+        mut hook: Option<&mut Box<dyn ReadPackageHook>>,
+    ) -> Result<Self, Error> {
+        let mut manifests = BTreeMap::new();
+        for pkg in graph.packages.values() {
+            let Some((local, path)) = compared_source(pkg) else {
+                continue;
+            };
+            // Peer-context copies of one package share its manifest.
+            if manifests.contains_key(path) {
+                continue;
+            }
+            let project = match local {
+                LocalSource::Directory(_) => projects.get(&local.path_posix()),
+                _ => None,
+            };
+            let project = project.map(|importer| LocalSource::Directory(importer.into()));
+            // A missing or unreadable target fails the fetch with its own error.
+            let Ok(declared) = read_local_manifest(project.as_ref().unwrap_or(local), project_root)
+            else {
+                continue;
+            };
+            let mut extended = declared.clone();
+            if let Some(rules) = &policy.recorded_extensions {
+                rules.extend(&mut extended, Some(local))?;
+            }
+            if declared.name.is_empty() {
+                extended.name = pkg.registry_name().to_string();
+            }
+            let hook = hook.as_deref_mut();
+            let manifest = rewrite_dependency(extended, policy, hook).await?;
+            let added = added_names(&declared, &manifest);
+            manifests.insert(path.to_path_buf(), ReadManifest { manifest, added });
+        }
+        Ok(Self(manifests))
+    }
+}
+
+/// Where a package is whose locked dependencies follow from a manifest on disk. Those of a
+/// `link:` package are not recorded, so there is nothing to compare.
+fn compared_source(pkg: &LockedPackage) -> Option<(&LocalSource, &Path)> {
+    match pkg.local_source.as_ref()? {
+        local @ (LocalSource::Directory(path)
+        | LocalSource::Tarball(path)
+        | LocalSource::Portal(path)) => Some((local, path)),
+        _ => None,
+    }
+}
+
+fn added_names(declared: &LocalManifest, rewritten: &LocalManifest) -> BTreeSet<String> {
+    fn missing<'a, V>(
+        from: &'a BTreeMap<String, V>,
+        among: &'a BTreeMap<String, V>,
+    ) -> impl Iterator<Item = &'a String> {
+        among.keys().filter(|name| !from.contains_key(*name))
+    }
+    missing(&declared.dependencies, &rewritten.dependencies)
+        .chain(missing(
+            &declared.optional_dependencies,
+            &rewritten.optional_dependencies,
+        ))
+        .chain(missing(
+            &declared.peer_dependencies,
+            &rewritten.peer_dependencies,
+        ))
+        .chain(missing(
+            &declared.peer_dependencies_meta,
+            &rewritten.peer_dependencies_meta,
+        ))
+        .cloned()
+        .collect()
 }
 
 /// Each `file:` tarball a lockfile holds, hashed once and compared with the
@@ -146,14 +235,8 @@ pub fn local_dependency_drift(
         .map(|rule| rule.target.name)
         .collect();
     graph.packages.iter().find_map(|(dep_path, pkg)| {
-        let local = pkg.local_source.as_ref()?;
-        // A `link:` package's dependencies are not recorded, so there is nothing to compare.
-        if !matches!(
-            local,
-            LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
-        ) {
-            return None;
-        }
+        let (local, path) = compared_source(pkg)?;
+        let read = context.manifests.0.get(path)?;
         // A frozen install refuses an archive that differs from its recorded checksum
         // ([`LocalArchives::drift`]), and one that matches can only declare what was locked. One
         // with no checksum is compared where the install links it.
@@ -163,16 +246,7 @@ pub fn local_dependency_drift(
         {
             return None;
         }
-        let project = match local {
-            LocalSource::Directory(_) => context.projects.get(&local.path_posix()),
-            _ => None,
-        };
-        let manifest = match project {
-            Some(project) => LocalManifest::from_package_json((*project).clone()),
-            // A missing or unreadable target fails the fetch with its own error.
-            None => read_local_manifest(local, context.project_root).ok()?,
-        };
-        package_drift(graph, pkg, manifest, &overridden, context)
+        package_drift(graph, pkg, read, &overridden, context)
             .map(|reason| format!("{} ({}): {reason}", pkg.name, local.specifier()))
     })
 }
@@ -180,53 +254,38 @@ pub fn local_dependency_drift(
 fn package_drift(
     graph: &LockfileGraph,
     pkg: &LockedPackage,
-    manifest: LocalManifest,
+    read: &ReadManifest,
     overridden: &BTreeSet<String>,
     context: &LocalDependencyContext<'_>,
 ) -> Option<String> {
+    let ReadManifest { manifest, added } = read;
     let bundled_dependencies = manifest.bundled_names();
     let LocalManifest {
-        version,
-        mut dependencies,
-        mut optional_dependencies,
         peer_dependencies,
         peer_dependencies_meta,
         ..
     } = manifest;
-    apply_local_manifest_rules(
-        pkg.registry_name(),
-        &version,
+    let mut dependencies = manifest.dependencies.clone();
+    let mut optional_dependencies = manifest.optional_dependencies.clone();
+    drop_unresolved(
         &mut dependencies,
         &mut optional_dependencies,
         &bundled_dependencies,
-        context.package_extensions,
         context.ignored_optional,
     );
     let peers: BTreeSet<&String> = peer_dependencies
         .keys()
         .chain(peer_dependencies_meta.keys())
         .collect();
-    // pnpm gives a local package an extension's peers and optional dependencies as well, and
-    // records them. A resolve here gives them to registry packages only, so they may be missing.
-    let extensions: Vec<&PackageExtension> = context
-        .package_extensions
-        .iter()
-        .filter(|extension| {
-            package_selector_matches(&extension.selector, pkg.registry_name(), &version)
-        })
-        .collect();
-    let added_peer = |name: &str| {
-        extensions.iter().any(|extension| {
-            extension.peer_dependencies.contains_key(name)
-                || extension.peer_dependencies_meta.contains_key(name)
-        }) || is_peer_types(name, &peer_dependencies)
+    let peer_may_differ = |name: &str| {
+        added.contains(name) && (context.frozen.is_some() || context.declared_peers_only)
     };
     if let Some(reason) = peer_drift(
         pkg,
-        &peer_dependencies,
-        &peer_dependencies_meta,
+        peer_dependencies,
+        peer_dependencies_meta,
         overridden,
-        added_peer,
+        peer_may_differ,
     ) {
         return Some(reason);
     }
@@ -274,7 +333,7 @@ fn package_drift(
             None if spec.starts_with("workspace:")
                 || may_be_member
                 || *name == pkg.name
-                || (context.frozen.is_some() && optional) => {}
+                || (context.frozen.is_some() && (optional || added.contains(name))) => {}
             None => return Some(format!("manifest adds {name}@{spec}")),
         }
     }
@@ -291,35 +350,20 @@ fn package_drift(
                 && !context.ignored_optional.matches_name(name)
                 && !pkg.peer_dependencies.contains_key(*name)
                 && !pkg.peer_dependencies_meta.contains_key(*name)
-                && !extensions
-                    .iter()
-                    .any(|extension| extension.optional_dependencies.contains_key(*name))
                 && !bundled_dependencies.contains(*name)
         })
         .map(|name| format!("manifest removes {name}"))
 }
 
-/// Whether `name` is the types package of one of `peers`: `@types/react` of `react`,
-/// `@types/babel__core` of `@babel/core`. pnpm 12's `addMissingPeerTypes` records it as an
-/// optional peer of every package that doesn't declare it.
-fn is_peer_types(name: &str, peers: &BTreeMap<String, String>) -> bool {
-    name.strip_prefix("@types/").is_some_and(|types| {
-        peers.keys().any(|peer| match peer.strip_prefix('@') {
-            Some(scoped) => scoped.replacen('/', "__", 1) == types,
-            None => peer == types,
-        })
-    })
-}
-
 /// Peers resolve against the dependent, so only their declarations are compared: the range
-/// (`*` for a peer named in the metadata alone) and whether it is optional. The lockfile may hold
-/// an `added` one that the manifest doesn't declare.
+/// (`*` for a peer named in the metadata alone) and whether it is optional. For a peer that
+/// `may_differ`, only a range the lockfile does record counts.
 fn peer_drift(
     pkg: &LockedPackage,
     declared: &BTreeMap<String, String>,
     meta: &BTreeMap<String, aube_registry::PeerDepMeta>,
     overridden: &BTreeSet<String>,
-    added: impl Fn(&str) -> bool,
+    may_differ: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let names: BTreeSet<&String> = declared
         .keys()
@@ -341,8 +385,8 @@ fn peer_drift(
             .map(String::as_str)
             .or_else(|| pkg.peer_dependencies_meta.contains_key(name).then_some("*"));
         match (range, locked) {
+            (Some(_), None) if may_differ(name) => None,
             (Some(_), None) => Some(format!("peer dependency {name} was added")),
-            (None, _) if added(name) => None,
             (None, _) => Some(format!("peer dependency {name} was removed")),
             (Some(range), Some(locked))
                 if range != locked
@@ -351,11 +395,12 @@ fn peer_drift(
             {
                 Some(format!("peer dependency {name} changed to {range}"))
             }
-            _ if meta.get(name).is_some_and(|meta| meta.optional)
-                != pkg
-                    .peer_dependencies_meta
-                    .get(name)
-                    .is_some_and(|meta| meta.optional) =>
+            _ if !may_differ(name)
+                && meta.get(name).is_some_and(|meta| meta.optional)
+                    != pkg
+                        .peer_dependencies_meta
+                        .get(name)
+                        .is_some_and(|meta| meta.optional) =>
             {
                 Some(format!("peer dependency {name} changed optionality"))
             }
@@ -445,16 +490,31 @@ mod tests {
         workspace: &[&str],
         edit: impl FnOnce(&mut LockfileGraph),
     ) -> Option<String> {
-        drift_with(&[], manifest, locked, overrides, workspace, edit)
+        let policy = DependencyPolicy::default();
+        drift_under(&policy, manifest, locked, |graph, context| {
+            edit(graph);
+            for (name, value) in overrides {
+                context
+                    .overrides
+                    .insert(name.to_string(), value.to_string());
+            }
+            context.workspace = workspace.iter().map(ToString::to_string).collect();
+        })
     }
 
-    fn drift_with(
-        package_extensions: &[PackageExtension],
+    #[derive(Default)]
+    struct Surroundings {
+        overrides: OverrideMap,
+        workspace: BTreeSet<String>,
+        frozen: bool,
+        declared_peers_only: bool,
+    }
+
+    fn drift_under(
+        policy: &DependencyPolicy,
         manifest: &str,
         locked: &[(&str, &str)],
-        overrides: &[(&str, &str)],
-        workspace: &[&str],
-        edit: impl FnOnce(&mut LockfileGraph),
+        edit: impl FnOnce(&mut LockfileGraph, &mut Surroundings),
     ) -> Option<String> {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -478,19 +538,27 @@ mod tests {
                 ..Default::default()
             },
         );
-        edit(&mut graph);
-        let overrides = overrides
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect();
+        let mut around = Surroundings::default();
+        edit(&mut graph, &mut around);
+        let manifests = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(LocalManifests::read(
+                &graph,
+                &root,
+                &BTreeMap::new(),
+                policy,
+                None,
+            ))
+            .unwrap();
         let context = LocalDependencyContext {
             project_root: &root,
-            package_extensions,
-            overrides: &overrides,
+            manifests: &manifests,
+            overrides: &around.overrides,
             ignored_optional: &BTreeSet::new(),
-            projects: &BTreeMap::new(),
-            workspace_packages: &workspace.iter().map(ToString::to_string).collect(),
-            frozen: None,
+            workspace_packages: &around.workspace,
+            frozen: around.frozen.then_some(&graph),
+            declared_peers_only: around.declared_peers_only,
         };
         let result = local_dependency_drift(&graph, &context);
         std::fs::remove_dir_all(&root).unwrap();
@@ -575,42 +643,64 @@ mod tests {
         assert!(moved.unwrap().contains("a: manifest says file:../other"));
     }
 
+    /// The lockfile records a local package as the project's extensions rewrite it. An install
+    /// that may write the lockfile adds what an earlier version left out.
     #[test]
-    fn what_pnpm_adds_to_a_local_package_is_not_drift() {
-        let extension = PackageExtension {
+    fn a_rewrite_of_a_local_package_is_compared() {
+        let range = || "^1.0.0".to_string();
+        let extension = crate::PackageExtension {
             selector: "dep".into(),
-            peer_dependencies: [("host".to_string(), "^1.0.0".to_string())].into(),
-            optional_dependencies: [("extra".to_string(), "^1.0.0".to_string())].into(),
+            peer_dependencies: [("host".to_string(), range())].into(),
+            optional_dependencies: [("extra".to_string(), range())].into(),
             ..Default::default()
         };
-        let against = |extensions: &[PackageExtension], types: &str| {
-            drift_with(
-                extensions,
-                r#"{"peerDependencies":{"@acme/p":"*"}}"#,
-                &[("host", "1.2.0")],
-                &[],
-                &[],
-                |graph| {
-                    let dep = graph.packages.get_mut("dep@file+x").unwrap();
-                    dep.optional_dependencies
-                        .insert("extra".into(), "1.0.0".into());
-                    for (name, range) in [("@acme/p", "*"), (types, "*"), ("host", "^1.0.0")] {
-                        dep.peer_dependencies.insert(name.into(), range.into());
-                    }
-                    let optional = aube_lockfile::PeerDepMeta { optional: true };
-                    dep.peer_dependencies_meta.insert(types.into(), optional);
-                },
-            )
+        let extended = DependencyPolicy {
+            package_extensions: vec![extension],
+            add_missing_peer_types: true,
+            ..Default::default()
         };
-        let extended = std::slice::from_ref(&extension);
-        assert_eq!(against(extended, "@types/acme__p"), None);
-        let undeclared = against(extended, "@types/acme__q").unwrap();
-        assert!(
-            undeclared.contains("@types/acme__q was removed"),
-            "{undeclared}"
-        );
-        let unextended = against(&[], "@types/acme__p").unwrap();
-        assert!(unextended.contains("host was removed"), "{unextended}");
+        let plain = DependencyPolicy::default();
+        let manifest = r#"{"name":"dep","peerDependencies":{"@acme/p":"*"}}"#;
+        let record = |dep: &mut LockedPackage| {
+            dep.optional_dependencies
+                .insert("extra".into(), "1.0.0".into());
+            let types = ["@types/acme__p", "@types/host"];
+            for (name, range) in [("host", "^1.0.0"), (types[0], "*"), (types[1], "*")] {
+                dep.peer_dependencies.insert(name.into(), range.into());
+            }
+            for name in types {
+                let optional = aube_lockfile::PeerDepMeta { optional: true };
+                dep.peer_dependencies_meta.insert(name.into(), optional);
+            }
+        };
+        let against = |policy: &DependencyPolicy, recorded: bool, frozen: bool, npm: bool| {
+            drift_under(policy, manifest, &[], |graph, around| {
+                let dep = graph.packages.get_mut("dep@file+x").unwrap();
+                dep.peer_dependencies.insert("@acme/p".into(), "*".into());
+                if recorded {
+                    record(dep);
+                }
+                around.frozen = frozen;
+                around.declared_peers_only = npm;
+            })
+        };
+        assert_eq!(against(&extended, true, false, false), None);
+        assert_eq!(against(&extended, true, true, false), None);
+        let missing = against(&extended, false, false, false).unwrap();
+        assert!(missing.contains("was added"), "{missing}");
+        assert_eq!(against(&extended, false, true, false), None);
+        // npm's lockfile has no place for an added peer, only for a dependency.
+        let npm = against(&extended, false, false, true).unwrap();
+        assert!(npm.contains("adds extra"), "{npm}");
+        for frozen in [false, true] {
+            let left_over = against(&plain, true, frozen, false).unwrap();
+            assert!(left_over.contains("was removed"), "{left_over}");
+        }
+        // `dep` has no version, so a selector with a range passes it by.
+        let mut ranged = extended;
+        ranged.package_extensions[0].selector = "dep@*".into();
+        let not_selected = against(&ranged, true, false, false).unwrap();
+        assert!(not_selected.contains("was removed"), "{not_selected}");
     }
 
     /// A false positive re-resolves on every install and fails every frozen one, so each

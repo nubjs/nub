@@ -1,5 +1,6 @@
 use super::version_from_dep_path;
 use aube_lockfile::LockfileKind;
+use aube_resolver::ExtensionReach;
 use aube_util::overrides::OverrideMap;
 use miette::miette;
 use std::collections::{BTreeMap, BTreeSet};
@@ -507,6 +508,12 @@ pub(super) fn resolve_dedupe_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool 
     aube_settings::resolved::dedupe_peers(ctx)
 }
 
+/// Resolve pnpm 12's `addMissingPeerTypes`, which other projects don't have.
+fn resolve_add_missing_peer_types(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    aube_util::engine_context().adds_missing_peer_types()
+        && aube_settings::resolved::add_missing_peer_types(ctx)
+}
+
 /// The settings a pnpm-format lockfile records, as the project gives them now.
 pub(crate) fn recorded_settings(
     ctx: &aube_settings::ResolveCtx<'_>,
@@ -515,6 +522,7 @@ pub(crate) fn recorded_settings(
         auto_install_peers: resolve_auto_install_peers(ctx),
         exclude_links_from_lockfile: resolve_exclude_links_from_lockfile(ctx),
         dedupe_peers: resolve_dedupe_peers(ctx),
+        add_missing_peer_types: resolve_add_missing_peer_types(ctx),
         peers_suffix_max_length: aube_settings::resolved::peers_suffix_max_length(ctx),
         inject_workspace_packages: aube_settings::resolved::inject_workspace_packages(ctx),
         resolution: recorded_resolution(ctx),
@@ -577,47 +585,54 @@ pub(crate) fn resolve_force_metadata_primer(ctx: &aube_settings::ResolveCtx<'_>)
 }
 
 /// The `packageExtensions` an install applies, in precedence order: the
-/// project's, then the compatibility databases unless `ignoreCompatibilityDb`.
+/// project's and the compatibility databases, unless `ignoreCompatibilityDb`.
 pub(crate) fn resolve_package_extensions(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<Vec<aube_resolver::PackageExtension>> {
     validate_package_extension_containers(manifest, ctx)?;
     let package_extensions = effective_package_extensions(manifest, ctx);
-    // User/project extensions first, then standalone and embedder-supplied
-    // bundled ecosystem defaults appended LAST. `apply_package_extensions`
-    // iterates this Vec in order and `extend_missing` is first-write-wins per
-    // dependency key, so user extensions take precedence over bundled ones.
+    // `apply_package_extensions` iterates this Vec in order and `extend_missing`
+    // is first-write-wins per dependency key, so the order is the precedence.
+    // pnpm and Yarn put their database before the project's own extensions
+    // (`EngineContext::database_extends_first`); elsewhere those come first.
+    // Embedder-supplied defaults, which neither tool has, are always LAST.
     // Bundled data is NEVER routed through `effective_package_extensions`,
     // which feeds the lockfile
     // `packageExtensionsChecksum`: routing bundled defaults through the
     // checksum would drift every existing lockfile on each bundled-list bump
     // and abort `--frozen-lockfile` under `enforce_package_extensions_checksum`.
-    let mut extensions = parse_package_extensions(package_extensions)?;
-    if !aube_settings::resolved::ignore_compatibility_db(ctx) {
-        // The vendored ecosystem catalogs apply to EVERY embedder, not only
-        // standalone aube. They are pnpm's own bundled data — Yarn's
-        // `packageExtensions` database plus pnpm's three additions — and pnpm
-        // merges it into every install unless `ignoreCompatibilityDb` is set. An
-        // embedder that skipped it resolves a strictly smaller dependency graph
-        // than the tool it mirrors, which is a compatibility difference users
-        // hit as a missing module rather than as a warning: `reactcss@1.2.3`
-        // requires `react` and declares it nowhere, so it installs and runs
-        // under pnpm (the catalog adds the peer, and `auto-install-peers`
-        // supplies it) and fails with `Cannot find module 'react'` without the
-        // catalog.
-        //
-        // Catalog order is significant when semver selectors overlap: the first
-        // matching extension wins per dependency key.
-        extensions.extend(vendored_compat_extensions());
-        if let Some(bundled) = aube_util::engine_context().bundled_package_extensions {
-            // Bundled extensions are embedder-supplied data, not user config.
-            // A malformed entry should warn and be skipped, not abort the install
-            // with an error naming a selector the user never wrote.
-            extensions.extend(parse_bundled_package_extensions(
-                (bundled.entries)().clone(),
-            ));
-        }
+    let own = parse_package_extensions(package_extensions)?;
+    if aube_settings::resolved::ignore_compatibility_db(ctx) {
+        return Ok(own);
+    }
+    // The vendored ecosystem catalogs apply to EVERY embedder, not only
+    // standalone aube. They are pnpm's own bundled data — Yarn's
+    // `packageExtensions` database plus pnpm's three additions — and pnpm
+    // merges it into every install unless `ignoreCompatibilityDb` is set. An
+    // embedder that skipped it resolves a strictly smaller dependency graph
+    // than the tool it mirrors, which is a compatibility difference users
+    // hit as a missing module rather than as a warning: `reactcss@1.2.3`
+    // requires `react` and declares it nowhere, so it installs and runs
+    // under pnpm (the catalog adds the peer, and `auto-install-peers`
+    // supplies it) and fails with `Cannot find module 'react'` without the
+    // catalog.
+    //
+    // Catalog order is significant when semver selectors overlap: the first
+    // matching extension wins per dependency key.
+    let catalogs = vendored_compat_extensions();
+    let engine = aube_util::engine_context();
+    let mut extensions = match engine.database_extends_first {
+        true => [catalogs, own].concat(),
+        false => [own, catalogs].concat(),
+    };
+    if let Some(bundled) = engine.bundled_package_extensions {
+        // Bundled extensions are embedder-supplied data, not user config.
+        // A malformed entry should warn and be skipped, not abort the install
+        // with an error naming a selector the user never wrote.
+        extensions.extend(parse_bundled_package_extensions(
+            (bundled.entries)().clone(),
+        ));
     }
     Ok(extensions)
 }
@@ -626,8 +641,15 @@ pub(crate) fn resolve_dependency_policy(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<aube_resolver::DependencyPolicy> {
+    let recorded_extensions = aube_util::engine_context()
+        .manifest_extensions
+        .as_ref()
+        .map(aube_resolver::RecordedExtensions::parse)
+        .transpose()?;
     let mut policy = aube_resolver::DependencyPolicy {
         package_extensions: resolve_package_extensions(manifest, ctx)?,
+        recorded_extensions,
+        add_missing_peer_types: resolve_add_missing_peer_types(ctx),
         ..Default::default()
     };
 
@@ -773,7 +795,7 @@ pub(crate) fn resolve_trust_check(
 pub(crate) fn effective_package_extensions(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> BTreeMap<String, serde_json::Value> {
+) -> serde_json::Map<String, serde_json::Value> {
     let mut package_extensions = manifest.package_extensions();
     merge_json_object_setting(ctx, "packageExtensions", &mut package_extensions);
     package_extensions
@@ -977,7 +999,7 @@ pub(crate) async fn finalize_lockfile_graph(
 fn merge_json_object_setting(
     ctx: &aube_settings::ResolveCtx<'_>,
     setting: &str,
-    out: &mut BTreeMap<String, serde_json::Value>,
+    out: &mut impl Extend<(String, serde_json::Value)>,
 ) {
     // Walk file sources in low-to-high precedence order so later
     // `.extend` calls overwrite earlier ones for shared keys.
@@ -1182,7 +1204,12 @@ fn parse_package_extensions(
     raw: impl IntoIterator<Item = (String, serde_json::Value)>,
 ) -> miette::Result<Vec<aube_resolver::PackageExtension>> {
     raw.into_iter()
-        .map(|(selector, value)| parse_package_extension(selector, value))
+        .map(|(selector, value)| {
+            Ok(aube_resolver::PackageExtension {
+                reach: ExtensionReach::Projects,
+                ..parse_package_extension(selector, value)?
+            })
+        })
         .collect()
 }
 
@@ -1237,7 +1264,7 @@ fn vendored_compat_extensions() -> Vec<aube_resolver::PackageExtension> {
             optional_dependencies: bundled_string_map(extension.optional_dependencies),
             peer_dependencies: bundled_string_map(extension.peer_dependencies),
             peer_dependencies_meta: bundled_peer_meta(extension.peer_dependencies_meta),
-            database_peers: BTreeMap::new(),
+            ..Default::default()
         })
         .collect()
 }
@@ -1297,7 +1324,7 @@ fn parse_package_extension(
             obj.get("peerDependenciesMeta"),
             &peer_dependencies_meta_path,
         )?,
-        database_peers: BTreeMap::new(),
+        ..Default::default()
     })
 }
 

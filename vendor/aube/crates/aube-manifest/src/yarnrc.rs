@@ -1,8 +1,12 @@
 //! The `packageExtensions` in a Yarn project's `.yarnrc.yml`, which its lockfile is
 //! read with.
 
+use indexmap::IndexMap;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// The `packageExtensions` by selector, as written: the first to name a dependency wins.
+pub type YarnPackageExtensions = IndexMap<String, YarnPackageExtension>;
 
 /// What a `packageExtensions` entry adds to the packages its `name@range` selects.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
@@ -27,13 +31,13 @@ pub fn yarnrc_paths(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// The `packageExtensions` in effect at `dir`, by selector. The files are merged, and
+/// The `packageExtensions` in effect at `dir`. The files are merged, and
 /// the entry nearest to the project wins.
-pub fn yarn_package_extensions(dir: &Path) -> BTreeMap<String, YarnPackageExtension> {
+pub fn yarn_package_extensions(dir: &Path) -> YarnPackageExtensions {
     #[derive(Default, serde::Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     struct Extensions {
-        package_extensions: BTreeMap<String, YarnPackageExtension>,
+        package_extensions: YarnPackageExtensions,
     }
     let read = |path: PathBuf| -> Option<Extensions> {
         crate::parse_yaml(&path, std::fs::read_to_string(&path).ok()?).ok()

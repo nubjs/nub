@@ -3,6 +3,7 @@ mod declared;
 pub mod dep_path_filename;
 mod detect;
 mod drift;
+mod extensions;
 pub mod graph_hash;
 mod io;
 pub mod merge;
@@ -23,6 +24,7 @@ pub use detect::{
     resolve_project_lockfile_kind,
 };
 pub use drift::{DriftStatus, effective_overrides, may_admit};
+pub use extensions::{AppliedExtension, npm_package_extensions_hash};
 pub use io::{
     Error, LockfileKind, ParseOptions, RequiredElsewhere, aube_lock_filename, build_canonical_map,
     detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
@@ -169,6 +171,9 @@ pub struct LockfileGraph {
     /// for it. Round-tripped through the lockfile so drift detection
     /// can fire when a catalog spec changes without re-resolving.
     pub catalogs: BTreeMap<String, BTreeMap<String, CatalogEntry>>,
+    /// The header of the `package-lock.json` or `npm-shrinkwrap.json` this was read
+    /// from, or is to be written with.
+    pub npm_header: NpmHeader,
     /// bun's top-level `configVersion` — a second format counter bun
     /// added alongside `lockfileVersion` to track its own config-
     /// schema changes. Only the bun parser/writer ever touches this;
@@ -240,6 +245,21 @@ pub struct LockfileGraph {
     /// their ranges. Bun installs them in production too, whichever section gives them
     /// a version.
     pub required_peers: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// What an npm lockfile says of itself, beside its entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NpmHeader {
+    /// npm keeps the version of the file it finds. From 12 on it raises that to 4 for a
+    /// project with `packageExtensions`.
+    pub lockfile_version: Option<u32>,
+    /// The `name` and `version` above the entries. At version 4 npm leaves them as they
+    /// are, and out of a file it begins.
+    pub name: Option<String>,
+    pub version: Option<String>,
+    /// [`npm_package_extensions_hash`] of the rules the packages were resolved with.
+    /// Without them `None`, like every resolve for another package manager.
+    pub package_extensions_hash: Option<String>,
 }
 
 /// A workspace member with an entry in an npm lockfile, or a place in an installed
@@ -350,6 +370,9 @@ pub struct LockfileSettings {
     /// pnpm's `dedupePeers`: peer suffixes name each peer without its own peers.
     /// pnpm refuses a frozen install when the lockfile and the project disagree.
     pub dedupe_peers: bool,
+    /// pnpm 12's `addMissingPeerTypes`: each package has an optional peer on the types of
+    /// its peers. Compared as `dedupe_peers` is.
+    pub add_missing_peer_types: bool,
     /// pnpm's `peersSuffixMaxLength`: a longer peer suffix is written as a hash.
     /// Compared as `dedupe_peers` is.
     pub peers_suffix_max_length: u64,
@@ -377,6 +400,7 @@ impl Default for LockfileSettings {
             auto_install_peers: true,
             exclude_links_from_lockfile: false,
             dedupe_peers: false,
+            add_missing_peer_types: false,
             peers_suffix_max_length: 1000,
             inject_workspace_packages: false,
             resolution: None,
@@ -1084,6 +1108,9 @@ pub struct LockedPackage {
     /// message, copied onto the lock so a later install can warn
     /// offline. Verbatim round-trip; `None` elsewhere.
     pub deprecated: Option<String>,
+    /// What the `packageExtensions` of an npm or Bun project added to the package. It is in
+    /// [`Self::declared_dependencies`] and the peers like the rest, as in those lockfiles.
+    pub applied_extension: Option<Box<AppliedExtension>>,
 }
 
 /// A package shipped inside another package's tarball, as npm's lockfile
@@ -1517,6 +1544,7 @@ mod locked_package_tests {
             in_bundle: false,
             bundled_packages: None,
             deprecated: None,
+            applied_extension: None,
         }
     }
 
@@ -2560,6 +2588,7 @@ impl LockfileGraph {
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
             recorded_projects: self.recorded_projects.clone(),
             npm_tree: self.npm_tree.clone(),
+            npm_header: self.npm_header.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             bun_lockfile_version: self.bun_lockfile_version,
@@ -2662,6 +2691,7 @@ impl LockfileGraph {
             // The deployed project is linked on its own, so the workspace's
             // tree does not describe it.
             npm_tree: BTreeMap::new(),
+            npm_header: self.npm_header.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             bun_lockfile_version: self.bun_lockfile_version,
@@ -2927,6 +2957,17 @@ impl LockfileGraph {
                 }
             }
         }
+        let NpmHeader {
+            lockfile_version,
+            name,
+            version,
+            // Goes with the packages, which are `self`'s.
+            package_extensions_hash: _,
+        } = &prior.npm_header;
+        let header = &mut self.npm_header;
+        header.lockfile_version = header.lockfile_version.or(*lockfile_version);
+        header.name = header.name.take().or_else(|| name.clone());
+        header.version = header.version.take().or_else(|| version.clone());
         self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
         self.bun_lockfile_version = self.bun_lockfile_version.or(prior.bun_lockfile_version);
         self.registries_in_keys |= prior.registries_in_keys;

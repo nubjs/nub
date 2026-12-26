@@ -81,7 +81,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
     (
         "no such feature",
         &[
-            "addMissingPeerTypes",
             "autoInstallPeersFromHighestMatch",
             "bootConfig",
             "cargo",

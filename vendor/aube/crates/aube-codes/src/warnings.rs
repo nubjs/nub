@@ -43,6 +43,7 @@ pub const WARN_AUBE_INVALID_CONCURRENCY: &str = "WARN_AUBE_INVALID_CONCURRENCY";
 pub const WARN_AUBE_INVALID_TRUST_POLICY: &str = "WARN_AUBE_INVALID_TRUST_POLICY";
 pub const WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION: &str =
     "WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION";
+pub const WARN_AUBE_IGNORED_PACKAGE_EXTENSION: &str = "WARN_AUBE_IGNORED_PACKAGE_EXTENSION";
 pub const WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE: &str =
     "WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE";
 pub const WARN_AUBE_RELEASE_AGE_MISSING_TIME: &str = "WARN_AUBE_RELEASE_AGE_MISSING_TIME";
@@ -370,6 +371,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION,
         category: category::SETTINGS_CONFIG,
         description: "A bundled package-extension entry was malformed and skipped.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_IGNORED_PACKAGE_EXTENSION,
+        category: category::SETTINGS_CONFIG,
+        description: "A `packageExtensions` entry of a Bun project was malformed and skipped, as Bun does.",
         exit_code: None,
     },
     CodeMeta {

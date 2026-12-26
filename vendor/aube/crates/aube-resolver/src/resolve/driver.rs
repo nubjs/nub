@@ -23,7 +23,7 @@ use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::allowed_sources::SourceNotAllowedDetails;
 use crate::asked::can_stand_for;
 use crate::git_workspace::GitWorkspaceDetails;
-use crate::local_drift::apply_local_manifest_rules;
+use crate::local_drift::drop_unresolved;
 use crate::local_source::{
     LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source, git_source,
     is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest,
@@ -35,8 +35,8 @@ use crate::locked_commits::{
 };
 use crate::locked_index::LockedIndex;
 use crate::locked_versions::warn_undated;
+use crate::manifest_rewrite::rewrite_dependency;
 use crate::named_registry::{abandoned_packages, is_from, misplaced_packages};
-use crate::package_ext::apply_package_extensions;
 use crate::peer_context::ProjectCopies;
 use crate::peer_context::peers_in_scope;
 use crate::semver_util::{
@@ -2038,12 +2038,6 @@ impl<'a> ResolveDriver<'a> {
             && times.verdict(&picked_ref.version, self.age_gate_cutoff.as_deref())
                 == AgeVerdict::TooNew
             && !is_age_exempt(&picked_ref.version, None);
-        // The peers as published, before the repairs and the hook below.
-        let manifest_peers = aube_lockfile::ManifestPeers {
-            peer_dependencies: picked_ref.peer_dependencies.clone(),
-            peer_dependencies_meta: lockfile_peer_meta(&picked_ref.peer_dependencies_meta),
-        };
-
         // A tag the gate steered to an older version (#681, see
         // `aube_util::TagStandIn`). Surface it: `dlx` deletes its scratch
         // project, so this is the only trace that the tool which ran is not
@@ -2094,22 +2088,22 @@ impl<'a> ResolveDriver<'a> {
         } else {
             self.published_links(&picked_owned)
         };
+        let applied_extension = match &self.resolver.dependency_policy.recorded_extensions {
+            Some(rules) if !already_visited => rules.extend(&mut picked_owned, None)?,
+            _ => None,
+        };
+        // The peers as the package declares them, before the repairs and the hook below.
+        let manifest_peers = aube_lockfile::ManifestPeers {
+            peer_dependencies: picked_owned.peer_dependencies.clone(),
+            peer_dependencies_meta: lockfile_peer_meta(&picked_owned.peer_dependencies_meta),
+        };
         if !already_visited {
-            apply_package_extensions(
-                &mut picked_owned,
-                &self.resolver.dependency_policy.package_extensions,
-            );
-        }
-
-        // readPackage hook. Runs once per visit of a version-picked
-        // package, before transitive enqueue.
-        if !already_visited {
-            picked_owned =
-                read_package(self.resolver.read_package_hook.as_mut(), picked_owned).await?;
-            aube_registry::drop_optional_overlap(
-                &mut picked_owned.dependencies,
-                &picked_owned.optional_dependencies,
-            );
+            picked_owned = rewrite_dependency(
+                picked_owned,
+                &self.resolver.dependency_policy,
+                self.resolver.read_package_hook.as_mut(),
+            )
+            .await?;
         }
         let version_meta = &picked_owned;
 
@@ -2380,6 +2374,7 @@ impl<'a> ResolveDriver<'a> {
                 },
                 declared_dependencies_known: true,
                 declared_optional: version_meta.optional_dependencies.keys().cloned().collect(),
+                applied_extension,
                 // `force_tarball_url` is re-derived by finalize_resolved_graph's
                 // named-registry pass. `inBundle` and `hasShrinkwrap` are
                 // placement / tarball-shipped properties no packument holds:
@@ -2859,11 +2854,43 @@ impl<'a> ResolveDriver<'a> {
         &mut self,
         mut task: ResolveTask,
         mut local: LocalSource,
-        manifest: LocalManifest,
+        mut manifest: LocalManifest,
         integrity: Option<String>,
     ) -> Result<(), Error> {
+        let applied_extension = match &self.resolver.dependency_policy.recorded_extensions {
+            Some(rules) => rules.extend(&mut manifest, Some(&local))?,
+            None => None,
+        };
         let own_name = Some(manifest.name.clone()).filter(|name| !name.is_empty());
         let fields = manifest_fields(&manifest, own_name.as_deref().unwrap_or(&task.name));
+        let bundled_dependencies = &fields.bundled_dependencies;
+        // A bundled name keeps its declared range, as on the registry path:
+        // npm's entry lists it, though only the tarball's copy meets it.
+        let bundled_declared: Vec<(String, String, bool)> = bundled_dependencies
+            .iter()
+            .filter_map(|name| {
+                let optional = manifest.optional_dependencies.get(name);
+                let optional = optional.map(|range| (range, true));
+                let (range, optional) = optional
+                    .or_else(|| manifest.dependencies.get(name).map(|range| (range, false)))?;
+                Some((name.clone(), range.clone(), optional))
+            })
+            .collect();
+        // The peers as the package declares them, before the rewrites below.
+        let manifest_peers = aube_lockfile::ManifestPeers {
+            peer_dependencies: manifest.peer_dependencies.clone(),
+            peer_dependencies_meta: lockfile_peer_meta(&manifest.peer_dependencies_meta),
+        };
+        let manifest = if matches!(local, LocalSource::Link(_)) {
+            manifest
+        } else {
+            let manifest = LocalManifest {
+                name: own_name.clone().unwrap_or_else(|| task.name.clone()),
+                ..manifest
+            };
+            let hook = self.resolver.read_package_hook.as_mut();
+            rewrite_dependency(manifest, &self.resolver.dependency_policy, hook).await?
+        };
         let LocalManifest {
             version: real_version,
             dependencies: mut target_deps,
@@ -2874,7 +2901,6 @@ impl<'a> ResolveDriver<'a> {
         } = manifest;
         let peer_dependencies_meta = lockfile_peer_meta(&peer_dependencies_meta);
         let (os, cpu, libc) = (&fields.os, &fields.cpu, &fields.libc);
-        let bundled_dependencies = &fields.bundled_dependencies;
         // Same platform rule as a registry package: an optional that
         // cannot run here is dropped (a portable lockfile's accept-all
         // set keeps it for the platforms that can), a required one is
@@ -2902,31 +2928,10 @@ impl<'a> ResolveDriver<'a> {
         // `link:` target is no package of this lockfile.
         let alias_of =
             own_name.filter(|name| *name != task.name && !matches!(local, LocalSource::Link(_)));
-        // A bundled name keeps its declared range, as on the registry path:
-        // npm's entry lists it, though only the tarball's copy meets it.
-        let bundled_declared: Vec<(String, String, bool)> = bundled_dependencies
-            .iter()
-            .filter_map(|name| {
-                let optional = target_optional_deps.get(name).map(|range| (range, true));
-                let (range, optional) =
-                    optional.or_else(|| target_deps.get(name).map(|range| (range, false)))?;
-                Some((name.clone(), range.clone(), optional))
-            })
-            .collect();
-        // Apply `packageExtensions` to non-registry packages too. The
-        // registry path applies them to the picked VersionMetadata; git /
-        // remote-tarball / directory packages resolve through this path
-        // with a flat dependency map, so without this an extension
-        // targeting a git dep (e.g. a connector the package require()s at
-        // runtime) is dropped and never linked as a sibling under the
-        // global virtual store.
-        apply_local_manifest_rules(
-            alias_of.as_deref().unwrap_or(&task.name),
-            &real_version,
+        drop_unresolved(
             &mut target_deps,
             &mut target_optional_deps,
             bundled_dependencies,
-            &self.resolver.dependency_policy.package_extensions,
             &self.resolver.ignored_optional_dependencies,
         );
         let bundled: FxHashSet<String> = bundled_dependencies.iter().cloned().collect();
@@ -2959,6 +2964,7 @@ impl<'a> ResolveDriver<'a> {
             alias_of.as_deref(),
             &task.blocks,
         );
+        let manifest_peers = manifest_peers.unless_same(&peers.ranges, &peers.meta);
 
         if task.is_root
             && let Some(deps) = self.importers.get_mut(&task.importer)
@@ -3020,9 +3026,11 @@ impl<'a> ResolveDriver<'a> {
                     peer_dependencies: peers.ranges,
                     peer_dependencies_meta: peers.meta,
                     meta_only_peers: peers.meta_only,
+                    manifest_peers,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
                     declared_optional,
+                    applied_extension,
                     ..fields
                 },
             );
@@ -3980,6 +3988,15 @@ impl<'a> ResolveDriver<'a> {
         {
             return Ok(false);
         }
+        // Only its own manifest says what other `packageExtensions` make of it.
+        if let Some(rules) = &self.resolver.dependency_policy.recorded_extensions
+            && locked_pkg.local_source.is_none()
+            && self
+                .existing
+                .is_some_and(|graph| !rules.fits(graph, locked_pkg))
+        {
+            return Ok(false);
+        }
         let tail = dep_path.strip_prefix(&*task.name);
         let keyed = tail.and_then(|tail| tail.strip_prefix('@'));
         let keyed = keyed.unwrap_or(&dep_path).to_string();
@@ -4139,6 +4156,7 @@ impl<'a> ResolveDriver<'a> {
                 in_bundle: locked_pkg.in_bundle,
                 bundled_packages: locked_pkg.bundled_packages.clone(),
                 deprecated: locked_pkg.deprecated.clone(),
+                applied_extension: locked_pkg.applied_extension.clone(),
             };
             // A lockfile from npm, bun or yarn records the peers the manifest
             // declares, so reuse makes the repairs a fresh resolve makes.
@@ -5219,9 +5237,9 @@ impl<'a> ResolveDriver<'a> {
         selection.enter(rules, name, range, range, above)
     }
 
-    /// The manifest that `package` published at `version`, after the package extensions and
-    /// `readPackage` hook a fresh resolve applies. `None` when the version cannot
-    /// be had, which leaves what the lockfile records of it standing.
+    /// The manifest that `package` published at `version`, as a fresh resolve rewrites it.
+    /// `None` when the version cannot be had, which leaves what the lockfile records of it
+    /// standing.
     async fn manifest_of(
         &mut self,
         package: &RegistryPackage,
@@ -5259,11 +5277,11 @@ impl<'a> ResolveDriver<'a> {
         else {
             return Ok(None);
         };
-        apply_package_extensions(
-            &mut meta,
-            &self.resolver.dependency_policy.package_extensions,
-        );
-        let meta = read_package(self.resolver.read_package_hook.as_mut(), meta).await?;
+        if let Some(rules) = &self.resolver.dependency_policy.recorded_extensions {
+            rules.extend(&mut meta, None)?;
+        }
+        let hook = self.resolver.read_package_hook.as_mut();
+        let meta = rewrite_dependency(meta, &self.resolver.dependency_policy, hook).await?;
         Ok(Some(meta))
     }
 
@@ -5883,54 +5901,6 @@ fn lockfile_peer_meta(
             (name.clone(), aube_lockfile::PeerDepMeta { optional })
         })
         .collect()
-}
-
-/// `picked_owned` as the `readPackage` hook returns it, when one is set.
-async fn read_package(
-    hook: Option<&mut Box<dyn crate::ReadPackageHook>>,
-    picked_owned: aube_registry::VersionMetadata,
-) -> Result<aube_registry::VersionMetadata, Error> {
-    // Edits to the four dep maps stand. Edits to
-    // name/version/dist/platform/`hasInstallScript` are warned about and
-    // discarded: pnpm tolerates readPackage returning a hollowed-out
-    // object, so those fields come back from the packument entry.
-    let Some(hook) = hook else {
-        return Ok(picked_owned);
-    };
-    let before_name = picked_owned.name.clone();
-    let before_version = picked_owned.version.clone();
-    let before_dist = picked_owned.dist.clone();
-    let before_os = picked_owned.os.clone();
-    let before_cpu = picked_owned.cpu.clone();
-    let before_libc = picked_owned.libc.clone();
-    let before_bundled = picked_owned.bundled_dependencies.clone();
-    let before_has_install_script = picked_owned.has_install_script;
-    let before_deprecated = picked_owned.deprecated.clone();
-    let mut after = hook
-        .read_package(picked_owned)
-        .await
-        .map_err(|e| Error::Registry(before_name.clone(), format!("readPackage hook: {e}")))?;
-    if after.name != before_name || after.version != before_version {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_HOOK_IDENTITY_REWRITTEN,
-            "[pnpmfile] readPackage rewrote {}@{} identity to {}@{}; \
-                     aube ignores identity edits",
-            before_name,
-            before_version,
-            after.name,
-            after.version,
-        );
-    }
-    after.name = before_name;
-    after.version = before_version;
-    after.dist = before_dist;
-    after.os = before_os;
-    after.cpu = before_cpu;
-    after.libc = before_libc;
-    after.bundled_dependencies = before_bundled;
-    after.has_install_script = before_has_install_script;
-    after.deprecated = before_deprecated;
-    Ok(after)
 }
 
 #[cfg(test)]

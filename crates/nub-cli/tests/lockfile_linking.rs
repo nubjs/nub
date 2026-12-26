@@ -9014,6 +9014,440 @@ fn a_package_patched_in_a_yarn_project_comes_from_its_own_source() {
     has_its_own("where an older version installed them");
 }
 
+/// pnpm puts every manifest through the project's `packageExtensions` and the pnpmfile's
+/// `readPackage`, whether it is a published package's, a folder's, an archive's, or a
+/// project's own. Its lockfile holds what comes out, and its frozen install compares that.
+/// A linked folder is the one exception.
+#[test]
+fn what_rewrites_a_manifest_reaches_every_package_and_project() {
+    const LOADS: &str =
+        "module.exports = ['leaf', 'maybe', 'peer'].map((name) => require(name)).join();";
+    const PACKAGES: [&str; 4] = ["published", "archive", "address", "folder"];
+    let loads = |spec| Package {
+        spec,
+        source: LOADS,
+        ..Default::default()
+    };
+    let plain = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        loads("published@1.0.0"),
+        loads("archive@1.0.0"),
+        loads("address@1.0.0"),
+        plain("leaf@1.0.0", "module.exports = 'leaf';"),
+        plain("maybe@1.0.0", "module.exports = 'maybe';"),
+        plain("peer@1.0.0", "module.exports = 'peer';"),
+    ]);
+    let added = "dependencies: { leaf: 1.0.0 }, optionalDependencies: { maybe: 1.0.0 }, \
+                 peerDependencies: { peer: 1.0.0 }";
+    let extensions = PACKAGES
+        .iter()
+        .chain(&["one"])
+        .fold("packageExtensions:\n".to_string(), |text, name| {
+            format!("{text}  {name}: {{ {added} }}\n")
+        });
+    let hook = "module.exports = { hooks: { readPackage(pkg) {
+        require('fs').appendFileSync(`${__dirname}/seen`, `${pkg.name}\\n`);
+        if (['published', 'archive', 'address', 'folder', 'one'].includes(pkg.name)) {
+            pkg.dependencies.leaf = pkg.optionalDependencies.maybe = '1.0.0';
+            pkg.peerDependencies.peer = '1.0.0';
+        }
+        return pkg;
+    } } };";
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        for (settings, hook) in [(extensions.as_str(), None), ("", Some(hook))] {
+            let case = format!("{manager}, {}", hook.map_or("extensions", |_| "hook"));
+            let dependencies = json!({
+                "published": "1.0.0",
+                "archive": "file:archive.tgz",
+                "address": format!("{}{}", registry.url, archive_path("address", "1.0.0")),
+                "folder": "file:./folder",
+                "linked": "link:./linked",
+            });
+            let root = json!({ "dependencies": dependencies });
+            let project = registry.workspace(manager, &root, &[("one", json!({}))]);
+            let archive = registry.root.join("src/archive@1.0.0/package.tgz");
+            std::fs::copy(archive, project.dir.join("archive.tgz")).unwrap();
+            for name in ["folder", "linked"] {
+                let manifest = json!({ "name": name, "version": "1.0.0" });
+                project.write(&format!("{name}/package.json"), &manifest.to_string());
+                project.write(&format!("{name}/index.js"), LOADS);
+            }
+            let settings = format!("packages: ['packages/*']\n{settings}");
+            project.write("pnpm-workspace.yaml", &settings);
+            if let Some(hook) = hook {
+                project.write(".pnpmfile.cjs", hook);
+            }
+
+            project.nub(&["install"]);
+            let lockfile = project.read("pnpm-lock.yaml");
+            for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
+                std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+                project.nub_outside_ci(args);
+                assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{case}, {args:?}");
+                for name in PACKAGES {
+                    let loaded = project.load(name);
+                    assert_eq!(loaded, "leaf,maybe,peer", "{case}, {name}:\n{lockfile}");
+                }
+                for name in ["leaf", "maybe", "peer"] {
+                    let loaded = project.member("one").load(name);
+                    assert_eq!(loaded, name, "{case}, one:\n{lockfile}");
+                }
+            }
+            if hook.is_some() {
+                let seen = project.read("seen");
+                let seen: BTreeSet<&str> = seen.lines().collect();
+                assert!(seen.contains("folder"), "{case}: {seen:?}");
+                assert!(!seen.contains("linked"), "{case}: {seen:?}");
+            }
+        }
+    }
+}
+
+/// Versions up to 0.11.9 took only an extension's `dependencies` to a folder and nothing
+/// to a project. Such a lockfile still installs what it has for the folder, and the next
+/// plain install completes it. For a project it is refused, as pnpm refuses it.
+#[test]
+fn a_lockfile_that_lacks_a_part_of_an_extension_is_completed() {
+    let registry =
+        Registry::start(
+            &["leaf@1.0.0", "maybe@1.0.0", "peer@1.0.0"].map(|spec| Package {
+                spec,
+                ..Default::default()
+            }),
+        );
+    let checksum = |lockfile: &str| {
+        let line = lockfile.lines().find(|it| it.starts_with("packageExt"));
+        line.unwrap_or_else(|| panic!("no checksum:\n{lockfile}"))
+            .to_string()
+    };
+    let part = "dependencies: { leaf: 1.0.0 }";
+    let whole = format!(
+        "{part}, optionalDependencies: {{ maybe: 1.0.0 }}, peerDependencies: {{ peer: 1.0.0 }}"
+    );
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        for (extended, before, installs) in [("folder", part, true), ("one", "", false)] {
+            let case = format!("{manager}, {extended}");
+            let root = json!({ "dependencies": { "folder": "file:./folder" } });
+            let project = registry.workspace(manager, &root, &[("one", json!({}))]);
+            project.write("folder/package.json", r#"{ "name": "folder" }"#);
+            let extend = |fields: &str| {
+                let extensions = format!("packageExtensions:\n  {extended}: {{ {fields} }}\n");
+                let settings = format!("packages: ['packages/*']\n{extensions}");
+                project.write("pnpm-workspace.yaml", &settings);
+                project.nub_outside_ci(&["install"]);
+                project.read("pnpm-lock.yaml")
+            };
+            let older = extend(before);
+            let complete = extend(&whole);
+            assert_ne!(older.len(), complete.len(), "{case}:\n{complete}");
+            let older = older.replace(&checksum(&older), &checksum(&complete));
+            project.write("pnpm-lock.yaml", &older);
+
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            match installs {
+                true => drop(project.nub(&["install", "--frozen-lockfile"])),
+                false => {
+                    let stderr = project.nub_fails(&["install", "--frozen-lockfile"]);
+                    assert!(stderr.contains("leaf"), "{case}: {stderr}");
+                }
+            }
+            assert_eq!(project.read("pnpm-lock.yaml"), older, "{case}");
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(project.read("pnpm-lock.yaml"), complete, "{case}");
+        }
+    }
+}
+
+/// pnpm 12's `addMissingPeerTypes` gives a package an optional peer on the types of each
+/// of its peers. pnpm 12 refuses a lockfile written under another value of it, and pnpm
+/// 11 has no such setting.
+#[test]
+fn a_pnpm_12_lockfile_has_a_peer_on_the_types_of_each_peer() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "published@1.0.0",
+            peers: &["ui@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "ui@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let install = |project: &Project, setting: &str| {
+        project.write("pnpm-workspace.yaml", setting);
+        project.nub_outside_ci(&["install"]);
+        project.read("pnpm-lock.yaml")
+    };
+    for (manager, recorded) in [("pnpm@11.29.1", 0), ("pnpm@12.30.1", 2)] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": manager,
+            "dependencies": { "published": "1.0.0", "folder": "file:./folder", "ui": "1.0.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        let folder = json!({ "name": "folder", "peerDependencies": { "ui": "1.0.0" } });
+        project.write("folder/package.json", &folder.to_string());
+
+        let with = install(&project, "addMissingPeerTypes: true\n");
+        let count = |text: &str| with.matches(text).count();
+        assert_eq!(count("      '@types/ui': '*'\n"), recorded, "{with}");
+        let optional = "      '@types/ui':\n        optional: true\n";
+        assert_eq!(count(optional), recorded, "{with}");
+        let header = with.contains("\n  addMissingPeerTypes: true\n");
+        assert_eq!(header, recorded > 0, "{with}");
+
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        let without = install(&project, "addMissingPeerTypes: false\n");
+        assert!(!without.contains("ypes"), "{without}");
+        let again = install(&project, "addMissingPeerTypes: true\n");
+        assert_eq!(again, with, "{manager}");
+    }
+}
+
+/// Yarn 4 extends its projects as well. A project's block in `yarn.lock` doesn't list what
+/// that adds, only an entry of its own does.
+#[test]
+fn a_yarn_project_gets_what_an_extension_of_its_own_name_adds() {
+    let specs = ["extra@1.0.0", "lib@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = 'loaded';",
+        ..Default::default()
+    }));
+    let direct = ["lib@1.0.0"];
+    let project = registry.project();
+    // Yarn takes the missing version to be 0.0.0.
+    let manifest = json!({ "name": "app", "private": true, "dependencies": ranges(&direct) });
+    project.write("package.json", &manifest.to_string());
+    let lockfile = registry.lockfile(LockfileKind::YarnBerry, &direct, &specs);
+    project.write("yarn.lock", &lockfile);
+    project.write(
+        ".yarnrc.yml",
+        "nodeLinker: node-modules\npackageExtensions:\n  app@*:\n    dependencies:\n      extra: 1.0.0\n",
+    );
+    project.nub(&["install"]);
+    assert_eq!(project.load("extra"), "loaded");
+    assert_eq!(project.read("yarn.lock"), lockfile);
+
+    let lockfile = registry.lockfile(LockfileKind::YarnBerry, &direct, &direct);
+    project.write("yarn.lock", &lockfile);
+    let stderr = project.nub_fails(&["install"]);
+    assert!(stderr.contains("extra@1.0.0 is not satisfied"), "{stderr}");
+}
+
+/// What two extensions of one package need: `mqtt`, which the compatibility database of pnpm
+/// and Yarn gives a dependency on `duplexify@^4.1.1`, and `host`, which it doesn't know.
+fn registry_of_extended_packages() -> Registry {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    Registry::start(&[
+        package("mqtt@4.2.6", "module.exports = require('duplexify');"),
+        package("duplexify@4.1.1", "module.exports = '4.1.1';"),
+        package("duplexify@4.1.3", "module.exports = '4.1.3';"),
+        package("host@1.0.0", "module.exports = require('leaf');"),
+        Package {
+            dependencies: &["twig@^1.0.0"],
+            ..package("needs@1.0.0", "module.exports = require('twig');")
+        },
+        Package {
+            dependencies: &["twig@^1.0.0"],
+            ..package("asks@1.0.0", "module.exports = require('twig');")
+        },
+        package("twig@1.0.0", "module.exports = '1.0.0';"),
+        package("twig@1.1.0", "module.exports = '1.1.0';"),
+        package("leaf@1.0.0", "module.exports = '1.0.0';"),
+        package("leaf@1.1.0", "module.exports = '1.1.0';"),
+    ])
+}
+
+/// Two extensions can name the same dependency of a package, and the first one wins. The
+/// project's count in the order they are written in. The compatibility database comes before
+/// them in pnpm, and after them in a project of Nub's own. A dependency that the package has
+/// keeps its range, also where an extension or a hook makes it optional.
+#[test]
+fn the_first_extension_that_names_a_dependency_wins() {
+    let registry = registry_of_extended_packages();
+    let extensions = r#"{
+        "mqtt": { "dependencies": { "duplexify": "4.1.1" } },
+        "host@1.0.0": { "dependencies": { "leaf": "1.0.0" } },
+        "host": { "dependencies": { "leaf": "1.1.0" } },
+        "needs": { "optionalDependencies": { "twig": "1.0.0" } }
+    }"#;
+    for manager in ["", "pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        let project = registry.project();
+        let direct = Value::from(ranges(&[
+            "asks@1.0.0",
+            "host@1.0.0",
+            "mqtt@4.2.6",
+            "needs@1.0.0",
+        ]));
+        let mut fields = format!(r#""dependencies": {direct}"#);
+        if manager.is_empty() {
+            fields += &format!(r#", "packageExtensions": {extensions}"#);
+        } else {
+            fields += &format!(r#", "packageManager": "{manager}""#);
+            let settings = format!("packageExtensions: {extensions}\n");
+            project.write("pnpm-workspace.yaml", &settings);
+            let hook = "module.exports = { hooks: { readPackage(pkg) {
+                if (pkg.name === 'asks') pkg.optionalDependencies = { twig: '1.0.0' };
+                return pkg;
+            } } };";
+            project.write(".pnpmfile.cjs", hook);
+        }
+        let manifest = format!(r#"{{ "name": "app", "version": "1.0.0", {fields} }}"#);
+        project.write("package.json", &manifest);
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub(args);
+            let database = project.load("mqtt");
+            let expected = if manager.is_empty() { "4.1.1" } else { "4.1.3" };
+            assert_eq!(database, expected, "{manager:?}, {args:?}");
+            assert_eq!(project.load("host"), "1.0.0", "{manager:?}, {args:?}");
+            assert_eq!(project.load("needs"), "1.1.0", "{manager:?}, {args:?}");
+            assert_eq!(project.load("asks"), "1.1.0", "{manager:?}, {args:?}");
+            let lockfile = project.read(match manager {
+                "" => "nub.lock",
+                _ => "pnpm-lock.yaml",
+            });
+            let optional = "needs@1.0.0:\n    optionalDependencies:\n      twig: 1.1.0\n";
+            assert!(lockfile.contains(optional), "{lockfile}");
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        }
+    }
+}
+
+/// Yarn 4 does the same with what it reads from `yarn.lock`, whose blocks have the packages
+/// as published. So what an extension adds shows only in the entry it locks.
+#[test]
+fn a_yarn_project_gets_what_the_first_extension_adds() {
+    let registry = registry_of_extended_packages();
+    let direct = ["host@1.0.0", "mqtt@4.2.6"];
+    let project = registry.project();
+    let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(&direct) });
+    project.write("package.json", &manifest.to_string());
+    let settings = "nodeLinker: node-modules\npackageExtensions:\n";
+    let host = "  host@^1.0.0:\n    dependencies:\n      leaf: 1.0.0\n  host@*:\n    dependencies:\n      leaf: 1.1.0\n";
+    let mqtt = "  mqtt@*:\n    dependencies:\n      duplexify: 4.1.1\n";
+    let locked = ["duplexify@4.1.3", "host@1.0.0", "leaf@1.0.0", "mqtt@4.2.6"];
+    let lockfile = registry
+        .lockfile(LockfileKind::YarnBerry, &direct, &locked)
+        .replace(r#""duplexify@npm:4.1.3":"#, r#""duplexify@npm:^4.1.1":"#);
+    project.write("yarn.lock", &lockfile);
+    for own in [host.to_string(), format!("{host}{mqtt}")] {
+        project.write(".yarnrc.yml", &format!("{settings}{own}"));
+        project.nub(&["install"]);
+        assert_eq!(project.load("mqtt"), "4.1.3", "{own}");
+        assert_eq!(project.load("host"), "1.0.0", "{own}");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    }
+
+    // The database of an older Yarn can lack the entry, and then its lockfile does as well.
+    let locked = ["host@1.0.0", "leaf@1.0.0", "mqtt@4.2.6"];
+    let lockfile = registry.lockfile(LockfileKind::YarnBerry, &direct, &locked);
+    project.write("yarn.lock", &lockfile);
+    project.write(".yarnrc.yml", &format!("{settings}{host}"));
+    project.nub(&["install"]);
+    assert_eq!(project.load("host"), "1.0.0");
+}
+
+/// npm 12 and Bun 1.4.4 apply the `packageExtensions` of `package.json` and record in the
+/// lockfile what that did, so a frozen install refuses one written with other rules.
+/// Older versions ignore the field, and so did Nub up to 0.11.9: their lockfile installs
+/// as it is wherever no newer version is declared, and the next plain install extends it.
+#[test]
+fn an_npm_or_bun_lockfile_records_what_the_projects_extensions_did() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "lib@1.0.0",
+            source: "module.exports = ['one', 'two'].filter((name) => {
+                try { return require(name); } catch { return false; }
+            }).join();",
+            ..Default::default()
+        },
+        Package {
+            spec: "one@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "two@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let adds = |name: &str| json!({ "lib@^1.0.0": { "dependencies": { name: "^1.0.0" } } });
+    for (file, older, newer, record) in [
+        (
+            "package-lock.json",
+            "npm@11.21.3",
+            "npm@12.2.3",
+            "packageExtensionsHash",
+        ),
+        ("bun.lock", "bun@1.4.3", "bun@1.4.4", "packageExtensions"),
+    ] {
+        let project = registry.project();
+        let declare = |manager: &str, extensions: Value| {
+            let mut manifest = json!({ "name": "app", "dependencies": { "lib": "1.0.0" } });
+            for (field, value) in [
+                ("packageManager", manager.into()),
+                ("packageExtensions", extensions),
+            ] {
+                if value != "" {
+                    manifest[field] = value;
+                }
+            }
+            project.write("package.json", &manifest.to_string());
+        };
+        let install = |args: &[&str]| {
+            let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+            let stderr = project.nub_outside_ci(args);
+            (project.load("lib"), stderr)
+        };
+        let frozen = ["install", "--frozen-lockfile"];
+
+        declare(older, adds("one"));
+        let (loaded, stderr) = install(&["install"]);
+        assert_eq!(loaded, "", "{older}");
+        assert!(stderr.contains("`packageExtensions` ignored"), "{stderr}");
+        let without = project.read(file);
+        assert!(!without.contains(record), "{older}: {without}");
+
+        declare("", adds("one"));
+        assert_eq!(install(&frozen).0, "", "{file}");
+        assert_eq!(project.read(file), without);
+        project.nub_outside_ci(&["install"]);
+        let with_one = project.read(file);
+        assert!(with_one.contains(record), "{with_one}");
+
+        declare(newer, adds("one"));
+        let (loaded, stderr) = install(&frozen);
+        assert_eq!(loaded, "one", "{newer}: {with_one}");
+        assert!(!stderr.contains("ignored"), "{stderr}");
+        for (extensions, expected) in [(adds("two"), "two"), ("".into(), ""), (adds("one"), "one")]
+        {
+            declare(newer, extensions);
+            let stderr = project.nub_fails(&frozen);
+            assert!(stderr.contains("packageExtensions"), "{newer}: {stderr}");
+            assert_eq!(install(&["install"]).0, expected, "{newer}");
+            assert_eq!(install(&frozen).0, expected, "{newer}");
+        }
+        assert_eq!(project.read(file), with_one, "{newer}");
+
+        // npm's hash covers a rule for a package that isn't there.
+        let mut extensions = adds("one");
+        extensions["none"] = json!({ "dependencies": { "two": "^1.0.0" } });
+        declare(newer, extensions);
+        assert_eq!(install(&["install"]).0, "one", "{newer}");
+        assert_eq!(install(&frozen).0, "one", "{newer}");
+    }
+}
+
 /// `wrap` declares no peers, and `lib` below it renders with the `react` of whoever
 /// installs `wrap`. Earlier releases wrote one `wrap` for both members, bound to the
 /// first one's `react`. Such a lockfile installs as written, and the next resolve gives

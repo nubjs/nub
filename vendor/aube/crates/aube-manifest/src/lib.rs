@@ -9,7 +9,10 @@ pub use declared::{Bin, Engines, Funding, License, NpmOnly, Platform};
 pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
 pub use yaml_value::to_yaml_value;
-pub use yarnrc::{YarnPackageExtension, YarnPeerMeta, yarn_package_extensions, yarnrc_paths};
+pub use yarnrc::{
+    YarnPackageExtension, YarnPackageExtensions, YarnPeerMeta, yarn_package_extensions,
+    yarnrc_paths,
+};
 
 use aube_util::overrides::OverrideMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -1219,8 +1222,9 @@ impl PackageJson {
 
     /// Extract `packageExtensions` from root package.json. Supports
     /// top-level `packageExtensions`, `pnpm.packageExtensions`, and
-    /// `aube.packageExtensions`. Later values win for duplicate selectors.
-    pub fn package_extensions(&self) -> BTreeMap<String, serde_json::Value> {
+    /// `aube.packageExtensions`. Later values win for duplicate selectors. They keep the
+    /// order they are written in, which decides between two that name the same dependency.
+    pub fn package_extensions(&self) -> serde_json::Map<String, serde_json::Value> {
         // Embedder seam: a host that scopes which packageExtensions home
         // applies per active PM (e.g. honoring the top-level home only under
         // its own identity) supplies the pre-scoped map; use it verbatim and
@@ -1228,15 +1232,11 @@ impl PackageJson {
         if let Some(scoped) = &aube_util::engine_context().embedder_package_extensions {
             return scoped.clone();
         }
-        let mut out = BTreeMap::new();
-        for value in self.package_extension_values() {
-            if let Some(obj) = value.as_object() {
-                for (k, v) in obj {
-                    out.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        out
+        self.package_extension_values()
+            .into_iter()
+            .filter_map(|value| value.as_object())
+            .flat_map(|extensions| extensions.clone())
+            .collect()
     }
 
     /// Extract package deprecation mute ranges. Supports top-level

@@ -170,6 +170,12 @@ impl Default for MinimumReleaseAge {
 #[derive(Debug, Clone)]
 pub struct DependencyPolicy {
     pub package_extensions: Vec<PackageExtension>,
+    /// Set where the project's npm or Bun has `packageExtensions` of its own, without any
+    /// rules too: the lockfile can have what earlier ones did.
+    pub recorded_extensions: Option<crate::RecordedExtensions>,
+    /// pnpm 12's `addMissingPeerTypes`: every package gets an optional peer on the types
+    /// of each peer it has.
+    pub add_missing_peer_types: bool,
     pub allowed_deprecated_versions: BTreeMap<String, String>,
     /// `trustPolicy: no-downgrade`, or `None` for `off`.
     pub trust_check: Option<crate::trust::TrustCheck>,
@@ -183,6 +189,8 @@ impl Default for DependencyPolicy {
     fn default() -> Self {
         Self {
             package_extensions: Vec::new(),
+            recorded_extensions: None,
+            add_missing_peer_types: false,
             allowed_deprecated_versions: BTreeMap::new(),
             // As in `crates/aube-settings/settings.toml`, for a library consumer
             // that builds a `Resolver` without the settings.
@@ -208,6 +216,17 @@ pub struct PackageExtension {
     /// they are part of no resolve.
     /// See [`crate::DatabasePeers`].
     pub database_peers: BTreeMap<String, String>,
+    pub reach: ExtensionReach,
+}
+
+/// Whose manifests a [`PackageExtension`] rewrites.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExtensionReach {
+    /// Every dependency's, whatever it is taken from.
+    #[default]
+    Dependencies,
+    /// The projects' own as well, as pnpm and Yarn apply what the project sets.
+    Projects,
 }
 
 impl MinimumReleaseAge {

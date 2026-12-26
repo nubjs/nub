@@ -174,6 +174,7 @@ impl ProjectFold {
             // Stay in the project's lockfile, and the next write takes them from it.
             runtimes: _,
             extra_fields: _,
+            npm_header: _,
             bun_config_version: _,
             bun_lockfile_version: _,
         } = project;

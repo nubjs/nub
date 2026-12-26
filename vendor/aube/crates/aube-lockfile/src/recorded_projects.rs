@@ -590,6 +590,27 @@ mod tests {
         }
     }
 
+    /// npm no longer keeps the root's name and version up to date there.
+    #[test]
+    fn the_top_of_an_npm_lockfile_of_version_4_stays() {
+        let text = |version: &str| {
+            json!({
+                "name": "app", "version": "1.0.0", "lockfileVersion": 4,
+                "packages": { "": { "name": "app", "version": version } },
+            })
+        };
+        let change = ChangedField {
+            importer: ".",
+            field: "version",
+            recorded: None,
+            now: Some(json!("2.0.0")),
+        };
+        let path = Path::new("package-lock.json");
+        let edited = crate::npm::with_fields(path, &text("1.0.0").to_string(), &[change]);
+        let edited: Value = serde_json::from_str(&edited.unwrap()).unwrap();
+        assert_eq!(edited, text("2.0.0"));
+    }
+
     #[test]
     fn a_field_that_can_change_a_package_takes_a_resolve() {
         for kind in [LockfileKind::Npm, LockfileKind::Bun] {

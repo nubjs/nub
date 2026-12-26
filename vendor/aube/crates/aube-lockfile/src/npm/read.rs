@@ -110,6 +110,28 @@ fn relink_file_dependencies<'a>(
     }
 }
 
+/// Whether the lockfile at `path` says which `packageExtensions` it was written with, which
+/// npm 12 began. Version 4 doesn't tell: an older npm keeps it and drops the record.
+pub fn records_extensions(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        packages: Packages,
+    }
+    #[derive(serde::Deserialize)]
+    struct Packages {
+        #[serde(rename = "")]
+        root: Root,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Root {
+        package_extensions_hash: Option<serde::de::IgnoredAny>,
+    }
+    let header = crate::read_lockfile(path).ok();
+    let header = header.and_then(|content| serde_json::from_str::<Header>(&content).ok());
+    header.is_some_and(|header| header.packages.root.package_extensions_hash.is_some())
+}
+
 fn parse_raw(
     path: &Path,
     content: &str,
@@ -127,7 +149,11 @@ fn parse_raw(
     // importer pipeline reused verbatim.
     if raw.lockfile_version.unwrap_or(1) < 2 {
         let legacy: RawNpmLegacyLockfile = crate::parse_json(path, content)?;
-        raw = lift_legacy_to_packages(&legacy, manifest);
+        raw = RawNpmLockfile {
+            name: raw.name,
+            version: raw.version,
+            ..lift_legacy_to_packages(&legacy, manifest)
+        };
     }
 
     // `npm install --prefix <proj>` (run from a different cwd than the
@@ -170,6 +196,15 @@ fn build_graph(
         importers: BTreeMap::new(),
         packages: BTreeMap::new(),
         unlinked_members: link_members(&mut raw, is_member),
+        npm_header: crate::NpmHeader {
+            lockfile_version: raw.lockfile_version,
+            name: raw.name.clone(),
+            version: raw.version.clone(),
+            package_extensions_hash: raw
+                .packages
+                .get("")
+                .and_then(|root| root.package_extensions_hash.clone()),
+        },
         nested_peers: nested_peers(&raw),
         ..Default::default()
     };
@@ -458,6 +493,8 @@ fn build_graph(
                 has_shrinkwrap: package_entry.has_shrinkwrap,
                 in_bundle: shipped,
                 deprecated: package_entry.deprecated.clone(),
+                applied_extension: (package_entry.package_extensions_applied.as_ref())
+                    .map(|record| Box::new(crate::AppliedExtension::from_npm(record))),
                 bundled_dependencies: package_entry.bundle_dependencies.clone(),
                 ..Default::default()
             },
@@ -1152,6 +1189,8 @@ pub(super) fn lift_legacy_to_packages(
 
     RawNpmLockfile {
         lockfile_version: Some(1),
+        name: None,
+        version: None,
         packages,
     }
 }

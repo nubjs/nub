@@ -19,6 +19,10 @@ pub(super) struct RawNpmLockfile {
     /// version branch.
     #[serde(rename = "lockfileVersion", default)]
     pub(super) lockfile_version: Option<u32>,
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default)]
+    pub(super) version: Option<String>,
     #[serde(default, deserialize_with = "entries")]
     pub(super) packages: BTreeMap<String, RawNpmPackage>,
 }
@@ -146,6 +150,12 @@ pub(super) struct RawNpmPackage {
     /// can round-trip `resolved:` faithfully when we write back.
     #[serde(default)]
     pub(super) resolved: Option<String>,
+    /// On the root's entry, from npm 12 on: see [`crate::NpmHeader`].
+    #[serde(default)]
+    pub(super) package_extensions_hash: Option<String>,
+    /// See [`crate::AppliedExtension`].
+    #[serde(default)]
+    pub(super) package_extensions_applied: Option<serde_json::Value>,
     /// `resolved` is known to be an archive's own address and not a registry's,
     /// which only an entry of a `lockfileVersion: 1` file says.
     #[serde(skip)]

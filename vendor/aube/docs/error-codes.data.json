@@ -465,7 +465,7 @@
     {
       "name": "ERR_AUBE_INVALID_PACKAGE_EXTENSION",
       "category": "Manifest / workspace",
-      "description": "A `packageExtensions` entry had an invalid object shape or non-string dependency range.",
+      "description": "A `packageExtensions` entry had an invalid object shape or non-string dependency range, or npm can't apply it.",
       "exit_code": null
     },
     {
@@ -906,6 +906,12 @@
       "name": "WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION",
       "category": "Settings / config validation",
       "description": "A bundled package-extension entry was malformed and skipped.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_IGNORED_PACKAGE_EXTENSION",
+      "category": "Settings / config validation",
+      "description": "A `packageExtensions` entry of a Bun project was malformed and skipped, as Bun does.",
       "exit_code": null
     },
     {

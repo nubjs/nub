@@ -46,9 +46,10 @@ pub use identity::{
 // counterpart to `Embedder`).
 pub use engine_context::{
     AddConvention, Allow, AllowedSources, BundledPackageExtensions, CheckoutSettings,
-    CliSupportedArchitectures, EngineContext, NamelessMembers, OverridesHome, PeerHoisting,
-    PendingNode, PnpmSettings, PnpmYamlWriter, ScriptShell, TagStandIn, WorkspaceMembership,
-    WorkspaceNpmrc, engine_context, set_engine_context, update_engine_context,
+    CliSupportedArchitectures, EngineContext, ExtensionDialect, ManifestExtensions,
+    NamelessMembers, OverridesHome, PeerHoisting, PendingNode, PnpmSettings, PnpmYamlWriter,
+    ScriptShell, TagStandIn, WorkspaceMembership, WorkspaceNpmrc, engine_context,
+    set_engine_context, update_engine_context,
 };
 pub use named_registry::{NamedRegistries, NamedRegistry};
 pub mod name_match;

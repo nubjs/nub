@@ -4,18 +4,15 @@ mod seed;
 pub(crate) mod vulnerable;
 
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
+use crate::manifest_rewrite::rewrite_projects;
 use crate::peer_context::ProjectCopies;
 use crate::semver_util::version_satisfies;
-use crate::{
-    Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, catalog,
-    hoist_auto_installed_peers,
-};
+use crate::{Error, FxHashMap, PeerContextOptions, Resolver, catalog, hoist_auto_installed_peers};
 use aube_lockfile::{
     DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
     without_peers,
 };
 use aube_manifest::PackageJson;
-use aube_registry::VersionMetadata;
 use aube_util::PeerHoisting;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
 use aube_util::pkg::MemberPick;
@@ -110,31 +107,20 @@ impl Resolver {
         } else {
             manifests
         };
-        // Run `readPackage` over each importer's own manifest before
-        // seeding, matching pnpm — which fires the hook on workspace
-        // project manifests, not just resolved registry packages. This
-        // lets a pnpmfile rewrite an importer's own `dependencies` /
-        // `devDependencies` / `optionalDependencies` / `peerDependencies`
-        // (e.g. local `link:` wiring of monorepo packages) before the
-        // resolver walks them. The registry-package hook still runs in
-        // the BFS loop, so a dep *added* by the importer hook is itself
-        // hooked when resolved, just like pnpm.
-        let hooked_manifests = if let Some(hook) = self.read_package_hook.as_deref_mut() {
-            let mut owned = manifests.to_vec();
-            apply_read_package_to_importers(hook, &mut owned).await?;
-            Some(owned)
-        } else {
-            None
-        };
-        let manifests = hooked_manifests.as_deref().unwrap_or(manifests);
+        // A dependency that a rewrite adds here gets its own manifest rewritten in turn,
+        // when the driver reaches it.
+        let as_written = manifests;
+        let hook = self.read_package_hook.as_mut();
+        let rewritten = rewrite_projects(manifests, &self.dependency_policy, hook).await?;
+        let manifests = rewritten.as_deref().unwrap_or(manifests);
         let respelled = existing.and_then(|it| crate::named_registry::by_address(it, &self.client));
         let existing = respelled.as_ref().or(existing);
-        let others = self.projects_to_copy(manifests).await?;
+        let others = self.projects_to_copy(manifests);
         let with_others;
         let around = if others.is_empty() {
-            manifests
+            as_written
         } else {
-            with_others = [manifests, &others].concat();
+            with_others = [as_written, &others].concat();
             &with_others
         };
         let workspace = driver::Workspace {
@@ -161,10 +147,7 @@ impl Resolver {
 
     /// The workspace projects beside `resolved`, where one of those can have a copy of
     /// them: an update hands over only the projects it changes.
-    async fn projects_to_copy(
-        &mut self,
-        resolved: &[(String, PackageJson)],
-    ) -> Result<Vec<(String, PackageJson)>, Error> {
+    fn projects_to_copy(&self, resolved: &[(String, PackageJson)]) -> Vec<(String, PackageJson)> {
         let asks = |manifest: &PackageJson| {
             let optional = manifest.optional_dependencies.values().map(String::as_str);
             let mut specs = manifest
@@ -178,21 +161,16 @@ impl Resolver {
             injected.all || resolved.iter().any(|(_, manifest)| asks(manifest))
         });
         if !copies {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let mut others: Vec<_> = self
-            .workspace_member_importers
+        self.workspace_member_importers
             .values()
             .filter(|path| resolved.iter().all(|(known, _)| known != *path))
             .filter_map(|path| {
                 let manifest = self.project_root.join(path).join("package.json");
                 Some((path.clone(), PackageJson::from_path(&manifest).ok()?))
             })
-            .collect();
-        if let Some(hook) = self.read_package_hook.as_deref_mut() {
-            apply_read_package_to_importers(hook, &mut others).await?;
-        }
-        Ok(others)
+            .collect()
     }
 
     /// `spec`, with `link:` or `file:` in front when it is a bare path.
@@ -430,6 +408,12 @@ impl Resolver {
             skipped_optional_dependencies,
             recorded_projects: BTreeMap::new(),
             npm_tree: BTreeMap::new(),
+            npm_header: aube_lockfile::NpmHeader {
+                package_extensions_hash: (self.dependency_policy.recorded_extensions.as_ref())
+                    .and_then(|rules| rules.hash())
+                    .map(str::to_string),
+                ..Default::default()
+            },
             catalogs: resolved_catalogs,
             // Resolver output is format-agnostic; the bun writer layer
             // defaults `configVersion` to 1 when emitting a fresh
@@ -676,295 +660,5 @@ pub(crate) fn unlink_workspace_members(
         if !reached.contains(key) {
             packages.remove(key);
         }
-    }
-}
-
-/// Apply the project's `readPackage` hook to each importer manifest in
-/// place. Mirrors pnpm, which fires the hook on workspace-project
-/// manifests, not just resolved registry packages. Honored edits are the
-/// dependency maps (`dependencies`, `devDependencies`,
-/// `optionalDependencies`, `peerDependencies`, and `peerDependenciesMeta`);
-/// identity (`name`/`version`) edits are ignored — and, like the
-/// registry-package path in the BFS loop, an identity rewrite emits a
-/// `WARN_AUBE_HOOK_IDENTITY_REWRITTEN` warning so the discarded edit isn't
-/// silent.
-pub async fn apply_read_package_to_importers(
-    hook: &mut dyn ReadPackageHook,
-    manifests: &mut [(String, PackageJson)],
-) -> Result<(), Error> {
-    for (importer_path, manifest) in manifests.iter_mut() {
-        let input = importer_to_version_metadata(manifest, importer_path)?;
-        // Capture the (possibly synthesized) identity we hand the hook so an
-        // attempted rewrite can be reported rather than dropped silently.
-        let before_name = input.name.clone();
-        let before_version = input.version.clone();
-        let after = hook.read_package(input).await.map_err(|e| {
-            Error::Registry(
-                importer_label(importer_path, manifest),
-                format!("readPackage hook: {e}"),
-            )
-        })?;
-        if after.name != before_name || after.version != before_version {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_HOOK_IDENTITY_REWRITTEN,
-                "[pnpmfile] readPackage rewrote importer {}@{} identity to {}@{}; \
-                         aube ignores identity edits",
-                before_name,
-                before_version,
-                after.name,
-                after.version,
-            );
-        }
-        apply_version_metadata_to_importer(manifest, after);
-    }
-    Ok(())
-}
-
-/// Build the `readPackage` hook input for an importer manifest. The hook
-/// wire is [`VersionMetadata`] (the same shape the resolver hands the hook
-/// for registry packages), so the manifest is round-tripped through JSON.
-/// `name`/`version` are required by `VersionMetadata` yet optional on a
-/// manifest (workspace roots routinely omit both) — inject inert defaults
-/// so the conversion can't fail on a nameless root.
-fn importer_to_version_metadata(
-    manifest: &PackageJson,
-    importer_path: &str,
-) -> Result<VersionMetadata, Error> {
-    let mut value = serde_json::to_value(manifest).map_err(|e| {
-        Error::Registry(
-            importer_path.to_string(),
-            format!("readPackage hook: failed to serialize importer manifest: {e}"),
-        )
-    })?;
-    if !value.get("name").is_some_and(serde_json::Value::is_string) {
-        value["name"] = serde_json::Value::String(String::new());
-    }
-    if !value
-        .get("version")
-        .is_some_and(serde_json::Value::is_string)
-    {
-        value["version"] = serde_json::Value::String("0.0.0".to_string());
-    }
-    serde_json::from_value(value).map_err(|e| {
-        Error::Registry(
-            importer_path.to_string(),
-            format!("readPackage hook: failed to build hook input from importer manifest: {e}"),
-        )
-    })
-}
-
-/// Copy the honored dependency-map edits from the hook's returned manifest
-/// back onto the importer. Identity and registry-only fields are ignored.
-fn apply_version_metadata_to_importer(manifest: &mut PackageJson, after: VersionMetadata) {
-    manifest.dependencies = after.dependencies;
-    manifest.dev_dependencies = after.dev_dependencies;
-    manifest.optional_dependencies = after.optional_dependencies;
-    manifest.peer_dependencies = after.peer_dependencies;
-    // `peerDependenciesMeta` has no typed slot on `PackageJson`; it lives
-    // in the flattened `extra` map. Reflect hook edits there so downstream
-    // peer handling sees them, and drop the key when the hook cleared it so
-    // a removal round-trips.
-    if after.peer_dependencies_meta.is_empty() {
-        manifest.extra.remove("peerDependenciesMeta");
-    } else if let Ok(v) = serde_json::to_value(&after.peer_dependencies_meta) {
-        manifest.extra.insert("peerDependenciesMeta".to_string(), v);
-    }
-}
-
-/// Human-readable label for an importer in hook error messages: its
-/// package name when present, else the importer path (`.` for the root).
-fn importer_label(importer_path: &str, manifest: &PackageJson) -> String {
-    match manifest.name.as_deref() {
-        Some(name) if !name.is_empty() => name.to_string(),
-        _ => importer_path.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::future::Future;
-    use std::pin::Pin;
-
-    /// Minimal in-process `readPackage` hook driven by a closure, so the
-    /// importer-hook plumbing can be exercised without spawning a `node`
-    /// child (the real host).
-    struct MockHook<F>(F);
-
-    impl<F> ReadPackageHook for MockHook<F>
-    where
-        F: FnMut(VersionMetadata) -> Result<VersionMetadata, String> + Send,
-    {
-        fn read_package<'a>(
-            &'a mut self,
-            pkg: VersionMetadata,
-        ) -> Pin<Box<dyn Future<Output = Result<VersionMetadata, String>> + Send + 'a>> {
-            let out = (self.0)(pkg);
-            Box::pin(async move { out })
-        }
-    }
-
-    fn manifest(name: Option<&str>) -> PackageJson {
-        PackageJson {
-            name: name.map(str::to_string),
-            ..PackageJson::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn applies_hook_edits_to_importer_self_manifest() {
-        let mut manifests = vec![(".".to_string(), manifest(Some("root-pkg")))];
-        let mut hook = MockHook(|mut pkg: VersionMetadata| {
-            if pkg.name == "root-pkg" {
-                pkg.dependencies
-                    .insert("is-odd".to_string(), "3.0.1".to_string());
-            }
-            Ok(pkg)
-        });
-        apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap();
-        assert_eq!(
-            manifests[0]
-                .1
-                .dependencies
-                .get("is-odd")
-                .map(String::as_str),
-            Some("3.0.1")
-        );
-    }
-
-    #[tokio::test]
-    async fn applies_hook_per_importer_in_a_workspace() {
-        // Each workspace member's own manifest is hooked independently —
-        // the rewrite is keyed on the package name the hook is called with.
-        let mut manifests = vec![
-            (".".to_string(), manifest(Some("root"))),
-            ("packages/app".to_string(), manifest(Some("app"))),
-            ("packages/lib".to_string(), manifest(Some("lib"))),
-        ];
-        let mut hook = MockHook(|mut pkg: VersionMetadata| {
-            // Only `app` links a local dep; the others are untouched.
-            if pkg.name == "app" {
-                pkg.dependencies
-                    .insert("@scope/lib".to_string(), "link:../lib".to_string());
-            }
-            Ok(pkg)
-        });
-        apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap();
-        assert_eq!(
-            manifests[1]
-                .1
-                .dependencies
-                .get("@scope/lib")
-                .map(String::as_str),
-            Some("link:../lib")
-        );
-        assert!(manifests[0].1.dependencies.is_empty());
-        assert!(manifests[2].1.dependencies.is_empty());
-    }
-
-    #[tokio::test]
-    async fn nameless_root_is_still_passed_to_hook() {
-        // Workspace roots routinely omit `name`/`version`; the hook must
-        // still see (and be able to mutate) the manifest.
-        let mut manifests = vec![(".".to_string(), manifest(None))];
-        let mut hook = MockHook(|mut pkg: VersionMetadata| {
-            pkg.dependencies
-                .insert("marker".to_string(), "1.0.0".to_string());
-            Ok(pkg)
-        });
-        apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap();
-        assert!(manifests[0].1.dependencies.contains_key("marker"));
-    }
-
-    #[tokio::test]
-    async fn hook_error_surfaces_as_registry_error() {
-        let mut manifests = vec![(".".to_string(), manifest(Some("x")))];
-        let mut hook = MockHook(|_pkg: VersionMetadata| Err("boom".to_string()));
-        let err = apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap_err();
-        match err {
-            Error::Registry(name, msg) => {
-                assert_eq!(name, "x");
-                assert!(msg.contains("readPackage hook"), "got: {msg}");
-                assert!(msg.contains("boom"), "got: {msg}");
-            }
-            other => panic!("expected Registry error, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn importer_identity_rewrite_is_ignored_but_deps_apply() {
-        // A hook that rewrites the importer's identity (name/version) while
-        // also editing deps: the identity edit is discarded (and warned
-        // about, mirroring the registry path), but the dep edit still lands.
-        let mut manifests = vec![(".".to_string(), manifest(Some("orig")))];
-        let mut hook = MockHook(|mut pkg: VersionMetadata| {
-            pkg.name = format!("{}-local", pkg.name);
-            pkg.version = "9.9.9".to_string();
-            pkg.dependencies
-                .insert("is-odd".to_string(), "3.0.1".to_string());
-            Ok(pkg)
-        });
-        apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap();
-        // Identity rewrite is ignored — the importer keeps its own name.
-        assert_eq!(manifests[0].1.name.as_deref(), Some("orig"));
-        // The dependency edit is still honored.
-        assert_eq!(
-            manifests[0]
-                .1
-                .dependencies
-                .get("is-odd")
-                .map(String::as_str),
-            Some("3.0.1")
-        );
-    }
-
-    #[test]
-    fn importer_to_version_metadata_injects_defaults_for_nameless_root() {
-        let vm = importer_to_version_metadata(&manifest(None), ".").unwrap();
-        assert_eq!(vm.name, "");
-        assert_eq!(vm.version, "0.0.0");
-    }
-
-    #[test]
-    fn importer_to_version_metadata_carries_all_dep_maps() {
-        let mut m = manifest(Some("p"));
-        m.dependencies.insert("a".into(), "1.0.0".into());
-        m.dev_dependencies.insert("b".into(), "^2".into());
-        m.optional_dependencies.insert("c".into(), "*".into());
-        m.peer_dependencies.insert("d".into(), ">=3".into());
-        let vm = importer_to_version_metadata(&m, ".").unwrap();
-        assert_eq!(vm.dependencies.get("a").map(String::as_str), Some("1.0.0"));
-        assert_eq!(vm.dev_dependencies.get("b").map(String::as_str), Some("^2"));
-        assert_eq!(
-            vm.optional_dependencies.get("c").map(String::as_str),
-            Some("*")
-        );
-        assert_eq!(
-            vm.peer_dependencies.get("d").map(String::as_str),
-            Some(">=3")
-        );
-    }
-
-    #[test]
-    fn apply_version_metadata_keeps_dep_edits_and_ignores_identity() {
-        let mut m = manifest(Some("orig"));
-        let mut after = importer_to_version_metadata(&m, ".").unwrap();
-        after.name = "changed".into();
-        after.version = "9.9.9".into();
-        after.dependencies.insert("x".into(), "1".into());
-        apply_version_metadata_to_importer(&mut m, after);
-        // We never copy identity back, so the importer keeps its own name.
-        assert_eq!(m.name.as_deref(), Some("orig"));
-        assert_eq!(m.dependencies.get("x").map(String::as_str), Some("1"));
     }
 }

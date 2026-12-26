@@ -659,7 +659,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: ERR_AUBE_INVALID_PACKAGE_EXTENSION,
         category: category::MANIFEST_WORKSPACE,
-        description: "A `packageExtensions` entry had an invalid object shape or non-string dependency range.",
+        description: "A `packageExtensions` entry had an invalid object shape or non-string dependency range, or npm can't apply it.",
         exit_code: None,
     },
     CodeMeta {

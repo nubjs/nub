@@ -1033,6 +1033,7 @@ mod tests {
             bin_dir: None,
             has_install_script: false,
             has_prepare_script: false,
+            version_missing: false,
             deprecated: None,
             approver: None,
             npm_user: None,
