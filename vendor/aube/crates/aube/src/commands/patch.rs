@@ -196,8 +196,9 @@ pub async fn run(args: PatchArgs) -> Result<()> {
         // it already carries a patch, the diff holds only the new edits
         // and `patch-commit` appends them to the patch file.
         Original::Linked(pkg_dir) => {
-            copy_dir_all(pkg_dir, &source_dir)?;
-            copy_dir_all(pkg_dir, &user_dir)?;
+            let pkg_dir = &aube_util::path::with_literal_names(pkg_dir);
+            copy_dir_all(pkg_dir, &aube_util::path::with_literal_names(&source_dir))?;
+            copy_dir_all(pkg_dir, &aube_util::path::with_literal_names(&user_dir))?;
             declared.is_none()
         }
     };

@@ -80,22 +80,10 @@ pub(super) fn stage_one(
         })
         .collect();
 
-    for (src, rel) in &files {
-        // Patch metadata owns its exact generated paths. Other package assets
-        // in the same directory remain part of the deploy payload.
-        if deploy_patch_paths.contains(Path::new(rel)) {
-            continue;
-        }
-        let dst = target.join(rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
-        }
-        std::fs::copy(src, &dst)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
-    }
+    // Patch metadata owns its exact generated paths. Other package assets
+    // in the same directory remain part of the deploy payload.
+    let is_kept = |(_, rel): &&(PathBuf, String)| !deploy_patch_paths.contains(Path::new(rel));
+    copy_files(files.iter().filter(is_kept), target)?;
 
     // Plan + materialize bundled local refs, then rewrite each manifest
     // (top-level + every bundled sibling) to point at the staged
@@ -201,6 +189,7 @@ pub(super) fn collect_all_files(
     source: &Path,
     target: &Path,
 ) -> miette::Result<Vec<(PathBuf, String)>> {
+    let source = &*aube_util::path::with_literal_names(source);
     // Canonicalize both sides so the "is this entry the target dir?"
     // check survives `./foo` vs absolute-path spellings. `target`
     // always exists here (ensure_target_writable + create_dir_all
@@ -262,6 +251,26 @@ pub(super) fn collect_all_files(
         }
     }
     Ok(out)
+}
+
+/// Copy `files`, each to its path in `target`.
+pub(super) fn copy_files<'a>(
+    files: impl IntoIterator<Item = &'a (PathBuf, String)>,
+    target: &Path,
+) -> miette::Result<()> {
+    let target = aube_util::path::with_literal_names(target);
+    for (src, rel) in files {
+        let dst = target.join(rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
+        }
+        std::fs::copy(src, &dst)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
+    }
+    Ok(())
 }
 
 /// Error if the target already holds files. An empty existing directory

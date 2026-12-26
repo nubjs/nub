@@ -102,6 +102,7 @@ fn collect_directory_fingerprints(
             .map_err(|e| Error::Tar(format!("metadata {}: {e}", path.display())))?;
         fingerprint_file(path, rel, &metadata, hash_content)
     };
+    let source = &aube_util::path::with_literal_names(source);
     let mut entries = Vec::new();
     if source.is_file() {
         entries.push(fingerprint(source, String::new())?);
@@ -200,6 +201,7 @@ impl Store {
     /// [`is_passed_over`] is skipped so local packages don't drag
     /// the target's own installed deps into the virtual store.
     pub fn import_directory(&self, dir: &Path) -> Result<PackageIndex, Error> {
+        let dir = &aube_util::path::with_literal_names(dir);
         let mut index = PackageIndex::default();
         self.import_directory_recursive(dir, dir, &mut index)?;
         Ok(index)
@@ -621,6 +623,10 @@ pub(crate) fn archive_has_links(archive: &[u8]) -> Result<bool, Error> {
 /// component, and NUL bytes. Non-UTF-8 paths are also rejected because
 /// the stored index is a JSON map keyed by string.
 ///
+/// A name that Windows can't store is no reason to refuse a package: npm,
+/// pnpm, Yarn and Bun install it under a changed name. See
+/// [`aube_util::path::windows_file_name`].
+///
 /// `Ok(None)` means the entry stripped down to the wrapper itself
 /// and should be skipped by the caller.
 ///
@@ -685,55 +691,15 @@ pub(crate) fn normalize_tar_entry_path(raw: &Path) -> Result<Option<String>, Err
                         "tarball entry path contains a malformed component: {raw:?}"
                     )));
                 }
-                // Windows-only filename restrictions. Gated to
-                // cfg(windows) so Unix hosts keep tarballs with
-                // valid-on-Linux names like `CON.js` or `foo.`.
-                // Rejecting those cross-platform would regress real
-                // Linux installs for a hazard that only hits
-                // Windows users. Windows users get the checks they
-                // need, portability of a package to Windows is the
-                // publisher's problem to validate.
-                #[cfg(windows)]
-                {
-                    // `:` is an alternate data stream separator on
-                    // NTFS and is rejected by Windows path creation.
-                    if s.contains(':') {
-                        return Err(Error::Tar(format!(
-                            "tarball entry path contains a malformed component: {raw:?}"
-                        )));
-                    }
-                    // NTFS reserved device names. `CON`, `con.txt`,
-                    // `CON.tar.gz` all resolve to the console
-                    // device. Writing one either fails with
-                    // ERROR_INVALID_NAME or gets silently consumed
-                    // by the device driver and hangs the writer.
-                    if is_windows_reserved_name(s) {
-                        return Err(Error::Tar(format!(
-                            "tarball entry path contains a Windows reserved device name: {raw:?}"
-                        )));
-                    }
-                    // NTFS strips trailing `.` and trailing space
-                    // on create so `foo` and `foo.` alias. Reject
-                    // both rather than sort out aliasing at
-                    // materialize time.
-                    if s.ends_with('.') || s.ends_with(' ') {
-                        return Err(Error::Tar(format!(
-                            "tarball entry path has a trailing dot or space which Windows strips: {raw:?}"
-                        )));
-                    }
-                    // Control chars 0x01..0x1F invalid on NTFS.
-                    // Reject the whole tarball instead of hitting
-                    // per-file create errors mid-extract.
-                    if s.bytes().any(|b| b < 0x20) {
-                        return Err(Error::Tar(format!(
-                            "tarball entry path contains control characters: {raw:?}"
-                        )));
-                    }
-                }
+                let s = if cfg!(windows) {
+                    aube_util::path::windows_file_name(s)
+                } else {
+                    s.into()
+                };
                 if !out.is_empty() {
                     out.push('/');
                 }
-                out.push_str(s);
+                out.push_str(&s);
             }
             Component::ParentDir => {
                 return Err(Error::Tar(format!(
@@ -761,42 +727,6 @@ pub(crate) fn normalize_tar_entry_path(raw: &Path) -> Result<Option<String>, Err
     } else {
         Ok(Some(out))
     }
-}
-
-/// Check if a tarball path component matches a Windows reserved
-/// device name. Compare case-insensitively on the stem only.
-/// `CON`, `Con`, `con`, `con.txt`, `CON.tar.gz` all resolve to the
-/// same DOS device on NTFS. Only base name matters, the extension
-/// is irrelevant to the device lookup.
-#[cfg(windows)]
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split_once('.').map(|(a, _)| a).unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
 }
 
 /// Hard ceiling on the per-entry `Vec::with_capacity` hint. 64 KiB

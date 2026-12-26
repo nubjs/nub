@@ -97,6 +97,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[package-json-byte-order-mark]] — what each package manager does with a manifest that starts with a byte order mark
 - [[build-reuse]] — when each package manager runs an install script again, and which builds it takes from its cache
 - [[folder-links]] — which disks and shares refuse a link to a folder, and what an install does there
+- [[windows-file-names]] — what happens to `a:b.js`, `aux.js`, and `lib.` in a package on Windows
 - [[windows-home-folder]] — which of `HOME`, `USERPROFILE` and the account's folder each package manager takes
 
 ## Environment files

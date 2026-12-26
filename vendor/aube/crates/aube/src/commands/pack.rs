@@ -547,6 +547,7 @@ fn collect_files(
     purpose: Purpose,
     bundled: &[BundledPackage],
 ) -> miette::Result<BTreeMap<String, PathBuf>> {
+    let project_dir = &aube_util::path::with_literal_names(project_dir);
     let own = own_files(project_dir, manifest, purpose)?.into_iter();
     let mut files: BTreeMap<_, _> = own
         .map(|rel| (rel.clone(), project_dir.join(rel)))
@@ -573,8 +574,9 @@ pub(crate) fn bundled_files(
 fn files_of(bundled: &[BundledPackage]) -> miette::Result<Vec<(PathBuf, String)>> {
     let mut files = Vec::new();
     for package in bundled {
-        let own = own_files(&package.dir, &package.manifest, package.purpose)?.into_iter();
-        files.extend(own.map(|rel| (package.dir.join(&rel), format!("{}/{rel}", package.rel))));
+        let dir = &aube_util::path::with_literal_names(&package.dir);
+        let own = own_files(dir, &package.manifest, package.purpose)?.into_iter();
+        files.extend(own.map(|rel| (dir.join(&rel), format!("{}/{rel}", package.rel))));
     }
     Ok(files)
 }
