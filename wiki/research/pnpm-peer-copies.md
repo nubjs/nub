@@ -83,7 +83,7 @@ A package behind an alias is no candidate in steps 1 and 3, since it is another 
 
 The workspace root comes first for a required peer. A member whose package requires one gets the version the root itself depends on, in range or not (`workspaceRootDeps` in pnpm 10, `pickHoistedPeerSpec` in 11), unless the root's range admits another that the member [[pnpm-version-choice#Required peers that nothing provides|has reasons for]]. Step 1 looks at the graph only when the root has none. The root's version is hoisted into the member like any other, so an optional peer of the same name there binds it too.
 
-pnpm 9 and 10 ignore the range in step 1 and take the highest version there is. For the packages a member depends on itself, Nub follows whichever major the project pins, and 11 when it pins none. Below them it always stays in range.
+pnpm 9 and 10 ignore the range in step 1 and take the highest version there is. Only a range that is one version, such as an override's, gets that version from 10.30.2 on (`isExactVersion` in `hoistPeers.ts`). Nub does the same under both majors, for a package that isn't locked or whose copies all have that version. For the packages a member depends on itself, Nub follows whichever major the project pins, and 11 when it pins none. Below them it always stays in range.
 
 A required peer is missing when some path from a project leads to the package with nothing above it that has the name. One project can lack what the next one has, so `take_missing_peers` on [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] decides it on the finished tree, for every project. In npm and Bun projects the first path to the package decides, except for a peer in a Bun workspace that names one of its projects.
 
@@ -184,7 +184,7 @@ Nub reuses one copy of a package for every importer, so keeping its peers would 
 
 | The recorded binding | What a resolve does with it |
 | --- | --- |
-| The same in every copy, and in range | Keeps it, unless an importer now depends on a version out of range, or the workspace root on one that is hoisted first, which it then binds. A recorded version that the root's range admits stays beside the root's own. In a pnpm project it also gives way to another version of the tree where [[pnpm-version-choice#Required peers that nothing provides]] says so |
+| The same in every copy, and in range | Keeps it, unless an importer now depends on a version out of range, or the workspace root on one that is hoisted first, which it then binds. A recorded version that the root's range admits stays beside the root's own. In a pnpm project it also gives way to another version of the tree where [[pnpm-version-choice#Required peers that nothing provides]] says so. Under pnpm 9 and 10, a required peer whose range is one version is then looked for as in a package that isn't locked, so a project without its own still gets that version |
 | Differs between copies, or out of range, and the lockfile holds a version in range | Binds it from the path. The highest such version is there to hoist, under later releases of pnpm only when the tree has none in range. A version taken this way for one peer doesn't count as in the tree for the next, so the order of the members doesn't matter |
 | Out of range, and the lockfile holds nothing in range | Keeps a required peer. Binds an optional one from the path |
 | For a peer named only in `peerDependenciesMeta`, under pnpm 9 and 10 | Binds it from the path, since those majors never hoist one |
