@@ -51,7 +51,8 @@ impl LockfileGraph {
     }
 }
 
-/// `dep_path` less its peer suffix, which no override goes by.
+/// `dep_path` less its peer suffix, which no override goes by. That starts at the first `(`,
+/// also when a hash stands for a long one. A `_<hex>` at the end belongs to an address.
 pub fn without_peers(dep_path: &str) -> &str {
     dep_path.split('(').next().unwrap_or(dep_path)
 }
@@ -280,6 +281,25 @@ fn links(spec: &str, member: &PackageJson) -> bool {
 mod tests {
     use super::*;
     use aube_util::overrides::compile;
+
+    #[test]
+    fn a_key_without_its_peers_ends_at_the_first_parenthesis() {
+        for (key, plain) in [
+            ("a@1.0.0", "a@1.0.0"),
+            ("@scope/a@1.0.0(b@1.0.0)", "@scope/a@1.0.0"),
+            ("a@1.0.0(b@1.0.0(c@2.0.0))(c@2.0.0)", "a@1.0.0"),
+            (
+                "a@git+abc1234567890123(0123456789abcdef0123456789abcdef)",
+                "a@git+abc1234567890123",
+            ),
+            (
+                "a@git+abc1234567890123_0123456789",
+                "a@git+abc1234567890123_0123456789",
+            ),
+        ] {
+            assert_eq!(without_peers(key), plain);
+        }
+    }
 
     #[test]
     fn a_projects_overrides_hold_where_it_links() {
