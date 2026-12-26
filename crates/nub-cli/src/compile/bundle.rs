@@ -6473,20 +6473,28 @@ fn reject_unresolved(
     let mut any_attributed = false;
     let mut any_native = false;
     // A site inside a dependency is not something the author can rewrite, so the
-    // source-editing advice below is unusable for it — see `dependency_site_hint`.
-    let mut any_dependency_site = false;
+    // source-editing advice below is unusable for it and it gets a hint of its own.
+    // An `import()` there has two flags for it, and a `require()` one.
+    let mut any_dependency_import = false;
+    let mut any_dependency_require = false;
     for site in sites {
         any_native |= specifier_names_native_addon(&site.snippet);
-        any_dependency_site |= unresolved_importer_is_dependency(&site.module);
+        let in_dependency = unresolved_importer_is_dependency(&site.module);
         match site.kind {
             SiteKind::Dynamic | SiteKind::Variable | SiteKind::Attributed
                 if dynamic_import_allowed(allow_dynamic, cwd, &site.module) =>
             {
                 continue;
             }
+            SiteKind::Indirect => {
+                any_indirect = true;
+                any_dependency_require |= in_dependency;
+            }
+            SiteKind::Dynamic | SiteKind::Variable | SiteKind::Attributed if in_dependency => {
+                any_dependency_import = true;
+            }
             SiteKind::Dynamic => any_dynamic = true,
             SiteKind::Variable => any_variable = true,
-            SiteKind::Indirect => any_indirect = true,
             SiteKind::Attributed => any_attributed = true,
         }
         let resolved = if site.resolves_to.is_empty() {
@@ -6634,13 +6642,29 @@ fn reject_unresolved(
         ""
     };
     // The site hints above all end in "edit the specifier", which is not available
-    // when the site is in a dependency. Naming --unbundled is what actually works
+    // when the site is in a dependency. For a require(), --unbundled is what works
     // there: the package ships in its installed layout, so its own require() and
     // __dirname resolve against real files exactly as they did before compiling.
     //
-    // Withheld for a native addon, which has its own hint naming both flags, and
-    // under the two whole-tree explanations whose fix comes first.
-    let dependency_site_hint = if any_dependency_site && !any_native && !uninstalled && !pnp {
+    // For an import() it depends on what the name is, which the source does not say:
+    // ESLint loads the user's config and a formatter of its own through the same
+    // `import(pathToFileURL(path))`. So both flags are named, each with its case, and
+    // first the one that also works when the dependency is the program being compiled.
+    //
+    // The require() text is withheld for a native addon, which has its own hint naming
+    // both flags, and under the two whole-tree explanations whose fix comes first.
+    let dependency_site_hint = if any_dependency_import {
+        "\n\n\x20\x20At least one site above is inside a dependency rather than your own source,\n\
+         \x20\x20so its specifier is not yours to rewrite. Two flags accept an import() there.\n\n\
+         \x20\x20--allow-dynamic-import is the one when the user names the file, such as a\n\
+         \x20\x20config or a plugin, or when it is a package you don't use. The import() stays\n\
+         \x20\x20as written, and the binary resolves it from the directory it is started in.\n\n\
+         \x20\x20--unbundled <package> is the one when the dependency loads files of its own,\n\
+         \x20\x20and the only one for a require(). It ships that package as installed instead\n\
+         \x20\x20of bundling it. Name every package listed above that you do not own:\n\
+         \x20\x20unbundling only some of them can compile cleanly and still fail at run time,\n\
+         \x20\x20when a package left bundled reads a file beside its own source."
+    } else if any_dependency_require && !any_native && !uninstalled && !pnp {
         "\n\n\x20\x20At least one site above is inside a dependency rather than your own source,\n\
          \x20\x20so its specifier is not yours to rewrite. --unbundled <package> ships that\n\
          \x20\x20package as installed instead of bundling it, which keeps its own require()\n\
@@ -12213,6 +12237,40 @@ const pkg = require("./package.json");
             !own_source.to_string().contains("--unbundled"),
             "the author's own site must not be sent to --unbundled: {own_source}"
         );
+    }
+
+    /// An `import()` in a dependency is accepted by two flags, and the source does not
+    /// say which one fits, so both are named with their case. Advice to edit the
+    /// specifier is for the author's own source.
+    #[test]
+    fn a_dependencys_import_is_pointed_at_both_flags() {
+        let refusal = |module: &str, kind| {
+            let site = DynamicSite {
+                module: module.into(),
+                kind,
+                ..dynamic_site()
+            };
+            reject_unresolved(&[site], &[], &[], Path::new("/p"), false, false)
+                .expect_err("must fail")
+                .to_string()
+        };
+        for kind in [SiteKind::Dynamic, SiteKind::Variable, SiteKind::Attributed] {
+            let msg = refusal("/p/node_modules/svgo/lib/svgo-node.js", kind);
+            let kept = msg.find("--allow-dynamic-import is the one");
+            let unbundled = msg.find("--unbundled <package> is the one");
+            assert!(
+                kept.is_some() && kept < unbundled,
+                "the flag that also works when the dependency is the entry comes first: {msg}"
+            );
+            assert!(
+                !msg.contains("static"),
+                "a dependency's specifier is not the author's to edit: {msg}"
+            );
+            assert!(
+                refusal("/p/src/plugins.ts", kind).contains("static"),
+                "the author's own is"
+            );
+        }
     }
 
     /// An unresolved `.node` require is pointed at BOTH flags, and told nothing
