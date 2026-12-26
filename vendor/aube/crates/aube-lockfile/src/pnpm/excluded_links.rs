@@ -196,9 +196,15 @@ fn add_links(graph: &mut LockfileGraph, projects: Projects<'_>, plain_ranges: Pl
                 Some(Some(LocalSource::Link(_)))
             ) || declared
                 .iter()
-                .any(|(name, it, _)| **name == dep.name && *it == specifier)
+                .any(|it| *it.name == dep.name && *it.range == specifier)
         });
-        for (name, specifier, dep_type) in declared {
+        for crate::Declaration {
+            name,
+            range: specifier,
+            dep_type,
+            ..
+        } in declared
+        {
             if deps.iter().any(|dep| dep.name == *name) {
                 continue;
             }

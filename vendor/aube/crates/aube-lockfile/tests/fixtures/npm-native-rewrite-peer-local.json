@@ -1,0 +1,29 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "lx": "1.0.0"
+      }
+    },
+    "node_modules/lq": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/lq/-/lq-1.0.0.tgz",
+      "integrity": "sha512-MVgcT1SQE2t3XbnwcQEluQweqQE8jiFE4I656SqsCm1pmnLtCVugFKOX5Y3bU37O8KVSr2S/I2/ER20d+WgrnA==",
+      "peer": true
+    },
+    "node_modules/lx": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/lx/-/lx-1.0.0.tgz",
+      "integrity": "sha512-6u5rxAZGCIpEjzcN6qwcuqugGTHCQGAM6hCADPOt/FsXamkiGZqCtxaeGcWn7wa616ueHtt0J7wf4APP0kl40Q==",
+      "peerDependencies": {
+        "lq": "^1.0.0"
+      }
+    }
+  }
+}

@@ -2082,15 +2082,15 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
 
         // Each name once, from the section yarn installs it from.
         let skipped = graph.skipped_optional_dependencies.get(importer);
-        if let Some((name, spec, _)) =
+        if let Some(dep) =
             aube_lockfile::declared_dependencies(&manifest, &no_ignored, precedence, |_| false)
-                .find(|(name, _, dep_type)| {
-                    !is_satisfied(name, *dep_type)
-                        && !(*dep_type == aube_lockfile::DepType::Optional
-                            && skipped.is_some_and(|deps| deps.contains_key(name.as_str())))
+                .find(|dep| {
+                    !is_satisfied(dep.name, dep.dep_type)
+                        && !(dep.dep_type == aube_lockfile::DepType::Optional
+                            && skipped.is_some_and(|deps| deps.contains_key(dep.name.as_str())))
                 })
         {
-            return Some(format_reason(name, spec));
+            return Some(format_reason(dep.name, dep.range));
         }
     }
     // Yarn 1 fills a missing entry from the registry and the install does too;

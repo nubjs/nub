@@ -214,12 +214,9 @@ pub(super) async fn plan_virtual_store(
 /// current channel anyway. A static cap keeps the construction
 /// path obvious without dragging cross-run telemetry through the
 /// hot send/recv loops for marginal gain.
-pub(super) const MATERIALIZE_CHANNEL_CAPACITY: usize = 2048;
+const MATERIALIZE_CHANNEL_CAPACITY: usize = 2048;
 
-pub(super) type MaterializeChannel = (
-    tokio::sync::mpsc::Sender<(String, aube_store::PackageIndex)>,
-    tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-);
+pub(super) type MaterializeSender = tokio::sync::mpsc::Sender<(String, aube_store::PackageIndex)>;
 
 pub(super) type MaterializeJoinHandle = tokio::task::JoinHandle<
     miette::Result<(
@@ -228,32 +225,32 @@ pub(super) type MaterializeJoinHandle = tokio::task::JoinHandle<
     )>,
 >;
 
-pub(super) fn materialize_channel() -> MaterializeChannel {
-    let (tx, rx) = tokio::sync::mpsc::channel(MATERIALIZE_CHANNEL_CAPACITY);
-    aube_util::diag::register_channel("materialize", &tx, MATERIALIZE_CHANNEL_CAPACITY);
-    (tx, rx)
-}
-
-/// Spawn the GVS-prewarm consumer of `rx`, which starts once `cleared` says that
-/// the lockfile's versions have passed their check: nothing is written into the
-/// project before that. If they don't, or while a virtual-store mode reset is
-/// pending, it only drains `rx`. The prewarm would write into the old tree the
-/// reset is about to delete (through its symlinks into the shared store, in the
-/// GVS-on → off direction). The link phase materializes serially instead and
-/// computes the graph hashes itself.
+/// Spawn the GVS-prewarm, which starts once `cleared` says that the lockfile's
+/// versions have passed their check: nothing is written into the project before
+/// that. If they don't, or while a virtual-store mode reset is pending, it only
+/// drains what it is sent. The prewarm would write into the old tree the reset is
+/// about to delete (through its symlinks into the shared store, in the GVS-on →
+/// off direction). The link phase materializes serially instead and computes the
+/// graph hashes itself.
+///
+/// The sender comes from here because this needs the resolved graph. A bounded
+/// channel that is open before something reads it fills up in a large project, and
+/// the fetch then waits, and the resolver behind it, which is to give the graph.
 pub(super) fn spawn_gvs_prewarm(
     reset_pending: bool,
     cleared: impl Future<Output = bool> + Send + 'static,
     inputs: GvsPrewarmInputs,
-    mut rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-) -> MaterializeJoinHandle {
-    tokio::spawn(async move {
+) -> (MaterializeSender, MaterializeJoinHandle) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(MATERIALIZE_CHANNEL_CAPACITY);
+    aube_util::diag::register_channel("materialize", &tx, MATERIALIZE_CHANNEL_CAPACITY);
+    let handle = tokio::spawn(async move {
         if !reset_pending && cleared.await {
             return run_gvs_prewarm_materializer(inputs, rx).await;
         }
         while rx.recv().await.is_some() {}
         Ok((aube_linker::LinkStats::default(), None))
-    })
+    });
+    (tx, handle)
 }
 
 /// When the fetch task fails the surfaced error is often just

@@ -43,7 +43,7 @@ const POPULAR_NAMES_FORMAT: u32 = 1;
 // `generate-primer.mjs` writes something the previous build script would read
 // wrong. The file is gitignored: an older `sK` one is left alone, and the next
 // build generates the new one.
-const PRIMER_DATA_SCHEMA: u32 = 9;
+const PRIMER_DATA_SCHEMA: u32 = 10;
 /// zstd's own default. Twice the size saves nothing on the release primer once
 /// the dictionary is counted, half the size costs it 2%.
 const DICTIONARY_LEN: usize = 112_640;

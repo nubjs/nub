@@ -3,6 +3,7 @@ pub mod age_gate;
 pub mod agent_sandbox;
 pub mod buf;
 pub mod cache;
+pub mod collate;
 pub mod collections;
 pub mod concurrency;
 pub mod diag;
@@ -43,8 +44,9 @@ pub use identity::{
 // counterpart to `Embedder`).
 pub use engine_context::{
     AddConvention, BundledPackageExtensions, CheckoutSettings, CliSupportedArchitectures,
-    EngineContext, OverridesHome, PeerHoisting, PendingNode, PnpmSettings, ScriptShell, TagStandIn,
-    WorkspaceMembership, WorkspaceNpmrc, engine_context, set_engine_context, update_engine_context,
+    EngineContext, OverridesHome, PeerHoisting, PendingNode, PnpmSettings, PnpmYamlWriter,
+    ScriptShell, TagStandIn, WorkspaceMembership, WorkspaceNpmrc, engine_context,
+    set_engine_context, update_engine_context,
 };
 pub use named_registry::{NamedRegistries, NamedRegistry};
 pub mod named_registry;

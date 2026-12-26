@@ -1,0 +1,78 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "engines": [
+        "node >= 0.8.0"
+      ],
+      "license": "MIT",
+      "os": "darwin",
+      "workspaces": [
+        "packages/*"
+      ],
+      "dependencies": {
+        "local": "file:./local"
+      },
+      "bin": {
+        "app": "cli.js"
+      },
+      "funding": {
+        "url": "https://example.com/app"
+      }
+    },
+    "local": {
+      "version": "1.0.0",
+      "hasInstallScript": true,
+      "license": "BSD-3-Clause",
+      "engines": {
+        "node": ">=4",
+        "npm": 3
+      },
+      "funding": {
+        "type": "opencollective",
+        "url": "https://example.com/l"
+      }
+    },
+    "node_modules/a": {
+      "resolved": "packages/a",
+      "link": true
+    },
+    "node_modules/local": {
+      "resolved": "local",
+      "link": true
+    },
+    "packages/a": {
+      "version": "1.0.0",
+      "cpu": "arm64",
+      "deprecated": "use b",
+      "engines": "node >= 4",
+      "funding": [
+        "https://example.com/a",
+        {
+          "extra": 1,
+          "type": "github",
+          "url": "https://example.com/b"
+        }
+      ],
+      "hasInstallScript": true,
+      "license": "ISC",
+      "os": [
+        "darwin",
+        "linux"
+      ],
+      "peerDependencies": {
+        "ms": "*"
+      },
+      "peerDependenciesMeta": {
+        "ms": {
+          "optional": true
+        }
+      }
+    }
+  }
+}

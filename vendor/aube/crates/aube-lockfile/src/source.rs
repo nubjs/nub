@@ -109,6 +109,20 @@ pub struct GitSource {
 }
 
 impl GitSource {
+    /// Whether `resolved` has only the first digits of a commit. `bun.lock` keeps seven of
+    /// a GitHub one, and so does a lockfile that was made from it.
+    pub fn is_cut_short(&self) -> bool {
+        self.resolved.len() < 40
+    }
+
+    /// Whether a hash beside this commit in `pnpm-lock.yaml` or `nub.lock` is of an archive
+    /// that an install downloads. pnpm writes none there and ignores one. Nub keeps Bun's
+    /// beside the first digits of a commit, and its own for a directory in a repository. Any
+    /// other is of what npm packed itself: switches from `package-lock.json` copied it.
+    pub fn is_hashed(&self) -> bool {
+        self.subpath.is_some() || self.is_cut_short()
+    }
+
     /// Whether both are at one commit of one repository, however its address is spelled.
     /// A fork has the commits of the repository it came from.
     pub fn same_commit(&self, other: &Self) -> bool {
@@ -1439,16 +1453,6 @@ pub fn names_git_subpath(lockfile: &str) -> bool {
             .unwrap_or_default();
         let fragment = parse_git_fragment(fragment);
         fragment.subpath.is_some() || fragment.workspace.is_some()
-    })
-}
-
-/// Whether the `lockfile` text holds a git package, which is at a commit or at the
-/// first digits of one.
-pub fn names_git_commit(lockfile: &str) -> bool {
-    lockfile.match_indices('#').any(|(at, _)| {
-        let fragment = &lockfile[at + 1..];
-        let commit = fragment.strip_prefix("commit=").unwrap_or(fragment);
-        commit.bytes().take_while(u8::is_ascii_hexdigit).count() >= 7
     })
 }
 

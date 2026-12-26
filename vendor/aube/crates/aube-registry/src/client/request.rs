@@ -2,7 +2,7 @@ use super::body::{
     TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, read_body_capped,
     read_body_capped_streaming_sha512, retry_after_from,
 };
-use super::cache::{CacheTrust, now_secs};
+use super::cache::{CacheTrust, CachedPackument, now_secs};
 use super::npm_verbs::TOKEN_PATH;
 use super::{RegistryClient, encoded_name};
 use crate::{Error, NamedRegistry, NetworkMode, RegistryPackage};
@@ -144,6 +144,19 @@ impl RegistryClient {
             (None, NetworkMode::PreferOffline) => CacheTrust::AnyAge,
             (None, _) => CacheTrust::Fresh,
         }
+    }
+
+    /// Whether an abbreviated-tier entry answers without asking the
+    /// registry. One an older parse wrote does only under `--offline`.
+    pub(super) fn trusts_cached_packument(
+        &self,
+        trust: CacheTrust,
+        cached: &CachedPackument,
+    ) -> bool {
+        if cached.is_outdated() {
+            return self.network_mode == NetworkMode::Offline;
+        }
+        trust.admits(cached.fetched_at, cached.max_age_secs)
     }
 
     /// Build `{registry}/{encoded_name}` — the packument route. Scoped

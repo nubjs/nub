@@ -296,7 +296,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "smallvec",
  "sonic-rs",
  "thiserror 2.0.18",
  "tracing",
@@ -314,6 +313,7 @@ dependencies = [
  "pathdiff",
  "serde",
  "serde_json",
+ "smallvec",
  "sonic-rs",
  "thiserror 2.0.18",
  "yaml_serde",
@@ -483,6 +483,7 @@ dependencies = [
  "blake3",
  "bytes",
  "foldhash 0.2.0",
+ "icu_normalizer",
  "indexmap 2.14.0",
  "libc",
  "node-semver",
@@ -2705,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "nub-cli"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "anyhow",
  "aube",
@@ -2781,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "nub-core"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "anyhow",
  "aube-npmrc",
@@ -2867,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "nub-phantom-scan"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "nub-package-json",
  "nub-phantom-core",
