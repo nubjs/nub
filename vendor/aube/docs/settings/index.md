@@ -102,8 +102,8 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`fetchRetryFactor`](#setting-fetchretryfactor) | `int` | Exponential backoff factor for fetch retries. |
 | [`fetchRetryMintimeout`](#setting-fetchretrymintimeout) | `int` | Minimum retry timeout in milliseconds. |
 | [`fetchRetryMaxtimeout`](#setting-fetchretrymaxtimeout) | `int` | Maximum retry timeout in milliseconds. |
-| [`fetchTimeout`](#setting-fetchtimeout) | `int` | Max time (ms) to wait for an HTTP request. |
-| [`fetchStallTimeout`](#setting-fetchstalltimeout) | `int` | Fail a request that delivers no data for this long (ms). |
+| [`fetchTimeout`](#setting-fetchtimeout) | `int` | Fail a request when the registry stays silent for this long (ms). |
+| [`fetchStallTimeout`](#setting-fetchstalltimeout) | `int` | An older name for `fetchTimeout` (ms). |
 | [`fetchWarnTimeoutMs`](#setting-fetchwarntimeoutms) | `int` | Warn if a metadata request exceeds this threshold (ms). |
 | [`fetchMinSpeedKiBps`](#setting-fetchminspeedkibps) | `int` | Warn if download speed falls below this threshold (KiB/s). |
 | [`packumentMaxBytes`](#setting-packumentmaxbytes) | `int` | Hard cap on a packument response body size in bytes. |
@@ -2175,43 +2175,36 @@ Upper bound on the computed retry backoff. See `fetchRetryFactor`.
 
 ### `fetchTimeout` {#setting-fetchtimeout}
 
-Max time (ms) to wait for an HTTP request.
+Fail a request when the registry stays silent for this long (ms).
 
 - Type: `int`
-- Default: `300000`
+- Default: `60000`
 - CLI flags: `fetch-timeout`
 - Environment: `npm_config_fetch_timeout`, `pnpm_config_fetch_timeout`, `NPM_CONFIG_FETCH_TIMEOUT`, `PNPM_CONFIG_FETCH_TIMEOUT`, `AUBE_FETCH_TIMEOUT`
 - .npmrc keys: `fetch-timeout`, `fetchTimeout`
 - Workspace YAML keys: `fetchTimeout`
 
-Per-request HTTP timeout, applied via `reqwest`'s single-knob
-`.timeout()` so it covers headers + body together. A request that
-exceeds this limit fails with a transport error, which is then
-retriable (see `fetchRetries`). Default matches npm's 5 minutes.
+Counts the wait for the response headers, and starts anew with every part
+of the body that arrives, as in npm, pnpm, and Bun. A large package on a slow
+link downloads for as long as it keeps moving, and the time spent on writing
+its files doesn't count. A request that reaches the limit fails with a
+transport error, which is then retried once. Set to `0` for no limit.
 
 Examples:
 
-- `aube add lodash --fetch-timeout=60000`
+- `aube add lodash --fetch-timeout=120000`
 
 ### `fetchStallTimeout` {#setting-fetchstalltimeout}
 
-Fail a request that delivers no data for this long (ms).
+An older name for `fetchTimeout` (ms).
 
 - Type: `int`
-- Default: `60000`
+- Default: `undefined`
 - Environment: `npm_config_fetch_stall_timeout`, `pnpm_config_fetch_stall_timeout`, `NPM_CONFIG_FETCH_STALL_TIMEOUT`, `PNPM_CONFIG_FETCH_STALL_TIMEOUT`, `AUBE_FETCH_STALL_TIMEOUT`
 - .npmrc keys: `fetch-stall-timeout`, `fetchStallTimeout`
 
-Idle timeout, applied via `reqwest`'s `.read_timeout()`. The clock
-resets on every chunk the registry delivers, so a large-but-progressing
-response is never cut off; only a connection that goes *silent* trips
-it. This is the bound that matters in practice, because `fetchTimeout`
-is a whole-request budget and a stalled stream burns all 5 minutes of
-it before anything fails.
-
-Applies to the wait for response headers as well as to the body, so a
-connection that is accepted and then never answered fails here too. Set
-to `0` to disable and rely on `fetchTimeout` alone.
+Means the same as `fetchTimeout`. With both set, the shorter one counts, and
+`0` leaves it to `fetchTimeout`.
 
 ### `fetchWarnTimeoutMs` {#setting-fetchwarntimeoutms}
 

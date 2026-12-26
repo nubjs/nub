@@ -2212,37 +2212,31 @@ examples = []
 npmShared = true
 
 [fetchTimeout]
-description = "Max time (ms) to wait for an HTTP request."
+description = "Fail a request when the registry stays silent for this long (ms)."
 type = "int"
-default = "300000"
+default = "60000"
 docs = """
-Per-request HTTP timeout, applied via `reqwest`'s single-knob
-`.timeout()` so it covers headers + body together. A request that
-exceeds this limit fails with a transport error, which is then
-retriable (see `fetchRetries`). Default matches npm's 5 minutes.
+Counts the wait for the response headers, and starts anew with every part
+of the body that arrives, as in npm, pnpm, and Bun. A large package on a slow
+link downloads for as long as it keeps moving, and the time spent on writing
+its files doesn't count. A request that reaches the limit fails with a
+transport error, which is then retried once. Set to `0` for no limit.
 """
 sources.cli = ["fetch-timeout"]
 sources.env = ["npm_config_fetch_timeout", "NPM_CONFIG_FETCH_TIMEOUT", "AUBE_FETCH_TIMEOUT"]
 sources.npmrc = ["fetch-timeout", "fetchTimeout"]
 sources.workspaceYaml = ["fetchTimeout"]
-examples = ["aube add lodash --fetch-timeout=60000"]
+examples = ["aube add lodash --fetch-timeout=120000"]
 npmShared = true
+explicitAccessor = true
 
 [fetchStallTimeout]
-description = "Fail a request that delivers no data for this long (ms)."
+description = "An older name for `fetchTimeout` (ms)."
 type = "int"
-default = "60000"
+default = "undefined"
 docs = """
-Idle timeout, applied via `reqwest`'s `.read_timeout()`. The clock
-resets on every chunk the registry delivers, so a large-but-progressing
-response is never cut off; only a connection that goes *silent* trips
-it. This is the bound that matters in practice, because `fetchTimeout`
-is a whole-request budget and a stalled stream burns all 5 minutes of
-it before anything fails.
-
-Applies to the wait for response headers as well as to the body, so a
-connection that is accepted and then never answered fails here too. Set
-to `0` to disable and rely on `fetchTimeout` alone.
+Means the same as `fetchTimeout`. With both set, the shorter one counts, and
+`0` leaves it to `fetchTimeout`.
 """
 sources.env = ["npm_config_fetch_stall_timeout", "NPM_CONFIG_FETCH_STALL_TIMEOUT", "AUBE_FETCH_STALL_TIMEOUT"]
 sources.npmrc = ["fetch-stall-timeout", "fetchStallTimeout"]

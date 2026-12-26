@@ -142,11 +142,11 @@ macro_rules! network_args {
             #[usage(long, value_name = "MS", global $(, $fetch)?)]
             pub fetch_retry_mintimeout: Option<u64>,
 
-            /// Time limit for one request, in milliseconds.
+            /// How long the registry may stay silent, in milliseconds.
             ///
             /// Overrides `fetchTimeout` / `fetch-timeout` from `.npmrc` /
-            /// `aube-workspace.yaml` when set. Covers the whole request
-            /// (headers and body together).
+            /// `aube-workspace.yaml` when set. A download that keeps
+            /// moving takes as long as it needs.
             #[usage(long, value_name = "MS", global $(, $fetch)?)]
             pub fetch_timeout: Option<u64>,
 

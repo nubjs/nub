@@ -3330,16 +3330,36 @@ fn fetch_policy_default_matches_settings_toml_declared_defaults() {
     // must match them verbatim so callers that skip
     // `FetchPolicy::from_ctx` still get the same behavior.
     let p = FetchPolicy::default();
-    assert_eq!(p.timeout_ms, 300_000);
-    assert_eq!(p.stall_timeout_ms, 60_000);
+    assert_eq!(p.timeout_ms, 60_000);
     assert_eq!(p.retries, 2);
     assert_eq!(p.retry_factor, 10);
     assert_eq!(p.retry_min_timeout_ms, 10_000);
     assert_eq!(p.retry_max_timeout_ms, 60_000);
-    assert!(
-        p.stall_timeout_ms < p.timeout_ms,
-        "the idle bound must trip before the whole-request budget, or it can never fire",
-    );
+}
+
+#[test]
+fn both_names_of_the_fetch_limit_set_one_limit() {
+    let limit = |npmrc: &[(&str, &str)]| {
+        let npmrc: Vec<_> = npmrc
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        FetchPolicy::from_ctx(&aube_settings::ResolveCtx::files_only(
+            &npmrc,
+            &Default::default(),
+        ))
+        .timeout_ms
+    };
+    assert_eq!(limit(&[]), 60_000);
+    assert_eq!(limit(&[("fetch-timeout", "600000")]), 600_000);
+    assert_eq!(limit(&[("fetch-stall-timeout", "90000")]), 90_000);
+    let both = |a, b| limit(&[("fetch-timeout", a), ("fetch-stall-timeout", b)]);
+    assert_eq!(both("600000", "90000"), 90_000);
+    // `0` leaves it to the other one, and only `fetch-timeout` can have no limit.
+    assert_eq!(both("600000", "0"), 600_000);
+    assert_eq!(both("0", "90000"), 90_000);
+    assert_eq!(limit(&[("fetch-stall-timeout", "0")]), 60_000);
+    assert_eq!(limit(&[("fetch-timeout", "0")]), 0);
 }
 
 #[test]
