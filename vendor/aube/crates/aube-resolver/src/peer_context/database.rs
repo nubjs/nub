@@ -1,15 +1,18 @@
-//! The links that a compatibility database adds to packages.
+//! The links that packages get beyond those of the lockfile.
 //!
 //! An entry's optional peer repairs an import that a package's manifest doesn't name. No
 //! package manager being mirrored knows of it, so it is part of no resolve and no
 //! lockfile: [`DatabasePeers::link`] adds it to the graph an install is about to link,
-//! wherever that graph comes from.
+//! wherever that graph comes from. So are the peers that the lockfile leaves out where a
+//! project has them from a path of its own ([`left_out_peers`]).
 
+use super::root_path::{copied_paths, left_out_peers};
 use super::{LockedPackage, LockfileGraph};
 use crate::package_ext::database_peers_by_package;
 use crate::resolve::{link_workspace_members, lockfile_member_links, unlink_workspace_members};
 use crate::{FxHashMap, FxHashSet, PackageExtension};
 use aube_lockfile::DirectDep;
+use aube_util::RootPathPeers;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -17,6 +20,7 @@ use std::path::Path;
 pub struct DatabasePeers<'a> {
     pub extensions: &'a [PackageExtension],
     pub resolve_from_workspace_root: bool,
+    pub root_path_peers: RootPathPeers,
     /// Each project finds them among its own packages, as with declared peers.
     pub lockfile_per_project: bool,
 }
@@ -31,6 +35,16 @@ enum Owner<'g> {
 }
 
 impl DatabasePeers<'_> {
+    /// The peers to link, by package: `peer -> range`.
+    fn wanted(&self, graph: &LockfileGraph) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut wanted = database_peers_by_package(graph, self.extensions);
+        for (key, peer, range) in left_out_peers(self.root_path_peers, graph) {
+            let peers = wanted.entry(key.clone()).or_default();
+            peers.insert(peer.clone(), range.clone());
+        }
+        wanted
+    }
+
     /// Link each package to the peers that the database has for it, where something above
     /// the package provides them. That is where a declared optional peer is found, and like
     /// one it installs nothing. With no provider the package's phantom eject decides how
@@ -40,7 +54,7 @@ impl DatabasePeers<'_> {
     /// package that a platform or `--prod` leaves out. `project_dir` has the members of the
     /// workspace, which the graph can name without holding a package for them.
     pub fn link(&self, graph: LockfileGraph, project_dir: &Path) -> LockfileGraph {
-        let peers = database_peers_by_package(&graph, self.extensions);
+        let peers = self.wanted(&graph);
         let peers: BTreeSet<&str> = peers
             .values()
             .flat_map(BTreeMap::keys)
@@ -81,7 +95,7 @@ impl DatabasePeers<'_> {
         let importers = graph.importers.values().flatten().map(|dep| &dep.name);
         let dependencies = graph.packages.values().flat_map(|p| p.dependencies.keys());
         let provided: FxHashSet<&String> = importers.chain(dependencies).collect();
-        let mut wanted = database_peers_by_package(graph, self.extensions);
+        let mut wanted = self.wanted(graph);
         for peers in wanted.values_mut() {
             peers.retain(|peer, _| provided.contains(peer));
         }
@@ -155,6 +169,12 @@ impl DatabasePeers<'_> {
                         };
                         providers.extend(provider.map(|(key, pkg)| (key.as_str(), pkg)));
                     }
+                }
+                if providers.is_empty() && graph.packages[key].peer_dependencies.contains_key(peer)
+                {
+                    let copied = copied_paths(self.root_path_peers, graph);
+                    let copied = copied.filter(|(_, pkg)| pkg.name == *peer);
+                    providers.extend(copied.map(|(key, pkg)| (key.as_str(), pkg)));
                 }
                 if let Some(provider) = preferred(providers) {
                     let tail = provider

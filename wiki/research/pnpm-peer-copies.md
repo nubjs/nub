@@ -116,6 +116,33 @@ This is what removes most copies, because a package no longer differs by whether
 
 `debug` names `supports-color` only in `peerDependenciesMeta`, which is where the majors differ.
 
+## A peer that the root has from a path
+
+A folder or an archive of the workspace's root is the root's alone in pnpm 11.18 and later. Another project that misses the peer gets the registry's package, in the version of what is at that path.
+
+Hoisting copies the root's specifier into the other project, where a path leads somewhere else. So pnpm replaces it by the version found there (`getHoistableRootDeps`, pnpm/pnpm#13387). A registry package in one project has a peer on `^1.0.0` here, the root has 1.1.0 of it, and the registry's highest is 1.2.0:
+
+| The root has it from | pnpm 10, 11 up to 11.17 | pnpm 11.18 and later | pnpm 12 |
+| --- | --- | --- | --- |
+| A folder (`file:`) | The install fails | The registry's 1.1.0 | The registry's 1.1.0 |
+| A link (`link:`) | The root's copy | The registry's 1.1.0 | The registry's 1.1.0 |
+| An archive | The install fails | The registry's 1.1.0 | The registry's 1.2.0 |
+| Git, a URL, `workspace:*` | The root's copy | The root's copy | The root's copy |
+
+The version of a folder counts whatever the peer's range is, and that of an archive in pnpm 11 only if it is in range. Without a version in the manifest the range decides. If nobody published the version, the install fails. Two things help then in pnpm 10, 11 and 12: declaring the dependency in the project that needs it too, or making it a project of the workspace that the root depends on with `workspace:*`. A path that an override gives is every project's.
+
+pnpm 11.29 and 12.23 also began to refuse a lockfile in which a package from the registry gets a folder or an archive (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`), on frozen and plain installs. They allow it for a project of the workspace, for an override, and where the project that has the package reaches the same path.
+
+An optional peer is where the releases disagree. pnpm 11 takes the registry's package if it has the root's version in range, and otherwise tries to link the root's copy, which 11.29 then refuses. pnpm 12 links the root's copy, and from 12.23 on refuses that lockfile on the next install. All of them accept a lockfile without the peer. The package still loads the root's copy then, since pnpm's store lies below the root's `node_modules`. It finds a folder or an archive of another project too, in `node_modules/.pnpm/node_modules`, but not what that project has from a `link:`.
+
+[[vendor/aube/crates/aube-util/src/engine_context.rs#RootPathPeers]] says which rule a project's pnpm has. A project that pins no version gets pnpm 12's, and Nub's own projects keep the root's copy. [[vendor/aube/crates/aube-resolver/src/peer_context/root_path.rs#OwnPath]] is what the resolver, the hoist and the binding ask. Nub differs from pnpm in three places:
+
+- An optional peer that only such a path provides stays out of the lockfile, and [[vendor/aube/crates/aube-resolver/src/peer_context/database.rs#DatabasePeers]] links the copy that pnpm would find. A conversion does the same with a required one, since it asks no registry.
+- If a package of the root has such a peer, pnpm 12 lets that copy stand in for another project's without the peer ([[pnpm-peer-copies#Collapsing a subset]]), and refuses the result. Nub keeps the two apart.
+- A path to a project of the workspace gives every project that project. pnpm accepts that in a lockfile, but takes the registry's package when it resolves.
+
+A lockfile that has the root's copy keeps installing, as the project's pnpm decides about it. The next install that resolves something corrects it.
+
 ## Collapsing a subset
 
 With `dedupe-peer-dependents`, a variant whose dependencies and resolved peers all appear in a larger variant of the same package collapses into it.
@@ -322,5 +349,6 @@ Revision history.
 - 2026-12-23 — Added which of its own peers a project gets from each package manager, and that a conversion adds them.
 - 2026-12-24 — Added what a peer on the name of a project takes in a Bun workspace.
 - 2026-12-24 — Added npm's `legacy-peer-deps`.
+- 2026-12-24 — Added what a project gets for a peer that the workspace's root has from a path.
 - 2026-12-24 — Added what `linkWorkspacePackages = false` does to a `bun.lock` that has the link.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.

@@ -453,6 +453,7 @@ fn linked(graph: LockfileGraph, policy: &DependencyPolicy) -> LockfileGraph {
     let peers = crate::DatabasePeers {
         extensions: &policy.package_extensions,
         resolve_from_workspace_root: true,
+        root_path_peers: Default::default(),
         lockfile_per_project: false,
     };
     peers.link(graph, std::path::Path::new("nowhere"))
@@ -621,6 +622,7 @@ async fn a_database_peer_is_the_projects_own_with_a_lockfile_per_project() {
     let peers = crate::DatabasePeers {
         extensions: &policy.package_extensions,
         resolve_from_workspace_root: false,
+        root_path_peers: Default::default(),
         lockfile_per_project: true,
     };
     let graph = peers.link(graph, std::path::Path::new("nowhere"));

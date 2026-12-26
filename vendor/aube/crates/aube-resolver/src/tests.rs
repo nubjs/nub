@@ -6116,6 +6116,7 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
         let peers = crate::DatabasePeers {
             extensions: &[entry],
             resolve_from_workspace_root: true,
+            root_path_peers: Default::default(),
             lockfile_per_project: false,
         };
         let graph = peers.link(graph, workspace.path());

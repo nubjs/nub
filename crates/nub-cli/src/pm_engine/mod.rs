@@ -1623,6 +1623,7 @@ fn apply_detached_config_scope() {
         c.database_extends_first = false;
         c.manifest_extensions = None;
         c.legacy_peer_deps = false;
+        c.root_path_peers = Default::default();
     });
 }
 
@@ -1701,6 +1702,10 @@ fn apply_config_scope_as(
         c.overrides_home = overrides_home;
         c.database_extends_first = matches!(role, Role::Pnpm | Role::Yarn);
         c.manifest_extensions = extensions;
+        c.root_path_peers = match role {
+            Role::Pnpm => c.pnpm_root_path_peers(),
+            _ => Default::default(),
+        };
     });
     // A pnpm workspace root can do without a `package.json`.
     let Some(manifest) = manifest else {

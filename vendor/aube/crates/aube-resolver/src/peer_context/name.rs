@@ -523,7 +523,8 @@ fn size(bound: &Bound, segments: &[Segments], node: usize) -> usize {
 /// same copy or as one that itself fits (pnpm's `isCompatibleAndHasMoreDeps`). That
 /// recursion lets a package whose dependency carries a peer absorb the copy whose
 /// dependency does not, while a dependency bound to another version of a peer keeps
-/// the two apart. A pair reached twice counts as fitting, which ends a cycle.
+/// the two apart. So does a peer that `larger` alone has, from a path of its own
+/// project. A pair reached twice counts as fitting, which ends a cycle.
 pub(super) fn fits(bound: &Bound, segments: &[Segments], smaller: usize, larger: usize) -> bool {
     let mut seen: FxHashSet<(usize, usize)> = FxHashSet::default();
     let mut pending = vec![(smaller, larger)];
@@ -533,6 +534,15 @@ pub(super) fn fits(bound: &Bound, segments: &[Segments], smaller: usize, larger:
                 .keys()
                 .any(|peer| !segments[larger].contains_key(peer))
         {
+            return false;
+        }
+        let is_new = |name: &str| bound.nodes[smaller].edges.iter().all(|it| it.name != name);
+        let is_own_path = |target: Target| {
+            let node = target.node().map(|node| &bound.nodes[node]);
+            node.is_some_and(|node| !bound.packages[node.package].is_shared)
+        };
+        let mut gained = bound.nodes[larger].edges.iter();
+        if gained.any(|edge| is_own_path(edge.target) && is_new(edge.name)) {
             return false;
         }
         for edge in &bound.nodes[smaller].edges {
@@ -627,7 +637,8 @@ fn emit(
 
 /// What an edge writes for the copy it leads to: the copy's key without the name.
 /// A git or tarball package can be keyed apart from the URL its dependents write,
-/// so an edge to a package whose key took no peers keeps its own.
+/// so an edge to a package whose key took no peers keeps its own, without any that the
+/// package came with: one with peers and one without can end up under the same key.
 fn tail(bound: &Bound, keys: &[Rc<str>], edge: &Edge) -> String {
     let Some(node) = edge.target.node() else {
         return edge.tail.to_string();
@@ -635,7 +646,11 @@ fn tail(bound: &Bound, keys: &[Rc<str>], edge: &Edge) -> String {
     let key = &keys[node];
     let unchanged = bound.packages[bound.nodes[node].package].key == &**key;
     if unchanged && !edge.tail.is_empty() {
-        return edge.tail.to_string();
+        let own = match key.contains('(') {
+            true => edge.tail,
+            false => canonical_tail(edge.tail),
+        };
+        return own.to_string();
     }
     key.strip_prefix(edge.name)
         .and_then(|rest| rest.strip_prefix('@'))

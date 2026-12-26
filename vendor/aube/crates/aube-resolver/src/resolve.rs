@@ -40,6 +40,7 @@ impl Resolver {
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
             hoisting: self.peer_hoisting,
+            root_path_peers: self.root_path_peers,
             auto_install_peers: self.auto_install_peers,
             optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
             parent_replaces_dependency: false,
