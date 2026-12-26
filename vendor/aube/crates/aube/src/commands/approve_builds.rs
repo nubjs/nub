@@ -76,7 +76,8 @@ pub async fn run(args: ApproveBuildsArgs) -> miette::Result<()> {
     // scripts. The scoped form of rebuild is exactly the right shape —
     // it runs only the named deps' scripts and skips the root lifecycle
     // hooks; the approvals just written are what let them run.
-    super::rebuild::rebuild_project(&cwd, &approved, None).await
+    let approved = super::rebuild::Rebuild::Named(&approved);
+    super::rebuild::rebuild_project(&cwd, approved, None).await
 }
 
 /// Approve builds for the current project and return the GRAPH names to

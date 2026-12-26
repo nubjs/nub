@@ -485,6 +485,28 @@ pub(crate) fn plain_ranges(ctx: &aube_settings::ResolveCtx<'_>) -> aube_util::pk
     }
 }
 
+/// The folder that a path in a selector starts from.
+fn selector_folder(workspace_root: &Path) -> miette::Result<PathBuf> {
+    let cwd = crate::dirs::cwd()?;
+    let project = crate::dirs::find_project_root(&cwd);
+    let project = project.filter(|project| project.starts_with(workspace_root));
+    Ok(project.unwrap_or(cwd))
+}
+
+/// Have `filter` select the root of the workspace, beside the projects that it names. pnpm's
+/// `install --workspace-root` does that, and `-r` adds none to it.
+pub fn add_workspace_root(
+    filter: &mut aube_workspace::selector::EffectiveFilter,
+) -> miette::Result<()> {
+    let root = find_workspace_root(&crate::dirs::cwd()?).wrap_err("--workspace-root")?;
+    let from = workspace_importer_path(&selector_folder(&root)?, &root)?;
+    if std::mem::take(&mut filter.recursive) {
+        filter.filters.clear();
+    }
+    filter.filters.push(format!("{{{from}}}"));
+    Ok(())
+}
+
 /// [`select_projects`] with the graph that orders what it selected.
 pub fn select_workspace(
     workspace_root: &Path,
@@ -492,10 +514,7 @@ pub fn select_workspace(
     filter: &aube_workspace::selector::EffectiveFilter,
     command: &str,
 ) -> miette::Result<aube_workspace::selector::Selection> {
-    let cwd = crate::dirs::cwd()?;
-    let prefix = crate::dirs::find_project_root(&cwd)
-        .filter(|project| project.starts_with(workspace_root))
-        .unwrap_or(cwd);
+    let prefix = selector_folder(workspace_root)?;
     let root = if matches!(command, "add" | "run" | "exec" | "test") {
         aube_workspace::RootSelection::AutoExclude
     } else {

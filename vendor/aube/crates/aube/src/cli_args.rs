@@ -25,7 +25,7 @@ macro_rules! lockfile_args {
             #[usage(long, $($hide,)? conflicts("--no-frozen-lockfile", "--prefer-frozen-lockfile"))]
             pub frozen_lockfile: bool,
 
-            /// Resolve again and update the lockfile, keeping the versions it has.
+            /// Update the lockfile when it is out of date, in CI too.
             #[usage(long, $($hide,)? conflicts("--frozen-lockfile", "--prefer-frozen-lockfile"))]
             pub no_frozen_lockfile: bool,
 

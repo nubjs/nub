@@ -833,6 +833,12 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
 
 fn run_dedupe(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(DedupeCli, typed, args);
+    if verb.ignore_pnpmfile.is_some() {
+        super::note_explicit_pnpmfile_choice();
+    }
+    if verb.lockfile_only {
+        super::note_project_lockfile_is_named();
+    }
     let session = super::engine_session(globals.dir.as_deref())?;
     // `--check` writes nothing (diff + exit code only) and stays usable on
     // yarn projects; a real dedupe re-resolves and rewrites the lockfile.
@@ -1602,6 +1608,8 @@ pub struct InstallFlags {
     /// family on every install, and no `pnpm:devPreinstall`. Not a CLI flag: set only by the `npm` shim's
     /// install routing, alongside [`Self::allow_all_builds`].
     pub npm_lifecycle: bool,
+    /// `--workspace-root`: select the root beside what `filter` does.
+    pub workspace_root: bool,
     /// Workspace selectors (`--filter`/`-r`/…), routed through the same
     /// `EffectiveFilter` path the registry verbs (`add`/`remove`/`update`) use.
     pub filter: WorkspaceFilterFlags,
@@ -1716,12 +1724,13 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
 
 /// The rest of [`run_install`], for a command that has the session already.
 fn install_in(session: &EngineSession, flags: InstallFlags) -> Result<Exit> {
-    if let Some(code) = settled_empty_selection(
-        &flags.output,
-        session,
-        &flags.filter.effective_filter(),
-        "install",
-    ) {
+    let mut filter = flags.filter.effective_filter();
+    if flags.workspace_root
+        && let Err(report) = aube::commands::add_workspace_root(&mut filter)
+    {
+        return Ok(Exit::of(Err(report)));
+    }
+    if let Some(code) = settled_empty_selection(&flags.output, session, &filter, "install") {
         return Ok(Exit::of(Ok(Some(code))));
     }
 
@@ -1832,7 +1841,7 @@ fn install_in(session: &EngineSession, flags: InstallFlags) -> Result<Exit> {
     // `workspace_filter` — the same field `aube install --filter` sets in
     // `run_install_command` (vendor/aube lib.rs) and feeds to
     // `discover_workspace_plan`.
-    opts.workspace_filter = flags.filter.effective_filter();
+    opts.workspace_filter = filter;
     opts.stays_in_project = flags.stays_in_project;
 
     let yarn = yarn_detected(session);

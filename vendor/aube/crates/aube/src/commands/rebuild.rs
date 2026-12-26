@@ -29,6 +29,29 @@ pub struct RebuildArgs {
     /// scripts aren't approved is skipped.
     #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
+    /// Build only what hasn't been built yet, as after `--ignore-scripts`.
+    ///
+    /// If you name packages, those are built in any case.
+    #[usage(long)]
+    pub pending: bool,
+}
+
+/// Which of the packages that a rebuild covers it builds.
+#[derive(Clone, Copy)]
+pub(super) enum Rebuild<'a> {
+    All,
+    Pending,
+    Named(&'a [String]),
+}
+
+impl RebuildArgs {
+    fn wanted(&self) -> Rebuild<'_> {
+        match &*self.packages {
+            [] if self.pending => Rebuild::Pending,
+            [] => Rebuild::All,
+            names => Rebuild::Named(names),
+        }
+    }
 }
 
 pub async fn run(
@@ -41,12 +64,12 @@ pub async fn run(
     let project_dir = crate::dirs::project_or_workspace_root()?;
     let root = super::lockfile_project_dir(&project_dir);
     if root == project_dir {
-        return rebuild_project(&root, &args.packages, None).await;
+        return rebuild_project(&root, args.wanted(), None).await;
     }
     // A project of a shared lockfile was installed from the root: rebuild its own
     // dependencies there.
     let importer = super::workspace_importer_path(&root, &project_dir)?;
-    rebuild_project(&root, &args.packages, Some(&[importer])).await
+    rebuild_project(&root, args.wanted(), Some(&[importer])).await
 }
 
 /// Rebuild the project at `project_dir`. `importers` narrows the
@@ -54,23 +77,22 @@ pub async fn run(
 /// `pnpm rebuild` does; `None` takes every dependency in the lockfile.
 pub(super) async fn rebuild_project(
     project_dir: &Path,
-    packages: &[String],
+    wanted: Rebuild<'_>,
     importers: Option<&[String]>,
 ) -> miette::Result<()> {
-    rebuild_with(project_dir, packages, importers, &BTreeSet::new()).await
+    rebuild_with(project_dir, wanted, importers, &BTreeSet::new()).await
 }
 
 /// [`rebuild_project`], and what is at the dep paths `moved` as well.
 async fn rebuild_with(
     project_dir: &Path,
-    packages: &[String],
+    wanted: Rebuild<'_>,
     importers: Option<&[String]>,
     moved: &BTreeSet<String>,
 ) -> miette::Result<()> {
-    let selected = if packages.is_empty() {
-        None
-    } else {
-        Some(packages.iter().cloned().collect::<HashSet<String>>())
+    let selected = match wanted {
+        Rebuild::Named(names) => Some(names.iter().cloned().collect::<HashSet<String>>()),
+        Rebuild::All | Rebuild::Pending => None,
     };
 
     // A root holding only `pnpm-workspace.yaml` is valid, as install accepts.
@@ -201,6 +223,12 @@ async fn rebuild_with(
                 &aube_dir, dep_path, &pkg.name, max_length, placements,
             )
         };
+        if matches!(wanted, Rebuild::Pending) {
+            targets.retain(|dep_path| {
+                let pkg = &graph.packages[dep_path];
+                !super::install::build_ended(&dir_of(dep_path, pkg), &pkg.name)
+            });
+        }
         let default_trust_enabled = aube_settings::resolved::default_trust(&settings_ctx);
         let default_trust_floor = if default_trust_enabled {
             let last_install = crate::state::read_build_keys(&cwd).unwrap_or_default();
@@ -292,7 +320,7 @@ async fn rebuild_with(
                         moved.retain(|dep_path| {
                             was_built.contains(relinked.packages[dep_path].name.as_str())
                         });
-                        return Box::pin(rebuild_with(project_dir, packages, importers, &moved))
+                        return Box::pin(rebuild_with(project_dir, wanted, importers, &moved))
                             .await;
                     }
                     if let Some(pkg) = misplaced(&targets) {
@@ -486,13 +514,13 @@ async fn run_filtered(
         // one pass, as pnpm does.
         if let Some(importers) = root_lockfile_importers(&root, &matched)? {
             super::retarget_cwd(&root)?;
-            return rebuild_project(&root, &args.packages, Some(&importers)).await;
+            return rebuild_project(&root, args.wanted(), Some(&importers)).await;
         }
         let mut ignored_builds = None;
         for pkg in matched {
             super::retarget_cwd(&pkg.dir)?;
             super::install::defer_ignored_builds(
-                Box::pin(rebuild_project(&pkg.dir, &args.packages, None)).await,
+                Box::pin(rebuild_project(&pkg.dir, args.wanted(), None)).await,
                 &mut ignored_builds,
             )?;
         }

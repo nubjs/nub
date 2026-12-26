@@ -1450,7 +1450,7 @@ pub enum Command {
         #[usage(long)]
         frozen_lockfile: bool,
 
-        /// Resolve again and update the lockfile, keeping the versions it has.
+        /// Update the lockfile when it is out of date, in CI too.
         #[usage(long, conflicts("--frozen-lockfile"))]
         no_frozen_lockfile: bool,
 
@@ -1542,6 +1542,10 @@ pub enum Command {
         /// Run as if started in this directory.
         #[usage(short = 'C', long = "dir", value_name = "DIR")]
         dir: Option<PathBuf>,
+
+        /// Install the dependencies of the workspace root.
+        #[usage(short = 'w', long)]
+        workspace_root: bool,
 
         #[usage(flatten)]
         filter: crate::pm_engine::WorkspaceFilterFlags,
@@ -3192,6 +3196,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             shamefully_hoist,
             registry,
             dir,
+            workspace_root,
             filter,
             output,
             age_gate,
@@ -3223,6 +3228,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 dir,
                 allow_all_builds: false,
                 npm_lifecycle: false,
+                workspace_root,
                 filter,
                 output,
             })

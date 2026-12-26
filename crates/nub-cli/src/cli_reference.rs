@@ -768,11 +768,6 @@ const LEFT_OUT: &[(&[&str], &[&str], &str)] = &[
         "a setting does the same, and no help names them",
     ),
     (
-        &["install"],
-        &["-w"],
-        "without packages, an install covers the whole workspace anyway",
-    ),
-    (
         &["ci"],
         &[
             "--frozen-lockfile",
