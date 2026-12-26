@@ -4312,6 +4312,7 @@ impl<'a> ResolveDriver<'a> {
                 bundled_packages: locked_pkg.bundled_packages.clone(),
                 deprecated: locked_pkg.deprecated.clone(),
                 applied_extension: locked_pkg.applied_extension.clone(),
+                npm_patch: locked_pkg.npm_patch.clone(),
             };
             // A lockfile from npm, bun or yarn records the peers the manifest
             // declares, so reuse makes the repairs a fresh resolve makes.

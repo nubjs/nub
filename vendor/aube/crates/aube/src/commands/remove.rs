@@ -241,7 +241,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         .unwrap_or(aube_lockfile::LockfileKind::Aube);
     let patch_status = existing
         .as_ref()
-        .map(|graph| install::check_patch_drift(&cwd, graph, lockfile_kind))
+        .map(|graph| crate::patches::patch_drift(&cwd, graph, lockfile_kind, false))
         .transpose()?;
     let mut graph = existing
         .as_ref()

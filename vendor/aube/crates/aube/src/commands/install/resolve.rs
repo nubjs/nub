@@ -695,14 +695,12 @@ fn lockfile_config_drift(
     kind: LockfileKind,
     config: &LockfileConfig<'_>,
 ) -> miette::Result<Option<ConfigDrift>> {
-    let (patch_paths, patch_hashes) = crate::patches::effective_patch_config(cwd)?;
+    let patches = crate::patches::patch_drift(cwd, graph, kind, config.frozen)?;
     let stale = |status: DriftStatus| match status {
         DriftStatus::Stale { reason } => Some(reason),
         DriftStatus::Fresh => None,
     };
-    if let Some(reason) =
-        stale(graph.check_patched_dependencies_drift(kind, &patch_paths, &patch_hashes))
-    {
+    if let Some(reason) = stale(patches) {
         return Ok(Some(ConfigDrift {
             what: "patch configuration",
             reason,
@@ -2075,26 +2073,6 @@ pub(super) async fn select_lockfile_result(
             Ok(usable.ok_or_else(|| aube_lockfile::Error::NotFound(cwd.to_path_buf())))
         }
     }
-}
-
-/// Patch-config drift for a caller outside the install pipeline
-/// (`remove`'s lockfile-trim fast path). The install modes above run the
-/// same comparison inline. It has to be the hash-aware check: a pnpm
-/// lockfile records each patch as a content hash, and nub's reader keeps
-/// that hash rather than a path, so a path-map comparison would report
-/// every recorded pnpm patch as missing.
-pub(crate) fn check_patch_drift(
-    cwd: &Path,
-    graph: &LockfileGraph,
-    kind: LockfileKind,
-) -> miette::Result<DriftStatus> {
-    let (effective_patch_paths, effective_patch_hashes) =
-        crate::patches::effective_patch_config(cwd)?;
-    Ok(graph.check_patched_dependencies_drift(
-        kind,
-        &effective_patch_paths,
-        &effective_patch_hashes,
-    ))
 }
 
 /// The overrides of the project and those its lockfile was made with.

@@ -131,26 +131,26 @@ fn relink_file_dependencies<'a>(
     }
 }
 
-/// Whether the lockfile at `path` says which `packageExtensions` it was written with, which
-/// npm 12 began. Version 4 doesn't tell: an older npm keeps it and drops the record.
-pub fn records_extensions(path: &Path) -> bool {
+/// Whether the lockfile at `path` says which `packageExtensions` or patches it was written
+/// with, which npm 12 began. Version 4 doesn't tell: an older npm keeps it and drops both.
+pub fn is_from_npm_12(path: &Path) -> bool {
     #[derive(serde::Deserialize)]
-    struct Header {
-        packages: Packages,
-    }
-    #[derive(serde::Deserialize)]
-    struct Packages {
-        #[serde(rename = "")]
-        root: Root,
+    struct Lockfile {
+        packages: BTreeMap<String, Entry>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Root {
+    struct Entry {
         package_extensions_hash: Option<serde::de::IgnoredAny>,
+        patched: Option<serde::de::IgnoredAny>,
     }
-    let header = crate::read_lockfile(path).ok();
-    let header = header.and_then(|content| serde_json::from_str::<Header>(&content).ok());
-    header.is_some_and(|header| header.packages.root.package_extensions_hash.is_some())
+    let Ok(content) = crate::read_lockfile(path) else {
+        return false;
+    };
+    let is_newer =
+        |entry: &Entry| entry.package_extensions_hash.is_some() || entry.patched.is_some();
+    serde_json::from_str::<Lockfile>(&content)
+        .is_ok_and(|file| file.packages.values().any(is_newer))
 }
 
 fn parse_raw(
@@ -526,6 +526,8 @@ fn build_graph(
                 deprecated: package_entry.deprecated.clone(),
                 applied_extension: (package_entry.package_extensions_applied.as_ref())
                     .map(|record| Box::new(crate::AppliedExtension::from_npm(record))),
+                npm_patch: (package_entry.patched.clone())
+                    .and_then(|record| serde_json::from_value(record).ok()),
                 bundled_dependencies: package_entry.bundle_dependencies.clone(),
                 ..Default::default()
             },

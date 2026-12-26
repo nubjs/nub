@@ -3466,19 +3466,17 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         hasher.update(b"\x1e");
     }
     hasher.update(b"\0");
-    // Patches dir. patch-commit and patch-remove touch patches in
-    // `<project>/patches/` and `.aube-patches.json`. Old fast path
-    // did not hash either. User edits a patch file, next install
-    // says up-to-date, node_modules still has old patched content.
+    // The files of the declared patches, wherever they are. The declarations themselves are
+    // in files hashed above.
     hasher.update(b"patches=");
-    let patches_sidecar_name = format!(".{}-patches.json", aube_util::embedder().name);
-    let patches_sidecar = project_dir.join(&patches_sidecar_name);
-    if let Ok(bytes) = std::fs::read(&patches_sidecar) {
-        hasher.update(patches_sidecar_name.as_bytes());
+    let declared = crate::patches::load_declared_patch_paths(project_dir).unwrap_or_default();
+    for file in declared.values() {
+        hasher.update(file.as_bytes());
         hasher.update(b"\x1f");
-        hasher.update(&bytes);
+        hasher.update(&std::fs::read(project_dir.join(file)).unwrap_or_default());
         hasher.update(b"\x1e");
     }
+    // Those of patch-package, which the project's own `postinstall` applies.
     let patches_dir = project_dir.join("patches");
     if let Ok(entries) = std::fs::read_dir(&patches_dir) {
         let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();

@@ -184,6 +184,8 @@ struct WriteNpmPackage<'a> {
     package_extensions_hash: Option<&'a str>,
     /// See [`crate::AppliedExtension`].
     package_extensions_applied: Option<serde_json::Value>,
+    /// See [`crate::NpmPatch`].
+    patched: Option<serde_json::Value>,
     /// npm v3 `devOptional: true`: no pure-production path exists, but
     /// neither `dev` nor `optional` holds on every path, as when one path
     /// is dev and another optional. Emitting `dev` and `optional` there
@@ -265,6 +267,7 @@ impl Serialize for WriteNpmPackage<'_> {
             in_bundle,
             package_extensions_hash,
             package_extensions_applied,
+            patched,
             dev_optional,
             whole,
         } = self;
@@ -302,6 +305,7 @@ impl Serialize for WriteNpmPackage<'_> {
                 "packageExtensionsApplied",
                 package_extensions_applied.as_ref(),
             ),
+            ("patched", patched.as_ref()),
         ];
         let ranges = [
             ("dependencies", dependencies),
@@ -998,6 +1002,8 @@ pub(crate) fn render(
                 in_bundle: in_bundle.contains(install_path),
                 package_extensions_applied: (pkg.applied_extension.as_deref())
                     .and_then(crate::AppliedExtension::to_npm),
+                patched: (pkg.npm_patch.as_deref())
+                    .and_then(|patch| serde_json::to_value(patch).ok()),
                 ..metadata.into()
             },
         );
@@ -1041,10 +1047,12 @@ pub(crate) fn render(
         );
     }
     let header = &graph.npm_header;
-    let is_extended = header.package_extensions_hash.is_some()
-        || packages
-            .values()
-            .any(|entry| entry.package_extensions_applied.is_some());
+    let needs_npm_12 = |entry: &WriteNpmPackage| {
+        entry.package_extensions_hash.is_some()
+            || entry.package_extensions_applied.is_some()
+            || entry.patched.is_some()
+    };
+    let is_4 = header.lockfile_version == Some(4) || packages.values().any(needs_npm_12);
     let copies = existing.copies();
     for install_path in placed.keys().chain(&shipped) {
         if let Some(package) = packages.get_mut(install_path)
@@ -1055,7 +1063,7 @@ pub(crate) fn render(
         }
     }
 
-    let (lockfile_version, name, version) = if is_extended || header.lockfile_version == Some(4) {
+    let (lockfile_version, name, version) = if is_4 {
         (4, &header.name, &header.version)
     } else {
         (

@@ -147,9 +147,14 @@ impl Existing {
             let source = |it| super::source::local_git_source_from_resolved(it);
             same("resolved") && text(entry, "resolved").and_then(source).is_some()
         };
-        let holds = ["name", "version", "link", "packageExtensionsApplied"]
-            .into_iter()
-            .all(same)
+        let own = [
+            "name",
+            "version",
+            "link",
+            "packageExtensionsApplied",
+            "patched",
+        ];
+        let holds = own.into_iter().all(same)
             && is_known("resolved")
             && (is_known("integrity") || is_same_commit())
             && SECTIONS.into_iter().all(has_all);

@@ -10942,6 +10942,242 @@ fn an_npm_or_bun_lockfile_records_what_the_projects_extensions_did() {
     }
 }
 
+/// Says which patch it has.
+const PATCHABLE: &str = "try { module.exports = require('fs')
+    .readFileSync(__dirname + '/patched.txt', 'utf8').trim() } catch { module.exports = '' }";
+
+/// A patch that adds the file which [`PATCHABLE`] reads.
+fn adds_patched_txt(text: &str) -> String {
+    format!("--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+{text}\n")
+}
+
+/// `patch-commit` writes to `patches/`, and Yarn to `.yarn/patches/`. A patch counts by where
+/// the project declares it, so an install after an edit of either one applies the new text.
+#[test]
+fn an_edited_patch_is_applied_wherever_its_file_is() {
+    let registry = Registry::start(&[Package {
+        spec: "lib@1.0.0",
+        source: PATCHABLE,
+        ..Default::default()
+    }]);
+    for manager in ["", "pnpm@11.29.1"] {
+        for file in ["patches/lib.patch", ".yarn/patches/lib.patch", "lib.patch"] {
+            let project = registry.project();
+            let mut manifest = json!({ "name": "app", "dependencies": { "lib": "1.0.0" } });
+            let patches = json!({ "lib@1.0.0": file });
+            if manager.is_empty() {
+                manifest["patchedDependencies"] = patches;
+            } else {
+                manifest["packageManager"] = manager.into();
+                let yaml = json!({ "patchedDependencies": patches });
+                project.write("pnpm-workspace.yaml", &yaml.to_string());
+            }
+            project.write("package.json", &manifest.to_string());
+            for text in ["one", "two"] {
+                project.write(file, &adds_patched_txt(text));
+                let said = project.nub_outside_ci(&["install"]);
+                assert_eq!(project.load("lib"), text, "{manager}, {file}: {said}");
+                let said = project.nub_outside_ci(&["install"]);
+                assert!(
+                    said.contains("Already up to date"),
+                    "{manager}, {file}: {said}"
+                );
+            }
+        }
+    }
+}
+
+/// npm 12 applies the `patchedDependencies` of `package.json` and records each package's
+/// patch, by path and hash, so a frozen install refuses a lockfile with others. Older ones
+/// ignore the field and drop the record: a lockfile without any installs as it is wherever
+/// the project doesn't pin a newer npm, and the next plain install writes them.
+#[test]
+fn an_npm_lockfile_records_the_projects_patches() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "lib@1.0.0",
+            source: PATCHABLE,
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let file = "package-lock.json";
+    project.write("one.patch", &adds_patched_txt("one"));
+    let declare = |manager: &str, patch: &str| {
+        let mut manifest = json!({ "name": "app", "dependencies": { "lib": "1.0.0" } });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        if !patch.is_empty() {
+            manifest["patchedDependencies"] = json!({ "lib@1.0.0": patch });
+        }
+        project.write("package.json", &manifest.to_string());
+    };
+    let locked = || {
+        let lockfile = serde_json::from_str::<Value>(&project.read(file)).unwrap();
+        let record = lockfile["packages"]["node_modules/lib"]["patched"].clone();
+        (lockfile["lockfileVersion"].as_u64().unwrap(), record)
+    };
+    let (npm_11, npm_12) = ("npm@11.21.3", "npm@12.2.3");
+    let frozen = ["install", "--frozen-lockfile"];
+
+    declare(npm_11, "one.patch");
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.load("lib"), "one");
+    assert_eq!(locked(), (3, Value::Null));
+    let without = project.read(file);
+    declare("", "one.patch");
+    project.nub(&frozen);
+    assert_eq!(project.read(file), without);
+    declare(npm_12, "one.patch");
+    let refused = one_line(&project.nub_fails(&frozen));
+    let reason = "the lockfile doesn't record the patch of lib@1.0.0";
+    assert!(refused.contains(reason), "{refused}");
+
+    declare("", "one.patch");
+    project.nub_outside_ci(&["install"]);
+    let recorded = project.read(file);
+    let (version, record) = locked();
+    assert_eq!((version, &record["path"]), (4, &"one.patch".into()));
+    let integrity = record["integrity"].as_str().unwrap();
+    assert!(integrity.starts_with("sha512-"), "{recorded}");
+    declare(npm_12, "one.patch");
+    project.nub(&frozen);
+    for (args, others) in [(["add", "other"], 1), (["remove", "other"], 0)] {
+        project.nub_outside_ci(&args);
+        assert_eq!(locked(), (4, record.clone()), "{args:?}");
+        assert_eq!(
+            project.read(file).matches("node_modules/other").count(),
+            others
+        );
+        project.nub(&frozen);
+    }
+    assert_eq!(project.read(file), recorded);
+
+    let two = |file| project.write(file, &adds_patched_txt("two"));
+    two("one.patch");
+    two("two.patch");
+    let changed = "the patch of lib@1.0.0 changed since the lockfile was written";
+    let gone = "package.json no longer has the patch of lib@1.0.0";
+    for (patch, reason, loaded) in [
+        ("one.patch", changed, "two"),
+        ("two.patch", changed, "two"),
+        ("", gone, ""),
+        ("two.patch", reason, "two"),
+    ] {
+        declare(npm_12, patch);
+        let refused = one_line(&project.nub_fails(&frozen));
+        assert!(refused.contains(reason), "{patch}: {refused}");
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("lib"), loaded, "{patch}");
+        let (version, record) = locked();
+        let path = record["path"].as_str().unwrap_or_default();
+        assert_eq!((version, path), (4, patch));
+        project.nub(&frozen);
+    }
+
+    let recorded = locked();
+    declare(npm_11, "two.patch");
+    project.nub_outside_ci(&["add", "other"]);
+    assert_eq!(locked(), recorded, "a lockfile that npm 12 wrote");
+
+    let archive = registry.root.join("src/lib@1.0.0/package.tgz");
+    std::fs::copy(archive, project.dir.join("lib.tgz")).unwrap();
+    let manifest = json!({
+        "name": "app",
+        "dependencies": { "lib": "file:lib.tgz" },
+        "patchedDependencies": { "lib@1.0.0": "two.patch" },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.load("lib"), "two");
+    assert_eq!(locked(), (4, Value::Null), "npm doesn't patch an archive");
+    project.nub(&frozen);
+}
+
+/// npm finds a patch by the name of the package's folder, which an alias changes. pnpm and
+/// Bun go by the name that the package has in the registry. A key that finds nothing in an
+/// npm project goes by that one too: npm refuses it, and Nub up to 0.11.9 wrote it.
+#[test]
+fn an_npm_project_patches_an_alias_by_its_own_name() {
+    let registry = Registry::start(&[Package {
+        spec: "lib@1.0.0",
+        source: PATCHABLE,
+        ..Default::default()
+    }]);
+    let project = |manager: &str, names: &[&str], key: Option<&str>| {
+        let project = registry.project();
+        let range = |name: &&str| {
+            if *name == "lib" {
+                "1.0.0"
+            } else {
+                "npm:lib@1.0.0"
+            }
+        };
+        let dependencies: serde_json::Map<_, _> = (names.iter())
+            .map(|name| (name.to_string(), range(name).into()))
+            .collect();
+        let mut manifest = json!({ "name": "app", "packageManager": manager,
+            "dependencies": dependencies });
+        if let Some(key) = key {
+            manifest["patchedDependencies"] = json!({ key: "one.patch" });
+        }
+        project.write("one.patch", &adds_patched_txt("one"));
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install"]);
+        project
+    };
+    let (npm, both) = ("npm@12.2.3", ["lib", "alias"]);
+    for (manager, names, key, patched) in [
+        (npm, &both[..], "lib", &["lib"][..]),
+        (npm, &both, "lib@1.0.0", &["lib"]),
+        (npm, &both, "alias@^1.0.0", &["alias"]),
+        (npm, &["alias"], "lib@1.0.0", &["alias"]),
+        ("bun@1.5.0", &both, "lib@1.0.0", &both),
+    ] {
+        let project = project(manager, names, Some(key));
+        for args in ["install", "ci"] {
+            project.nub(&[args]);
+            for name in names {
+                let expected = if patched.contains(name) { "one" } else { "" };
+                assert_eq!(
+                    project.load(name),
+                    expected,
+                    "{manager}, {key}: {args}, {name}"
+                );
+            }
+        }
+    }
+
+    for (manager, names, asked, key) in [
+        (npm, &both[..], "alias", "alias@1.0.0"),
+        (npm, &both, "lib", "lib@1.0.0"),
+        (npm, &["alias"], "lib", "alias@1.0.0"),
+        ("bun@1.5.0", &["alias"], "alias", "lib@1.0.0"),
+    ] {
+        let project = project(manager, names, None);
+        project.nub(&["patch", &format!("{asked}@1.0.0"), "--edit-dir", "edits"]);
+        project.write("edits/patched.txt", "edited");
+        project.nub_outside_ci(&["patch-commit", "edits"]);
+        let name = key.split('@').next().unwrap();
+        let loaded = if manager == npm { name } else { "alias" };
+        assert_eq!(project.load(loaded), "edited", "{manager}: {asked}");
+        let manifest = serde_json::from_str::<Value>(&project.read("package.json")).unwrap();
+        let patches = manifest["patchedDependencies"].as_object().unwrap();
+        assert_eq!(
+            patches.keys().collect::<Vec<_>>(),
+            [key],
+            "{manager}: {asked}"
+        );
+        project.nub(&["ci"]);
+        assert_eq!(project.load(loaded), "edited", "{manager}: {asked}");
+    }
+}
+
 /// `wrap` declares no peers, and `lib` below it renders with the `react` of whoever
 /// installs `wrap`. Earlier releases wrote one `wrap` for both members, bound to the
 /// first one's `react`. Such a lockfile installs as written, and the next resolve gives
