@@ -1,6 +1,6 @@
 use super::bin_linking::{
     LinkAllBinsInput, ManagedBinLinks, bin_links_changed_by_scripts, is_built, link_all_bins,
-    packages_in, remove_undeclared_bin_links, unbuilt_links,
+    materialized_pkg_dir, packages_in, remove_undeclared_bin_links, unbuilt_links,
 };
 use super::dep_selection::DepSelection;
 use super::lifecycle::{
@@ -52,6 +52,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) default_trust_floor: &'a super::default_trust::DefaultTrustFloor,
     pub(super) jail_policy: &'a JailBuildPolicy,
     pub(super) stats: &'a aube_linker::LinkStats,
+    /// See [`crate::patch_package::patched_packages`].
+    pub(super) patched: &'a BTreeSet<String>,
     pub(super) managed_bin_links: &'a ManagedBinLinks,
     pub(super) node_linker: aube_linker::NodeLinker,
     /// Whether the linker put the packages in the shared store: what it did,
@@ -280,6 +282,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         default_trust_floor,
         jail_policy,
         stats,
+        patched,
         managed_bin_links,
         node_linker,
         shared_store,
@@ -572,6 +575,33 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             let phase_start = std::time::Instant::now();
             relink_bins(graph_for_link)?;
             phase_timings.record("relink_bins", phase_start.elapsed());
+        }
+    }
+
+    // What the project patches gets files of its own, whether a hook below applies the
+    // patches or somebody does it later. A restored build shares its files with the
+    // side-effects cache, so this waits for the builds.
+    for (dep_path, pkg) in &graph_for_link.packages {
+        if !patched.contains(&pkg.name) {
+            continue;
+        }
+        let entry = materialized_pkg_dir(
+            aube_dir,
+            dep_path,
+            &pkg.name,
+            virtual_store_dir_max_length,
+            None,
+        );
+        let dirs = match placements_ref {
+            Some(placements) => placements.all_package_dirs(dep_path),
+            None => std::slice::from_ref(&entry),
+        };
+        for dir in dirs {
+            aube_scripts::break_cas_hardlinks(dir)
+                .into_diagnostic()
+                .wrap_err_with(|| {
+                    format!("failed to copy the files of {} before its patch", pkg.name)
+                })?;
         }
     }
 
@@ -909,6 +939,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 locked_versions_checked,
                 injected_copies,
                 optional_engines,
+                patch_folders: crate::patch_package::folders_in_scripts(manifests),
             },
         )
         .into_diagnostic()
@@ -1190,6 +1221,7 @@ mod tests {
                 locked_versions_checked: false,
                 injected_copies: BTreeMap::new(),
                 optional_engines: Some(BTreeMap::new()),
+                patch_folders: BTreeSet::new(),
             },
         )
         .expect("state should write");

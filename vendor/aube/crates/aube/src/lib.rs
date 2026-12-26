@@ -28,6 +28,7 @@ mod dirs;
 pub mod embed;
 mod engines;
 pub mod package_manager_pin;
+mod patch_package;
 mod patches;
 mod pnpmfile;
 mod process_guard;

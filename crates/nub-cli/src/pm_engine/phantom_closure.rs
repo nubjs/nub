@@ -41,7 +41,7 @@
 //! pre-productionization pure-symlink behavior. All policy lives here; aube owns
 //! only the neutral seam + the graph primitive.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{LazyLock, PoisonError, RwLock};
 
 use aube_linker::DiskMaterializePlan;
@@ -195,15 +195,19 @@ fn nub_internal_seed(resolved_seed: &[String]) -> Vec<String> {
 /// then hand off to the pure planner. Split so [`plan_from_flags`] — all the
 /// closure/seed policy — is unit-tested with injected flags and never touches
 /// the host store. The resolved seed is filtered through [`nub_internal_seed`].
-fn expand(graph: &LockfileGraph, seed_names: &[String]) -> DiskMaterializePlan {
+fn expand(
+    graph: &LockfileGraph,
+    seed_names: &[String],
+    patched: &BTreeSet<String>,
+) -> DiskMaterializePlan {
     let seed = nub_internal_seed(seed_names);
     let flags = dynamic_phantom_flags(graph);
-    let plan = plan_from_flags(graph, &seed, &flags);
+    let plan = plan_from_flags(graph, &seed, patched, &flags);
     // The install report's digest names what moved and why. Labelling runs as a
     // second pass over the FINISHED plan rather than inside the planner, so the
     // planner and its tests stay untouched and the reported SET can never
     // disagree with the executed one — only a label could ever be off.
-    super::install_report::record_plan(label_plan(graph, &seed, &flags, &plan));
+    super::install_report::record_plan(label_plan(graph, &seed, patched, &flags, &plan));
     plan
 }
 
@@ -214,6 +218,7 @@ fn expand(graph: &LockfileGraph, seed_names: &[String]) -> DiskMaterializePlan {
 fn label_plan(
     graph: &LockfileGraph,
     seed_names: &[String],
+    patched: &BTreeSet<String>,
     flags: &[FlaggedImporter],
     plan: &DiskMaterializePlan,
 ) -> Vec<super::install_report::Materialized> {
@@ -260,6 +265,8 @@ fn label_plan(
                 Reason::ProjectContext
             } else if name == "vite" && super::vite_compat::vite_lt_8_1(version) {
                 Reason::LegacyVite
+            } else if patched.contains(name) {
+                Reason::Patched
             } else if seed_matcher.matches(name) {
                 Reason::Configured
             } else if let Some(child) = graph
@@ -343,6 +350,7 @@ pub(super) struct FlaggedImporter {
 fn plan_from_flags(
     graph: &LockfileGraph,
     seed_names: &[String],
+    patched: &BTreeSet<String>,
     flags: &[FlaggedImporter],
 ) -> DiskMaterializePlan {
     // Drop the version-BLIND `vite` name-seed and decide vite version-aware here.
@@ -430,6 +438,10 @@ fn plan_from_flags(
             seed_names_set.insert(name);
         }
     }
+
+    // What `patch-package` writes into. In the shared store that would change the
+    // package for every project.
+    seed_names_set.extend(patched.iter().map(String::as_str));
 
     // Seed DEP_PATHS: every graph package whose name is a seed, plus every
     // embedded vite<8.1 copy (auto-detected — the #315 residual). Seeding by
@@ -769,7 +781,7 @@ mod tests {
             // an unrelated modern vite direct dep must NOT drag anything in
             ("lodash@4.17.21", "lodash", &[]),
         ]);
-        let plan = plan_from_flags(&g, &[], &[]);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &[]);
         let plan_names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
         assert!(plan_names.contains("vite"), "embedded vite<8.1 seeded");
         assert!(plan_names.contains("astro"), "framework in the closure");
@@ -791,7 +803,7 @@ mod tests {
             ("app@1.0.0", "app", &[("vite", "8.1.3")]),
             ("vite@8.1.3", "vite", &[]),
         ]);
-        let plan = plan_from_flags(&g, &["vite".to_string()], &[]);
+        let plan = plan_from_flags(&g, &["vite".to_string()], &BTreeSet::new(), &[]);
         assert!(
             plan.names.is_empty(),
             "vite>=8.1 needs no eject (Unit A covers it); got {:?}",
@@ -810,7 +822,7 @@ mod tests {
             ("app@1.0.0", "app", &[("vite", "7.0.0")]),
             ("vite@7.0.0", "vite", &[]),
         ]);
-        let plan = plan_from_flags(&g, &["vite".to_string()], &[]);
+        let plan = plan_from_flags(&g, &["vite".to_string()], &BTreeSet::new(), &[]);
         let names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
         assert!(names.contains("vite"), "vite<8.1 still ejects: {names:?}");
         assert!(
@@ -832,7 +844,7 @@ mod tests {
             ("app@1.0.0", "app", &[("vite", "8.1.3")]),
             ("vite@8.1.3", "vite", &[]),
         ]);
-        let plan = plan_from_flags(&g, &["vite".to_string()], &[]);
+        let plan = plan_from_flags(&g, &["vite".to_string()], &BTreeSet::new(), &[]);
         let names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
         assert!(names.contains("vite"), "name-keyed vite still materializes");
         assert!(names.contains("astro"), "the <8.1 framework closure ejects");
@@ -842,7 +854,7 @@ mod tests {
     #[test]
     fn no_seeds_yields_empty_plan() {
         let g = graph(&[("lodash@4.17.21", "lodash", &[])]);
-        let plan = plan_from_flags(&g, &[], &[]);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &[]);
         assert!(plan.names.is_empty());
     }
 
@@ -856,7 +868,7 @@ mod tests {
         // project-context leaf it seeds its own closure (no importers, no phantom
         // flag) purely by name.
         let g = graph(&[("simple-git-hooks@2.13.1", "simple-git-hooks", &[])]);
-        let plan = plan_from_flags(&g, &[], &[]);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &[]);
         assert!(
             plan.names.iter().any(|n| n == "simple-git-hooks"),
             "a curated project-context package ejects: {:?}",
@@ -871,7 +883,7 @@ mod tests {
         // curated and stays in GVS (symlinked, built once). No phantom flag, so
         // nothing seeds it: the eject is curated, not blanket-on-every-script-haver.
         let g = graph(&[("esbuild@0.20.0", "esbuild", &[])]);
-        let plan = plan_from_flags(&g, &[], &[]);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &[]);
         assert!(
             plan.names.is_empty(),
             "a self-contained build is not ejected: {:?}",
@@ -895,7 +907,7 @@ mod tests {
     fn registry_parent_of_a_project_local_package_ejects_with_its_importers() {
         for source in [LocalSource::Directory, LocalSource::Link] {
             let g = registry_parent_of(source("vendor/child".into()));
-            let plan = plan_from_flags(&g, &[], &[]);
+            let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &[]);
             let planned: HashSet<String> = plan.names.into_iter().collect();
             assert_eq!(planned, names(&["outer", "parent"]));
         }
@@ -907,7 +919,10 @@ mod tests {
         g.packages.get_mut("parent@1.0.0").unwrap().local_source =
             LocalSource::parse("https://example.com/parent.tgz", std::path::Path::new(""));
         assert!(g.packages["parent@1.0.0"].local_source.is_some());
-        let planned: HashSet<String> = plan_from_flags(&g, &[], &[]).names.into_iter().collect();
+        let planned: HashSet<String> = plan_from_flags(&g, &[], &BTreeSet::new(), &[])
+            .names
+            .into_iter()
+            .collect();
         assert_eq!(planned, names(&["outer", "parent"]));
     }
 
@@ -923,7 +938,10 @@ mod tests {
             ])
             .packages,
         );
-        let planned: HashSet<String> = plan_from_flags(&g, &[], &[]).names.into_iter().collect();
+        let planned: HashSet<String> = plan_from_flags(&g, &[], &BTreeSet::new(), &[])
+            .names
+            .into_iter()
+            .collect();
         assert_eq!(planned, names(&["outer", "parent", "uses-two"]));
     }
 
@@ -938,7 +956,11 @@ mod tests {
                 format!("vendor/{}", pkg.name).into(),
             ));
         }
-        assert!(plan_from_flags(&local_parent, &[], &[]).names.is_empty());
+        assert!(
+            plan_from_flags(&local_parent, &[], &BTreeSet::new(), &[])
+                .names
+                .is_empty()
+        );
     }
 
     #[test]
@@ -972,7 +994,7 @@ mod tests {
             ("left-pad@1.3.0", "left-pad", &[]),
         ]);
         for pattern in ["is-*", "is-number"] {
-            let plan = plan_from_flags(&g, &[pattern.to_string()], &[]);
+            let plan = plan_from_flags(&g, &[pattern.to_string()], &BTreeSet::new(), &[]);
             let names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
             assert!(
                 names.contains("is-number"),
@@ -1003,6 +1025,30 @@ mod tests {
     }
 
     #[test]
+    fn a_package_that_the_project_patches_ejects_with_what_imports_it() {
+        use super::super::install_report::Reason;
+        let g = graph(&[
+            ("user@1.0.0", "user", &[("vite", "8.1.0")]),
+            ("vite@8.1.0", "vite", &[]),
+            ("other@1.0.0", "other", &[]),
+        ]);
+        let patched = BTreeSet::from(["vite".to_string(), "not-installed".to_string()]);
+        let plan = plan_from_flags(&g, &[], &patched, &[]);
+        let reasons = label_plan(&g, &[], &patched, &[], &plan);
+        let reasons: Vec<_> = reasons.into_iter().map(|it| (it.name, it.reason)).collect();
+        assert_eq!(
+            reasons,
+            [
+                (
+                    "user".to_string(),
+                    Reason::ImporterOf("vite@8.1.0".to_string())
+                ),
+                ("vite".to_string(), Reason::Patched),
+            ]
+        );
+    }
+
+    #[test]
     fn dynamic_flag_seeds_importer() {
         // The now-default path: a phantom adapter (`@hookform/resolvers`)
         // statically imports an undeclared `zod`. The target isn't reachable within
@@ -1018,7 +1064,7 @@ mod tests {
             "@hookform/resolvers",
             &["zod"],
         )];
-        let plan = plan_from_flags(&g, &[], &flags);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &flags);
         let names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
         assert!(
             names.contains("@hookform/resolvers"),
@@ -1048,7 +1094,7 @@ mod tests {
             aube_lockfile::PeerDepMeta { optional: true },
         );
 
-        let plan = plan_from_flags(&g, &[], &[]);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &[]);
         let names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
         assert!(
             names.contains("vue-router"),
@@ -1163,7 +1209,7 @@ mod tests {
             ("datastructures@2.0.0", "datastructures", &[]),
         ]);
         let flags = vec![flag("basic@1.0.0", "basic", &["datastructures"])];
-        let plan = plan_from_flags(&g, &[], &flags);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &flags);
         let names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
         assert!(
             names.contains("basic"),
@@ -1182,7 +1228,7 @@ mod tests {
             ("helper@1.0.0", "helper", &[]),
         ]);
         let flags = vec![flag("adapter@1.0.0", "adapter", &["helper"])];
-        let plan = plan_from_flags(&g, &[], &flags);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &flags);
         assert!(
             plan.names.is_empty(),
             "a depth-1-satisfied phantom target stays skipped: {:?}",
@@ -1207,7 +1253,7 @@ mod tests {
             "@react-pdf/renderer",
             &["react"],
         )];
-        let plan = plan_from_flags(&g, &[], &flags);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &flags);
         let names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
         assert!(
             names.contains("@react-pdf/renderer"),
@@ -1226,7 +1272,7 @@ mod tests {
         // vue is top-level but ships its own types → NO `@types/vue` in the tree.
         top_level(&mut g, &["some-vue-lib", "vue"]);
         let flags = vec![type_flag("some-vue-lib@1.0.0", "some-vue-lib", &["vue"])];
-        let plan = plan_from_flags(&g, &[], &flags);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &flags);
         assert!(
             plan.names.is_empty(),
             "no top-level @types/vue → no eject (GVS stays on): {:?}",
@@ -1248,7 +1294,7 @@ mod tests {
             "uses-babel",
             &["@babel/core"],
         )];
-        let plan = plan_from_flags(&g, &[], &flags);
+        let plan = plan_from_flags(&g, &[], &BTreeSet::new(), &flags);
         let names: HashSet<&str> = plan.names.iter().map(String::as_str).collect();
         assert!(
             names.contains("uses-babel"),

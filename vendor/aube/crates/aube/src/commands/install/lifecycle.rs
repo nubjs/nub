@@ -1205,7 +1205,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 // (The side-effects-cache restore branch above returns early;
                 // its `copy_dir` removes and recreates the package dir, so a
                 // restored package never reaches a live store link here.)
-                #[cfg(unix)]
                 {
                     let package_dir = job.package_dir.clone();
                     let name = job.name.clone();

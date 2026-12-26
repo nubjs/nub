@@ -3971,6 +3971,7 @@ async fn run_inner(
         patch_hashes,
         managed_bin_links,
         injected_copies,
+        patched,
     } = link::run_link_phase(link::LinkPhaseInput {
         cwd: &cwd,
         after_unfinished: tree_change.after_unfinished(),
@@ -4051,6 +4052,7 @@ async fn run_inner(
         default_trust_floor: &default_trust_floor,
         jail_policy: &jail_policy,
         stats: &stats,
+        patched: &patched,
         managed_bin_links: &managed_bin_links,
         node_linker,
         has_workspace,

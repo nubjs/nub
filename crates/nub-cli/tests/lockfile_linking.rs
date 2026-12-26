@@ -6888,6 +6888,119 @@ fn a_package_put_back_in_the_shared_store_is_built_again() {
     }
 }
 
+/// `patch-package` runs as a script of the project and writes into the packages in place. A
+/// package's files are the store's too, and those of a build the build cache's, so without
+/// files of its own a project would patch them for every other one.
+#[test]
+fn a_patch_that_a_script_applies_stays_in_its_project() {
+    const PATCH: &str = r#"
+        const fs = require('fs');
+        const [folder = 'patches'] = process.argv.slice(3);
+        for (const patch of fs.existsSync(folder) ? fs.readdirSync(folder) : []) {
+            const name = patch.split('+')[0];
+            const index = require.resolve(name, { paths: [process.cwd()] });
+            for (const file of [index, index.replace(/index\.js$/, 'built.js')]) {
+                if (fs.existsSync(file)) fs.appendFileSync(file, "module.exports = 'patched';\n");
+            }
+        }
+    "#;
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            source: "module.exports = 'published';\n",
+            ..Default::default()
+        },
+        Package {
+            spec: "user@1.0.0",
+            dependencies: &["tool@1.0.0"],
+            source: "module.exports = require('tool');\n",
+            ..Default::default()
+        },
+        Package {
+            spec: "addon@1.0.0",
+            source: "module.exports = 'published';\n",
+            postinstall: "require('fs').writeFileSync('built.js', \"module.exports = 'published';\\n\");",
+            ..Default::default()
+        },
+    ]);
+    let loads = |project: &Project, folder: &str, expected: &str, at: &str| {
+        let project = Project {
+            dir: project.dir.join(folder),
+            home: project.home.clone(),
+        };
+        for name in ["tool", "user", "addon", "addon/built"] {
+            assert_eq!(project.load(name), expected, "{name} {at}");
+        }
+    };
+    for (layout, ci, npmrc) in [
+        ("shared store", "false", ""),
+        ("isolated", "true", ""),
+        ("hoisted", "true", "node-linker=hoisted\n"),
+    ] {
+        for (folder, script, patches) in [
+            ("", "node patch.js", "patches"),
+            ("", "node patch.js --patch-dir fixes", "fixes"),
+            ("packages/app", "node patch.js", "packages/app/patches"),
+        ] {
+            let at = format!("({layout}, patches in {patches})");
+            let project = || {
+                let project = registry.project();
+                project.write(".npmrc", &format!("{}{npmrc}", project.read(".npmrc")));
+                let mut root = json!({
+                    "name": "root", "version": "1.0.0", "private": true,
+                    "workspaces": ["packages/*"], "allowScripts": { "addon": true },
+                });
+                let mut app = json!({ "name": "app", "version": "1.0.0" });
+                let own = if folder.is_empty() {
+                    &mut root
+                } else {
+                    &mut app
+                };
+                own["dependencies"] = json!({ "tool": "1.0.0", "user": "1.0.0", "addon": "1.0.0" });
+                own["scripts"] = json!({ "postinstall": script });
+                project.write("package.json", &root.to_string());
+                project.write("packages/app/package.json", &app.to_string());
+                project.write(Path::new(folder).join("patch.js").to_str().unwrap(), PATCH);
+                project
+            };
+            let install = |project: &Project| {
+                let out = project
+                    .command(&["install"])
+                    .env("CI", ci)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{at}: {stderr}");
+            };
+            let [patched, other] = [project(), project()];
+            for project in [&patched, &other] {
+                install(project);
+                loads(project, folder, "published", &at);
+            }
+
+            for name in ["tool", "addon"] {
+                patched.write(&format!("{patches}/{name}+1.0.0.patch"), "");
+            }
+            install(&patched);
+            loads(&patched, folder, "patched", &at);
+            loads(&other, folder, "published", &at);
+            std::fs::remove_dir_all(patched.dir.join("node_modules")).unwrap();
+            install(&patched);
+            loads(&patched, folder, "patched", &format!("{at} from the start"));
+            loads(&other, folder, "published", &at);
+
+            let later = project();
+            install(&later);
+            loads(
+                &later,
+                folder,
+                "published",
+                &format!("{at} installed later"),
+            );
+        }
+    }
+}
+
 /// The projects build in one directory, the package's in the shared store.
 #[test]
 fn installs_that_need_the_same_build_run_it_once() {
