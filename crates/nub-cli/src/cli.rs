@@ -8109,6 +8109,8 @@ fn launch_bin(bin_path: &Path, args: &[String], compat_mode: bool, cwd: &Path) -
     if crate::verify_deps::should_propagate_marker() {
         cmd.env(crate::verify_deps::CHECKED_MARKER, "1");
     }
+    #[cfg(windows)]
+    keep_given_files(&mut cmd);
     let reach = Reach::of(&cmd);
     let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, reach)?;
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
@@ -8163,6 +8165,48 @@ fn bin_launcher(path: &Path, args: &[String]) -> std::process::Command {
     let mut c = std::process::Command::new(path);
     c.args(args);
     c
+}
+
+/// Start a tool by the shell script beside its `.cmd` when nub was given files that the
+/// tool should have, such as the channel of Node's `fork`. `cmd` would keep them, and the
+/// bundled shell passes them on. `nub run` starts every tool that way.
+#[cfg(windows)]
+pub(crate) fn keep_given_files(cmd: &mut std::process::Command) {
+    let shim = Path::new(cmd.get_program());
+    let script = shim.with_extension("");
+    let is_cmd = shim
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"));
+    if !is_cmd
+        || !nub_core::node::spawn::any_given_files()
+        || !std::fs::read(&script).is_ok_and(|text| text.starts_with(b"#!/bin/sh"))
+    {
+        return;
+    }
+    let Ok(shell) = resolve_bundled_busybox() else {
+        return;
+    };
+    // One line, not arguments: busybox puts file names in the place of a lone `*`.
+    let words: Vec<String> = std::iter::once(script.as_os_str())
+        .chain(cmd.get_args())
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let line = nub_core::workspace::shell_escape::splice_args("exec", &words, false, "".as_ref());
+    let prologue = aube_scripts::busybox_prologue(cmd, &line);
+    let mut through_shell = std::process::Command::new(shell);
+    through_shell
+        .args(BUSYBOX_SH_ARGS)
+        .arg(format!("{prologue}{line}"));
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => through_shell.env(name, value),
+            None => through_shell.env_remove(name),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        through_shell.current_dir(dir);
+    }
+    *cmd = through_shell;
 }
 
 /// The `npm_config_user_agent` value nub emits when it LAUNCHES a bin/tool
@@ -12301,29 +12345,9 @@ fn exec_under_project_node(cwd: &Path, bin: PathBuf, args: &[String]) -> Result<
     })
 }
 
-/// The final act: replace this process's image (Unix `exec` — one process, the
-/// PM owns the terminal/signals). Returns only on failure.
-#[cfg(unix)]
-pub(crate) fn exec_program(
-    program: &Path,
-    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
-    envs: &[(String, String)],
-) -> Result<i32> {
-    use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let err = cmd.exec();
-    Err(anyhow::Error::new(err).context(format!("could not exec {}", program.display())))
-}
-
-/// No `exec` on Windows: spawn a child that ends with this process, and forward
-/// its exit code. Exit-code fidelity through this path is asserted on the
-/// windows-latest CI leg (`tests/pm_shim_windows.rs` — both the `.cmd`
-/// fall-through and the node-run pinned PM).
-#[cfg(not(unix))]
+/// The final act: `program` takes this process's place ([`nub_core::node::spawn::run_in_place`]).
+/// Exit-code fidelity on Windows, where it can't really, is asserted in
+/// `tests/pm_shim_windows.rs`, for the `.cmd` fall-through and the node-run pinned PM.
 pub(crate) fn exec_program(
     program: &Path,
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
@@ -12334,8 +12358,10 @@ pub(crate) fn exec_program(
     for (k, v) in envs {
         cmd.env(k, v);
     }
+    #[cfg(windows)]
+    keep_given_files(&mut cmd);
     let reach = Reach::of(&cmd);
-    let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, reach)
+    let status = nub_core::node::spawn::run_in_place(&mut cmd, reach)
         .with_context(|| format!("could not run {}", program.display()))?;
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }

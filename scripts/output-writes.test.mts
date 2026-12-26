@@ -12,6 +12,7 @@ import { functions, read, rustSources, shipped } from "./lib/rust-source.mts";
 
 // `file: function` of the places that write by themselves, and why each is right.
 const ALLOWED: Record<string, string> = {
+  "crates/nub-given-files/src/windows.rs: start_with": "hands the two streams to a program, and writes nothing",
   "vendor/aube/crates/aube/src/commands/config/tui.rs: run": "a full-screen editor on a terminal, which Node opens anew instead of switching",
 };
 

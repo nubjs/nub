@@ -14,7 +14,7 @@
 //!      path for the preamble to bootstrap from (`configure_compiled_bootstrap`),
 //!   5. runs Node on the app entry: on Unix by `exec`ing it in place of this
 //!      process; on Windows as a child, forwarding signals + the exit code
-//!      (nub-core's `status_forwarding_signals`, the same machinery as `nub run`).
+//!      (nub-core's `run_in_place`, with the machinery of `nub run`).
 //!
 //! Node itself is bit-exact official Node — never patched. The compile preamble
 //! restores `process.execPath` to this outer compiled launcher, matching the
@@ -83,6 +83,9 @@ fn internal_mode(args: &[String], mode: Option<&str>) -> Option<InternalMode> {
 }
 
 fn main() {
+    // Elsewhere Node takes the place of this process, and has its files.
+    #[cfg(windows)]
+    spawn::remember_given_files();
     std::process::exit(run());
 }
 
@@ -521,7 +524,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // spawn — job-object grouping, signal relay, status forwarding — stays.
     #[cfg(not(unix))]
     {
-        let status = spawn::status_forwarding_signals(&mut cmd, spawn::Reach::Child)
+        let status = spawn::run_in_place(&mut cmd, spawn::Reach::Child)
             .map_err(|error| node_spawn_error(&node_path, base.as_deref(), error));
         phase("node exited");
         drop(in_use);
