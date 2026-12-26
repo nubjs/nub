@@ -1576,6 +1576,8 @@ fn apply_detached_config_scope() {
         c.embedder_overrides = Some(Default::default());
         c.trusted_dependencies_honored = trusted;
         c.embedder_package_extensions = Some(Default::default());
+        c.database_extends_first = false;
+        c.manifest_extensions = None;
     });
 }
 
@@ -1651,7 +1653,13 @@ fn apply_config_scope_as(
 
     let manifest = cached_aube_manifest(&root.join("package.json"));
     let overrides_home = config_scope::overrides_home(role, manifest.as_deref());
-    aube_util::update_engine_context(|c| c.overrides_home = overrides_home);
+    let extensions = (manifest.as_deref()).and_then(|m| manifest_extensions(role, root, m));
+    let applies_extensions = extensions.is_some();
+    aube_util::update_engine_context(|c| {
+        c.overrides_home = overrides_home;
+        c.database_extends_first = matches!(role, Role::Pnpm | Role::Yarn);
+        c.manifest_extensions = extensions;
+    });
     // A pnpm workspace root can do without a `package.json`.
     let Some(manifest) = manifest else {
         return Ok(());
@@ -1704,7 +1712,7 @@ fn apply_config_scope_as(
             return Err(catalog_unsupported_error(role, &spec));
         }
         let mut ignored = ignored;
-        ignored.extend(pe_ignored);
+        ignored.extend(pe_ignored.filter(|_| !applies_extensions));
         let mut pm = role.display().to_string();
         if role == Role::Pnpm {
             let workspace = |key: &str| {
@@ -2034,6 +2042,44 @@ fn npm_source_defaults(dir: &Path) -> AllowedSources {
     } else {
         AllowedSources::default()
     }
+}
+
+/// The `packageExtensions` in the `package.json` of the project at `dir`, where its npm or
+/// Bun reads them there, as npm 12, Bun 1.4.4, and later do. Only a declared version says
+/// that it is older, and not beside a lockfile that has a newer one's record of them.
+fn manifest_extensions(
+    role: config_scope::Role,
+    dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> Option<aube_util::ManifestExtensions> {
+    use aube_lockfile::{bun, npm};
+    use aube_semver::Range;
+    use aube_util::ExtensionDialect;
+    use config_scope::Role;
+
+    let (dialect, since) = match role {
+        Role::Npm => (ExtensionDialect::Npm, ">=12.0.0-0"),
+        Role::Bun => (ExtensionDialect::Bun, ">=1.4.4-0"),
+        Role::Pnpm | Role::Yarn | Role::Nub => return None,
+    };
+    let since = Range::parse(since)?;
+    let declared = nub_core::pm::resolve::declared_pm_version(dir, role.display())
+        .and_then(|version| Range::parse(&version));
+    let is_older = declared.as_ref().is_some_and(|d| !d.intersects(&since));
+    let has_newer_lockfile = || match dialect {
+        ExtensionDialect::Npm => ["npm-shrinkwrap.json", "package-lock.json"]
+            .iter()
+            .any(|name| npm::records_extensions(&dir.join(name))),
+        ExtensionDialect::Bun => bun::records_extensions(&dir.join("bun.lock")),
+    };
+    if is_older && !has_newer_lockfile() {
+        return None;
+    }
+    Some(aube_util::ManifestExtensions {
+        dialect,
+        field: manifest.extra.get("packageExtensions").cloned(),
+        is_pinned: declared.is_some_and(|declared| since.covers(&declared)),
+    })
 }
 
 /// The declared incumbent pnpm major, or `None` when the project does not
@@ -4557,6 +4603,50 @@ mod tests {
             }
             let read = bun_scopes_overrides(dir.path());
             assert_eq!(read, scoped, "{pin} with {lockfile:?}");
+        }
+    }
+
+    #[test]
+    fn npm_12_and_bun_1_4_4_have_package_extensions_of_their_own() {
+        use config_scope::Role;
+        let npm = |root: &str| {
+            let content = format!(r#"{{"lockfileVersion": 4, "packages": {{"": {root}}}}}"#);
+            Some(("package-lock.json", content))
+        };
+        let npm_11 = npm(r#"{"name": "app"}"#);
+        let npm_12 = npm(r#"{"name": "app", "packageExtensionsHash": "sha512-"}"#);
+        let recorded = r#"{"lockfileVersion": 2, "packageExtensions": {"a@1.0.0": {}},}"#;
+        // Whether they apply, and whether the version is known to have them.
+        for (role, pin, lockfile, expected) in [
+            (Role::Npm, "npm@12.0.0", None, Some(true)),
+            (Role::Npm, "npm@^12.1.0", None, Some(true)),
+            (Role::Npm, "npm@>=11", npm_11.clone(), Some(false)),
+            (Role::Npm, "npm", None, Some(false)),
+            (Role::Npm, "npm@11.21.3", npm_11, None),
+            (Role::Npm, "npm@11.21.3", npm_12, Some(false)),
+            (Role::Bun, "bun@1.4.4", None, Some(true)),
+            (Role::Bun, "bun@^1.4.0", None, Some(false)),
+            (Role::Bun, "bun@1.4.3", None, None),
+            (
+                Role::Bun,
+                "bun@1.4.3",
+                Some(("bun.lock", recorded.to_string())),
+                Some(false),
+            ),
+            (Role::Pnpm, "pnpm@12.30.1", None, None),
+            (Role::Yarn, "yarn@4.19.0", None, None),
+            (Role::Nub, "nub", None, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = format!(r#"{{"packageManager": "{pin}", "packageExtensions": {{}}}}"#);
+            std::fs::write(dir.path().join("package.json"), &manifest).unwrap();
+            if let Some((name, content)) = &lockfile {
+                std::fs::write(dir.path().join(name), content).unwrap();
+            }
+            let manifest = serde_json::from_str(&manifest).unwrap();
+            let read = manifest_extensions(role, dir.path(), &manifest);
+            let is_pinned = read.map(|extensions| extensions.is_pinned);
+            assert_eq!(is_pinned, expected, "{pin} with {lockfile:?}");
         }
     }
 

@@ -797,6 +797,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         patched_dependencies,
         patched_dependency_hashes,
         workspace_extra_fields,
+        npm_header,
+        packages,
         // Read as if it had been right, `b` has to be written.
         unlinked_members: _,
         // A resolve has none, so `b` is written if it has some that need not stay.
@@ -805,9 +807,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         registries_in_keys: _,
         // Only the file has it: `changed_text` compares it.
         recorded_projects: _,
-        // The identity hash covers these.
+        // The identity hash covers these, but for what `packageExtensions` added.
         importers: _,
-        packages: _,
         // What a resolve finds out, or carries over from the file.
         npm_tree: _,
         times: _,
@@ -823,6 +824,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 auto_install_peers,
                 exclude_links_from_lockfile,
                 dedupe_peers,
+                add_missing_peer_types,
                 peers_suffix_max_length,
                 inject_workspace_packages,
                 resolution,
@@ -834,6 +836,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
             *auto_install_peers == b.settings.auto_install_peers
                 && *exclude_links_from_lockfile == b.settings.exclude_links_from_lockfile
                 && *dedupe_peers == b.settings.dedupe_peers
+                && *add_missing_peer_types == b.settings.add_missing_peer_types
                 && *peers_suffix_max_length == b.settings.peers_suffix_max_length
                 && *inject_workspace_packages == b.settings.inject_workspace_packages
                 && *resolution == b.settings.resolution
@@ -861,13 +864,25 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 let owned = entries.map(|(c, n, s)| (c.clone(), n.clone(), s.clone()));
                 owned.collect()
             };
+            fn extended(
+                packages: &BTreeMap<String, LockedPackage>,
+            ) -> BTreeMap<String, &crate::AppliedExtension> {
+                let packages = packages.values();
+                packages
+                    .filter_map(|pkg| Some((pkg.source_key(), pkg.applied_extension.as_deref()?)))
+                    .collect()
+            }
             *overrides == b.overrides
                 && *trusted_dependencies == b.trusted_dependencies
                 && *patched_dependencies == b.patched_dependencies
                 && ranges(a) == ranges(b)
+                && extended(packages) == extended(&b.packages)
         }
         LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
-            b.unlinked_members.is_empty() && *nested_peers == b.nested_peers
+            let hash = &b.npm_header.package_extensions_hash;
+            npm_header.package_extensions_hash == *hash
+                && b.unlinked_members.is_empty()
+                && *nested_peers == b.nested_peers
         }
         LockfileKind::Yarn | LockfileKind::YarnBerry => true,
     }

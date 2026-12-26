@@ -2354,6 +2354,22 @@ sources.npmrc = ["dedupePeers"]
 sources.workspaceYaml = ["dedupePeers"]
 examples = []
 
+[addMissingPeerTypes]
+description = "Give each package an optional peer on the types of its peers."
+type = "bool"
+default = "false"
+docs = """
+When true, a package with a peer on `react` also gets an optional one on
+`@types/react`, unless it names that package itself. Its declarations
+then find the project's `@types/react`. Read in projects that use pnpm
+12, which records the setting in the lockfile's header.
+"""
+sources.cli = []
+sources.env = ["npm_config_add_missing_peer_types", "NPM_CONFIG_ADD_MISSING_PEER_TYPES", "AUBE_ADD_MISSING_PEER_TYPES"]
+sources.npmrc = []
+sources.workspaceYaml = ["addMissingPeerTypes"]
+examples = []
+
 [autoDedupe]
 description = "Keep pnpm's record of this setting in the lockfile's header."
 type = "bool"

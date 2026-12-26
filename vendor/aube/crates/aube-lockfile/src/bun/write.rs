@@ -625,6 +625,17 @@ pub(crate) fn render(
     if !named_catalogs.is_empty() {
         top_level_extras.push(("catalogs".to_string(), json!(named_catalogs)));
     }
+    let extended = tree.values().filter_map(|key| canonical.get(key));
+    let extended: BTreeMap<String, Value> = extended
+        .filter(|pkg| pkg.local_source.is_none())
+        .filter_map(|pkg| {
+            let record = pkg.applied_extension.as_deref()?.to_bun()?;
+            Some((format!("{}@{}", pkg.registry_name(), pkg.version), record))
+        })
+        .collect();
+    if !extended.is_empty() {
+        top_level_extras.push(("packageExtensions".to_string(), json!(extended)));
+    }
     // Finally, anything else the parser stashed in `extra_fields`
     // (future bun bumps or hand-authored blocks we don't model).
     const MODELED_TOP_KEYS: &[&str] = &[
@@ -637,6 +648,7 @@ pub(crate) fn render(
         "trustedDependencies",
         "catalog",
         "catalogs",
+        "packageExtensions",
     ];
     for (k, v) in &graph.extra_fields {
         if MODELED_TOP_KEYS.contains(&k.as_str()) {

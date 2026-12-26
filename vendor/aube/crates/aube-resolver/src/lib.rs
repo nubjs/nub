@@ -20,11 +20,13 @@ mod npm_links;
 pub mod locked_index;
 #[cfg(not(feature = "bench"))]
 pub(crate) mod locked_index;
+mod manifest_rewrite;
 pub use aube_util::overrides as override_rule;
 mod package_ext;
 mod peer_context;
 pub mod platform;
 mod primer;
+mod recorded_extensions;
 mod resolve;
 mod semver_util;
 mod trust;
@@ -39,7 +41,9 @@ pub use error::{
     WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
 };
 pub use git_workspace::{GitWorkspaceDetails, refuse_locked_git_workspace_names};
-pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
+pub use local_drift::{
+    LocalArchives, LocalDependencyContext, LocalManifests, local_dependency_drift,
+};
 pub use local_source::{
     LocalManifest, fetch_bun_archive, fetch_git_package_name, fetch_tarball_package_json,
     is_non_registry_specifier, read_local_manifest, read_tarball_package_json,
@@ -49,6 +53,7 @@ pub use locked_subdeps::refuse_locked_exotic_subdeps;
 pub use locked_versions::{
     LISTED, LockedCheck, LockedFindings, LockedVersion, listed, warn_undated,
 };
+pub use manifest_rewrite::{rewrite_dependency, rewrite_projects};
 pub use named_registry::misplaced_packages;
 pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
 pub use package_ext::{is_deprecation_allowed, unapplied_extension};
@@ -62,7 +67,7 @@ pub use primer::{
     PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
     prune_cache as prune_primer_cache,
 };
-pub use resolve::apply_read_package_to_importers;
+pub use recorded_extensions::RecordedExtensions;
 pub use semver_util::{
     AgeGateCause, PickResult, is_newer, peer_version_range, pick_direct_version,
     pick_version_for_add,
@@ -74,8 +79,9 @@ pub use trust::{
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
-    AgeLimit, DependencyPolicy, InjectedProjects, MinimumReleaseAge, PackageExtension, Pick, Picks,
-    ReadPackageHook, ResolutionMode, ResolvedPackage, UndatedVersions,
+    AgeLimit, DependencyPolicy, ExtensionReach, InjectedProjects, MinimumReleaseAge,
+    PackageExtension, Pick, Picks, ReadPackageHook, ResolutionMode, ResolvedPackage,
+    UndatedVersions,
 };
 
 pub const YARN_EXEC_WRAPPER: &str = r#"
@@ -106,9 +112,7 @@ use error::{
 #[cfg(test)]
 use local_source::{dep_path_for, should_block_exotic_subdep};
 #[cfg(test)]
-use package_ext::{
-    apply_package_extensions, apply_package_extensions_to_deps, package_selector_matches,
-};
+use package_ext::{apply_package_extensions, package_selector_matches};
 #[cfg(test)]
 use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix};
 #[cfg(test)]

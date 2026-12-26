@@ -1,16 +1,19 @@
 use crate::peer_context::{highest_version, peer_candidates};
 use crate::semver_util::{normalize_range, satisfies_peer, version_satisfies};
 use crate::{FxHashMap, PackageExtension};
-use aube_lockfile::{LockedPackage, LockfileGraph};
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use aube_util::PeerHoisting;
 use std::collections::BTreeMap;
 
-pub(crate) fn apply_package_extensions(
+/// Add what `extensions` give a package to its manifest. What the package declares stands,
+/// and so does what an earlier extension added.
+pub(crate) fn apply_package_extensions<'e>(
     pkg: &mut aube_registry::VersionMetadata,
-    extensions: &[PackageExtension],
+    extensions: impl IntoIterator<Item = &'e PackageExtension>,
 ) {
     for extension in extensions {
-        if !package_selector_matches(&extension.selector, &pkg.name, &pkg.version) {
+        let version = (!pkg.version_missing).then_some(pkg.version.as_str());
+        if !selects(&extension.selector, &pkg.name, version) {
             continue;
         }
         extend_missing(&mut pkg.dependencies, &extension.dependencies);
@@ -26,36 +29,10 @@ pub(crate) fn apply_package_extensions(
     }
 }
 
-/// Apply `packageExtensions` to a non-registry (git / remote-tarball /
-/// directory) package's flat `name -> range` dependency map.
-///
-/// The registry resolve path applies extensions to the picked
-/// [`aube_registry::VersionMetadata`] via [`apply_package_extensions`],
-/// but git/tarball/directory packages resolve through a separate path
-/// whose only dependency surface is a flat map (the package's own
-/// `dependencies`). Without this, a `packageExtensions` entry targeting
-/// a git dependency — e.g. injecting a connector a package `require()`s
-/// dynamically at runtime so it lands as a sibling in the global virtual
-/// store — is silently dropped, never resolved, and never linked.
-///
-/// Only `dependencies` are merged: the non-registry resolve path models
-/// a package's transitive surface as `dependencies` alone (it does not
-/// enqueue a git package's own `optionalDependencies`/`peerDependencies`),
-/// so injecting the other maps here would resolve them under stricter
-/// semantics than the package's own deps. `extend_missing` keeps the
-/// package's declared deps authoritative.
-pub(crate) fn apply_package_extensions_to_deps(
-    name: &str,
-    version: &str,
-    deps: &mut BTreeMap<String, String>,
-    extensions: &[PackageExtension],
-) {
-    for extension in extensions {
-        if !package_selector_matches(&extension.selector, name, version) {
-            continue;
-        }
-        extend_missing(deps, &extension.dependencies);
-    }
+/// Whether a resolve rewrites the manifest of this package, by the project's
+/// `packageExtensions` among others. A linked directory's stands as it is.
+fn is_rewritten(pkg: &LockedPackage) -> bool {
+    !matches!(pkg.local_source, Some(LocalSource::Link(_)))
 }
 
 /// Give a package read from a lockfile the peers a resolve gives it: those
@@ -74,9 +51,7 @@ pub(crate) fn repair_locked_peers<'e>(
         peer_dependencies: pkg.peer_dependencies.clone(),
         peer_dependencies_meta: pkg.peer_dependencies_meta.clone(),
     };
-    // A non-registry package takes no extension but `dependencies`, as on the
-    // resolve path.
-    if pkg.local_source.is_none() {
+    if is_rewritten(pkg) {
         for extension in extensions {
             if !package_selector_matches(&extension.selector, pkg.registry_name(), &pkg.version) {
                 continue;
@@ -150,9 +125,7 @@ pub(crate) fn extensions_by_name<'e>(
 /// The `database_peers` each package in `graph` takes, by key: `peer -> range`.
 ///
 /// A peer the package's manifest or a curated catalog already declares stays a
-/// real peer, and non-registry packages take no extensions but `dependencies`,
-/// as on the resolve path. The first matching entry wins per peer, as in
-/// [`extend_missing`].
+/// real peer. The first matching entry wins per peer, as in [`extend_missing`].
 pub(crate) fn database_peers_by_package(
     graph: &LockfileGraph,
     extensions: &[PackageExtension],
@@ -163,7 +136,7 @@ pub(crate) fn database_peers_by_package(
         return result;
     }
     for (key, pkg) in &graph.packages {
-        if pkg.local_source.is_some() {
+        if !is_rewritten(pkg) {
             continue;
         }
         let Some(candidates) = by_name.get(pkg.registry_name()) else {
@@ -210,25 +183,25 @@ pub(crate) fn is_database_peer(
 /// that records no checksum of them.
 pub fn unapplied_extension<'a>(
     graph: &LockfileGraph,
-    extensions: &'a [PackageExtension],
+    extensions: impl IntoIterator<Item = &'a PackageExtension>,
 ) -> Option<&'a str> {
     let unapplied = |extension: &&PackageExtension| {
         graph.packages.values().any(|pkg| {
             let declares = |name: &String| {
                 pkg.declared_dependencies.contains_key(name) || pkg.dependencies.contains_key(name)
             };
-            package_selector_matches(&extension.selector, pkg.registry_name(), &pkg.version)
+            is_rewritten(pkg)
+                && package_selector_matches(&extension.selector, pkg.registry_name(), &pkg.version)
                 && !(extension.dependencies.keys().all(declares)
                     && extension.optional_dependencies.keys().all(declares)
-                    && (pkg.local_source.is_some()
-                        || extension
-                            .peer_dependencies
-                            .keys()
-                            .all(|peer| pkg.peer_dependencies.contains_key(peer))))
+                    && extension
+                        .peer_dependencies
+                        .keys()
+                        .all(|peer| pkg.peer_dependencies.contains_key(peer)))
         })
     };
     extensions
-        .iter()
+        .into_iter()
         .find(unapplied)
         .map(|extension| extension.selector.as_str())
 }
@@ -240,6 +213,19 @@ where
 {
     for (key, value) in additions {
         target.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+}
+
+/// Whether `selector` names the package `name`, which can be without a version. No range
+/// selects such a package in pnpm, `*` included: `semver.satisfies(undefined, '*')` is
+/// false. Yarn takes its version to be 0.0.0.
+pub(crate) fn selects(selector: &str, name: &str, version: Option<&str>) -> bool {
+    match version {
+        Some(version) => package_selector_matches(selector, name, version),
+        None if aube_util::engine_context().read_yarn_config => {
+            package_selector_matches(selector, name, "0.0.0")
+        }
+        None => selector.trim() == name,
     }
 }
 

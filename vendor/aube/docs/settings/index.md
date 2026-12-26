@@ -111,6 +111,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`autoInstallPeers`](#setting-autoinstallpeers) | `bool` | Automatically install missing peer dependencies. |
 | [`dedupePeerDependents`](#setting-dedupepeerdependents) | `bool` | Deduplicate packages that have peer dependencies. |
 | [`dedupePeers`](#setting-dedupepeers) | `bool` | Leave the peers of peers out of the peer suffixes in the lockfile. |
+| [`addMissingPeerTypes`](#setting-addmissingpeertypes) | `bool` | Give each package an optional peer on the types of its peers. |
 | [`autoDedupe`](#setting-autodedupe) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
 | [`dedupeInjectedDeps`](#setting-dedupeinjecteddeps) | `bool` | Link a workspace project where a copy of it would load the same packages. |
 | [`injectWorkspacePackages`](#setting-injectworkspacepackages) | `bool` | Copy workspace projects into the projects that depend on them. |
@@ -2345,6 +2346,20 @@ When true, a peer suffix names each peer without the peers that peer
 resolved itself: `(react-dom@18.2.0)(react@18.2.0)` instead of
 `(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Copies of a package
 that differ in nothing else become one.
+
+### `addMissingPeerTypes` {#setting-addmissingpeertypes}
+
+Give each package an optional peer on the types of its peers.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_add_missing_peer_types`, `pnpm_config_add_missing_peer_types`, `NPM_CONFIG_ADD_MISSING_PEER_TYPES`, `PNPM_CONFIG_ADD_MISSING_PEER_TYPES`, `AUBE_ADD_MISSING_PEER_TYPES`
+- Workspace YAML keys: `addMissingPeerTypes`
+
+When true, a package with a peer on `react` also gets an optional one on
+`@types/react`, unless it names that package itself. Its declarations
+then find the project's `@types/react`. Read in projects that use pnpm
+12, which records the setting in the lockfile's header.
 
 ### `autoDedupe` {#setting-autodedupe}
 

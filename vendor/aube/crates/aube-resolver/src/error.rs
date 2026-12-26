@@ -71,6 +71,9 @@ pub enum Error {
         .0.importer, .0.dep_name, .0.spec, .0.target, .0.range, .0.target, .0.local_version
     )]
     WorkspaceVersionMismatch(Box<WorkspaceVersionMismatchDetails>),
+    /// npm stops at the rule too. See [`crate::RecordedExtensions`].
+    #[error("{0}")]
+    InvalidPackageExtension(String),
     /// A dependency asks a registry that the project doesn't declare.
     #[error("{0}")]
     MissingNamedRegistry(aube_registry::Error),
@@ -273,6 +276,7 @@ impl miette::Diagnostic for Error {
             Self::TrustCheckMissingTime(_) => ERR_AUBE_TRUST_MISSING_TIME,
             Self::WorkspacePkgNotFound(_) => ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
             Self::WorkspaceVersionMismatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
+            Self::InvalidPackageExtension(_) => ERR_AUBE_INVALID_PACKAGE_EXTENSION,
             Self::MissingNamedRegistry(_) => ERR_AUBE_MISSING_NAMED_REGISTRY,
             Self::UnlinkedSibling { error, .. } => return error.code(),
         }))
@@ -302,7 +306,7 @@ impl miette::Diagnostic for Error {
                 target = d.target,
                 range = d.range,
             ))),
-            Self::MissingNamedRegistry(_) => None,
+            Self::InvalidPackageExtension(_) | Self::MissingNamedRegistry(_) => None,
             Self::UnlinkedSibling { name, range, error } => {
                 let range = if range.is_empty() { "*" } else { range };
                 let mut help = format!(

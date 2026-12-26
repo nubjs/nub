@@ -798,55 +798,6 @@ fn package_extension_selector_matches_wildcard_on_unparseable_version() {
 }
 
 #[test]
-fn package_extensions_inject_into_flat_dep_map() {
-    // The non-registry (git/tarball/dir) resolve path carries a flat
-    // `name -> range` dep map. A matching `@*` extension must inject its
-    // `dependencies` so they get resolved + linked as siblings.
-    let mut deps = BTreeMap::new();
-    deps.insert("existing".to_string(), "1.0.0".to_string());
-    let extension = PackageExtension {
-        selector: "juggler@*".to_string(),
-        dependencies: [
-            (
-                "connector".to_string(),
-                "github:org/connector#abc".to_string(),
-            ),
-            ("existing".to_string(), "9.9.9".to_string()),
-        ]
-        .into_iter()
-        .collect(),
-        optional_dependencies: BTreeMap::new(),
-        peer_dependencies: BTreeMap::new(),
-        peer_dependencies_meta: BTreeMap::new(),
-        ..Default::default()
-    };
-
-    apply_package_extensions_to_deps("juggler", "0.0.0-git", &mut deps, &[extension]);
-
-    // Injected dep is added...
-    assert_eq!(deps.get("connector").unwrap(), "github:org/connector#abc");
-    // ...but the package's own declared dep stays authoritative.
-    assert_eq!(deps.get("existing").unwrap(), "1.0.0");
-}
-
-#[test]
-fn package_extensions_skip_flat_dep_map_on_selector_mismatch() {
-    let mut deps = BTreeMap::new();
-    let extension = PackageExtension {
-        selector: "other@*".to_string(),
-        dependencies: [("connector".to_string(), "1.0.0".to_string())]
-            .into_iter()
-            .collect(),
-        optional_dependencies: BTreeMap::new(),
-        peer_dependencies: BTreeMap::new(),
-        peer_dependencies_meta: BTreeMap::new(),
-        ..Default::default()
-    };
-    apply_package_extensions_to_deps("juggler", "1.0.0", &mut deps, &[extension]);
-    assert!(deps.is_empty());
-}
-
-#[test]
 fn package_extensions_merge_dependency_maps() {
     let mut pkg = make_version("host", "1.0.0");
     let extension = PackageExtension {
@@ -988,6 +939,7 @@ pub(crate) fn make_version(name: &str, version: &str) -> VersionMetadata {
         bin_dir: None,
         has_install_script: false,
         has_prepare_script: false,
+        version_missing: false,
         deprecated: None,
         approver: None,
         npm_user: None,
@@ -6705,6 +6657,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         skipped_optional_dependencies: BTreeMap::new(),
         recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
+        npm_header: Default::default(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
         bun_lockfile_version: None,
@@ -6789,6 +6742,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         skipped_optional_dependencies: BTreeMap::new(),
         recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
+        npm_header: Default::default(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
         bun_lockfile_version: None,

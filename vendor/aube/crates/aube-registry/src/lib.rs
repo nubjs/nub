@@ -187,9 +187,9 @@ pub use package::RegistryPackage;
 /// the required one, and pnpm marks any name `optionalDependencies` lists as
 /// optional. Publishers that list their platform bindings in both maps
 /// (`typescript@7.1.1-rc` lists all 21 in both) would otherwise turn a binding
-/// the registry lacks into a fatal required edge. Every path that derives a
-/// package's edges runs this, after anything that can add an entry
-/// (`packageExtensions`, a `readPackage` hook).
+/// the registry lacks into a fatal required edge. Every reader of a published
+/// manifest runs this. `aube_resolver`'s manifest rewrites do the same for what an
+/// extension or a `readPackage` hook adds.
 pub fn drop_optional_overlap(
     dependencies: &mut BTreeMap<String, String>,
     optional_dependencies: &BTreeMap<String, String>,
@@ -502,6 +502,9 @@ pub struct VersionMetadata {
     /// registry's `hasInstallScript` there.
     #[serde(skip)]
     pub has_prepare_script: bool,
+    /// `version` stands in for one that a non-registry package's manifest doesn't have.
+    #[serde(skip)]
+    pub version_missing: bool,
     /// Deprecation message from the registry, if this version is deprecated.
     #[serde(default, deserialize_with = "non_empty_string")]
     pub deprecated: Option<String>,
@@ -607,6 +610,22 @@ struct VersionMetadataRaw {
     npm_user: Option<NpmUser>,
 }
 
+/// A manifest as a `readPackage` hook returns it. A name that the hook left in both
+/// dependency sections is still in both, where [`VersionMetadata`] drops one of them.
+#[derive(Debug, Deserialize)]
+#[serde(from = "VersionMetadataRaw")]
+pub struct HookedManifest(pub VersionMetadata);
+
+impl From<VersionMetadataRaw> for HookedManifest {
+    fn from(raw: VersionMetadataRaw) -> Self {
+        let dependencies = raw.dependencies.clone();
+        Self(VersionMetadata {
+            dependencies,
+            ..raw.into()
+        })
+    }
+}
+
 impl From<VersionMetadataRaw> for VersionMetadata {
     fn from(raw: VersionMetadataRaw) -> Self {
         let mut dependencies = raw.dependencies;
@@ -636,6 +655,7 @@ impl From<VersionMetadataRaw> for VersionMetadata {
             bin_dir: raw.bin_dir,
             has_install_script: raw.has_install_script || raw.declares_install_script,
             has_prepare_script: false,
+            version_missing: false,
             deprecated: raw.deprecated,
             approver: raw.approver,
             npm_user: raw.npm_user,
@@ -726,6 +746,7 @@ impl VersionMetadata {
                 .map(str::to_string),
             has_install_script,
             has_prepare_script,
+            version_missing: manifest.version.is_none(),
             deprecated: extra("deprecated")
                 .and_then(Value::as_str)
                 .filter(|message| !message.is_empty())
@@ -1633,6 +1654,7 @@ mod tests {
             bin_dir: None,
             has_install_script: false,
             has_prepare_script: false,
+            version_missing: false,
             deprecated: None,
             approver: None,
             npm_user: None,

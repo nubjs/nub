@@ -32,7 +32,7 @@ pub(crate) use layout::{
     dep_value_as_version,
 };
 pub(crate) use read::parse_str;
-pub use read::{parse, parse_for_projects, unlinked_members};
+pub use read::{parse, parse_for_projects, records_extensions, unlinked_members};
 pub(crate) use source::local_git_source_from_resolved;
 #[cfg(test)]
 pub(crate) use write::project_fields;

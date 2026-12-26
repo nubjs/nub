@@ -782,11 +782,22 @@ pub struct EngineContext {
     /// yarn/bun compat role. Same shape and contract as [`embedder_overrides`].
     ///
     /// [`embedder_overrides`]: Self::embedder_overrides
-    pub embedder_package_extensions: Option<BTreeMap<String, serde_json::Value>>,
+    pub embedder_package_extensions: Option<serde_json::Map<String, serde_json::Value>>,
+
+    /// Whether the compatibility database of pnpm and Yarn extends a package before the
+    /// project's own `packageExtensions` do. The first extension that names a dependency
+    /// wins, so in their projects the database does. `false` (default): the project's own.
+    pub database_extends_first: bool,
+
+    /// The `packageExtensions` of the root's `package.json` in a project whose npm or Bun
+    /// applies them, or `None` where the project's package manager doesn't read them
+    /// there. Unlike every other source of them these are no repair that a lockfile leaves
+    /// out: both tools record what they do to a package.
+    pub manifest_extensions: Option<ManifestExtensions>,
 
     /// Bundled ecosystem `packageExtensions` defaults an embedder supplies,
     /// applied as the LOWEST-precedence layer on top of the user/project
-    /// extensions. Additive only — `apply_package_extensions` uses
+    /// extensions and the vendored catalogs. Additive only — `apply_package_extensions` uses
     /// `extend_missing`, so a dependency a package already declares is never
     /// overwritten, and user extensions (parsed first in
     /// `resolve_dependency_policy`) win per-key over bundled ones.
@@ -832,6 +843,27 @@ pub struct EngineContext {
     /// needs no filesystem-ancestor repair to behave correctly. aube itself
     /// takes no position — it consumes whatever the embedder resolved.
     pub default_script_shell: Option<ScriptShell>,
+}
+
+/// [`EngineContext::manifest_extensions`].
+#[derive(Clone, Debug)]
+pub struct ManifestExtensions {
+    pub dialect: ExtensionDialect,
+    /// The field's value. Without one the lockfile still has to lose what earlier rules
+    /// did.
+    pub field: Option<serde_json::Value>,
+    /// Whether the project asks for a version of its package manager that has the feature.
+    /// If not, an older one can have written the lockfile and ignored the field.
+    pub is_pinned: bool,
+}
+
+/// Whose rules [`ManifestExtensions`] follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionDialect {
+    /// npm from 12.0.0 on.
+    Npm,
+    /// Bun from 1.4.4 on.
+    Bun,
 }
 
 /// A shell invocation: the program plus the leading args that precede the
@@ -956,6 +988,8 @@ impl Default for EngineContext {
             npm_release_age: false,
             npm_sources: None,
             embedder_package_extensions: None,
+            database_extends_first: false,
+            manifest_extensions: None,
             bundled_package_extensions: None,
             enforce_package_extensions_checksum: false,
             default_script_shell: None,
@@ -979,6 +1013,11 @@ impl EngineContext {
     /// declares no pnpm keeps the older one.
     pub fn approves_builds_by_registry(&self) -> bool {
         self.declared_pnpm.is_some() && self.pnpm_reaches((12, 0, 0))
+    }
+
+    /// Whether the project's pnpm has `addMissingPeerTypes`.
+    pub fn adds_missing_peer_types(&self) -> bool {
+        self.read_branded_pnpm_config && self.pnpm_reaches((12, 0, 0))
     }
 
     /// Whether the project's pnpm leaves out a dependency that its package also declares

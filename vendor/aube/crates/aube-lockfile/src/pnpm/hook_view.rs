@@ -119,6 +119,7 @@ pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSetting
         Value::Number(settings.peers_suffix_max_length.into()),
     );
     for (name, set) in [
+        ("addMissingPeerTypes", settings.add_missing_peer_types),
         ("dedupePeers", settings.dedupe_peers),
         (
             "injectWorkspacePackages",

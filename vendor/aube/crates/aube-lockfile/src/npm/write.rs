@@ -161,6 +161,10 @@ struct WriteNpmPackage<'a> {
     /// npm `inBundle: true` — present iff the package ships inside
     /// another package's tarball.
     in_bundle: bool,
+    /// The root's, from npm 12 on: see [`crate::NpmHeader`].
+    package_extensions_hash: Option<&'a str>,
+    /// See [`crate::AppliedExtension`].
+    package_extensions_applied: Option<serde_json::Value>,
     /// npm v3 `devOptional: true`: no pure-production path exists, but
     /// neither `dev` nor `optional` holds on every path, as when one path
     /// is dev and another optional. Emitting `dev` and `optional` there
@@ -239,6 +243,8 @@ impl Serialize for WriteNpmPackage<'_> {
             has_install_script,
             has_shrinkwrap,
             in_bundle,
+            package_extensions_hash,
+            package_extensions_applied,
             dev_optional,
             bundled,
         } = self;
@@ -252,6 +258,7 @@ impl Serialize for WriteNpmPackage<'_> {
             ("resolved", resolved.as_deref()),
             ("integrity", *integrity),
             ("deprecated", *deprecated),
+            ("packageExtensionsHash", *package_extensions_hash),
         ];
         let flags = [
             ("link", *link),
@@ -271,6 +278,10 @@ impl Serialize for WriteNpmPackage<'_> {
             ("cpu", cpu.as_ref()),
             ("libc", libc.as_ref()),
             ("funding", funding.as_deref()),
+            (
+                "packageExtensionsApplied",
+                package_extensions_applied.as_ref(),
+            ),
         ];
         let ranges = [
             ("dependencies", dependencies),
@@ -628,9 +639,12 @@ pub(crate) fn with_fields(path: &Path, text: &str, changed: &[ChangedField<'_>])
         object.extend(entries);
     };
     let mut lock: Object = serde_json::from_str(text).ok()?;
+    // See `NpmHeader::name`.
+    let lockfile_version = lock.get("lockfileVersion").and_then(|it| it.as_u64());
+    let names_the_root = lockfile_version < Some(4);
     for change in changed {
         let root = change.importer == ".";
-        if root && matches!(change.field, "name" | "version") {
+        if root && names_the_root && matches!(change.field, "name" | "version") {
             set(&mut lock, change);
         }
         let dir = if root { "" } else { change.importer };
@@ -690,7 +704,8 @@ struct WriteNpmPeerDepMeta {
     optional: Option<bool>,
 }
 
-/// Serialize a [`LockfileGraph`] as a `package-lock.json` v3 file.
+/// Serialize a [`LockfileGraph`] as a `package-lock.json` file, version 3 or, with
+/// [`crate::NpmHeader`]'s reasons, 4.
 ///
 /// The graph is flat (one entry per `name@version`, peer contexts
 /// collapsed to a single `(name, version)` identity) and npm wants a
@@ -789,7 +804,13 @@ pub(crate) fn render(
 
     // Root importer entry — mirrors the manifest's dep fields, plus what npm
     // copies across from the project's own `package.json`.
-    packages.insert(root_key.to_string(), project_entry(root_key, manifest));
+    packages.insert(
+        root_key.to_string(),
+        WriteNpmPackage {
+            package_extensions_hash: graph.npm_header.package_extensions_hash.as_deref(),
+            ..project_entry(root_key, manifest)
+        },
+    );
 
     // npm records a link as a pair, the link and an entry under the path of the
     // directory it points at:
@@ -961,6 +982,8 @@ pub(crate) fn render(
                 dev_optional,
                 has_shrinkwrap: pkg.has_shrinkwrap,
                 in_bundle: in_bundle.contains(install_path),
+                package_extensions_applied: (pkg.applied_extension.as_deref())
+                    .and_then(crate::AppliedExtension::to_npm),
                 ..metadata.into()
             },
         );
@@ -1003,10 +1026,20 @@ pub(crate) fn render(
         );
     }
 
+    let header = &graph.npm_header;
+    let is_extended = header.package_extensions_hash.is_some()
+        || packages
+            .values()
+            .any(|entry| entry.package_extensions_applied.is_some());
+    let (lockfile_version, name, version) = if is_extended || header.lockfile_version == Some(4) {
+        (4, &header.name, &header.version)
+    } else {
+        (3, &manifest.name, &manifest.version)
+    };
     let doc = WriteNpmLockfile {
-        name: manifest.name.as_deref(),
-        version: manifest.version.as_deref(),
-        lockfile_version: 3,
+        name: name.as_deref(),
+        version: version.as_deref(),
+        lockfile_version,
         requires: true,
         packages,
     };

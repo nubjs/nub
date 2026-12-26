@@ -1022,6 +1022,7 @@ pub(super) fn build(
     let lockfile = WritablePnpmLockfile {
         lockfile_version: "9.0".to_string(),
         settings: WritableSettings {
+            add_missing_peer_types: graph.settings.add_missing_peer_types,
             auto_dedupe: resolution.map(|s| s.auto_dedupe),
             dedupe_injected_deps: resolution.map(|s| s.dedupe_injected_deps),
             dedupe_peer_dependents: resolution.map(|s| s.dedupe_peer_dependents),
@@ -1253,6 +1254,9 @@ pub(super) struct WritablePnpmLockfile {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WritableSettings {
+    /// Written only when true, as pnpm writes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    add_missing_peer_types: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_dedupe: Option<bool>,
     auto_install_peers: bool,

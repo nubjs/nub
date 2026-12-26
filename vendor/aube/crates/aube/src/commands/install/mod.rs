@@ -1357,12 +1357,17 @@ async fn run_inner(
             FrozenMode::Prefer => lockfile_pre_parse.is_some(),
             FrozenMode::No | FrozenMode::Fix => false,
         };
-    let hooked_manifests = match compares_lockfile {
-        true => pnpmfiles.read_projects(&cwd, &manifests).await?,
-        false => None,
-    };
-    let declared_manifests = hooked_manifests.as_deref().unwrap_or(&manifests);
-    if hooked_manifests.is_some()
+    let mut read_package = crate::pnpmfile::ReadPackage::default();
+    let mut rewritten_manifests = None;
+    if compares_lockfile {
+        read_package = pnpmfiles.read_package(&cwd).await?;
+        let hook = read_package.hook.as_mut();
+        rewritten_manifests = aube_resolver::rewrite_projects(&manifests, &dependency_policy, hook)
+            .await
+            .map_err(miette::Report::new)?;
+    }
+    let declared_manifests = rewritten_manifests.as_deref().unwrap_or(&manifests);
+    if rewritten_manifests.is_some()
         && lockfile_importer_key == "."
         && let Some((graph, _)) = &mut lockfile_pre_parse
     {
@@ -1384,6 +1389,7 @@ async fn run_inner(
         revalidate_release_policy,
         project_extensions.as_ref(),
         &pnpmfile_checksum,
+        &settings::recorded_settings(&settings_ctx),
     );
 
     // `--lockfile-only` short-circuit. Resolves (or reuses a fresh
@@ -1407,6 +1413,7 @@ async fn run_inner(
                 manifest: &manifest,
                 parse_options: lockfile_parse_options,
                 manifests: declared_manifests,
+                read_package: read_package.hook.as_mut(),
                 ws_config: &ws_config_shared,
                 workspace_catalogs: &workspace_catalogs,
                 is_workspace_project,
@@ -1416,7 +1423,7 @@ async fn run_inner(
                 revalidate_release_policy,
                 project_extensions: project_extensions.as_ref(),
                 pnpmfile_checksum: &pnpmfile_checksum,
-                package_extensions: &dependency_policy.package_extensions,
+                dependency_policy: &dependency_policy,
                 member_lockfiles,
                 install_selection: &|graph| {
                     let scope = LinkScope {
@@ -1443,7 +1450,9 @@ async fn run_inner(
                     aube_manifest::PackageJson::from_path(path).ok()
                 },
                 recorded_settings: &settings::recorded_settings(&settings_ctx),
-            })? {
+            })
+            .await?
+            {
                 Ok(selected) => {
                     super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode)
                         .await?;
@@ -1478,6 +1487,7 @@ async fn run_inner(
             manifest: &manifest,
             manifests: &manifests,
             declared_manifests,
+            read_package: read_package.hook.as_mut(),
             per_project_write_selection: per_project_write_selection.as_ref(),
             ws_config: &ws_config_shared,
             workspace_catalogs: &workspace_catalogs,
@@ -1506,6 +1516,7 @@ async fn run_inner(
             prog_ref,
         })
         .await?;
+        read_package.finish().await;
         return Ok(());
     }
 
@@ -1701,6 +1712,7 @@ async fn run_inner(
         manifest: &manifest,
         parse_options: lockfile_parse_options,
         manifests: declared_manifests,
+        read_package: read_package.hook.as_mut(),
         ws_config: &ws_config_shared,
         workspace_catalogs: &workspace_catalogs,
         is_workspace_project,
@@ -1710,7 +1722,7 @@ async fn run_inner(
         revalidate_release_policy,
         project_extensions: project_extensions.as_ref(),
         pnpmfile_checksum: &pnpmfile_checksum,
-        package_extensions: &dependency_policy.package_extensions,
+        dependency_policy: &dependency_policy,
         member_lockfiles,
         install_selection: &|graph| {
             Ok(selected_for_install(
@@ -1725,7 +1737,9 @@ async fn run_inner(
         strict_no_lockfile: opts.strict_no_lockfile,
         read_manifest: &read_for_drift,
         recorded_settings: &settings::recorded_settings(&settings_ctx),
-    })?;
+    })
+    .await?;
+    read_package.finish().await;
     let mut edited = None;
     if let Ok(selected) = &mut lockfile_result {
         complete_commits(&build_policy, &mut selected.graph);

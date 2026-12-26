@@ -113,6 +113,7 @@ impl PrimerVersionMetadata {
             bin_dir: self.bin_dir.clone(),
             has_install_script: self.has_install_script,
             has_prepare_script: false,
+            version_missing: false,
             deprecated: self.deprecated.clone(),
             approver: None,
             npm_user: self.trusted_publisher.then(|| NpmUser {

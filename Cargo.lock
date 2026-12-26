@@ -309,6 +309,7 @@ dependencies = [
  "aube-codes",
  "aube-settings",
  "aube-util",
+ "indexmap 2.14.0",
  "miette",
  "pathdiff",
  "serde",

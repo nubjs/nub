@@ -140,6 +140,11 @@ pub(super) fn parse_berry_str(
     // version) keys every member's dep_path.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let extensions = aube_manifest::yarn_package_extensions(project_dir);
+    let database = database_dependencies();
+    // What the database adds to a package, by dep_path, as raw header specs.
+    let mut database_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let root = extended_project(manifest, &extensions);
+    let manifest = root.as_ref().unwrap_or(manifest);
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     let workspaces = manifest.workspaces.as_ref();
@@ -155,6 +160,7 @@ pub(super) fn parse_berry_str(
                 member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
             );
         }
+        let member_pj = extended_project(&member_pj, &extensions).unwrap_or(member_pj);
         member_manifests.push((member_dir, member_pj));
     }
 
@@ -420,6 +426,21 @@ pub(super) fn parse_berry_str(
             .into_iter()
             .map(|(name, DepMeta { optional })| (name, crate::PeerDepMeta { optional }))
             .collect();
+        for (range, added) in database.get(res_name).into_iter().flatten() {
+            if !is_in_range(&version, range) {
+                continue;
+            }
+            for (name, range) in *added {
+                if !raw_deps.contains_key(name)
+                    && !optional_deps.contains_key(name)
+                    && let Some(range) = range.as_str()
+                {
+                    let deps = database_deps.entry(dep_path.clone()).or_default();
+                    deps.entry(name.clone())
+                        .or_insert_with(|| format!("{name}@{range}"));
+                }
+            }
+        }
         // Yarn locks each package as it was published and applies the project's
         // `packageExtensions` when it reads the block back. A dependency one adds
         // is locked under its own descriptor, or the lockfile is out of date.
@@ -633,7 +654,13 @@ pub(super) fn parse_berry_str(
             }
             Ok(out)
         };
-        resolved_deps.insert(dep_path.clone(), resolve(&pkg.dependencies, false)?);
+        let mut deps = resolve(&pkg.dependencies, false)?;
+        // The database comes before the project's own extensions. It differs between
+        // releases of Yarn, so an entry whose dependency isn't locked isn't in this one's.
+        if let Some(added) = database_deps.get(dep_path) {
+            deps.extend(resolve(added, true)?);
+        }
+        resolved_deps.insert(dep_path.clone(), deps);
         resolved_opts.insert(dep_path.clone(), resolve(&pkg.optional_dependencies, true)?);
     }
     // Active optional edges are mirrored into `dependencies`, as the npm,
@@ -1144,11 +1171,75 @@ pub(super) fn yarn_resolution(
     })
 }
 
+type JsonMap = serde_json::Map<String, serde_json::Value>;
+
+/// The dependencies that the compatibility database adds, with the versions it adds them
+/// to, by package. Yarn applies its own copy when it reads a lockfile, as it applies the
+/// project's `packageExtensions`.
+fn database_dependencies() -> BTreeMap<&'static str, Vec<(&'static str, &'static JsonMap)>> {
+    let mut by_name: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    let database = aube_util::engine_context().bundled_package_extensions;
+    for (selector, extension) in database.iter().flat_map(|it| (it.entries)()) {
+        if let Some(added) = extension.get("dependencies").and_then(|it| it.as_object())
+            && let Some((name, range)) = selector.rsplit_once('@')
+        {
+            by_name.entry(name).or_default().push((range, added));
+        }
+    }
+    by_name
+}
+
+/// A project's manifest with what the `packageExtensions` that select the project add to
+/// it, or `None` when none does. Yarn records none of that in the project's block, and
+/// it takes a missing version to be 0.0.0.
+pub fn extended_project(
+    manifest: &aube_manifest::PackageJson,
+    extensions: &aube_manifest::YarnPackageExtensions,
+) -> Option<aube_manifest::PackageJson> {
+    let name = manifest.name.as_deref()?;
+    let version = manifest.version.as_deref().unwrap_or("0.0.0");
+    let mut extensions = extensions
+        .iter()
+        .filter(|(selector, _)| selects(selector, name, version))
+        .peekable();
+    extensions.peek()?;
+    let mut manifest = manifest.clone();
+    for (_, extension) in extensions {
+        for (section, added) in [
+            (&mut manifest.dependencies, &extension.dependencies),
+            (
+                &mut manifest.peer_dependencies,
+                &extension.peer_dependencies,
+            ),
+        ] {
+            for (name, range) in added {
+                section.entry(name.clone()).or_insert_with(|| range.clone());
+            }
+        }
+        let meta = manifest
+            .extra
+            .entry("peerDependenciesMeta".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        for (name, aube_manifest::YarnPeerMeta { optional }) in &extension.peer_dependencies_meta {
+            if let Some(meta) = meta.as_object_mut() {
+                let added = serde_json::json!({ "optional": optional });
+                meta.entry(name.clone()).or_insert(added);
+            }
+        }
+    }
+    Some(manifest)
+}
+
 /// Whether a `packageExtensions` key, `name@range`, selects a package.
 fn selects(selector: &str, name: &str, version: &str) -> bool {
-    selector.rsplit_once('@').is_some_and(|(selected, range)| {
-        selected == name && (range == "*" || super::version_satisfies(version, range))
-    })
+    selector
+        .rsplit_once('@')
+        .is_some_and(|(selected, range)| selected == name && is_in_range(version, range))
+}
+
+/// Whether `version` is in the `range` of such a key, where `*` has every version.
+fn is_in_range(version: &str, range: &str) -> bool {
+    range == "*" || super::version_satisfies(version, range)
 }
 
 /// The descriptor yarn binds a range to.

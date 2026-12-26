@@ -2054,6 +2054,10 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
         aube_lockfile::LockfileKind::Yarn
     });
     let no_ignored = std::collections::BTreeSet::new();
+    let extensions = match berry {
+        true => aube_manifest::yarn_package_extensions(dir),
+        false => Default::default(),
+    };
 
     for (importer, locked_deps) in &graph.importers {
         let manifest = if importer == "." {
@@ -2075,6 +2079,8 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
             let importer_dir = aube_util::path::normalize_lexical(&dir.join(importer_path));
             aube_manifest::PackageJson::from_path(&importer_dir.join("package.json")).ok()?
         };
+        let manifest =
+            aube_lockfile::yarn::extended_project(&manifest, &extensions).unwrap_or(manifest);
         let is_satisfied = |name: &str, dep_type: aube_lockfile::DepType| {
             locked_deps
                 .iter()
