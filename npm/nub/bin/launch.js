@@ -197,7 +197,7 @@ function leadsToUs(entry, st, ourReal) {
   return false;
 }
 
-// Does the npm-generated `<verb>.cmd` in `dir` demonstrably dispatch to OUR launcher?
+// The text of `<verb>.cmd` in `dir` if it demonstrably dispatches to OUR launcher.
 //
 // The Windows analogue of leadsToUs, and needed for the same reason: healWindowsBinDir
 // drops a `nub.exe` into a directory on the user's PATH, and there is a real unrelated
@@ -205,26 +205,22 @@ function leadsToUs(entry, st, ourReal) {
 // ours — worse than the POSIX case, because PATHEXT makes our `.exe` win over
 // their `.cmd` silently.
 //
-// Only npm's. Nub's own global bin dir holds batch shims that read the same, and a
-// `nub.exe` in there would outlive the `nub remove -g` that takes them away.
-//
-// npm's batch shim references its target as `"%dp0%\..\<pkg>\bin\nub"`, so the scan is
-// the same shape as the sh one: pull quoted tokens, expand the basedir variable, realpath,
-// compare. `%dp0%` already ends in a separator (`%~dp0` expands with a trailing slash),
+// npm's batch shim references its target as `"%dp0%\..\<pkg>\bin\nub"`, pnpm's as
+// `"%~dp0\..\<pkg>\bin\nub"`, so the scan is the same shape as the sh one: pull quoted
+// tokens, expand the basedir variable, realpath, compare. Both already end in a separator,
 // hence the `\\?` in the pattern.
-function cmdShimLeadsToUs(dir, verb) {
+function cmdShimToUs(dir, verb) {
   try {
     const ourReal = fs.realpathSync(path.join(__dirname, verb));
     const body = fs.readFileSync(path.join(dir, `${verb}.cmd`), "utf8");
-    if (!/^@echo off/i.test(body)) return false;
     for (const q of body.match(/"([^"]*)"/g) || []) {
-      let p = q.slice(1, -1).replace(/%dp0%\\?/gi, `${dir}${path.sep}`);
+      let p = q.slice(1, -1).replace(/%(?:dp0%|~dp0)\\?/gi, `${dir}${path.sep}`);
       if (!p.includes(path.sep) && !p.includes("/")) continue;
       if (!path.isAbsolute(p)) p = path.resolve(dir, p);
-      try { if (fs.realpathSync(p) === ourReal) return true; } catch {}
+      try { if (fs.realpathSync(p) === ourReal) return body; } catch {}
     }
   } catch {}
-  return false;
+  return undefined;
 }
 
 // Whether the alias program finds the binary at `nativeReal` when it stands in `dir`,
@@ -294,29 +290,32 @@ function stageAlias(alias, dest) {
 // Best-effort and silent, like every other heal step: any failure leaves a working
 // (slower) install rather than a broken one.
 function healWindowsBinDir(verb, nativePath) {
-  if (process.platform !== "win32") return;
+  if (process.platform !== "win32") return undefined;
+  // The first PATH entry that dispatches to us is the one that matters.
+  const dir = (process.env.PATH || "").split(path.delimiter)
+    .find((dir) => dir && cmdShimToUs(dir, verb));
+  // Only beside npm's shims. The global folders of pnpm and Nub hold shims of their own,
+  // and a `nub.exe` in there would outlive the `remove -g` that takes them away.
+  if (!dir || !/^@echo off/i.test(cmdShimToUs(dir, verb))) return dir;
   try {
     const alias = fs.readFileSync(path.join(path.dirname(nativePath), "..", "alias", "nub-alias.exe"));
-    // The first PATH entry that dispatches to us is the one that matters.
-    const dir = (process.env.PATH || "").split(path.delimiter)
-      .find((dir) => dir && cmdShimLeadsToUs(dir, verb));
-    if (!dir) return;
     // What PowerShell and the sh family come to on every start: usually all is in place.
     const exe = (v) => path.join(dir, `${v}.exe`);
     const missing = ["nub", "nubx", "nubr"].filter((v) => !isAlias(alias, exe(v)));
-    if (missing.length === 0 || !aliasFinds(dir, fs.realpathSync(nativePath))) return;
+    if (missing.length === 0 || !aliasFinds(dir, fs.realpathSync(nativePath))) return dir;
     const staged = missing
-      .filter((v) => cmdShimLeadsToUs(dir, v))
+      .filter((v) => cmdShimToUs(dir, v))
       .map((v) => stageAlias(alias, exe(v)));
     // The script shell that went with the hardlink, once nothing there needs it.
     if (staged.every(Boolean)) fs.rmSync(path.join(dir, "nub-sh"), { recursive: true, force: true });
   } catch {}
+  return dir;
 }
 
 // Best-effort, never throws. Turn the on-PATH `<verb>` entry that dispatched us into a
 // minimal sh trampoline -> the native binary. POSIX only.
 function healPathEntry(verb, nativePath) {
-  if (process.platform === "win32") return;
+  if (process.platform === "win32") return undefined;
   try {
     const ourBin = path.join(__dirname, verb); // .../@nubjs/nub/bin/<verb>
     let ourReal; try { ourReal = fs.realpathSync(ourBin); } catch { ourReal = ourBin; }
@@ -376,9 +375,10 @@ function healPathEntry(verb, nativePath) {
       // pnpm's cmd-shim is a regular file, replaced file for file.
       if (!st.isSymbolicLink()) replace(entry);
       else if (ourReal.split(path.sep).includes("node_modules")) replace(ourReal);
-      break; // the first matching PATH entry is the one that dispatched us
+      return dir; // the first matching PATH entry is the one that dispatched us
     }
   } catch {}
+  return undefined;
 }
 
 // argv0Name: the verb this stub represents ("nubx" for bin/nubx, "nubr" for bin/nubr;
@@ -398,11 +398,11 @@ module.exports = function launch(argv0Name) {
   // it so the fast-path trampoline targets the runnable file too.
   const binPath = ensureExecutable(resolved, verb);
   // Self-heal the PATH entry on first POSIX call so later calls skip Node entirely.
-  healPathEntry(verb, binPath);
+  const posixDir = healPathEntry(verb, binPath);
   // The Windows counterpart. Separate function rather than a branch inside healPathEntry
   // because the two do genuinely different things: POSIX REWRITES the entry that
   // dispatched us, Windows only ADDS a sibling `.exe` and leaves npm's shims untouched.
-  healWindowsBinDir(verb, binPath);
+  const dir = posixDir || healWindowsBinDir(verb, binPath);
   // This call still runs through Node; spawn the native binary. The platform package
   // ships ONE binary, so binPath's basename is `nub` for both verbs and cannot carry
   // the mode — `__NUB_ARGV0` does, below. We set `argv0` too, but the env var is the
@@ -417,11 +417,15 @@ module.exports = function launch(argv0Name) {
   // to the child — which then relays to its own subtree — and mirror its exit
   // status. (Subsequent calls skip Node entirely via the healed trampoline's `exec`,
   // where signals reach the binary directly.)
-  const opts = { stdio: "inherit", windowsHide: true };
+  const opts = { stdio: "inherit", windowsHide: true, env: Object.assign({}, process.env) };
   if (argv0Name) {
     opts.argv0 = argv0Name;
-    opts.env = Object.assign({}, process.env, { __NUB_ARGV0: argv0Name });
+    opts.env.__NUB_ARGV0 = argv0Name;
   }
+  // The shims of `nub pm shim` and `nub node shim` follow a global install, and this may
+  // be its first start (crates/nub-cli/src/shim_renewal.rs). A project's own Nub, or one
+  // that `npx` fetched, leaves them alone.
+  if (dir && path.basename(dir) !== ".bin") opts.env.__NUB_RENEW_SHIMS = "1";
   const child = spawn(binPath, process.argv.slice(2), opts);
   let forwarding = true;
   const forward = (sig) => {
