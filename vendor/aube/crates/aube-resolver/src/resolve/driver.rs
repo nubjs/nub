@@ -18,12 +18,14 @@
 
 mod configuration;
 mod locked_places;
+mod npm_peers;
 mod project_peers;
 mod queue;
 mod root_peers;
 mod version_choice;
 
 use self::configuration::{freed_dependencies, reads_every_dependency};
+use self::npm_peers::NpmPeers;
 use self::project_peers::ProjectPeers;
 use self::queue::TaskQueue;
 use self::version_choice::VersionChoice;
@@ -352,6 +354,7 @@ pub(crate) struct ResolveDriver<'a> {
     optional_peers: Vec<RecordedPeer>,
     /// How many packages the tree held when [`Self::locked_peers`] was last asked.
     locked_peers_checked: Option<usize>,
+    npm_peers: NpmPeers,
     picked_peers: PickedPeers,
     project_peers: ProjectPeers,
     /// As `parked_peers_checked`, for [`Self::pick_root_peers`].
@@ -692,6 +695,7 @@ impl<'a> ResolveDriver<'a> {
             deferred_peers: Vec::new(),
             optional_peers: Vec::new(),
             locked_peers_checked: None,
+            npm_peers: NpmPeers::default(),
             picked_peers: PickedPeers::new(),
             project_peers: ProjectPeers::default(),
             root_peers_checked: None,
@@ -1260,6 +1264,10 @@ impl<'a> ResolveDriver<'a> {
                     if self.pick_project_peers().await? {
                         continue;
                     }
+                    // First, so that what is missing takes the versions that stay.
+                    if self.fit_npm_peers().await? {
+                        continue;
+                    }
                     self.take_missing_peers();
                     self.open_project_peers();
                 }
@@ -1503,10 +1511,16 @@ impl<'a> ResolveDriver<'a> {
         // the range here makes every way to settle it agree on the version.
         if task.is_root
             && task.lockfile_override_specifier.is_none()
-            && let Some(Pick::Version(picked)) = self.pick(&task)
+            && let Some(picked) = self
+                .pick(
+                    &task.importer,
+                    &task.name,
+                    task.original_specifier.as_deref(),
+                )
+                .and_then(Pick::version)
             && version_satisfies(picked, &task.range)
         {
-            task.range = picked.clone();
+            task.range = picked.to_string();
         }
 
         // A member stands in only for what an importer declares, unless
@@ -4501,16 +4515,7 @@ impl<'a> ResolveDriver<'a> {
     fn reach(&mut self, task: &mut ResolveTask, dep_path: &str) {
         if self.newly_reached(task, dep_path) {
             self.visited.remove(dep_path);
-            self.missing_below.remove(dep_path);
-            let elsewhere = |edge: &ResolveTask| edge.parent.as_deref() != Some(dep_path);
-            self.queue.retain(elsewhere);
-            self.deferred_transitives.retain(elsewhere);
-            self.deferred_auto_peers.retain(elsewhere);
-            self.parked_peers.retain(elsewhere);
-            self.parked_peers_checked = None;
-            self.deferred_database_edges.retain(elsewhere);
-            self.deferred_peers.retain(|peer| elsewhere(&peer.edge));
-            self.optional_peers.retain(|peer| elsewhere(&peer.edge));
+            self.drop_edges_of(|package| package == dep_path);
         }
         if let Some(known) = self.reached_under.get(dep_path) {
             task.blocks = task.blocks.join(known);
@@ -4521,15 +4526,28 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Drop the dependencies and peers still to resolve of each package that `is_gone`.
+    fn drop_edges_of(&mut self, is_gone: impl Fn(&str) -> bool) {
+        self.missing_below.retain(|package, _| !is_gone(package));
+        let stays = |edge: &ResolveTask| !edge.parent.as_deref().is_some_and(&is_gone);
+        self.queue.retain(stays);
+        self.deferred_transitives.retain(stays);
+        self.deferred_auto_peers.retain(stays);
+        self.parked_peers.retain(stays);
+        self.parked_peers_checked = None;
+        self.deferred_database_edges.retain(stays);
+        self.deferred_peers.retain(|peer| stays(&peer.edge));
+        self.optional_peers.retain(|peer| stays(&peer.edge));
+    }
+
     /// What the command behind this resolve picked for a direct dependency.
-    fn pick(&self, task: &ResolveTask) -> Option<&Pick> {
+    fn pick(&self, importer: &str, name: &str, declared: Option<&str>) -> Option<&Pick> {
         let picks = &self.resolver.picks;
-        let declared = task.original_specifier.as_deref();
         match declared.and_then(aube_util::pkg::catalog_name) {
             Some(catalog) => picks.catalogs.get(catalog),
-            None => picks.projects.get(&task.importer),
+            None => picks.projects.get(importer),
         }?
-        .get(&task.name)
+        .get(name)
     }
 
     /// Whether an update lets `name`, below `ancestors` in `importer`'s tree, leave its locked
@@ -4633,7 +4651,9 @@ impl<'a> ResolveDriver<'a> {
         let brought_by_git = parent
             .and_then(|pkg| pkg.local_source.as_ref())
             .is_some_and(|source| git_source(source).is_some());
-        let leaves = task.is_root && self.pick(task) == Some(&Pick::NewestCommit)
+        let declared = task.original_specifier.as_deref();
+        let picked = self.pick(&task.importer, &task.name, declared);
+        let leaves = task.is_root && picked == Some(&Pick::NewestCommit)
             || self.leaves_locked(task)
             || !self.resolver.npm_links
                 && brought_by_git

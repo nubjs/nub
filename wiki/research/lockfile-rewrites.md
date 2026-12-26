@@ -72,6 +72,7 @@ A resolve gives a graph with one record per version, and a lockfile of npm or Bu
 
 - **npm's file:** [[vendor/aube/crates/aube-lockfile/src/npm/existing.rs#Existing]] is the lockfile that a write replaces. It gives the version of the format, the place of each package, and the entry of each copy. An entry is kept as it stands if the new one says nothing else, where another checksum of the same commit counts as nothing, and [[vendor/aube/crates/aube-lockfile/src/npm/legacy.rs#dependencies]] derives the older section.
 - **npm's copies:** [[vendor/aube/crates/aube-lockfile/src/npm/copies.rs#NpmCopy]] is a copy that finds another version than its record says. [[vendor/aube/crates/aube-lockfile/src/npm/copies.rs#LockfileGraph#keep_tree]] takes them over after a resolve, with the versions that only they lead to, unless an update or an override moves one.
+- **Room in npm's tree:** packages stay where the file has them, so one can stand where it doesn't see the new version of its peer. `npm update` starts without the old tree and has no such problem. So [[vendor/aube/crates/aube-lockfile/src/npm/write.rs#place_tree]] also builds the tree from nothing if a required peer refuses what it finds, or if a dependency has no room. If fewer do there, the packages concerned and what they find are placed again, or all of them where that isn't enough. A peer that the resolve leaves alone doesn't count: if the root moves React, the library of a workspace project goes with it, as with npm.
 - **npm's overrides:** [[vendor/aube/crates/aube-resolver/src/asked.rs#Places]] walks npm's tree and says for each copy whether an override leaves the version that it finds. A resolve and the check of a lockfile both ask it, so what one leaves, the other takes.
 - **What tarballs ship:** [[vendor/aube/crates/aube/src/commands/install/bundles.rs#without_their_bundles]] is npm's rule for the packages that it leaves without a list.
 - **Bun's file:** [[vendor/aube/crates/aube-lockfile/src/bun/place.rs#place]] keeps each package at the place that `bun.lock` records and uses Bun's walk for what is new. A place is given up when nothing finds the package there, or when the copy above it is gone or became the same package. Bun would drop a redundant copy at that point; Nub leaves it, and Bun takes both.
@@ -86,3 +87,4 @@ Bun's walk isn't copied for the whole file, because what a peer may share has ch
 Revision history.
 
 - 2026-12-24 — Initial publication.
+- 2026-12-25 — Added what happens in npm's tree if there is no room for a new version of a peer.

@@ -80,6 +80,11 @@ enum Edge {
 }
 
 impl Tree {
+    /// The packages that the one with this number leads to.
+    pub(super) fn targets(&self, id: usize) -> impl Iterator<Item = usize> {
+        self.edges[id].iter().map(|(target, _)| *target)
+    }
+
     /// How many peers lie on the way from `first` to each package, unless one before it
     /// `provides` what is looked for. pnpm installs what is missing in rounds, and what a round
     /// brings is looked at in the next. Optional peers come once no required one is missing, so

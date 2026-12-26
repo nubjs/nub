@@ -271,6 +271,36 @@ Bun 1.4.0 and 1.5.0 agree on all of this. Bun 1.1.45 and 1.2.23 give a peer the 
 
 `bun_peer_range` on [[vendor/aube/crates/aube-manifest/src/lib.rs#PackageJson]] is the rule. The resolver asks it for the peers of projects and packages, and [[vendor/aube/crates/aube-workspace/src/graph.rs#ProjectGraph]] for the order that projects run in, so that a project's edge leads where its link does. A `bun.lock` has no row for an optional peer, so its reader links one that leads to a project.
 
+### Which version a peer brings about in npm
+
+In npm a peer has a say in the version of what it names. Where a package finds a copy out of its peer's range, npm takes the newest version in that range, and everything else that accepts it gets that one too.
+
+npm 11.21.3 and 12.2.3 agree on all of these. `host` is there from 1.0 to 1.4 and as 2.0, and `plugin` has the peer `host` `<1.2`.
+
+| The project has | Installed |
+| --- | --- |
+| `plugin`, and `host` on `^1.0.0`, `*`, or `latest` | `host` 1.1 |
+| `host` on `^1.0.0`, and a package that depends on `plugin` | `host` 1.1 |
+| `host` on `^1.3.0`, and a package that depends on `plugin` | `host` 1.4, and `host` 1.1 with `plugin` below that package |
+| A package that depends on `plugin` and on `host` `^1.3.0` | `host` 1.1 with `plugin` at the root, and `host` 1.4 below that package |
+| The same, and `host` on `^1.3.0` | `host` 1.4, and `plugin` at the root finds that one |
+| `host` on `^1.0.0` in one workspace project, `plugin` in another | `host` 1.1 for both |
+| `plugin`, and `host` on `^1.3.0` | Nothing: npm stops with `ERESOLVE` |
+
+An optional peer counts like a required one. npm tries the newest version in the range of one peer at a time, so with a second plugin that takes 1.2 and 1.3 it stops, and with one that takes up to 1.2 it finds 1.1.
+
+A package that depends on both keeps its own version, so `plugin` can't have another one below it. npm puts `plugin` at the root and its peer beside it. Only a `host` that the root project has itself stands in the way. npm then leaves `plugin` with that version, without an error, even if the project's range takes 1.1 as well. A `host` that a workspace project has doesn't matter here. With two such plugins that exclude each other, the first by name goes to the root, and the other one stays with the package.
+
+pnpm, Yarn, and Bun leave the package with what is beside it.
+
+[[vendor/aube/crates/aube-resolver/src/resolve/driver/npm_peers.rs]] does it once every dependency is in place, before missing peers are added. It looks up what the nearest package or project above leads to, moves the dependencies that accept the new version, and gives a package a copy of its own where one of them doesn't. [[vendor/aube/crates/aube-lockfile/src/npm/place.rs]] then finds the place for it in `package-lock.json`. Where npm stops, the project keeps the version it asks for. A peer that only the compatibility database adds has no say, since npm doesn't know it.
+
+A locked version stays as long as every peer takes it. An update goes to the newest one that they all take, also for a package that only other packages need. A lockfile can also have a version already that a peer refuses. npm looks at that only for packages that the root leads to. A link to a workspace project leads nowhere in npm's tree, so what only a project has stays as it is until an update moves it, and `npm ci` takes such a lockfile. Where npm does look, the version moves if everything accepts the new one. If not, the new one goes to the root, and the other one moves down to what needs it. That's not possible if the root project has the package itself, or if another package's peer holds the version at the root. A package can only go further down with its peer if the root project doesn't ask for it, and if what brings it doesn't share a peer with it: those two have to find that peer in one place.
+
+npm resolves with what a command asks for, and saves a range for the version that comes out. So `npm install host plugin` installs `host` 1.1 and saves `^1.1.0`. A name takes any version, or any in the range that the project has for it, and a range takes any in it. An exact version stays, and so does what a tag stands for. If the project has `plugin` already, `npm install host` can still take 2.0, and `npm ci` refuses the lockfile that comes out. If only another package brings `plugin`, npm takes 1.1. Nub takes 1.1 in both cases, the newest that `plugin` accepts, even if an older one is locked. Only a `plugin` that a workspace project asks for itself goes along when the root gets 2.0, in Nub too, and `npm ci` takes that lockfile. Nub picks a version and saves its range before it resolves, and [[vendor/aube/crates/aube/src/commands/add/settled.rs#save_settled_ranges]] corrects that range if another version comes out.
+
+npm leaves such a peer as it is if only a package brings the one that has it. If a project asks for that one, npm stops and writes nothing, not even what it could put right. npm goes by name, so what has moved before its turn no longer counts: `vitest` 4.1.12 and `@vitest/coverage-v8` 4.1.9 refuse each other, but the plugin comes first and moves `vitest`. With a plugin that comes after its package, npm stops. So Nub leaves every version that a peer refuses in the lockfile then, and still installs. It does the same without a network, since the versions in the lockfile may be the only ones at hand. `nub dedupe` resolves without the lockfile and puts right whatever can be.
+
 ### npm's `legacy-peer-deps`
 
 With this setting npm builds no peer edges at all, for a package or a project. It installs no peer, reports no conflict, and places every package as if nothing declared one.
@@ -334,10 +364,10 @@ Revision history.
 - 2026-12-22 — Added what happens to a name that is a package's own dependency and its peer.
 - 2026-12-22 — Added injected projects, and links to the directory a project is published from.
 - 2026-12-22 — Added the optional peers that only a `bun.lock` leads to.
+- 2026-12-23 — Added that pnpm never links an injected project that is published from another directory.
 - 2026-12-22 — Added the split of a package that only passes a peer on, and the order of naming and merging.
 - 2026-12-22 — Added when a package's own dependency provides its peer, when a required peer counts as missing, and copies on a peer cycle.
 - 2026-12-22 — Added the commands of a published directory that is built after it was linked.
-- 2026-12-23 — Added that pnpm never links an injected project that is published from another directory.
 - 2026-12-23 — Added when an injected copy is filled again.
 - 2026-12-23 — Added what stands for a key that two different copies share.
 - 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.
@@ -352,14 +382,15 @@ Revision history.
 - 2026-12-23 — Added a provider that is a project of the workspace, and a package that is reached another way than in the lockfile.
 - 2026-12-23 — Added where a peer that only a `bun.lock` leads to can come from, and where Bun looks for an archive.
 - 2026-12-23 — Added which of its own peers a project gets from each package manager, and that a conversion adds them.
-- 2026-12-23 — Added the releases that check a hoisted version's own peers. The page had every pnpm 11 count the lockfile's versions second.
 - 2026-12-24 — Added what a peer on the name of a project takes in a Bun workspace.
 - 2026-12-24 — Added npm's `legacy-peer-deps`.
 - 2026-12-24 — Added what a project gets for a peer that the workspace's root has from a path.
 - 2026-12-24 — Added what `linkWorkspacePackages = false` does to a `bun.lock` that has the link.
 - 2026-12-24 — Added what a switch does with the directory that a project is published from.
+- 2026-12-23 — Added the releases that check a hoisted version's own peers. The page had every pnpm 11 count the lockfile's versions second.
 - 2026-12-24 — Added that a peer gets its version in the round that first misses it.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.
 - 2026-12-25 — Added that a version installed for a peer of the root isn't one that the root asks for.
 - 2026-12-25 — Added that Bun links a project for what an installed package depends on.
 - 2026-12-25 — Added what happens to a copy that only an optional peer leads to.
+- 2026-12-25 — Added which version a peer brings about in npm.

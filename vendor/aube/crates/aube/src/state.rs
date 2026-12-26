@@ -493,6 +493,11 @@ impl ManifestRead {
         };
         Ok((bytes, read))
     }
+
+    /// Whether the file had the same content.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.hash == other.hash
+    }
 }
 
 /// The `package.json`s that one step of an install read, by path, each as that

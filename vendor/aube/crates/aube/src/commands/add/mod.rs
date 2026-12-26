@@ -3,6 +3,7 @@ mod filtered;
 mod global;
 mod manifest;
 mod request;
+mod settled;
 mod spec;
 mod supply_chain;
 
@@ -14,6 +15,7 @@ use build_flags::{
 };
 use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
 use miette::{Context, miette};
+pub(crate) use settled::save_settled_ranges;
 
 /// Options for embedders that need npm-style `install(dir, { add })`
 /// semantics without routing through clap or process-global cwd state.

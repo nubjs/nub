@@ -1400,25 +1400,41 @@ fn place_tree(
         placement.run();
         placement
     };
-    let seeded = !seed.is_empty();
+    let old = seed.clone();
     let mut placement = place(seed);
     // Where the file has the other packages can keep a peer from the one that needs it, though
     // there is a tree with room for all of them. npm leaves that alone for most packages
     // ([`Placement::lacking`]). But if a peer could only stay below its package, all of them
     // count, and room for more of them is enough.
-    if seeded {
-        let nested = placement.has_given_back_peers();
-        let lacking = placement.lacking(nested);
+    //
+    // A package can also stand where it doesn't see the version that the resolve moved its peer
+    // to, or where a dependency has no room ([`Placement::refused`]). `npm update` always has
+    // room for them, as it starts from nothing. Here the rest of the file's tree stays if it can.
+    let nested = placement.has_given_back_peers();
+    let lacking = placement.lacking(nested);
+    let refused = placement.refused();
+    let count = |refused: &BTreeMap<String, BTreeSet<String>>| -> usize {
+        refused.values().map(BTreeSet::len).sum()
+    };
+    if !old.is_empty() && (lacking > 0 || !refused.is_empty()) {
+        let anew = place(super::place::Seed {
+            is_rewrite: true,
+            nested_peers: placement.had_nested_peers().clone(),
+            ..Default::default()
+        });
+        let left = anew.lacking(nested);
         if lacking > 0 {
-            let anew = place(super::place::Seed {
-                is_rewrite: true,
-                nested_peers: placement.had_nested_peers().clone(),
-                ..Default::default()
-            });
-            let left = anew.lacking(nested);
             if left == 0 || nested && left < lacking {
                 placement = anew;
             }
+        } else if left == 0 && count(&anew.refused()) < count(&refused) {
+            let in_the_way = refused
+                .iter()
+                .flat_map(|(loc, found)| found.iter().chain([loc]));
+            let without = place(old.without(in_the_way));
+            let is_enough =
+                without.lacking(nested) == 0 && count(&without.refused()) <= count(&anew.refused());
+            placement = if is_enough { without } else { anew };
         }
     }
     // The root's workspace edges reach every member as production. A

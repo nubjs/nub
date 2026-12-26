@@ -1024,7 +1024,7 @@ async fn run_inner(
     // and threads through the rest of the pipeline as a manifest with
     // no direct deps would.
     let manifest_path = cwd.join("package.json");
-    let (manifest, root_read) = if manifest_path.is_file() {
+    let (mut manifest, root_read) = if manifest_path.is_file() {
         let (manifest, read) = super::read_manifest(&manifest_path)
             .map_err(miette::Report::new)
             .wrap_err("failed to read package.json")?;
@@ -1173,7 +1173,7 @@ async fn run_inner(
     let has_workspace = workspace_plan.has_workspace;
     let is_workspace_project = workspace_plan.is_workspace_project;
     let link_all_workspace_importers = workspace_plan.link_all_workspace_importers;
-    let manifests = workspace_plan.manifests;
+    let mut manifests = workspace_plan.manifests;
     let mut manifest_reads = workspace_plan.manifest_reads;
     manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
     let left_out = workspace_plan.left_out;
@@ -1793,7 +1793,7 @@ async fn run_inner(
         projects: linked_projects(&relinked_importers),
         legacy_peers: (legacy_peer_deps
             && resolved_node_linker == aube_linker::NodeLinker::Isolated)
-            .then_some(manifests.as_slice()),
+            .then(|| manifests.clone()),
         database_peers: settings::resolve_database_peers(
             &settings_ctx,
             resolved_node_linker,
@@ -2067,7 +2067,10 @@ async fn run_inner(
     let persist_times = settings::resolve_resolution_mode(&settings_ctx)
         == aube_resolver::ResolutionMode::TimeBased;
     // Takes the full graph, before the host's platform leaves something out.
-    let write_lockfile = |graph: &aube_lockfile::LockfileGraph| -> miette::Result<_> {
+    let write_lockfile = |graph: &aube_lockfile::LockfileGraph,
+                          manifest: &aube_manifest::PackageJson,
+                          manifests: &[(String, aube_manifest::PackageJson)]|
+     -> miette::Result<_> {
         // Strip `time:` on the writer's view (a clone) WITHOUT mutating the
         // graph: the `defaultTrust` floor clones it further down and still
         // needs `graph.times`. Both write paths below consume this same view,
@@ -2088,7 +2091,7 @@ async fn run_inner(
                 // have written and the strip costs no second clone.
                 graph: write_graph.into_owned(),
                 manifest: manifest.clone(),
-                manifests: manifests.clone(),
+                manifests: manifests.to_vec(),
                 cwd: cwd.clone(),
                 write_kind,
                 shared_workspace_lockfile,
@@ -2100,8 +2103,8 @@ async fn run_inner(
         }
         lockfile_write_overlap::write_one(
             &write_graph,
-            &manifest,
-            &manifests,
+            manifest,
+            manifests,
             &cwd,
             write_kind,
             shared_workspace_lockfile,
@@ -2600,7 +2603,7 @@ async fn run_inner(
             locked_gate.pass(None).await?;
             if let Some(mut graph) = with_new_rows {
                 crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
-                lockfile_write_handle = write_lockfile(&graph)?;
+                lockfile_write_handle = write_lockfile(&graph, &manifest, &manifests)?;
             }
             tracing::debug!(
                 "phase:fetch {:.1?} ({fetched} packages){}",
@@ -3305,6 +3308,14 @@ async fn run_inner(
                 locked,
                 &opts.picks,
             );
+            crate::commands::add::save_settled_ranges(
+                &cwd,
+                &opts.picks,
+                &mut graph,
+                &mut manifest,
+                &mut manifests,
+                &mut manifest_reads,
+            )?;
             // Snapshot per-direct-dep packument facts before dropping the
             // resolver — its `cache` field owns the only copy and the
             // install summary printer runs much later, well after the
@@ -3671,7 +3682,7 @@ async fn run_inner(
                         &manifest,
                     );
                 }
-                lockfile_write_handle = write_lockfile(&graph)?;
+                lockfile_write_handle = write_lockfile(&graph, &manifest, &manifests)?;
             } else {
                 tracing::debug!("no lockfile: skipping lockfile write");
             }
@@ -3920,7 +3931,7 @@ async fn run_inner(
         prewarm_graph_hashes = None;
     }
     // npm's peers can give one version several entries, where the resolve had one.
-    let package_indices = match link_scope.legacy_peers {
+    let package_indices = match &link_scope.legacy_peers {
         Some(_) => remap_indices_to_contextualized(package_indices, &graph_for_link),
         None => package_indices,
     };
@@ -4343,7 +4354,7 @@ struct LinkScope<'a> {
     projects: Option<std::collections::BTreeSet<String>>,
     /// The manifest of every project, under npm's `legacy-peer-deps` in the isolated layout.
     /// Packages and projects are linked to what npm's tree has for their peers then.
-    legacy_peers: Option<&'a [(String, aube_manifest::PackageJson)]>,
+    legacy_peers: Option<Vec<(String, aube_manifest::PackageJson)>>,
     /// `None` for a layout where a package finds what its manifest doesn't name without
     /// them, as under npm.
     database_peers: Option<aube_resolver::DatabasePeers<'a>>,
@@ -4428,7 +4439,7 @@ fn filter_graph_for_install(
     // Before the projects are selected, or which of them an install names would decide what
     // a package that they share is linked to.
     let mut selected = selected;
-    if let Some(manifests) = scope.legacy_peers {
+    if let Some(manifests) = &scope.legacy_peers {
         aube_lockfile::npm::link_peers(&mut selected, |importer| {
             let project = manifests.iter().find(|(path, _)| path == importer);
             project.map(|(_, manifest)| manifest)

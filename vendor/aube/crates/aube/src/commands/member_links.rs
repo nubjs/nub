@@ -112,11 +112,11 @@ fn unlinked_member(
             let was_picked = |row: &DirectDep| {
                 let of_project = picks.projects.get(importer).into_iter();
                 let mut picks = of_project.chain(picks.catalogs.values());
-                picks.any(|picks| match picks.get(name) {
-                    Some(Pick::Version(version)) => {
+                picks.any(|picks| {
+                    let picked = picks.get(name).and_then(Pick::version);
+                    picked.is_some_and(|version| {
                         without_peers(&row.dep_path) == format!("{name}@{version}")
-                    }
-                    _ => false,
+                    })
                 })
             };
             let is_right = |row: &DirectDep| is_linked(row) || was_there(row) || was_picked(row);
@@ -194,7 +194,11 @@ mod tests {
         let link = graph(Some(LocalSource::Link("packages/lib".into())));
         assert_eq!(find(&link, None, &nothing), None);
         assert_eq!(find(&copy, Some(&copy), &nothing), None);
-        let pick = BTreeMap::from([("lib".into(), Pick::Version("1.5.0".into()))]);
+        let lib = Pick::Version {
+            version: "1.5.0".into(),
+            asked: "*".into(),
+        };
+        let pick = BTreeMap::from([("lib".into(), lib)]);
         let picks = Picks {
             projects: BTreeMap::from([("packages/app".into(), pick)]),
             ..Default::default()
