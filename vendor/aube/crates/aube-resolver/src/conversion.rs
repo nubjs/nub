@@ -16,13 +16,15 @@ struct Edge<'a> {
     locked: &'a LockedPackage,
 }
 
-/// The dependencies on `name` of the packages in `graph` and of `projects`.
+/// The dependencies on `name` of the packages in `graph` and of `projects`, without those
+/// that a copy in the package's own tarball meets.
 fn edges_to<'a>(
     graph: &'a LockfileGraph,
     projects: &'a [(String, PackageJson)],
     name: &str,
 ) -> Vec<Edge<'a>> {
-    let packages = graph.packages.values().filter_map(|asker| {
+    let askers = graph.packages.values().filter(|asker| !asker.ships(name));
+    let packages = askers.filter_map(|asker| {
         Some(Edge {
             asker: (&asker.name, &asker.version),
             range: asker.declared_dependencies.get(name).map(String::as_str),
@@ -157,7 +159,7 @@ impl Resolver {
             let precedence = precedence.for_importer(path);
             let declared: BTreeMap<_, _> =
                 aube_lockfile::declared_dependencies(manifest, &ignored, precedence, |_| false)
-                    .map(|(name, range, _)| (name, range))
+                    .map(|dep| (dep.name, dep.range))
                     .collect();
             let mut deps = graph.importers.remove(path).unwrap_or_default();
             for dep in &mut deps {
@@ -219,11 +221,24 @@ mod tests {
             };
             (format!("{name}@{version}"), package)
         };
+        let shipping = |name: &str, bundle: &dyn Fn(&mut LockedPackage)| {
+            let (key, mut package) = package(name, "1.0.0", Some(("^9.0.0", "3.0.0")));
+            bundle(&mut package);
+            (key, package)
+        };
         let graph = LockfileGraph {
             packages: BTreeMap::from([
                 package("one", "1.0.0", Some(("^1.0.0", "2.0.0"))),
                 package("two", "1.0.0", Some(("^3.0.0", "3.0.0"))),
                 package("three", "1.0.0", None),
+                shipping("four", &|it| it.bundled_dependencies.push("leaf".into())),
+                shipping("five", &|it| {
+                    it.bun_bundled.push(aube_lockfile::BunBundled {
+                        path: vec!["leaf".into()],
+                        package: "leaf@3.0.0".into(),
+                        entry: serde_json::Value::Null,
+                    });
+                }),
                 package("leaf", "2.0.0", None),
                 package("leaf", "3.0.0", None),
             ]),
@@ -244,6 +259,9 @@ mod tests {
             (&[("two@^2>leaf", "2.0.0")], true),
             (&[("leaf@^1", "2.0.0")], true),
             (&[("leaf@^3", "2.0.0")], false),
+            (&[("leaf@^9", "2.0.0")], true),
+            (&[("four>leaf", "2.0.0")], true),
+            (&[("five>leaf", "2.0.0")], true),
             (&[("two>**>leaf", "3.0.0")], true),
             (&[("two>**>leaf", "1.0.0")], false),
             (&[("three>**>gone", "1.0.0")], true),

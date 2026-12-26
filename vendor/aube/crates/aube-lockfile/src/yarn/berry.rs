@@ -762,8 +762,8 @@ pub(super) fn parse_berry_str(
             crate::SectionPrecedence::YarnBerry,
             |_| false,
         );
-        for (name, range, dep_type) in declared {
-            push_direct(name, range, dep_type, owner, &mut out, skipped)?;
+        for dep in declared {
+            push_direct(dep.name, dep.range, dep.dep_type, owner, &mut out, skipped)?;
         }
         Ok(out)
     };
@@ -842,7 +842,7 @@ pub(super) fn parse_berry_str(
             crate::SectionPrecedence::YarnBerry,
             |_| false,
         );
-        for (name, range, _) in declared {
+        for crate::Declaration { name, range, .. } in declared {
             let Some(catalog) = aube_util::pkg::catalog_name(range) else {
                 continue;
             };

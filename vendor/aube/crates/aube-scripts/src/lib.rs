@@ -1641,8 +1641,7 @@ async fn run_command_killing_descendants(
     }
     // Dependencies' scripts run side by side, and any of them may leave a daemon.
     nub_given_files::only(cmd.as_std_mut());
-    let mut child = cmd
-        .spawn()
+    let mut child = nub_given_files::start(|| cmd.spawn())
         .map_err(|e| Error::Spawn(script_name.to_string(), e.to_string()))?;
     #[cfg(windows)]
     let _job = match windows_job::JobObject::new() {
@@ -2669,7 +2668,9 @@ mod spawn_program_tests {
     #[tokio::test]
     async fn spawn_program_runs_the_program_with_its_args() {
         let mut cmd = spawn_program(Path::new("/bin/echo"), "echo", ["a b", "$HOME"]);
-        let out = cmd.output().await.unwrap();
+        cmd.stdout(std::process::Stdio::piped());
+        let echo = nub_given_files::start(|| cmd.spawn()).unwrap();
+        let out = echo.wait_with_output().await.unwrap();
         assert!(out.status.success());
         // `$HOME` arrives literally: there is no shell to expand it.
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a b $HOME\n");
@@ -3226,14 +3227,13 @@ mod shell_resolution_tests {
         spawn.env("npm_package_name", "acme");
         let prologue = busybox_prologue(&spawn, "");
         for arrived in ["npm_package_name", "NPM_PACKAGE_NAME"] {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c")
                 .arg(format!("{prologue}printf %s \"$npm_package_name\""))
                 .env_remove("npm_package_name")
                 .env_remove("NPM_PACKAGE_NAME")
-                .env(arrived, "acme")
-                .output()
-                .unwrap();
+                .env(arrived, "acme");
+            let out = nub_given_files::output(&mut sh).unwrap();
             assert_eq!(
                 String::from_utf8_lossy(&out.stdout),
                 "acme",
@@ -3253,15 +3253,14 @@ mod shell_resolution_tests {
             (&[("TEMP", "c")], "c"),
             (&[("TMPDIR", "d"), ("TMP", "a b"), ("TEMP", "c")], "d"),
         ] {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c")
                 .arg(format!("{prologue}printf %s \"$TMPDIR\""))
                 .env_remove("TMPDIR")
                 .env_remove("TMP")
                 .env_remove("TEMP")
-                .envs(set.iter().copied())
-                .output()
-                .unwrap();
+                .envs(set.iter().copied());
+            let out = nub_given_files::output(&mut sh).unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout), taken, "with {set:?}");
         }
     }
@@ -3351,10 +3350,12 @@ mod shell_resolution_tests {
             }),
             ..Default::default()
         };
-        let out = spawn_shell_with_settings("echo \"ok=${X:-1}\"", &settings)
-            .output()
-            .await
-            .expect("the composed shell must be spawnable");
+        let mut shell = spawn_shell_with_settings("echo \"ok=${X:-1}\"", &settings);
+        shell.stdout(std::process::Stdio::piped());
+        shell.stderr(std::process::Stdio::piped());
+        let started = nub_given_files::start(|| shell.spawn());
+        let started = started.expect("the composed shell must be spawnable");
+        let out = started.wait_with_output().await.unwrap();
         assert!(
             out.status.success(),
             "spawn failed: {}",
@@ -3447,6 +3448,42 @@ mod break_cas_hardlinks_tests {
         ));
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    /// Builds run side by side. What one starts has the file that another is writing, until
+    /// it runs its own program. So the other tests here start theirs through
+    /// `nub_given_files` too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_file_runs_while_other_builds_start_and_write() {
+        let root = unique_dir("busy");
+        let program = format!("#!/bin/sh\nexit 0\n{}", "#".repeat(1 << 20));
+        let builds = (0..8).map(|build| {
+            let (stored, package) = (
+                root.join(format!("stored-{build}")),
+                root.join(build.to_string()),
+            );
+            std::fs::create_dir(&package).unwrap();
+            std::fs::write(&stored, &program).unwrap();
+            std::fs::set_permissions(&stored, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (stored, package.join("run"))
+        });
+        let builds: Vec<_> = builds.collect();
+        let builds = builds.into_iter().map(|(stored, program)| {
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    let _ = std::fs::remove_file(&program);
+                    std::fs::hard_link(&stored, &program).unwrap();
+                    break_cas_hardlinks(program.parent().unwrap()).unwrap();
+                    let command = tokio::process::Command::new(&program);
+                    let ran = run_command_killing_descendants(command, "install").await;
+                    assert!(ran.unwrap().success());
+                }
+            })
+        });
+        for build in builds.collect::<Vec<_>>() {
+            build.await.unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // The core invariant: when a materialized package file is hardlinked

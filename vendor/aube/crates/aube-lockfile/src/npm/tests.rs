@@ -6,7 +6,7 @@ use crate::{
     LockfileKind, Projects,
 };
 use aube_util::overrides::OverrideMap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn on_disk<'a>(
@@ -709,13 +709,8 @@ fn test_write_emits_link_dir_dep_as_link_pair() {
 /// importer — so widening the link emitter must not change what a member
 /// serializes to. This pins that shape.
 ///
-/// Honest about what it does NOT prove: the emitter's workspace guard is
-/// belt-and-braces rather than load-bearing. `emit_file_dep_links` runs
-/// BEFORE the workspace pass, which rewrites the same two keys and so
-/// wins regardless — with the guard deleted, this test and all 579 others
-/// in the crate still pass (measured). The guard states which pass owns a
-/// member instead of leaving it to that ordering, and this test gives a
-/// future reordering something to fail against.
+/// The member's entry is the importer pass's, and its link record the one
+/// placement holds at the root before anything else is placed.
 #[test]
 fn test_write_leaves_workspace_member_links_to_the_workspace_pass() {
     let local = LocalSource::Link(PathBuf::from("packages/a"));
@@ -902,13 +897,10 @@ fn test_write_nests_a_conflicting_member_local_dep() {
 
 /// A root dep and a member-local dep sharing an ALIAS. The root one wins
 /// `node_modules/<alias>` and the member's link nests, exactly as with two
-/// local targets — but the occupant here is written by a LATER pass, so
-/// the partially-built `packages` map cannot see it.
-///
-/// That is what `root_claimed` exists for. Without it the link was written
-/// to root while the slot still looked free, the hoist pass overwrote it,
-/// and the member's link vanished from the lockfile entirely — leaving the
-/// member resolving to the registry package. Measured, npm 11.19.0, root
+/// local targets. A writer that put the link at the root while the slot
+/// still looked free, before the root's tree was written over it, lost the
+/// link entirely, leaving the member resolving to the registry package.
+/// Measured, npm 11.19.0, root
 /// `shared = npm:is-number@7.0.0` + member `shared = file:../../vendor/local`:
 ///
 ///     "node_modules/shared":              <the registry package>
@@ -984,8 +976,8 @@ fn test_write_nests_a_member_local_dep_under_a_root_registry_alias() {
     );
     assert_eq!(
         packages["packages/app/node_modules/shared"]["resolved"], "vendor/local",
-        "the member's local link must survive the later hoist pass, nested \
-         under its own importer, got {packages}"
+        "the member's local link must survive, nested under its own \
+         importer, got {packages}"
     );
 }
 
@@ -995,9 +987,8 @@ fn test_write_nests_a_member_local_dep_under_a_root_registry_alias() {
 ///
 /// Sibling of the test above and a distinct hole: predicting the root's
 /// occupants from the root importer's DIRECT deps missed every hoisted
-/// transitive, so the member's link went to root and the hoist pass
-/// erased it. The set is read off the hoist tree instead, which answers
-/// the question by construction. Measured, npm 11.19.0, root
+/// transitive, so the member's link went to root and the root's tree
+/// erased it. Measured, npm 11.19.0, root
 /// `fill-range@7.1.1` (which pulls `to-regex-range`) + member
 /// `to-regex-range = file:../../vendor/local`:
 ///
@@ -1441,8 +1432,11 @@ fn test_write_preserves_reachable_existing_root_version() {
         "2.0.0"
     );
 
-    // Once the last edge to the preferred version disappears, it must not be
-    // kept merely because the previous lockfile had hoisted it.
+    // Once the last edge to the root's copy goes, so does the copy, and the
+    // nested one stays where it is: npm rewrites from the tree its lockfile
+    // records and re-places only edges that no longer resolve. (npm 11, from
+    // `debug` 4.3.7 and `finalhandler` 1.3.1 to `finalhandler` alone, keeps
+    // `finalhandler/node_modules/debug` nested where its fresh lock hoists it.)
     graph
         .packages
         .get_mut("app@1.0.0")
@@ -1453,12 +1447,13 @@ fn test_write_preserves_reachable_existing_root_version() {
     write(tmp.path(), &graph, &manifest).unwrap();
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(tmp.path()).unwrap()).unwrap();
-    assert_eq!(json["packages"]["node_modules/shared"]["version"], "2.0.0");
     assert!(
-        json["packages"]
-            .get("node_modules/a-newer/node_modules/shared")
-            .is_none(),
-        "the stale preferred root must be replaced instead of nested"
+        json["packages"].get("node_modules/shared").is_none(),
+        "the root's copy nothing reaches is pruned"
+    );
+    assert_eq!(
+        json["packages"]["node_modules/a-newer/node_modules/shared"]["version"], "2.0.0",
+        "the nested copy is not re-hoisted"
     );
 }
 
@@ -1987,8 +1982,12 @@ fn test_parse_npm_preserves_platform_optional_metadata() {
 /// `"libc": "glibc"`). Verbatim-roundtripped into package-lock.json,
 /// the field stays scalar — accept both shapes the same way the
 /// pnpm + bun parsers already do.
+/// npm copies `os`, `cpu` and `libc` from a package's `package.json` as
+/// declared, so a package that publishes `"os": "linux"` keeps a string in
+/// the lockfile, which a rewrite must keep, while platform checks read it as
+/// the one-entry list it means.
 #[test]
-fn parse_npm_package_platform_fields_accept_scalar_strings() {
+fn npm_package_platform_fields_keep_scalar_strings_through_a_rewrite() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"{
             "name": "scalar-platform-root",
@@ -2006,7 +2005,7 @@ fn parse_npm_package_platform_fields_accept_scalar_strings() {
                     "integrity": "sha512-native",
                     "cpu": "arm",
                     "os": "linux",
-                    "libc": "glibc"
+                    "libc": [null]
                 }
             }
         }"#;
@@ -2014,18 +2013,30 @@ fn parse_npm_package_platform_fields_accept_scalar_strings() {
 
     let graph = parse(tmp.path()).unwrap();
     let pkg = &graph.packages["sass-embedded-linux-arm@1.99.0"];
-    assert_eq!(
-        pkg.os.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["linux"]
+    assert_eq!(pkg.os.as_slice(), ["linux"]);
+    assert_eq!(pkg.cpu.as_slice(), ["arm"]);
+    assert!(
+        pkg.libc.is_empty(),
+        "a null entry names no libc: {:?}",
+        pkg.libc
     );
-    assert_eq!(
-        pkg.cpu.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["arm"]
-    );
-    assert_eq!(
-        pkg.libc.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["glibc"]
-    );
+
+    let manifest = aube_manifest::PackageJson {
+        name: Some("scalar-platform-root".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [("sass-embedded-linux-arm".to_string(), "1.99.0".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.path()).unwrap()).unwrap();
+    let entry = &json["packages"]["node_modules/sass-embedded-linux-arm"];
+    assert_eq!(entry["cpu"], "arm", "entry: {entry}");
+    assert_eq!(entry["os"], "linux", "entry: {entry}");
+    assert_eq!(entry["libc"], serde_json::json!([null]), "entry: {entry}");
 }
 
 #[test]
@@ -2335,10 +2346,8 @@ fn legacy_v1_empty_lockfile_parses() {
 
 /// Pre-npm-2.x packages (e.g. `ansi-html-community@0.0.8`) ship
 /// `"engines": ["node >= 0.8.0"]` as an array; npm preserves that
-/// shape verbatim in v2/v3 lockfiles. Without tolerant parsing, a
-/// single such entry blows up the whole `aube ci`. Normalize to an
-/// empty map (matches what modern npm does for engine-strict on
-/// the array shape) so the install proceeds.
+/// shape verbatim in v2/v3 lockfiles, and one such entry must not fail
+/// the whole read.
 #[test]
 fn test_parse_legacy_array_engines() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2363,10 +2372,12 @@ fn test_parse_legacy_array_engines() {
 
     let graph = parse(tmp.path()).unwrap();
     let pkg = &graph.packages["ansi-html-community@0.0.8"];
-    // Array shape gets normalized to an empty map — same as the
-    // manifest parser, and same as what modern npm honors for the
-    // engine-strict check on the array form.
-    assert!(pkg.engines.is_empty());
+    // The array is kept for the rewrite, and constrains nothing, as in npm.
+    assert_eq!(
+        pkg.engines.declared(),
+        Some(&serde_json::json!(["node >= 0.8.0"]))
+    );
+    assert_eq!(pkg.engines.iter().count(), 0);
 }
 
 /// npm writes `"h3-v2": "npm:h3@..."` aliases as a packages entry
@@ -2644,7 +2655,12 @@ fn test_parse_records_peer_placement_as_dependency_edge() {
 
     // The placement is a graph edge, not a declared dependency: the
     // re-emitted entry lists the peer under `peerDependencies` only.
+    // Rewritten over the file it was read from, as an install rewrites the
+    // project's lockfile: `plugin`'s peer has no place beside it, the root
+    // holding `eslint` 10, so the copy the file records stays where it is,
+    // as npm leaves it.
     let out = tempfile::NamedTempFile::new().unwrap();
+    std::fs::copy(tmp.path(), out.path()).unwrap();
     let manifest = aube_manifest::PackageJson {
         name: Some("peer-placement".to_string()),
         version: Some("1.0.0".to_string()),
@@ -2667,14 +2683,12 @@ fn test_parse_records_peer_placement_as_dependency_edge() {
     );
     assert_eq!(entry["peerDependencies"]["react-dom"], "^18.0.0");
     // npm flags a package every path reaches through a peer edge; a root
-    // dependency and a package below it are not flagged.
-    for key in [
-        "node_modules/react",
-        "node_modules/react-dom",
-        "node_modules/extra",
-    ] {
+    // dependency and a package below it are not flagged. One only an
+    // optional peer edge reaches is extraneous, which a rewrite prunes.
+    for key in ["node_modules/react", "node_modules/react-dom"] {
         assert_eq!(written["packages"][key]["peer"], true, "{key} is peer-only");
     }
+    assert!(written["packages"].get("node_modules/extra").is_none());
     for key in [
         "node_modules/eslint",
         "node_modules/tcompare",
@@ -2760,6 +2774,47 @@ fn test_write_byte_identical_to_native_npm_with_importer_peers() {
             "npm writer drifted from native npm output.\n\n--- expected ---\n{original}\n--- got ---\n{written}"
         );
     }
+}
+
+/// npm formats a lockfile as it finds the project's `package.json`, whatever
+/// the lockfile it replaces had: with its indentation and line ending, or with
+/// two spaces and `\n` where that is on one line.
+#[test]
+fn test_write_takes_its_format_from_the_manifest() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/npm-native-root-peer.json");
+    let graph = parse(&fixture).unwrap();
+    let written = |package_json: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("package.json");
+        std::fs::write(&manifest, package_json).unwrap();
+        let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
+        let lock = dir.path().join("package-lock.json");
+        std::fs::copy(&fixture, &lock).unwrap();
+        write(&lock, &graph, &manifest).unwrap();
+        std::fs::read_to_string(&lock).unwrap()
+    };
+    let plain = written("{\n  \"name\": \"root-peer\"\n}\n");
+    assert!(
+        plain.starts_with("{\n  \"name\": \"root-peer\",\n"),
+        "{plain}"
+    );
+    let formatted = |indent: &str, eol: &str| -> String {
+        let lines = plain.lines().map(|line| {
+            let text = line.trim_start();
+            indent.repeat((line.len() - text.len()) / 2) + text + eol
+        });
+        lines.collect()
+    };
+    assert_eq!(
+        written("{\n\t\"name\": \"root-peer\"\n}\n"),
+        formatted("\t", "\n")
+    );
+    assert_eq!(
+        written("{\r\n    \"name\": \"root-peer\"\r\n}"),
+        formatted("    ", "\r\n")
+    );
+    assert_eq!(written("{\"name\":\"root-peer\"}"), plain);
 }
 
 /// npm can record a package linked to itself one level down —
@@ -3245,14 +3300,11 @@ fn test_write_npm_workspace_importers() {
     );
     assert_eq!(json["packages"]["web"]["dependencies"]["astro"], "^6.0.0");
     assert_eq!(json["packages"]["web"]["devDependencies"]["vite"], "^7.3.2");
-    assert_eq!(
-        json["packages"]["web/node_modules/astro"]["version"],
-        "6.2.1"
-    );
-    assert_eq!(
-        json["packages"]["web/node_modules/vite"]["version"],
-        "7.3.2"
-    );
+    // Nothing else wants either name, so both go to the root, as npm puts
+    // them.
+    assert_eq!(json["packages"]["node_modules/astro"]["version"], "6.2.1");
+    assert_eq!(json["packages"]["node_modules/vite"]["version"], "7.3.2");
+    assert!(json["packages"].get("web/node_modules/astro").is_none());
 
     let reparsed = parse(out.path()).unwrap();
     assert!(reparsed.importers.contains_key("web"));
@@ -3515,10 +3567,7 @@ fn test_parse_workspace_links_undeclared_in_root_deps() {
 /// npm copies `funding:` verbatim from each package's
 /// `package.json`, so all three registry-permitted shapes (bare
 /// string, `{url}` object, mixed array of either) appear in real
-/// lockfiles. The pre-fix parser only accepted the object form
-/// and would hard-fail on any project pulling in `htmlparser2`,
-/// `@csstools/*`, etc. Aube only carries one URL per package, so
-/// the contract is "first URL wins, no shape rejected".
+/// lockfiles. Every shape parses and is kept as npm records it.
 #[test]
 fn test_parse_funding_all_shapes() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -3573,32 +3622,29 @@ fn test_parse_funding_all_shapes() {
     std::fs::write(tmp.path(), content).unwrap();
 
     let graph = parse(tmp.path()).unwrap();
+    let funding = |name: &str| graph.packages[name].funding.declared().cloned();
     assert_eq!(
-        graph.packages["string-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://example.com/sponsor"),
+        funding("string-funding@1.0.0"),
+        Some(serde_json::json!({ "url": "https://example.com/sponsor" })),
+    );
+    // Every other shape is kept as recorded, each sponsor of an array
+    // included, so a rewrite writes back what npm wrote.
+    assert_eq!(
+        funding("object-funding@1.0.0"),
+        Some(serde_json::json!({ "type": "github", "url": "https://github.com/sponsors/foo" })),
     );
     assert_eq!(
-        graph.packages["object-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://github.com/sponsors/foo"),
+        funding("mixed-array-funding@1.0.0"),
+        Some(serde_json::json!([
+            "https://github.com/fb55/htmlparser2?sponsor=1",
+            { "type": "github", "url": "https://github.com/sponsors/fb55" }
+        ])),
     );
-    // Array form: aube collapses to the first URL.
     assert_eq!(
-        graph.packages["array-funding@1.0.0"].funding_url.as_deref(),
-        Some("https://github.com/sponsors/csstools"),
+        funding("array-funding@1.0.0").map(|f| f.as_array().map(Vec::len)),
+        Some(Some(2))
     );
-    // Mixed array (bare string + object): first element is a
-    // string, so its value is the URL.
-    assert_eq!(
-        graph.packages["mixed-array-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://github.com/fb55/htmlparser2?sponsor=1"),
-    );
-    assert!(graph.packages["no-funding@1.0.0"].funding_url.is_none());
+    assert_eq!(funding("no-funding@1.0.0"), None);
 }
 
 /// Real-world `package-lock.json` entries can carry the legacy
@@ -3661,27 +3707,32 @@ fn test_parse_license_all_shapes() {
 
     let graph = parse(tmp.path()).unwrap();
     assert_eq!(
-        graph.packages["string-license@1.0.0"].license.as_deref(),
+        graph.packages["string-license@1.0.0"].license.summary(),
         Some("MIT"),
     );
     assert_eq!(
-        graph.packages["object-license@1.0.0"].license.as_deref(),
+        graph.packages["object-license@1.0.0"].license.summary(),
         Some("ISC"),
     );
-    // Array form: aube collapses to the first license type.
+    // A list names its first license and is kept whole, as npm copies it.
+    let array = &graph.packages["array-license@1.0.0"].license;
+    assert_eq!(array.summary(), Some("Public Domain"));
     assert_eq!(
-        graph.packages["array-license@1.0.0"].license.as_deref(),
-        Some("Public Domain"),
+        array
+            .declared()
+            .and_then(|list| list.as_array())
+            .map(Vec::len),
+        Some(2)
     );
     // Mixed array (bare string + object): first element is a
     // string, so its value is the license.
     assert_eq!(
         graph.packages["mixed-array-license@1.0.0"]
             .license
-            .as_deref(),
+            .summary(),
         Some("MIT"),
     );
-    assert!(graph.packages["no-license@1.0.0"].license.is_none());
+    assert!(graph.packages["no-license@1.0.0"].license.is_unset());
 }
 
 /// A multi-member `workspaces` monorepo resolved fresh from package.json
@@ -3792,13 +3843,10 @@ fn test_write_emits_workspace_members_on_fresh_resolve() {
         "packages/pkg-b"
     );
 
-    // Both deduped child versions land as nested package entries under
-    // their owning member — npm ci rejects the lockfile if either is
-    // absent.
-    assert_eq!(
-        packages["packages/pkg-a/node_modules/lodash"]["version"],
-        "3.10.1"
-    );
+    // Both child versions are written — npm ci rejects the lockfile if
+    // either is absent — the first member's at the root, as npm places it,
+    // and the other's nested under its member.
+    assert_eq!(packages["node_modules/lodash"]["version"], "3.10.1");
     assert_eq!(
         packages["packages/pkg-b/node_modules/lodash"]["version"],
         "4.18.1"
@@ -3918,6 +3966,273 @@ fn test_roundtrip_preserves_npm_verbatim_meta_fields() {
     );
     assert_eq!(addon2.bundled_dependencies, vec!["inner".to_string()]);
     assert!(reparsed.packages["inner@2.0.0"].in_bundle);
+}
+
+/// npm writes each package a dependency's tarball bundles as an entry of
+/// its own, at the path the tarball ships it below wherever the bundler
+/// sits, flagged `inBundle` and holding what npm reads from that package's
+/// own `package.json`; the bundler lists the bundled dependencies as it
+/// declares them. Expected entries from npm 11's lockfile for
+/// `request@2.12.0`, which bundles `form-data` and `mime`.
+#[test]
+fn npm_writes_a_bundle_below_its_bundler_as_the_tarball_ships_it() {
+    let manifest = |json: &str| aube_manifest::PackageJson::from_slice(json.as_bytes()).unwrap();
+    let dirs: BTreeMap<String, aube_manifest::PackageJson> = [
+        (
+            "form-data",
+            r#"{"name":"form-data","version":"0.0.3","description":"multipart","_id":"form-data@0.0.3",
+                "dependencies":{"async":"~0.1.9","combined-stream":"0.0.3","mime":"~1.2.2"},
+                "devDependencies":{"far":"0.0.1"},"engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/async",
+            r#"{"name":"async","version":"0.1.9","engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/combined-stream",
+            r#"{"name":"combined-stream","version":"0.0.3","dependencies":{"delayed-stream":"0.0.5"},"engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/combined-stream/node_modules/delayed-stream",
+            r#"{"name":"delayed-stream","version":"0.0.5","engines":{"node":">=0.4.0"}}"#,
+        ),
+        (
+            "mime",
+            r#"{"name":"mime","version":"1.2.7","engines":{"node":"*"}}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(path, json)| (path.to_string(), manifest(json)))
+    .collect();
+
+    let mut request = LockedPackage {
+        name: "request".to_string(),
+        version: "2.12.0".to_string(),
+        integrity: Some("sha512-request".to_string()),
+        dep_path: "request@2.12.0".to_string(),
+        bundled_dependencies: vec!["form-data".to_string(), "mime".to_string()],
+        declared_dependencies: [
+            ("form-data".to_string(), "~0.0.3".to_string()),
+            ("mime".to_string(), "~1.2.7".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    request.bundled_packages = Some(read_bundle(&request, &dirs));
+    let mut graph = LockfileGraph::default();
+    graph.packages.insert("request@2.12.0".to_string(), request);
+    graph.packages.insert(
+        "version@0.1.2".to_string(),
+        LockedPackage {
+            name: "version".to_string(),
+            version: "0.1.2".to_string(),
+            integrity: Some("sha512-version".to_string()),
+            dep_path: "version@0.1.2".to_string(),
+            dependencies: [("request".to_string(), "2.12.0".to_string())]
+                .into_iter()
+                .collect(),
+            declared_dependencies: [("request".to_string(), "2.12.0".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    );
+    graph.importers.insert(
+        ".".to_string(),
+        vec![DirectDep {
+            name: "version".to_string(),
+            dep_path: "version@0.1.2".to_string(),
+            dep_type: DepType::Production,
+            specifier: Some("0.1.2".to_string()),
+        }],
+    );
+    let root = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [("version".to_string(), "0.1.2".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &root).unwrap();
+    let body = std::fs::read_to_string(out.path()).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    let request = &json["packages"]["node_modules/request"];
+    assert_eq!(
+        request["bundleDependencies"],
+        serde_json::json!(["form-data", "mime"]),
+        "{request}"
+    );
+    assert_eq!(
+        request["dependencies"],
+        serde_json::json!({ "form-data": "~0.0.3", "mime": "~1.2.7" }),
+        "the bundler lists its bundled dependencies: {request}"
+    );
+    let bundle: serde_json::Map<String, serde_json::Value> = json["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.starts_with("node_modules/request/"))
+        .map(|(path, entry)| (path.clone(), entry.clone()))
+        .collect();
+    let expected = serde_json::json!({
+        "node_modules/request/node_modules/form-data": {
+            "version": "0.0.3",
+            "inBundle": true,
+            "dependencies": { "async": "~0.1.9", "combined-stream": "0.0.3", "mime": "~1.2.2" },
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/async": {
+            "version": "0.1.9",
+            "inBundle": true,
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/combined-stream": {
+            "version": "0.0.3",
+            "inBundle": true,
+            "dependencies": { "delayed-stream": "0.0.5" },
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/combined-stream/node_modules/delayed-stream": {
+            "version": "0.0.5",
+            "inBundle": true,
+            "engines": { "node": ">=0.4.0" }
+        },
+        "node_modules/request/node_modules/mime": {
+            "version": "1.2.7",
+            "inBundle": true,
+            "engines": { "node": "*" }
+        }
+    });
+    assert_eq!(
+        serde_json::Value::Object(bundle),
+        expected,
+        "bundle entries in:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "\"node_modules/request/node_modules/mime\": {\n      \"version\": \"1.2.7\",\n      \"inBundle\": true,\n      \"engines\": {"
+        ),
+        "npm's key order for a bundled entry:\n{body}"
+    );
+    assert!(
+        !json["packages"]
+            .as_object()
+            .unwrap()
+            .contains_key("node_modules/mime"),
+        "a bundled package is not placed in the tree as well:\n{body}"
+    );
+}
+
+/// When the tree holds a package as itself and a dependency's tarball also
+/// ships it, the package is the tree's copy, with its own `resolved`,
+/// whichever path sorts first (`big/node_modules/ms` sorts ahead of `ms`),
+/// and also where the lockfile has no `integrity` for it.
+#[test]
+fn the_trees_own_copy_is_the_package_not_the_one_a_tarball_ships() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "big": "1.0.0", "ms": "2.1.3" } },
+            "node_modules/big": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/big/-/big-1.0.0.tgz",
+                "integrity": "sha512-big",
+                "bundleDependencies": ["ms"],
+                "dependencies": { "ms": "2.1.3" }
+            },
+            "node_modules/big/node_modules/ms": { "version": "2.1.3", "inBundle": true },
+            "node_modules/ms": {
+                "version": "2.1.3",
+                "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz"
+            }
+        }
+    }"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    let ms = &graph.packages["ms@2.1.3"];
+    let resolved = "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz";
+    assert_eq!(ms.tarball_url.as_deref(), Some(resolved), "{ms:?}");
+    assert!(!ms.in_bundle, "{ms:?}");
+}
+
+/// A re-resolve that adds a package some dependency's tarball also ships
+/// places that package in the tree as itself; npm flags only the shipped
+/// copy `inBundle`.
+#[test]
+fn a_package_added_beside_a_shipped_copy_is_not_in_the_bundle() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "big": "1.0.0" } },
+            "node_modules/big": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/big/-/big-1.0.0.tgz",
+                "integrity": "sha512-big",
+                "bundleDependencies": ["ms"],
+                "dependencies": { "ms": "2.1.3" }
+            },
+            "node_modules/big/node_modules/ms": { "version": "2.1.3", "inBundle": true }
+        }
+    }"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let prior = parse(tmp.path()).unwrap();
+
+    let mut graph = prior.clone();
+    graph.packages.insert(
+        "ms@2.1.3".to_string(),
+        LockedPackage {
+            name: "ms".to_string(),
+            version: "2.1.3".to_string(),
+            integrity: Some("sha512-ms".to_string()),
+            dep_path: "ms@2.1.3".to_string(),
+            ..Default::default()
+        },
+    );
+    graph.importers.get_mut(".").unwrap().push(DirectDep {
+        name: "ms".to_string(),
+        dep_path: "ms@2.1.3".to_string(),
+        dep_type: DepType::Production,
+        specifier: Some("2.1.3".to_string()),
+    });
+    graph.overlay_metadata_from(&prior);
+    assert!(!graph.packages["ms@2.1.3"].in_bundle);
+
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [
+            ("big".to_string(), "1.0.0".to_string()),
+            ("ms".to_string(), "2.1.3".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let body = std::fs::read_to_string(out.path()).unwrap();
+    let packages = &serde_json::from_str::<serde_json::Value>(&body).unwrap()["packages"];
+    assert!(
+        packages["node_modules/ms"].get("inBundle").is_none(),
+        "{body}"
+    );
+    assert_eq!(
+        packages["node_modules/big/node_modules/ms"],
+        serde_json::json!({ "version": "2.1.3", "inBundle": true }),
+        "{body}"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -4082,6 +4397,8 @@ fn legacy_v1_reconstructs_parent_bundle_dependencies_from_bundled_children() {
     assert!(host.bundled_dependencies.contains(&"gyp-dep".to_string()));
     // …while the non-bundled `plain` dep is NOT folded in.
     assert!(!host.bundled_dependencies.contains(&"plain".to_string()));
+    // The names stand for the marks they come from.
+    assert!(host.ships("gyp") && !host.ships("plain"));
     // The nested bundled children still carry their own `in_bundle` flag.
     assert!(graph.packages["gyp@1.0.0"].in_bundle);
     assert!(graph.packages["gyp-dep@1.0.0"].in_bundle);
@@ -5746,9 +6063,7 @@ fn test_write_byte_identical_to_native_npm_with_a_folder_a_package_depends_on() 
         ),
     ] {
         let (_tmp, path, manifest) = file_link_project(fixture, &[(".", root), (dir, folder)]);
-        // Without a lockfile to go by, what only a member depends on stays with the member.
-        let is_member = dir.starts_with("packages/");
-        assert_writes_native_npm_unless_fresh(&path, &manifest, is_member);
+        assert_writes_native_npm(&path, &manifest);
     }
 }
 
@@ -5810,69 +6125,81 @@ fn test_write_byte_identical_to_native_npm_with_versions_that_need_each_other() 
 /// pnpm copies a `file:` directory into the store with its dependencies, and lists none of
 /// it as a project. npm links the directory, so a conversion has to place what it depends on:
 /// at the root where the name is free, and else in the directory's own `node_modules`, where
-/// Node looks from the files the link leads to.
+/// Node looks from the files the link leads to. For one outside the project npm places nothing.
 #[test]
 fn test_write_places_the_dependencies_of_a_copied_folder() {
-    let folder = LocalSource::Directory("local".into());
-    let package = |name: &str, version: &str, deps: &[(&str, &str)]| LockedPackage {
-        name: name.into(),
-        version: version.into(),
-        dep_path: format!("{name}@{version}"),
-        dependencies: deps
-            .iter()
-            .map(|(name, tail)| (name.to_string(), tail.to_string()))
-            .collect(),
-        ..Default::default()
-    };
-    let key = folder.dep_path("folder");
-    let tail = key.strip_prefix("folder@").unwrap().to_string();
-    let mut graph = LockfileGraph::default();
-    for mut pkg in [
-        package("parent", "1.0.0", &[("folder", &tail)]),
-        package("folder", "0.0.0", &[("leaf", "2.0.0"), ("twig", "1.0.0")]),
-        package("leaf", "1.0.0", &[]),
-        package("leaf", "2.0.0", &[]),
-        package("twig", "1.0.0", &[]),
-    ] {
-        if pkg.name == "folder" {
-            pkg.dep_path = key.clone();
-            pkg.local_source = Some(folder.clone());
+    let entries = |dir: &str| {
+        let folder = LocalSource::Directory(dir.into());
+        let package = |name: &str, version: &str, deps: &[(&str, &str)]| LockedPackage {
+            name: name.into(),
+            version: version.into(),
+            dep_path: format!("{name}@{version}"),
+            dependencies: deps
+                .iter()
+                .map(|(name, tail)| (name.to_string(), tail.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let key = folder.dep_path("folder");
+        let tail = key.strip_prefix("folder@").unwrap().to_string();
+        let mut graph = LockfileGraph::default();
+        for mut pkg in [
+            package("parent", "1.0.0", &[("folder", &tail)]),
+            package("folder", "0.0.0", &[("leaf", "2.0.0"), ("twig", "1.0.0")]),
+            package("leaf", "1.0.0", &[]),
+            package("leaf", "2.0.0", &[]),
+            package("twig", "1.0.0", &[]),
+        ] {
+            if pkg.name == "folder" {
+                pkg.dep_path = key.clone();
+                pkg.local_source = Some(folder.clone());
+            }
+            graph.packages.insert(pkg.dep_path.clone(), pkg);
         }
-        graph.packages.insert(pkg.dep_path.clone(), pkg);
-    }
-    let own = [("parent", "parent@1.0.0"), ("leaf", "leaf@1.0.0")];
-    let own = own.map(|(name, dep_path)| DirectDep {
-        name: name.into(),
-        dep_path: dep_path.into(),
-        dep_type: DepType::Production,
-        specifier: Some("^1.0.0".into()),
-    });
-    graph.importers.insert(".".into(), own.to_vec());
+        let own = [("parent", "parent@1.0.0"), ("leaf", "leaf@1.0.0")];
+        let own = own.map(|(name, dep_path)| DirectDep {
+            name: name.into(),
+            dep_path: dep_path.into(),
+            dep_type: DepType::Production,
+            specifier: Some("^1.0.0".into()),
+        });
+        graph.importers.insert(".".into(), own.to_vec());
 
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("package-lock.json");
-    let manifest = manifest_with_deps(&[("parent", "^1.0.0"), ("leaf", "^1.0.0")]);
-    write(&path, &graph, &manifest).unwrap();
-    let written: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entries = written["packages"].as_object().unwrap();
-    let entries: Vec<_> = entries
-        .iter()
-        .map(|(path, entry)| {
-            let what = entry["resolved"].as_str().or(entry["version"].as_str());
-            (path.as_str(), what.unwrap_or_default())
-        })
-        .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package-lock.json");
+        let manifest = manifest_with_deps(&[("parent", "^1.0.0"), ("leaf", "^1.0.0")]);
+        write(&path, &graph, &manifest).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entries = written["packages"].as_object().unwrap();
+        entries
+            .iter()
+            .map(|(path, entry)| {
+                let what = entry["resolved"].as_str().or(entry["version"].as_str());
+                format!("{path} {}", what.unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        entries,
+        entries("local"),
         [
-            ("", ""),
-            ("local", "0.0.0"),
-            ("local/node_modules/leaf", "2.0.0"),
-            ("node_modules/folder", "local"),
-            ("node_modules/leaf", "1.0.0"),
-            ("node_modules/parent", "1.0.0"),
-            ("node_modules/twig", "1.0.0"),
+            " ",
+            "local 0.0.0",
+            "local/node_modules/leaf 2.0.0",
+            "node_modules/folder local",
+            "node_modules/leaf 1.0.0",
+            "node_modules/parent 1.0.0",
+            "node_modules/twig 1.0.0",
+        ]
+    );
+    assert_eq!(
+        entries("../local"),
+        [
+            " ",
+            "../local 0.0.0",
+            "node_modules/folder ../local",
+            "node_modules/leaf 1.0.0",
+            "node_modules/parent 1.0.0",
         ]
     );
 }
@@ -6113,6 +6440,14 @@ fn test_the_root_s_link_to_a_member_is_installed_whatever_declares_it() {
             with_dependency,
             vec![("alias", DepType::Dev), ("a", DepType::Production)],
         ),
+        // npm never reads a `dependencies` entry `optionalDependencies` also
+        // names, so the root's entry records the other two.
+        (
+            "npm-native-member-optional-dedupe.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"a":"file:./other"},"optionalDependencies":{"a":"file:./packages/a"},"devDependencies":{"a":"*"}}"#,
+            bare,
+            vec![("a", DepType::Production)],
+        ),
     ] {
         let (_tmp, path, manifest) =
             file_link_project(fixture, &[(".", root), ("packages/a", member)]);
@@ -6127,6 +6462,89 @@ fn test_the_root_s_link_to_a_member_is_installed_whatever_declares_it() {
             .collect();
         assert_eq!(rows, expected, "{fixture}");
         if member == bare {
+            assert_writes_native_npm(&path, &manifest);
+        }
+    }
+}
+
+#[test]
+fn test_a_member_s_link_to_another_member_is_its_own_edge() {
+    // npm hoists member `a`'s link to member `b` under another name to the
+    // root, and leaves it out with `a`'s dev dependencies under
+    // `--omit=dev`. The root links each member under its own name only. The
+    // member's entry records every section that declares the name.
+    use DepType::{Dev, Production};
+    let root = r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#;
+    let bare = |name| format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+    // The second member entry declares one name twice, which only a write
+    // from the member's manifest reproduces.
+    for (fixture, a, members, link, recorded, rewrite) in [
+        (
+            "npm-native-member-alias-of-member.json",
+            r#"{"name":"a","version":"1.0.0","devDependencies":{"alias":"file:../b"}}"#,
+            &["a", "b"][..],
+            "alias",
+            &[(Dev, "alias", "file:../b")][..],
+            true,
+        ),
+        (
+            "npm-native-member-two-sections.json",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"tool":"file:../c"},"devDependencies":{"tool":"file:../b"}}"#,
+            &["a", "b", "c"][..],
+            "tool",
+            &[
+                (Production, "tool", "file:../c"),
+                (Dev, "tool", "file:../b"),
+            ][..],
+            false,
+        ),
+    ] {
+        let others: Vec<(String, String)> = members[1..]
+            .iter()
+            .map(|name| (format!("packages/{name}"), bare(name)))
+            .collect();
+        let mut manifests = vec![(".", root), ("packages/a", a)];
+        manifests.extend(
+            others
+                .iter()
+                .map(|(dir, json)| (dir.as_str(), json.as_str())),
+        );
+        let (_tmp, path, manifest) = file_link_project(fixture, &manifests);
+        let graph = super::read::parse(&path, &manifest).unwrap();
+        let rows = |importer: &str| -> Vec<(String, DepType, Option<String>)> {
+            graph.importers[importer]
+                .iter()
+                .map(|dep| {
+                    let target = graph.link_importer(dep).map(str::to_string);
+                    (dep.name.clone(), dep.dep_type, target)
+                })
+                .collect()
+        };
+        let members_at_root: Vec<_> = members
+            .iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    Production,
+                    Some(format!("packages/{name}")),
+                )
+            })
+            .collect();
+        assert_eq!(rows("."), members_at_root, "{fixture}");
+        assert_eq!(
+            rows("packages/a"),
+            [(link.to_string(), Dev, Some("packages/b".to_string()))],
+            "{fixture}"
+        );
+        let recorded: BTreeMap<(DepType, String), String> = recorded
+            .iter()
+            .map(|(section, name, spec)| ((*section, name.to_string()), spec.to_string()))
+            .collect();
+        assert_eq!(
+            graph.recorded_declarations["packages/a"], recorded,
+            "{fixture}"
+        );
+        if rewrite {
             assert_writes_native_npm(&path, &manifest);
         }
     }
@@ -6270,22 +6688,1070 @@ fn test_an_entry_at_a_member_s_name_without_an_address_is_its_link() {
 
 /// Rewriting the npm lockfile at `path`, and writing it from nothing out of the
 /// graph a resolve builds, both reproduce it.
-fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {
-    assert_writes_native_npm_unless_fresh(path, manifest, false);
+/// `npm-native-funding-engines.json`, written by npm 11.20.0: registry
+/// packages whose `funding` is a string, an object with a `type`, or an
+/// array of sponsors, and `ansi-html-community`'s legacy array `engines`.
+/// npm copies both fields as declared, and each sorts by its JSON type.
+#[test]
+fn test_write_keeps_funding_and_engines_as_declared() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-funding-engines.json",
+        &[(
+            ".",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"safe-buffer":"5.2.1","ajv":"8.17.1","escape-string-regexp":"5.0.0","function-bind":"1.1.2","postcss":"8.4.49","ansi-html-community":"0.0.8"}}"#,
+        )],
+    );
+    assert_writes_native_npm(&path, &manifest);
 }
 
-/// [`assert_writes_native_npm`], or its first half alone where `rewrite_only`.
-fn assert_writes_native_npm_unless_fresh(
-    path: &Path,
-    manifest: &aube_manifest::PackageJson,
-    rewrite_only: bool,
-) {
+/// `npm-native-bundle-collide.json` and `npm-native-bundle-dev.json`, written
+/// by npm 11.19.0: `request@2.12.0` ships `form-data` (with its own nested
+/// bundle) and `mime` in its tarball, and npm records each where it ships,
+/// below `request`. In the first the project also depends on `mime@1.2.7`,
+/// which the tree holds as itself beside the shipped copy; in the second
+/// `request` is a dev dependency, so its bundle is too, and `awf` declares
+/// `"os": "darwin"`, which npm keeps a string.
+#[test]
+fn test_write_keeps_bundles_below_their_bundlers_as_npm_does() {
+    for (fixture, manifest) in [
+        (
+            "npm-native-bundle-collide.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"version":"0.1.2","mime":"1.2.7"}}"#,
+        ),
+        (
+            "npm-native-bundle-dev.json",
+            r#"{"name":"app","version":"1.0.0","devDependencies":{"version":"0.1.2"},"optionalDependencies":{"awf":"0.2.4"}}"#,
+        ),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, &[(".", manifest)]);
+        assert_writes_native_npm(&path, &manifest);
+    }
+}
+
+/// `npm-native-manifest-metadata.json`, written by npm 11.20.0: the root, a
+/// workspace member and a `file:` directory each get the same fields copied
+/// from their `package.json`, `funding` and `engines` in every shape.
+#[test]
+fn test_write_copies_a_directory_package_s_metadata_as_npm_does() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-manifest-metadata.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","license":"MIT","funding":"https://example.com/app","engines":["node >= 0.8.0"],"os":"darwin","bin":{"app":"./cli.js"},"workspaces":["packages/*"],"dependencies":{"local":"file:./local"}}"#,
+            ),
+            (
+                "packages/a",
+                r#"{"name":"a","version":"1.0.0","license":"ISC","funding":["https://example.com/a",{"url":"https://example.com/b","type":"github","extra":1}],"engines":"node >= 4","os":["darwin","linux"],"cpu":"arm64","deprecated":"use b","scripts":{"postinstall":"node setup.js"},"peerDependencies":{"ms":"*"},"peerDependenciesMeta":{"ms":{"optional":true}}}"#,
+            ),
+            (
+                "local",
+                r#"{"name":"local","version":"1.0.0","license":{"type":"BSD-3-Clause"},"funding":{"url":"https://example.com/l","type":"opencollective"},"engines":{"npm":3,"node":">=4"},"hasInstallScript":true}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// A re-resolve whose packuments lacked them keeps the license list and the
+/// `NpmOnly` fields the prior lockfile recorded for the same package.
+#[test]
+fn overlay_keeps_what_only_npm_records() {
+    let license: aube_manifest::License =
+        serde_json::from_value(serde_json::json!(["MIT", "BSD"])).unwrap();
+    let npm_only: aube_manifest::NpmOnly =
+        serde_json::from_value(serde_json::json!({"workspaces": ["packages/*"]})).unwrap();
+    let mut prior = LockfileGraph::default();
+    prior.packages.insert(
+        "full@1.0.0".to_string(),
+        LockedPackage {
+            name: "full".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: "full@1.0.0".to_string(),
+            license: license.clone(),
+            npm_only: npm_only.clone(),
+            ..Default::default()
+        },
+    );
+    let mut graph = prior.clone();
+    let fresh = graph.packages.get_mut("full@1.0.0").unwrap();
+    fresh.license = Default::default();
+    fresh.npm_only = Default::default();
+    graph.overlay_metadata_from(&prior);
+    assert_eq!(graph.packages["full@1.0.0"].license, license);
+    assert_eq!(graph.packages["full@1.0.0"].npm_only, npm_only);
+}
+
+/// One version can be that of a registry's package, a repository, an archive, a folder, and
+/// of what an alias names. None of them gets what another had.
+#[test]
+fn overlay_keeps_to_the_same_package() {
+    type Kind = (
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<LocalSource>,
+    );
+    let git = |commit: &str| {
+        LocalSource::Git(crate::GitSource {
+            url: "https://example.com/a.git".to_string(),
+            committish: None,
+            resolved: commit.repeat(40),
+            integrity: None,
+            subpath: None,
+        })
+    };
+    let hosted = LocalSource::RemoteTarball(crate::RemoteTarballSource {
+        url: "https://example.com/a.tgz".to_string(),
+        integrity: "sha512-one".to_string(),
+        git_hosted: false,
+    });
+    let kinds: [Kind; 8] = [
+        (None, Some("sha512-one"), None),
+        (None, Some("sha512-two"), None),
+        (Some("d"), Some("sha512-one"), None),
+        (None, Some("sha512-one"), Some(hosted)),
+        (None, None, Some(LocalSource::Tarball("a.tgz".into()))),
+        (None, None, Some(LocalSource::Directory("a".into()))),
+        (None, None, Some(git("1"))),
+        (None, None, Some(git("2"))),
+    ];
+    let license: aube_manifest::License = serde_json::from_value("MIT".into()).unwrap();
+    let locked = |(alias_of, integrity, source): &Kind, license: aube_manifest::License| {
+        let package = LockedPackage {
+            name: "a".to_string(),
+            version: "1.1.0".to_string(),
+            dep_path: "a@1.1.0".to_string(),
+            alias_of: alias_of.map(str::to_string),
+            integrity: integrity.map(str::to_string),
+            local_source: source.clone(),
+            license,
+            ..Default::default()
+        };
+        LockfileGraph {
+            packages: BTreeMap::from([(package.dep_path.clone(), package)]),
+            ..Default::default()
+        }
+    };
+    let carries = |prior: &Kind, fresh: &Kind| {
+        let mut graph = locked(fresh, Default::default());
+        graph.overlay_metadata_from(&locked(prior, license.clone()));
+        graph.packages["a@1.1.0"].license == license
+    };
+    for (at, prior) in kinds.iter().enumerate() {
+        for (to, fresh) in kinds.iter().enumerate() {
+            assert_eq!(carries(prior, fresh), at == to, "{prior:?} to {fresh:?}");
+        }
+    }
+    let unhashed = (None, None, None);
+    assert!(carries(&unhashed, &kinds[0]) && carries(&kinds[0], &unhashed));
+}
+
+/// Arborist's `pkgMetaKeys` (`shrinkwrap.js`), `_integrity` written as
+/// `integrity`: what npm copies from a package's manifest into its entry.
+const NPM_PKG_META_KEYS: [&str; 18] = [
+    "version",
+    "dependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "optionalDependencies",
+    "bundleDependencies",
+    "acceptDependencies",
+    "funding",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "integrity",
+    "license",
+    "hasInstallScript",
+    "bin",
+    "deprecated",
+    "workspaces",
+];
+
+/// A registry package declaring every field npm copies keeps each one, as
+/// declared, through a rewrite of npm's lockfile and a write from nothing,
+/// and the root gets every one its `package.json` declares (bar
+/// `integrity`, which a directory has none of).
+#[test]
+fn test_write_copies_every_field_npm_copies_from_a_manifest() {
+    let mut declared = serde_json::json!({
+        "funding": [{"url": "https://example.com/a"}, "https://example.com/b"],
+        "engines": {"node": ">=18"},
+        "os": "linux",
+        "cpu": ["x64"],
+        "libc": ["glibc"],
+        "license": [{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"],
+        "deprecated": "use other",
+        "peerDependencies": {"peer": "*"},
+        "peerDependenciesMeta": {"peer": {"optional": false}, "meta-only": {"optional": true}}
+    });
+    for key in aube_manifest::NpmOnly::KEYS {
+        declared[key] = serde_json::json!([format!("{key}/*")]);
+    }
+    let mut full = declared.as_object().unwrap().clone();
+    for (key, value) in [
+        ("version", serde_json::json!("1.0.0")),
+        (
+            "resolved",
+            serde_json::json!("https://registry.npmjs.org/full/-/full-1.0.0.tgz"),
+        ),
+        ("integrity", serde_json::json!("sha512-full")),
+        (
+            "dependencies",
+            serde_json::json!({"bundled": "^1.0.0", "dep": "^1.0.0"}),
+        ),
+        ("optionalDependencies", serde_json::json!({"opt": "^1.0.0"})),
+        ("bundleDependencies", serde_json::json!(["bundled"])),
+        ("hasInstallScript", serde_json::json!(true)),
+        ("bin", serde_json::json!({"full": "cli.js"})),
+    ] {
+        full.insert(key.to_string(), value);
+    }
+    let registry = |name: &str| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            "integrity": format!("sha512-{name}")
+        })
+    };
+    let mut opt = registry("opt");
+    opt["optional"] = serde_json::json!(true);
+    let mut peer = registry("peer");
+    peer["peer"] = serde_json::json!(true);
+    let lockfile = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {"name": "app", "version": "1.0.0", "dependencies": {"full": "1.0.0"}},
+            "node_modules/full": full,
+            "node_modules/full/node_modules/bundled": {"version": "1.0.0", "inBundle": true},
+            "node_modules/dep": registry("dep"),
+            "node_modules/opt": opt,
+            "node_modules/peer": peer
+        }
+    });
+    let mut root = declared.as_object().unwrap().clone();
+    root.insert("name".into(), "app".into());
+    root.insert("version".into(), "1.0.0".into());
+    root.insert("dependencies".into(), serde_json::json!({"full": "1.0.0"}));
+    root.insert(
+        "optionalDependencies".into(),
+        serde_json::json!({"opt": "1.0.0"}),
+    );
+    root.insert("bin".into(), serde_json::json!({"app": "cli.js"}));
+    root.insert("bundleDependencies".into(), serde_json::json!(["dep"]));
+    root.insert(
+        "scripts".into(),
+        serde_json::json!({"postinstall": "node setup.js"}),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    std::fs::write(
+        tmp.path().join("package.json"),
+        serde_json::to_string(&root).unwrap(),
+    )
+    .unwrap();
+    let manifest = aube_manifest::PackageJson::from_path(&tmp.path().join("package.json")).unwrap();
+    std::fs::write(&path, serde_json::to_string(&lockfile).unwrap()).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+
+    for fresh in [false, true] {
+        let graph = if fresh {
+            // A resolve lists a peer named only in `peerDependenciesMeta`
+            // with a `*` range, as pnpm records it.
+            let mut graph = as_resolved(&graph);
+            let full = graph.packages.get_mut("full@1.0.0").unwrap();
+            full.peer_dependencies
+                .insert("meta-only".to_string(), "*".to_string());
+            full.meta_only_peers.insert("meta-only".to_string());
+            graph
+        } else {
+            graph.clone()
+        };
+        write(&path, &graph, &manifest).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &written["packages"]["node_modules/full"];
+        for key in NPM_PKG_META_KEYS {
+            assert!(
+                entry.get(key).is_some(),
+                "registry entry lost `{key}` (fresh write: {fresh}): {entry}"
+            );
+        }
+        assert_eq!(
+            entry, &lockfile["packages"]["node_modules/full"],
+            "fresh write: {fresh}"
+        );
+        let root_entry = &written["packages"][""];
+        for key in NPM_PKG_META_KEYS {
+            if key != "integrity" {
+                assert!(
+                    root_entry.get(key).is_some(),
+                    "root entry lost `{key}` (fresh write: {fresh}): {root_entry}"
+                );
+            }
+        }
+        for (key, value) in declared.as_object().unwrap() {
+            assert_eq!(
+                &root_entry[key], value,
+                "root `{key}` (fresh write: {fresh})"
+            );
+        }
+    }
+}
+
+/// A required peer only a repair names, which no declared edge places, is
+/// placed for its consumer and flagged `peer: true`, as npm flags a peer it
+/// auto-installs, with what it depends on. The consumer lists it, or npm
+/// takes it out again. But npm would refuse one that brings a peer out of its
+/// range. Where a declared edge places the peer, the repair changes nothing.
+#[test]
+fn test_write_places_a_peer_only_a_repair_requires() {
+    let node = |name: &str, version: &str, deps: &[(&str, &str)]| LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        integrity: Some(format!("sha512-{name}-{version}")),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        dependencies: deps
+            .iter()
+            .map(|(dep, version)| (dep.to_string(), version.to_string()))
+            .collect(),
+        declared_dependencies: deps
+            .iter()
+            .map(|(dep, version)| (dep.to_string(), version.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    // `consumer`, below `wrapper`, as a resolve gives it the repair's peer.
+    let repaired = |peer: &str, version: &str| {
+        let mut consumer = node("consumer", "1.0.0", &[]);
+        consumer.peer_dependencies.insert(peer.into(), "*".into());
+        consumer.dependencies.insert(peer.into(), version.into());
+        consumer.manifest_peers = Some(Default::default());
+        consumer
+    };
+    let graph = |packages: Vec<LockedPackage>, roots: &[&str]| {
+        let mut graph = LockfileGraph::default();
+        for pkg in packages {
+            graph.packages.insert(pkg.dep_path.clone(), pkg);
+        }
+        graph.importers.insert(
+            ".".to_string(),
+            roots
+                .iter()
+                .map(|spec| {
+                    let (name, version) = spec.split_once('@').unwrap();
+                    DirectDep {
+                        name: name.to_string(),
+                        dep_path: spec.to_string(),
+                        dep_type: DepType::Production,
+                        specifier: Some(version.to_string()),
+                    }
+                })
+                .collect(),
+        );
+        graph
+    };
+    let manifest = |roots: &[&str]| aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: roots
+            .iter()
+            .map(|spec| {
+                let (name, version) = spec.split_once('@').unwrap();
+                (name.to_string(), version.to_string())
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let written = |graph: &LockfileGraph, roots: &[&str]| {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        write(out.path(), graph, &manifest(roots)).unwrap();
+        std::fs::read_to_string(out.path()).unwrap()
+    };
+
+    let roots = ["wrapper@1.0.0"];
+    let tree = graph(
+        vec![
+            node("wrapper", "1.0.0", &[("consumer", "1.0.0")]),
+            repaired("peer", "2.0.0"),
+            node("peer", "2.0.0", &[("peer-dep", "1.0.0")]),
+            node("peer-dep", "1.0.0", &[]),
+        ],
+        &roots,
+    );
+    let out = written(&tree, &roots);
+    let packages = &serde_json::from_str::<serde_json::Value>(&out).unwrap()["packages"];
+    assert_eq!(
+        packages["node_modules/consumer"]["peerDependencies"],
+        serde_json::json!({ "peer": "*" }),
+        "the consumer asks for it:\n{out}"
+    );
+    for (slot, version) in [
+        ("node_modules/peer", "2.0.0"),
+        ("node_modules/peer-dep", "1.0.0"),
+    ] {
+        assert_eq!(
+            packages[slot]["version"], version,
+            "{slot} is placed:\n{out}"
+        );
+        assert_eq!(
+            packages[slot]["peer"], true,
+            "{slot} is flagged a peer:\n{out}"
+        );
+        assert!(
+            packages[slot].get("extraneous").is_none(),
+            "{slot} is reached:\n{out}"
+        );
+    }
+
+    let roots = ["consumer@1.0.0", "host@1.0.0"];
+    for (range, listed) in [("^1.0.0", true), ("^2.0.0", false)] {
+        let mut peer = node("peer", "2.0.0", &[]);
+        peer.peer_dependencies.insert("host".into(), range.into());
+        peer.dependencies.insert("host".into(), "1.0.0".into());
+        let host = node("host", "1.0.0", &[]);
+        let tree = graph(vec![repaired("peer", "2.0.0"), peer, host], &roots);
+        let out = written(&tree, &roots);
+        let packages = &serde_json::from_str::<serde_json::Value>(&out).unwrap()["packages"];
+        let asks = packages["node_modules/consumer"].get("peerDependencies");
+        assert_eq!(asks.is_some(), listed, "host in {range}:\n{out}");
+        assert_eq!(packages["node_modules/peer"]["version"], "2.0.0", "{out}");
+    }
+
+    let roots = ["consumer@1.0.0", "peer@2.0.0"];
+    let declared =
+        |consumer: LockedPackage| graph(vec![consumer, node("peer", "2.0.0", &[])], &roots);
+    assert_eq!(
+        written(&declared(repaired("peer", "2.0.0")), &roots),
+        written(&declared(node("consumer", "1.0.0", &[])), &roots),
+        "a peer a declared edge places is written as without the repair"
+    );
+}
+
+/// What a resolve gives a package beyond its manifest reaches no part of npm's
+/// lockfile: not its sections, a flag or a placement. `repaired` declares
+/// nothing; a repair gives it an optional peer and optional edges to `dev-only`,
+/// which only a devDependency reaches for npm, and to the `x@2` that `other`
+/// nests.
+#[test]
+fn test_write_records_a_package_as_its_manifest_declares_it() {
+    let node = |name: &str, version: &str| LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        integrity: Some(format!("sha512-{name}-{version}")),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let mut repaired = node("repaired", "1.0.0");
+    for (name, version) in [("dev-only", "1.0.0"), ("x", "2.0.0")] {
+        repaired.dependencies.insert(name.into(), version.into());
+        repaired
+            .optional_dependencies
+            .insert(name.into(), version.into());
+    }
+    repaired
+        .peer_dependencies
+        .insert("supports-color".into(), "*".into());
+    repaired.peer_dependencies_meta.insert(
+        "supports-color".into(),
+        crate::PeerDepMeta { optional: true },
+    );
+    repaired.meta_only_peers.insert("supports-color".into());
+    repaired.manifest_peers = Some(Default::default());
+    let mut other = node("other", "1.0.0");
+    other.dependencies.insert("x".into(), "2.0.0".into());
+    other
+        .declared_dependencies
+        .insert("x".into(), "^2.0.0".into());
+
+    let mut graph = LockfileGraph::default();
+    for pkg in [
+        repaired,
+        other,
+        node("x", "1.0.0"),
+        node("x", "2.0.0"),
+        node("dev-only", "1.0.0"),
+    ] {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let direct = |name: &str, dep_type| DirectDep {
+        name: name.to_string(),
+        dep_path: format!("{name}@1.0.0"),
+        dep_type,
+        specifier: Some("^1.0.0".to_string()),
+    };
+    graph.importers.insert(
+        ".".to_string(),
+        vec![
+            direct("repaired", DepType::Production),
+            direct("other", DepType::Production),
+            direct("x", DepType::Production),
+            direct("dev-only", DepType::Dev),
+        ],
+    );
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: ["repaired", "other", "x"]
+            .map(|n| (n.to_string(), "^1.0.0".to_string()))
+            .into_iter()
+            .collect(),
+        dev_dependencies: [("dev-only".to_string(), "^1.0.0".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let packages = &serde_json::from_str::<serde_json::Value>(&written).unwrap()["packages"];
+
+    let entry = packages["node_modules/repaired"].as_object().unwrap();
+    for section in [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "peerDependenciesMeta",
+    ] {
+        assert!(
+            !entry.contains_key(section),
+            "`{section}` is the resolver's:\n{written}"
+        );
+    }
+    assert_eq!(packages["node_modules/dev-only"]["dev"], true, "{written}");
+    assert!(
+        packages
+            .get("node_modules/repaired/node_modules/x")
+            .is_none()
+            && packages["node_modules/other/node_modules/x"]["version"] == "2.0.0",
+        "only `other` needs x@2:\n{written}"
+    );
+}
+
+/// Lockfiles npm 11.19.0 built from nothing, which a fresh write matches
+/// placement for placement. In `npm-native-member-placement.json` the root's
+/// `semver@7` leaves `ui`'s `semver@6` resolving to it, so npm takes `ui`
+/// first, and its `chalk@5` and `supports-color@9` take the root ahead of
+/// `web`'s `chalk@4`, which nests with its own `supports-color@7`; `web`'s
+/// `debug@2` takes the root ahead of `util`'s `debug@4`. In
+/// `npm-native-member-peer-placement.json` the root holds `react@17`, so
+/// `react-dom@18` nests in its member beside the `react@18` it peers with,
+/// though nothing holds its own name at the root.
+#[test]
+fn test_write_places_what_members_install_as_npm_does() {
+    let placement = [
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["apps/*","packages/*"],"devDependencies":{"semver":"7.6.3"}}"#,
+        ),
+        (
+            "apps/web",
+            r#"{"name":"web","version":"1.0.0","dependencies":{"chalk":"4.1.2","debug":"2.6.9","ui":"1.0.0"}}"#,
+        ),
+        (
+            "packages/ui",
+            r#"{"name":"ui","version":"1.0.0","dependencies":{"chalk":"5.3.0","semver":"6.3.1","supports-color":"9.4.0"}}"#,
+        ),
+        (
+            "packages/util",
+            r#"{"name":"util","version":"1.0.0","dependencies":{"debug":"4.3.7","has-flag":"4.0.0"},"devDependencies":{"semver":"7.6.3"}}"#,
+        ),
+    ];
+    let peer = [
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"react":"17.0.2"}}"#,
+        ),
+        (
+            "packages/m",
+            r#"{"name":"m","version":"1.0.0","dependencies":{"react":"18.2.0","react-dom":"18.2.0"}}"#,
+        ),
+    ];
+    for (fixture, manifests) in [
+        ("npm-native-member-placement.json", &placement[..]),
+        ("npm-native-member-peer-placement.json", &peer[..]),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, manifests);
+        assert_writes_native_npm(&path, &manifest);
+    }
+}
+
+/// A registry graph for [`fresh_npm_write`]: `(name, version, dependencies)`
+/// rows, each dependency `(name, version)`.
+type Rows<'a> = &'a [(&'a str, &'a str, &'a [(&'a str, &'a str)])];
+
+/// The packages and root rows of `rows` and `root`, with each package's
+/// declarations recorded as exactly what it resolves.
+fn registry_graph(rows: Rows<'_>, root: &[(&str, &str)]) -> LockfileGraph {
+    let mut graph = LockfileGraph::default();
+    for (name, version, deps) in rows {
+        let dependencies: BTreeMap<String, String> = deps
+            .iter()
+            .map(|(dep, v)| (dep.to_string(), v.to_string()))
+            .collect();
+        let dep_path = format!("{name}@{version}");
+        graph.packages.insert(
+            dep_path.clone(),
+            LockedPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                dep_path,
+                declared_dependencies: dependencies.clone(),
+                declared_dependencies_known: true,
+                dependencies,
+                ..Default::default()
+            },
+        );
+    }
+    let rows = root
+        .iter()
+        .map(|(name, version)| DirectDep {
+            name: name.to_string(),
+            dep_path: format!("{name}@{version}"),
+            dep_type: DepType::Production,
+            specifier: Some(version.to_string()),
+        })
+        .collect();
+    graph.importers.insert(".".to_string(), rows);
+    graph
+}
+
+/// `graph` written with no file to keep, and each `packages` entry as
+/// `path version` or `path -> target`.
+fn fresh_npm_write(graph: &LockfileGraph, root: &[(&str, &str)]) -> (String, Vec<String>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest: aube_manifest::PackageJson = serde_json::from_value(serde_json::json!({
+        "name": "root",
+        "version": "1.0.0",
+        "dependencies": root.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<BTreeMap<_, _>>(),
+    }))
+    .unwrap();
+    let path = tmp.path().join("package-lock.json");
+    write(&path, graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let entries = doc["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| !path.is_empty())
+        .map(|(path, entry)| match entry["link"] == true {
+            true => format!("{path} -> {}", entry["resolved"].as_str().unwrap()),
+            false => format!("{path} {}", entry["version"].as_str().unwrap()),
+        })
+        .collect();
+    (written, entries)
+}
+
+/// A peer edge takes any copy of its name the peer range admits, so the
+/// root's `host@1.1.0` serves `peer-only` and `optional-peer`, whose context
+/// resolved `host@1.0.0`; a peer the package also depends on is an ordinary
+/// edge, as Arborist loads it over the peer one, so `peer-and-dep` keeps its
+/// own `host@1.0.0` beside it.
+#[test]
+fn test_write_takes_a_peer_from_any_copy_its_range_admits() {
+    let root = [
+        ("host", "1.1.0"),
+        ("optional-peer", "1.0.0"),
+        ("peer-and-dep", "1.0.0"),
+        ("peer-only", "1.0.0"),
+    ];
+    let mut graph = registry_graph(
+        &[
+            ("host", "1.0.0", &[]),
+            ("host", "1.1.0", &[]),
+            ("optional-peer", "1.0.0", &[]),
+            ("peer-and-dep", "1.0.0", &[("host", "1.0.0")]),
+            ("peer-only", "1.0.0", &[]),
+        ],
+        &root,
+    );
+    for name in ["optional-peer", "peer-and-dep", "peer-only"] {
+        let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
+        pkg.dependencies
+            .insert("host".to_string(), "1.0.0".to_string());
+        pkg.peer_dependencies
+            .insert("host".to_string(), "^1.0.0".to_string());
+    }
+    // The graph carries a resolved optional peer as an optional edge too.
+    let optional = graph.packages.get_mut("optional-peer@1.0.0").unwrap();
+    optional
+        .optional_dependencies
+        .insert("host".to_string(), "1.0.0".to_string());
+    optional
+        .peer_dependencies_meta
+        .insert("host".to_string(), crate::PeerDepMeta { optional: true });
+    let (_, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/host 1.1.0",
+            "node_modules/optional-peer 1.0.0",
+            "node_modules/peer-and-dep 1.0.0",
+            "node_modules/peer-and-dep/node_modules/host 1.0.0",
+            "node_modules/peer-only 1.0.0",
+        ]
+    );
+}
+
+/// A package goes no higher than where it would change what a package below
+/// resolves: `c@1` wants `x@2`, but `a`'s `node_modules` would shadow the
+/// root's `x@1` from `b@1`, which wants it, so `x@2` nests in `c`, as
+/// Arborist's descendant check has it.
+#[test]
+fn test_write_keeps_what_a_package_below_resolves() {
+    let root = [
+        ("a", "1.0.0"),
+        ("b", "2.0.0"),
+        ("c", "2.0.0"),
+        ("x", "1.0.0"),
+    ];
+    let graph = registry_graph(
+        &[
+            ("a", "1.0.0", &[("b", "1.0.0"), ("c", "1.0.0")]),
+            ("b", "1.0.0", &[("x", "1.0.0")]),
+            ("b", "2.0.0", &[]),
+            ("c", "1.0.0", &[("x", "2.0.0")]),
+            ("c", "2.0.0", &[]),
+            ("x", "1.0.0", &[]),
+            ("x", "2.0.0", &[]),
+        ],
+        &root,
+    );
+    let (written, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/a 1.0.0",
+            "node_modules/a/node_modules/b 1.0.0",
+            "node_modules/a/node_modules/c 1.0.0",
+            "node_modules/a/node_modules/c/node_modules/x 2.0.0",
+            "node_modules/b 2.0.0",
+            "node_modules/c 2.0.0",
+            "node_modules/x 1.0.0",
+        ]
+    );
+    assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
+}
+
+/// Conflicting versions that depend on each other in a loop (`s@2 -> q@1 ->
+/// r@3 -> s@3 -> q@2 -> s@2`) would nest forever; as Arborist does, the
+/// package that would go below a copy of itself links to that copy, and
+/// every edge still resolves to the version it wants.
+#[test]
+fn test_write_links_a_package_below_a_copy_of_itself() {
+    let root = [("p", "3.0.0")];
+    let graph = registry_graph(
+        &[
+            ("p", "3.0.0", &[("q", "2.0.0"), ("s", "2.0.0")]),
+            ("q", "1.0.0", &[("r", "3.0.0")]),
+            ("q", "2.0.0", &[("s", "2.0.0")]),
+            ("r", "1.0.0", &[]),
+            ("r", "3.0.0", &[("s", "3.0.0")]),
+            ("s", "2.0.0", &[("q", "1.0.0"), ("r", "1.0.0")]),
+            ("s", "3.0.0", &[("q", "2.0.0")]),
+        ],
+        &root,
+    );
+    let (written, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/p 3.0.0",
+            "node_modules/q 2.0.0",
+            "node_modules/r 1.0.0",
+            "node_modules/s 2.0.0",
+            "node_modules/s/node_modules/q 1.0.0",
+            "node_modules/s/node_modules/q/node_modules/r 3.0.0",
+            "node_modules/s/node_modules/s 3.0.0",
+            "node_modules/s/node_modules/s/node_modules/q 2.0.0",
+            "node_modules/s/node_modules/s/node_modules/s -> node_modules/s",
+        ]
+    );
+    assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
+}
+
+/// The copy a bundler's tarball ships holds its slot below the bundler, as
+/// the bundled node does in Arborist's tree: `c@1`, nested below `b`, needs
+/// `x@2`, which goes below `c` rather than into the slot `b`'s bundled
+/// `x@1` sits in.
+#[test]
+fn test_write_keeps_a_bundled_copy_s_slot_from_placement() {
+    let root = [("b", "1.0.0"), ("c", "2.0.0"), ("x", "3.0.0")];
+    let mut graph = registry_graph(
+        &[
+            ("b", "1.0.0", &[("c", "1.0.0"), ("x", "1.0.0")]),
+            ("c", "1.0.0", &[("x", "2.0.0")]),
+            ("c", "2.0.0", &[]),
+            ("x", "1.0.0", &[]),
+            ("x", "2.0.0", &[]),
+            ("x", "3.0.0", &[]),
+        ],
+        &root,
+    );
+    let bundler = graph.packages.get_mut("b@1.0.0").unwrap();
+    bundler.bundled_dependencies = vec!["x".to_string()];
+    bundler.bundled_packages = Some(vec![crate::BundledPackage {
+        path: "x".to_string(),
+        entry: serde_json::json!({"version": "1.0.0"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    }]);
+    graph.packages.get_mut("x@1.0.0").unwrap().in_bundle = true;
+    let (written, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/b 1.0.0",
+            "node_modules/b/node_modules/c 1.0.0",
+            "node_modules/b/node_modules/c/node_modules/x 2.0.0",
+            "node_modules/b/node_modules/x 1.0.0",
+            "node_modules/c 2.0.0",
+            "node_modules/x 3.0.0",
+        ]
+    );
+    assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
+}
+
+/// npm places nothing for what a package lists as bundled, even if the tarball lacks it: `y`
+/// leaves the root to the one `d` needs. Nothing else goes there either, so `c@1` has the `x@2`
+/// it needs in its own `node_modules`, though `b` would take that one.
+#[test]
+fn test_write_places_nothing_for_what_a_tarball_lacks() {
+    let root = [
+        ("b", "1.0.0"),
+        ("c", "2.0.0"),
+        ("d", "1.0.0"),
+        ("x", "3.0.0"),
+    ];
+    let mut graph = registry_graph(
+        &[
+            ("b", "1.0.0", &[("c", "1.0.0")]),
+            ("c", "1.0.0", &[("x", "2.0.0")]),
+            ("c", "2.0.0", &[]),
+            ("d", "1.0.0", &[("y", "2.0.0")]),
+            ("x", "2.0.0", &[]),
+            ("x", "3.0.0", &[]),
+            ("y", "2.0.0", &[]),
+        ],
+        &root,
+    );
+    let bundler = graph.packages.get_mut("b@1.0.0").unwrap();
+    bundler.bundled_packages = Some(Vec::new());
+    for (name, range) in [("x", "*"), ("y", "^1.0.0")] {
+        bundler.bundled_dependencies.push(name.to_string());
+        let declared = &mut bundler.declared_dependencies;
+        declared.insert(name.to_string(), range.to_string());
+    }
+    let (_, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/b 1.0.0",
+            "node_modules/b/node_modules/c 1.0.0",
+            "node_modules/b/node_modules/c/node_modules/x 2.0.0",
+            "node_modules/c 2.0.0",
+            "node_modules/d 1.0.0",
+            "node_modules/x 3.0.0",
+            "node_modules/y 2.0.0",
+        ]
+    );
+}
+
+/// A bundled dependency its bundler declares optional stays in
+/// `optionalDependencies`, and it and what only it reaches in the bundle are
+/// `optional`, as npm 11 writes them. One a required bundled dependency also
+/// reaches is not.
+#[test]
+fn test_write_keeps_a_bundled_optional_dependency_optional() {
+    let root = [("b", "1.0.0")];
+    let mut graph = registry_graph(&[("b", "1.0.0", &[])], &root);
+    let bundler = graph.packages.get_mut("b@1.0.0").unwrap();
+    for (name, optional) in [("opt", true), ("req", false)] {
+        bundler.bundled_dependencies.push(name.to_string());
+        bundler
+            .declared_dependencies
+            .insert(name.to_string(), "1.0.0".to_string());
+        if optional {
+            bundler.declared_optional.insert(name.to_string());
+        }
+    }
+    let entry = |json: serde_json::Value| json.as_object().unwrap().clone();
+    bundler.bundled_packages = Some(vec![
+        crate::BundledPackage {
+            path: "opt".to_string(),
+            entry: entry(
+                serde_json::json!({"version": "1.0.0", "dependencies": {"deep": "1.0.0", "shared": "1.0.0"}}),
+            ),
+        },
+        crate::BundledPackage {
+            path: "opt/node_modules/deep".to_string(),
+            entry: entry(serde_json::json!({"version": "1.0.0"})),
+        },
+        crate::BundledPackage {
+            path: "req".to_string(),
+            entry: entry(
+                serde_json::json!({"version": "1.0.0", "dependencies": {"shared": "1.0.0"}}),
+            ),
+        },
+        crate::BundledPackage {
+            path: "shared".to_string(),
+            entry: entry(serde_json::json!({"version": "1.0.0"})),
+        },
+    ]);
+    let (written, _) = fresh_npm_write(&graph, &root);
+    let packages = &serde_json::from_str::<serde_json::Value>(&written).unwrap()["packages"];
+    let b = &packages["node_modules/b"];
+    assert_eq!(
+        b["optionalDependencies"],
+        serde_json::json!({"opt": "1.0.0"}),
+        "{written}"
+    );
+    assert_eq!(
+        b["dependencies"],
+        serde_json::json!({"req": "1.0.0"}),
+        "{written}"
+    );
+    for (path, optional) in [
+        ("opt", true),
+        ("opt/node_modules/deep", true),
+        ("req", false),
+        ("shared", false),
+    ] {
+        let entry = &packages[format!("node_modules/b/node_modules/{path}")];
+        assert_eq!(entry["optional"] == true, optional, "{path}:\n{written}");
+    }
+}
+
+/// npm records each directory's dependency sections as its `package.json`
+/// declares them, one name in all three included, but for the
+/// `dependencies` entry an `optionalDependencies` one replaces: a member's
+/// in `npm-native-member-sections.json`, a `file:` directory's in
+/// `npm-native-file-link-sections.json`, both from npm 11.19.0.
+#[test]
+fn test_write_records_a_directory_s_sections_as_declared() {
+    let all = r#""dependencies":{"is-number":"4.0.0"},"devDependencies":{"is-number":"6.0.0"},"optionalDependencies":{"is-number":"7.0.0"}"#;
+    let member = format!(r#"{{"name":"m","version":"1.0.0",{all}}}"#);
+    let shared = r#"{"name":"shared","version":"1.0.0","dependencies":{"is-number":"4.0.0","is-odd":"3.0.1"},"devDependencies":{"is-number":"6.0.0"},"optionalDependencies":{"is-number":"7.0.0","is-odd":"3.0.1"}}"#;
+    for (fixture, manifests) in [
+        (
+            "npm-native-member-sections.json",
+            [
+                (
+                    ".",
+                    r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+                ),
+                ("packages/m", member.as_str()),
+            ],
+        ),
+        (
+            "npm-native-file-link-sections.json",
+            [
+                (
+                    ".",
+                    r#"{"name":"root","version":"1.0.0","dependencies":{"shared":"file:./shared"}}"#,
+                ),
+                ("shared", shared),
+            ],
+        ),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, &manifests);
+        assert_writes_native_npm(&path, &manifest);
+    }
+}
+
+/// npm orders directory names outside ASCII by `localeCompare('en')`: the
+/// `packages` keys of the members in `npm-native-member-collation.json`, and
+/// the `file:` directories it takes in turn in
+/// `npm-native-file-link-non-ascii.json`, where `vendor/über` sorts before
+/// `vendor/zz`, so its `is-number@6` takes the root. Both from npm 11.19.0.
+#[test]
+fn test_write_orders_directories_outside_ascii_as_npm_does() {
+    const MEMBERS: [&str; 28] = [
+        "café",
+        "cafe",
+        "Zoë",
+        "zoe",
+        "über",
+        "Uber",
+        "ñandú",
+        "straße",
+        "a b",
+        "a-b",
+        "a_b",
+        "a.b",
+        "a1",
+        "A2",
+        "æble",
+        "øl",
+        "αλφα",
+        "Ωμέγα",
+        "привет",
+        "Ёлка",
+        "яблоко",
+        "日本",
+        "中文",
+        "한국어",
+        "ひらがな",
+        "カタカナ",
+        "Ärger",
+        "zz",
+    ];
+    let members: Vec<(String, String)> = MEMBERS
+        .iter()
+        .enumerate()
+        .map(|(i, dir)| {
+            (
+                format!("packages/{dir}"),
+                format!(r#"{{"name":"m{}","version":"1.0.0"}}"#, i + 1),
+            )
+        })
+        .collect();
+    let mut collation = vec![(
+        ".",
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+    )];
+    collation.extend(
+        members
+            .iter()
+            .map(|(dir, json)| (dir.as_str(), json.as_str())),
+    );
+    let file_links = [
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","dependencies":{"l1":"file:./vendor/zz","l2":"file:./vendor/über"}}"#,
+        ),
+        (
+            "vendor/zz",
+            r#"{"name":"l1","version":"1.0.0","dependencies":{"is-number":"7.0.0"}}"#,
+        ),
+        (
+            "vendor/über",
+            r#"{"name":"l2","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+        ),
+    ];
+    for (fixture, manifests) in [
+        ("npm-native-member-collation.json", &collation[..]),
+        ("npm-native-file-link-non-ascii.json", &file_links[..]),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, manifests);
+        assert_writes_native_npm(&path, &manifest);
+    }
+}
+
+fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {
     let original = std::fs::read_to_string(path).unwrap();
     let graph = super::read::parse(path, manifest).unwrap();
     for fresh in [false, true] {
-        if fresh && rewrite_only {
-            continue;
-        }
         let graph = if fresh {
             std::fs::remove_file(path).unwrap();
             as_resolved(&graph)
@@ -6407,4 +7873,2519 @@ fn entries_npm_accepts_do_not_stop_the_lockfile_from_being_read() {
     };
     let graph = super::read::parse(tmp.path(), &manifest).unwrap();
     assert_eq!(graph.importers["."][0].dep_path, "lib@1.0.0");
+}
+
+/// Lockfiles npm 11 wrote from a registry of placeholder packages, where two
+/// plugins under one `wrapper` need `host` 1 and `host` 2 as peers, and a
+/// workspace member depends on `wrapper` too: npm hoists the first plugin with
+/// its peer and puts the second beside its own `host` under `wrapper`. In
+/// `npm-native-peer-chain.json` a plugin's peer `adapter` brings a peer of its
+/// own. A plugin whose peer sat inside it would fail `npm ci`.
+#[test]
+fn test_write_places_each_package_with_its_peers_as_npm_does() {
+    let sets: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"wrapper":"1.0.0"}}"#,
+        ),
+        (
+            "packages/a",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"wrapper":"1.0.0"}}"#,
+        ),
+    ];
+    let chain: &[(&str, &str)] = &[(
+        ".",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"chain":"1.0.0"}}"#,
+    )];
+    for (fixture, manifests) in [
+        ("npm-native-peer-sets.json", sets),
+        ("npm-native-peer-chain.json", chain),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, manifests);
+        assert_writes_native_npm(&path, &manifest);
+    }
+}
+
+/// A peer only a repair gives a package is no peer edge of npm's, so it does
+/// not keep a copy of that name out of the package's `node_modules`: `c` 2's
+/// `q` 2 goes beside it under `p`, as the root holds `q` 1.
+#[test]
+fn test_write_places_no_peer_a_repair_added() {
+    let root = [("p", "1.0.0"), ("c", "1.0.0"), ("q", "1.0.0")];
+    let mut graph = registry_graph(
+        &[
+            ("p", "1.0.0", &[("c", "2.0.0")]),
+            ("c", "1.0.0", &[]),
+            ("c", "2.0.0", &[("q", "2.0.0")]),
+            ("q", "1.0.0", &[]),
+            ("q", "2.0.0", &[]),
+        ],
+        &root,
+    );
+    let p = graph.packages.get_mut("p@1.0.0").unwrap();
+    p.dependencies.insert("q".into(), "1.0.0".into());
+    p.peer_dependencies.insert("q".into(), "*".into());
+    p.manifest_peers = Some(Default::default());
+    let (written, entries) = fresh_npm_write(&graph, &root);
+    assert!(
+        entries.contains(&"node_modules/p/node_modules/q 2.0.0".to_string()),
+        "{written}"
+    );
+}
+
+/// A peer is placed preferring to dedupe: `p2`'s `h` 1 replaces the `h` 2
+/// the root holds for `p1`, whose peer range takes either, so `p2` goes to
+/// the root beside it rather than below `x`.
+#[test]
+fn test_write_lets_an_older_peer_replace_one_every_dependent_takes() {
+    let root = [("p1", "1.0.0"), ("x", "1.0.0")];
+    let mut graph = registry_graph(
+        &[
+            ("p1", "1.0.0", &[]),
+            ("x", "1.0.0", &[("p2", "1.0.0")]),
+            ("p2", "1.0.0", &[]),
+            ("h", "1.0.0", &[]),
+            ("h", "2.0.0", &[]),
+        ],
+        &root,
+    );
+    for (key, version, range) in [
+        ("p1@1.0.0", "2.0.0", "^1.0.0 || ^2.0.0"),
+        ("p2@1.0.0", "1.0.0", "^1.0.0"),
+    ] {
+        let pkg = graph.packages.get_mut(key).unwrap();
+        pkg.dependencies.insert("h".into(), version.into());
+        pkg.peer_dependencies.insert("h".into(), range.into());
+    }
+    let (written, entries) = fresh_npm_write(&graph, &root);
+    for entry in ["node_modules/h 1.0.0", "node_modules/p2 1.0.0"] {
+        assert!(entries.contains(&entry.to_string()), "{written}");
+    }
+    assert!(
+        !written.contains("node_modules/x/node_modules"),
+        "{written}"
+    );
+}
+
+/// A package can bring a plug together with versions of its peers that the plug refuses. The
+/// plug then goes up to versions that it takes, and the package has its own ones below it, as
+/// npm 11.21.3 and 12.2.3 write it. Where the graph has one of these peers at the package's
+/// version, the plug still finds that.
+#[test]
+fn test_write_puts_a_plug_above_a_package_that_needs_other_versions_of_its_peers() {
+    let root = [("own", "1.0.0")];
+    let mut graph = registry_graph(
+        &[
+            ("h", "1.0.0", &[]),
+            ("h", "2.0.0", &[]),
+            (
+                "own",
+                "1.0.0",
+                &[("h", "2.0.0"), ("plug", "1.0.0"), ("r", "2.0.0")],
+            ),
+            ("plug", "1.0.0", &[]),
+            ("r", "1.0.0", &[]),
+            ("r", "2.0.0", &[]),
+        ],
+        &root,
+    );
+    let mut write_with = |r: &str| {
+        let plug = graph.packages.get_mut("plug@1.0.0").unwrap();
+        for (peer, version) in [("h", "1.0.0"), ("r", r)] {
+            plug.dependencies.insert(peer.into(), version.into());
+            plug.peer_dependencies.insert(peer.into(), "^1.0.0".into());
+        }
+        fresh_npm_write(&graph, &root).1
+    };
+    let both = [
+        "node_modules/h 1.0.0",
+        "node_modules/own 1.0.0",
+        "node_modules/own/node_modules/h 2.0.0",
+        "node_modules/own/node_modules/r 2.0.0",
+        "node_modules/plug 1.0.0",
+        "node_modules/r 1.0.0",
+    ];
+    assert_eq!(write_with("1.0.0"), both);
+    let one = [
+        "node_modules/h 1.0.0",
+        "node_modules/own 1.0.0",
+        "node_modules/own/node_modules/h 2.0.0",
+        "node_modules/plug 1.0.0",
+        "node_modules/r 2.0.0",
+    ];
+    assert_eq!(write_with("2.0.0"), one);
+}
+
+/// npm 11.19.0's lock for crossing peer sets in nested members: `t` takes
+/// `xs@3`, whose peer is `xp@1`, after `inner` placed `xr@2`, whose peer is
+/// `xp@3`, in `t`. At `t`, the deepest place `xp@1` can go, Arborist replaces
+/// `xp@3`, since the set `xr` heads could sit below the `xq` that enters it,
+/// then prunes that set and places it again inside `inner`.
+#[test]
+fn test_write_moves_a_peer_set_the_member_s_own_peer_displaces() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/a","packages/t","packages/t/inner"],"dependencies":{"xp":"2.0.0"}}"#,
+        ),
+        ("packages/a", r#"{"name":"a","version":"1.0.0"}"#),
+        (
+            "packages/t",
+            r#"{"name":"t","version":"1.0.0","dependencies":{"xs":"3.0.0"}}"#,
+        ),
+        (
+            "packages/t/inner",
+            r#"{"name":"inner","version":"1.0.0","dependencies":{"xq":"1.0.0"}}"#,
+        ),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-peer-cross.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &as_resolved(&graph), &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), npm);
+}
+
+/// A peer placed for one member can shadow an edge of a member placed
+/// before it: npm 11 visits that member again and nests what it takes there,
+/// and the copy it took before stays in a lockfile built from nothing,
+/// flagged `extraneous`, until the next install prunes it. `tree` is that
+/// write's tree but the extraneous copy, which no install creates. Written
+/// by npm 11 from a registry of placeholder packages, then rewritten by it
+/// unchanged (`.rewrite.json`).
+#[test]
+fn test_write_keeps_what_a_revisited_member_leaves_extraneous() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/a","packages/t","packages/t/inner"],"dependencies":{"sq":"1.0.0"}}"#,
+        ),
+        ("packages/a", r#"{"name":"a","version":"1.0.0"}"#),
+        (
+            "packages/t",
+            r#"{"name":"t","version":"1.0.0","dependencies":{"ss":"3.0.0"}}"#,
+        ),
+        (
+            "packages/t/inner",
+            r#"{"name":"inner","version":"1.0.0","dependencies":{"sq":"2.0.0","sr":"2.0.0"}}"#,
+        ),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-peer-shadow.json", manifests);
+    let fresh = std::fs::read_to_string(&path).unwrap();
+    let rewritten = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/npm-native-peer-shadow.rewrite.json"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), rewritten);
+    std::fs::remove_file(&path).unwrap();
+    let graph = as_resolved(&graph);
+    let tree = super::tree(&path, &graph, &manifest);
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), fresh);
+    let doc: serde_json::Value = serde_json::from_str(&fresh).unwrap();
+    let installed: BTreeMap<String, crate::NpmNode> = doc["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(at, entry)| at.contains("node_modules/") && entry["extraneous"] != true)
+        .map(|(at, entry)| {
+            let node = if entry["link"] == true {
+                crate::NpmNode::Link(entry["resolved"].as_str().unwrap().to_string())
+            } else {
+                let name = package_name_from_install_path(at).unwrap();
+                crate::NpmNode::Package(format!("{name}@{}", entry["version"].as_str().unwrap()))
+            };
+            (at.clone(), node)
+        })
+        .collect();
+    assert_eq!(tree, installed);
+    // A frozen install lays out the same tree from the file.
+    assert_eq!(
+        super::read::parse(&path, &manifest).unwrap().npm_tree,
+        installed
+    );
+}
+
+/// npm's flags belong to each copy it places, from the edges that reach that
+/// copy (`calc-dep-flags.js`): `tool`'s copy of `dbg` 1 is `dev`, `fin`'s is
+/// not. A copy's first path counts though it clears no flag: the root's dev
+/// dependency `hd` optionally depends on `hplug`, whose required peer `hpeer`
+/// and its `hdeep` stay `dev`, `optional` and `peer`, and are not
+/// extraneous (`npm-native-flags-first-path.json`). A directory's
+/// `bundleDependencies` marks what it bundles, and what that reaches,
+/// `inBundle` (`Node.getBundler`); a member's bundle is not marked where
+/// npm hoists it to the root. What the root or a member bundles
+/// reads back as installed like anything else, though npm marks it: no
+/// tarball ships it. Written by npm 11 from a registry of placeholder
+/// packages.
+#[test]
+fn test_write_flags_and_bundles_each_copy_as_npm_does() {
+    let flags: &[(&str, &str)] = &[(
+        ".",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dbg":"2.0.0","fin":"1.0.0"},"devDependencies":{"tool":"1.0.0"}}"#,
+    )];
+    let root_bundle: &[(&str, &str)] = &[(
+        ".",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"fin":"1.0.0"},"bundleDependencies":["fin"]}"#,
+    )];
+    let member_bundle: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"e":"1.0.0"},"bundleDependencies":["e"]}"#,
+        ),
+        (
+            "packages/w",
+            r#"{"name":"w","version":"1.0.0","dependencies":{"fin":"1.0.0"},"bundleDependencies":["fin"]}"#,
+        ),
+    ];
+    let first_path: &[(&str, &str)] = &[(
+        ".",
+        r#"{"name":"app","version":"1.0.0","devDependencies":{"hd":"1.0.0"}}"#,
+    )];
+    for (fixture, manifests) in [
+        ("npm-native-flags-per-copy.json", flags),
+        ("npm-native-flags-first-path.json", first_path),
+        ("npm-native-root-bundle.json", root_bundle),
+        ("npm-native-member-bundle.json", member_bundle),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, manifests);
+        let shipped: Vec<String> = super::read::parse(&path, &manifest)
+            .unwrap()
+            .packages
+            .into_values()
+            .filter(|pkg| pkg.in_bundle)
+            .map(|pkg| pkg.dep_path)
+            .collect();
+        assert_eq!(shipped, Vec::<String>::new(), "{fixture}");
+        assert_writes_native_npm(&path, &manifest);
+    }
+}
+
+/// An install that changes what a project depends on rewrites npm's
+/// lockfile as npm does, from the tree the old file records: a root
+/// dependency on `dbg` 2 replaces the `dbg` 1 there, which goes below each
+/// package that still needs it, and the `m` 1 only the old one needed makes
+/// way for the `m` 2 the new one does (`npm-native-rewrite-replace.json`).
+/// Dropping that dependency again leaves `fin`'s nested `dbg` where it is,
+/// where a lockfile written from nothing hoists it
+/// (`npm-native-rewrite-prune.json`). A root dependency on `px` 2 replaces
+/// the `px` 1 whose `py` 2 nothing else takes, which goes first, so `px` 2's
+/// older `py` 1 takes the root slot (`npm-native-rewrite-free.json`). A peer
+/// in its dependent's own `node_modules` serves it nothing (`PEER LOCAL`), so
+/// the rewrite puts it beside its dependent (`npm-native-rewrite-peer-local`).
+/// A peer whose slot beside its dependent holds another version replaces it
+/// there, the deepest place it can go, and what took that version nests it
+/// (`npm-native-rewrite-peer-deepest`). The version there may belong to a peer
+/// set that can't go deeper, since `sr`, which brings it, has one of the set as
+/// a peer of its own. npm stops at such a file (`ERESOLVE`), and gets a tree
+/// with room for both without it (`npm-native-rewrite-peer-set`). The
+/// `.before.json` of those three was edited by hand from npm's own; npm 11
+/// wrote each other one for the first manifest, then rewrote each for the
+/// second.
+#[test]
+fn test_rewrite_starts_from_the_tree_the_lockfile_records() {
+    let app = |deps: &str| format!(r#"{{"name":"app","version":"1.0.0","dependencies":{deps}}}"#);
+    for (fixture, after) in [
+        (
+            "npm-native-rewrite-replace",
+            app(r#"{"dbg":"2.0.0","e":"1.0.0"}"#),
+        ),
+        ("npm-native-rewrite-prune", app(r#"{"fin":"1.0.0"}"#)),
+        (
+            "npm-native-rewrite-free",
+            app(r#"{"px":"2.0.0","pz":"1.0.0"}"#),
+        ),
+        ("npm-native-rewrite-peer-local", app(r#"{"lx":"1.0.0"}"#)),
+        (
+            "npm-native-rewrite-peer-deepest",
+            app(r#"{"zx":"1.0.0","zz":"1.0.0"}"#),
+        ),
+        (
+            "npm-native-rewrite-peer-set",
+            app(r#"{"sa":"1.0.0","sz":"1.0.0"}"#),
+        ),
+    ] {
+        let (_tmp, path, manifest) =
+            file_link_project(&format!("{fixture}.json"), &[(".", after.as_str())]);
+        let want = std::fs::read_to_string(&path).unwrap();
+        let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+        let before = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("{fixture}.before.json"));
+        std::fs::copy(before, &path).unwrap();
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        if written != want {
+            panic!(
+                "{fixture}: the rewrite drifted from npm's.\n\n--- expected ---\n{want}\n--- got ---\n{written}"
+            );
+        }
+    }
+}
+
+/// `sz` is new in the project of `npm-native-rewrite-peer-set`, and there is no room for the
+/// peer it requires beside what the file has. npm stops there too if a project asks for `sz`
+/// or for a package that has it as a peer.
+#[test]
+fn test_rewrite_makes_room_for_the_peer_of_a_new_package() {
+    use serde_json::json;
+    for asked in ["sz", "sy"] {
+        let needs = json!({ "sa": "1.0.0", asked: "1.0.0" });
+        let app = json!({ "name": "app", "version": "1.0.0", "dependencies": needs });
+        let (_tmp, path, manifest) = file_link_project(
+            "npm-native-rewrite-peer-set.json",
+            &[(".", app.to_string().as_str())],
+        );
+        let written = || std::fs::read_to_string(&path).unwrap();
+        let mut after: serde_json::Value = serde_json::from_str(&written()).unwrap();
+        after["packages"][""]["dependencies"] = needs;
+        if asked == "sy" {
+            let peer = json!({ "peerDependencies": { "sz": "1.0.0" } });
+            after["packages"]["node_modules/sy"] = registry_entry("1.0.0", peer);
+        }
+        std::fs::write(&path, after.to_string()).unwrap();
+        let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+
+        let before = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/npm-native-rewrite-peer-set.before.json");
+        let before = std::fs::read_to_string(before).unwrap();
+        let mut before: serde_json::Value = serde_json::from_str(&before).unwrap();
+        let packages = before["packages"].as_object_mut().unwrap();
+        packages.retain(|at, _| !at.starts_with("node_modules/sz"));
+        std::fs::write(&path, before.to_string()).unwrap();
+        write(&path, &graph, &manifest).unwrap();
+        let sw = [
+            "node_modules/sa/node_modules/sw 2.0.0",
+            "node_modules/sw 1.0.0",
+        ];
+        assert_eq!(copies_of("sw", &written()), sw, "{asked}");
+    }
+}
+
+/// npm links every member at the root, and `npm ci` refuses a lockfile without
+/// that link. `packages/mn` is new since npm wrote the first file
+/// (`npm-native-rewrite-member-new.before.json`), and the second has its link
+/// below `api` (`npm-native-rewrite-member-nested.before.json`, edited by
+/// hand). npm 11 and 12 rewrote both the same.
+#[test]
+fn test_rewrite_links_every_member_at_the_root() {
+    let projects = [
+        (
+            ".",
+            r#"{"name":"app","version":"1.0.0","workspaces":["packages/*"]}"#,
+        ),
+        (
+            "packages/api",
+            r#"{"name":"api","version":"1.0.0","dependencies":{"mn":"^2.0.0"}}"#,
+        ),
+        ("packages/mn", r#"{"name":"mn","version":"2.0.0"}"#),
+        (
+            "packages/web",
+            r#"{"name":"web","version":"1.0.0","dependencies":{"mo":"1.0.0","mp":"1.0.0"}}"#,
+        ),
+    ];
+    for before in ["member-new", "member-nested"] {
+        let (_tmp, path, manifest) =
+            file_link_project("npm-native-rewrite-member-link.json", &projects);
+        let want = std::fs::read_to_string(&path).unwrap();
+        let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+        let before = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("npm-native-rewrite-{before}.before.json"));
+        std::fs::copy(&before, &path).unwrap();
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written == want,
+            "{before:?}: the rewrite drifted from npm's.\n\n--- expected ---\n{want}\n--- got ---\n{written}"
+        );
+    }
+}
+
+/// A lockfile entry of `version` with `sections`, as npm writes a registry package's.
+fn registry_entry(version: &str, sections: serde_json::Value) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "version": version,
+        "resolved": format!("https://registry.example.com/{version}.tgz"),
+        "integrity": "sha512-AA==",
+    });
+    let sections = sections.as_object().unwrap().clone();
+    entry.as_object_mut().unwrap().extend(sections);
+    entry
+}
+
+/// npm looks for a required peer beside its package and above, not below. The reader lists
+/// the ones that a lockfile has below.
+#[test]
+fn the_reader_lists_required_peers_below_their_package() {
+    use serde_json::json;
+    let requires = json!({ "peerDependencies": { "base": "^1.0.0" } });
+    let also = |section: &str, value: serde_json::Value| {
+        let mut sections = requires.clone();
+        sections[section] = value;
+        sections
+    };
+    let copy = json!({});
+    for (package, sections, copy, nested) in [
+        ("node_modules/words", requires.clone(), &copy, true),
+        (
+            "node_modules/tool/node_modules/words",
+            requires.clone(),
+            &copy,
+            true,
+        ),
+        (
+            "packages/web/node_modules/words",
+            requires.clone(),
+            &copy,
+            true,
+        ),
+        // A project's peers go in its own `node_modules`.
+        ("packages/web", requires.clone(), &copy, false),
+        (
+            "node_modules/words",
+            also(
+                "peerDependenciesMeta",
+                json!({ "base": { "optional": true } }),
+            ),
+            &copy,
+            false,
+        ),
+        // A dependency goes wherever there is room for it.
+        (
+            "node_modules/words",
+            also("dependencies", json!({ "base": "^1.0.0" })),
+            &copy,
+            false,
+        ),
+        (
+            "node_modules/words",
+            also("optionalDependencies", json!({ "base": "^1.0.0" })),
+            &copy,
+            false,
+        ),
+        // The writer can't place a peer by its tag.
+        (
+            "node_modules/words",
+            json!({ "peerDependencies": { "base": "next" } }),
+            &copy,
+            false,
+        ),
+        // The package's archive ships it.
+        (
+            "node_modules/words",
+            also("bundleDependencies", json!(["base"])),
+            &json!({ "inBundle": true }),
+            false,
+        ),
+        ("node_modules/words", json!({}), &copy, false),
+    ] {
+        let below = format!("{package}/node_modules/base");
+        let mut packages = json!({ "": { "name": "app", "workspaces": ["packages/*"] } });
+        packages[package] = registry_entry("1.0.0", sections.clone());
+        packages[&below] = registry_entry("1.0.0", copy.clone());
+        let lockfile = json!({ "lockfileVersion": 3, "packages": packages });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package-lock.json");
+        std::fs::write(&path, lockfile.to_string()).unwrap();
+        let listed: Vec<String> = parse(&path).unwrap().nested_peers.into_iter().collect();
+        let want = nested.then_some(below).into_iter().collect::<Vec<_>>();
+        assert_eq!(listed, want, "{package} {sections}");
+    }
+}
+
+/// A project with `packages` in its lockfile, where the root depends on `needs`, and the
+/// workspace project `packages/web`, if there is one, on `web`.
+fn locked_project(
+    dir: &Path,
+    needs: serde_json::Value,
+    web: Option<serde_json::Value>,
+    mut packages: serde_json::Value,
+) -> (PathBuf, aube_manifest::PackageJson) {
+    use serde_json::json;
+    let path = dir.join("package-lock.json");
+    let mut root = json!({ "name": "app", "version": "1.0.0", "dependencies": needs });
+    if let Some(web) = web {
+        root["workspaces"] = json!(["packages/web"]);
+        let web = json!({ "name": "web", "version": "1.0.0", "dependencies": web });
+        let web_dir = dir.join("packages/web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("package.json"), web.to_string()).unwrap();
+        packages["packages/web"] = web;
+        packages["node_modules/web"] = json!({ "resolved": "packages/web", "link": true });
+    }
+    let manifest = dir.join("package.json");
+    std::fs::write(&manifest, root.to_string()).unwrap();
+    packages[""] = root;
+    let lockfile = json!({ "name": "app", "lockfileVersion": 3, "packages": packages });
+    std::fs::write(&path, lockfile.to_string()).unwrap();
+    let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
+    (path, manifest)
+}
+
+/// The lockfile that a rewrite of [`locked_project`] leaves, and leaves again. Only one that a
+/// rewrite corrects has a [`misplaced_peer`](super::misplaced_peer).
+fn rewritten(
+    needs: serde_json::Value,
+    web: Option<serde_json::Value>,
+    packages: serde_json::Value,
+) -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, manifest) = locked_project(tmp.path(), needs, web, packages);
+
+    let read = || super::read::parse(&path, &manifest).unwrap();
+    let is_behind = |graph| super::misplaced_peer(&path, graph, &manifest).is_some();
+    let before = read();
+    let was_behind = is_behind(&before);
+    let graph = as_resolved(&before);
+    write(&path, &graph, &manifest).unwrap();
+    let after = read();
+    assert_eq!(was_behind, after.nested_peers != before.nested_peers);
+    assert!(!is_behind(&after), "{:?}", after.nested_peers);
+    let written = std::fs::read_to_string(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    written
+}
+
+/// A new package leaves each copy of `w` with the `u` that it finds, in range or not. npm asks
+/// nothing of a package that only a workspace project leads to.
+#[test]
+fn test_rewrite_leaves_each_copy_with_what_it_finds() {
+    use serde_json::json;
+    let on = |needs| json!({ "dependencies": needs });
+    let w = registry_entry("1.0.0", on(json!({ "u": "^1.0.0" })));
+    for at_root in ["1.2.0", "2.0.0"] {
+        let packages = json!({
+            "node_modules/n": registry_entry("1.0.0", on(json!({ "u": "1.1.0", "w": "1.0.0" }))),
+            "node_modules/n/node_modules/u": registry_entry("1.1.0", json!({})),
+            "node_modules/n/node_modules/w": w,
+            "node_modules/new": registry_entry("1.0.0", json!({})),
+            "node_modules/u": registry_entry(at_root, json!({})),
+            "node_modules/w": w,
+        });
+        let needs = json!({ "new": "1.0.0", "u": at_root });
+        let tmp = tempfile::tempdir().unwrap();
+        let web = Some(json!({ "n": "1.0.0", "w": "1.0.0" }));
+        let (path, manifest) = locked_project(tmp.path(), needs, web, packages);
+        let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+        let resolved = LockfileGraph {
+            importers: graph.importers,
+            packages: graph.packages,
+            ..Default::default()
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut before: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let packages = before["packages"].as_object_mut().unwrap();
+        packages.shift_remove("node_modules/new").unwrap();
+        std::fs::write(&path, before.to_string()).unwrap();
+        write(&path, &resolved, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(copies_of("new", &written).len(), 1);
+        let nested = "node_modules/n/node_modules/u 1.1.0".to_string();
+        let copies = [nested, format!("node_modules/u {at_root}")];
+        assert_eq!(copies_of("u", &written), copies);
+    }
+}
+
+/// `words` can't be at the root, since the peer it requires is `base` 1 and the root has
+/// `base` 2. So a rewrite of a file that has it there, with a `base` 1 of its own, puts it
+/// beside the `base` 1 of `tool`, which brings it. What no tree has room for stays, and so
+/// does what a package ships.
+#[test]
+fn test_rewrite_finds_a_place_for_a_required_peer_below_its_package() {
+    use serde_json::json;
+    let stale = json!({ "peerDependencies": { "base": "^0.1.0" } });
+    let kit = json!({
+        "peerDependencies": { "base": "^2.0.0" },
+        "bundleDependencies": ["base"],
+    });
+    let shipped = json!({ "version": "2.0.0", "inBundle": true });
+    for keeps in [
+        None,
+        Some(("stale", stale, registry_entry("0.1.0", json!({})))),
+        Some(("kit", kit, shipped)),
+    ] {
+        let mut needs = json!({ "base": "^2.0.0", "tool": "1.0.0" });
+        let mut packages = json!({
+            "node_modules/base": registry_entry("2.0.0", json!({})),
+            "node_modules/tool": registry_entry(
+                "1.0.0",
+                json!({ "dependencies": { "base": "^1.0.0", "words": "^1.0.0" } }),
+            ),
+            "node_modules/tool/node_modules/base": registry_entry("1.0.0", json!({})),
+            "node_modules/words": registry_entry(
+                "1.0.0",
+                json!({ "peerDependencies": { "base": "^1.0.0" } }),
+            ),
+            "node_modules/words/node_modules/base": registry_entry("1.0.0", json!({})),
+        });
+        let mut want = vec![
+            "node_modules/base 2.0.0".to_string(),
+            "node_modules/tool/node_modules/base 1.0.0".to_string(),
+        ];
+        if let Some((name, sections, own)) = keeps {
+            let below = format!("node_modules/{name}/node_modules/base");
+            want.insert(1, format!("{below} {}", own["version"].as_str().unwrap()));
+            needs[name] = json!("1.0.0");
+            packages[format!("node_modules/{name}")] = registry_entry("1.0.0", sections);
+            packages[below] = own;
+        }
+        let case = needs.to_string();
+        let written = rewritten(needs, None, packages);
+        assert_eq!(copies_of("base", &written), want, "{case}");
+        let words = "node_modules/tool/node_modules/words 1.0.0";
+        assert_eq!(copies_of("words", &written), [words], "{case}");
+    }
+}
+
+/// The same where only a workspace project depends on `tool`, and nothing that the root
+/// depends on lacks a peer.
+#[test]
+fn test_rewrite_finds_a_place_for_a_required_peer_that_a_project_brings() {
+    use serde_json::json;
+    let packages = json!({
+        "node_modules/base": registry_entry("3.0.0", json!({})),
+        "node_modules/tool": registry_entry(
+            "1.0.0",
+            json!({ "dependencies": { "base": "^1.0.0", "words": "^1.0.0" } }),
+        ),
+        "node_modules/tool/node_modules/base": registry_entry("1.0.0", json!({})),
+        "node_modules/words": registry_entry(
+            "1.0.0",
+            json!({ "peerDependencies": { "base": "^1.0.0" } }),
+        ),
+        "node_modules/words/node_modules/base": registry_entry("1.0.0", json!({})),
+        "packages/web/node_modules/base": registry_entry("2.0.0", json!({})),
+    });
+    let web = json!({ "base": "^2.0.0", "tool": "1.0.0" });
+    let written = rewritten(json!({ "base": "^3.0.0" }), Some(web), packages);
+    let base = [
+        "node_modules/base 3.0.0",
+        "node_modules/tool/node_modules/base 1.0.0",
+        "packages/web/node_modules/base 2.0.0",
+    ];
+    assert_eq!(copies_of("base", &written), base);
+    let words = "node_modules/tool/node_modules/words 1.0.0";
+    assert_eq!(copies_of("words", &written), [words]);
+}
+
+/// npm itself writes a copy below the package that has it as a peer if a neighbor there needs
+/// it too. It leaves that if no project asks for the package itself, or only a workspace
+/// project does.
+#[test]
+fn test_rewrite_leaves_a_required_peer_that_a_neighbor_below_the_package_needs() {
+    use serde_json::json;
+    let kit = json!({
+        "dependencies": { "words": "^2.0.0" },
+        "peerDependencies": { "base": "^3.0.0" },
+    });
+    let mut packages = json!({
+        "node_modules/base": registry_entry("2.0.0", json!({})),
+        "node_modules/kit": registry_entry("1.0.0", kit),
+        "node_modules/kit/node_modules/base": registry_entry("3.0.0", json!({})),
+        "node_modules/kit/node_modules/words": registry_entry(
+            "2.0.0",
+            json!({ "dependencies": { "base": "^3.0.0" } }),
+        ),
+        "node_modules/words": registry_entry("1.0.0", json!({})),
+    });
+    let needs = json!({ "base": "^2.0.0", "words": "^1.0.0" });
+    let from_web = rewritten(needs, Some(json!({ "kit": "^1.0.0" })), packages.clone());
+    let tool = json!({ "dependencies": { "kit": "^1.0.0" } });
+    packages["node_modules/tool"] = registry_entry("1.0.0", tool);
+    let needs = json!({ "base": "^2.0.0", "tool": "1.0.0", "words": "^1.0.0" });
+    let from_tool = rewritten(needs, None, packages);
+    for written in [from_web, from_tool] {
+        let base = [
+            "node_modules/base 2.0.0",
+            "node_modules/kit/node_modules/base 3.0.0",
+        ];
+        assert_eq!(copies_of("base", &written), base);
+        assert_eq!(copies_of("kit", &written), ["node_modules/kit 1.0.0"]);
+    }
+}
+
+/// Where the peer above fits, the copy below goes, though it's newer, and the other
+/// packages stay where the file has them.
+#[test]
+fn test_rewrite_drops_a_required_peer_below_its_package_for_one_above() {
+    use serde_json::json;
+    let needs = json!({ "base": "2.0.0", "tool": "1.0.0", "words": "1.0.0" });
+    let peer = json!({ "peerDependencies": { "base": "^2.0.0" } });
+    let leaf = json!({ "dependencies": { "leaf": "^1.0.0" } });
+    let packages = json!({
+        "node_modules/base": registry_entry("2.0.0", json!({})),
+        "node_modules/tool": registry_entry("1.0.0", leaf),
+        "node_modules/tool/node_modules/leaf": registry_entry("1.0.0", json!({})),
+        "node_modules/words": registry_entry("1.0.0", peer),
+        "node_modules/words/node_modules/base": registry_entry("2.1.0", json!({})),
+    });
+    let written = rewritten(needs, None, packages);
+    assert_eq!(copies_of("base", &written), ["node_modules/base 2.0.0"]);
+    let leaf = "node_modules/tool/node_modules/leaf 1.0.0";
+    assert_eq!(copies_of("leaf", &written), [leaf]);
+}
+
+/// The places in a lockfile that a rewrite leaves of `places`, once where the file names them
+/// from the project, and once as npm does if it gets to the project through a link: out of the
+/// project and back. The file doesn't have `added` yet.
+fn places_rewritten(
+    needs: serde_json::Value,
+    places: &serde_json::Value,
+    added: &str,
+) -> [Vec<String>; 2] {
+    use serde_json::json;
+    ["", "../../real/app/"].map(|before| {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, manifest) = locked_project(tmp.path(), needs.clone(), None, places.clone());
+        let read = || super::read::parse(&path, &manifest).unwrap();
+        let graph = as_resolved(&read());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lockfile: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut packages = json!({ "": lockfile["packages"][""] });
+        for (place, entry) in places.as_object().unwrap() {
+            if place != added {
+                packages[format!("{before}{place}")] = entry.clone();
+            }
+        }
+        lockfile["packages"] = packages;
+        std::fs::write(&path, lockfile.to_string()).unwrap();
+
+        assert_eq!(super::misplaced_peer(&path, &read(), &manifest), None);
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let written = lock_packages(&written).into_keys();
+        written.filter(|place| !place.is_empty()).collect()
+    })
+}
+
+/// `words` finds no other `base` that it takes.
+#[test]
+fn test_rewrite_keeps_a_required_peer_that_a_path_out_and_back_leads_to() {
+    use serde_json::json;
+    let requires = json!({ "peerDependencies": { "base": "^1.0.0" } });
+    let places = json!({
+        "node_modules/base": registry_entry("2.0.0", json!({})),
+        "node_modules/words": registry_entry("1.0.0", requires),
+        "node_modules/words/node_modules/base": registry_entry("1.0.0", json!({})),
+    });
+    let needs = json!({ "base": "^2.0.0", "words": "1.0.0" });
+    let kept: Vec<_> = places.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(places_rewritten(needs, &places, ""), [kept.clone(), kept]);
+}
+
+/// Without the file, the `base` of `apple` would be at the root.
+#[test]
+fn test_rewrite_keeps_places_that_paths_out_and_back_lead_to() {
+    use serde_json::json;
+    let on_base = |range: &str| json!({ "dependencies": { "base": range } });
+    let places = json!({
+        "node_modules/apple": registry_entry("1.0.0", on_base("^1.0.0")),
+        "node_modules/apple/node_modules/base": registry_entry("1.0.0", json!({})),
+        "node_modules/base": registry_entry("2.0.0", json!({})),
+        "node_modules/new": registry_entry("1.0.0", json!({})),
+        "node_modules/zebra": registry_entry("1.0.0", on_base("^2.0.0")),
+    });
+    let needs = json!({ "apple": "1.0.0", "new": "1.0.0", "zebra": "1.0.0" });
+    let kept: Vec<_> = places.as_object().unwrap().keys().cloned().collect();
+    let written = places_rewritten(needs, &places, "node_modules/new");
+    assert_eq!(written, [kept.clone(), kept]);
+}
+
+/// Dropping the root's `hopt`, which then only `ho`'s optional peer edge
+/// reaches, prunes it from the tree the file records once the flags are
+/// set: the `hdeep` it depends on stays `optional` and `peer` and is not
+/// `dev`, though with `hopt` gone only `hd`'s dev path reaches it. The graph
+/// still resolves `ho`'s peer to `hopt`, as a resolve from the old file does.
+/// npm 11.21.3 wrote both files from a registry of placeholder packages.
+#[test]
+fn test_rewrite_prunes_what_only_an_optional_peer_reaches_once_flagged() {
+    let after = r#"{"name":"app","version":"1.0.0","dependencies":{"ho":"1.0.0"},"devDependencies":{"hd":"1.0.0"}}"#;
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-rewrite-optional-peer-prune.json",
+        &[(".", after)],
+    );
+    let want = std::fs::read_to_string(&path).unwrap();
+    let before = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/npm-native-rewrite-optional-peer-prune.before.json");
+    std::fs::copy(before, &path).unwrap();
+    let mut graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    graph
+        .importers
+        .get_mut(".")
+        .unwrap()
+        .retain(|dep| dep.name != "hopt");
+    assert_eq!(
+        graph.packages["ho@1.0.0"].dependencies.get("hopt"),
+        Some(&"1.0.0".to_string())
+    );
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    if written != want {
+        panic!(
+            "the rewrite drifted from npm's.\n\n--- expected ---\n{want}\n--- got ---\n{written}"
+        );
+    }
+}
+
+/// A member nested in another, and one named like a registry package, beside
+/// a third: the workspace [`prop_fresh_npm_write_keeps_every_resolution`]
+/// generates dependencies for.
+const GENERATED_MEMBERS: [(&str, &str); 3] = [
+    ("packages/a", "a"),
+    ("packages/t", "t"),
+    ("packages/t/inner", "inner"),
+];
+
+/// An importer's rows for [`prop_fresh_npm_write_keeps_every_resolution`],
+/// with the `dependencies` its manifest declares: `(n, v)` is name `n` of
+/// `p q r s t` at `v.0.0`, and `(5, _)` a link to the member `link`.
+fn generated_rows(
+    graph: &mut LockfileGraph,
+    deps: &[(usize, u8)],
+    link: (&str, &str),
+) -> (Vec<DirectDep>, BTreeMap<String, String>) {
+    const NAMES: [&str; 5] = ["p", "q", "r", "s", "t"];
+    let mut rows: BTreeMap<String, DirectDep> = BTreeMap::new();
+    for &(dep, v) in deps {
+        let (name, dep_path, specifier) = if dep == 5 {
+            let local = LocalSource::Link(PathBuf::from(link.0));
+            let dep_path = local.dep_path(link.1);
+            graph
+                .packages
+                .entry(dep_path.clone())
+                .or_insert_with(|| LockedPackage {
+                    name: link.1.to_string(),
+                    version: "1.0.0".to_string(),
+                    dep_path: dep_path.clone(),
+                    local_source: Some(local),
+                    ..Default::default()
+                });
+            (link.1, dep_path, "1.0.0".to_string())
+        } else {
+            let name = NAMES[dep];
+            (name, format!("{name}@{v}.0.0"), format!("{v}.0.0"))
+        };
+        rows.entry(name.to_string()).or_insert(DirectDep {
+            name: name.to_string(),
+            dep_path,
+            dep_type: DepType::Production,
+            specifier: Some(specifier),
+        });
+    }
+    let declared = rows
+        .values()
+        .map(|dep| (dep.name.clone(), dep.specifier.clone().unwrap_or_default()))
+        .collect();
+    (rows.into_values().collect(), declared)
+}
+
+type Resolutions = BTreeMap<String, BTreeMap<String, String>>;
+
+/// What each importer's declared rows resolve to (a package key, or `link:`
+/// and the directory), and the dependencies of every registry package an
+/// importer reaches, by key.
+fn resolutions(graph: &LockfileGraph) -> (Resolutions, Resolutions) {
+    resolutions_of(graph, true)
+}
+
+/// [`resolutions`], following and recording peer edges only where `peers`
+/// holds.
+fn resolutions_of(graph: &LockfileGraph, peers: bool) -> (Resolutions, Resolutions) {
+    let importers = graph
+        .importers
+        .iter()
+        .map(|(path, deps)| {
+            let rows = deps
+                .iter()
+                .filter(|dep| dep.specifier.is_some())
+                .map(|dep| {
+                    let local = graph
+                        .packages
+                        .get(&dep.dep_path)
+                        .and_then(|pkg| pkg.local_source.as_ref());
+                    let to = match local {
+                        Some(local) => format!("link:{}", local.path_posix()),
+                        None => dep.dep_path.clone(),
+                    };
+                    (dep.name.clone(), to)
+                })
+                .collect();
+            (path.clone(), rows)
+        })
+        .collect();
+    let mut reached = BTreeMap::new();
+    let mut queue: Vec<String> = graph
+        .importers
+        .values()
+        .flatten()
+        .map(|dep| dep.dep_path.clone())
+        .collect();
+    while let Some(key) = queue.pop() {
+        let Some(pkg) = graph.packages.get(&key) else {
+            continue;
+        };
+        let dependencies: BTreeMap<String, String> = pkg
+            .dependencies
+            .iter()
+            .filter(|(name, _)| {
+                peers
+                    || !pkg.peer_dependencies.contains_key(*name)
+                    || pkg.declared_dependencies.contains_key(*name)
+            })
+            .map(|(name, version)| (name.clone(), version.clone()))
+            .collect();
+        if pkg.local_source.is_none() && reached.insert(key, dependencies.clone()).is_none() {
+            queue.extend(
+                dependencies
+                    .iter()
+                    .map(|(name, version)| format!("{name}@{version}")),
+            );
+        }
+    }
+    (importers, reached)
+}
+
+/// Every edge of the lockfile `written` that resolves, by Node's upward walk
+/// from where it is written, to something other than what `graph` says: of
+/// each copy of a package nothing leaves extraneous, and of each importer.
+fn misresolved(graph: &LockfileGraph, written: &str) -> Vec<String> {
+    misresolved_edges(graph, written, true).0
+}
+
+/// [`misresolved`], of the peer edges too where `peers` holds. npm places
+/// one set after the other and never moves one for the next, so a peer stays
+/// unmet, with a warning or under `--force`, where a copy that something
+/// else takes is in its way. Which of the two came first is history the tree
+/// does not record, so a peer edge is wrong only where it finds nothing or a
+/// copy no other edge takes. The count is of the other unmet ones.
+fn misresolved_edges(graph: &LockfileGraph, written: &str, peers: bool) -> (Vec<String>, usize) {
+    let doc: serde_json::Value = serde_json::from_str(written).unwrap();
+    let packages: BTreeMap<String, serde_json::Value> = doc["packages"]
+        .as_object()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .collect();
+    // A link into `node_modules` points at a package placed above it, and
+    // resolves to that package; any other link, to its directory.
+    let resolve = |from: &str, name: &str| {
+        let Some(mut slot) = super::layout::resolve_nested(from, name, &packages) else {
+            return "nothing".to_string();
+        };
+        if packages[&slot]["link"] == true {
+            let target = packages[&slot]["resolved"].as_str().unwrap().to_string();
+            if !target.contains("node_modules/") {
+                return format!("link:{target}");
+            }
+            slot = target;
+        }
+        format!("{name}@{}", packages[&slot]["version"].as_str().unwrap())
+    };
+    let (importers, _) = resolutions(graph);
+    // What each entry's edges take, and which of them are peer edges: of
+    // every copy, an extraneous one too, whose edges npm counts while it
+    // places the rest though nothing it takes is checked.
+    let edges: Vec<(&String, BTreeMap<String, String>, BTreeSet<String>)> = packages
+        .iter()
+        .filter(|(_, entry)| entry["link"] != true)
+        .map(|(path, entry)| {
+            if !path.contains("node_modules/") {
+                let wants = importers[if path.is_empty() { "." } else { path }].clone();
+                return (path, wants, BTreeSet::new());
+            }
+            let name = package_name_from_install_path(path).unwrap();
+            let pkg = &graph.packages[&format!("{name}@{}", entry["version"].as_str().unwrap())];
+            let peers = pkg
+                .peer_dependencies
+                .keys()
+                .filter(|peer| !pkg.declared_dependencies.contains_key(*peer))
+                .cloned()
+                .collect();
+            let wants = pkg
+                .dependencies
+                .iter()
+                .map(|(dep, version)| (dep.clone(), format!("{dep}@{version}")))
+                .collect();
+            (path, wants, peers)
+        })
+        .collect();
+    let takers = |name: &str, slot: &str, want: &str| -> Vec<&String> {
+        edges
+            .iter()
+            .filter(|(from, wants, _)| {
+                wants.get(name).map(String::as_str) == Some(want)
+                    && super::layout::resolve_nested(from, name, &packages).as_deref() == Some(slot)
+            })
+            .map(|(from, _, _)| *from)
+            .collect()
+    };
+    let displaced = |path: &str, dep: &str, got: &str| {
+        super::layout::resolve_nested(path, dep, &packages)
+            .is_some_and(|slot| takers(dep, &slot, got).iter().any(|from| *from != path))
+    };
+    let mut wrong = Vec::new();
+    let mut conflicts = 0;
+    for (path, wants, peer_edges) in &edges {
+        let extraneous = packages[path.as_str()]["extraneous"] == true;
+        for (dep, want) in wants {
+            let peer = peer_edges.contains(dep);
+            if !peers && peer {
+                continue;
+            }
+            // A peer in its dependent's own `node_modules` serves it
+            // nothing, as npm counts it.
+            let local = format!("{path}/node_modules/{dep}");
+            let got = if peer && packages.contains_key(&local) {
+                format!("{local} below its dependent")
+            } else {
+                resolve(path, dep)
+            };
+            if got == *want {
+                continue;
+            }
+            if peer && (extraneous || displaced(path, dep, &got)) {
+                conflicts += 1;
+            } else if !extraneous {
+                wrong.push(format!("{path:?} -> {dep}: wants {want}, resolves {got}"));
+            }
+        }
+    }
+    (wrong, conflicts)
+}
+
+/// Dependencies for [`generated_workspace`]: each of the fifteen packages',
+/// as `(name, version, peer)`, and the root's and each member's, as
+/// `(name, version)` indices.
+type Generated = (
+    Vec<Vec<(usize, u8, bool)>>,
+    Vec<(usize, u8)>,
+    Vec<Vec<(usize, u8)>>,
+);
+
+/// A workspace whose root, members and packages want versions of the same
+/// few names, and of each other, with the members' manifests in `dir`.
+/// Packages also take some as peers, where a tree can hold every peer
+/// beside its dependent ([`drop_unplaceable_peers`]).
+fn generated_workspace(
+    dir: &Path,
+    (package_deps, root_deps, member_deps): &Generated,
+) -> (LockfileGraph, aube_manifest::PackageJson) {
+    const NAMES: [&str; 5] = ["p", "q", "r", "s", "t"];
+    let mut graph = LockfileGraph::default();
+    for (i, deps) in package_deps.iter().enumerate() {
+        let (name, version) = (NAMES[i / 3], format!("{}.0.0", i % 3 + 1));
+        let deps: BTreeMap<&str, (u8, bool)> = deps
+            .iter()
+            .filter(|(dep, _, _)| NAMES[*dep] != name)
+            .map(|&(dep, v, peer)| (NAMES[dep], (v, peer)))
+            .collect();
+        let dep_path = format!("{name}@{version}");
+        graph.packages.insert(
+            dep_path.clone(),
+            LockedPackage {
+                name: name.to_string(),
+                version,
+                dep_path,
+                integrity: Some("sha512-generated".to_string()),
+                dependencies: deps
+                    .iter()
+                    .map(|(dep, (v, _))| (dep.to_string(), format!("{v}.0.0")))
+                    .collect(),
+                declared_dependencies: deps
+                    .iter()
+                    .filter(|(_, (_, peer))| !peer)
+                    .map(|(dep, (v, _))| (dep.to_string(), format!("{v}.0.0")))
+                    .collect(),
+                declared_dependencies_known: true,
+                peer_dependencies: deps
+                    .iter()
+                    .filter(|(_, (_, peer))| *peer)
+                    .map(|(dep, (v, _))| (dep.to_string(), format!("^{v}.0.0")))
+                    .collect(),
+                ..Default::default()
+            },
+        );
+    }
+    // The root depends on no registry `t`: a member is named so.
+    let root_deps: Vec<(usize, u8)> = root_deps
+        .iter()
+        .map(|&(dep, v)| (if dep == 4 { 5 } else { dep }, v))
+        .collect();
+    let (rows, declared) = generated_rows(&mut graph, &root_deps, GENERATED_MEMBERS[0]);
+    graph.importers.insert(".".to_string(), rows);
+    let manifest: aube_manifest::PackageJson = serde_json::from_value(serde_json::json!({
+        "name": "root",
+        "version": "1.0.0",
+        "workspaces": GENERATED_MEMBERS.map(|(path, _)| path),
+        "dependencies": declared,
+    }))
+    .unwrap();
+    for (i, (path, name)) in GENERATED_MEMBERS.iter().enumerate() {
+        let (rows, declared) =
+            generated_rows(&mut graph, &member_deps[i], GENERATED_MEMBERS[(i + 1) % 3]);
+        graph.importers.insert(path.to_string(), rows);
+        std::fs::create_dir_all(dir.join(path)).unwrap();
+        std::fs::write(
+            dir.join(path).join("package.json"),
+            serde_json::json!({ "name": name, "version": "1.0.0", "dependencies": declared })
+                .to_string(),
+        )
+        .unwrap();
+    }
+    drop_unplaceable_peers(&mut graph);
+    (graph, manifest)
+}
+
+/// Drop each peer edge no tree may be able to hold, until every one left can
+/// sit beside its dependent wherever that goes: a peer that has peers of its
+/// own, or one where a project that depends on its dependent needs another version of
+/// its name, or holds a link of that name, as the root does for each member. A package that
+/// depends on both has its own version below it, and the dependent goes above, but not where
+/// that version is a peer of the package too.
+fn drop_unplaceable_peers(graph: &mut LockfileGraph) {
+    let members: Vec<&str> = GENERATED_MEMBERS.iter().map(|(_, name)| *name).collect();
+    loop {
+        let peers_of = |key: &str| -> BTreeMap<String, String> {
+            graph.packages.get(key).map_or_else(BTreeMap::new, |pkg| {
+                pkg.peer_dependencies
+                    .keys()
+                    .map(|peer| (peer.clone(), format!("{peer}@{}", pkg.dependencies[peer])))
+                    .collect()
+            })
+        };
+        // What each importer and package needs of each name: what its own
+        // `node_modules` holds in a tree that nests everything, or for a
+        // peer, what sits beside it.
+        let mut nodes: Vec<BTreeMap<String, String>> = graph
+            .importers
+            .iter()
+            .map(|(path, rows)| {
+                let mut deps: BTreeMap<String, String> = rows
+                    .iter()
+                    .map(|row| (row.name.clone(), row.dep_path.clone()))
+                    .collect();
+                if path == "." {
+                    for member in &members {
+                        deps.entry(member.to_string())
+                            .or_insert_with(|| format!("link:{member}"));
+                    }
+                }
+                deps
+            })
+            .collect();
+        nodes.extend(graph.packages.values().map(|pkg| {
+            pkg.dependencies
+                .iter()
+                .map(|(name, version)| (name.clone(), format!("{name}@{version}")))
+                .collect()
+        }));
+        // A dependency's peers sit beside it.
+        let mut unplaceable: Option<(String, String)> = None;
+        let packages = graph.packages.values().map(Some);
+        let holders = graph.importers.iter().map(|_| None).chain(packages);
+        'find: for (holder, deps) in holders.zip(&nodes) {
+            let mut beside: BTreeMap<String, String> = deps.clone();
+            for key in deps.values() {
+                for (peer, want) in peers_of(key.as_str()) {
+                    let own = deps.get(&peer).filter(|own| **own != want);
+                    let goes_above = own.is_some()
+                        && holder.is_some_and(|pkg| !pkg.peer_dependencies.contains_key(&peer));
+                    if goes_above && peers_of(want.as_str()).is_empty() {
+                        continue;
+                    }
+                    let clash = beside.get(&peer).is_some_and(|there| *there != want)
+                        || !peers_of(want.as_str()).is_empty();
+                    if clash {
+                        unplaceable = Some((key.clone(), peer));
+                        break 'find;
+                    }
+                    beside.insert(peer, want);
+                }
+            }
+        }
+        let Some((key, peer)) = unplaceable else {
+            return;
+        };
+        let pkg = graph.packages.get_mut(&key).unwrap();
+        pkg.peer_dependencies.remove(&peer);
+        pkg.dependencies.remove(&peer);
+    }
+}
+
+/// The `packages` of the lockfile `written`, by install path.
+fn lock_packages(written: &str) -> BTreeMap<String, serde_json::Value> {
+    let doc: serde_json::Value = serde_json::from_str(written).unwrap();
+    doc["packages"]
+        .as_object()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .collect()
+}
+
+/// The entries of `packages`, links included, that some path from the root
+/// or a member reaches, by Node's upward walk, crossing no edge whose (dev,
+/// optional, peer) `blocked` holds for. A link leads on to what it points
+/// at. Of a name in several sections of an entry the last Arborist loads
+/// wins. The members are the root's `workspaces`, which name each one in
+/// the lockfiles these tests write.
+fn reached_avoiding(
+    packages: &BTreeMap<String, serde_json::Value>,
+    blocked: &dyn Fn((bool, bool, bool)) -> bool,
+) -> BTreeSet<String> {
+    let edges = |entry: &serde_json::Value| -> BTreeMap<String, (bool, bool, bool)> {
+        let mut edges = BTreeMap::new();
+        for (section, dev, optional, peer) in [
+            ("peerDependencies", false, false, true),
+            ("dependencies", false, false, false),
+            ("optionalDependencies", false, true, false),
+            ("devDependencies", true, false, false),
+        ] {
+            for name in entry[section]
+                .as_object()
+                .into_iter()
+                .flat_map(|deps| deps.keys())
+            {
+                let optional =
+                    optional || peer && entry["peerDependenciesMeta"][name]["optional"] == true;
+                edges.insert(name.clone(), (dev, optional, peer));
+            }
+        }
+        edges
+    };
+    let tops: Vec<String> = std::iter::once(String::new())
+        .chain(
+            packages[""]["workspaces"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|member| member.as_str().unwrap().to_string()),
+        )
+        .collect();
+    let mut reached: BTreeSet<String> = tops.iter().cloned().collect();
+    let mut stack = tops;
+    while let Some(from) = stack.pop() {
+        let entry = &packages[&from];
+        let next: Vec<String> = if entry["link"] == true {
+            vec![entry["resolved"].as_str().unwrap().to_string()]
+        } else {
+            edges(entry)
+                .into_iter()
+                .filter(|(_, kind)| !blocked(*kind))
+                .filter_map(|(name, _)| super::layout::resolve_nested(&from, &name, packages))
+                .collect()
+        };
+        for to in next {
+            if packages.contains_key(&to) && reached.insert(to.clone()) {
+                stack.push(to);
+            }
+        }
+    }
+    reached
+}
+
+/// Each package entry of the lockfile `written` with the flags the paths to
+/// it give it ([`reached_avoiding`]), as `calc-dep-flags.js` sets them:
+/// `dev`, `optional` or `peer` where no path avoids an edge of that kind,
+/// `devOptional` where none avoids both a dev and an optional edge and
+/// neither of those holds, and `extraneous` alone where none avoids an
+/// optional peer edge.
+fn flags_by_paths(written: &str) -> BTreeMap<String, Vec<&'static str>> {
+    let packages = lock_packages(written);
+    let avoiding =
+        |blocked: &dyn Fn((bool, bool, bool)) -> bool| reached_avoiding(&packages, blocked);
+    let kept = avoiding(&|(_, optional, peer)| optional && peer);
+    let not_dev = avoiding(&|(dev, _, _)| dev);
+    let not_optional = avoiding(&|(_, optional, _)| optional);
+    let not_dev_optional = avoiding(&|(dev, optional, _)| dev || optional);
+    let not_peer = avoiding(&|(_, _, peer)| peer);
+    packages
+        .iter()
+        .filter(|(path, entry)| path.contains("node_modules/") && entry["link"] != true)
+        .map(|(path, _)| {
+            if !kept.contains(path) {
+                return (path.clone(), vec!["extraneous"]);
+            }
+            let (dev, optional) = (!not_dev.contains(path), !not_optional.contains(path));
+            let flags = [
+                ("dev", dev),
+                (
+                    "devOptional",
+                    !not_dev_optional.contains(path) && !dev && !optional,
+                ),
+                ("optional", optional),
+                ("peer", !not_peer.contains(path)),
+            ];
+            let set = flags
+                .into_iter()
+                .filter(|(_, set)| *set)
+                .map(|(flag, _)| flag);
+            (path.clone(), set.collect())
+        })
+        .collect()
+}
+
+/// The lockfile `written` as Arborist prunes the tree it loads from it
+/// (`#idealTreePrune`): without each package or link that no path reaches
+/// but through an optional peer edge ([`reached_avoiding`]). The root's
+/// links to directories keep their slots.
+fn npm_pruned(written: &str) -> serde_json::Value {
+    let kept = reached_avoiding(&lock_packages(written), &|(_, optional, peer)| {
+        optional && peer
+    });
+    let held = |path: &str, entry: &serde_json::Value| {
+        entry["link"] == true
+            && path.matches("node_modules/").count() == 1
+            && !entry["resolved"]
+                .as_str()
+                .unwrap()
+                .contains("node_modules/")
+    };
+    let mut doc: serde_json::Value = serde_json::from_str(written).unwrap();
+    doc["packages"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|path, entry| {
+            !path.contains("node_modules/") || kept.contains(path) || held(path, entry)
+        });
+    doc
+}
+
+/// Each package entry of the lockfile `written` with the flags it carries,
+/// in the order [`flags_by_paths`] lists them.
+fn written_flags(written: &str) -> BTreeMap<String, Vec<&'static str>> {
+    let doc: serde_json::Value = serde_json::from_str(written).unwrap();
+    doc["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(path, entry)| path.contains("node_modules/") && entry["link"] != true)
+        .map(|(path, entry)| {
+            let flags = ["dev", "devOptional", "extraneous", "optional", "peer"]
+                .into_iter()
+                .filter(|flag| entry[*flag] == true);
+            (path.clone(), flags.collect())
+        })
+        .collect()
+}
+
+/// The entries of the lockfile `written` flagged `extraneous`.
+fn flagged_extraneous(written: &str) -> Vec<String> {
+    let doc: serde_json::Value = serde_json::from_str(written).unwrap();
+    let mut flagged: Vec<String> = doc["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, entry)| entry["extraneous"] == true)
+        .map(|(path, _)| path.clone())
+        .collect();
+    flagged.sort();
+    flagged
+}
+
+/// Every check a written lockfile passes: each edge resolves, by Node's
+/// walk, to what `graph` says (a peer edge only where `peers` holds, and
+/// not where another copy is in its way), the file reads back to the same
+/// resolutions (a peer's only where every peer edge resolves), and what it
+/// flags `extraneous` is what no path reaches but through an optional peer
+/// edge ([`flags_by_paths`]).
+fn assert_holds(
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    path: &Path,
+    peers: bool,
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let written = std::fs::read_to_string(path).unwrap();
+    let (wrong, conflicts) = misresolved_edges(graph, &written, peers);
+    proptest::prop_assert!(wrong.is_empty(), "{:#?}\nin\n{}", wrong, written);
+    let peers = peers && conflicts == 0;
+    let extraneous: Vec<String> = flags_by_paths(&written)
+        .into_iter()
+        .filter(|(_, flags)| flags.contains(&"extraneous"))
+        .map(|(path, _)| path)
+        .collect();
+    proptest::prop_assert_eq!(
+        flagged_extraneous(&written),
+        extraneous,
+        "flagged extraneous vs reached in\n{}",
+        written
+    );
+    let read = super::read::parse(path, manifest).unwrap();
+    let (want_importers, want_packages) = resolutions_of(graph, peers);
+    let (got_importers, got_packages) = resolutions_of(&read, peers);
+    proptest::prop_assert_eq!(
+        &got_importers,
+        &want_importers,
+        "importers resolve elsewhere in\n{}",
+        written
+    );
+    proptest::prop_assert_eq!(
+        &got_packages,
+        &want_packages,
+        "packages resolve elsewhere in\n{}",
+        written
+    );
+    Ok(())
+}
+
+/// Which edges of a generated workspace are optional or dev
+/// ([`with_kinds`]): a kind per name, of each package, then of each importer.
+type Kinds = (Vec<u8>, Vec<u8>);
+
+fn kinds() -> impl proptest::strategy::Strategy<Value = Kinds> {
+    (
+        proptest::collection::vec(0..4u8, 15 * 5),
+        proptest::collection::vec(0..4u8, 4 * 6),
+    )
+}
+
+/// Makes some edges of a workspace [`generated_workspace`] built optional or
+/// dev: of the package with index `i`, the edge to name `n` of `p q r s t`
+/// an optional dependency, or where `optional_peers` holds an optional peer,
+/// where `kinds.0[i * 5 + n]` is 3; of the root and then each member, its
+/// row of name `n` (5 for a link) a devDependency where `kinds.1[k * 6 + n]`
+/// is 1 and an optional one where it is 2. The manifests follow the rows.
+fn with_kinds(
+    dir: &Path,
+    graph: &mut LockfileGraph,
+    manifest: &mut aube_manifest::PackageJson,
+    (packages, importers): &Kinds,
+    optional_peers: bool,
+) {
+    const NAMES: [&str; 5] = ["p", "q", "r", "s", "t"];
+    let index = |name: &str| NAMES.iter().position(|n| *n == name).unwrap();
+    for pkg in graph
+        .packages
+        .values_mut()
+        .filter(|pkg| pkg.local_source.is_none())
+    {
+        let i = index(&pkg.name) * 3 + pkg.version[..1].parse::<usize>().unwrap() - 1;
+        for (dep, value) in pkg.dependencies.clone() {
+            if packages[i * 5 + index(&dep)] != 3 {
+                continue;
+            }
+            if pkg.peer_dependencies.contains_key(&dep) {
+                if optional_peers {
+                    pkg.peer_dependencies_meta
+                        .insert(dep, crate::PeerDepMeta { optional: true });
+                }
+            } else {
+                pkg.optional_dependencies.insert(dep.clone(), value);
+                pkg.declared_optional.insert(dep);
+            }
+        }
+    }
+    let links: BTreeSet<String> = graph
+        .packages
+        .values()
+        .filter(|pkg| pkg.local_source.is_some())
+        .map(|pkg| pkg.dep_path.clone())
+        .collect();
+    let importer_paths = std::iter::once((".", "root")).chain(GENERATED_MEMBERS);
+    for (k, (path, name)) in importer_paths.enumerate() {
+        let mut json = serde_json::json!({ "name": name, "version": "1.0.0" });
+        for row in graph.importers.get_mut(path).unwrap() {
+            let n = if links.contains(&row.dep_path) {
+                5
+            } else {
+                index(&row.name)
+            };
+            let section = match importers[k * 6 + n] {
+                1 => "devDependencies",
+                2 => "optionalDependencies",
+                _ => "dependencies",
+            };
+            row.dep_type = match section {
+                "devDependencies" => DepType::Dev,
+                "optionalDependencies" => DepType::Optional,
+                _ => DepType::Production,
+            };
+            json[section][&row.name] = row.specifier.clone().unwrap().into();
+        }
+        if path == "." {
+            json["workspaces"] = GENERATED_MEMBERS.map(|(path, _)| path).to_vec().into();
+            *manifest = serde_json::from_value(json).unwrap();
+        } else {
+            std::fs::write(dir.join(path).join("package.json"), json.to_string()).unwrap();
+        }
+    }
+}
+
+/// That every copy in the lockfile at `path` carries the flags the paths to
+/// it give it ([`flags_by_paths`]), which holds of a write from nothing: what
+/// a rewrite prunes still counts toward the flags it writes.
+fn assert_flags_follow_paths(path: &Path) -> Result<(), proptest::test_runner::TestCaseError> {
+    let written = std::fs::read_to_string(path).unwrap();
+    proptest::prop_assert_eq!(
+        written_flags(&written),
+        flags_by_paths(&written),
+        "flags written vs the paths to each copy in\n{}",
+        written
+    );
+    Ok(())
+}
+
+fn generated() -> impl proptest::strategy::Strategy<Value = Generated> {
+    (
+        proptest::collection::vec(
+            proptest::collection::vec((0..5usize, 1..4u8, proptest::bool::weighted(0.3)), 0..3),
+            15,
+        ),
+        proptest::collection::vec((0..6usize, 1..4u8), 0..3),
+        proptest::collection::vec(proptest::collection::vec((0..6usize, 1..4u8), 0..4), 3),
+    )
+}
+
+/// Deduping a copy keeps the copy its dependents fall back to, though a
+/// dependency cycle (`p` 1, `s` 2, `q` 1, `r` 3) leads there from the one
+/// dropped. The `s` 2 placed under `t` for `p` 1 makes `inner`'s own copy
+/// redundant; Arborist's `gatherDepSet` drops the cycle with it, the new
+/// copy included, and leaves `inner` resolving `s` to the root's `s` 1 (npm
+/// 11.19.0 writes that, which `npm ls` reports invalid).
+#[test]
+fn test_write_keeps_the_copy_a_dedupe_falls_back_to() {
+    let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+    for (i, dep, v) in [
+        (0, 3, 2),
+        (1, 2, 1),
+        (2, 3, 1),
+        (3, 2, 3),
+        (8, 0, 1),
+        (10, 1, 1),
+    ] {
+        packages[i] = vec![(dep, v, false)];
+    }
+    let members = vec![vec![(3, 1)], vec![(0, 2)], vec![(3, 2), (0, 3)]];
+    let tmp = tempfile::tempdir().unwrap();
+    let (graph, manifest) = generated_workspace(tmp.path(), &(packages, vec![(1, 2)], members));
+    let path = tmp.path().join("package-lock.json");
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        misresolved(&graph, &written),
+        Vec::<String>::new(),
+        "{written}"
+    );
+    assert_eq!(
+        flagged_extraneous(&written),
+        Vec::<String>::new(),
+        "{written}"
+    );
+}
+
+/// A range dependency on a member is the member's link, though the resolver
+/// leaves it a bare `name@version` with no package behind it once it unlinks
+/// members after peer contexts: `a`'s `vn` 99 is `packages/vn`, so the `vn`
+/// 4 that `a`'s `vo` 2 takes nests below `vo` rather than in `a`'s own
+/// `node_modules`, where it would shadow that link. Written by npm 11 from a
+/// registry of placeholder packages.
+#[test]
+fn test_write_links_a_range_dependency_on_a_member() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"vo":"3.0.0"}}"#,
+        ),
+        ("packages/vn", r#"{"name":"vn","version":"99.0.0"}"#),
+        (
+            "packages/a",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"vn":"99.0.0","vo":"2.0.0"}}"#,
+        ),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-member-range-dep.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let mut graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    let dep = graph
+        .importers
+        .get_mut("packages/a")
+        .unwrap()
+        .iter_mut()
+        .find(|dep| dep.name == "vn")
+        .unwrap();
+    dep.dep_path = "vn@99.0.0".to_string();
+    assert!(!graph.packages.contains_key("vn@99.0.0"));
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), npm);
+}
+
+/// A copy a dedupe drops takes with it the link back to the copy above it
+/// that its peer became (`kq` 3's `ks` 1 under the nested `kp` 3, which
+/// goes once `a`'s `kp` 3 puts a `kq` 3 at the root), as Arborist's
+/// `gatherDepSet` reaches the link. Written by npm 11 from a registry of
+/// placeholder packages; the member named `kt` is not the registry's `kt`.
+#[test]
+fn test_write_drops_a_cycle_link_with_the_copy_a_dedupe_drops() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/a","packages/t","packages/t/inner"],"dependencies":{"ks":"1.0.0"}}"#,
+        ),
+        (
+            "packages/a",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"kp":"3.0.0"}}"#,
+        ),
+        ("packages/t", r#"{"name":"kt","version":"9.0.0"}"#),
+        ("packages/t/inner", r#"{"name":"inner","version":"1.0.0"}"#),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-cycle-link-dedupe.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &as_resolved(&graph), &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), npm);
+}
+
+/// A rewrite that replaces the copy a cycle link points at places again
+/// what took the link: under `a`'s `t` 2, `p` 3 leads round through `r` 1
+/// and `p` 1 to a `q` 2 whose `t` 2 is a link back to it, and `t` 3 takes
+/// its slot. npm 11.19.0 keeps the link, which then finds `t` 3, and `npm
+/// ls` reports `q`'s edge invalid.
+#[test]
+fn test_rewrite_places_again_what_took_a_link_to_a_replaced_copy() {
+    let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+    packages[0] = vec![(1, 2, false)];
+    packages[2] = vec![(1, 1, true), (2, 1, false)];
+    packages[4] = vec![(4, 2, false)];
+    packages[6] = vec![(4, 1, true), (0, 1, false)];
+    packages[13] = vec![(0, 3, false)];
+    packages[14] = vec![(0, 3, false)];
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let before = (
+        packages.clone(),
+        vec![],
+        vec![vec![(1, 2), (4, 2)], vec![], vec![]],
+    );
+    let (graph, manifest) = generated_workspace(tmp.path(), &before);
+    write(&path, &graph, &manifest).unwrap();
+    let first = std::fs::read_to_string(&path).unwrap();
+    let link = "packages/a/node_modules/t/node_modules/r/node_modules/q/node_modules/t";
+    assert!(
+        first.contains(&format!("\"{link}\": {{\n      \"resolved\"")),
+        "{first}"
+    );
+    let after = (packages, vec![], vec![vec![(4, 3)], vec![], vec![]]);
+    let (graph, manifest) = generated_workspace(tmp.path(), &after);
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        misresolved(&graph, &written),
+        Vec::<String>::new(),
+        "{written}"
+    );
+    assert_eq!(
+        flagged_extraneous(&written),
+        Vec::<String>::new(),
+        "{written}"
+    );
+}
+
+/// npm 11.21.3 wrote `npm-native-member-copies.json`: `a` and `b` each hold a
+/// `mkdirp` 0.5.5 that finds the `minimist` of its own member. The graph has
+/// one `mkdirp` 0.5.5 and binds it to one of the two, and a rewrite leaves the
+/// other copy as it is, as npm does, as long as what it finds is there.
+#[test]
+fn test_rewrite_leaves_copies_in_members_what_each_finds() {
+    let member = |name: &str, minimist: &str| {
+        format!(
+            r#"{{"name":"{name}","version":"1.0.0","dependencies":{{"minimist":"{minimist}","mkdirp":"0.5.5"}}}}"#
+        )
+    };
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-member-copies.json",
+        &[
+            (
+                ".",
+                r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"mkdirp":"1.0.4"}}"#,
+            ),
+            ("packages/a", &member("a", "1.2.6")),
+            ("packages/b", &member("b", "1.2.7")),
+        ],
+    );
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), npm);
+
+    // With the `minimist` that `a`'s copy found gone, that one is placed again.
+    let mut graph = graph;
+    graph.packages.remove("minimist@1.2.6").unwrap();
+    let mkdirp = graph.packages.get_mut("mkdirp@0.5.5").unwrap();
+    mkdirp
+        .dependencies
+        .insert("minimist".into(), "1.2.7".into());
+    let row = graph.importers.get_mut("packages/a").unwrap();
+    row.retain(|dep| dep.name != "minimist");
+    let a = path.with_file_name("packages/a/package.json");
+    std::fs::write(
+        a,
+        r#"{"name":"a","version":"1.0.0","dependencies":{"mkdirp":"0.5.5"}}"#,
+    )
+    .unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        misresolved(&graph, &written),
+        Vec::<String>::new(),
+        "{written}"
+    );
+}
+
+/// What the file leaves unmet below a member a rewrite leaves so, as npm
+/// does. `inner`'s `t` 2 has the peer `r` 2 and finds the `r` 1 of the `s` 2
+/// beside it; the `r` 2 at the root reaches nothing and goes. npm 11.21.3
+/// writes both files, from a registry of placeholder packages.
+#[test]
+fn test_rewrite_leaves_a_peer_unmet_that_the_file_leaves_so() {
+    let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+    packages[2] = vec![(4, 1, true)];
+    packages[10] = vec![(2, 1, false)];
+    packages[13] = vec![(2, 2, true)];
+    let members = vec![vec![], vec![(0, 3), (3, 1)], vec![(4, 2), (3, 2)]];
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let (graph, manifest) = generated_workspace(tmp.path(), &(packages, vec![], members));
+    write(&path, &graph, &manifest).unwrap();
+    let first = std::fs::read_to_string(&path).unwrap();
+    let copies = [
+        "node_modules/r 2.0.0",
+        "packages/t/inner/node_modules/r 1.0.0",
+    ];
+    assert_eq!(copies_of("r", &first), copies);
+    write(&path, &graph, &manifest).unwrap();
+    let second = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&second).unwrap(),
+        npm_pruned(&first),
+        "{first}"
+    );
+
+    // `t`'s `q` 2 has the peer `s` 1, which a file npm wrote with
+    // `--legacy-peer-deps` leaves out.
+    let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+    packages[4] = vec![(3, 1, true)];
+    let members = vec![vec![], vec![(1, 2)], vec![]];
+    let (graph, manifest) = generated_workspace(tmp.path(), &(packages, vec![], members));
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let mut npm: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = npm["packages"].as_object_mut().unwrap();
+    entries.remove("node_modules/s").unwrap();
+    std::fs::write(&path, npm.to_string()).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(copies_of("s", &written), Vec::<String>::new());
+}
+
+/// Where a lockfile has copies of `name`, each with its version, and links.
+fn copies_of(name: &str, written: &str) -> Vec<String> {
+    lock_packages(written)
+        .iter()
+        .filter(|(path, _)| path.ends_with(&format!("node_modules/{name}")))
+        .map(|(path, entry)| format!("{path} {}", entry["version"].as_str().unwrap_or("link")))
+        .collect()
+}
+
+/// Where the copies of a name end up when a workspace's dependencies change:
+/// what some packages take, what the root, `a`, `t` and `inner` take before
+/// and after, the name, and its copies. npm 11.21.3 ends at the same ones,
+/// from a registry of placeholder packages; where a case says so, its first
+/// install leaves a member the old version and the second corrects it.
+#[test]
+fn test_rewrite_moves_copies_as_npm_does() {
+    type Takes = &'static [(usize, &'static [(usize, u8, bool)])];
+    type Rows = [&'static [(usize, u8)]; 4];
+    type Copies = &'static [&'static str];
+    let cases: [(Takes, Rows, Rows, &str, Copies); 12] = [
+        // `inner` takes the `p` 3 that `t` no longer does, and that moves up
+        // to the root.
+        (
+            &[],
+            [&[], &[(0, 2)], &[(0, 3)], &[(0, 1)]],
+            [&[], &[], &[], &[(0, 3)]],
+            "p",
+            &["node_modules/p 3.0.0"],
+        ),
+        // Second install: `inner` takes the root's `p` 2, which nothing else
+        // takes any more.
+        (
+            &[],
+            [&[], &[], &[(0, 2)], &[(0, 1)]],
+            [&[], &[], &[], &[(0, 2)]],
+            "p",
+            &["node_modules/p 2.0.0"],
+        ),
+        // Second install: `t` takes the root's `r` 2, while `inner` still
+        // finds the `r` 1 in between until its `r` 3 is placed.
+        (
+            &[],
+            [&[(2, 2)], &[], &[(2, 1)], &[]],
+            [&[(2, 2)], &[], &[(2, 2)], &[(2, 3)]],
+            "r",
+            &[
+                "node_modules/r 2.0.0",
+                "packages/t/inner/node_modules/r 3.0.0",
+            ],
+        ),
+        // `a` takes the workspace's `t`, while its new `r` 3 still finds the
+        // `t` 1 in between until its `t` 2 is placed.
+        (
+            &[(8, &[(4, 2, false)])],
+            [&[(2, 2)], &[(4, 1)], &[], &[]],
+            [&[(2, 2)], &[(2, 3), (5, 1)], &[], &[]],
+            "t",
+            &[
+                "node_modules/t link",
+                "packages/a/node_modules/r/node_modules/t 2.0.0",
+            ],
+        ),
+        // Second install: `inner` takes the root's `r` 1, which `t`'s `r` 3
+        // then replaces.
+        (
+            &[],
+            [&[], &[(2, 1)], &[], &[(2, 2)]],
+            [&[], &[], &[(2, 3)], &[(2, 1)]],
+            "r",
+            &[
+                "node_modules/r 3.0.0",
+                "packages/t/inner/node_modules/r 1.0.0",
+            ],
+        ),
+        // `t` no longer needs its `r` 2, which `inner` takes now in place of
+        // its own 3.
+        (
+            &[(4, &[(2, 3, false)])],
+            [&[], &[], &[(2, 2)], &[(2, 3)]],
+            [&[], &[(1, 2)], &[], &[(2, 2)]],
+            "r",
+            &["node_modules/r 3.0.0", "packages/t/node_modules/r 2.0.0"],
+        ),
+        // The `s` 3 stays that hides an older one from `inner`'s `q` 1,
+        // whose peer that is.
+        (
+            &[(3, &[(3, 2, true)])],
+            [&[], &[(3, 2)], &[], &[(3, 3)]],
+            [&[(1, 2)], &[], &[], &[(1, 1)]],
+            "s",
+            &["packages/t/node_modules/s 3.0.0"],
+        ),
+        // The `q` 3 that `t` 2 has as a peer is not placed where the `q` 2
+        // beside it hides it.
+        (
+            &[(7, &[(1, 2, false)]), (13, &[(1, 3, true)])],
+            [&[], &[(1, 1)], &[(2, 3)], &[(2, 2)]],
+            [&[], &[], &[(4, 2)], &[]],
+            "q",
+            &["packages/t/node_modules/q 2.0.0"],
+        ),
+        // `a`'s `t` 1 and `inner` share the root's `p` 1. Pruned by path, the
+        // copies would leave one below `inner`.
+        (
+            &[(2, &[(4, 3, true)]), (12, &[(0, 1, false)])],
+            [&[], &[], &[(0, 3)], &[]],
+            [&[], &[(4, 1)], &[], &[(0, 1)]],
+            "p",
+            &["node_modules/p 1.0.0"],
+        ),
+        // `a` takes the root's `t`, which prunes all that is redundant below
+        // the root. The `r` 3 in `t` goes with that, and `inner`'s `r` 2
+        // moves up.
+        (
+            &[(14, &[(2, 3, true)])],
+            [&[], &[(4, 1)], &[(4, 3)], &[]],
+            [&[], &[(5, 1)], &[], &[(2, 2)]],
+            "r",
+            &["node_modules/r 2.0.0"],
+        ),
+        // Second install: the `p` 3 that `inner` takes goes past the one kept
+        // in `t`, up to the root.
+        (
+            &[(5, &[(0, 3, true)]), (10, &[(0, 2, true)])],
+            [&[], &[(0, 1)], &[(1, 3)], &[(3, 2)]],
+            [&[], &[], &[], &[(0, 3), (1, 1)]],
+            "p",
+            &["node_modules/p 3.0.0"],
+        ),
+        // Second install: `inner`'s `t` 3 goes to `t`, since what it first
+        // finds there is pruned.
+        (
+            &[(0, &[(4, 2, false)])],
+            [&[], &[], &[(0, 3), (4, 1)], &[(0, 1)]],
+            [&[], &[], &[], &[(4, 3)]],
+            "t",
+            &["node_modules/t link", "packages/t/node_modules/t 3.0.0"],
+        ),
+    ];
+    for (takes, before, after, name, copies) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package-lock.json");
+        let mut packages = vec![Vec::new(); 15];
+        for (package, deps) in takes {
+            packages[*package] = deps.to_vec();
+        }
+        for [root, a, t, inner] in [before, after] {
+            let members = vec![a.to_vec(), t.to_vec(), inner.to_vec()];
+            let workspace = (packages.clone(), root.to_vec(), members);
+            let (graph, manifest) = generated_workspace(tmp.path(), &workspace);
+            write(&path, &graph, &manifest).unwrap();
+        }
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(copies_of(name, &written), copies, "{after:?}");
+    }
+}
+
+/// A rewrite follows an update of what a package takes though only a member
+/// reaches that package: `p`, hoisted from `a`, moves on from the `q` 1 the
+/// root keeps, first to a `q` 2 the file does not have, then to a `q` 3 in
+/// its place.
+#[test]
+fn test_rewrite_follows_an_update_below_a_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    for (version, found) in [(1, vec![]), (2, vec!["2.0.0"]), (3, vec!["3.0.0"])] {
+        let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+        packages[0] = vec![(1, version, false)];
+        let workspace = (packages, vec![(1, 1)], vec![vec![(0, 1)], vec![], vec![]]);
+        let (mut graph, manifest) = generated_workspace(tmp.path(), &workspace);
+        graph.packages.retain(|key, _| {
+            !key.starts_with("q@") || key == "q@1.0.0" || *key == format!("q@{version}.0.0")
+        });
+        write(&path, &graph, &manifest).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entries = &written["packages"];
+        assert_eq!(entries["node_modules/q"]["version"], "1.0.0", "{written}");
+        let nested = entries["node_modules/p/node_modules/q"]["version"].as_str();
+        assert_eq!(nested.into_iter().collect::<Vec<_>>(), found, "{written}");
+    }
+}
+
+/// A replacement keeps the package it placed though what only the copy it
+/// replaced needed leads back to its slot: `q` 1's peer `s` 1 replaces `a`'s
+/// `s` 2 at the root, and `s` 2's own `q` 1 there, which takes the new
+/// slot, goes with nothing else; `edge.to !== node` keeps the new one out
+/// of what Arborist's `pruneForReplacement` gathers.
+#[test]
+fn test_rewrite_keeps_the_replacement_a_dropped_dependency_took() {
+    let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+    packages[3] = vec![(3, 1, true)];
+    packages[9] = vec![(2, 1, true)];
+    packages[10] = vec![(1, 1, false)];
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let before = (packages.clone(), vec![], vec![vec![], vec![], vec![(1, 1)]]);
+    let (graph, manifest) = generated_workspace(tmp.path(), &before);
+    write(&path, &graph, &manifest).unwrap();
+    let after = (
+        packages,
+        vec![],
+        vec![vec![(3, 2)], vec![(2, 2), (3, 1)], vec![]],
+    );
+    let (graph, manifest) = generated_workspace(tmp.path(), &after);
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        misresolved_edges(&graph, &written, false).0,
+        Vec::<String>::new(),
+        "{written}"
+    );
+    assert_eq!(
+        flagged_extraneous(&written),
+        Vec::<String>::new(),
+        "{written}"
+    );
+}
+
+/// A peer stays unmet where a copy beside its dependent would shadow what
+/// a package of its own set takes: `gr`, which `gt` brings in below `gq`,
+/// goes to `gq`'s `node_modules` with its peer `gp` 2, whose `gs` 1 at the
+/// root then keeps `gr`'s `gs` 2 from going in beside it, and a peer goes
+/// no deeper. npm 11.19.0 warns and writes this tree, from a registry of
+/// placeholder packages; the graph binds `gr`'s `gs` to 2 as a resolve does.
+#[test]
+fn test_write_leaves_a_peer_unmet_where_its_set_would_shadow_a_copy_inside() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/a","packages/t","packages/t/inner"]}"#,
+        ),
+        ("packages/a", r#"{"name":"a","version":"1.0.0"}"#),
+        (
+            "packages/t",
+            r#"{"name":"gt","version":"9.0.0","dependencies":{"gs":"1.0.0"}}"#,
+        ),
+        (
+            "packages/t/inner",
+            r#"{"name":"inner","version":"1.0.0","dependencies":{"gp":"3.0.0"}}"#,
+        ),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-peer-set-shadow.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let mut graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    let mut gs = graph.packages["gs@1.0.0"].clone();
+    gs.version = "2.0.0".to_string();
+    gs.dep_path = "gs@2.0.0".to_string();
+    gs.dependencies.clear();
+    gs.declared_dependencies.clear();
+    graph.packages.insert(gs.dep_path.clone(), gs);
+    let gr = graph.packages.get_mut("gr@1.0.0").unwrap();
+    assert_eq!(gr.dependencies.get("gs").map(String::as_str), Some("1.0.0"));
+    gr.dependencies
+        .insert("gs".to_string(), "2.0.0".to_string());
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), npm);
+}
+
+/// A peer placed beside its dependent can end unmet. `inner`'s `r` 2 goes
+/// to `t`'s `node_modules`, where `r`'s `t` 1 brings its peer `p` 2 in
+/// beside it and `t`'s `s` 2 nests the `p` 3 it wants. Member `a`'s `p` 2
+/// at the root then makes the copy beside `t` redundant, and member `t`'s
+/// own `p` 3 shadows the root's for both: `s` drops its copy, and `t`'s
+/// peer, placed again from `t`'s own edge, would shadow the `p` 3 `s` now
+/// takes, so it stays unmet. npm 11.19.0 and 11.21.3 warn and write this
+/// tree, from a registry of placeholder packages; the graph binds `t`'s `p`
+/// to 2 as a resolve does.
+#[test]
+fn test_write_leaves_a_peer_unmet_that_a_dedupe_and_a_shadow_displaced() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","dependencies":{"r":"1.0.0"},"workspaces":["packages/a","packages/t","packages/t/inner"]}"#,
+        ),
+        (
+            "packages/a",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"p":"2.0.0"}}"#,
+        ),
+        (
+            "packages/t",
+            r#"{"name":"t","version":"0.0.0","dependencies":{"p":"3.0.0","s":"1.0.0"}}"#,
+        ),
+        (
+            "packages/t/inner",
+            r#"{"name":"inner","version":"1.0.0","dependencies":{"r":"2.0.0"}}"#,
+        ),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-peer-reentry.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let mut graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    let t = graph.packages.get_mut("t@1.0.0").unwrap();
+    assert_eq!(t.dependencies.get("p").map(String::as_str), Some("3.0.0"));
+    t.dependencies.insert("p".to_string(), "2.0.0".to_string());
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, npm);
+    assert_eq!(
+        misresolved_edges(&graph, &written, true).0,
+        Vec::<String>::new()
+    );
+}
+
+/// Arborist places the root's links with its other dependencies, so one
+/// that leaves a member's edge unmet queues that member at once: `t`'s link
+/// leaves `inner`'s `t` 2 unmet, so `inner` goes before the root's `s` 1,
+/// and its `r` 2 takes the root's `node_modules` ahead of `s`'s `r` 3. `r`'s
+/// `t` 1 then finds its peer `p` 2 at the root. npm 11.19.0 and 11.21.3
+/// write this tree, from a registry of placeholder packages.
+#[test]
+fn test_write_places_what_a_root_link_leaves_unmet_before_the_roots_packages() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","dependencies":{"a":"1.0.0","s":"1.0.0"},"workspaces":["packages/a","packages/t","packages/t/inner"]}"#,
+        ),
+        (
+            "packages/a",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"p":"2.0.0","t":"0.0.0"}}"#,
+        ),
+        (
+            "packages/t",
+            r#"{"name":"t","version":"0.0.0","dependencies":{"p":"3.0.0","s":"1.0.0"}}"#,
+        ),
+        (
+            "packages/t/inner",
+            r#"{"name":"inner","version":"1.0.0","dependencies":{"r":"2.0.0","t":"2.0.0"}}"#,
+        ),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-root-link-queue.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, npm);
+    assert_eq!(
+        misresolved_edges(&graph, &written, true).0,
+        Vec::<String>::new()
+    );
+}
+
+/// A package's peers go with it required first, then optional, as
+/// Arborist loads its edges. `t`'s `r` 3 goes to `p` 3's `node_modules`
+/// with its peer `s` 3 and its optional peer `p` 2, which `p` 3 there
+/// leaves unmet. Taken by name, `p` 2 would go first, and its own `s` 2,
+/// found at the root, would keep `s` 3 from going in beside `r`. npm
+/// 11.21.3 writes this tree, from a registry of placeholder packages.
+#[test]
+fn test_write_places_a_packages_required_peers_before_its_optional_ones() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/a","packages/t","packages/t/inner"]}"#,
+        ),
+        (
+            "packages/a",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"p":"3.0.0","r":"2.0.0"}}"#,
+        ),
+        ("packages/t", r#"{"name":"t","version":"0.0.0"}"#),
+        ("packages/t/inner", r#"{"name":"inner","version":"1.0.0"}"#),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-peer-order.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, npm);
+    assert_eq!(
+        misresolved_edges(&graph, &written, true).0,
+        Vec::<String>::new()
+    );
+}
+
+/// A copy only an optional peer reaches still holds what it takes while the
+/// rest is placed. `a`'s `q` 1 brings `r` 1 into `a`'s `node_modules`, whose
+/// optional peers `p` and `s`, version 1, the root's `p` 3 and `s` 3 leave
+/// unmet. `p` 1 goes in beside `r` and takes the root's `s` 3, which an `s`
+/// 1 beside `r` would shadow, so `s` stays unmet, and `p` 1, which only
+/// `r`'s optional peer edge reaches, is extraneous. npm 11.21.3 warns and
+/// writes this tree, from a registry of placeholder packages; the graph
+/// binds `r`'s `s` to 1 as a resolve does.
+#[test]
+fn test_write_leaves_a_peer_unmet_that_an_extraneous_copy_would_lose() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","dependencies":{"p":"3.0.0"},"workspaces":["packages/a","packages/t","packages/t/inner"]}"#,
+        ),
+        (
+            "packages/a",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"q":"1.0.0"}}"#,
+        ),
+        ("packages/t", r#"{"name":"t","version":"0.0.0"}"#),
+        ("packages/t/inner", r#"{"name":"inner","version":"1.0.0"}"#),
+    ];
+    let (_tmp, path, manifest) =
+        file_link_project("npm-native-peer-shadow-extraneous.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let mut graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    let mut s = graph.packages["s@3.0.0"].clone();
+    s.version = "1.0.0".to_string();
+    s.dep_path = "s@1.0.0".to_string();
+    graph.packages.insert(s.dep_path.clone(), s);
+    let r = graph.packages.get_mut("r@1.0.0").unwrap();
+    assert_eq!(r.dependencies.get("s").map(String::as_str), Some("3.0.0"));
+    r.dependencies.insert("s".to_string(), "1.0.0".to_string());
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, npm);
+    assert_eq!(
+        misresolved_edges(&graph, &written, true).0,
+        Vec::<String>::new()
+    );
+}
+
+/// A copy goes where the same package sits above it, though an edge it
+/// leaves unmet stays unmet. `inner`'s `t` 3 goes to member `t`'s
+/// `node_modules` and its optional `r` 1 to the root's. Member `t`'s `q` 3
+/// brings its peer `r` 2 in beside it, shadowing the `r` 1 that `t` 3
+/// takes. The root's `q` 2 then puts its `r` 2 at the root in place of `r`
+/// 1, so the `r` 2 beside `q` 3 is the same package as the one above it and
+/// goes, and `t` 3 nests its `r` 1. npm 11.19.0 and 11.21.3 write this tree,
+/// from a registry of placeholder packages.
+#[test]
+fn test_write_drops_a_copy_the_same_package_above_replaces() {
+    let manifests: &[(&str, &str)] = &[
+        (
+            ".",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/a","packages/t","packages/t/inner"]}"#,
+        ),
+        ("packages/a", r#"{"name":"a","version":"1.0.0"}"#),
+        (
+            "packages/t",
+            r#"{"name":"t","version":"0.0.0","dependencies":{"inner":"1.0.0","q":"3.0.0"}}"#,
+        ),
+        (
+            "packages/t/inner",
+            r#"{"name":"inner","version":"1.0.0","dependencies":{"q":"1.0.0","s":"1.0.0","t":"3.0.0"}}"#,
+        ),
+    ];
+    let (_tmp, path, manifest) = file_link_project("npm-native-same-copy-dedupe.json", manifests);
+    let npm = std::fs::read_to_string(&path).unwrap();
+    let graph = as_resolved(&super::read::parse(&path, &manifest).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, npm);
+    assert_eq!(
+        misresolved_edges(&graph, &written, true).0,
+        Vec::<String>::new()
+    );
+}
+
+/// A rewrite ends where two packages nothing reaches any more want
+/// conflicting peers in one slot: `r` 2 replacing the root's `r` 1 queues
+/// `p` 3, whose `q` 3 replaces `q` 1 there, which queues `s` 2, whose `q` 1
+/// replaces `q` 3 in turn, and so on. npm 11.19.0 goes on until it gives
+/// up without writing a lockfile; here no replacement takes `q` 1 out of
+/// the root's `node_modules` twice, so `p`'s peer stays unmet, and the
+/// prune drops all three.
+#[test]
+fn test_rewrite_ends_where_unreached_peers_conflict_over_one_slot() {
+    let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+    packages[1] = vec![(1, 1, true)];
+    packages[2] = vec![(2, 1, false), (1, 3, true)];
+    packages[5] = vec![(0, 2, true)];
+    packages[10] = vec![(1, 1, true)];
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let before = (
+        packages.clone(),
+        vec![(0, 3)],
+        vec![vec![], vec![(3, 2)], vec![]],
+    );
+    let (graph, manifest) = generated_workspace(tmp.path(), &before);
+    write(&path, &graph, &manifest).unwrap();
+    let after = (packages, vec![(2, 2)], vec![vec![], vec![], vec![]]);
+    let (graph, manifest) = generated_workspace(tmp.path(), &after);
+    let p = &graph.packages["p@3.0.0"];
+    let s = &graph.packages["s@2.0.0"];
+    assert_eq!(
+        (p.peer_dependencies.get("q"), s.peer_dependencies.get("q")),
+        (Some(&"^3.0.0".to_string()), Some(&"^1.0.0".to_string())),
+    );
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let keys: Vec<&str> = doc["packages"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .filter(|key| key.starts_with("node_modules/"))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "node_modules/a",
+            "node_modules/inner",
+            "node_modules/r",
+            "node_modules/t"
+        ],
+        "{written}"
+    );
+    assert_eq!(
+        misresolved_edges(&graph, &written, false).0,
+        Vec::<String>::new(),
+        "{written}"
+    );
+}
+
+/// Only a tree built from nothing keeps a copy that nothing but an optional peer reaches. A
+/// rewrite drops it, whatever is left of the tree in the file. `r` 2 needs `q` 1, whose
+/// optional peer is `r` 1. For `s` 1, which needs that one as well, everything is placed anew,
+/// because the root has `r` 3 now.
+#[test]
+fn test_rewrite_drops_what_nothing_needs_whatever_is_left_of_the_file() {
+    let mut packages: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+    packages[3] = vec![(2, 1, true)];
+    packages[7] = vec![(1, 1, false)];
+    packages[8] = vec![(3, 1, false)];
+    packages[9] = vec![(2, 1, true)];
+    let mut kinds: Kinds = (vec![0; 15 * 5], vec![0; 4 * 6]);
+    kinds.0[3 * 5 + 2] = 3;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let extraneous_in = |root: &[(usize, u8)], members: [&[(usize, u8)]; 3]| {
+        let spec = (
+            packages.clone(),
+            root.to_vec(),
+            members.map(<[_]>::to_vec).into(),
+        );
+        let (mut graph, mut manifest) = generated_workspace(tmp.path(), &spec);
+        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds, true);
+        write(&path, &graph, &manifest).unwrap();
+        flagged_extraneous(&std::fs::read_to_string(&path).unwrap())
+    };
+    let none: [&[(usize, u8)]; 3] = [&[], &[], &[]];
+    let of_r = extraneous_in(&[(2, 2)], none);
+    assert_eq!(of_r, ["node_modules/r/node_modules/r"]);
+    let empty = r#"{ "lockfileVersion": 3, "packages": { "": {} } }"#;
+    std::fs::write(&path, empty).unwrap();
+    assert_eq!(extraneous_in(&[(2, 2)], none), Vec::<String>::new());
+    assert_eq!(extraneous_in(&[(3, 1)], none), Vec::<String>::new());
+    let anew = extraneous_in(&[(2, 3)], [&[(3, 1)], &[(2, 2)], &[]]);
+    assert_eq!(anew, Vec::<String>::new());
+}
+
+/// The lockfile at `path`, written for another state of the workspace, written anew.
+fn assert_rewrite_holds(
+    path: &Path,
+    after: &Generated,
+    kinds: &Kinds,
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let dir = path.parent().unwrap();
+    let (mut graph, mut manifest) = generated_workspace(dir, after);
+    with_kinds(dir, &mut graph, &mut manifest, kinds, false);
+    // As after a resolve. What the file has and nothing needs any more is gone.
+    graph.retain_reached();
+    write(path, &graph, &manifest).unwrap();
+    assert_holds(&graph, &manifest, path, false)?;
+    let written = std::fs::read_to_string(path).unwrap();
+    proptest::prop_assert_eq!(flagged_extraneous(&written), Vec::<String>::new());
+    Ok(())
+}
+
+/// Inputs of the property below that a random one meets once in thousands of runs. In two, a copy
+/// goes when all is placed, and what needed it finds one that nobody has asked for its
+/// dependencies yet. In the third, a package loses what it was given. In the last, one is asked
+/// for what npm leaves until all is placed, and gets it only then.
+#[test]
+fn test_rewrite_asks_again_after_a_late_change() {
+    // Each package by its index, with the name and the version that it needs; then its peers,
+    // what the root, `a`, `t` and `inner` need, what the update moves, and what they need then.
+    for (packages, peers, before, moved, after) in [
+        (
+            &[(2, 1, 1), (3, 4, 2), (5, 4, 3), (13, 1, 3)][..],
+            &[(7, 4, 2)][..],
+            [&[][..], &[(2, 2)], &[(0, 3)], &[]],
+            &[(5, 4, 1)][..],
+            [&[][..], &[(1, 1)], &[], &[]],
+        ),
+        (
+            &[(1, 1, 1), (2, 1, 3), (3, 3, 2), (5, 3, 2), (7, 0, 3)],
+            &[(10, 1, 3)],
+            [&[], &[(2, 2)], &[], &[(1, 1)]],
+            &[(5, 3, 1)],
+            [&[], &[(0, 2)], &[], &[]],
+        ),
+        (
+            &[(2, 2, 2), (2, 3, 2), (7, 0, 3)],
+            &[(0, 2, 2), (10, 2, 3)],
+            [&[], &[], &[(0, 1), (3, 3)], &[]],
+            &[(2, 2, 1), (2, 3, 1)],
+            [&[], &[(0, 1)], &[(3, 2)], &[]],
+        ),
+        (
+            &[(2, 4, 1), (12, 1, 2), (14, 1, 2)],
+            &[],
+            [&[], &[], &[], &[(1, 3), (4, 3)]],
+            &[(12, 1, 1)],
+            [&[(0, 1), (1, 3)], &[(1, 2)], &[], &[(0, 3)]],
+        ),
+    ] {
+        let workspace =
+            |moved: &[(usize, usize, u8)], projects: [&[(usize, u8)]; 4]| -> Generated {
+                let mut deps: Vec<Vec<(usize, u8, bool)>> = vec![Vec::new(); 15];
+                for &(package, name, version) in packages {
+                    let now = moved.iter().find(|it| (it.0, it.1) == (package, name));
+                    let version = now.map_or(version, |it| it.2);
+                    deps[package].push((name, version, false));
+                }
+                for &(package, name, version) in peers {
+                    deps[package].push((name, version, true));
+                }
+                let [root, members @ ..] = projects.map(<[_]>::to_vec);
+                (deps, root, members.to_vec())
+            };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package-lock.json");
+        let (graph, manifest) = generated_workspace(tmp.path(), &workspace(&[], before));
+        for _ in 0..2 {
+            write(&path, &graph, &manifest).unwrap();
+        }
+        let after = workspace(moved, after);
+        assert_rewrite_holds(&path, &after, &(vec![0; 75], vec![0; 24])).unwrap();
+    }
+}
+
+proptest::proptest! {
+    /// Placing what the members install never changes what an edge resolves
+    /// to: however the root, the members and the packages want versions of
+    /// the same few names, and of each other, as dependencies, optional or
+    /// dev ones, or peers, every importer and package of a fresh write reads
+    /// back depending on exactly what it did, each peer from beside its
+    /// dependent or above unless what something else takes is in the way
+    /// ([`misresolved_edges`]), each copy flagged as the paths to it say, and an
+    /// install from the file laying out the tree the write placed.
+    #[test]
+    fn prop_fresh_npm_write_keeps_every_resolution(spec in generated(), kinds in kinds()) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut graph, mut manifest) = generated_workspace(tmp.path(), &spec);
+        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds, true);
+        let path = tmp.path().join("package-lock.json");
+        let tree = super::tree(&path, &graph, &manifest);
+        write(&path, &graph, &manifest).unwrap();
+        assert_holds(&graph, &manifest, &path, true)?;
+        assert_flags_follow_paths(&path)?;
+        let read = super::read::parse(&path, &manifest).unwrap();
+        proptest::prop_assert_eq!(read.npm_tree, tree, "a frozen install's tree");
+    }
+
+    /// A rewrite for changed importers keeps every resolution of the new
+    /// graph but a peer's, which npm leaves unmet with a warning where the
+    /// tree it starts from holds the peer's dependent where the peer cannot
+    /// go, and leaves nothing behind it no longer reaches; a rewrite of an
+    /// unchanged graph drops only what the first write left extraneous, as
+    /// npm's does, then changes nothing. A package keeps its
+    /// dependencies, as a published version does, but an update can give it other
+    /// versions of them. No peer is optional: npm's next install
+    /// leaves an optional peer a rewrite pruned missing, where a rewrite of
+    /// the same graph, which still resolves it, places it again
+    /// (`test_rewrite_prunes_what_only_an_optional_peer_reaches_once_flagged`
+    /// covers the prune).
+    #[test]
+    fn prop_npm_rewrite_keeps_every_resolution(
+        before in generated(),
+        after in generated(),
+        moves in proptest::collection::vec(proptest::prop_oneof![3 => 0..1u8, 1 => 1..3u8], 15),
+        kinds in kinds(),
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package-lock.json");
+        let (mut graph, mut manifest) = generated_workspace(tmp.path(), &before);
+        with_kinds(tmp.path(), &mut graph, &mut manifest, &kinds, false);
+        write(&path, &graph, &manifest).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        let pruned = npm_pruned(&first);
+        write(&path, &graph, &manifest).unwrap();
+        let second = std::fs::read_to_string(&path).unwrap();
+        proptest::prop_assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&second).unwrap(),
+            pruned,
+            "{}",
+            first
+        );
+        write(&path, &graph, &manifest).unwrap();
+        proptest::prop_assert_eq!(&std::fs::read_to_string(&path).unwrap(), &second);
+        let mut packages = before.0;
+        for (deps, by) in packages.iter_mut().zip(moves) {
+            for (_, version, _) in deps.iter_mut().filter(|(.., peer)| !peer) {
+                *version = (*version - 1 + by) % 3 + 1;
+            }
+        }
+        let after = (packages, after.1, after.2);
+        assert_rewrite_holds(&path, &after, &kinds)?;
+    }
 }

@@ -219,23 +219,29 @@ function trimVersion(v = {}) {
             a: hasProvenance(v.dist.attestations),
           }
         : undefined,
-    os: stringArray(v.os),
-    cpu: stringArray(v.cpu),
-    libc: stringArray(v.libc),
-    e: stringMap(v.engines),
-    l: typeof v.license === 'string' ? v.license : typeof v.license?.type === 'string' ? v.license.type : undefined,
-    f: fundingUrl(v.funding),
-    bin: binMap(v.name, v.bin),
-    h: v.hasInstallScript,
+    // `os`, `cpu`, `libc`, `engines`, `license`, `funding` and `bin` as
+    // served: npm's and bun's lockfiles copy the declared shape, and the
+    // resolver parses each the way the registry client does.
+    os: declaredJson(v.os),
+    cpu: declaredJson(v.cpu),
+    libc: declaredJson(v.libc),
+    e: declaredJson(v.engines),
+    l: declaredJson(v.license),
+    f: declaredJson(v.funding),
+    n: npmOnlyJson(v),
+    bin: declaredJson(v.bin),
+    bd: typeof v.directories?.bin === 'string' && v.directories.bin ? v.directories.bin : undefined,
+    // The full document has `scripts`, not the registry's computed flag.
+    h: v.hasInstallScript === true || declaresInstallScript(v.scripts) || undefined,
     x: typeof v.deprecated === 'string' && v.deprecated ? v.deprecated : undefined,
     u: hasTrustedPublisher(v._npmUser),
   }
 }
 
-function stringArray(value) {
-  if (typeof value === 'string') return [value]
-  if (Array.isArray(value)) return value.filter((v) => typeof v === 'string')
-  return undefined
+function declaresInstallScript(scripts) {
+  return ['preinstall', 'install', 'postinstall'].some(
+    (key) => typeof scripts?.[key] === 'string' && scripts[key] !== '',
+  )
 }
 
 function stringMap(value) {
@@ -261,12 +267,6 @@ function bundledDependencies(value) {
   return undefined
 }
 
-function binMap(name, bin) {
-  if (typeof bin === 'string') return { [unscopedName(name)]: bin }
-  if (typeof bin === 'object' && bin && !Array.isArray(bin)) return stringMap(bin)
-  return undefined
-}
-
 function unscopedName(name = '') {
   return name.split('/').pop() || name
 }
@@ -276,11 +276,16 @@ function deterministicTarball(name, version) {
   return `https://registry.npmjs.org/${name}/-/${unscopedName(name)}-${version}.tgz`
 }
 
-function fundingUrl(funding) {
-  if (typeof funding === 'string') return funding
-  if (Array.isArray(funding)) return funding.map(fundingUrl).find(Boolean)
-  if (typeof funding?.url === 'string') return funding.url
-  return undefined
+function declaredJson(value) {
+  return value == null ? undefined : JSON.stringify(value)
+}
+
+function npmOnlyJson(v) {
+  // `NpmOnly::KEYS` in crates/aube-manifest/src/declared.rs; a resolver
+  // test holds the two lists equal.
+  const keys = ['acceptDependencies', 'workspaces']
+  const declared = Object.fromEntries(keys.filter((key) => v[key] != null).map((key) => [key, v[key]]))
+  return Object.keys(declared).length ? JSON.stringify(declared) : undefined
 }
 
 function hasTrustedPublisher(user) {

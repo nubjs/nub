@@ -352,6 +352,10 @@ impl<'a> Update<'a> {
             {
                 return Err(miette::Report::new(e)).wrap_err("failed to parse workspace lockfile");
             }
+            // The picker offers updates of what the lockfile has.
+            Err(e) if args.interactive && !matches!(e, aube_lockfile::Error::NotFound(_)) => {
+                return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
+            }
             Err(_) => None,
         };
         let links_by_range =
@@ -394,9 +398,9 @@ impl<'a> Update<'a> {
         aube_lockfile::declared_dependencies(manifest, &self.ignored_optional, precedence, |_| {
             false
         })
-        .map(|(name, range, section)| {
-            let section = aube_lockfile::range_section(manifest, precedence, name, section);
-            (name.clone(), (range.clone(), section))
+        .map(|dep| {
+            let section = aube_lockfile::range_section(manifest, precedence, dep.name, dep.section);
+            (dep.name.clone(), (dep.range.clone(), section))
         })
         .collect()
     }
@@ -863,7 +867,15 @@ impl<'a> Update<'a> {
                 .await?
                 {
                     RichPick::Cancelled => return Ok(Planned::Cancelled),
-                    RichPick::NothingOutdated => {
+                    RichPick::NotLocked(names) if indirect_arg_names.is_empty() => {
+                        eprintln!(
+                            "Not in the lockfile yet: {}. Run `{}` first.",
+                            names.join(", "),
+                            aube_util::cmd("install")
+                        );
+                        return Ok(Planned::Nothing);
+                    }
+                    RichPick::NothingOutdated | RichPick::NotLocked(_) => {
                         if indirect_arg_names.is_empty() {
                             eprintln!("All dependencies up to date.");
                             return Ok(Planned::Nothing);
@@ -2081,6 +2093,8 @@ enum RichPick {
     /// Every eligible dep is already at both its in-range max and the
     /// registry `latest` — there was nothing to render.
     NothingOutdated,
+    /// Nothing to render either, but the lockfile lacks these dependencies.
+    NotLocked(Vec<String>),
     Selected(update_picker::PickerSelection),
 }
 
@@ -2120,22 +2134,33 @@ async fn pick_update_rich(
     if registry_keys.is_empty() {
         return Ok(RichPick::NothingOutdated);
     }
+    let Some(existing) = existing else {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_NO_LOCKFILE,
+            "No lockfile found. Run `{}` first.",
+            aube_util::cmd("install")
+        ));
+    };
 
+    // A row starts from the locked version, so the registry is asked only where there is one.
+    let (registry_keys, not_locked): (Vec<&String>, Vec<&String>) = registry_keys
+        .into_iter()
+        .partition(|key| lookup_pkg(existing, importer, key).is_some());
     let packuments = fetch_packuments(&registry_keys, specifiers, real_names, cwd).await?;
     let gate = super::outdated::age_gate_for(cwd)?;
     let mut rows = Vec::new();
+    let mut not_fetched = Vec::new();
     let mut warned = std::collections::HashSet::new();
     for key in &registry_keys {
         let Some(packument) = packuments.get(key.as_str()) else {
+            not_fetched.push(key.as_str());
             continue;
         };
         let real_name = &real_names[*key];
-        let Some(current) = existing
-            .and_then(|g| lookup_pkg(g, importer, key))
-            .map(|p| p.version.clone())
-        else {
+        let Some(locked) = lookup_pkg(existing, importer, key) else {
             continue;
         };
+        let current = locked.version.clone();
         // An explicit `<pkg>@<spec>` arg overrides the manifest range as the
         // basis for the in-range cell, same as it overrides the resolver.
         // A dist-tag spec (`update -i typescript@beta`, or a manifest
@@ -2214,6 +2239,17 @@ async fn pick_update_rich(
         ) {
             rows.push(row);
         }
+    }
+    if rows.is_empty() && !not_fetched.is_empty() {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
+            "Nothing to pick from: couldn't fetch {} from the registry.",
+            not_fetched.join(", ")
+        ));
+    }
+    if rows.is_empty() && !not_locked.is_empty() {
+        let names = not_locked.into_iter().cloned().collect();
+        return Ok(RichPick::NotLocked(names));
     }
     if rows.is_empty() {
         return Ok(RichPick::NothingOutdated);

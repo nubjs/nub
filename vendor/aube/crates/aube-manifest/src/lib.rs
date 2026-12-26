@@ -1,10 +1,12 @@
 pub mod catalogs;
+pub mod declared;
 pub mod dev_engines;
 pub mod workspace;
 mod yaml_value;
 mod yarnrc;
 
-pub use dev_engines::{DevEngineDependency, DevEngines, Engines, OnFail, dev_engines_tolerant};
+pub use declared::{Bin, Engines, Funding, License, NpmOnly, Platform};
+pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
 pub use yaml_value::to_yaml_value;
 pub use yarnrc::{YarnPackageExtension, YarnPeerMeta, yarn_package_extensions, yarnrc_paths};
@@ -13,54 +15,6 @@ use aube_util::overrides::OverrideMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-
-/// Deserialize `engines` tolerant to legacy non-map forms, e.g.
-/// `extsprintf@1.4.1` ships `"engines": ["node >=0.6.0"]` and some
-/// old packument entries (such as `qs`) ship a bare string.
-/// Modern npm ignores that shape (engine-strict only consults the map
-/// form), so normalize to an empty map rather than failing the whole
-/// manifest — a hard error there takes down every install that touches
-/// one of these ancient packages, even when the user's target engine
-/// wouldn't have matched any constraint anyway.
-///
-/// An explicit `null` is also tolerated (same as "field absent"),
-/// matching the tolerance our other dep-map parsers apply.
-///
-/// Exposed (`pub`) so the lockfile parser can apply the same tolerance
-/// — npm v2/v3 lockfiles preserve the array shape verbatim from the
-/// originating `package.json`, so a strict map-only deserializer there
-/// trips on the same ancient packages and blocks `aube ci` outright.
-pub fn engines_tolerant<'de, D>(de: D) -> Result<BTreeMap<String, String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value: Option<serde_json::Value> = Option::deserialize(de)?;
-    Ok(match value {
-        None
-        | Some(serde_json::Value::Null)
-        | Some(serde_json::Value::Array(_))
-        | Some(serde_json::Value::String(_)) => BTreeMap::new(),
-        Some(serde_json::Value::Object(m)) => m
-            .into_iter()
-            .filter_map(|(k, v)| match v {
-                serde_json::Value::String(s) => Some((k, s)),
-                _ => None,
-            })
-            .collect(),
-        Some(other) => {
-            // Null / Array / String / Object are handled above, so
-            // `other` can only be another scalar here.
-            return Err(serde::de::Error::custom(format!(
-                "engines: expected a map, got {}",
-                match other {
-                    serde_json::Value::Number(_) => "number",
-                    serde_json::Value::Bool(_) => "boolean",
-                    _ => unreachable!("engines: unexpected value variant"),
-                }
-            )));
-        }
-    })
-}
 
 /// Deserialize `scripts` tolerant to non-string values. `firefox-profile`
 /// (and a handful of other legacy packages) ships junk like
@@ -110,6 +64,24 @@ where
             })
             .collect(),
         Some(_) => BTreeMap::new(),
+    })
+}
+
+/// [`deps_tolerant`] in the order the map declares its entries.
+fn deps_tolerant_ordered<'de, D>(de: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(de)?;
+    Ok(match value {
+        Some(serde_json::Value::Object(m)) => m
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                serde_json::Value::String(s) => Some((k, s)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     })
 }
 
@@ -216,9 +188,9 @@ pub struct PackageJson {
     /// `engines` field — declared runtime version constraints, e.g.
     /// `{"node": ">=18.0.0"}`. Checked against the current runtime during
     /// `aube install`; a mismatch warns by default and fails under
-    /// `engine-strict`. See `engines_tolerant` for the legacy-shape
-    /// handling.
-    #[serde(default, skip_serializing_if = "Engines::is_empty")]
+    /// `engine-strict`. A legacy shape (`["node >=0.6.0"]`) constrains
+    /// nothing and is kept as declared ([`Engines`]).
+    #[serde(default, skip_serializing_if = "Engines::is_unset")]
     pub engines: Engines,
     /// `devEngines` field — development-environment requirements per
     /// the OpenJS spec. aube acts on `devEngines.runtime` entries named
@@ -242,11 +214,12 @@ pub struct PackageJson {
 /// doesn't trip serde's duplicate field check the way `#[serde(alias)]`
 /// does. The canonical spelling wins on merge.
 ///
-/// **Maintenance invariant:** every non-`bundled_dependencies` field
-/// here must mirror its counterpart on [`PackageJson`] *byte-for-byte*
-/// in serde attributes (`rename`, `deserialize_with`, `default`,
-/// `flatten`, etc.). The `From` impl below catches missing fields at
-/// compile time, but **attribute drift is silent** — e.g. forgetting
+/// **Maintenance invariant:** every field but `bundled_dependencies` and
+/// `dependencies` (read in declared order) here must mirror its
+/// counterpart on [`PackageJson`] *byte-for-byte* in serde attributes
+/// (`rename`, `deserialize_with`, `default`, `flatten`, etc.). The `From`
+/// impl below catches missing fields at compile time, but **attribute
+/// drift is silent** — e.g. forgetting
 /// `deserialize_with = "deps_tolerant"` here would make the deserialize
 /// path strict on dep-map shapes the public type silently tolerates.
 /// When adding or modifying a field on `PackageJson`, update this
@@ -256,8 +229,9 @@ pub struct PackageJson {
 struct PackageJsonRaw {
     name: Option<String>,
     version: Option<String>,
-    #[serde(default, deserialize_with = "deps_tolerant")]
-    dependencies: BTreeMap<String, String>,
+    /// In declared order, for [`BundledDependencies::Every`].
+    #[serde(default, deserialize_with = "deps_tolerant_ordered")]
+    dependencies: Vec<(String, String)>,
     #[serde(default, deserialize_with = "deps_tolerant")]
     dev_dependencies: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "deps_tolerant")]
@@ -284,15 +258,25 @@ struct PackageJsonRaw {
 
 impl From<PackageJsonRaw> for PackageJson {
     fn from(raw: PackageJsonRaw) -> Self {
+        let bundled_dependencies = match raw.bundled_dependencies.or(raw.bundle_dependencies_alias)
+        {
+            Some(BundledDependencies::All(true)) => Some(BundledDependencies::Every(
+                raw.dependencies
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )),
+            other => other,
+        };
         Self {
             name: raw.name,
             version: raw.version,
-            dependencies: raw.dependencies,
+            dependencies: raw.dependencies.into_iter().collect(),
             dev_dependencies: raw.dev_dependencies,
             peer_dependencies: raw.peer_dependencies,
             optional_dependencies: raw.optional_dependencies,
             update_config: raw.update_config,
-            bundled_dependencies: raw.bundled_dependencies.or(raw.bundle_dependencies_alias),
+            bundled_dependencies,
             scripts: raw.scripts,
             engines: raw.engines,
             dev_engines: raw.dev_engines,
@@ -311,6 +295,15 @@ impl From<PackageJsonRaw> for PackageJson {
 pub enum BundledDependencies {
     List(Vec<String>),
     All(bool),
+    /// `true` read from a [`PackageJson`], with the names its `dependencies`
+    /// declare in their declared order: npm's lockfile lists them so. Written
+    /// back as `true`.
+    #[serde(skip_deserializing, serialize_with = "serialize_true")]
+    Every(Vec<String>),
+}
+
+fn serialize_true<S: serde::Serializer>(_: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(true)
 }
 
 /// Any other shape is read as npm reads it, so that it can't fail the whole
@@ -344,6 +337,20 @@ impl BundledDependencies {
             BundledDependencies::List(v) => v.iter().map(String::as_str).collect(),
             BundledDependencies::All(true) => dependencies.keys().map(String::as_str).collect(),
             BundledDependencies::All(false) => Vec::new(),
+            BundledDependencies::Every(order) => {
+                let mut names: Vec<&str> = order
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| dependencies.contains_key(*name))
+                    .collect();
+                names.extend(
+                    dependencies
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|name| !order.iter().any(|declared| declared == name)),
+                );
+                names
+            }
         }
     }
 }
@@ -491,18 +498,18 @@ impl PackageJson {
     /// `onFail: download`, unless
     /// [`runtime_downloads`](aube_util::EngineContext::runtime_downloads) decides
     /// for all of them. Only the first entry of a name counts.
-    pub fn recorded_runtime(&self, name: &str, dev: bool) -> Option<&str> {
+    pub fn recorded_runtime(&self, name: &str, dev: bool) -> Option<String> {
         let entries = match &self.dev_engines {
-            _ if !dev => &self.engines.runtime,
-            Some(engines) => &engines.runtime,
+            _ if !dev => self.engines.runtime(),
+            Some(engines) => engines.runtime.clone(),
             None => return None,
         };
-        let entry = entries.iter().find(|r| r.name == name)?;
+        let entry = entries.into_iter().find(|r| r.name == name)?;
         let own = entry.on_fail == Some(OnFail::Download);
         if !aube_util::engine_context().runtime_downloads.unwrap_or(own) {
             return None;
         }
-        entry.version.as_deref().map(str::trim)
+        Some(entry.version?.trim().to_string())
     }
 
     pub fn from_path(path: &Path) -> Result<Self, Error> {
@@ -832,7 +839,7 @@ impl PackageJson {
         for (key, value) in self.engines.iter() {
             out.push((
                 format!("npm_package_engines_{}", envify_env_key(key)),
-                value.clone(),
+                value.to_string(),
             ));
         }
         if let Some(config) = self.extra.get("config") {
@@ -2033,37 +2040,37 @@ mod tests {
     /// fail the whole manifest and take down every install that touches
     /// one of these ancient packages.
     #[test]
-    fn engines_legacy_array_form_parses_as_empty_map() {
+    fn engines_legacy_array_form_constrains_nothing() {
         let p = parse(r#"{"name":"x","engines":["node >=0.6.0"]}"#);
-        assert!(p.engines.is_empty());
+        assert_eq!(p.engines.iter().count(), 0);
     }
 
     /// Some old npm packument entries (e.g. `qs`) ship `engines` as a
     /// bare string. There is no reliable key to preserve, so treat it
     /// like the legacy array form and ignore it.
     #[test]
-    fn engines_legacy_string_form_parses_as_empty_map() {
+    fn engines_legacy_string_form_constrains_nothing() {
         let p = parse(r#"{"name":"x","engines":"node >=0.6.0"}"#);
-        assert!(p.engines.is_empty());
+        assert_eq!(p.engines.iter().count(), 0);
     }
 
     #[test]
     fn engines_null_is_treated_as_empty() {
         let p = parse(r#"{"name":"x","engines":null}"#);
-        assert!(p.engines.is_empty());
+        assert!(p.engines.is_unset());
     }
 
     #[test]
     fn engines_modern_map_form_still_parses() {
         let p = parse(r#"{"name":"x","engines":{"node":">=18.0.0","npm":">=9"}}"#);
-        assert_eq!(p.engines.get("node").unwrap(), ">=18.0.0");
-        assert_eq!(p.engines.get("npm").unwrap(), ">=9");
+        assert_eq!(p.engines.get("node"), Some(">=18.0.0"));
+        assert_eq!(p.engines.get("npm"), Some(">=9"));
     }
 
     #[test]
     fn engines_missing_field_is_empty() {
         let p = parse(r#"{"name":"x"}"#);
-        assert!(p.engines.is_empty());
+        assert!(p.engines.is_unset());
     }
 
     /// Sanity-check the line/column → byte-offset conversion. An
@@ -2181,11 +2188,12 @@ mod tests {
                 "devEngines":{"runtime":[{"name":"deno","version":"2.1.0","onFail":"download"},
                     {"name":"node","version":" ^24 ","onFail":"download"}]}}"#,
         );
-        assert_eq!(p.recorded_runtime("node", true), Some("^24"));
-        assert_eq!(p.recorded_runtime("node", false), Some("22.1.0"));
-        assert_eq!(p.recorded_runtime("deno", true), Some("2.1.0"));
-        assert_eq!(p.recorded_runtime("deno", false), None);
-        assert_eq!(p.engines["node"], ">=18");
+        let recorded = |name, dev| p.recorded_runtime(name, dev);
+        assert_eq!(recorded("node", true).as_deref(), Some("^24"));
+        assert_eq!(recorded("node", false).as_deref(), Some("22.1.0"));
+        assert_eq!(recorded("deno", true).as_deref(), Some("2.1.0"));
+        assert_eq!(recorded("deno", false), None);
+        assert_eq!(p.engines.get("node"), Some(">=18"));
     }
 
     #[test]
@@ -2193,9 +2201,9 @@ mod tests {
         // Stay consistent with how our dep-map parsers treat redacted
         // / non-string entries — drop, not fail.
         let p = parse(r#"{"name":"x","engines":{"node":">=18","weird":null,"n":42}}"#);
-        assert_eq!(p.engines.get("node").unwrap(), ">=18");
-        assert!(!p.engines.contains_key("weird"));
-        assert!(!p.engines.contains_key("n"));
+        assert_eq!(p.engines.get("node"), Some(">=18"));
+        assert_eq!(p.engines.get("weird"), None);
+        assert_eq!(p.engines.get("n"), None);
     }
 
     /// `firefox-profile@4.7.0` (and other legacy packages) ship tool
@@ -2228,9 +2236,8 @@ mod tests {
 
     #[test]
     fn scripts_non_object_value_is_treated_as_empty() {
-        // Mirrors `engines_tolerant`'s legacy-shape handling: if the
-        // field exists but isn't a map, treat it as absent rather than
-        // failing the parse.
+        // A field that exists but isn't a map is treated as absent
+        // rather than failing the parse.
         let p = parse(r#"{"name":"x","scripts":"oops"}"#);
         assert!(p.scripts.is_empty());
     }
@@ -2477,16 +2484,21 @@ mod tests {
         assert_eq!(names, vec!["canonical"]);
     }
 
+    /// In the order `dependencies` declares them, which npm's lockfile lists.
     #[test]
     fn bundle_true_means_all_production_deps() {
         let p =
-            parse(r#"{"name":"x","dependencies":{"a":"1","b":"2"},"bundledDependencies":true}"#);
+            parse(r#"{"name":"x","dependencies":{"b":"2","a":"1"},"bundledDependencies":true}"#);
         let names = p
             .bundled_dependencies
             .as_ref()
             .unwrap()
             .names(&p.dependencies);
-        assert_eq!(names, vec!["a", "b"]);
+        assert_eq!(names, vec!["b", "a"]);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["bundledDependencies"],
+            serde_json::json!(true)
+        );
     }
 
     #[test]

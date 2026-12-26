@@ -215,8 +215,9 @@ pub struct InstallState {
     pub workspace_selection_recorded: bool,
     /// The install took a `--frozen-lockfile` that a plain install would update, say
     /// for a range or a local package that changed, a field that earlier versions
-    /// didn't write, or an [unlinked member](aube_lockfile::UnlinkedMember). The next
-    /// one must not warm-skip, so that it does.
+    /// didn't write, an [unlinked member](aube_lockfile::UnlinkedMember), or a
+    /// [nested peer](aube_lockfile::LockfileGraph::nested_peers). The next one must not
+    /// warm-skip, so that it does.
     #[serde(
         default,
         alias = "local_drift_accepted",
@@ -588,7 +589,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`links_outdated`] then says which trees it changed, and they
 /// are linked again.
-const LINKS_REVISION: u32 = 8;
+const LINKS_REVISION: u32 = 9;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles, and `asks_a_registry`
@@ -601,15 +602,13 @@ fn links_outdated(
     member_lockfiles: &BTreeMap<String, String>,
 ) -> bool {
     let revision = layout.links_revision;
-    // 1: every format that leaves out peer contexts goes through one peer
-    // pass, which links peers named only in `peerDependenciesMeta`, and
-    // yarn's transitive optional dependencies and aliases.
-    if revision < 1 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
-        return true;
-    }
-    // 3: a workspace's bun.lock was written with one version of each package
-    // for all its projects, and the next install writes it again.
-    if revision < 3 && kind == Some(aube_lockfile::LockfileKind::Bun) {
+    // 1, 3, and 9: every format that leaves out peer contexts. One peer pass
+    // links peers named only in `peerDependenciesMeta`, and yarn's transitive
+    // optional dependencies and aliases. A workspace's bun.lock was written with
+    // one version of each package for all its projects. A package gets the
+    // dependencies and peers a compatibility repair adds. And the hoisted linker
+    // installs the tree an npm lockfile records.
+    if revision < 9 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
         return true;
     }
     // 5: a package that the project asks a named registry for could be the
@@ -633,13 +632,9 @@ fn links_outdated(
     // 7: a git dependency in a directory of its repository was read from some
     // lockfiles as the repository's root, and one asked for by its workspace name
     // always was the root. A package at an absolute path was recorded there, which
-    // the next install corrects in the lockfile. And where a lockfile leaves out peer
-    // contexts, nothing says under which key a git package was linked.
-    let peerless = kind.is_some_and(|kind| !kind.records_peer_contexts());
+    // the next install corrects in the lockfile.
     let is_misread = |text: &str| {
-        aube_lockfile::names_git_subpath(text)
-            || aube_lockfile::names_absolute_path(text)
-            || peerless && aube_lockfile::names_git_commit(text)
+        aube_lockfile::names_git_subpath(text) || aube_lockfile::names_absolute_path(text)
     };
     if revision < 7 && some_lockfile(project_dir, member_lockfiles, is_misread) {
         return true;
@@ -731,9 +726,8 @@ pub(crate) fn members_installed_as_packages(
 
 /// The project's lockfile when it is npm's.
 fn npm_lockfile(project_dir: &Path) -> Option<PathBuf> {
-    use aube_lockfile::LockfileKind;
     let (path, kind) = aube_lockfile::lockfile_to_read(project_dir)?;
-    matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap).then_some(path)
+    kind.is_npm().then_some(path)
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -1709,8 +1703,8 @@ fn collect_package_license_state(
                 layout.placements,
             ),
         };
-        if let Some(license) =
-            crate::commands::licenses::read_license(&package_dir).or_else(|| pkg.license.clone())
+        if let Some(license) = crate::commands::licenses::read_license(&package_dir)
+            .or_else(|| pkg.license.summary().map(str::to_owned))
         {
             licenses.insert(dep_path.clone(), license);
         }
@@ -3865,12 +3859,12 @@ mod tests {
         assert_eq!(verify_install_layout(&project_dir, Some(&state)), None);
     }
 
-    /// A tree linked before the peer pass from a format without peer contexts
-    /// must be linked again, one in the shared store before the optional
-    /// peer fallback, with or without a root lockfile, one from a bun.lock
-    /// that had no version of a project's own, one of projects that each have a
-    /// lockfile, and one whose lockfile names a package inside a git repository; any
-    /// other project-local tree from a format that records peer contexts must not be.
+    /// A tree linked before the compatibility repairs from a format without peer
+    /// contexts must be linked again, one in the shared store before the optional
+    /// peer fallback, with or without a root lockfile, one of projects that each
+    /// have a lockfile, and one whose lockfile names a package inside a git
+    /// repository; any other project-local tree from a format that records peer
+    /// contexts must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
@@ -3889,7 +3883,11 @@ mod tests {
             LockfileKind::Npm,
             LockfileKind::Bun,
         ] {
-            assert!(outdated(Some(kind), &layout), "{kind:?}");
+            for before in [0, 8] {
+                layout.links_revision = before;
+                assert!(outdated(Some(kind), &layout), "{kind:?} from {before}");
+            }
+            layout.links_revision = 0;
         }
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
@@ -3921,25 +3919,6 @@ mod tests {
             }
             std::fs::remove_file(project_dir.join(path)).expect("lockfile should remove");
         }
-        // And the key of a git package that such a lockfile doesn't give away.
-        for specifier in [
-            "dep@github:acme/dep#0123456",
-            "git+ssh://git@github.com/acme/dep.git#0123456789012345678901234567890123456789",
-            "dep@https://github.com/acme/dep.git#commit=0123456789012345678901234567890123456789",
-        ] {
-            lock("bun.lock", specifier);
-            assert!(outdated(Some(LockfileKind::Bun), &layout), "{specifier}");
-            assert!(!outdated(Some(LockfileKind::Pnpm), &layout), "{specifier}");
-        }
-        lock("bun.lock", "1.0.0");
-        assert!(!outdated(Some(LockfileKind::Bun), &layout));
-        std::fs::remove_file(project_dir.join("bun.lock")).expect("lockfile should remove");
-
-        // Revision 3 changed only what is installed from a bun.lock.
-        layout.links_revision = 2;
-        assert!(outdated(Some(LockfileKind::Bun), &layout));
-        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
-
         // Revision 4 changed only trees in the shared store, which the virtual
         // store's entries say.
         layout.links_revision = 3;
@@ -3948,13 +3927,11 @@ mod tests {
         std::fs::create_dir_all(&entry).expect("entry should write");
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
-        assert!(!outdated(Some(LockfileKind::Bun), &layout));
 
         let shared = temp_project_dir("links-revision-store");
         std::fs::remove_dir(&entry).expect("entry should remove");
         std::os::unix::fs::symlink(&shared, &entry).expect("entry should link");
         assert!(outdated(Some(LockfileKind::Pnpm), &layout));
-        assert!(outdated(Some(LockfileKind::Bun), &layout));
         assert!(outdated(None, &layout));
         assert_eq!(
             outdated_links_lockfile(&project_dir, Some(&layout), &member_lockfiles).as_deref(),
