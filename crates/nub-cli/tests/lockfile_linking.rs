@@ -22705,6 +22705,7 @@ fn engines_are_checked_against_a_pinned_node_that_is_not_here_yet() {
 
 /// npm and pnpm have `engine-strict`, and Yarn 1 refuses without it. Bun and Yarn 2 and
 /// later never compare `engines`, so an `.npmrc` that still sets it stops nothing there.
+/// npm's `legacy-peer-deps` binds peers after the fetch, and changes nothing about that.
 #[test]
 fn engine_strict_stops_an_install_only_where_the_package_manager_would() {
     let spec = "tool@1.0.0";
@@ -22714,15 +22715,17 @@ fn engine_strict_stops_an_install_only_where_the_package_manager_would() {
         source: "module.exports = 'tool';",
         ..Default::default()
     }]);
-    for (manager, kind, refused) in [
-        ("npm@11.21.3", LockfileKind::Npm, true),
-        ("pnpm@10.34.10", LockfileKind::Pnpm, true),
-        ("yarn@1.22.22", LockfileKind::Yarn, true),
-        ("yarn@4.19.0", LockfileKind::YarnBerry, false),
-        ("bun@1.5.0", LockfileKind::Bun, false),
+    let legacy = "legacy-peer-deps=true\n";
+    for (manager, kind, setting, refused) in [
+        ("npm@11.21.3", LockfileKind::Npm, "", true),
+        ("npm@11.21.3", LockfileKind::Npm, legacy, true),
+        ("pnpm@10.34.10", LockfileKind::Pnpm, "", true),
+        ("yarn@1.22.22", LockfileKind::Yarn, "", true),
+        ("yarn@4.19.0", LockfileKind::YarnBerry, "", false),
+        ("bun@1.5.0", LockfileKind::Bun, "", false),
     ] {
         let project = registry.project();
-        let npmrc = project.read(".npmrc") + "engine-strict=true\n";
+        let npmrc = project.read(".npmrc") + "engine-strict=true\n" + setting;
         project.write(".npmrc", &npmrc);
         project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
         project.write(".node-version", "30.1.0\n");
@@ -33663,9 +33666,26 @@ fn a_dependency_loads_its_own_package_beside_an_alias_of_the_same_name() {
             source: "module.exports = require('core');",
             ..Default::default()
         },
+        // With the version that `core` has too.
+        Package {
+            spec: "aliases@1.1.0",
+            dependencies: &["core@npm:other@1.0.0"],
+            source: "module.exports = require('core');",
+            ..Default::default()
+        },
         Package {
             spec: "core@1.0.0",
             source: "module.exports = 'core';",
+            ..Default::default()
+        },
+        Package {
+            spec: "core@2.0.0",
+            source: "module.exports = 'core 2';",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            source: "module.exports = 'other';",
             ..Default::default()
         },
         Package {
@@ -33694,21 +33714,452 @@ fn a_dependency_loads_its_own_package_beside_an_alias_of_the_same_name() {
         (Some("npm@11.20.0"), "other", "other"),
         (Some("bun@1.4.0"), "other", "core"),
     ] {
-        let project = registry.project();
-        let both = ["core@npm:other@1.5.0", "needs@1.0.0"];
-        assert_eq!(install(manager, &project, &both), beside, "{manager:?}");
-        assert_eq!(project.load("core"), "other", "{manager:?}");
+        for (alias, aliases) in [
+            ("core@npm:other@1.5.0", "aliases@1.0.0"),
+            ("core@npm:other@1.0.0", "aliases@1.1.0"),
+        ] {
+            let case = format!("{manager:?}, {alias}");
+            let project = registry.project();
+            let both = [alias, "needs@1.0.0"];
+            assert_eq!(install(manager, &project, &both), beside, "{case}");
+            assert_eq!(project.load("core"), "other", "{case}");
+            if manager.is_none() {
+                // One that shares its version is written as pnpm writes every alias.
+                let lockfile = project.read("nub.lock");
+                let as_pnpm = lockfile.contains("version: other@1.0.0\n");
+                assert_eq!(as_pnpm, alias.ends_with("@1.0.0"), "{lockfile}");
+                assert_eq!(
+                    lockfile.contains("aliasOf: other\n"),
+                    !as_pnpm,
+                    "{lockfile}"
+                );
+            }
 
-        // A package that comes once the lockfile has the alias.
+            // A package that comes once the lockfile has the alias.
+            let project = registry.project();
+            let mut manifest = json!({ "name": "app", "version": "1.0.0" });
+            manifest["dependencies"] = ranges(&[aliases]).into();
+            if let Some(manager) = manager {
+                manifest["packageManager"] = manager.into();
+            }
+            project.write("package.json", &manifest.to_string());
+            project.nub_outside_ci(&["install"]);
+            let needed = install(manager, &project, &[aliases, "needs@1.0.0"]);
+            assert_eq!(needed, later, "{case}, added later");
+            assert_eq!(project.load("aliases"), "other", "{case}");
+
+            // With another version in the project, neither finds what the other one has. In
+            // Bun, the first response from the registry decides that.
+            if manager.is_some_and(|it| it.starts_with("bun")) {
+                continue;
+            }
+            let project = registry.project();
+            let all = ["core@2.0.0", "needs@1.0.0", aliases];
+            assert_eq!(install(manager, &project, &all), "core", "{case}");
+            assert_eq!(project.load("aliases"), "other", "{case}");
+        }
+    }
+}
+
+/// The key of a patch names the package, and a dependency can have that as an alias of another
+/// one of that version.
+#[test]
+fn a_patch_is_not_for_an_alias_of_the_packages_name_and_version() {
+    let is_patched = |name: &str| {
+        format!(
+            "const at = __dirname + '/patched.txt';\n\
+             module.exports = '{name}' + (require('fs').existsSync(at) ? ' patched' : '');"
+        )
+    };
+    let [core, other] = ["core", "other"].map(|name| &*is_patched(name).leak());
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["core@1.0.0"],
+            ..package("needs@1.0.0", "module.exports = require('core');")
+        },
+        package("core@1.0.0", core),
+        package("other@1.0.0", other),
+    ]);
+    for manager in [Some("pnpm@11.29.1"), None] {
+        for (patched, loaded) in [
+            ("core", ["other", "core patched"]),
+            ("other", ["other patched", "core"]),
+        ] {
+            let case = format!("{manager:?}, a patch of {patched}");
+            let project = registry.project();
+            let patches = json!({ format!("{patched}@1.0.0"): "the.patch" });
+            let mut manifest = json!({ "name": "app", "version": "1.0.0",
+                "dependencies": { "core": "npm:other@1.0.0", "needs": "1.0.0" } });
+            match manager {
+                Some(manager) => {
+                    let settings = json!({ "patchedDependencies": patches }).to_string();
+                    project.write("pnpm-workspace.yaml", &settings);
+                    manifest["packageManager"] = manager.into();
+                }
+                None => manifest["patchedDependencies"] = patches,
+            }
+            project.write("package.json", &manifest.to_string());
+            project.write("the.patch", &adds_patched_txt("yes"));
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(
+                ["core", "needs"].map(|it| project.load(it)),
+                loaded,
+                "{case}"
+            );
+            project.lose_node_modules();
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(
+                ["core", "needs"].map(|it| project.load(it)),
+                loaded,
+                "{case}, in CI"
+            );
+        }
+    }
+}
+
+/// `core` is an alias of `other` to the project, an alias of `third` to `aliases`, and itself
+/// to `needs`, all at one version.
+#[test]
+fn a_locked_alias_is_told_from_the_package_of_its_name_and_version() {
+    let package = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let loads_core = "module.exports = require('core');";
+    let registry = Registry::start(&[
+        package("aliases@1.0.0", &["core@npm:third@^1.0.0"], loads_core),
+        package("needs@1.0.0", &["core@^1.0.0"], loads_core),
+        package("core@1.0.0", &[], "module.exports = 'core';"),
+        package("other@1.0.0", &[], "module.exports = 'other';"),
+        package("third@1.0.0", &[], "module.exports = 'third';"),
+    ]);
+    let names = ["aliases", "core", "needs", "other", "third"];
+    let archive = |name: &str| format!("{}{}", registry.url, archive_path(name, "1.0.0"));
+    let hash = |name: &str| registry.integrity[&*format!("{name}@1.0.0")].to_string();
+    let direct = ["aliases@1.0.0", "core@npm:other@1.0.0", "needs@1.0.0"];
+
+    let pnpm = {
+        let packages = names.map(|name| {
+            format!(
+                "  {name}@1.0.0:\n    resolution: {{integrity: {}}}\n\n",
+                hash(name)
+            )
+        });
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      \
+             aliases:\n        specifier: 1.0.0\n        version: 1.0.0\n      \
+             core:\n        specifier: npm:other@1.0.0\n        version: other@1.0.0\n      \
+             needs:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n{}\
+             snapshots:\n\n  aliases@1.0.0:\n    dependencies:\n      core: third@1.0.0\n\n  \
+             core@1.0.0: {{}}\n\n  needs@1.0.0:\n    dependencies:\n      core: 1.0.0\n\n  \
+             other@1.0.0: {{}}\n\n  third@1.0.0: {{}}\n",
+            packages.concat()
+        )
+    };
+    // Each place in the tree, its package, and that one's dependencies.
+    let places = [
+        ("aliases", "aliases", json!({ "core": "npm:third@^1.0.0" })),
+        ("core", "other", json!({})),
+        ("needs", "needs", json!({ "core": "^1.0.0" })),
+        ("aliases/core", "third", json!({})),
+        ("needs/core", "core", json!({})),
+    ];
+    let npm = {
+        let root = json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(&direct) });
+        let mut packages = Map::from_iter([(String::new(), root)]);
+        for (place, name, dependencies) in &places {
+            let mut entry = json!({ "version": "1.0.0", "resolved": archive(name),
+                "integrity": hash(name), "license": "MIT", "dependencies": dependencies });
+            if !place.ends_with(name) {
+                entry["name"] = (*name).into();
+            }
+            let at = place.replace('/', "/node_modules/");
+            packages.insert(format!("node_modules/{at}"), entry);
+        }
+        json!({ "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": packages })
+        .to_string()
+    };
+    let bun = {
+        let packages = places.iter().map(|(place, name, dependencies)| {
+            let meta = match dependencies.as_object().is_some_and(Map::is_empty) {
+                true => json!({}),
+                false => json!({ "dependencies": dependencies }),
+            };
+            let entry = json!([format!("{name}@1.0.0"), "", meta, hash(name)]);
+            (place.to_string(), entry)
+        });
+        let root = json!({ "name": "app", "dependencies": ranges(&direct) });
+        json!({ "lockfileVersion": 1, "configVersion": 1, "workspaces": { "": root },
+            "packages": Map::from_iter(packages) })
+        .to_string()
+    };
+    let blocks = |npm: &str, block: &dyn Fn(&str, &str) -> String| {
+        [
+            ("aliases@{npm}1.0.0", "aliases"),
+            ("core@{npm}^1.0.0", "core"),
+            ("core@npm:other@1.0.0", "other"),
+            ("core@npm:third@^1.0.0", "third"),
+            ("needs@{npm}1.0.0", "needs"),
+        ]
+        .map(|(head, name)| block(&head.replace("{npm}", npm), name))
+        .concat()
+    };
+    let yarn = blocks("", &|head, name| {
+        let dependencies = match name {
+            "aliases" => "  dependencies:\n    core \"npm:third@^1.0.0\"\n",
+            "needs" => "  dependencies:\n    core \"^1.0.0\"\n",
+            _ => "",
+        };
+        format!(
+            "\n\"{head}\":\n  version \"1.0.0\"\n  resolved \"{}\"\n  integrity {}\n{dependencies}",
+            archive(name),
+            hash(name)
+        )
+    });
+    let berry = blocks("npm:", &|head, name| {
+        let dependencies = match name {
+            "aliases" => "  dependencies:\n    core: \"npm:third@^1.0.0\"\n",
+            "needs" => "  dependencies:\n    core: \"npm:^1.0.0\"\n",
+            _ => "",
+        };
+        format!(
+            "\n\"{head}\":\n  version: 1.0.0\n  resolution: \"{name}@npm:1.0.0\"\n\
+             {dependencies}  languageName: node\n  linkType: hard\n"
+        )
+    });
+    let berry = format!(
+        "__metadata:\n  version: 8\n  cacheKey: 10c0\n{berry}\n\"app@workspace:.\":\n  \
+         version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  dependencies:\n    \
+         aliases: \"npm:1.0.0\"\n    core: \"npm:other@1.0.0\"\n    needs: \"npm:1.0.0\"\n  \
+         languageName: unknown\n  linkType: soft\n"
+    );
+
+    for (manager, file, lockfile) in [
+        ("pnpm@11.29.1", "pnpm-lock.yaml", pnpm),
+        ("npm@11.20.0", "package-lock.json", npm),
+        ("bun@1.5.0", "bun.lock", bun),
+        (
+            "yarn@1.22.22",
+            "yarn.lock",
+            format!("# yarn lockfile v1\n\n{yarn}"),
+        ),
+        ("yarn@4.19.0", "yarn.lock", berry),
+    ] {
+        for linker in ["isolated", "hoisted"] {
+            let case = format!("{manager}, {linker}");
+            let project = registry.project();
+            project.configure(&format!("node-linker={linker}"));
+            let manifest = json!({ "name": "app", "version": "1.0.0",
+                "packageManager": manager, "dependencies": ranges(&direct) });
+            project.write("package.json", &manifest.to_string());
+            project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+            project.write(file, &lockfile);
+            let loaded = || direct.map(|spec| project.load(split(spec).0));
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(loaded(), ["third", "other", "core"], "{case}, in CI");
+            project.lose_node_modules();
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(loaded(), ["third", "other", "core"], "{case}");
+            assert_eq!(project.read(file), lockfile, "{case}");
+            if manager.starts_with("pnpm") {
+                project.nub_outside_ci(&["dedupe"]);
+                assert_eq!(project.read(file), lockfile, "{case}, dedupe");
+                assert_eq!(loaded(), ["third", "other", "core"], "{case}, dedupe");
+            }
+        }
+    }
+}
+
+/// `core@1.0.0` is the key of `other` as long as it's alone under that name, and of `core` once
+/// that is there.
+#[test]
+fn a_key_that_goes_from_an_alias_to_the_real_package_and_back_brings_the_files_along() {
+    let named = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["core@1.0.0"],
+            ..named("needs@1.0.0", "module.exports = require('core');")
+        },
+        named("core@1.0.0", "module.exports = 'core';"),
+        named("other@1.0.0", "module.exports = 'other';"),
+    ]);
+    let (alias, needs) = ("core@npm:other@1.0.0", "needs@1.0.0");
+    // What `needs` gets beside the alias, after it, and where it comes as the alias goes.
+    for (manager, beside, after, instead) in [
+        ("npm@11.20.0", "other", "other", "other"),
+        ("bun@1.5.0", "other", "other", "core"),
+        ("pnpm@11.29.1", "core", "core", "core"),
+        ("nub@0.12.0", "core", "core", "core"),
+    ] {
+        for in_project in [false, true] {
+            let project = registry.project();
+            for (direct, expected) in [
+                (&[alias][..], &["other"][..]),
+                (&[alias, needs], &["other", beside]),
+                (&[needs], &[after]),
+                (&[alias, needs], &["other", beside]),
+                (&[alias], &["other"]),
+                (&[needs], &[instead]),
+            ] {
+                project.depend_on(manager, json!(ranges(direct)));
+                let install = &["install", "--no-frozen-lockfile"];
+                let mut command = project.command(install);
+                let out = command.env("CI", in_project.to_string()).output().unwrap();
+                let case = format!("{manager}, in the project: {in_project}, {direct:?}");
+                assert!(out.status.success(), "{case}: {out:?}");
+                let loaded = || -> Vec<String> {
+                    let names = direct.iter().map(|spec| split(spec).0);
+                    names.map(|name| project.load(name)).collect()
+                };
+                assert_eq!(loaded(), expected, "{case}");
+                project.nub(&["install", "--frozen-lockfile"]);
+                assert_eq!(loaded(), expected, "{case}, frozen");
+            }
+        }
+    }
+}
+
+/// `needs@1.1.0` brings `core@1.0.0`, whose key was the alias's, and only `b` is installed.
+#[test]
+fn an_alias_stays_its_package_where_only_another_project_changes() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("needs@1.0.0", "module.exports = 'nothing';"),
+        Package {
+            dependencies: &["core@1.0.0"],
+            ..package("needs@1.1.0", "module.exports = require('core');")
+        },
+        package("core@1.0.0", "module.exports = 'core';"),
+        package("other@1.0.0", "module.exports = 'other';"),
+    ]);
+    let needs = |range: &str| json!({ "needs": range });
+    let mut wrong = Vec::new();
+    for (manager, needed) in [
+        ("pnpm@11.29.1", "core"),
+        // An alias of any project counts for all packages.
+        ("bun@1.5.0", "other"),
+        ("nub@0.12.0", "core"),
+    ] {
+        for in_project in [false, true] {
+            for (range, command) in [
+                ("^1.0.0", &["--filter", "b", "update", "needs"][..]),
+                ("1.0.0", &["--filter", "b", "add", "needs@1.1.0"]),
+                (
+                    "1.1.0",
+                    &["install", "--no-frozen-lockfile", "--filter", "b"],
+                ),
+            ] {
+                // An update resolves `b` alone, so nothing there has the alias.
+                let needed = if command[2] == "update" {
+                    "core"
+                } else {
+                    needed
+                };
+                let a = json!({ "dependencies": ranges(&["core@npm:other@1.0.0"]) });
+                let b = json!({ "dependencies": needs("1.0.0") });
+                let project = registry.workspace(manager, &json!({}), &[("a", a), ("b", b)]);
+                let run = |args: &[&str]| {
+                    let mut command = project.command(args);
+                    let out = command.env("CI", in_project.to_string()).output().unwrap();
+                    assert!(out.status.success(), "{manager}, {args:?}: {out:?}");
+                };
+                run(&["install"]);
+                let b = json!({ "name": "b", "version": "1.0.0", "dependencies": needs(range) });
+                project.member("b").write("package.json", &b.to_string());
+                run(command);
+                let load = |member: &str, name| project.member(member).load(name);
+                let first = load("b", "needs");
+                run(&["install", "--frozen-lockfile"]);
+                let then = [load("a", "core"), load("b", "needs")];
+                if first != needed || then != ["other", needed] {
+                    let case = format!("{manager}, in the project: {in_project}, {command:?}");
+                    wrong.push(format!("{case}: {first}, frozen {then:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // In Bun it doesn't count for the root's own dependencies, though.
+    let a = json!({ "dependencies": ranges(&["core@npm:other@1.0.0"]) });
+    let project = registry.workspace("bun@1.5.0", &json!({}), &[("a", a)]);
+    project.nub(&["install"]);
+    let mut root: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+    root["dependencies"] = json!(ranges(&["core@^1.0.0"]));
+    project.write("package.json", &root.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let loaded = [project.load("core"), project.member("a").load("core")];
+    assert_eq!(loaded, ["core", "other"]);
+}
+
+/// It gets what the project has under the name, and else the package of that name, whatever is
+/// below another dependency.
+#[test]
+fn a_peer_gets_its_package_beside_an_alias_of_the_same_name_and_version() {
+    let loads_core = "module.exports = require('core');";
+    let named = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["core@npm:other@^1.0.0"],
+            ..named("aliases@1.0.0", loads_core)
+        },
+        Package {
+            dependencies: &["core@^1.0.0"],
+            ..named("needs@1.0.0", loads_core)
+        },
+        Package {
+            peers: &["core@^1.0.0"],
+            ..named("page@1.0.0", loads_core)
+        },
+        named("core@1.0.0", "module.exports = 'core';"),
+        named("other@1.0.0", "module.exports = 'other';"),
+    ]);
+    for (direct, expected, peer) in [
+        (
+            &["aliases@1.0.0", "page@1.0.0"][..],
+            &["other", "core"][..],
+            "core",
+        ),
+        (
+            &["core@npm:other@1.0.0", "needs@1.0.0", "page@1.0.0"],
+            &["other", "core", "other"],
+            "other",
+        ),
+    ] {
         let project = registry.project();
-        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": manager,
-            "dependencies": { "aliases": "1.0.0" } });
-        project.write("package.json", &manifest.to_string());
+        project.depend_on("pnpm@11.29.1", json!(ranges(direct)));
+        let loaded = || -> Vec<String> {
+            let names = direct.iter().map(|spec| split(spec).0);
+            names.map(|name| project.load(name)).collect()
+        };
         project.nub_outside_ci(&["install"]);
-        let both = ["aliases@1.0.0", "needs@1.0.0"];
-        let needed = install(manager, &project, &both);
-        assert_eq!(needed, later, "{manager:?}, added later");
-        assert_eq!(project.load("aliases"), "other", "{manager:?}");
+        assert_eq!(loaded(), expected, "{direct:?}");
+        let lockfile = project.read("pnpm-lock.yaml");
+        let copy = format!("  page@1.0.0({peer}@1.0.0):\n");
+        assert!(lockfile.contains(&copy), "{direct:?}: {lockfile}");
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(loaded(), expected, "{direct:?}, frozen");
     }
 }
 

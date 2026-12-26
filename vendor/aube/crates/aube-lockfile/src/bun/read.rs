@@ -11,6 +11,7 @@ use crate::{
     DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, PeerDepMeta,
     parse_git_spec, version_protocol,
 };
+use aube_util::named_registry::aliased_version;
 use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, OverrideSelection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -370,9 +371,10 @@ fn build_graph(
         // A package with files of its own is keyed by its source, as the
         // resolver keys it. A workspace member keeps bun's spelling: it is
         // linked where it is, under no key.
-        let dep_path = match &local_source {
-            None | Some(LocalSource::Link(_)) => format!("{name}@{version}"),
-            Some(local) => local.dep_path(&name),
+        let dep_path = match (&local_source, &alias_of) {
+            (None, Some(package)) => format!("{name}@{}", aliased_version(package, &version)),
+            (None | Some(LocalSource::Link(_)), _) => format!("{name}@{version}"),
+            (Some(local), _) => local.dep_path(&name),
         };
         key_info.insert(key.clone(), (name.clone(), dep_path.clone()));
 
@@ -735,6 +737,7 @@ fn build_graph(
         places: places.collect(),
         patches,
     };
+    graph.tell_aliases_apart();
     Ok(graph)
 }
 

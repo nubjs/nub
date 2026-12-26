@@ -5817,6 +5817,42 @@ fn write_pnpm_lockfile_uses_native_alias_shape() {
     assert_eq!(alias_pkg.alias_of.as_deref(), Some("is-odd"));
 }
 
+/// The project's row spells the alias as pnpm does, and the package has it as its key.
+#[test]
+fn an_alias_is_found_under_its_own_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &path,
+        r#"
+lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      express-fork:
+        specifier: npm:express@^4.22.1
+        version: express@4.22.1
+
+packages:
+  express-fork@4.22.1:
+    resolution: {integrity: sha512-fake}
+    aliasOf: express
+
+snapshots:
+  express-fork@4.22.1: {}
+"#,
+    )
+    .unwrap();
+
+    let graph = parse(&path).unwrap();
+
+    let keys: Vec<_> = graph.packages.keys().collect();
+    assert_eq!(keys, ["express-fork@4.22.1"]);
+    assert_eq!(graph.importers["."][0].dep_path, *keys[0]);
+    assert_eq!(graph.packages[keys[0]].registry_name(), "express");
+}
+
 #[test]
 fn parse_synthesizes_npm_alias_from_pnpm_v9_lockfile() {
     // pnpm v9 encodes npm-aliases implicitly (importer key is the

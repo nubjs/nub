@@ -1,6 +1,5 @@
 //! Optional packages whose archives an install goes without.
 
-use super::index_remap::strip_peer_context_suffix;
 use aube_lockfile::{LockedPackage, LockfileGraph, LockfileKind, resolve_dep_edge};
 use aube_resolver::platform::optional_only_packages;
 use aube_resolver::{AddedLater, Unfetched, leave_out_unfetched};
@@ -38,7 +37,7 @@ pub(super) struct UnfetchedArchives {
     graph: Arc<LockfileGraph>,
     is_bun: bool,
     resolves: bool,
-    /// By the packages' keys without peers.
+    /// By [`LockedPackage::archive_key`].
     failed: BTreeMap<String, Unfetched>,
 }
 
@@ -64,14 +63,9 @@ impl UnfetchedArchives {
         }
     }
 
-    /// Goes without the package at `dep_path`, whose fetch came to `error`, or gives that back
-    /// if the install can't.
-    pub(super) fn go_without(
-        &mut self,
-        dep_path: &str,
-        error: miette::Report,
-    ) -> miette::Result<()> {
-        let key = strip_peer_context_suffix(dep_path);
+    /// Goes without the archive `key`, whose fetch came to `error`, or gives that back if the
+    /// install can't.
+    pub(super) fn go_without(&mut self, key: &str, error: miette::Report) -> miette::Result<()> {
         if !self.can_lack(key) {
             return Err(error);
         }
@@ -80,14 +74,13 @@ impl UnfetchedArchives {
         Ok(())
     }
 
-    pub(super) fn contains(&self, dep_path: &str) -> bool {
-        let key = strip_peer_context_suffix(dep_path);
-        self.failed.contains_key(key)
+    pub(super) fn contains(&self, package: &LockedPackage) -> bool {
+        self.failed.contains_key(&package.archive_key())
     }
 
     fn can_lack(&self, key: &str) -> bool {
         let packages = &self.graph.packages;
-        let is_it = |dep_path: &str| strip_peer_context_suffix(dep_path) == key;
+        let is_it = |package: &LockedPackage| package.archive_key() == key;
         let requires_it = |package: &LockedPackage| {
             let required = package.dependencies.iter();
             required
@@ -95,18 +88,18 @@ impl UnfetchedArchives {
                 .filter_map(|(name, tail)| {
                     resolve_dep_edge(name, tail, |k| packages.contains_key(k))
                 })
-                .any(|child| is_it(&child))
+                .any(|child| is_it(&packages[&child]))
         };
         let optional = optional_only_packages(&self.graph);
-        let mut entries = packages.iter().filter(|(dep_path, _)| is_it(dep_path));
+        let mut entries = packages.iter().filter(|(_, package)| is_it(package));
         let mut found = self.graph.found_by_npm_copies().into_values().flatten();
-        packages.keys().any(|dep_path| is_it(dep_path))
+        packages.values().any(is_it)
             // The lockfile entry gets its checksum from the archive if the registry has none.
             && entries.all(|(dep_path, package)| {
                 optional.contains(dep_path) && !(self.resolves && package.integrity.is_none())
             })
             // The graph doesn't say whether these are required.
-            && !found.any(|(_, dep_path)| is_it(dep_path))
+            && !found.any(|(_, dep_path)| packages.get(dep_path).is_some_and(is_it))
             && !(self.is_bun && packages.values().any(requires_it))
     }
 
@@ -117,13 +110,15 @@ impl UnfetchedArchives {
         graph: &mut LockfileGraph,
         later: AddedLater,
     ) -> miette::Result<bool> {
-        let missing = graph.packages.keys().filter(|key| self.contains(key));
-        let missing: Vec<String> = missing.cloned().collect();
+        let archives = graph.packages.iter();
+        let archives = archives.map(|(key, package)| (key.clone(), package.archive_key()));
+        let missing = archives.filter(|(_, archive)| self.failed.contains_key(archive));
+        let missing: BTreeMap<String, String> = missing.collect();
         if missing.is_empty() {
             return Ok(false);
         }
-        let why = |key: &str| &self.failed[strip_peer_context_suffix(key)];
-        leave_out_unfetched(graph, missing, why, later)
+        let why = |key: &str| &self.failed[&missing[key]];
+        leave_out_unfetched(graph, missing.keys().cloned().collect(), why, later)
             .map_err(|key| miette!("failed to fetch {key}, which this install needs"))?;
         Ok(true)
     }
@@ -199,7 +194,12 @@ mod tests {
         ] {
             let unfetched = UnfetchedArchives::of(graph(), kind, resolves);
             let names = ["both", "needed", "part", "tool", "unknown", "unsigned"];
-            let lacking = names.map(|name| (name, unfetched.can_lack(&format!("{name}@1.0.0"))));
+            let lacking = names.map(|name| {
+                (
+                    name,
+                    unfetched.can_lack(&format!("{name}@npm:{name}@1.0.0")),
+                )
+            });
             let lacking = lacking
                 .into_iter()
                 .filter_map(|(name, can)| can.then_some(name));

@@ -1,7 +1,7 @@
 use super::dep_path::{
-    PATCH_HASH_MARKER, dep_path_tail, outer_paren_segments, parse_dep_path, peerless_alias_target,
-    rewrite_peer_suffix, rewrite_snapshot_alias_deps, split_peer_suffix, strip_patch_hash_suffix,
-    version_to_dep_path,
+    PATCH_HASH_MARKER, alias_tail, dep_path_tail, outer_paren_segments, parse_dep_path,
+    peerless_alias_target, rewrite_peer_suffix, rewrite_snapshot_alias_deps, split_peer_suffix,
+    strip_patch_hash_suffix, version_to_dep_path,
 };
 use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
 use super::raw::{
@@ -14,7 +14,7 @@ use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
     ParseOptions, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match, parse_git_spec,
 };
-use aube_util::named_registry::split_registry_version;
+use aube_util::named_registry::{split_registry_version, unaliased_version};
 use aube_util::path::normalize_lexical;
 use aube_util::url::without_credentials;
 use std::borrow::Cow;
@@ -572,7 +572,8 @@ pub(crate) fn parse_str(
                     .find('(')
                     .map(|i| &info.version[i..])
                     .unwrap_or("");
-                let alias_dep_path = format!("{name}@{resolved}{peer_suffix}");
+                let resolved = format!("{resolved}{peer_suffix}");
+                let alias_dep_path = format!("{name}@{}", alias_tail(&real_name, &resolved));
                 let real_dep_path = info.version.clone();
                 alias_remaps.push((
                     alias_dep_path.clone(),
@@ -1148,6 +1149,12 @@ pub(crate) fn parse_str(
         let Some(real_pkg) = packages
             .get(&real_dep_path)
             .or_else(|| peerless_alias_target(&packages, &real_dep_path))
+            .or_else(|| {
+                // An edge can name the package that a file of an older Nub keys by the alias.
+                let version = unaliased_version(dep_path_tail(&alias_dep_path, &alias_name));
+                let keyed = packages.get(&version_to_dep_path(&alias_name, version))?;
+                (keyed.alias_of.as_ref() == Some(&real_name)).then_some(keyed)
+            })
         else {
             return Err(Error::parse(
                 path,
@@ -1584,6 +1591,7 @@ pub(crate) fn parse_str(
     };
     super::excluded_links::restore(&mut graph, project_dir, options.plain_ranges);
     graph.read_registries(&aube_util::engine_context().named_registries);
+    graph.tell_aliases_apart();
     Ok(graph)
 }
 

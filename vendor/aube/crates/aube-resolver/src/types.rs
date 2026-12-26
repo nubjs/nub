@@ -411,6 +411,19 @@ impl ResolvedPackage {
         self.alias_of.as_deref().unwrap_or(&self.name)
     }
 
+    /// See [`aube_lockfile::LockedPackage::archive_key`].
+    pub fn archive_key(&self) -> String {
+        let package = aube_lockfile::LockedPackage {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            alias_of: self.alias_of.clone(),
+            local_source: self.local_source.clone(),
+            dep_path: self.dep_path.clone(),
+            ..Default::default()
+        };
+        package.archive_key()
+    }
+
     /// See [`aube_lockfile::LockedPackage::named_registry`].
     pub fn named_registry(&self) -> Option<&str> {
         aube_lockfile::registry_in_key(&self.name, &self.dep_path)

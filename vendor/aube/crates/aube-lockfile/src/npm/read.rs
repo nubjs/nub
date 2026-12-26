@@ -2,6 +2,7 @@ use crate::{
     DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, LockfileSettings,
     UnlinkedMember,
 };
+use aube_util::named_registry::aliased_version;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -412,10 +413,13 @@ fn build_graph(
                         })
                     })
             });
-            let dep_path = local_source.as_ref().map_or_else(
-                || format!("{install_name}@{version}"),
-                |l| l.dep_path(&install_name),
-            );
+            let dep_path = match (&local_source, &alias_of) {
+                (Some(local), _) => local.dep_path(&install_name),
+                (None, Some(package)) => {
+                    format!("{install_name}@{}", aliased_version(package, &version))
+                }
+                (None, None) => format!("{install_name}@{version}"),
+            };
             (entry, version.clone(), dep_path, local_source)
         };
         install_path_info.insert(
@@ -949,6 +953,7 @@ fn build_graph(
             graph.recorded_projects.insert(path.clone(), recorded);
         }
     }
+    graph.tell_aliases_apart();
     Ok(graph)
 }
 

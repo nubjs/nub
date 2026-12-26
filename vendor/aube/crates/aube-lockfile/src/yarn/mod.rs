@@ -78,11 +78,12 @@ pub(crate) fn parse_str(
     content: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
-    if is_berry(content) {
-        berry::parse_berry_str(path, content, manifest)
-    } else {
-        classic::parse_classic_str(path, content, manifest)
-    }
+    let mut graph = match is_berry(content) {
+        true => berry::parse_berry_str(path, content, manifest)?,
+        false => classic::parse_classic_str(path, content, manifest)?,
+    };
+    graph.tell_aliases_apart();
+    Ok(graph)
 }
 
 /// True when `content` looks like a yarn berry (v2+) lockfile.

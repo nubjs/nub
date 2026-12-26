@@ -5,6 +5,7 @@ use crate::{
     DepType, DirectDep, EXTRA_PRESERVE_TARBALL_URL, Error, LocalSource, LockedPackage,
     LockfileGraph, RemoteTarballSource, SectionPrecedence,
 };
+use aube_util::named_registry::aliased_version;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -175,9 +176,10 @@ pub(super) fn parse_classic_str(
                 .into_iter()
                 .find_map(|s| parse_npm_alias_real_name(s))
                 .filter(|real| *real != name);
-            let dep_path = match &local_source {
-                Some(src) => src.dep_path(&name),
-                None => format!("{name}@{version}"),
+            let dep_path = match (&local_source, &alias_of) {
+                (Some(src), _) => src.dep_path(&name),
+                (None, Some(package)) => format!("{name}@{}", aliased_version(package, &version)),
+                (None, None) => format!("{name}@{version}"),
             };
 
             for spec in specs {

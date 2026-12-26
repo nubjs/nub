@@ -1,50 +1,31 @@
 use std::collections::BTreeMap;
 
-/// Re-key a canonical-indexed indices map to match the peer-contextualized
-/// dep_paths in `graph`. Each contextualized entry points at the same
-/// underlying files as its canonical name@version. Move each index into
-/// one placement; only additional peer contexts need a copy.
-pub(super) fn remap_indices_to_contextualized(
-    mut canonical_indices: BTreeMap<String, aube_store::PackageIndex>,
-    graph: &aube_lockfile::LockfileGraph,
-) -> BTreeMap<String, aube_store::PackageIndex> {
+/// Where `graph` has each archive that a resolve streams, by what that goes by there
+/// ([`LockedPackage::archive_key`](aube_lockfile::LockedPackage::archive_key)). Peers bind
+/// after that, and one archive can have several copies.
+pub(super) fn placements(graph: &aube_lockfile::LockfileGraph) -> BTreeMap<String, Vec<&str>> {
     let mut placements: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (dep_path, pkg) in &graph.packages {
-        let canonical_key = pkg.source_key();
-        // The peer-context pass appends a `(peer@ver)` suffix (or a
-        // parenthesized `(<short-hash>)` when it exceeds the cap) onto a
-        // package's canonical dep_path. Source-backed deps (git /
-        // remote tarball / file) are streamed from the resolver — and
-        // therefore keyed in `canonical_indices` — under their
-        // *source-coordinate* dep_path (`name@git+<short>`), not their
-        // `source_key()`. So once such a dep picks up a peer
-        // suffix, neither the contextualized `dep_path` (carries the
-        // suffix) nor `source_key()` (semver, not the git coordinate)
-        // matches the streamed key, and the index would be silently
-        // dropped — later tripping `ERR_AUBE_MISSING_PACKAGE_INDEX` in
-        // the linker's global-virtual-store pass. Stripping the suffix
-        // recovers the exact canonical coordinate the index was stored
-        // under (the peer-context pass builds the key as
-        // `{canonical_base}{suffix}`, so this is its precise inverse).
-        let canonical_dep_path = strip_peer_context_suffix(dep_path);
-        if let Some((key, _)) = canonical_indices
-            .get_key_value(dep_path)
-            .or_else(|| canonical_indices.get_key_value(canonical_dep_path))
-            .or_else(|| canonical_indices.get_key_value(&canonical_key))
-        {
-            placements.entry(key.clone()).or_default().push(dep_path);
-        }
+        let placements = placements.entry(pkg.archive_key()).or_default();
+        placements.push(dep_path);
     }
     placements.retain(|_, dep_paths| {
         share_an_archive(dep_paths.iter().map(|dep_path| &graph.packages[*dep_path]))
     });
-    // Resolve all keys before removing indexes: an exact key can also be
-    // another placement's canonical fallback.
+    placements
+}
+
+/// Move the index of each archive that was streamed to where `graph` has it. Only further
+/// copies need a copy of that.
+pub(super) fn remap_indices_to_contextualized(
+    mut streamed: BTreeMap<String, aube_store::PackageIndex>,
+    graph: &aube_lockfile::LockfileGraph,
+) -> BTreeMap<String, aube_store::PackageIndex> {
     let mut out = BTreeMap::new();
-    for (key, dep_paths) in placements {
-        let index = canonical_indices.remove(&key).expect("resolved index");
-        let mut dep_paths = dep_paths.into_iter();
-        let last = dep_paths.next_back().expect("at least one placement");
+    for (key, mut dep_paths) in placements(graph) {
+        let (Some(index), Some(last)) = (streamed.remove(&key), dep_paths.pop()) else {
+            continue;
+        };
         for dep_path in dep_paths {
             out.insert(dep_path.to_owned(), index.clone());
         }
@@ -57,7 +38,7 @@ pub(super) fn remap_indices_to_contextualized(
 /// Two projects that each have a lockfile can lock different ones for a version. What was
 /// streamed doesn't say whose it is, so neither takes it, and the fetch after the resolve
 /// gets each by the checksum its own lockfile has.
-pub(super) fn share_an_archive<'a>(
+fn share_an_archive<'a>(
     placements: impl Iterator<Item = &'a aube_lockfile::LockedPackage>,
 ) -> bool {
     let mut archives = placements.map(|pkg| pkg.integrity.as_deref());
@@ -100,6 +81,8 @@ mod tests {
         .collect()
     }
 
+    const FOO: &str = "foo@npm:foo@1.0.0";
+
     #[test]
     fn moves_single_placement_and_clones_additional_peers() {
         let original = index("original");
@@ -116,8 +99,7 @@ mod tests {
                 },
             );
         }
-        let mut output =
-            remap_indices_to_contextualized([("foo@1.0.0".into(), original)].into(), &graph);
+        let mut output = remap_indices_to_contextualized([(FOO.into(), original)].into(), &graph);
         assert_eq!(output.len(), 2);
         assert_eq!(
             output["foo@1.0.0(peer@2)"]["package.json"]
@@ -153,7 +135,7 @@ mod tests {
                 },
             );
         }
-        let streamed = ["foo@1.0.0", "bar@1.0.0"].map(|key| (key.into(), index(key)));
+        let streamed = [FOO, "bar@npm:bar@1.0.0"].map(|key| (key.into(), index(key)));
         let output = remap_indices_to_contextualized(streamed.into(), &graph);
         assert_eq!(
             output.keys().collect::<Vec<_>>(),
@@ -161,43 +143,32 @@ mod tests {
         );
     }
 
+    /// Which of the two has the plain key isn't known while they are streamed, so that is
+    /// nobody's.
     #[test]
-    fn resolves_exact_and_fallback_keys_before_moving() {
-        let mut graph = LockfileGraph::default();
-        for path in [
-            "foo@1.0.0",
-            "foo@1.0.0(peer@1)",
-            "foo@1.0.0(peer@2)",
-            "alias",
+    fn an_alias_and_the_package_of_its_name_get_their_own_files() {
+        for (of_foo, of_alias) in [
+            ("foo@1.0.0", "foo@npm:alt@1.0.0"),
+            ("foo@1.0.0(peer@1)", "foo@npm:alt@1.0.0(peer@1)"),
         ] {
-            graph.packages.insert(
-                path.into(),
-                LockedPackage {
+            let mut graph = LockfileGraph::default();
+            for (path, alias_of) in [(of_foo, None), (of_alias, Some("alt".to_string()))] {
+                let package = LockedPackage {
                     name: "foo".into(),
                     version: "1.0.0".into(),
                     dep_path: path.into(),
+                    alias_of,
                     ..Default::default()
-                },
-            );
-        }
-        let canonical = index("canonical");
-        let exact = index("exact");
-        let output = remap_indices_to_contextualized(
-            [
-                ("foo@1.0.0".into(), canonical),
-                ("foo@1.0.0(peer@1)".into(), exact),
-                ("unused@1.0.0".into(), index("unused")),
-            ]
-            .into(),
-            &graph,
-        );
-        assert_eq!(output.len(), 4);
-        assert_eq!(
-            output["foo@1.0.0(peer@1)"]["package.json"].hex_hash,
-            "exact"
-        );
-        for key in ["foo@1.0.0", "foo@1.0.0(peer@2)", "alias"] {
-            assert_eq!(output[key]["package.json"].hex_hash, "canonical");
+                };
+                graph.packages.insert(path.into(), package);
+            }
+            let streamed = [FOO, "foo@npm:alt@1.0.0", "foo@1.0.0"];
+            let streamed = streamed.map(|key| (key.into(), index(key)));
+            let output = remap_indices_to_contextualized(streamed.into(), &graph);
+            assert_eq!(output.len(), 2);
+            assert_eq!(output[of_foo]["package.json"].hex_hash, FOO);
+            let of_alias = &output[of_alias]["package.json"].hex_hash;
+            assert_eq!(of_alias, "foo@npm:alt@1.0.0");
         }
     }
 }

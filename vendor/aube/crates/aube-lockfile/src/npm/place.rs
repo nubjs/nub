@@ -250,7 +250,8 @@ impl Need<'_> {
 
 /// The name of a canonical `name@version` key.
 fn key_name(key: &str) -> &str {
-    key.rsplit_once('@').map_or(key, |(name, _)| name)
+    let end = key.get(1..).and_then(|rest| rest.find('@'));
+    end.map_or(key, |end| &key[..end + 1])
 }
 
 /// Packages by install path, as canonical keys, with the paths that hold each

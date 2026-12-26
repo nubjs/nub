@@ -204,7 +204,8 @@ fn discover_branch_lockfiles(project_dir: &Path, (stem, ext): (&str, &str)) -> V
 
 /// Merge `src` into `dst`. Conflicts on `packages` are recorded into
 /// `report.conflicts` and resolved by keeping the higher-semver entry.
-fn merge_into(dst: &mut LockfileGraph, src: LockfileGraph, report: &mut MergeReport) {
+fn merge_into(dst: &mut LockfileGraph, mut src: LockfileGraph, report: &mut MergeReport) {
+    src.tell_aliases_apart_beside(Some(dst));
     // Packages: same `dep_path` with different `version` or `integrity`
     // is a conflict; resolve by higher semver.
     for (dep_path, incoming) in src.packages {
@@ -426,6 +427,7 @@ fn merge_into(dst: &mut LockfileGraph, src: LockfileGraph, report: &mut MergeRep
             }
         }
     }
+    dst.tell_aliases_apart();
 }
 
 fn merge_direct_deps(
@@ -633,6 +635,39 @@ mod tests {
         assert!(dst.packages.contains_key("a@1.0.0"));
         assert!(dst.packages.contains_key("b@2.0.0"));
         assert!(report.conflicts.is_empty());
+    }
+
+    #[test]
+    fn merge_into_keeps_an_alias_and_the_package_of_its_name_and_version() {
+        let core = |alias_of: Option<&str>| {
+            let dep_path = "core@1.0.0".to_string();
+            let package = LockedPackage {
+                name: "core".into(),
+                version: "1.0.0".into(),
+                integrity: Some(format!("sha512-{alias_of:?}")),
+                alias_of: alias_of.map(str::to_string),
+                dep_path: dep_path.clone(),
+                ..Default::default()
+            };
+            LockfileGraph {
+                packages: [(dep_path, package)].into(),
+                ..Default::default()
+            }
+        };
+        for (ours, theirs) in [(None, Some("other")), (Some("other"), None)] {
+            let (mut merged, mut report) = (core(ours), MergeReport::default());
+            merge_into(&mut merged, core(theirs), &mut report);
+            let packages = merged.packages.iter();
+            let packages: Vec<_> = packages
+                .map(|(key, it)| (key.as_str(), it.alias_of.as_deref()))
+                .collect();
+            let expected = [
+                ("core@1.0.0", None),
+                ("core@npm:other@1.0.0", Some("other")),
+            ];
+            assert_eq!(packages, expected, "{ours:?} and {theirs:?}");
+            assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+        }
     }
 
     #[test]

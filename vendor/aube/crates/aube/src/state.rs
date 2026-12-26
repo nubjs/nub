@@ -674,7 +674,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`links_outdated`] then says which trees it changed, and they
 /// are linked again.
-const LINKS_REVISION: u32 = 9;
+const LINKS_REVISION: u32 = 11;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles, and `asks_a_registry`
@@ -742,10 +742,16 @@ fn links_outdated(
     // filed under. And a package that depends on another version of itself was not
     // linked to it.
     let is_unlinked = aube_lockfile::pnpm::has_dependent_on_itself;
-    revision < 9
+    if revision < 9
         && (has_copies_beside_the_lockfile(project_dir)
             || read_build_keys(project_dir).is_none_or(|keys| keys.names_any())
             || some_lockfile(project_dir, member_lockfiles, is_unlinked))
+    {
+        return true;
+    }
+    // 11: an alias and another package of its name and version were one package.
+    let had_one_of_two = aube_lockfile::pnpm::has_alias_of_a_taken_name;
+    revision < 11 && some_lockfile(project_dir, member_lockfiles, had_one_of_two)
 }
 
 /// Whether the virtual store has a copy of a workspace project from before the lockfile
@@ -4226,6 +4232,37 @@ mod tests {
             let text = format!("  {package}:\n    dependencies:\n      {dependency}: 1.1.0\n");
             std::fs::write(&lockfile, text).expect("lockfile should write");
             assert_eq!(outdated(kind, &layout), is_outdated, "{package}");
+        }
+        // Revision 11 changed only which package an alias is that has the name and version of
+        // another one.
+        layout.links_revision = 10;
+        for (dependency, package, is_outdated) in [
+            ("version: alt@1.1.0", "inner@1.1.0: {}", true),
+            (
+                "version: alt@1.1.0(p@1.0.0)",
+                "'inner@1.1.0(p@2.0.0)':",
+                true,
+            ),
+            (
+                "version: '@s/alt@1.1.0'",
+                "d@1.0.0:\n      inner: b@1.1.0",
+                true,
+            ),
+            (
+                "version: alt@1.1.0",
+                "d@1.0.0:\n      inner: alt@1.1.0",
+                false,
+            ),
+            ("version: alt@1.1.0", "inner@1.1.1: {}", false),
+            ("version: 1.1.0", "inner@1.1.0: {}", false),
+        ] {
+            let text = format!("      inner:\n        {dependency}\nsnapshots:\n  {package}\n");
+            std::fs::write(&lockfile, text).expect("lockfile should write");
+            assert_eq!(
+                outdated(kind, &layout),
+                is_outdated,
+                "{dependency}, {package}"
+            );
         }
         std::fs::remove_file(lockfile).expect("lockfile should remove");
 
