@@ -1543,6 +1543,39 @@ async fn a_relock_binds_one_version_for_every_range_a_member_declares() {
     }
 }
 
+/// Another member depends on 2.0.0 itself, and `any` takes only that. pnpm 10 binds the
+/// highest version to a range such as `^1.0.0`, but not to the one version an override names.
+#[tokio::test]
+async fn a_relock_keeps_the_one_version_that_a_peer_takes_for_pnpm_10() {
+    let packuments = [
+        ("any".to_string(), required_peer("any", "backend", "^2.0.0")),
+        ("old".to_string(), required_peer("old", "backend", "^1.0.0")),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ];
+    let overrides = OverrideMap::from([("old>backend".to_string(), "1.0.0".to_string())]);
+    let alone: &[(&str, &str)] = &[("old", "1.0.0")];
+    let beside_any: &[(&str, &str)] = &[("any", "1.0.0"), ("old", "1.0.0")];
+    for deps in [alone, beside_any] {
+        let mut resolver = resolver(packuments.clone())
+            .with_overrides(overrides.clone())
+            .with_peer_hoisting(PeerHoisting::Pnpm10);
+        let project = [
+            ("packages/a", deps),
+            ("packages/b", &[("backend", "2.0.0")]),
+        ];
+        let mut locked = None;
+        for round in ["fresh", "relocked", "relocked again"] {
+            let graph = relock(&mut resolver, &project, locked).await;
+            let old = direct(&graph, "packages/a", "old");
+            assert_eq!(old, Some("old@1.0.0(backend@1.0.0)"), "{round}, {deps:?}");
+            locked = Some(graph);
+        }
+    }
+}
+
 /// The copy of `debug` without `color` gave way to the one beside it, so every copy the
 /// lockfile holds binds the version out of range. `tool` was named before that.
 #[tokio::test]

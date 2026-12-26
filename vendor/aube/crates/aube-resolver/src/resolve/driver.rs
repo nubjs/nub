@@ -5258,15 +5258,24 @@ impl<'a> ResolveDriver<'a> {
             // tree has.
             RecordedBinding::InRange => {
                 self.importer_versions();
-                if self.is_outranked(&edge, &range, optional) {
+                let is_one_version = node_semver::Version::parse(&range).is_ok();
+                if !self.is_outranked(&edge, &range, optional) {
+                    self.keep_recorded_peer(edge);
+                } else if is_one_version
+                    && !optional
+                    && self.resolver.peer_hoisting == PeerHoisting::Pnpm10
+                {
+                    // Such a range takes no other version (`isExactVersion` in pnpm's
+                    // `hoistPeers`), so the peer is looked for as on a fresh resolve. The peer
+                    // pass would bind the highest there is, and the next resolve undo it.
+                    self.park_lost_peer(edge, range);
+                } else {
                     let binding = RecordedBinding::Replace(edge.range.clone());
                     self.defer_peer(RecordedPeer {
                         edge,
                         range,
                         binding,
                     });
-                } else {
-                    self.keep_recorded_peer(edge);
                 }
             }
             RecordedBinding::OutOfRange => self.keep_recorded_peer(edge),
