@@ -1,4 +1,4 @@
-use miette::IntoDiagnostic;
+use crate::diagnostic::IntoDiagnostic;
 use miette::miette;
 use std::ffi::OsString;
 use std::path::PathBuf;

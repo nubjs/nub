@@ -16,11 +16,12 @@
 
 use super::DepFilter;
 use super::specifier;
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
 use aube_registry::{Packument, RegistryPackage};
 use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use node_semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;

@@ -17,11 +17,12 @@ use crate::commands::{
     LifecycleScripts, pack, packument_cache_dir, resolve_virtual_store_dir,
     resolve_virtual_store_dir_max_length,
 };
+use crate::diagnostic::IntoDiagnostic;
 use crate::progress::InstallProgress;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_lockfile::registry_in_key;
 use aube_registry::RegistryPackage;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 

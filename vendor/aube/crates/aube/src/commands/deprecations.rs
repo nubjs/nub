@@ -10,11 +10,12 @@
 
 use super::{locked_package, make_client, packument_cache_dir};
 use crate::deprecations::{DeprecationRecord, classify};
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{LockedPackage, LockfileGraph, dep_type_label};
 use aube_registry::{Packument, RegistryPackage};
 use aube_resolver::is_deprecation_allowed;
 use clx::style;
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;

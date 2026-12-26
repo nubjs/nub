@@ -371,8 +371,9 @@ impl<'a> ResolveDriver<'a> {
         let installs_peer = |manifest: &PackageJson, peer: &str| {
             auto_install_peers && (optional_peers || !manifest.peer_dependency_is_optional(peer))
         };
+        // Where the projects' optional peers are installed anyway, their ranges count.
         let kept_peers = match existing {
-            Some(locked) if auto_install_peers => {
+            Some(locked) if auto_install_peers && !optional_peers => {
                 kept_optional_peers(manifests, locked, &resolver.unlocked)
             }
             _ => Vec::new(),

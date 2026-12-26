@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 /// Read and parse `package.json` at `manifest_path` with the standard
 /// miette-wrapped error message used across commands.

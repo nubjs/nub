@@ -21,8 +21,9 @@
 use super::filtering::StripFields;
 use super::injection::{Injection, InjectionPlan};
 use crate::commands::CatalogMap;
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::catalogs::catalog_range;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

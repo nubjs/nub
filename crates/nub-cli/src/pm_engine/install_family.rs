@@ -124,9 +124,10 @@ use anyhow::Result;
 use aube::commands::install::{
     DepSelection, FrozenMode, FrozenOverride, InstallArgs, InstallOptions,
 };
+use aube::diagnostic::IntoDiagnostic as _;
 use aube_lockfile::LockfileKind;
 use aube_workspace::selector::EffectiveFilter;
-use miette::{IntoDiagnostic as _, WrapErr as _, miette};
+use miette::{WrapErr as _, miette};
 
 use super::min_release_age::{AgeGateFlags, HiddenAgeGateFlags, ResolveAgeFlags};
 use super::platform_flags::{HiddenPlatformFlags, PlatformFlags};
@@ -1265,14 +1266,9 @@ fn import_to_pnpm_lock(force: bool, output: &super::output::OutputFlags) -> miet
         return Err(miette!("{why}"));
     }
 
-    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root)
-        .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;
-
-    // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
-    // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
-    // contextualized here or nothing downstream ever restores the edges (#453).
     let per_project = destinations.len() > 1;
-    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root, per_project);
+    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root, per_project)
+        .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;
 
     let write = aube::commands::install::write_imported_lockfile;
     let written = write(&root, &graph, &destinations, LockfileKind::Pnpm)?;

@@ -31,7 +31,8 @@
 //! `remove -g` / `list -g` walk the hash symlinks in `<pkg_dir>` to find
 //! installed packages.
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

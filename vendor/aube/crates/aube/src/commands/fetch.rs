@@ -9,8 +9,9 @@
 
 use super::locked_versions::{LockedGate, LockedPolicy};
 use super::{install, make_client};
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockedPackage;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 
 #[derive(Debug, usage_rs::Args)]

@@ -18,7 +18,8 @@
 //! Unlike `aube ci`, `clean` never reinstalls — it's a pure "wipe the
 //! tree" command.
 
-use miette::{Context, IntoDiagnostic};
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CleanArgs {

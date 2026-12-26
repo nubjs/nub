@@ -1,8 +1,9 @@
 use super::add_supply_chain::AdvisoryVerdict;
 use super::locked_versions::{LockedGate, LockedPolicy, runs_scripts_when_fetched};
 use super::{make_client, specifier};
+use crate::diagnostic::IntoDiagnostic;
 use crate::progress::InstallProgress;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 

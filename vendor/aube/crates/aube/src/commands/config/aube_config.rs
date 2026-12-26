@@ -1,6 +1,7 @@
 use super::{literal_aliases, setting_for_key, settings_meta};
 use crate::commands::npmrc::symlink_target_or_self;
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 use yaml_serde::Value as YamlValue;

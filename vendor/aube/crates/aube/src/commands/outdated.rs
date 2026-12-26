@@ -19,10 +19,11 @@ use super::{
     DepFilter, NamedRequests, locked_package, make_client, packument_cache_dir,
     packument_full_cache_dir,
 };
+use crate::diagnostic::IntoDiagnostic;
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, DirectDep, LockfileKind, dep_type_label};
 use aube_registry::{Packument, RegistryPackage};
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use serde::Serialize;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};

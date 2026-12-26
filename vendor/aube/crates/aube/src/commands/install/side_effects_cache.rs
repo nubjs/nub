@@ -1,5 +1,6 @@
+use crate::diagnostic::IntoDiagnostic;
 use aube_util::tree_lock::{Attempt, TreeLock};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use sha2::Digest;
 
 /// Filename prefix of the installer-owned marker the side-effects cache

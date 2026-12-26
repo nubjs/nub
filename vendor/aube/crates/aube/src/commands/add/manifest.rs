@@ -3,12 +3,13 @@ use super::request::{Named, Project, Request, place};
 use super::spec::{ParsedPkgSpec, local_path};
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
 use crate::commands::specifier::{self, Asked};
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::RegistryPackage;
 use aube_resolver::{Pick, PickResult, TrustRules, pick_past_downgrade};
 use aube_util::AddConvention;
 use aube_util::pkg::MemberPick;
 use aube_util::pkg::catalog_name;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 use std::path::Path;
 

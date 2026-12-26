@@ -213,6 +213,18 @@ The tools disagree most when the root has a version out of range. With `react` 1
 
 pnpm's rule for optional peers would therefore move them in a project Bun or Yarn installed, on a frozen install as well, and its rule for required ones would break npm's nesting in a fresh resolve.
 
+## A project's own peers
+
+What a project itself has in `peerDependencies`, and in no other section, is installed by some package managers and not by others.
+
+| Package manager | A required peer | An optional peer |
+| --- | --- | --- |
+| pnpm 10, 11 and 12 | Installed | Installed, if it has a range |
+| npm 11, Bun 1.3 and 1.5 | Installed | Left out |
+| Yarn 1.22 and 4.19 | Left out | Left out |
+
+Without a peer that they install, pnpm's frozen install and `npm ci` refuse a lockfile, and Bun's frozen install leaves the peer out. pnpm refuses one outside the range as well. So a conversion resolves the peers that the new package manager installs and the lockfile lacks, and with them an optional one from a `bun.lock` that the range has moved away from. [[vendor/aube/crates/aube/src/commands/install/folders.rs#resolve_folders_and_peers]] does it against the locked versions, and nothing else moves. If a peer can't be resolved, the conversion warns and goes on without it.
+
 ## A repair pnpm does not know about
 
 An optional peer from Nub's compatibility database repairs an undeclared import, and pnpm has no such entry. So it adds no copy that pnpm would not install, and no lockfile holds it.
@@ -262,4 +274,5 @@ Revision history.
 - 2026-12-23 — Added which version and which optional peers Bun keeps, and what a conversion does with them.
 - 2026-12-23 — The compatibility database's edges are added to the tree of every install and to no lockfile. The page had them added to the resolved graph, and so written into the lockfile.
 - 2026-12-23 — Added how a copy of an injected project is resolved, and when it becomes a link.
+- 2026-12-23 — Added which of its own peers a project gets from each package manager, and that a conversion adds them.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.

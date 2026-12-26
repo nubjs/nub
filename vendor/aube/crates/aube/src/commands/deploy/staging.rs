@@ -9,8 +9,9 @@ use super::injection::{materialize_injections, plan_injections};
 use super::rewrite::{DeployRoot, rewrite_local_refs};
 use crate::commands::CatalogMap;
 use crate::commands::pack::collect_package_files;
+use crate::diagnostic::IntoDiagnostic;
 use crate::patches::ResolvedPatch;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

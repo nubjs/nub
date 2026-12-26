@@ -1,5 +1,6 @@
 use super::lockfile_dir::guard_against_foreign_importers;
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 pub(super) struct InstallLayoutConfig {
     pub(super) lockfile_dir: std::path::PathBuf,
