@@ -876,6 +876,19 @@ impl EngineContext {
         self.pnpm_has_change((28, 0), (6, 0)) && !self.pnpm_reaches((12, 30, 0))
     }
 
+    /// Whether the project's pnpm installs without an optional dependency when its trust
+    /// policy refuses every version, as pnpm 12 does. One that a project or a local package
+    /// declares (`own`) stops the install since 12.30.
+    pub fn lacks_refused_optional(&self, own: bool) -> bool {
+        self.pnpm_reaches((12, 0, 0)) && !(own && self.pnpm_reaches((12, 30, 0)))
+    }
+
+    /// Whether the project's pnpm also installs without an optional dependency that only
+    /// requires what the trust policy refuses, as it does since 12.9.
+    pub fn lacks_what_needs_refused(&self) -> bool {
+        self.pnpm_reaches((12, 9, 0))
+    }
+
     /// Whether the project's pnpm has a change that a release of 11 and one of 12 brought,
     /// each given by its minor and patch.
     pub fn pnpm_has_change(&self, in_11: (u64, u64), in_12: (u64, u64)) -> bool {
@@ -988,6 +1001,31 @@ mod tests {
             };
             let answer = context.frozen_skips_unresolved_optionals();
             assert_eq!(answer, skips, "{declared:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_trust_policy_refuses_is_left_out_by_the_pnpm_releases_that_do() {
+        for (declared, of_package, own, above) in [
+            (None, true, false, true),
+            (Some("11.29.1"), false, false, false),
+            (Some("12.0.0"), true, true, false),
+            (Some("12.8.2"), true, true, false),
+            (Some("12.9.0"), true, true, true),
+            (Some("12.29.0"), true, true, true),
+            (Some("12.30.0"), true, false, true),
+            (Some("^12.0.0"), true, false, true),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            let answer = (
+                context.lacks_refused_optional(false),
+                context.lacks_refused_optional(true),
+                context.lacks_what_needs_refused(),
+            );
+            assert_eq!(answer, (of_package, own, above), "{declared:?}");
         }
     }
 

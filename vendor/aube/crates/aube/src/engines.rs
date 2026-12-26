@@ -11,7 +11,10 @@
 //!
 //! Mismatches are surfaced as warnings by default; when `engine-strict`
 //! is set in `.npmrc` (or on the root package.json), they hard-fail the
-//! install.
+//! install, except in a Bun or Yarn 2+ project
+//! ([`LockfileKind::honors_engine_strict`]).
+//!
+//! [`LockfileKind::honors_engine_strict`]: aube_lockfile::LockfileKind::honors_engine_strict
 //!
 //! `engines.pnpm` is intentionally ignored. aube is a pnpm-compatible
 //! drop-in but its own version (`1.x`) does not live in pnpm's version

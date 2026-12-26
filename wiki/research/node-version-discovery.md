@@ -217,6 +217,7 @@ So `>= 20 < 23`, `20 - 22`, `~> 20.11` and `>=20 ||` all mean what npm says they
 - `devEngines.runtime` keeps the plain rule in both cases, as npm does.
 - Installs check a dependency's `engines.node` by the same rule, and an unreadable range is a mismatch.
 - An optional dependency that doesn't match is left out of `node_modules` without a warning and stays in the lockfile, as in npm and pnpm. A package something installed requires is kept, as in pnpm 11 and 12. Bun and Yarn 2 and later install either kind, so in their projects Nub does too. Yarn 1 leaves an optional one out unless `.yarnrc` sets `ignore-engines`; Nub doesn't read that option and installs it. The install records the ranges that kept a package out and runs again once the active Node meets one.
+- With `engine-strict`, a required package that doesn't match stops the install. npm and pnpm have the setting, and Yarn 1 stops without it. Bun and Yarn 2 and later never compare the field, so in their projects a mismatch is only a warning ([[vendor/aube/crates/aube-lockfile/src/io.rs#LockfileKind#honors_engine_strict]]).
 - A pinned Node that still has to be downloaded answers for `engines` in an install too, not the one on `PATH`. When the pin is a range, nothing is checked until a Node that meets it is there.
 
 `tests/reference-answers/semver.json` records npm's answers for the ranges and versions the tests compare.
@@ -317,3 +318,4 @@ Every revision to this document, with the date and what changed.
 - 2026-12-21 — Ranges are read by npm's grammar everywhere, through one type; recorded the comma form and where a prerelease counts.
 - 2026-12-22 — Recorded that an install leaves out an optional dependency whose `engines.node` the active Node doesn't meet, and which Node answers before a pinned one is downloaded.
 - 2026-12-22 — Recorded which system libraries each Node build links, and how a version this machine cannot start is passed over or refused.
+- 2026-12-24 — Recorded for which package managers `engine-strict` stops an install.

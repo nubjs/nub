@@ -212,6 +212,8 @@ nub install --offline         # force offline
 nub install --prefer-offline  # try the cache first
 ```
 
+Both flags also work on `nub add`, `nub update`, `nub remove`, and `nub dedupe`.
+
 When Nub provisioned the project's Node, a native addon build also works offline: Nub fills the `node-gyp` header cache from that Node. On Windows, `node-gyp` still downloads the headers, because the official Node zip carries none.
 
 ## Reclaiming disk space
