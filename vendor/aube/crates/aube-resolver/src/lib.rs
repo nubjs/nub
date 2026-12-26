@@ -342,6 +342,8 @@ pub struct Resolver {
     /// finds its peers in that alone, and one that locked other versions keeps them.
     lockfile_per_project: bool,
     unfetched_optionals: UnfetchedOptionals,
+    /// See [`Resolver::with_overridden_projects`].
+    overrides_projects: bool,
     /// pnpm's `registry-supports-time-field`. When true, the resolver
     /// trusts the abbreviated (corgi) packument to carry the `time:`
     /// map and keeps using the cheap `fetch_packument_cached` path

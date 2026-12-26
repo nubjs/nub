@@ -276,6 +276,9 @@ impl Resolver {
         name: &str,
         spec: &str,
     ) -> Option<&str> {
+        if !self.overrides_projects {
+            return None;
+        }
         let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
         let range = catalog.as_ref().map_or(spec, |(_, range)| range);
         let importer = aube_lockfile::project_ident(path, manifest, self.override_selection);
@@ -435,6 +438,7 @@ impl Resolver {
             patched_dependencies: BTreeMap::new(),
             patched_dependency_hashes: self.patch_hashes.clone(),
             stacked_patches: BTreeMap::new(),
+            unlocked_resolutions: Vec::new(),
             trusted_dependencies: None,
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),

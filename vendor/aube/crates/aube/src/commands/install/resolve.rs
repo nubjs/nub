@@ -2824,7 +2824,8 @@ pub(super) async fn fill_package_metadata_before_fetch(
 ///
 /// An install does so for Yarn 1, which installs from such a yarn.lock and leaves it as
 /// it was, under `--frozen-lockfile` too (measured on 1.22.22; typescript-eslint v6.0.0
-/// ships one). A conversion writes the result.
+/// ships one). A conversion writes the result. What `resolutions` ask for now and the
+/// lockfile doesn't have ([`LockfileGraph::unlocked_resolutions`]) is resolved as well.
 ///
 /// `resolver` builds each round's resolver, configured as the caller's own
 /// resolve would be (network mode, release age, policy). Returns the graph as
@@ -2837,26 +2838,127 @@ pub async fn fill_missing_entries(
     manifest: &aube_manifest::PackageJson,
     resolver: impl Fn() -> miette::Result<aube_resolver::Resolver>,
 ) -> miette::Result<Option<LockfileGraph>> {
-    if holes.is_empty() {
+    if holes.is_empty() && graph.unlocked_resolutions.is_empty() {
         return Ok(None);
     }
     let as_locked = graph.clone();
+    // One that a package has no entry for either is in the holes too.
+    let unlocked = &graph.unlocked_resolutions;
+    holes.retain(|(owner, name, _)| {
+        let mut unlocked = unlocked.iter().filter(|it| it.name == *name);
+        !unlocked.any(|it| it.packages.contains(owner))
+    });
+    fill_unlocked_resolutions(graph, kind, manifest, &resolver).await?;
+    let holes = holes.into_iter().map(|(owner, name, range)| Hole {
+        owner: Owner::Package(owner),
+        name,
+        range,
+        is_outside: false,
+    });
+    fill(graph, kind, holes.collect(), manifest, resolver).await?;
+    if let DriftStatus::Stale { reason } = graph.check_required_entries(LockfileKind::Yarn) {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+            "{} is broken: {reason}",
+            kind.filename()
+        ));
+    }
+    Ok(Some(as_locked))
+}
+
+/// The part of [`fill_missing_entries`] for `resolutions`. The packages that it replaces go,
+/// unless something else has them too.
+async fn fill_unlocked_resolutions(
+    graph: &mut LockfileGraph,
+    kind: LockfileKind,
+    manifest: &aube_manifest::PackageJson,
+    resolver: impl Fn() -> miette::Result<aube_resolver::Resolver>,
+) -> miette::Result<()> {
+    let mut holes = Vec::new();
+    for unlocked in std::mem::take(&mut graph.unlocked_resolutions) {
+        let projects = unlocked.projects.into_iter().map(Owner::Project);
+        let packages = unlocked.packages.into_iter().map(Owner::Package);
+        holes.extend(projects.chain(packages).map(|owner| Hole {
+            owner,
+            name: unlocked.name.clone(),
+            range: unlocked.range.clone(),
+            is_outside: unlocked.entry.is_none(),
+        }));
+    }
+    if !holes.is_empty() {
+        fill(graph, kind, holes, manifest, resolver).await?;
+        graph.retain_reached();
+    }
+    Ok(())
+}
+
+/// A dependency to resolve, since the lockfile has no entry for it.
+struct Hole {
+    owner: Owner,
+    name: String,
+    range: String,
+    /// It does have one, with a version outside the range.
+    is_outside: bool,
+}
+
+enum Owner {
+    /// By path.
+    Project(String),
+    /// By key.
+    Package(String),
+}
+
+impl Hole {
+    fn is_optional(&self, graph: &LockfileGraph) -> bool {
+        match &self.owner {
+            Owner::Package(key) => {
+                let package = graph.packages.get(key);
+                package.is_some_and(|it| it.optional_dependencies.contains_key(&self.name))
+            }
+            Owner::Project(path) => {
+                let mut direct = graph.importers.get(path).into_iter().flatten();
+                let own = direct.find(|dep| dep.name == self.name);
+                own.is_some_and(|dep| dep.dep_type == aube_lockfile::DepType::Optional)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Hole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let owner = match &self.owner {
+            Owner::Project(path) if path == "." => "package.json",
+            Owner::Project(owner) | Owner::Package(owner) => owner,
+        };
+        write!(f, "{}@{} (from {owner}", self.name, self.range)?;
+        if self.is_outside {
+            f.write_str(", locked to a version outside the range")?;
+        }
+        f.write_str(")")
+    }
+}
+
+async fn fill(
+    graph: &mut LockfileGraph,
+    kind: LockfileKind,
+    mut holes: Vec<Hole>,
+    manifest: &aube_manifest::PackageJson,
+    resolver: impl Fn() -> miette::Result<aube_resolver::Resolver>,
+) -> miette::Result<()> {
     while !holes.is_empty() {
         // A resolve takes one range per name; a second range waits for the next.
         let mut wanted: std::collections::BTreeMap<String, (String, bool)> = Default::default();
         let (mut round, mut later) = (Vec::new(), Vec::new());
         for hole in holes {
-            let optional = graph.packages[&hole.0]
-                .optional_dependencies
-                .contains_key(&hole.1);
-            match wanted.get_mut(&hole.1) {
-                Some((range, _)) if *range != hole.2 => later.push(hole),
+            let optional = hole.is_optional(graph);
+            match wanted.get_mut(&hole.name) {
+                Some((range, _)) if *range != hole.range => later.push(hole),
                 Some((_, opt)) => {
                     *opt &= optional;
                     round.push(hole);
                 }
                 None => {
-                    wanted.insert(hole.1.clone(), (hole.2.clone(), optional));
+                    wanted.insert(hole.name.clone(), (hole.range.clone(), optional));
                     round.push(hole);
                 }
             }
@@ -2877,11 +2979,13 @@ pub async fn fill_missing_entries(
         }
         let missing = round
             .iter()
-            .map(|(owner, name, range)| format!("{name}@{range} (from {owner})"))
+            .map(Hole::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        // What a hole asks for has any override in it by now.
         let resolved = resolver()?
             .with_unfetched_optionals(aube_resolver::UnfetchedOptionals::Ignored)
+            .with_overridden_projects(kind != LockfileKind::Yarn)
             .resolve(&fill, Some(&*graph))
             .await
             .map_err(miette::Report::new)
@@ -2904,11 +3008,27 @@ pub async fn fill_missing_entries(
         for (key, time) in resolved.times {
             graph.times.entry(key).or_insert(time);
         }
-        for (owner, name, _) in round {
-            let Some(pkg) = graph.packages.get_mut(&owner) else {
+        for hole in round {
+            let optional = hole.is_optional(graph);
+            let Hole { owner, name, .. } = hole;
+            let pkg = match owner {
+                Owner::Package(owner) => graph.packages.get_mut(&owner),
+                Owner::Project(path) => {
+                    let direct = graph.importers.get_mut(&path);
+                    let target = targets.get(&name);
+                    if let Some(direct) = direct {
+                        direct.retain(|dep| dep.name != name || target.is_some() || !optional);
+                        let own = direct.iter_mut().find(|dep| dep.name == name);
+                        if let Some((dep, target)) = own.zip(target) {
+                            dep.dep_path.clone_from(target);
+                        }
+                    }
+                    None
+                }
+            };
+            let Some(pkg) = pkg else {
                 continue;
             };
-            let optional = pkg.optional_dependencies.contains_key(&name);
             match targets.get(&name) {
                 Some(dep_path) => {
                     let tail = dep_path
@@ -2930,14 +3050,7 @@ pub async fn fill_missing_entries(
         }
         holes = later;
     }
-    if let DriftStatus::Stale { reason } = graph.check_required_entries(LockfileKind::Yarn) {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-            "{} is broken: {reason}",
-            kind.filename()
-        ));
-    }
-    Ok(Some(as_locked))
+    Ok(())
 }
 
 /// Fill in what a lockfile of `kind` doesn't record and the `target` it is being
@@ -2973,6 +3086,13 @@ pub async fn backfill_imported_graph(
         && let DriftStatus::Stale { reason } = graph.check_required_entries(kind)
     {
         return Err(miette!("{} is broken: {reason}", kind.filename()));
+    }
+    // The project's lockfile can still be the old one, so the target says how to resolve.
+    let resolver = || {
+        crate::commands::build_resolver(project_dir, &manifest, Default::default(), None, target)
+    };
+    if kind == LockfileKind::Yarn {
+        fill_unlocked_resolutions(graph, kind, &manifest, resolver).await?;
     }
     if kind == LockfileKind::Bun && target != kind {
         drop_kept_peers(graph, target, project_dir);
@@ -3039,10 +3159,6 @@ pub async fn backfill_imported_graph(
         graph.edges_without_entry()
     } else {
         graph.required_edges_without_entry(false, |_, _| true)
-    };
-    // The project's lockfile can still be the old one, so the target says how to resolve.
-    let resolver = || {
-        crate::commands::build_resolver(project_dir, &manifest, Default::default(), None, target)
     };
     fill_missing_entries(graph, kind, holes, &manifest, resolver).await?;
     fill_missing_optionals(graph, kind, &manifest, resolver).await;

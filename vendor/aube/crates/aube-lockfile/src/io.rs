@@ -891,6 +891,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         recorded_projects: _,
         // Only a `yarn.lock` has some, and none is written from a graph.
         stacked_patches: _,
+        unlocked_resolutions: _,
         // The identity hash covers these, but for what `packageExtensions` added.
         importers: _,
         // What a resolve finds out, or carries over from the file.

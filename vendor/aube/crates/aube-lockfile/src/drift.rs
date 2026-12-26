@@ -781,7 +781,14 @@ impl LockfileGraph {
     /// member's subtree without it, and `npm install` leaves that one unrepaired
     /// too (measured on npm 10.8, 10.9 and 11.21). Real lockfiles carry such holes:
     /// usebruno/bruno's has no `csstype` for a member's `@types/react`.
+    ///
+    /// What [`Self::unlocked_resolutions`] has comes first: it says which entry of
+    /// `resolutions` the missing one is for.
     pub fn check_required_entries(&self, kind: LockfileKind) -> DriftStatus {
+        if let Some(unlocked) = self.unlocked_resolutions.first() {
+            let reason = unlocked.reason();
+            return DriftStatus::Stale { reason };
+        }
         let missing = self.required_edges_without_entry(kind.is_npm(), |_, _| true);
         match missing.first() {
             Some((dep_path, name, tail)) => DriftStatus::Stale {
@@ -1890,6 +1897,18 @@ fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
 /// its reader leaves without one is no declaration.
 fn kind_specifies_every_declaration(kind: Option<LockfileKind>) -> bool {
     kind.is_some_and(LockfileKind::is_npm)
+}
+
+impl crate::UnlockedResolution {
+    pub fn reason(&self) -> String {
+        let Self { name, range, .. } = self;
+        match &self.entry {
+            Some(entry) => format!(
+                "`resolutions` in package.json has {range} for {entry}, and the lockfile has no entry for {name}@{range}"
+            ),
+            None => format!("{name}@{range} is locked to a version that isn't in the range"),
+        }
+    }
 }
 
 /// True for importer specifiers that point at a local on-disk source
