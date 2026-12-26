@@ -337,33 +337,25 @@ pub fn bin_path(project_root: &Path, workspace_root: Option<&Path>) -> String {
     dirs.join(crate::PATH_LIST_SEPARATOR)
 }
 
-/// Find a binary in node_modules/.bin by name, walking up from `cwd`.
+/// Find a binary by name in the [`bin_dirs`] from `cwd` up to `root`.
 ///
 /// On Unix the entry is the extensionless name (a symlink to the package's JS,
 /// `#!/usr/bin/env node`). On Windows npm/pnpm write `<name>.cmd` (the runnable
 /// shim), `<name>.ps1`, and an extensionless Bash script that Windows can't run
 /// — so we look for the executable extensions, in PATHEXT-ish preference, and
 /// never return the unrunnable Bash stub (A40).
-pub fn find_bin(name: &str, cwd: &Path) -> Option<PathBuf> {
+pub fn find_bin(name: &str, cwd: &Path, root: Option<&Path>) -> Option<PathBuf> {
     #[cfg(windows)]
     let candidates: &[&str] = &[".cmd", ".exe", ".bat", ".ps1"];
     #[cfg(not(windows))]
     let candidates: &[&str] = &[""];
 
-    let mut dir = cwd.to_path_buf();
-    for _ in 0..16 {
-        let bin_dir = dir.join("node_modules").join(".bin");
-        for ext in candidates {
-            let candidate = bin_dir.join(format!("{name}{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
+    bin_dirs(cwd, root).iter().find_map(|dir| {
+        let mut files = candidates
+            .iter()
+            .map(|ext| dir.join(format!("{name}{ext}")));
+        files.find(|file| file.is_file())
+    })
 }
 
 /// Read a single `key = value` setting from `.npmrc` — the project-scope files
@@ -569,8 +561,11 @@ mod tests {
         let entry = bin_dir.join("tool");
         fs::write(&entry, "x").unwrap();
 
-        assert_eq!(find_bin("tool", &tmp).as_deref(), Some(entry.as_path()));
-        assert!(find_bin("missing", &tmp).is_none());
+        assert_eq!(
+            find_bin("tool", &tmp, None).as_deref(),
+            Some(entry.as_path())
+        );
+        assert!(find_bin("missing", &tmp, None).is_none());
 
         // On Windows a lone extensionless Bash stub (no `.cmd`) is not runnable,
         // so it must NOT be returned — better to fall through to the PM delegate.
@@ -580,7 +575,7 @@ mod tests {
             let stub_dir = stub_root.join("node_modules").join(".bin");
             fs::create_dir_all(&stub_dir).unwrap();
             fs::write(stub_dir.join("stubtool"), "#!/bin/sh\n").unwrap();
-            assert!(find_bin("stubtool", &stub_root).is_none());
+            assert!(find_bin("stubtool", &stub_root, None).is_none());
         }
 
         let _ = fs::remove_dir_all(&tmp);
