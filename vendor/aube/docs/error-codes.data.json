@@ -481,6 +481,12 @@
       "exit_code": null
     },
     {
+      "name": "ERR_AUBE_PNPMFILE_FAIL",
+      "category": "Manifest / workspace",
+      "description": "A pnpmfile couldn't be loaded, or one of its hooks failed.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_FILTER_EMPTY",
       "category": "Manifest / workspace",
       "description": "`--filter` was passed an empty selector.",

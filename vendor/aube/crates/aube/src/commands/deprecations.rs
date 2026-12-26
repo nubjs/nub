@@ -8,16 +8,16 @@
 //! in `package.json` (plus its `pnpm.` / `aube.` nested variants) mutes
 //! matching ranges.
 
-use super::{locked_package, make_client, packument_cache_dir};
+use super::{fetch_packuments, locked_package, make_client};
 use crate::deprecations::{DeprecationRecord, classify};
 use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{LockedPackage, LockfileGraph, dep_type_label};
-use aube_registry::{Packument, RegistryPackage};
+use aube_registry::RegistryPackage;
 use aube_resolver::is_deprecation_allowed;
 use clx::style;
 use miette::Context;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Debug, usage_rs::Args)]
@@ -96,33 +96,7 @@ pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
         return emit_empty(args.json, args.exit_code, args.transitive);
     }
 
-    let cache_dir = packument_cache_dir();
-
-    // Parallel packument fetch. Failures are per-name — one unreachable
-    // package shouldn't sink the whole report.
-    let mut set = tokio::task::JoinSet::new();
-    for package in &targets {
-        let client = client.clone();
-        let cache_dir = cache_dir.clone();
-        let package = package.clone();
-        set.spawn(async move {
-            let result = client.fetch_packument_cached(&package, &cache_dir).await;
-            (package, result)
-        });
-    }
-    let mut packuments: HashMap<RegistryPackage, Packument> = HashMap::with_capacity(targets.len());
-    while let Some(res) = set.join_next().await {
-        let (package, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
-        match result {
-            Ok(p) => {
-                packuments.insert(package, p);
-            }
-            Err(e) => {
-                let name = package.name();
-                eprintln!("warn: failed to fetch packument for {name}: {e}");
-            }
-        }
-    }
+    let packuments = fetch_packuments(&cwd, &client, &targets, false).await?;
 
     // Walk the graph (rather than the packument map) so the report
     // preserves lockfile order and honors dedupe on (name, version).

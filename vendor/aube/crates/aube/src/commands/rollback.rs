@@ -2,12 +2,12 @@ use crate::diagnostic::IntoDiagnostic;
 use miette::Context;
 use std::path::{Path, PathBuf};
 
-/// The project files an `add` may rewrite, as they were before it started.
+/// The project files an `add` or a `remove` may rewrite, as they were before it started.
 ///
-/// A failed add puts them back, as pnpm leaves them untouched, and `--no-save`
-/// puts them back after a successful one once the install pipeline (which reads
+/// One that fails puts them back, as pnpm leaves them untouched, and `add --no-save`
+/// puts them back after a successful add once the install pipeline (which reads
 /// from disk) has linked `node_modules`. A file that did not exist is recorded
-/// as `None`, so restoring removes whatever the add created.
+/// as `None`, so restoring removes whatever the command created.
 #[derive(Default)]
 pub(super) struct Snapshot {
     files: Vec<(PathBuf, Option<Vec<u8>>)>,
@@ -19,7 +19,7 @@ pub(super) struct Restored {
 }
 
 impl Snapshot {
-    /// Capture what an add writes for the project at `dir`: its manifest, its
+    /// Capture what an add or a remove writes for the project at `dir`: its manifest, its
     /// lockfile, and the workspace yaml that `--allow-build`, `--deny-build` and
     /// `--save-catalog` write to, with the files it includes.
     pub(super) fn capture_project(&mut self, dir: &Path) -> miette::Result<()> {
@@ -117,9 +117,17 @@ impl Snapshot {
         }
         restored
     }
+
+    pub(super) fn restore_after_failure(&self) {
+        let restored = self.restore();
+        warn_restore_failures(&restored.errors);
+        if restored.changed && restored.errors.is_empty() {
+            eprintln!("Install failed; restored package.json and lockfile");
+        }
+    }
 }
 
-/// The add's own error is what the user needs to see, so a file that could not
+/// The command's own error is what the user needs to see, so a file that could not
 /// be put back after it is reported beside that error rather than replacing it.
 pub(super) fn warn_restore_failures(errors: &[miette::Report]) {
     for error in errors {

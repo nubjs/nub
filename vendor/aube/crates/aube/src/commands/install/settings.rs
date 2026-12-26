@@ -928,24 +928,24 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
     pnpmfiles: &crate::pnpmfile::Pnpmfiles,
-) {
+) -> miette::Result<()> {
     let is_pnpm = matches!(write_kind, aube_lockfile::LockfileKind::Pnpm);
     let stamp_package_extensions = is_pnpm
         || (matches!(write_kind, aube_lockfile::LockfileKind::Aube)
             && aube_util::engine_context().enforce_package_extensions_checksum);
     if !stamp_package_extensions {
-        return;
+        return Ok(());
     }
     let package_extensions = effective_package_extensions(manifest, ctx);
     let written = |hash: aube_lockfile::pnpm::RecordedHash| hash.written().to_string();
     graph.package_extensions_checksum =
         aube_lockfile::pnpm::package_extensions_checksum(&package_extensions).map(written);
     if !is_pnpm {
-        return;
+        return Ok(());
     }
 
-    // Always reflect the *current* pnpmfile state: a missing, hook-less,
-    // or unreadable pnpmfile must clear any checksum the graph carried
+    // Always reflect the *current* pnpmfile state: a missing or hook-less
+    // pnpmfile must clear any checksum the graph carried
     // over (e.g. from a parsed lockfile), otherwise the written lockfile
     // keeps a stale `pnpmfileChecksum` that pnpm treats as config drift.
     //
@@ -957,7 +957,8 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     // aborts pnpm's frozen install with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
     // So gate on the export, not on file existence. The reuse gates compare
     // against the same function's answer.
-    graph.pnpmfile_checksum = pnpmfiles.checksum().await.map(written);
+    graph.pnpmfile_checksum = pnpmfiles.checksum().await?.map(written);
+    Ok(())
 }
 
 /// Finalize a freshly resolved graph for the lockfile write paths that
@@ -999,7 +1000,7 @@ pub(crate) async fn finalize_lockfile_graph(
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
     let pnpmfiles = pnpmfile_flags.resolve(cwd, &[])?;
-    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await;
+    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await?;
     crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     Ok(())
 }

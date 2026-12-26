@@ -2,7 +2,8 @@ use super::build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, reject_conflicting_build_flags,
 };
 use super::manifest::{AddManifestOptions, update_manifest_for_add};
-use super::{AddArgs, install, request, rollback, supply_chain};
+use super::{AddArgs, install, request, supply_chain};
+use crate::commands::rollback;
 use miette::miette;
 
 pub(super) async fn run(

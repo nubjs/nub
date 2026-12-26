@@ -7928,6 +7928,87 @@ fn an_override_can_name_a_bare_path() {
     }
 }
 
+/// Where a lockfile records addresses, a frozen install checks them with the registry's
+/// metadata. A request for that which fails has the name of any other that does.
+#[test]
+fn a_failed_request_for_a_locked_package_is_reported_as_one() {
+    let registry = two_releases_of_each();
+    let mut projects: Vec<Project> = Vec::new();
+    for (_, manager) in FORMATS {
+        let project = registry.project();
+        project.depend(manager, &["direct"]);
+        project.nub(&["install", "--lockfile-only"]);
+        projects.push(project);
+    }
+    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "yarn@1.22.22",
+        "dependencies": { "direct": "1.1.0" } });
+    projects.push(registry.yarn_project(manifest, &["direct@1.1.0", "deep@1.1.0"]));
+
+    let fails = |why: &str, projects: &[Project]| {
+        for project in projects {
+            let mut frozen = project.command(&["install", "--frozen-lockfile"]);
+            frozen.envs(scratch::home_env(&project.home.join("another")));
+            let out = frozen.env("CI", "true").output().unwrap();
+            let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
+            let manifest = project.read("package.json");
+            assert!(!out.status.success(), "{why} {manifest}: {stderr}");
+            assert!(
+                stderr.contains(" failed to fetch d"),
+                "{why} {manifest}: {stderr}"
+            );
+            assert!(!stderr.contains("MISMATCH"), "{why} {manifest}: {stderr}");
+        }
+    };
+    for status in [401, 404, 500] {
+        registry.answer(status, &["direct", "deep", "direct@1.1.0", "deep@1.1.0"]);
+        fails(&status.to_string(), &projects);
+    }
+    drop(registry);
+    fails("down", &projects);
+}
+
+/// A report without what the registry didn't answer reads as if all were well, so it fails
+/// like the project's package manager. Only npm passes over a package that the registry
+/// lacks or refuses.
+#[test]
+fn a_report_fails_where_the_registry_does() {
+    let registry = two_releases_of_each();
+    let depends = |name: &str| json!({ "dependencies": { name: "^1.0.0" } });
+    for (file, manager) in FORMATS {
+        let members = [("a", depends("left"))];
+        let project = registry.workspace(manager, &depends("direct"), &members);
+        registry.lock_behind(&project, file);
+        for (dir, name) in [(&project, "direct"), (&project.member("a"), "left")] {
+            let report = |args: &[&str]| {
+                let mut report = dir.command(args);
+                // Without the metadata that the install and the other reports cached.
+                report.envs(scratch::home_env(&project.home.join(file).join(name)));
+                report.output().unwrap()
+            };
+            for status in [403, 404, 500] {
+                registry.answer(status, &[name]);
+                let passes_over = file == "package-lock.json" && status != 500;
+                for args in [["outdated"], ["deprecations"]] {
+                    let out = report(&args);
+                    let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
+                    let case = format!("{manager} {status} {name} {args:?}: {out:?}");
+                    assert!(
+                        stderr.contains(&format!("failed to fetch {name}: ")),
+                        "{case}"
+                    );
+                    assert_eq!(out.status.success(), passes_over, "{case}");
+                }
+            }
+            registry.answer(404, &[]);
+            assert_eq!(
+                report(&["outdated"]).status.code(),
+                Some(1),
+                "{manager} {name}"
+            );
+        }
+    }
+}
+
 /// A login in `resolved` says how to reach the archive and not which one it is,
 /// so npm installs such an entry. An address of another archive is refused, and
 /// the message leaves the login out.
@@ -22207,6 +22288,98 @@ fn a_side_effects_cache_that_is_not_written_saves_no_build() {
         }
         let builds = if saves { "built " } else { "built built " };
         assert_eq!(std::fs::read_to_string(&log).unwrap(), builds, "{yaml}");
+    }
+}
+
+/// Nobody can say which hooks are missing where a pnpmfile doesn't load, so every install
+/// stops before it changes anything, as in every pnpm. pnpm 11 is the first to look for a
+/// `.pnpmfile.mjs`.
+#[test]
+fn a_pnpmfile_that_does_not_load_stops_every_install() {
+    let registry = two_releases_of_each();
+    let installed = |manager: &str| {
+        let project = registry.project();
+        project.depend(manager, &["direct", "right"]);
+        project.nub(&["install"]);
+        project
+    };
+    let commands = [
+        &["ci"][..],
+        &["install", "--frozen-lockfile"],
+        &["install", "--no-frozen-lockfile"],
+        &["install", "--lockfile-only"],
+        &["add", "left"],
+        &["remove", "right"],
+        &["update"],
+        &["dedupe"],
+    ];
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        let project = installed(manager);
+        let files = ["package.json", "pnpm-lock.yaml"];
+        let before = files.map(|file| project.read(file));
+        let stops = |args: &[&str], why: &str| {
+            let stderr = project.nub_fails(args);
+            let case = format!("{manager} {why} {args:?}:\n{stderr}");
+            assert_eq!(error_code(&stderr), "PNPMFILE_FAIL", "{case}");
+            assert_eq!(files.map(|file| project.read(file)), before, "{case}");
+            assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{case}");
+        };
+        for broken in ["module.exports = {", "throw new Error('no such team')"] {
+            project.write(".pnpmfile.cjs", broken);
+            commands.iter().for_each(|args| stops(args, broken));
+        }
+        project.nub(&["install", "--frozen-lockfile", "--ignore-pnpmfile"]);
+
+        let throws = "module.exports = { hooks: { readPackage() { throw new Error('no') } } }";
+        project.write(".pnpmfile.cjs", throws);
+        stops(&["install", "--no-frozen-lockfile"], throws);
+
+        std::fs::remove_file(project.dir.join(".pnpmfile.cjs")).unwrap();
+        project.write(".pnpmfile.mjs", "export const hooks = {");
+        if manager.starts_with("pnpm@10") {
+            project.nub(&["ci"]);
+        } else {
+            stops(&["ci"], "mjs");
+        }
+    }
+    for (file, manager) in FORMATS {
+        if file != "pnpm-lock.yaml" {
+            let project = installed(manager);
+            project.write(".pnpmfile.cjs", "module.exports = {");
+            project.nub(&["ci"]);
+        }
+    }
+}
+
+/// `nub remove` puts the project's files back if its install fails, like `nub add`. The
+/// lockfile is written after the archives are there and before anything is linked.
+#[test]
+fn a_failed_remove_leaves_the_project_as_it_was() {
+    let registry = two_releases_of_each();
+    let depends = json!({ "dependencies": { "direct": "^1.0.0", "left": "^1.0.0" } });
+    for (file, manager) in FORMATS {
+        for lacks in ["an archive", "a place"] {
+            let project = registry.workspace(manager, &json!({}), &[("a", depends.clone())]);
+            project.nub(&["install"]);
+            let files = [file, "package.json", "packages/a/package.json"];
+            let before = files.map(|file| project.read(file));
+            let modules = project.dir.join("node_modules");
+            std::fs::remove_dir_all(&modules).unwrap();
+            if lacks == "an archive" {
+                registry.answer(500, &["direct@1.1.0"]);
+            } else {
+                std::fs::write(&modules, "").unwrap();
+            }
+
+            let mut remove = project.member("a").command(&["remove", "left"]);
+            // Without the archives that an earlier install has fetched.
+            remove.envs(scratch::home_env(&project.home.join(file).join(lacks)));
+            let out = remove.output().unwrap();
+            registry.answer(500, &[]);
+            let case = format!("{manager} without {lacks}: {out:?}");
+            assert!(!out.status.success(), "{case}");
+            assert_eq!(files.map(|file| project.read(file)), before, "{case}");
+        }
     }
 }
 

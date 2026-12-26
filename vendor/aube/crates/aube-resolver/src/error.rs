@@ -313,6 +313,7 @@ impl miette::Diagnostic for Error {
             Self::Registry(_, msg) | Self::Unpublished(_, msg) | Self::GitCommitMissing(_, msg) => {
                 match classify_registry_error(msg) {
                     RegistryErrorKind::Offline => ERR_AUBE_OFFLINE,
+                    RegistryErrorKind::Hook => ERR_AUBE_PNPMFILE_FAIL,
                     _ => ERR_AUBE_REGISTRY_ERROR,
                 }
             }
