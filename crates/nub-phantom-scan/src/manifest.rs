@@ -9,6 +9,7 @@
 //! installed for consumers, so an import of one from published code is a phantom.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -24,7 +25,7 @@ pub struct Manifest {
     /// NOT phantoms — but reported as their own category (the pick-your-plugin
     /// pattern that a naive detector over-flags).
     pub(crate) optional_peers: BTreeSet<String>,
-    /// `bundledDependencies` / `bundleDependencies` — shipped inside the tarball.
+    /// What `bundledDependencies` / `bundleDependencies` lists and the tarball ships.
     pub(crate) bundled: BTreeSet<String>,
     /// `devDependencies`. NOT part of the declared surface — a consumer install
     /// does not make them resolvable, so importing one from published code is a
@@ -70,9 +71,40 @@ pub struct Entry {
 }
 
 impl Manifest {
+    /// The manifest of an extracted package. `None` if it can't be read or has no name.
+    pub fn of_tree(root: &Path) -> Option<Manifest> {
+        let raw = nub_package_json::read(root.join("package.json")).ok()?;
+        let mut manifest = Manifest::parse(raw.as_bytes())?;
+        manifest.drop_unshipped(|file| root.join(file).is_file());
+        Some(manifest)
+    }
+
+    /// [`Self::of_tree`] for the files of [`crate::scan_index`].
+    pub(crate) fn of_index(files: &[(String, PathBuf)]) -> Option<Manifest> {
+        let blob = |file: &str| files.iter().find(|(rel, _)| rel == file);
+        let raw = nub_package_json::read(&blob("package.json")?.1).ok()?;
+        let mut manifest = Manifest::parse(raw.as_bytes())?;
+        manifest.drop_unshipped(|file| blob(file).is_some());
+        Some(manifest)
+    }
+
+    /// Take out what the package lists as bundled but doesn't ship. npm and pnpm leave
+    /// that dependency out, so its import finds only a copy that something else brings,
+    /// as an undeclared one does.
+    fn drop_unshipped(&mut self, ships: impl Fn(&str) -> bool) {
+        self.bundled.retain(|name| {
+            let is_shipped = ships(&format!("node_modules/{name}/package.json"));
+            if !is_shipped {
+                self.deps.remove(name);
+            }
+            is_shipped
+        });
+    }
+
     /// Parse from raw `package.json` bytes. Returns `None` if the JSON is
     /// unparseable or has no name (a package with no identity can't be analyzed).
-    pub fn parse(raw: &[u8]) -> Option<Manifest> {
+    /// The bytes alone don't tell what the package ships, hence the two above.
+    pub(crate) fn parse(raw: &[u8]) -> Option<Manifest> {
         let v: Value = nub_package_json::parse(raw).ok()?;
         let name = v.get("name")?.as_str()?.to_string();
 
@@ -118,15 +150,19 @@ fn collect_keys(v: &Value, field: &str, out: &mut BTreeSet<String>) {
 }
 
 /// `bundledDependencies`/`bundleDependencies` is an ARRAY of names (both spellings
-/// are valid npm).
+/// are valid npm), or `true` for all of the `dependencies`.
 fn collect_bundled(v: &Value, out: &mut BTreeSet<String>) {
     for field in ["bundledDependencies", "bundleDependencies"] {
-        if let Some(arr) = v.get(field).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    out.insert(s.to_string());
+        match v.get(field) {
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        out.insert(s.to_string());
+                    }
                 }
             }
+            Some(Value::Bool(true)) => collect_keys(v, "dependencies", out),
+            _ => {}
         }
     }
 }

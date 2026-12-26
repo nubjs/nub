@@ -4985,6 +4985,54 @@ fn what_a_bundler_depends_on_itself_is_locked_anew_in_a_bun_lockfile() {
     }
 }
 
+/// In the shared store a package reaches only what is linked beside it, and no fresh resolve
+/// links what it lists as bundled. If its tarball lacks that, it loads the copy that something
+/// else brings, as with each of the package managers.
+#[test]
+fn a_package_in_the_shared_store_loads_what_it_lists_as_bundled_and_lacks() {
+    let package = |spec, manifest, source| Package {
+        spec,
+        manifest,
+        source,
+        ..Default::default()
+    };
+    let source = "module.exports = require('leaf');";
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["leaf@1.0.0"],
+            ..package(
+                "lacks@1.0.0",
+                r#"{ "bundleDependencies": ["leaf"] }"#,
+                source,
+            )
+        },
+        Package {
+            dependencies: &["leaf@1.0.0"],
+            ..package(
+                "lacks-all@1.0.0",
+                r#"{ "bundleDependencies": true }"#,
+                source,
+            )
+        },
+        Package {
+            dependencies: &["leaf@1.0.0"],
+            ..package("brings@1.0.0", "", "")
+        },
+        package("leaf@1.0.0", "", "module.exports = 'leaf 1';"),
+    ]);
+    for (file, manager) in FORMATS {
+        let project = registry.project();
+        project.depend(manager, &["lacks", "lacks-all", "brings"]);
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub_shared_store(args);
+            for name in ["lacks", "lacks-all"] {
+                assert_eq!(project.load(name), "leaf 1", "{name}, {file}, {args:?}");
+            }
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        }
+    }
+}
+
 /// A tarball can lack what its package lists as bundled. npm installs nothing for that, and
 /// the package loads the copy that something else brings. So the copy stays when what brings
 /// it is left out, also after the lockfile is written anew or for Bun.
