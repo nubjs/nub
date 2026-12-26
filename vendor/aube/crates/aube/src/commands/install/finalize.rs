@@ -1214,7 +1214,9 @@ mod tests {
                 match owed {
                     Some(key) => doc["deferred_dep_builds"] = serde_json::json!([key]),
                     None => {
-                        doc.as_object_mut().unwrap().remove("deferred_dep_builds");
+                        doc.as_object_mut()
+                            .unwrap()
+                            .shift_remove("deferred_dep_builds");
                     }
                 }
                 std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();

@@ -56,17 +56,17 @@ pub fn remove_setting_entry(cwd: &Path, key: &str, entry_key: &str) -> Result<bo
         let mut ns_empty = false;
         if let Some(ns_obj) = obj.get_mut(ns).and_then(|v| v.as_object_mut()) {
             if let Some(inner) = ns_obj.get_mut(key).and_then(|v| v.as_object_mut()) {
-                if inner.remove(entry_key).is_some() {
+                if inner.shift_remove(entry_key).is_some() {
                     existed = true;
                 }
                 if inner.is_empty() {
-                    ns_obj.remove(key);
+                    ns_obj.shift_remove(key);
                 }
             }
             ns_empty = ns_obj.is_empty();
         }
         if ns_empty {
-            obj.remove(ns);
+            obj.shift_remove(ns);
         }
     }
 
@@ -181,11 +181,11 @@ where
         }
         let mut other_ns_empty_after = false;
         if let Some(other_obj) = obj.get_mut(other_ns).and_then(|v| v.as_object_mut()) {
-            other_obj.remove(key);
+            other_obj.shift_remove(key);
             other_ns_empty_after = other_obj.is_empty();
         }
         if other_ns_empty_after {
-            obj.remove(other_ns);
+            obj.shift_remove(other_ns);
         }
     }
 
@@ -198,7 +198,7 @@ where
         // namespace too — so a nested write would orphan.
         None => {
             if merged.is_empty() {
-                obj.remove(key);
+                obj.shift_remove(key);
             } else {
                 obj.insert(key.to_string(), serde_json::Value::Object(merged));
             }
@@ -210,11 +210,11 @@ where
             if merged.is_empty() {
                 let mut chosen_ns_empty_after = false;
                 if let Some(chosen_obj) = obj.get_mut(chosen_ns).and_then(|v| v.as_object_mut()) {
-                    chosen_obj.remove(key);
+                    chosen_obj.shift_remove(key);
                     chosen_ns_empty_after = chosen_obj.is_empty();
                 }
                 if chosen_ns_empty_after {
-                    obj.remove(chosen_ns);
+                    obj.shift_remove(chosen_ns);
                 }
             } else {
                 let chosen_value = obj

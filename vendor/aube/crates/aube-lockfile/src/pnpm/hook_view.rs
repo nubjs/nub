@@ -169,11 +169,11 @@ pub fn is_empty(lockfile: &Value) -> bool {
 /// `packages:` entry no snapshot references drops out, exactly as in
 /// pnpm.
 fn merge_snapshots_into_packages(root: &mut Map<String, Value>) {
-    let snapshots = match root.remove("snapshots") {
+    let snapshots = match root.shift_remove("snapshots") {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
-    let packages = match root.remove("packages") {
+    let packages = match root.shift_remove("packages") {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
@@ -234,7 +234,7 @@ fn revert_importers(root: &mut Map<String, Value>) {
         let Value::Object(importer) = importer else {
             continue;
         };
-        importer.remove("skippedOptionalDependencies");
+        importer.shift_remove("skippedOptionalDependencies");
         let mut specifiers = Map::new();
         for block in BLOCKS {
             let Some(Value::Object(deps)) = importer.get(block) else {

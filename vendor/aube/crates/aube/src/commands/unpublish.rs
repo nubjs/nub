@@ -412,7 +412,7 @@ fn strip_version(
         .get_mut("versions")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| miette!("packument for {name} has no `versions` map"))?;
-    let doomed = versions.remove(version).ok_or_else(|| {
+    let doomed = versions.shift_remove(version).ok_or_else(|| {
         miette!("version {version} is not published for {name} — nothing to unpublish")
     })?;
 
@@ -430,7 +430,7 @@ fn strip_version(
         .map(|seg| seg.split(['?', '#']).next().unwrap_or(seg).to_string());
 
     if let Some(time) = obj.get_mut("time").and_then(Value::as_object_mut) {
-        time.remove(version);
+        time.shift_remove(version);
     }
     // Remaining version numbers, for the `latest` reassignment below.
     // Collected *before* we touch `dist-tags` so the borrow checker is

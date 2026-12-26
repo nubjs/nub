@@ -174,13 +174,13 @@ pub(super) fn rewrite_local_refs(
         ));
     };
     if strip.dependencies {
-        obj.remove("dependencies");
+        obj.shift_remove("dependencies");
     }
     if strip.dev_dependencies {
-        obj.remove("devDependencies");
+        obj.shift_remove("devDependencies");
     }
     if strip.optional_dependencies {
-        obj.remove("optionalDependencies");
+        obj.shift_remove("optionalDependencies");
     }
     for field in DEP_FIELDS {
         let Some(deps) = obj.get_mut(*field).and_then(|v| v.as_object_mut()) else {

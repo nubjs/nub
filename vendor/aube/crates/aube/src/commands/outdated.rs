@@ -1104,7 +1104,7 @@ fn render_json(rows: &[Row]) -> miette::Result<()> {
     let mut map: Map<String, Value> = Map::new();
     for row in rows {
         let v = serde_json::to_value(row).into_diagnostic()?;
-        match map.remove(&row.name) {
+        match map.shift_remove(&row.name) {
             None => {
                 map.insert(row.name.clone(), v);
             }
@@ -1260,7 +1260,7 @@ mod colorize_tests {
         let mut map = serde_json::Map::new();
         for row in rows {
             let value = serde_json::to_value(&row).unwrap();
-            match map.remove(&row.name) {
+            match map.shift_remove(&row.name) {
                 None => {
                     map.insert(row.name, value);
                 }

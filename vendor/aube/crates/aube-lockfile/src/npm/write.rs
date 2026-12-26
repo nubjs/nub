@@ -647,7 +647,7 @@ pub(crate) fn with_fields(path: &Path, text: &str, changed: &[ChangedField<'_>])
     let set = |object: &mut Entry, change: &ChangedField<'_>| {
         match &change.now {
             Some(value) => object.insert(change.field.to_string(), value.clone()),
-            None => object.remove(change.field),
+            None => object.shift_remove(change.field),
         };
         let mut entries: Vec<_> = std::mem::take(object).into_iter().collect();
         entries.sort_by(|(a, a_value), (b, b_value)| in_npm_order((a, a_value), (b, b_value)));
