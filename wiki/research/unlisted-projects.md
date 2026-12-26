@@ -76,7 +76,7 @@ With nothing applied, the project's private dependencies are looked up on the us
 Nub installs the project that the declared package manager would, by its release where that matters.
 
 - From `tools/x/src`, Nub installs `tools/x` for pnpm 11.27.1 and later too. That is the `node_modules` the code there loads from.
-- The workspace's registries, credentials, release age, trust policy, script settings, and build approvals still apply to an unlisted project. Leaving the member list doesn't lift them, and a private name never goes to the public registry because of it.
+- The workspace's registries, credentials, release age, trust policy, script settings, and build approvals still apply to an unlisted project. Leaving the member list doesn't lift them, and a private name never goes to the public registry because of it. `linkWorkspacePackages` in the workspace's `bunfig.toml` doesn't apply, because it only says how the workspace's projects depend on each other.
 - A `pnpm-workspace.yaml` in the project doesn't lift them either, unless it lists projects of its own. pnpm saves build approvals and catalogs in that file. What it sets ranks above the workspace's settings.
 - A Yarn 4 project is refused, as Yarn does.
 - In a Yarn 4 project, an install covers the projects that a project lists. It starts from the outermost workspace, or from the nearest one with a `yarn.lock`. `nub pm use` refuses a switch to a package manager that would leave them out.

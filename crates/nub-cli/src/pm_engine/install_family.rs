@@ -1266,6 +1266,7 @@ fn import_to_pnpm_lock(force: bool, output: &super::output::OutputFlags) -> miet
         return Err(miette!("{why}"));
     }
 
+    aube::commands::install::refuse_to_convert(&root, &graph, kind)?;
     let per_project = destinations.len() > 1;
     super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root, per_project)
         .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;

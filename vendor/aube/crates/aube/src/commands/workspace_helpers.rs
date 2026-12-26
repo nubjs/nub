@@ -464,22 +464,35 @@ pub(crate) fn workspace_linking(
         (overrides, plain_ranges(ctx))
     });
     manifest.resolve_override_refs(&mut overrides);
+    let engine = aube_util::engine_context();
     Ok(aube_workspace::graph::Linking {
         catalogs: super::discover_catalogs(workspace_root)?,
         plain_ranges,
         overrides: aube_workspace::graph::Overrides {
             rules: aube_util::overrides::compile(&overrides),
-            selection: aube_util::engine_context().override_selections[0],
+            selection: engine.override_selections[0],
             root: base.to_path_buf(),
         },
+        bun_root: (engine.peer_hoisting == aube_util::PeerHoisting::Bun).then_some(manifest),
     })
+}
+
+/// `linkWorkspacePackages`, or `None` if the project's package manager decides. Bun has
+/// the setting too, and its `true` is no more than its default, which leaves the root out.
+pub(crate) fn link_workspace_packages(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<aube_settings::resolved::LinkWorkspacePackages> {
+    use aube_settings::resolved::{self, LinkWorkspacePackages};
+    let is_bun = aube_util::engine_context().peer_hoisting == aube_util::PeerHoisting::Bun;
+    resolved::link_workspace_packages_explicit(ctx)
+        .filter(|links| !is_bun || *links != LinkWorkspacePackages::True)
 }
 
 /// `linkWorkspacePackages` as an install follows it.
 pub(crate) fn plain_ranges(ctx: &aube_settings::ResolveCtx<'_>) -> aube_util::pkg::PlainRanges {
     use aube_settings::resolved::LinkWorkspacePackages as Setting;
     use aube_util::pkg::PlainRanges;
-    match aube_settings::resolved::link_workspace_packages_explicit(ctx) {
+    match link_workspace_packages(ctx) {
         Some(Setting::False) => PlainRanges::Registry,
         Some(Setting::True) => PlainRanges::Projects,
         Some(Setting::Deep) => PlainRanges::ProjectsDeep,

@@ -7,7 +7,7 @@ use aube_lockfile::{
 use aube_registry::RegistryPackage;
 use aube_resolver::ReadPackageHook;
 use aube_util::EngineContext;
-use aube_util::pkg::MemberPick;
+use aube_util::pkg::{MemberPick, PlainRanges};
 use miette::{Context, miette};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -184,6 +184,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         ws_config,
         dependency_policy,
         read_manifest: &read_manifest,
+        plain_ranges: crate::commands::plain_ranges(settings_ctx),
     };
     let asks = !vetted
         && !force_resolve
@@ -773,15 +774,17 @@ fn misplaced_package_drift(
 /// that would get it.
 pub(crate) type ReplacedMembers = BTreeMap<UnlinkedMember, BTreeSet<String>>;
 
-/// Where an npm or Bun lockfile has a registry's package although the range of the project
-/// takes a workspace member. Nub before 0.11.9 could write one, and a frozen install of
-/// the package manager refuses it.
+/// Where an npm, Bun, or Nub lockfile has a registry's package although the range of the
+/// project takes a workspace member. Nub before 0.11.9 could write one. npm's and Bun's
+/// frozen installs refuse it, and Nub's own does because the next plain install would link
+/// the member.
 ///
 /// npm's goes by the link that each member has at the top of the lockfile. With that in
 /// place it takes a registry's package below, because the member can have come into the
-/// range later. Bun's goes by the range.
+/// range later. The others go by the range.
 ///
-/// A project's peers don't count. The resolver takes those from the registry.
+/// A project's peers don't count: Bun doesn't compare them, and Nub 0.11.9 locked the
+/// registry's package for one.
 pub(crate) fn replaced_members(
     root: &Path,
     graph: &LockfileGraph,
@@ -797,10 +800,9 @@ pub(crate) fn replaced_members(
         matches!(link, LocalSource::Link(_))
             .then(|| aube_util::path::normalize_dep_path(&link.path_posix()))
     };
-    // A graph has no link to the root.
     let mut linked = BTreeSet::from([".".to_string()]);
-    if kind != LockfileKind::Bun {
-        // And the root has every link at the top.
+    if kind.is_npm() {
+        // The root has what is at the top.
         let top = graph.importers.get(".").into_iter().flatten();
         linked.extend(top.filter_map(link));
         if manifests.iter().all(|(dir, _)| linked.contains(dir)) {
@@ -864,8 +866,7 @@ pub(crate) fn read_replaced_members(
 }
 
 fn links_every_member(kind: LockfileKind) -> bool {
-    use LockfileKind::{Bun, Npm, NpmShrinkwrap};
-    matches!(kind, Npm | NpmShrinkwrap | Bun)
+    kind.is_npm() || matches!(kind, LockfileKind::Bun | LockfileKind::Aube)
 }
 
 /// Refuse to go by a `kind` lockfile that has [`replaced_members`].
@@ -880,6 +881,29 @@ fn refuse_replaced_members(kind: LockfileKind, replaced: &ReplacedMembers) -> mi
         kind.filename(),
         aube_util::cmd("install")
     ))
+}
+
+/// Refuse a `kind` lockfile that has [`replaced_members`] before it is converted, because
+/// another format would hide them. The settings of the package manager that the project
+/// leaves say which ranges take a member, so they have to be in place still.
+pub fn refuse_to_convert(
+    root: &Path,
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+) -> miette::Result<()> {
+    refuse_replaced_members(kind, &read_replaced_members(root, graph, kind)?)
+}
+
+/// The [`replaced_members`] of a `kind` lockfile that comes from another package manager,
+/// which rightly kept the registry's package. The next install links them.
+pub fn members_to_link(
+    root: &Path,
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+) -> miette::Result<Vec<UnlinkedMember>> {
+    Ok(read_replaced_members(root, graph, kind)?
+        .into_keys()
+        .collect())
 }
 
 /// Name the [`replaced_members`] of the `kind` lockfile that is written again.
@@ -954,6 +978,7 @@ struct LocalDriftProject<'a> {
     /// Reads the `package.json` of each directory the projects link, so the
     /// install can record what it compared.
     read_manifest: &'a (dyn Fn(&Path) -> Option<aube_manifest::PackageJson> + Sync),
+    plain_ranges: PlainRanges,
 }
 
 impl<'a> LocalDriftProject<'a> {
@@ -1056,6 +1081,7 @@ fn local_package_drift(
         manifest,
         manifests,
         ws_config,
+        plain_ranges,
         ..
     } = *project;
     let npm = kind.is_npm();
@@ -1079,7 +1105,8 @@ fn local_package_drift(
         return DriftStatus::Stale { reason };
     }
     let overrides = overrides_that_apply(manifest, ws_config, graph);
-    let checks = link_checks(&aube_util::engine_context(), kind, frozen.is_some());
+    let ctx = aube_util::engine_context();
+    let checks = link_checks(&ctx, kind, plain_ranges, frozen.is_some());
     if let stale @ DriftStatus::Stale { .. } =
         graph.check_project_links(project.projects(), &overrides, checks)
     {
@@ -1168,7 +1195,12 @@ async fn frozen_local_drift(
 /// What an install checks of the workspace projects that a lockfile of `kind` links. A
 /// frozen one refuses what the project's own package manager refuses, and any other one
 /// repairs whatever that tool would.
-fn link_checks(ctx: &EngineContext, kind: LockfileKind, frozen: bool) -> LinkChecks {
+fn link_checks(
+    ctx: &EngineContext,
+    kind: LockfileKind,
+    plain_ranges: PlainRanges,
+    frozen: bool,
+) -> LinkChecks {
     let name_alone = ProjectChecks {
         version: false,
         name: true,
@@ -1181,11 +1213,13 @@ fn link_checks(ctx: &EngineContext, kind: LockfileKind, frozen: bool) -> LinkChe
         LockfileKind::Aube => LinkChecks {
             gone: !frozen,
             unlisted: !frozen,
+            unlinked: false,
             ..LinkChecks::ALL
         },
         LockfileKind::Bun => LinkChecks {
             catalog: name_alone,
             peer: name_alone,
+            unlinked: false,
             ..LinkChecks::ALL
         },
         // npm links every workspace at the root, whatever range the root has for it, and
@@ -1194,10 +1228,11 @@ fn link_checks(ctx: &EngineContext, kind: LockfileKind, frozen: bool) -> LinkChe
             root: name_alone,
             gone: !frozen,
             unlisted: !frozen,
+            unlinked: false,
             ..LinkChecks::ALL
         },
         // Only a declared release says what CI's pnpm refuses. pnpm 11 has the checks in
-        // its frozen install alone.
+        // its frozen install alone, but for the one of a project without a link.
         LockfileKind::Pnpm => {
             let since_12 = |minor| ctx.declared_pnpm.is_some() && ctx.pnpm_reaches((12, minor, 0));
             let frozen_11 =
@@ -1225,6 +1260,9 @@ fn link_checks(ctx: &EngineContext, kind: LockfileKind, frozen: bool) -> LinkChe
                 },
                 gone: !frozen || frozen_11,
                 unlisted: !frozen,
+                unlinked: ctx.member_pick == MemberPick::Pnpm11
+                    && plain_ranges != PlainRanges::Registry
+                    && (!frozen || frozen_11),
             }
         }
     }
@@ -1708,6 +1746,7 @@ pub(super) async fn select_lockfile_result(
         ws_config,
         dependency_policy,
         read_manifest,
+        plain_ranges: parse_options.plain_ranges,
     };
     let config = LockfileConfig {
         package_extensions: project_extensions,
@@ -1889,7 +1928,8 @@ pub(crate) fn lacks_what_projects_ask(
         read: &|path| aube_manifest::PackageJson::from_path(path).ok(),
     };
     let asked_by = aube_resolver::AskedBy::Projects;
-    let checks = link_checks(&aube_util::engine_context(), kind, true);
+    let plain_ranges = crate::commands::with_settings_ctx(cwd, crate::commands::plain_ranges);
+    let checks = link_checks(&aube_util::engine_context(), kind, plain_ranges, true);
     let overrides = overrides_that_apply(manifest, ws_config, graph);
     Ok(
         graph.check_frozen_projects(kind, projects) != DriftStatus::Fresh
@@ -2207,8 +2247,8 @@ pub async fn fill_missing_entries(
 /// A lockfile that lacks an entry its own tool needs is refused, since written out in
 /// another format the hole would read as that tool's own. One that tool installs from
 /// is filled: Yarn 1 resolves what is missing itself, and npm does without a package
-/// that only a workspace member reaches, which no other tool does. One with a registry's
-/// package in the place of a workspace member is refused as well.
+/// that only a workspace member reaches, which no other tool does. The caller has to
+/// [`refuse_to_convert`] one with a registry's package in the place of a workspace member.
 pub async fn backfill_imported_graph(
     graph: &mut LockfileGraph,
     kind: LockfileKind,
@@ -2223,7 +2263,6 @@ pub async fn backfill_imported_graph(
     {
         return Err(miette!("{} is broken: {reason}", kind.filename()));
     }
-    refuse_replaced_members(kind, &read_replaced_members(project_dir, graph, kind)?)?;
     if kind == LockfileKind::Bun && target != kind {
         drop_kept_peers(graph, target, project_dir);
     }
@@ -2694,11 +2733,13 @@ mod tests {
             }
             found.extend(checks.gone.then(|| "gone".to_string()));
             found.extend(checks.unlisted.then(|| "unlisted".to_string()));
+            found.extend(checks.unlinked.then(|| "unlinked".to_string()));
             found.join(", ")
         };
         let all = "plain, workspace, gone, unlisted";
         let bun = "plain, workspace, no catalog version, no peer version, gone, unlisted";
         let before_12 = "plain version, gone, unlisted";
+        let pnpm_11 = "plain version, gone, unlisted, unlinked";
         for (package_manager, frozen, plain) in [
             (
                 "npm",
@@ -2709,11 +2750,11 @@ mod tests {
             ("nub", "plain, workspace", all),
             ("pnpm", "no catalog", before_12),
             ("pnpm 10.34.10", "no catalog", before_12),
-            ("pnpm 11.27.1", "no catalog", before_12),
+            ("pnpm 11.27.1", "no catalog", pnpm_11),
             (
                 "pnpm 11.28.0",
-                "plain version, workspace version, no catalog, no peer, gone",
-                before_12,
+                "plain version, workspace version, no catalog, no peer, gone, unlinked",
+                pnpm_11,
             ),
             (
                 "pnpm 12.14.0",
@@ -2747,9 +2788,18 @@ mod tests {
                 "nub" => LockfileKind::Aube,
                 _ => LockfileKind::Pnpm,
             };
-            let of = |frozen| named(link_checks(&ctx, kind, frozen));
-            assert_eq!(of(true), frozen, "{package_manager}, frozen");
-            assert_eq!(of(false), plain, "{package_manager}");
+            let of = |ranges, frozen| named(link_checks(&ctx, kind, ranges, frozen));
+            assert_eq!(
+                of(PlainRanges::Projects, true),
+                frozen,
+                "{package_manager}, frozen"
+            );
+            assert_eq!(of(PlainRanges::Projects, false), plain, "{package_manager}");
+            // Without `linkWorkspacePackages`, the registry's package is the right one.
+            for frozen in [true, false] {
+                let found = of(PlainRanges::Registry, frozen);
+                assert!(!found.contains("unlinked"), "{package_manager}: {found}");
+            }
         }
     }
 

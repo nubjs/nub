@@ -543,14 +543,17 @@ fn build_graph(
         // peer `csstype` under react-hot-toast) is pruned before peer
         // resolution runs. Optional peers are left to peer resolution, which
         // binds them as a fresh resolve does; binding every placed one here
-        // would bind more than pnpm or a fresh install.
+        // would bind more than pnpm or a fresh install. One that names a project is
+        // the exception, since the workspace has it whatever else is installed.
         for peer in entry.meta.peer_dependencies.keys() {
-            if resolved.contains_key(peer) || entry.meta.optional_peers.contains(peer) {
+            if resolved.contains_key(peer) {
                 continue;
             }
             if let Some(target_key) = resolve_nested_bun(key, peer, |k| key_info.contains_key(k))
                 && target_key != *key
                 && let Some((pname, target_dep_path)) = key_info.get(&target_key)
+                && (!entry.meta.optional_peers.contains(peer)
+                    || packages.get(target_dep_path).is_some_and(is_project))
             {
                 resolved.insert(
                     peer.clone(),
@@ -652,6 +655,23 @@ fn build_graph(
         };
         for (name, spec, dep_type) in ws_raw.linked_dependencies() {
             push_dep(name, spec, dep_type, &mut direct, &mut skipped_optional)?;
+        }
+        // An optional peer that names a project is linked: the workspace has it.
+        for (name, spec, is_optional) in ws_raw.peers().filter(|_| importer_path != ".") {
+            let key = resolve_project_dep(scope, name, |key| key_info.contains_key(key));
+            let target = key.and_then(|key| packages.get(&key_info.get(&key)?.1));
+            if is_optional
+                && target.is_some_and(is_project)
+                && !direct.iter().any(|dep| dep.name == name)
+            {
+                push_dep(
+                    name,
+                    spec,
+                    DepType::Production,
+                    &mut direct,
+                    &mut skipped_optional,
+                )?;
+            }
         }
         importers.insert(importer_path.clone(), direct);
         if !ws_raw.extra.is_empty() {
@@ -766,12 +786,15 @@ fn link_lost_optional_peers(
     }
 }
 
+fn is_project(package: &LockedPackage) -> bool {
+    matches!(package.local_source, Some(LocalSource::Link(_)))
+}
+
 /// The packages no project leads to.
 fn lost_packages(graph: &LockfileGraph) -> BTreeSet<String> {
     let direct = graph.importers.values().flatten();
     let reached = graph.transitive_closure(direct.map(|dep| dep.dep_path.as_str()));
     // A project of the workspace is linked whether or not anything asks for it.
-    let is_project = |pkg: &LockedPackage| matches!(pkg.local_source, Some(LocalSource::Link(_)));
     let lost = graph.packages.iter();
     let lost = lost.filter(|(dep_path, pkg)| !reached.contains(*dep_path) && !is_project(pkg));
     lost.map(|(dep_path, _)| dep_path.clone()).collect()

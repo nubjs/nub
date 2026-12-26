@@ -4438,3 +4438,73 @@ fn test_write_flags_install_scripts_as_bun_does() {
         );
     }
 }
+
+/// Bun links an optional peer that names a project, a workspace's own or a package's. It
+/// leaves any other to what else is installed.
+#[test]
+fn an_optional_peer_that_names_a_project_is_linked() {
+    let content = r#"{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "root",
+      "peerDependencies": { "core": "^1.0.0" },
+      "optionalPeers": ["core"],
+    },
+    "packages/a": {
+      "name": "a",
+      "peerDependencies": { "core": "^1.0.0", "ms": "*" },
+      "optionalPeers": ["core", "ms"],
+    },
+    "packages/b": {
+      "name": "b",
+      "dependencies": { "addon": "1.0.0", "ms": "2.0.0" },
+    },
+    "packages/c": {
+      "name": "c",
+      "devDependencies": { "core": "workspace:*" },
+      "peerDependencies": { "core": "^1.0.0" },
+      "optionalPeers": ["core"],
+    },
+    "packages/core": {
+      "name": "core",
+      "version": "2.0.0",
+    },
+  },
+  "packages": {
+    "a": ["a@workspace:packages/a"],
+
+    "addon": ["addon@1.0.0", "", { "peerDependencies": { "core": "^1.0.0", "ms": "*" }, "optionalPeers": ["core", "ms"] }, "SRI_A"],
+
+    "b": ["b@workspace:packages/b"],
+
+    "c": ["c@workspace:packages/c"],
+
+    "core": ["core@workspace:packages/core"],
+
+    "ms": ["ms@2.0.0", "", {}, "SRI_M"],
+  }
+}
+"#
+    .replace("SRI_A", &fake_sri('a'))
+    .replace("SRI_M", &fake_sri('m'));
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), content).unwrap();
+    let graph = parse(file.path()).unwrap();
+
+    let links = |importer: &str| {
+        let deps = graph.importers[importer].iter();
+        let names = deps.map(|dep| (dep.name.as_str(), dep.specifier.as_deref().unwrap()));
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(links("packages/a"), [("core", "^1.0.0")]);
+    assert_eq!(links("packages/c"), [("core", "workspace:*")]);
+    assert_eq!(links("."), []);
+    let addon = &graph.packages["addon@1.0.0"].dependencies;
+    assert_eq!(addon.keys().collect::<Vec<_>>(), ["core"]);
+    let core = &graph.packages[&format!("core@{}", addon["core"])];
+    assert_eq!(
+        core.local_source,
+        Some(LocalSource::Link("packages/core".into()))
+    );
+}

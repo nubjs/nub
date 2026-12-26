@@ -8641,9 +8641,9 @@ fn a_required_peer_without_another_place_leaves_the_lockfile_up_to_date() {
     }
 }
 
-/// npm's and Bun's lockfiles link every member, and their frozen installs refuse one that has
-/// the registry's package for it. Nub before 0.11.9 could write such a lockfile. A plain
-/// install corrects it, also where the tree was linked from it.
+/// npm's, Bun's, and Nub's own lockfiles link every member that a range takes, and a frozen
+/// install refuses one that has the registry's package for it. Nub before 0.11.9 could write
+/// such a lockfile. A plain install corrects it, also where the tree was linked from it.
 #[test]
 fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
     let package = |spec, source| Package {
@@ -8651,7 +8651,14 @@ fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
         source,
         ..Default::default()
     };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
     let registry = Registry::start(&[
+        manager("npm@11.21.3"),
+        manager("bun@1.5.0"),
         package("lib@1.5.0", "module.exports = 'registry';"),
         package("other@1.0.0", ""),
         package("other@1.1.0", ""),
@@ -8668,11 +8675,12 @@ fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
             "bun.lock",
             r#""lib": ["lib@workspace:packages/lib"]"#,
         ),
+        ("", "nub.lock", "version: link:../lib"),
     ] {
         let root = json!({ "dependencies": { "other": "^1.0.0", "plugin": "1.0.0" } });
         let app = json!({ "dependencies": { "lib": "^1.0.0", "other": "^1.0.0" } });
         let lib = json!({ "dependencies": { "other": "^1.0.0" } });
-        // npm and Bun install the `devDependencies` of a member.
+        // npm and Bun install the `devDependencies` of a member, and Nub the `dependencies`.
         let two = json!({
             "dependencies": { "lib": "^1.0.0" }, "devDependencies": { "lib": "1.5.0" },
         });
@@ -8682,7 +8690,9 @@ fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
         let app = project.member("app");
         project.nub(&["install"]);
         project.nub(&["install", "--frozen-lockfile"]);
-        assert_eq!(project.member("two").load("lib"), "registry");
+        let own = file == "nub.lock";
+        let of_two = if own { "member" } else { "registry" };
+        assert_eq!(project.member("two").load("lib"), of_two);
         let right = project.read(file);
         assert!(right.contains(link), "{right}");
         let integrity = &registry.integrity["lib@1.5.0"];
@@ -8690,6 +8700,8 @@ fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
         let damaged = if file == "bun.lock" {
             let entry = format!(r#""lib": ["lib@1.5.0", "{address}", {{}}, "{integrity}"]"#);
             right.replace(link, &entry)
+        } else if own {
+            right.replace(link, "version: 1.5.0")
         } else {
             let mut json: Value = serde_json::from_str(&right).unwrap();
             json["packages"]["node_modules/lib"] =
@@ -8702,11 +8714,13 @@ fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
 
         project.write(file, &damaged);
         // Another format would hide it.
-        let by_it: [&[&str]; 3] = [
-            &["install", "--frozen-lockfile"],
-            &["import"],
-            &["pm", "use", "nub"],
-        ];
+        let import: &[&str] = if own {
+            &["pm", "use", "bun@1.5.0"]
+        } else {
+            &["import"]
+        };
+        let switch = ["pm", "use", if own { "npm@11.21.3" } else { "nub" }];
+        let by_it: [&[&str]; 3] = [&["install", "--frozen-lockfile"], import, &switch];
         for args in by_it {
             let refused = one_line(&project.nub_fails(args));
             let says =
@@ -8752,10 +8766,11 @@ fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
     }
 }
 
-/// A release moves a member into a range that had the registry's package. The lockfile keeps
-/// that one until an update, but in Bun, whose frozen install refuses it.
+/// A release moves a member into a range that had the registry's package. pnpm's and npm's
+/// lockfiles keep that one until an update. Bun's frozen install refuses it, and so does
+/// that of a project of Nub's own, where any other install links the member.
 #[test]
-fn a_lockfile_keeps_a_registrys_package_when_a_release_of_the_member_fits() {
+fn a_release_that_fits_takes_the_place_of_a_registrys_package() {
     let release = |spec| Package {
         spec,
         source: "module.exports = 'registry';",
@@ -8764,9 +8779,10 @@ fn a_lockfile_keeps_a_registrys_package_when_a_release_of_the_member_fits() {
     let registry = Registry::start(&[release("lib@1.5.0"), release("lib@2.0.0")]);
     for (file, manager) in FORMATS {
         let app = json!({ "dependencies": { "lib": "^2.0.0" } });
-        let user = json!({ "peerDependencies": { "lib": "^1.0.0" } });
+        let user = json!({ "peerDependencies": { "lib": "^2.0.0" } });
         let members = [("app", app), ("lib", json!({})), ("user", user)];
-        let project = registry.workspace(manager, &json!({}), &members);
+        let root = json!({ "dependencies": { "lib": "*" } });
+        let project = registry.workspace(manager, &root, &members);
         project.nub(&["install"]);
         let locked = project.read(file);
         project.nub(&["install", "--frozen-lockfile"]);
@@ -8776,7 +8792,7 @@ fn a_lockfile_keeps_a_registrys_package_when_a_release_of_the_member_fits() {
             .replace("1.0.0", "2.1.0");
         project.write("packages/lib/package.json", &released);
         project.write("packages/lib/index.js", "module.exports = 'member';");
-        let loads = if file == "bun.lock" {
+        let loads = if matches!(file, "bun.lock" | "nub.lock") {
             project.nub_fails(&["install", "--frozen-lockfile"]);
             project.nub_outside_ci(&["install"]);
             "member"
@@ -8786,6 +8802,66 @@ fn a_lockfile_keeps_a_registrys_package_when_a_release_of_the_member_fits() {
             "registry"
         };
         assert_eq!(project.member("app").load("lib"), loads, "{file}");
+    }
+}
+
+/// pnpm and npm can rightly have the registry's package where a member fits the range, and
+/// so can Bun with `linkWorkspacePackages = false`. A switch takes such a lockfile, and says
+/// what the next install links if the new package manager wants that.
+#[test]
+fn a_switch_names_the_registrys_packages_that_an_install_replaces() {
+    let [npm, bun, pnpm] = ["npm@11.21.3", "bun@1.5.0", "pnpm@11.29.1"];
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let published = Package {
+        spec: "lib@2.0.0",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[published, manager(npm), manager(bun), manager(pnpm)]);
+    for (from, to, links) in [
+        (pnpm, "nub", true),
+        (pnpm, bun, true),
+        (pnpm, npm, false),
+        (npm, "nub", true),
+        (npm, bun, true),
+        (npm, pnpm, false),
+        (bun, "nub", true),
+        (bun, npm, false),
+        (bun, pnpm, false),
+    ] {
+        let case = format!("{from} to {to}");
+        let app = json!({ "dependencies": { "lib": "^2.0.0" } });
+        let project = registry.workspace(from, &json!({}), &[("app", app), ("lib", json!({}))]);
+        project.write("packages/lib/index.js", "module.exports = 'member';");
+        if from == bun {
+            project.write("bunfig.toml", "[install]\nlinkWorkspacePackages = false\n");
+        }
+        project.nub(&["install"]);
+        let released = project
+            .read("packages/lib/package.json")
+            .replace("1.0.0", "2.1.0");
+        project.write("packages/lib/package.json", &released);
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.member("app").load("lib"), "registry", "{case}");
+        if from != pnpm {
+            project.nub(&["import"]);
+            std::fs::remove_file(project.dir.join("pnpm-lock.yaml")).unwrap();
+        }
+
+        let said = project.nub(&["pm", "use", to]);
+        let note = "to link packages/lib instead of a version from the registry";
+        assert_eq!(said.contains(note), links, "{case}: {said}");
+        if links {
+            project.nub_fails(&["install", "--frozen-lockfile"]);
+            project.nub_outside_ci(&["install"]);
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        let loads = if links { "member" } else { "registry" };
+        assert_eq!(project.member("app").load("lib"), loads, "{case}");
     }
 }
 
@@ -17813,6 +17889,113 @@ fn ui_workspace(registry: &Registry, manager: &str, settings: &str, member: &str
     project
 }
 
+/// Bun's `linkWorkspacePackages = false` has a plain range come from the registry. A
+/// `workspace:` range and a peer link the member either way, and so does a `bun.lock`
+/// that has the link. `true` is what Bun does without the setting, which never links
+/// the root.
+#[test]
+fn a_bunfig_can_keep_a_range_from_linking_a_member() {
+    let from_registry = |spec| Package {
+        spec,
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[from_registry("ui@1.2.3"), from_registry("root@1.2.3")]);
+    let bunfig = |links: &str| format!("[install]\nlinkWorkspacePackages = {links}\n");
+    let workspace = |bun, app: Value| {
+        let project = ui_workspace(&registry, bun, "", "1.2.3");
+        project.write("packages/app/package.json", &app.to_string());
+        project
+    };
+    let plain = json!({ "name": "app", "dependencies": { "ui": "^1.0.0" } });
+    let bun = "bun@1.5.0";
+
+    for (links, field, range, gets) in [
+        ("", "dependencies", "^1.0.0", "member"),
+        ("true", "dependencies", "^1.0.0", "member"),
+        ("false", "dependencies", "^1.0.0", "registry"),
+        ("false", "dependencies", "workspace:*", "member"),
+        ("false", "peerDependencies", "^1.0.0", "member"),
+    ] {
+        let project = workspace(bun, json!({ "name": "app", field: { "ui": range } }));
+        if !links.is_empty() {
+            project.write("bunfig.toml", &bunfig(links));
+        }
+        for command in ["install", "ci"] {
+            project.nub(&[command]);
+            let loaded = project.load("./packages/app");
+            assert_eq!(loaded, gets, "{links} {field} {range} {command}");
+        }
+    }
+
+    let project = workspace(bun, plain.clone());
+    project.nub(&["install"]);
+    project.write("bunfig.toml", &bunfig("false"));
+    for command in ["ci", "install"] {
+        project.nub(&[command]);
+        assert_eq!(
+            project.load("./packages/app"),
+            "member",
+            "locked, {command}"
+        );
+    }
+
+    let project = workspace(
+        bun,
+        json!({ "name": "app", "dependencies": { "root": "*" } }),
+    );
+    let mut root: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+    root["version"] = json!("1.2.3");
+    project.write("package.json", &root.to_string());
+    project.write("index.js", "module.exports = 'the project itself';");
+    project.write("packages/app/index.js", "module.exports = require('root');");
+    project.write("bunfig.toml", &bunfig("true"));
+    project.nub(&["install"]);
+    assert_eq!(project.load("./packages/app"), "registry");
+
+    for (links, gets) in [("", "member"), ("true", "member"), ("false", "registry")] {
+        let project = workspace(bun, json!({ "name": "app" }));
+        if !links.is_empty() {
+            project.write("bunfig.toml", &bunfig(links));
+        }
+        project.member("app").nub(&["add", "ui"]);
+        let app: Value = serde_json::from_str(&project.member("app").read("package.json")).unwrap();
+        assert_eq!(app["dependencies"]["ui"], "^1.2.3", "{links:?}");
+        assert_eq!(project.load("./packages/app"), gets, "added, {links:?}");
+    }
+
+    // From Bun 1.4 on a `bunfig.toml` outranks every `.npmrc`. The projects share a home.
+    for (bun, npmrc, global, own, gets) in [
+        (bun, "", "false", "", "registry"),
+        (bun, "", "false", "true", "member"),
+        (bun, "false", "", "", "registry"),
+        (bun, "false", "", "true", "member"),
+        (bun, "true", "", "false", "registry"),
+        ("bun@1.3.14", "false", "", "true", "registry"),
+        ("bun@1.3.14", "true", "", "false", "member"),
+        ("npm@11.21.3", "", "false", "false", "member"),
+    ] {
+        let project = workspace(bun, plain.clone());
+        if !npmrc.is_empty() {
+            let line = format!(
+                "{}link-workspace-packages={npmrc}\n",
+                project.read(".npmrc")
+            );
+            project.write(".npmrc", &line);
+        }
+        let users = project.home.join(".config/.bunfig.toml");
+        std::fs::create_dir_all(users.parent().unwrap()).unwrap();
+        let set = (!global.is_empty()).then(|| bunfig(global));
+        std::fs::write(users, set.unwrap_or_default()).unwrap();
+        if !own.is_empty() {
+            project.write("bunfig.toml", &bunfig(own));
+        }
+        project.nub(&["install"]);
+        let loaded = project.load("./packages/app");
+        assert_eq!(loaded, gets, "{bun}, .npmrc {npmrc:?}, {global:?}, {own:?}");
+    }
+}
+
 /// pnpm gives a plain range the newer of the two, and the member on a tie.
 /// Every other package manager links the member that meets the range.
 #[test]
@@ -18234,9 +18417,89 @@ fn a_lockfile_is_behind_a_linked_project_that_no_longer_fits() {
     }
 }
 
+/// Yarn 1 looks for a workspace at each install, and `yarn.lock` says nothing about one. So
+/// a workspace can take a range over that has the registry's package there.
+#[test]
+fn a_yarn_1_project_links_a_member_that_fits_since() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.2.3",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    }]);
+    let ui = |name, version| json!({ "name": name, "version": version }).to_string();
+    for (before, version, loads) in [
+        ("ui", "1.3.0", "member"),
+        ("other", "1.2.3", "member"),
+        ("ui", "1.3.0-beta.1", "registry"),
+    ] {
+        let case = format!("{before} to {version}");
+        let project = ui_workspace(&registry, "yarn@1.22.22", "", "2.0.0");
+        project.write("packages/ui/package.json", &ui(before, "2.0.0"));
+        let app = json!({ "name": "app", "version": "1.0.0", "dependencies": { "ui": "^1.0.0" } });
+        project.write("packages/app/package.json", &app.to_string());
+        let lockfile = registry.lockfile(LockfileKind::Yarn, &[], &["ui@1.2.3"]);
+        project.write("yarn.lock", &lockfile.replace("ui@1.2.3:", "ui@^1.0.0:"));
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("./packages/app"), "registry", "{case}");
+
+        project.write("packages/ui/package.json", &ui("ui", version));
+        project.nub(&["ci"]);
+        assert_eq!(project.load("./packages/app"), loads, "{case}");
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("./packages/app"), loads, "{case}");
+        let again = project.nub_outside_ci(&["install"]);
+        assert!(again.contains("Already up to date"), "{case}: {again}");
+    }
+}
+
+/// With `linkWorkspacePackages`, pnpm 11 links a project at the version that a range has
+/// locked from the registry, and a frozen install refuses that lockfile from 11.28 on. The
+/// other releases keep the package.
+#[test]
+fn a_pnpm_11_project_links_a_member_at_the_locked_version() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.2.3",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    }]);
+    let ui = |version: &str| json!({ "name": "ui", "version": version }).to_string();
+    let link = "linkWorkspacePackages: true";
+    for (pnpm, settings, version, ci, install) in [
+        ("11.29.1", link, "1.2.3", "refused", "member"),
+        ("11.29.1", link, "1.3.0", "registry", "registry"),
+        ("11.29.1", "", "1.2.3", "registry", "registry"),
+        ("11.27.1", link, "1.2.3", "registry", "member"),
+        ("12.30.1", link, "1.2.3", "registry", "registry"),
+    ] {
+        let case = format!("pnpm {pnpm}, {settings:?}, {version}");
+        let project = ui_workspace(&registry, &format!("pnpm@{pnpm}"), settings, "2.0.0");
+        let app = json!({ "name": "app", "version": "1.0.0", "dependencies": { "ui": "^1.0.0" } });
+        project.write("packages/app/package.json", &app.to_string());
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("./packages/app"), "registry", "{case}");
+
+        project.write("packages/ui/package.json", &ui(version));
+        if ci == "refused" {
+            let stderr = one_line(&project.nub_fails(&["ci"]));
+            let says = "packages/app: ui: manifest says ^1.0.0, lockfile has the registry's 1.2.3, \
+                        packages/ui is at that version";
+            assert!(stderr.contains(says), "{case}: {stderr}");
+        } else {
+            project.nub(&["ci"]);
+            assert_eq!(project.load("./packages/app"), ci, "{case}");
+        }
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("./packages/app"), install, "{case}");
+        let again = project.nub_outside_ci(&["install"]);
+        assert!(again.contains("Already up to date"), "{case}: {again}");
+        project.nub(&["ci"]);
+        assert_eq!(project.load("./packages/app"), install, "{case}");
+    }
+}
+
 /// `remove` installs from the lockfile it has trimmed, unless that is behind a project.
 #[test]
-fn a_removal_installs_again_where_a_linked_project_no_longer_fits() {
+fn a_removal_installs_again_where_a_project_changed() {
     let registry = Registry::start(&[
         Package {
             spec: "ui@1.0.0",
@@ -18248,24 +18511,30 @@ fn a_removal_installs_again_where_a_linked_project_no_longer_fits() {
             ..Default::default()
         },
     ]);
-    let project = registry.project();
-    let root = json!({ "name": "root", "packageManager": "pnpm@12.30.1",
-        "dependencies": { "ui": "^1.0.0", "gone": "1.0.0" } });
     let ui = |version: &str| json!({ "name": "ui", "version": version }).to_string();
     let settings = "linkWorkspacePackages: true\npackages: [packages/ui]\n";
-    project.write("package.json", &root.to_string());
-    project.write("pnpm-workspace.yaml", settings);
-    project.write("packages/ui/package.json", &ui("1.0.0"));
-    project.nub(&["install"]);
+    for (pnpm, before, after, gets) in [
+        ("12.30.1", "1.0.0", "2.0.0", "registry"),
+        ("11.29.1", "2.0.0", "1.0.0", "member"),
+    ] {
+        let project = registry.project();
+        let root = json!({ "name": "root", "packageManager": format!("pnpm@{pnpm}"),
+            "dependencies": { "ui": "^1.0.0", "gone": "1.0.0" } });
+        project.write("package.json", &root.to_string());
+        project.write("pnpm-workspace.yaml", settings);
+        project.write("packages/ui/package.json", &ui(before));
+        project.write("packages/ui/index.js", "module.exports = 'member';");
+        project.nub(&["install"]);
 
-    // `remove` trims a lockfile that lists the root alone.
-    let lockfile = project.read("pnpm-lock.yaml");
-    let unlisted = lockfile.replace("  packages/ui: {}\n", "");
-    assert_ne!(unlisted, lockfile);
-    project.write("pnpm-lock.yaml", &unlisted);
-    project.write("packages/ui/package.json", &ui("2.0.0"));
-    project.nub_outside_ci(&["remove", "gone"]);
-    assert_eq!(project.load("ui"), "registry");
+        // `remove` trims a lockfile that lists the root alone.
+        let lockfile = project.read("pnpm-lock.yaml");
+        let unlisted = lockfile.replace("  packages/ui: {}\n", "");
+        assert_ne!(unlisted, lockfile);
+        project.write("pnpm-lock.yaml", &unlisted);
+        project.write("packages/ui/package.json", &ui(after));
+        project.nub_outside_ci(&["remove", "gone"]);
+        assert_eq!(project.load("ui"), gets, "pnpm {pnpm}");
+    }
 }
 
 /// npm links each workspace at the root, whatever range the root has for it, and Bun
@@ -18280,7 +18549,7 @@ fn a_linked_project_can_leave_a_range_its_package_manager_ignores() {
     let link = "linkWorkspacePackages: true";
     for (manager, by_root, group, plain) in [
         ("npm@12.2.0", true, "devDependencies", "member"),
-        ("bun@1.5.0", false, "peerDependencies", "registry"),
+        ("bun@1.5.0", false, "peerDependencies", "member"),
         ("pnpm@11.29.1", false, "peerDependencies", "registry"),
         ("pnpm@11.29.1", true, "peerDependencies", "registry"),
     ] {
@@ -18304,6 +18573,60 @@ fn a_linked_project_can_leave_a_range_its_package_manager_ignores() {
         assert!(again.contains("Already up to date"), "{manager}: {again}");
         project.nub(&["ci"]);
     }
+}
+
+/// Bun gives a peer the workspace of its name, whatever its version, also if the root has
+/// that name too. npm installs the registry's package if the workspace is out of range.
+#[test]
+fn a_peer_takes_the_workspace_of_its_name_in_a_bun_project() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "ui@1.0.0",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+        Package {
+            spec: "plugin@1.0.0",
+            peers: &["ui@^1.0.0"],
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+    ]);
+    let own = json!({ "name": "app", "peerDependencies": { "ui": "^1.0.0" } });
+    let plugins = json!({ "name": "app", "dependencies": { "plugin": "1.0.0" } });
+    let named = |project: &Project, name: &str| {
+        let mut root: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        root["name"] = name.into();
+        project.write("package.json", &root.to_string());
+    };
+    for (manager, root, ui) in [
+        ("bun@1.5.0", "root", "member"),
+        ("bun@1.5.0", "ui", "member"),
+        ("npm@12.2.0", "root", "registry"),
+    ] {
+        for (app, source) in [(&own, "ui"), (&plugins, "plugin")] {
+            let project = ui_workspace(&registry, manager, "", "2.0.0");
+            named(&project, root);
+            project.write("packages/app/package.json", &app.to_string());
+            project.write(
+                "packages/app/index.js",
+                &format!("module.exports = require('{source}');"),
+            );
+            for command in ["install", "ci"] {
+                project.nub_outside_ci(&[command]);
+                let loaded = project.load("./packages/app");
+                assert_eq!(loaded, ui, "{manager}, root {root}, {source}, {command}");
+            }
+        }
+    }
+
+    // The root's own name leads to the registry.
+    let project = ui_workspace(&registry, "bun@1.5.0", "", "2.0.0");
+    named(&project, "ui");
+    project.write("packages/ui/package.json", r#"{ "name": "other" }"#);
+    project.write("packages/app/package.json", &own.to_string());
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.load("./packages/app"), "registry");
 }
 
 /// A pnpmfile can swap an installed package's dependency for a project of the
@@ -23469,7 +23792,8 @@ fn an_npm_install_follows_a_change_to_the_overrides() {
 }
 
 /// npm and Bun list every project and pnpm those that declare something, which up to
-/// version 11 counts the peers. A project of Nub's own does as pnpm 12.
+/// version 11 counts the peers. A project of Nub's own does as pnpm 12, but it refuses the
+/// registry's package where a range takes a project.
 #[test]
 fn a_frozen_install_refuses_what_the_projects_package_manager_refuses() {
     let registry = Registry::start(&[Package {
@@ -23497,7 +23821,7 @@ fn a_frozen_install_refuses_what_the_projects_package_manager_refuses() {
             new,
             json!({ "name": "leaf", "version": "1.0.0" }),
             unlisted,
-            npm_and_bun,
+            &[npm, bun, nub],
         ),
         (new, own_peer, unlisted, &all[..4]),
         (new, optional_peer, unlisted, &all[..4]),

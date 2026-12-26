@@ -100,7 +100,8 @@ impl RawBunWorkspace {
     /// The dependencies bun links into the workspace's `node_modules`. A
     /// required peer is one of them, so leaving it out would break the imports
     /// of it. A peer in `optionalPeers` is not: bun links it only when some
-    /// other dependency brings it, and then that one's specifier counts. A peer
+    /// other dependency brings it, and then that one's specifier counts, or when it
+    /// names a project, which the reader sees to. A peer
     /// that another section declares as well keeps that section's one row, and
     /// `LockfileGraph::required_peers` says that a production install has it too.
     pub(super) fn linked_dependencies(&self) -> Vec<(&str, &str, DepType)> {

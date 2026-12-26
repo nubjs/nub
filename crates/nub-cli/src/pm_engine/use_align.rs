@@ -16,7 +16,7 @@
 //! [a project they can't read](refuse_unreadable_project). Only pnpm can take over a
 //! project that [gets a package from a registry by its name](refuse_registry_names).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -432,6 +432,8 @@ impl Alignment {
         }
         named.extend(named_by_lockfile(root, &graph));
         if converts {
+            aube::commands::install::refuse_to_convert(root, &graph, source_kind(from))
+                .map_err(carry)?;
             refuse_unconvertible(root, target, &graph)?;
             // The registries that are left are the ones of a scope, which `target` reads.
             let mut graph = graph.with_registries(|_| None).unwrap_or(graph);
@@ -467,6 +469,7 @@ impl Alignment {
     /// Carry it out, and print what happens to each file.
     pub(crate) fn apply(self, root: &Path, target: &str) -> Result<()> {
         let converts = self.converts_from().is_some();
+        let records_config = self.records_config();
         let registries = &self.registries;
         align(root, root, target, self.plan, self.source, registries)?;
         for (dir, plan) in self.projects {
@@ -480,8 +483,37 @@ impl Alignment {
                 _ => {}
             }
         }
+        if records_config {
+            note_members_to_link(root, target)?;
+        }
         Ok(())
     }
+}
+
+/// Say which of the project's own packages the next install links, because a frozen one
+/// refuses the lockfile until then. The package manager that the project leaves takes a
+/// registry's version although a workspace fits the range, and `target` doesn't.
+fn note_members_to_link(root: &Path, target: &str) -> Result<()> {
+    let (path, kind) = (root.join(lockfile_name(target)), target_kind(target));
+    // A lockfile that is renamed goes on as it is, broken or not.
+    let Ok(graph) = parse_source_graph(&path, kind, &read_manifest(root)?) else {
+        return Ok(());
+    };
+    let members = aube::commands::install::members_to_link(root, &graph, kind).map_err(carry)?;
+    let dirs: BTreeSet<_> = members.iter().map(|member| member.dir.as_str()).collect();
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    const SHOWN: usize = 5;
+    let mut list = Vec::from_iter(dirs.iter().copied().take(SHOWN)).join(", ");
+    if dirs.len() > SHOWN {
+        list.push_str(&format!(" and {} more", dirs.len() - SHOWN));
+    }
+    println!(
+        "  note: run `nub install` before `nub ci`, to link {list} instead of a version from \
+         the registry"
+    );
+    Ok(())
 }
 
 /// Carry out `plan` for the lockfiles in `dir`, a project of `root`.

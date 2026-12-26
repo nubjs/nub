@@ -330,3 +330,69 @@ fn order_reaches_through_projects_outside_the_selection() {
         BTreeSet::from([2])
     );
 }
+
+/// Bun links the project that a peer names whatever its version, unless the root has
+/// another package of that name.
+#[test]
+fn a_peer_in_a_bun_workspace_is_an_edge_to_the_project_of_its_name() {
+    for (root, section, edge) in [
+        (None, "peerDependencies", false),
+        (Some("{}"), "peerDependencies", true),
+        (Some("{}"), "dependencies", false),
+        (
+            Some(r#"{"dependencies":{"ui":"^1.0.0"}}"#),
+            "peerDependencies",
+            false,
+        ),
+        (
+            Some(r#"{"devDependencies":{"ui":"workspace:*"}}"#),
+            "peerDependencies",
+            true,
+        ),
+        (Some(r#"{"name":"ui"}"#), "peerDependencies", true),
+    ] {
+        let app = format!(r#"{{"name":"app","{section}":{{"ui":"^1.0.0"}}}}"#);
+        let projects = [("app", &*app), ("ui", r#"{"name":"ui","version":"2.0.0"}"#)];
+        for plain_ranges in [PlainRanges::Members, PlainRanges::Registry] {
+            let linking = Linking {
+                plain_ranges,
+                bun_root: root.map(|it| serde_json::from_str(it).unwrap()),
+                ..Linking::default()
+            };
+            let found = !edges(&projects, &linking, Sections::All).is_empty();
+            assert_eq!(found, edge, "{root:?}, {section}, {plain_ranges:?}");
+        }
+    }
+
+    // The root's own peers go by their range, and its name is a member's if one has it too.
+    let named_ui = r#"{"name":"ui","version":"3.0.0"}"#;
+    let app = (
+        "app",
+        r#"{"name":"app","peerDependencies":{"ui":"^1.0.0"}}"#,
+    );
+    let ui = ("ui", r#"{"name":"ui","version":"2.0.0"}"#);
+    for (root, project, found) in [
+        (
+            r#"{"name":"root","peerDependencies":{"ui":"^1.0.0"}}"#,
+            ui,
+            vec![],
+        ),
+        (named_ui, app, vec![]),
+        (named_ui, ui, vec!["app -> ui"]),
+    ] {
+        let mut projects = vec![("", root), project];
+        if !found.is_empty() {
+            projects.push(app);
+        }
+        let linking = Linking {
+            bun_root: Some(serde_json::from_str(root).unwrap()),
+            overrides: Overrides {
+                root: "/ws".into(),
+                ..Overrides::default()
+            },
+            ..Linking::default()
+        };
+        let edges = edges(&projects, &linking, Sections::All);
+        assert_eq!(edges, found, "{projects:?}");
+    }
+}

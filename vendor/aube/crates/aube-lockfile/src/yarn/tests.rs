@@ -3156,6 +3156,45 @@ fn a_packages_dependency_on_a_workspace_is_a_link_to_it() {
     }
 }
 
+/// Yarn 1 looks for a workspace first, so an entry that was locked before one fits the
+/// range counts for nothing. `resolutions` change the range that a workspace has to fit.
+#[test]
+fn a_workspace_comes_before_the_entry_of_a_yarn_1_lockfile() {
+    let lock = "member@^1.0.0:\n  version \"1.2.0\"\n\nparent@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    member \"^1.0.0\"\n";
+    for (version, resolutions, links) in [
+        (r#","version":"1.2.0""#, "{}", true),
+        (r#","version":"1.3.0""#, "{}", true),
+        (r#","version":"2.0.0""#, "{}", false),
+        (r#","version":"1.3.0-beta.1""#, "{}", false),
+        ("", r#"{"member":"*"}"#, false),
+        (r#","version":"1.3.0""#, r#"{"member":"^1.1.0"}"#, true),
+        (r#","version":"1.3.0""#, r#"{"**/member":"1.2.0"}"#, false),
+        (r#","version":"1.3.0""#, r#"{"other":"1.2.0"}"#, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("pkgs/member");
+        std::fs::create_dir_all(&member).unwrap();
+        let json = format!(r#"{{"name":"member"{version}}}"#);
+        std::fs::write(member.join("package.json"), &json).unwrap();
+        std::fs::write(root.path().join("yarn.lock"), lock).unwrap();
+        let mut manifest = make_manifest(&[("member", "^1.0.0"), ("parent", "1.0.0")], &[]);
+        manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
+        let resolutions = (
+            "resolutions".to_string(),
+            serde_json::from_str(resolutions).unwrap(),
+        );
+        manifest.extra.extend([resolutions]);
+        let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
+        let tail = &graph.packages["parent@1.0.0"].dependencies["member"];
+        let by_root = graph.importers["."].iter().find(|it| it.name == "member");
+        for dep_path in [&by_root.unwrap().dep_path, &format!("member@{tail}")] {
+            let source = &graph.packages[dep_path].local_source;
+            let link = LocalSource::Link(PathBuf::from("pkgs/member"));
+            assert_eq!(source.as_ref(), links.then_some(&link), "{json}");
+        }
+    }
+}
+
 /// Berry's `https:` tarball protocol and `git+ssh:` / `git:`
 /// transports both survive parsing with a populated
 /// `LocalSource`, rather than falling through to the "unknown

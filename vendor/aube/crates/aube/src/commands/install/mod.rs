@@ -76,7 +76,7 @@ pub(crate) use lifecycle::{
     run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
 use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
-pub use resolve::{backfill_imported_graph, record_overrides};
+pub use resolve::{backfill_imported_graph, members_to_link, record_overrides, refuse_to_convert};
 pub(crate) use sweep::linked_entries;
 pub use workspace::{
     fold_project_lockfile, import_destinations, projects_missing_from,

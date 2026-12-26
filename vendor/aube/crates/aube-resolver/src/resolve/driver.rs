@@ -160,6 +160,8 @@ pub(crate) struct ResolveDriver<'a> {
     /// See [`abandoned_packages`].
     abandoned: FxHashSet<&'a str>,
     workspace_packages: &'a HashMap<String, String>,
+    /// The workspace's root, if Bun's rules say what a peer takes; see [`Self::range_at_root`].
+    bun_root: Option<&'a PackageJson>,
     /// The `package.json` of each project, by importer path. `readPackage` has seen it.
     projects: FxHashMap<&'a str, &'a PackageJson>,
     /// Workspace member name → its importer path (`packages/card`).
@@ -378,13 +380,27 @@ impl<'a> ResolveDriver<'a> {
             resolver.auto_install_peers,
             resolver.optional_importer_peers,
         );
-        let installs_peer = |manifest: &PackageJson, peer: &str| {
-            auto_install_peers && (optional_peers || !manifest.peer_dependency_is_optional(peer))
+        let root = workspace.manifests.iter().find(|(path, _)| path == ".");
+        let bun_root = root
+            .filter(|_| resolver.peer_hoisting == PeerHoisting::Bun)
+            .map(|(_, root)| root);
+        // Bun links the project that an optional peer names, since the workspace has it.
+        let is_project = |importer: &str, peer: &str| {
+            let root = bun_root.filter(|root| root.direct_dependency_range(peer).is_none());
+            let is_member = resolver.workspace_members.contains_key(peer);
+            importer != "."
+                && root.is_some_and(|root| root.bun_peer_range(peer, "*", is_member).is_some())
+        };
+        let installs_peer = |importer: &str, manifest: &PackageJson, peer: &str| {
+            let required = optional_peers || !manifest.peer_dependency_is_optional(peer);
+            auto_install_peers && (required || is_project(importer, peer))
         };
         // Where the projects' optional peers are installed anyway, their ranges count.
         let kept_peers = match existing {
             Some(locked) if auto_install_peers && !optional_peers => {
-                kept_optional_peers(manifests, locked, &resolver.unlocked)
+                let mut kept = kept_optional_peers(manifests, locked, &resolver.unlocked);
+                kept.retain(|task| !is_project(&task.importer, &task.name));
+                kept
             }
             _ => Vec::new(),
         };
@@ -399,7 +415,8 @@ impl<'a> ResolveDriver<'a> {
                     .cloned()
                     .collect();
                 let peers = manifest.peer_dependencies.keys();
-                names.extend(peers.filter(|peer| installs_peer(manifest, peer)).cloned());
+                let peers = peers.filter(|peer| installs_peer(importer_path, manifest, peer));
+                names.extend(peers.cloned());
                 let kept = kept_peers.iter();
                 let kept = kept.filter(|task| task.importer == *importer_path);
                 names.extend(kept.map(|task| task.name.clone()));
@@ -557,6 +574,7 @@ impl<'a> ResolveDriver<'a> {
             registries_in_keys,
             keys_go_by_address: aube_lockfile::keys_go_by_address(registries_in_keys),
             workspace_packages: workspace.packages,
+            bun_root,
             projects,
             workspace_member_importers,
             linked_dirs,
@@ -726,6 +744,9 @@ impl<'a> ResolveDriver<'a> {
                 && let Some(asked) = self.named_request(&task.name, &spec)
             {
                 wanted.push(asked);
+                continue;
+            }
+            if self.range_at_root(task).is_some() {
                 continue;
             }
             let package = self.plain_package(&task.name);
@@ -3324,7 +3345,9 @@ impl<'a> ResolveDriver<'a> {
             // Optional peers are opt-in integrations, not auto-install
             // candidates. Users who need one must declare it in their
             // own manifest so the normal dep loops resolve it explicitly.
-            if is_optional_peer(dep_name) {
+            // In a Bun workspace, a project of that name is there already.
+            let at_root = self.peer_range_at_root(dep_name, dep_range);
+            if at_root.is_none() && is_optional_peer(dep_name) {
                 continue;
             }
             let importer_declares_peer = self
@@ -3335,17 +3358,17 @@ impl<'a> ResolveDriver<'a> {
                 task.importer != "." && self.root_provided_peers().contains(dep_name);
             let peer_dep_is_ancestor = task.ancestors.iter().any(|(name, _)| name == dep_name);
             let provided = importer_declares_peer || peer_dep_is_ancestor;
-            if root_declares_peer
-                || is_own_dep(dep_name)
-                || provided && !self.resolver.peer_hoisting.is_pnpm()
-            {
+            // A project that lacks the peer gets the one at the root, not this path's.
+            let left_to_path = !self.resolver.peer_hoisting.is_pnpm() && at_root.is_none();
+            if root_declares_peer || is_own_dep(dep_name) || provided && left_to_path {
                 continue;
             }
+            let dep_range = at_root.unwrap_or(dep_range.as_str());
             if !provided
                 && !self.existing_names.contains(dep_name.as_str())
                 && self.resolver.is_prefetchable(
                     dep_name.as_str(),
-                    dep_range.as_str(),
+                    dep_range,
                     self.workspace_packages,
                 )
             {
@@ -3359,7 +3382,7 @@ impl<'a> ResolveDriver<'a> {
                 auto_peer: true,
                 ..ResolveTask::transitive(
                     dep_name.clone(),
-                    dep_range.clone(),
+                    dep_range.to_string(),
                     DepType::Production,
                     dep_path.to_string(),
                     task.importer.clone(),
@@ -3389,6 +3412,24 @@ impl<'a> ResolveDriver<'a> {
                 edge.blocks,
             )
         });
+    }
+
+    /// The range that the root of a Bun workspace has a peer under, which stands in for the
+    /// `range` that a project or a package gives it.
+    fn peer_range_at_root(&self, name: &str, range: &str) -> Option<&'a str> {
+        let is_member = self.resolver.workspace_members.contains_key(name);
+        self.bun_root?.bun_peer_range(name, range, is_member)
+    }
+
+    /// [`Self::peer_range_at_root`], if `task` is for a peer that a project has itself.
+    fn range_at_root(&self, task: &ResolveTask) -> Option<String> {
+        if !task.is_root || task.importer == "." {
+            return None;
+        }
+        let range = self.peer_range_at_root(&task.name, &task.range)?;
+        let project = self.projects.get(task.importer.as_str())?;
+        let is_only_a_peer = project.direct_dependency_range(&task.name).is_none();
+        is_only_a_peer.then(|| self.expand_catalog(&task.name, range))?
     }
 
     /// The names whose version in the workspace root serves every project. npm takes
@@ -3516,6 +3557,12 @@ impl<'a> ResolveDriver<'a> {
                     task.range = self.resolver.with_path_protocol(path);
                 }
             }
+        }
+
+        if task.lockfile_override_specifier.is_none()
+            && let Some(range) = self.range_at_root(task)
+        {
+            task.range = range;
         }
 
         match parse_npm_spec(&task.range) {
