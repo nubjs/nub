@@ -224,6 +224,7 @@ pub(crate) async fn add_to_project_with_overrides(
             install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
             install_options.script_command = "add";
+            install_options.peer_check = install::PeerCheck::Since12;
             install_options.force = options.force;
             install_options.dep_selection = options.dep_selection;
             install_options.osv_transitive_check = options.osv_transitive_check && !options.offline;
@@ -801,6 +802,7 @@ pub async fn run(
         install_opts.set_ignore_scripts(ignore_scripts);
         install_opts.run_dev_preinstall = true;
         install_opts.script_command = "add";
+        install_opts.peer_check = install::PeerCheck::Since12;
         apply_add_lifecycle(&mut install_opts, std::slice::from_ref(&cwd))?;
         install_opts.osv_transitive_check = true;
         // `--lockfile-only`: the resolver still runs and the lockfile +

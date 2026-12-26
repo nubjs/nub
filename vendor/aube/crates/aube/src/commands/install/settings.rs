@@ -1,4 +1,4 @@
-use super::version_from_dep_path;
+use super::{PeerCheck, version_from_dep_path};
 use aube_lockfile::LockfileKind;
 use aube_resolver::ExtensionReach;
 use aube_util::overrides::OverrideMap;
@@ -486,7 +486,7 @@ pub(crate) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCt
 /// When true, any peer the resolver couldn't satisfy (missing or
 /// out-of-range) fails the install instead of only printing a warning.
 /// Under npm's `legacy-peer-deps` there is none to satisfy.
-pub(super) fn resolve_strict_peer_dependencies(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+fn resolve_strict_peer_dependencies(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     !aube_util::engine_context().legacy_peer_deps
         && aube_settings::resolved::strict_peer_dependencies(ctx)
 }
@@ -1662,19 +1662,45 @@ pub(crate) fn configure_resolver(
     Ok(resolver)
 }
 
+/// Check the peers of what a command resolved, under `strict-peer-dependencies`. pnpm never asks
+/// about a lockfile that it only reads, so an issue in there fails no later install.
+///
+/// The inner result is for after the lockfile is written: up to 12.27, pnpm keeps it even so.
+pub(crate) fn check_resolved_peers(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    manifest: &aube_manifest::PackageJson,
+    graph: &aube_lockfile::LockfileGraph,
+    check: PeerCheck,
+) -> miette::Result<miette::Result<()>> {
+    let engine = aube_util::engine_context();
+    let asks = match check {
+        PeerCheck::Every => true,
+        PeerCheck::Since12 => engine.pnpm_reaches((12, 0, 0)),
+        PeerCheck::None => false,
+    };
+    if !asks || !resolve_strict_peer_dependencies(ctx) {
+        return Ok(Ok(()));
+    }
+    let checked = check_unmet_peers(graph, &PeerDependencyRules::resolve(manifest, ctx));
+    match engine.pnpm_reaches((12, 28, 0)) {
+        true => checked.map(Ok),
+        false => Ok(checked),
+    }
+}
+
 /// Check the resolved graph for declared required peer deps whose
 /// version doesn't satisfy the declared range, or that aren't in the
 /// tree at all. Prints the list of unmet peers and returns an `Err`
 /// so the install fails.
 ///
-/// Only called under `strict-peer-dependencies=true`. The default
-/// install path skips this entirely — aube is silent about peer
+/// Only called under `strict-peer-dependencies=true`, for a graph that was
+/// just resolved ([`check_resolved_peers`]). By default, aube is silent about peer
 /// mismatches by default, matching bun/npm/yarn. Peers that match one
 /// of the `PeerDependencyRules` escape hatches (`ignoreMissing`,
 /// `allowAny`, `allowedVersions`) are filtered out before the check,
 /// same as pnpm. So is a git or tarball package whose version the lockfile
 /// lacks, as one from an older Nub does.
-pub(super) fn check_unmet_peers(
+fn check_unmet_peers(
     graph: &aube_lockfile::LockfileGraph,
     rules: &PeerDependencyRules,
 ) -> miette::Result<()> {

@@ -373,6 +373,7 @@ pub async fn run(
             project_stages: install::ProjectStages::Install,
             run_dev_preinstall: true,
             script_command: "install",
+            peer_check: crate::commands::install::PeerCheck::Every,
             // Deploys are lockfile-driven by definition. Don't
             // force the live API; install::run's fresh-resolution
             // detection still kicks in if the resolver picks a

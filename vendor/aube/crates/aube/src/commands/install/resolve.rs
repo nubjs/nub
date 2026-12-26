@@ -198,6 +198,7 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub members: &'a aube_workspace::Members,
     pub missing_optionals: &'a MissingOptionals<'a>,
     pub write_lockfile: bool,
+    pub peer_check: super::PeerCheck,
     pub rewrite_lockfile: bool,
     /// See [`aube_resolver::Resolver::with_peers_unlocked`].
     pub peers_unlocked: bool,
@@ -236,6 +237,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
         minimum_release_age_override,
         members,
         write_lockfile,
+        peer_check,
         peers_unlocked,
         picks,
         prog_ref,
@@ -455,7 +457,9 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     // only) before the graph hits disk so `--lockfile-only` and a regular
     // install stay byte-identical.
     stamp_pnpm_config_checksums(&mut graph, write_kind, manifest, settings_ctx, pnpmfiles).await;
-    finish_lockfile_only(input, graph).await
+    let unmet_peers = super::check_resolved_peers(settings_ctx, manifest, &graph, peer_check)?;
+    finish_lockfile_only(input, graph).await?;
+    unmet_peers
 }
 
 /// Write the lockfile that a run without a link ends with, or say what it would be.

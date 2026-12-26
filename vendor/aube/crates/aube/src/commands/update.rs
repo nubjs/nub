@@ -1436,6 +1436,9 @@ impl<'a> Update<'a> {
         }
         // The last things that can refuse the result, so nothing is written yet.
         locked_gate.pass(Some(&graph)).await?;
+        let unmet_peers = super::with_settings_ctx(&self.root, |ctx| {
+            install::check_resolved_peers(ctx, &self.manifest, &graph, install::PeerCheck::Since12)
+        })?;
         crate::patches::record_patches_on_graph(&self.root, &mut graph, self.lockfile_kind)?;
 
         // A `strict` catalog can still refuse one.
@@ -1492,7 +1495,7 @@ impl<'a> Update<'a> {
         let pnpmfile = args.pnpmfile_flags();
         install::finalize_lockfile_graph(&self.root, &mut graph, manifest, &pnpmfile).await?;
         super::write_and_log_lockfile(&self.root, &graph, manifest)?;
-        Ok(())
+        unmet_peers
     }
 
     /// The projects of `manifests` with their ranges from before the command, but without
@@ -2582,6 +2585,7 @@ fn chained_install_options(args: &UpdateArgs) -> install::InstallOptions {
     chained.global_pnpmfile = args.global_pnpmfile.clone();
     chained.set_ignore_scripts(args.ignore_scripts);
     chained.script_command = "update";
+    chained.peer_check = install::PeerCheck::Since12;
     // Fresh update resolutions should receive the same live OSV check
     // whether the install is per-project or deferred to the workspace root.
     chained.osv_transitive_check = true;
