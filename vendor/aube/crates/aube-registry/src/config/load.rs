@@ -26,7 +26,7 @@ fn reads_pnpm_global_config() -> bool {
 /// `pnpm-workspace.yaml`/`config.yaml`). Matched on the key exactly as pnpm
 /// spells it — note `no-proxy` (hyphen) is allowlisted while npm's `noproxy`
 /// is not.
-fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
+pub fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
     key.starts_with('@')
         || key.starts_with("//")
         || matches!(

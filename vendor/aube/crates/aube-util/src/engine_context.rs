@@ -845,6 +845,18 @@ pub enum PnpmSettings {
     Workspace,
 }
 
+impl PnpmSettings {
+    /// Where the pnpm `release` reads them.
+    pub fn of(release: (u64, u64, u64)) -> Self {
+        match release {
+            release if release >= (11, 0, 0) => Self::Workspace,
+            release if release < (10, 5, 0) => Self::Manifest,
+            release if release < (10, 5, 1) => Self::ManifestOverrides,
+            _ => Self::ManifestFirst,
+        }
+    }
+}
+
 /// The field a project's package manager reads overrides from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverridesHome {
