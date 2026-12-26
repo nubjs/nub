@@ -59,7 +59,7 @@ fn resolve_paths_with(
     (modules_dir, state_dir)
 }
 
-fn state_dir(project_dir: &Path) -> PathBuf {
+pub(crate) fn state_dir(project_dir: &Path) -> PathBuf {
     resolve_paths(project_dir).1
 }
 

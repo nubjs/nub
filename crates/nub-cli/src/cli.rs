@@ -2394,9 +2394,10 @@ fn run_nub() -> Result<i32> {
                 });
             if is_known_script || COMMON_SCRIPTS.contains(&first.as_str()) {
                 let line = command_to_copy("nub", &["run", first.as_str()]);
+                let file = command_to_copy("nub", &[format!("./{first}")]);
                 bail!(
                     "nub: \"{first}\" is not a nub command — did you mean `{line}`?\n\
-                     \x20\x20(to run a file instead: nub ./{first})"
+                     \x20\x20(to run a file instead: {file})"
                 );
             }
             // PM-management verbs are not nub commands: the A2 pure-passthrough
@@ -4277,7 +4278,8 @@ fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> 
 pub(crate) fn hand_on_node_options(options: &str) {
     let ambient = env::var("NODE_OPTIONS").unwrap_or_default();
     let all = format!("{ambient} {options}");
-    // SAFETY: the command line is read before any thread starts.
+    // SAFETY: the one other thread by now is the shim reaper's, which gets its folder handed
+    // over and leaves the environment alone.
     unsafe { env::set_var("NODE_OPTIONS", all.trim()) };
 }
 
