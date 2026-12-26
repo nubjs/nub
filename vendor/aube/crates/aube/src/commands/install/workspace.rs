@@ -1,5 +1,7 @@
+use super::frozen::FrozenMode;
+use super::resolve::{PreParsedLockfile, pre_parse_lockfile};
 use crate::commands::workspace_importer_path;
-use aube_lockfile::{ParseOptions, ProjectFold};
+use aube_lockfile::{LockfileGraph, ParseOptions, ProjectFold};
 use aube_workspace::{Member, Members};
 use miette::Context;
 use std::collections::BTreeMap;
@@ -424,12 +426,39 @@ pub(crate) fn parse_member_lockfile_with_kind(
     manifest: &aube_manifest::PackageJson,
     options: ParseOptions,
 ) -> Result<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind), aube_lockfile::Error> {
-    use aube_util::path::normalize_lexical;
     let member_dir = importer_project_dir(workspace_root, importer_path);
     let (mut graph, kind) =
         aube_lockfile::parse_lockfile_with_kind_and_options(&member_dir, manifest, options)?;
+    rebase_member_paths(&mut graph, workspace_root, importer_path);
+    Ok((graph, kind))
+}
+
+/// [`pre_parse_lockfile`] in the frame of [`parse_member_lockfile`].
+pub(super) fn pre_parse_member_lockfile(
+    mode: FrozenMode,
+    workspace_root: &Path,
+    importer_path: &str,
+    manifest: &aube_manifest::PackageJson,
+    options: ParseOptions,
+) -> miette::Result<PreParsedLockfile> {
+    let member_dir = importer_project_dir(workspace_root, importer_path);
+    let mut read = pre_parse_lockfile(mode, &member_dir, manifest, options)?;
+    if let Some((graph, _)) = &mut read.parsed {
+        rebase_member_paths(graph, workspace_root, importer_path);
+    }
+    Ok(read)
+}
+
+/// Move the paths of a member's own lockfile into the workspace-root frame. See
+/// [`parse_member_lockfile`].
+fn rebase_member_paths(
+    graph: &mut aube_lockfile::LockfileGraph,
+    workspace_root: &Path,
+    importer_path: &str,
+) {
+    use aube_util::path::normalize_lexical;
     if importer_path == "." {
-        return Ok((graph, kind));
+        return;
     }
     let root_frame = graph.importers.values().flatten().any(|dep| {
         let Some(spec) = dep.specifier.as_deref().and_then(|spec| {
@@ -453,7 +482,6 @@ pub(crate) fn parse_member_lockfile_with_kind(
     if !root_frame {
         graph.rebase_local_paths(|path| member_to_root(workspace_root, importer_path, path));
     }
-    Ok((graph, kind))
 }
 
 /// Move the graph of the lockfile that the project at `dir` has of its own into the
@@ -677,6 +705,37 @@ pub(super) fn merge_member_lockfile_graphs(
     manifests: &[(String, aube_manifest::PackageJson)],
     options: ParseOptions,
 ) -> Option<String> {
+    let read = lenient_reader(workspace_root, options);
+    fold_projects(graph, manifests, read).ok().flatten()
+}
+
+/// Reads the lockfiles for [`fold_member_lockfiles`] where what can't be read is as good as
+/// not there.
+pub(super) fn lenient_reader(
+    workspace_root: &Path,
+    options: ParseOptions,
+) -> impl Fn(&str, &aube_manifest::PackageJson) -> miette::Result<Option<LockfileGraph>> {
+    move |importer_path, manifest| match parse_member_lockfile_with_kind(
+        workspace_root,
+        importer_path,
+        manifest,
+        options,
+    ) {
+        Ok((graph, _)) => Ok(Some(graph)),
+        Err(e) => {
+            tracing::debug!(
+                "sharedWorkspaceLockfile=false: skipping member {importer_path} graph merge: {e}"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn fold_projects(
+    graph: &mut LockfileGraph,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    mut read: impl FnMut(&str, &aube_manifest::PackageJson) -> miette::Result<Option<LockfileGraph>>,
+) -> miette::Result<Option<String>> {
     let mut mismatch = None;
     let without_root = graph.importers.is_empty();
     let mut projects = ProjectFold::onto(std::mem::take(graph));
@@ -684,16 +743,8 @@ pub(super) fn merge_member_lockfile_graphs(
         if importer_path == "." {
             continue;
         }
-        let parsed =
-            parse_member_lockfile_with_kind(workspace_root, importer_path, manifest, options);
-        let member_graph = match parsed {
-            Ok((member_graph, _)) => member_graph,
-            Err(e) => {
-                tracing::debug!(
-                    "sharedWorkspaceLockfile=false: skipping member {importer_path} graph merge: {e}"
-                );
-                continue;
-            }
+        let Some(member_graph) = read(importer_path, manifest)? else {
+            continue;
         };
         if let Some(reason) = member_config_mismatch(projects.so_far(), &member_graph, manifest) {
             tracing::debug!(
@@ -708,28 +759,27 @@ pub(super) fn merge_member_lockfile_graphs(
         fold_member_graph(&mut projects, importer_path, member_graph);
     }
     *graph = projects.finish();
-    mismatch
+    Ok(mismatch)
 }
+
+/// A lockfile as it was read.
+type Lockfile = (LockfileGraph, aube_lockfile::LockfileKind);
 
 /// `root`, the lockfile of the workspace root, with each member's folded in, and
 /// the disagreement [`merge_member_lockfile_graphs`] found. A root without a
 /// `package.json` has no lockfile, so there the members' are all there is, as
 /// `kind`.
 pub(super) fn fold_member_lockfiles(
-    root: Option<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
+    root: Option<Lockfile>,
     kind: aube_lockfile::LockfileKind,
-    workspace_root: &std::path::Path,
     manifests: &[(String, aube_manifest::PackageJson)],
-    options: ParseOptions,
-) -> (
-    Option<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
-    Option<String>,
-) {
+    read: impl FnMut(&str, &aube_manifest::PackageJson) -> miette::Result<Option<LockfileGraph>>,
+) -> miette::Result<(Option<Lockfile>, Option<String>)> {
     let locked = root.is_some();
     let (mut graph, kind) = root.unwrap_or_else(|| (Default::default(), kind));
-    let mismatch = merge_member_lockfile_graphs(workspace_root, &mut graph, manifests, options);
+    let mismatch = fold_projects(&mut graph, manifests, read)?;
     let locked = locked || !graph.importers.is_empty();
-    (locked.then_some((graph, kind)), mismatch)
+    Ok((locked.then_some((graph, kind)), mismatch))
 }
 
 /// The lockfile of the workspace at `root`, or those that its projects keep as one. `None` if
@@ -744,8 +794,10 @@ pub(super) fn read_lockfiles(
         return parsed.ok();
     }
     let kind = first_member_lockfile_kind(root).ok()?;
-    let options = ParseOptions::default();
-    fold_member_lockfiles(parsed.ok(), kind, root, manifests, options).0
+    let read = lenient_reader(root, ParseOptions::default());
+    fold_member_lockfiles(parsed.ok(), kind, manifests, read)
+        .ok()?
+        .0
 }
 
 fn fold_member_graph(

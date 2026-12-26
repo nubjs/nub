@@ -15,7 +15,7 @@
     {
       "name": "ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT",
       "category": "Lockfile",
-      "description": "Lockfile filename was recognized but its format isn't supported on this aube version.",
+      "description": "A pnpm lockfile that aube can't read: a `lockfileVersion` other than 9 (pnpm 8.x and earlier, or pnpm 12's v13 format), a malformed version, or a v9 header over a pre-v9 body.",
       "exit_code": 12
     },
     {
@@ -71,12 +71,6 @@
       "category": "Lockfile",
       "description": "A bun.lock was not written: packages in it each need a nested copy of the next, without an end.",
       "exit_code": 95
-    },
-    {
-      "name": "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION",
-      "category": "Lockfile",
-      "description": "A pnpm lockfile aube cannot read: a `lockfileVersion` older than 9 (the pnpm 8.x and earlier formats), a malformed version, or a v9 header over a pre-v9 body.",
-      "exit_code": 93
     },
     {
       "name": "ERR_AUBE_NO_MATCHING_VERSION",

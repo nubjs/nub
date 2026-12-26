@@ -152,7 +152,17 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // Build and validate resolver configuration before persisting the
     // manifest mutation. A malformed policy must leave package.json and
     // the installed graph in their original, consistent state.
-    let existing = aube_lockfile::parse_lockfile(&cwd, &manifest).ok();
+    //
+    // So does a lockfile that the install below couldn't read. It merges a conflicted one.
+    let home = super::lockfile_project_dir(&cwd);
+    let existing = if home == cwd {
+        let read = install::lockfile_to_update(&cwd, ".", &manifest)?;
+        read.parsed.filter(|_| !read.conflicted)
+    } else {
+        install::lockfile_to_update(&home, ".", &super::load_manifest_or_default(&home)?)?;
+        None
+    };
+    let existing = existing.map(|(graph, _)| graph);
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
     // Built for its validation alone — the removal path never resolves
     // standalone, so a malformed policy still fails before package.json

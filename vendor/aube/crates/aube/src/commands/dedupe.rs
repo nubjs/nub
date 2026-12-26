@@ -90,18 +90,14 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         // Read the existing lockfile for the diff and the versions it holds. We do
         // NOT pass it to the resolver as existing — that is what makes this
         // "dedupe" instead of "install": the resolver won't reuse stale pins.
-        let mut existing = if per_project {
-            install::parse_member_lockfile_with_kind(&cwd, importer, project, Default::default())
-                .map(|(mut graph, kind)| {
-                    let deps = graph.importers.remove(".").unwrap_or_default();
-                    graph.importers.insert(importer.clone(), deps);
-                    (graph, kind)
-                })
-        } else {
-            aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest)
-        }
-        .ok();
+        let read = install::lockfile_to_update(&cwd, importer, project)?.warn();
+        let conflicted = read.conflicted;
+        let mut existing = read.parsed;
         if let Some((locked, _)) = &mut existing {
+            if per_project {
+                let deps = locked.importers.remove(".").unwrap_or_default();
+                locked.importers.insert(importer.clone(), deps);
+            }
             super::ignored_builds::complete_approved_commits(&cwd, locked)?;
         }
         let existing = existing.map(|(locked, kind)| (Arc::new(locked), kind));
@@ -162,7 +158,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
 
         total += graph.packages.len();
         let existing_graph = existing.as_ref().map(|(graph, kind)| (&**graph, *kind));
-        if report_changes(per_project.then_some(importer), existing_graph, &graph) {
+        if report_changes(per_project.then_some(importer), existing_graph, &graph) || conflicted {
             changed.push((importer, project, graph));
         }
     }

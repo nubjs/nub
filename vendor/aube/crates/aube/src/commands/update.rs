@@ -359,8 +359,9 @@ impl<'a> Update<'a> {
         let manifest = super::load_manifest_or_default(&root)?;
         let (workspace, _) = aube_manifest::workspace::load_both(&root).unwrap_or_default();
         let lockfile_kind = super::lockfile_kind_for_write(&root)?;
-        let lockfile = match aube_lockfile::parse_lockfile(&root, &manifest) {
-            Ok(mut graph) => {
+        let read = install::lockfile_to_update(&root, ".", &manifest)?;
+        let lockfile = match read.warn().parsed {
+            Some((mut graph, _)) => {
                 super::ignored_builds::complete_approved_commits(&root, &mut graph)?;
                 if matches!(
                     lockfile_kind,
@@ -372,17 +373,7 @@ impl<'a> Update<'a> {
                 let completed = install::with_later_npm_fields(Some(&graph), &client, &root);
                 Some(completed.await?.unwrap_or(graph))
             }
-            // Written again without them, it would drop the other projects.
-            Err(e)
-                if is_workspace_root(&root) && !matches!(e, aube_lockfile::Error::NotFound(_)) =>
-            {
-                return Err(miette::Report::new(e)).wrap_err("failed to parse workspace lockfile");
-            }
-            // The picker offers updates of what the lockfile has.
-            Err(e) if args.interactive && !matches!(e, aube_lockfile::Error::NotFound(_)) => {
-                return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
-            }
-            Err(_) => None,
+            None => None,
         };
         let links_by_range =
             aube_util::engine_context().member_pick == aube_util::pkg::MemberPick::Member;

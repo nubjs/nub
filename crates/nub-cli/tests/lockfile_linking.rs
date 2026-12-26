@@ -8532,8 +8532,28 @@ fn a_switch_says_what_turns_the_lockfile_off_now() {
     }
 }
 
-/// A lockfile that can't be read stops an install, and is replaced by one that
-/// was asked to resolve again. pnpm starts over from it either way.
+/// The commands that write a lockfile, `add` with a package that the project lacks.
+const WRITERS: [&[&str]; 8] = [
+    &["install", "--prefer-frozen-lockfile"],
+    &["add", "left"],
+    &["remove", "direct"],
+    &["update"],
+    &["update", "direct"],
+    &["update", "--latest"],
+    &["dedupe"],
+    &["dedupe", "--check"],
+];
+
+/// The code that nub's error has.
+fn error_code(stderr: &str) -> &str {
+    let code = stderr.split("ERR_NUB_").nth(1).unwrap_or_default();
+    let end = code.find(|c: char| !c.is_ascii_uppercase() && c != '_');
+    &code[..end.unwrap_or(code.len())]
+}
+
+/// A lockfile that can't be read stops every command that would write another in its
+/// place, before it changes anything, and is replaced by an install that was asked to
+/// resolve again. pnpm starts over from it either way.
 #[test]
 fn an_unreadable_lockfile_is_replaced_only_on_request() {
     let registry = two_releases_of_each();
@@ -8547,8 +8567,22 @@ fn an_unreadable_lockfile_is_replaced_only_on_request() {
                 continue;
             }
             project.write(file, &damaged);
-            project.nub_fails(&["install", "--prefer-frozen-lockfile"]);
-            assert_eq!(project.read(file), damaged, "{file} is left as it was");
+            let manifest = project.read("package.json");
+            let refusal = |out: &std::process::Output| {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                (out.status.code(), error_code(&stderr).to_string())
+            };
+            let expected = refusal(&project.run(WRITERS[0]));
+            assert!(expected.0 != Some(0) && !expected.1.is_empty(), "{file}");
+            for args in WRITERS {
+                for ci in ["false", "true"] {
+                    let out = project.command(args).env("CI", ci).output().unwrap();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert_eq!(refusal(&out), expected, "{file} {args:?}:\n{stderr}");
+                    assert_eq!(project.read(file), damaged, "{file} {args:?}");
+                    assert_eq!(project.read("package.json"), manifest, "{file} {args:?}");
+                }
+            }
 
             let out = project.run(&["install", "--no-frozen-lockfile"]);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -8559,6 +8593,29 @@ fn an_unreadable_lockfile_is_replaced_only_on_request() {
             );
             assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{file}");
             project.nub(&["install", "--frozen-lockfile"]);
+        }
+    }
+}
+
+/// The same goes for a command in one of the projects that share it.
+#[test]
+fn an_unreadable_lockfile_of_the_workspace_stops_a_command_in_a_project() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        let member = json!({ "dependencies": { "direct": "^1.0.0" } });
+        let project = registry.workspace(manager, &json!({}), &[("a", member)]);
+        let lockfile = registry.lock_behind(&project, file);
+        let truncated = &lockfile[..lockfile.len() * 2 / 3];
+        project.write(file, truncated);
+        let a = project.member("a");
+        let manifest = a.read("package.json");
+        for args in WRITERS {
+            let out = a.command(args).env("CI", "false").output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let refused = !out.status.success() && !error_code(&stderr).is_empty();
+            assert!(refused, "{file} {args:?}:\n{stderr}");
+            assert_eq!(project.read(file), truncated, "{file} {args:?}");
+            assert_eq!(a.read("package.json"), manifest, "{file} {args:?}");
         }
     }
 }
@@ -8579,18 +8636,97 @@ fn a_conflicted_lockfile_keeps_what_both_sides_lock() {
             format!("---\n{env}\n---\n{conflict}")
         });
         for conflicted in [conflict].into_iter().chain(led) {
-            project.write(file, &conflicted);
-            project.nub(&["install", "--prefer-frozen-lockfile"]);
-            for (name, loaded) in [
-                ("direct", "1.0.0,1.0.0"),
-                ("left", "1.0.0"),
-                ("right", "1.0.0"),
+            for args in [
+                &["install", "--prefer-frozen-lockfile"][..],
+                &["dedupe"],
+                &["update", "left"],
+                &["remove", "left"],
             ] {
-                assert_eq!(project.load(name), loaded, "{file}: {name}");
+                project.depend(manager, &["direct", "left", "right"]);
+                project.write(file, &conflicted);
+                let warned = project.nub_outside_ci(args);
+                assert_eq!(
+                    warned.matches("Git conflict markers").count(),
+                    1,
+                    "{warned}"
+                );
+                for (name, loaded) in [
+                    ("direct", "1.0.0,1.0.0"),
+                    (
+                        "left",
+                        if args[0] == "update" {
+                            "1.1.0"
+                        } else {
+                            "1.0.0"
+                        },
+                    ),
+                    ("right", "1.0.0"),
+                ] {
+                    if args == ["remove", name] {
+                        continue;
+                    }
+                    assert_eq!(project.load(name), loaded, "{file} {args:?}: {name}");
+                }
+                assert!(!project.read(file).contains("<<<<<<<"), "{file} {args:?}");
+                project.nub(&["install", "--frozen-lockfile"]);
             }
-            assert!(!project.read(file).contains("<<<<<<<"), "{file}");
-            project.nub(&["install", "--frozen-lockfile"]);
         }
+    }
+}
+
+/// A project with a lockfile of its own has both rules for itself. What another project's
+/// lockfile is like matters only to a command that writes that one, too.
+#[test]
+fn a_projects_own_lockfile_is_read_like_a_shared_one() {
+    let registry = two_releases_of_each();
+    let file = "pnpm-lock.yaml";
+    let member = json!({ "dependencies": { "direct": "^1.0.0" } });
+    let members = [("a", member.clone()), ("b", member)];
+    let project = registry.workspace("pnpm@10.34.9", &json!({}), &members);
+    let settings = "packages: ['packages/*']\nsharedWorkspaceLockfile: false\n";
+    project.write("pnpm-workspace.yaml", settings);
+    let [a, b] = ["a", "b"].map(|name| project.member(name));
+    let locked = registry.lock_behind(&project, "packages/a/pnpm-lock.yaml");
+    b.write(file, &locked);
+
+    let damaged = locked.replace("'9.0'", "'13.0'");
+    a.write(file, &damaged);
+    let manifest = a.read("package.json");
+    for (project, args) in [
+        (&project, &["install"][..]),
+        (&project, &["install", "--filter", "a"]),
+        (&project, &["dedupe"]),
+        (&project, &["update", "-r"]),
+        (&a, &["add", "left"]),
+        (&a, &["remove", "direct"]),
+        (&a, &["update"]),
+        (&a, &["dedupe"]),
+    ] {
+        let out = project.command(args).env("CI", "false").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let refused = stderr.contains("ERR_NUB_LOCKFILE_UNSUPPORTED_FORMAT");
+        assert!(!out.status.success() && refused, "{args:?}:\n{stderr}");
+        assert_eq!(a.read(file), damaged, "{args:?}");
+        assert_eq!(a.read("package.json"), manifest, "{args:?}");
+        assert_eq!(b.read(file), locked, "{args:?}");
+    }
+    project.nub_outside_ci(&["install", "--filter", "b"]);
+    assert_eq!(b.load("direct"), "1.0.0,1.0.0");
+    assert_eq!(a.read(file), damaged);
+
+    let conflicted = format!("<<<<<<< HEAD\n{locked}=======\n{locked}>>>>>>> theirs\n");
+    a.write(file, &conflicted);
+    project.nub_outside_ci(&["install", "--filter", "b"]);
+    assert_eq!(a.read(file), conflicted);
+    // The two sides are the same, so that the markers are all there is to write.
+    project.nub_fails(&["dedupe", "--check"]);
+    for command in ["install", "dedupe"] {
+        a.write(file, &conflicted);
+        let warned = project.nub_outside_ci(&[command]);
+        let warnings = warned.matches("Git conflict markers").count();
+        assert_eq!(warnings, 1, "{command}: {warned}");
+        assert_eq!(a.load("direct"), "1.0.0,1.0.0", "{command}");
+        assert_eq!(a.read(file), locked, "{command}");
     }
 }
 

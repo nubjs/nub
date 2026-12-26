@@ -79,6 +79,7 @@ pub(crate) use lifecycle::{
     run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
 use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
+pub(crate) use resolve::lockfile_to_update;
 pub use resolve::{
     adapt_projects, backfill_imported_graph, members_to_link, prepare_to_convert, record_overrides,
 };
@@ -90,8 +91,7 @@ pub use workspace::{
 pub(crate) use workspace::{
     importer_project_dir, into_workspace_frame, link_npm_peers, link_projects_of_update,
     link_workspace_projects, order_lifecycle_manifests, parse_installed_graph,
-    parse_member_lockfile_with_kind, parse_project_lockfile, per_project_lockfile_root,
-    project_lockfile_graph,
+    parse_project_lockfile, per_project_lockfile_root, project_lockfile_graph,
 };
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
@@ -186,7 +186,7 @@ use summary::print_already_up_to_date;
 use unfetched::UnfetchedArchives;
 use workspace::{
     discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
-    per_project_write_selection, project_hook_importers,
+    per_project_write_selection, pre_parse_member_lockfile, project_hook_importers,
 };
 
 /// Process-global toggle for the warm-relink store verification depth.
@@ -1367,9 +1367,10 @@ async fn run_inner(
         lockfile_enabled && (mode != FrozenMode::Frozen || lockfile_only_effective || opts.dry_run);
     let resolve::PreParsedLockfile {
         parsed: lockfile_pre_parse,
-        conflicted: lockfile_conflicted,
+        conflicted: mut lockfile_conflicted,
+        ..
     } = if reads_lockfile {
-        resolve::pre_parse_lockfile(mode, &cwd, &manifest, lockfile_parse_options)?
+        resolve::pre_parse_lockfile(mode, &cwd, &manifest, lockfile_parse_options)?.warn()
     } else {
         Default::default()
     };
@@ -1379,9 +1380,23 @@ async fn run_inner(
     // every member manifest, so each install re-resolved the members from
     // scratch and dropped their locked versions.
     let mut lockfile_pre_parse = if member_lockfiles && reads_lockfile {
-        // A member left out for a config mismatch keeps the graph stale.
+        // A member left out for a config mismatch keeps the graph stale. One that this
+        // install doesn't write can have a lockfile that can't be read.
         let options = lockfile_parse_options;
-        fold_member_lockfiles(lockfile_pre_parse, write_kind, &cwd, &manifests, options).0
+        let lenient = workspace::lenient_reader(&cwd, options);
+        let writes = |importer: &str| {
+            let selected = per_project_write_selection.as_ref();
+            selected.is_none_or(|selected| selected.contains(importer))
+        };
+        let read = |importer: &str, manifest: &_| {
+            if !writes(importer) {
+                return lenient(importer, manifest);
+            }
+            let read = pre_parse_member_lockfile(mode, &cwd, importer, manifest, options)?.warn();
+            lockfile_conflicted |= read.conflicted;
+            Ok(read.parsed.map(|(graph, _)| graph))
+        };
+        fold_member_lockfiles(lockfile_pre_parse, write_kind, &manifests, read)?.0
     } else {
         lockfile_pre_parse
     };

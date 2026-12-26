@@ -23,12 +23,23 @@ use super::settings::{
 
 /// The lockfile an install starts from.
 #[derive(Default)]
-pub(super) struct PreParsedLockfile {
+pub(crate) struct PreParsedLockfile {
     pub parsed: Option<(LockfileGraph, LockfileKind)>,
     /// The file has Git conflict markers. `parsed` is then its two sides
     /// merged, or nothing when one of them doesn't parse, and the install
     /// writes a whole file even when the merge meets the manifest.
     pub conflicted: bool,
+    /// The code and the text of the warning for a file that isn't taken as it is.
+    note: Option<(&'static str, String)>,
+}
+
+impl PreParsedLockfile {
+    pub(crate) fn warn(self) -> Self {
+        if let Some((code, note)) = &self.note {
+            tracing::warn!(code = *code, "{note}");
+        }
+        self
+    }
 }
 
 pub(super) fn pre_parse_lockfile(
@@ -42,7 +53,7 @@ pub(super) fn pre_parse_lockfile(
             Ok(parsed) => {
                 return Ok(PreParsedLockfile {
                     parsed: Some(parsed),
-                    conflicted: false,
+                    ..Default::default()
                 });
             }
             Err(aube_lockfile::Error::NotFound(_)) => return Ok(PreParsedLockfile::default()),
@@ -56,26 +67,44 @@ pub(super) fn pre_parse_lockfile(
             Ok(_) => "keeping the versions its two sides lock".to_string(),
             Err(e) => format!("regenerating from package.json ({e})"),
         };
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONFLICT_MARKERS,
+        let note = format!(
             "the lockfile of {} contains Git conflict markers; {outcome}",
             cwd.display()
         );
         return Ok(PreParsedLockfile {
             parsed: merged.ok(),
             conflicted: true,
+            note: Some((
+                aube_codes::warnings::WARN_AUBE_LOCKFILE_CONFLICT_MARKERS,
+                note,
+            )),
         });
     }
     // Starting over would drop the other projects.
     let is_shared = matches!(error, aube_lockfile::Error::OtherProjects(..));
     if mode == FrozenMode::No && !is_shared {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_IGNORED,
-            "resolving without the lockfile: {error}"
-        );
-        return Ok(PreParsedLockfile::default());
+        return Ok(PreParsedLockfile {
+            note: Some((
+                aube_codes::warnings::WARN_AUBE_LOCKFILE_IGNORED,
+                format!("resolving without the lockfile: {error}"),
+            )),
+            ..Default::default()
+        });
     }
     Err(miette::Report::new(error)).wrap_err("failed to parse lockfile")
+}
+
+/// The lockfile that a command other than `install` writes anew: that of the workspace at
+/// `root`, or the one that its project `importer` has of its own, in the frame of `root`.
+/// What stops an install from reading it stops the command, so that it never takes a
+/// lockfile it can't read for none.
+pub(crate) fn lockfile_to_update(
+    root: &Path,
+    importer: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> miette::Result<PreParsedLockfile> {
+    let mode = crate::commands::chained_frozen_mode(FrozenMode::Prefer);
+    super::workspace::pre_parse_member_lockfile(mode, root, importer, manifest, Default::default())
 }
 
 /// Where an install goes on with a pnpm lockfile in place of the resolve that its mode asks
@@ -2050,13 +2079,13 @@ pub(super) async fn select_lockfile_result(
                 aube_lockfile::parse_lockfile_with_kind_and_options(cwd, manifest, parse_options);
             if member_lockfiles && matches!(parsed, Ok(_) | Err(aube_lockfile::Error::NotFound(_)))
             {
+                let read = super::workspace::lenient_reader(cwd, parse_options);
                 let (folded, mismatch) = super::workspace::fold_member_lockfiles(
                     parsed.ok(),
                     write_kind,
-                    cwd,
                     manifests,
-                    parse_options,
-                );
+                    read,
+                )?;
                 if let Some(reason) = mismatch {
                     return Err(miette!(
                         code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,

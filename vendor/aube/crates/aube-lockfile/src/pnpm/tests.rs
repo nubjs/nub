@@ -1,9 +1,11 @@
 use super::{
     dep_path::{parse_dep_path, version_to_dep_path},
-    parse, parse_with_options, write,
+    parse, parse_with_options,
+    read::{check_version, parse_str},
+    write,
 };
 use crate::{
-    CatalogEntry, DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph,
+    CatalogEntry, DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     ParseOptions,
 };
 use aube_manifest::PackageJson;
@@ -4217,7 +4219,7 @@ fn parse_rejects_pnpm_v6_lockfile() {
         miette::Diagnostic::code(&err)
             .map(|c| c.to_string())
             .as_deref(),
-        Some(aube_codes::errors::ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION)
+        Some(aube_codes::errors::ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT)
     );
 }
 
@@ -4238,6 +4240,54 @@ fn parse_rejects_pnpm_v5_lockfile_with_numeric_version() {
         ),
         "unexpected error: {err:?}"
     );
+}
+
+/// Looking only at the version says what parsing the whole file does, for every way that
+/// pnpm has written one.
+#[test]
+fn a_version_is_refused_in_the_same_words_with_and_without_the_rest() {
+    let path = Path::new("pnpm-lock.yaml");
+    let led = "---\nlockfileVersion: '9.0'\n\n---\n";
+    let v9 = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n";
+    for (content, expected) in [
+        (v9.to_string(), None),
+        (format!("{led}{v9}"), None),
+        (
+            "lockfileVersion: '6.0'\n".to_string(),
+            Some(("6.0 (pnpm 8)", "Re-lock under pnpm 9+")),
+        ),
+        (
+            "lockfileVersion: 5.4\n".to_string(),
+            Some(("5.4 (pnpm 7)", "Re-lock under pnpm 9+")),
+        ),
+        (
+            "lockfileVersion: '4.0'\n".to_string(),
+            Some(("4.0", "Re-lock under pnpm 9+")),
+        ),
+        (
+            format!("{led}{{\n\t\"lockfileVersion\": \"13.0\"\n}}\n"),
+            Some(("13.0", "Remove `format: v13`")),
+        ),
+    ] {
+        let said = |error: Error| {
+            let help = miette::Diagnostic::help(&error).unwrap().to_string();
+            (error.to_string(), help)
+        };
+        let checked = check_version(path, &content).err().map(said);
+        let parsed = parse_str(path, content.clone(), ParseOptions::default());
+        assert_eq!(checked, parsed.err().map(said), "{content}");
+        match (checked, expected) {
+            (None, None) => {}
+            (Some((message, help)), Some((version, remedy))) => {
+                let start = format!("pnpm-lock.yaml is lockfileVersion {version}; ");
+                assert!(message.starts_with(&start), "{message}");
+                assert!(help.starts_with(remedy), "{help}");
+            }
+            (checked, _) => panic!("{content}: {checked:?}"),
+        }
+    }
+    // Whatever says nothing about its version is for the parser to judge.
+    assert!(check_version(path, "importers:\n  .: {}\n").is_ok());
 }
 
 /// A `lockfileVersion` aube cannot read as a number is rejected too —
@@ -4310,7 +4360,7 @@ fn parse_rejects_v9_header_over_legacy_body() {
         miette::Diagnostic::code(&err)
             .map(|c| c.to_string())
             .as_deref(),
-        Some(aube_codes::errors::ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION)
+        Some(aube_codes::errors::ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT)
     );
 }
 
