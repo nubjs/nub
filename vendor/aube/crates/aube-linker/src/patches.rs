@@ -169,7 +169,9 @@ fn wipe_changed_patched_entries(
         let spec_key = pkg.spec_key();
         let registry_key = format!("{}@{}", pkg.registry_name(), pkg.version);
         if affected.contains(&spec_key) || affected.contains(&registry_key) {
-            crate::try_remove_entry(&aube_dir.join(dep_path_to_filename(dep_path, max_length)));
+            crate::try_remove_store_entry(
+                &aube_dir.join(dep_path_to_filename(dep_path, max_length)),
+            );
         }
     }
 }

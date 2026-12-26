@@ -374,8 +374,10 @@ pub(crate) fn emit_pre_summary(cwd: &std::path::Path, uses_shared_store: bool, i
 /// Load a cached package index for a warm-relink classifier site,
 /// choosing stat depth per the process-global [`warm_store_verify`]
 /// flag: full per-file verify by default (upstream), first-file-only
-/// when an embedder opted into fast-trust. Independent of import-time
-/// SRI / `verifyStoreIntegrity`, which is enforced elsewhere on fetch.
+/// when an embedder opted into fast-trust. A package that this install
+/// suspects ([`aube_store::Store::is_suspect`]) has every file read.
+/// Independent of import-time SRI / `verifyStoreIntegrity`, which is
+/// enforced elsewhere on fetch.
 pub(crate) fn warm_load_index(
     store: &aube_store::Store,
     name: &str,
@@ -397,7 +399,9 @@ pub(crate) fn warm_load_index(
             }
         );
     });
-    if verify {
+    if store.is_suspect(name) {
+        store.load_index_with_contents(name, version, integrity)
+    } else if verify {
         store.load_index_verified(name, version, integrity)
     } else {
         store.load_index(name, version, integrity)
@@ -1817,6 +1821,38 @@ async fn run_inner(
     // 3. Parse or resolve lockfile, streaming tarball fetches during resolution
     let phase_start = std::time::Instant::now();
     let store = std::sync::Arc::new(super::open_store_with_ctx(&cwd, &settings_ctx)?);
+    store.set_project_copies({
+        let (cwd, aube_dir) = (cwd.clone(), aube_dir.clone());
+        let modules_dir_name = modules_dir_name.clone();
+        move || {
+            let placed = crate::state::read_hoisted_placements(&cwd, &modules_dir_name);
+            let hoisted = placed
+                .iter()
+                .flat_map(|placed| placed.iter())
+                .map(|(key, dir)| {
+                    let name = aube_lockfile::dep_path_filename::dep_path_to_filename(
+                        key,
+                        virtual_store_dir_max_length,
+                    );
+                    (name, dir.to_path_buf())
+                });
+            aube_store::entries_in(&aube_dir).chain(hoisted).collect()
+        }
+    });
+    // `patch-package` changes the files of an installed package, which are the store's
+    // own where they are hard links.
+    if opts.force {
+        store.suspect_all();
+    } else {
+        store.suspect(crate::patch_package::patched_packages(&cwd, &manifests));
+    }
+    let tree_record = crate::state::tree_record(&cwd);
+    if opts.force || tree_record == crate::state::TreeRecord::Damaged {
+        store.replace_project_copies();
+    }
+    // A link to a package says nothing of its files, so without a record of an install that
+    // finished, each package is looked for in the store.
+    let trusts_links = tree_record == crate::state::TreeRecord::Readable;
     let _gvs_lock = requested_gvs
         .then(|| super::gvs_registry::lock_for_install(&store.virtual_store_dir()))
         .transpose()?;
@@ -2087,6 +2123,12 @@ async fn run_inner(
         Ok(selected) => Some(&selected.graph),
         Err(_) => lockfile_pre_parse.as_ref().map(|(graph, _)| graph),
     };
+    if opts.force
+        && opts.network_mode == aube_registry::NetworkMode::Online
+        && let Some(locked) = locked
+    {
+        fetch::forget_checkouts(locked);
+    }
     // Started here, it runs beside the resolve and the downloads.
     let mut locked_gate = LockedGate::start(
         &locked_policy,
@@ -2443,6 +2485,7 @@ async fn run_inner(
                 build_policy: lock_build_policy,
                 removes_outdated_entries,
                 default_trust_enabled,
+                force: opts.force,
             })
             .await?;
             let lock_prewarm_inputs = GvsPrewarmInputs {
@@ -2494,9 +2537,10 @@ async fn run_inner(
                 // always disables it: the entry on disk was linked against a
                 // different store.
                 /*already_linked_shortcut=*/
-                (!(store_goes
-                    || explicit_store_dir_override
-                    || has_workspace && warm_store_verify()))
+                (trusts_links
+                    && !(store_goes
+                        || explicit_store_dir_override
+                        || has_workspace && warm_store_verify()))
                 .then_some(&lock_virtual_store_plan),
                 &lock_project_local_dep_paths,
                 virtual_store_dir_max_length,
@@ -3450,6 +3494,7 @@ async fn run_inner(
                 build_policy: build_policy_for_prewarm.clone(),
                 removes_outdated_entries,
                 default_trust_enabled,
+                force: opts.force,
             })
             .await?;
             let materialize_inputs = GvsPrewarmInputs {
@@ -3753,9 +3798,10 @@ async fn run_inner(
                         // above: re-enable the workspace `AlreadyLinked`
                         // shortcut only under fast-trust.
                         /*already_linked_shortcut=*/
-                        (!(store_goes
-                            || explicit_store_dir_override
-                            || has_workspace && warm_store_verify()))
+                        (trusts_links
+                            && !(store_goes
+                                || explicit_store_dir_override
+                                || has_workspace && warm_store_verify()))
                         .then_some(&materialize_virtual_store_plan),
                         &project_local_dep_paths,
                         virtual_store_dir_max_length,
@@ -3985,7 +4031,7 @@ async fn run_inner(
     if let Some(reset) = pending_mode_reset {
         reset.reset(&kept_dirs())?;
     }
-    old_tree.remove(&cwd, kept_dirs, write_kind)?;
+    old_tree.remove(&cwd, &aube_dir, kept_dirs, write_kind)?;
     let tree_change = crate::state::TreeChange::begin(&cwd)
         .into_diagnostic()
         .wrap_err("failed to mark the install as unfinished")?;

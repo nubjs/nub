@@ -261,6 +261,16 @@ pub(super) async fn complete_converted_commits(
     }
 }
 
+/// Have the Git packages of `graph` fetched again. A checkout has no hashes that its files could
+/// be compared with.
+pub(super) fn forget_checkouts(graph: &aube_lockfile::LockfileGraph) {
+    let sources = graph.packages.values().map(|pkg| pkg.local_source.as_ref());
+    for git in sources.filter_map(|source| source?.git_prepared_source()) {
+        let url = &aube_lockfile::git_remote_urls(&git.url)[0];
+        aube_store::forget_checkout(url, &git.resolved, git.integrity.as_deref());
+    }
+}
+
 /// Whether the package in `checkout` has scripts that an install asks an approval for.
 fn has_builds(checkout: &std::path::Path, subpath: Option<&str>) -> bool {
     let dir = subpath.map_or(checkout.to_path_buf(), |sub| checkout.join(sub));
@@ -296,6 +306,35 @@ async fn import_package_directory(
     .map_err(|e| format!("import task panicked: {e}"))?
 }
 
+/// The copies of a package that comes from an address or a folder. It is imported every time
+/// and mostly without an index, so nothing says that the store had lost it. Its copies are
+/// replaced when the import ends, if any package's files were found damaged by then.
+struct CopiesOfSource<'a> {
+    store: &'a aube_store::Store,
+    key: String,
+}
+
+impl<'a> CopiesOfSource<'a> {
+    fn new(store: &'a aube_store::Store, source: &aube_lockfile::LocalSource, name: &str) -> Self {
+        Self {
+            store,
+            key: source.dep_path(name),
+        }
+    }
+
+    fn replace(&self) {
+        self.store.replace_copies(&self.key);
+    }
+}
+
+impl Drop for CopiesOfSource<'_> {
+    fn drop(&mut self) {
+        if self.store.was_damaged() {
+            self.replace();
+        }
+    }
+}
+
 /// Materialize a local-source package into the store.
 ///
 /// `Directory` walks the target and hash-imports every file; `Tarball`
@@ -326,6 +365,7 @@ pub(super) async fn import_local_source(
     // out-of-band caller).
     let chain = crate::dep_chain::format_chain_for(pkg_name, pkg_version);
     use aube_lockfile::LocalSource;
+    let copies = CopiesOfSource::new(store, local, pkg_name);
     match local {
         LocalSource::Link(_) => Ok(None),
         LocalSource::Directory(rel) | LocalSource::Portal(rel) => {
@@ -564,6 +604,10 @@ pub(super) async fn import_local_source(
                         Some(own) if pkg_version == t.url => own,
                         _ => pkg_version,
                     };
+                    // One that nothing is kept of is fetched every time, which says nothing.
+                    if integrity.is_some() {
+                        copies.replace();
+                    }
                     let saved = match integrity.as_deref() {
                         Some(i) if git.is_some() => {
                             store.save_checkout_index(pkg_name, version, i, &index, &bytes)
@@ -1060,6 +1104,7 @@ where
                 return false;
             }
             match already_linked_shortcut {
+                _ if store.is_suspect(pkg.registry_name()) => true,
                 // `force_index_dep_paths` is the project-local closure the
                 // linker materializes as real directories rather than
                 // shared-store symlinks, so its freshness test is a

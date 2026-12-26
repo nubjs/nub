@@ -1,6 +1,6 @@
 //! What a clean install (`ci`) replaces.
 
-use super::gvs::{KeepPaths, remove_entry_except};
+use super::gvs::{KeepPaths, remove_entry_except, remove_packages};
 use super::link::OTHER_RECORDS;
 use crate::commands::clean::is_managed_modules_entry;
 use crate::diagnostic::IntoDiagnostic;
@@ -102,6 +102,7 @@ impl OldTree {
     pub(super) fn remove(
         mut self,
         cwd: &Path,
+        aube_dir: &Path,
         keep: impl FnOnce() -> Vec<PathBuf>,
         lockfile: aube_lockfile::LockfileKind,
     ) -> miette::Result<()> {
@@ -121,6 +122,9 @@ impl OldTree {
             .into_diagnostic()
             .wrap_err("failed to remove the install state")?;
         let keep = KeepPaths::of(&keep());
+        if self.holds(aube_dir) {
+            remove_packages(aube_dir, &keep)?;
+        }
         for entry in &self.entries {
             let removed = entry.symlink_metadata().and_then(|metadata| {
                 let real = match (entry.parent(), entry.file_name()) {
@@ -150,7 +154,7 @@ mod tests {
     use super::*;
 
     /// A folder that is a link loses the link, one outside the project isn't touched, and a
-    /// store inside the tree stays.
+    /// store inside the tree stays. The packages stay while only some projects are cleaned.
     #[test]
     fn what_is_not_the_projects_own_stays() {
         let root = tempfile::tempdir().unwrap();
@@ -159,6 +163,8 @@ mod tests {
             "elsewhere/kept",
             "app/node_modules/lib",
             "app/node_modules/store/v1",
+            "app/node_modules/.store/lib@1.0.0",
+            "app/node_modules/.store/own/v1",
             "app/a",
             "outside/lib",
         ] {
@@ -166,22 +172,28 @@ mod tests {
         }
         aube_linker::create_dir_link(&at("elsewhere"), &at("app/a/node_modules")).unwrap();
         let app = at("app");
-        let clean = |modules: &str| {
+        let clean = |modules: &str, selected: Option<&BTreeSet<String>>| {
             let store = app.join(modules).join(".store");
-            let tree = OldTree::find(&app, modules, &store, [".", "a"].into_iter(), None);
-            let keep = || vec![at("app/node_modules/store/v1")];
+            let tree = OldTree::find(&app, modules, &store, [".", "a"].into_iter(), selected);
+            let keep = ["store/v1", ".store/own/v1"];
+            let keep = || keep.map(|dir| at("app/node_modules").join(dir)).to_vec();
             let lockfile = aube_lockfile::LockfileKind::Pnpm;
-            tree.unwrap().remove(&app, keep, lockfile).unwrap();
+            tree.unwrap().remove(&app, &store, keep, lockfile).unwrap();
         };
 
-        clean("../outside");
+        clean("../outside", None);
         assert!(at("outside/lib").exists());
         assert!(at("app/node_modules/lib").exists());
 
-        clean("node_modules");
+        clean("node_modules", Some(&BTreeSet::from(["a".to_string()])));
         assert!(at("app/a/node_modules").symlink_metadata().is_err());
         assert!(at("elsewhere/kept").exists());
+        assert!(at("app/node_modules/.store/lib@1.0.0").exists());
+
+        clean("node_modules", None);
         assert!(!at("app/node_modules/lib").exists());
+        assert!(!at("app/node_modules/.store/lib@1.0.0").exists());
         assert!(at("app/node_modules/store/v1").exists());
+        assert!(at("app/node_modules/.store/own/v1").exists());
     }
 }

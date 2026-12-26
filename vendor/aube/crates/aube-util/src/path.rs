@@ -79,6 +79,15 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// What becomes of `ch` in the name of a package's entry in a virtual store. No
+/// file system takes the characters that `+` stands for.
+pub fn entry_name_char(ch: char) -> char {
+    match ch {
+        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '#' => '+',
+        other => other,
+    }
+}
+
 /// Whether `path` names something under `dir`. `path` itself is not followed, and
 /// can be missing.
 ///

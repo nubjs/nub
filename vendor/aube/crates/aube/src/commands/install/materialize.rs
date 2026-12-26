@@ -1,6 +1,8 @@
 use super::delta;
+use super::index_remap::strip_peer_context_suffix;
 use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use aube_store::copy_stays;
 use miette::{Context, miette};
 
 // Inputs for the GVS-prewarm materializer task. Built once before
@@ -64,7 +66,8 @@ impl VirtualStorePlan {
     /// freshness tests: `classify_entry_state` under the global virtual
     /// store (the stored target must be the subdir this graph expects
     /// *and* still exist) and, in a project's own, the check for an entry
-    /// that the link phase leaves in place.
+    /// that the link phase leaves in place. Either way one that is to be
+    /// replaced is a miss.
     pub(super) fn entry_is_current(
         &self,
         entry: &std::path::Path,
@@ -80,14 +83,13 @@ impl VirtualStorePlan {
                     &hashes.hashed_dep_path(dep_path),
                     virtual_store_dir_max_length,
                 ));
-                // `read_link` then `exists`: the link has to name the
-                // target this graph expects, and that target has to be
-                // there. `exists` follows the link, so a dangling entry
-                // is a miss.
+                // The link has to name the target this graph expects, and
+                // that target has to be there. `copy_stays` follows the
+                // link, so a dangling entry is a miss.
                 matches!(std::fs::read_link(entry), Ok(target) if target == expected)
-                    && entry.exists()
+                    && copy_stays(entry)
             }
-            Self::PerProject { outdated } => !outdated.contains(dep_path) && entry.exists(),
+            Self::PerProject { outdated } => !outdated.contains(dep_path) && copy_stays(entry),
         }
     }
 
@@ -122,6 +124,8 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     pub removes_outdated_entries: bool,
     /// See [`super::build_may_key_engine`].
     pub default_trust_enabled: bool,
+    /// Whether every package is to be put in place anew.
+    pub force: bool,
 }
 
 /// Decide the virtual-store layout and, under the global virtual
@@ -153,7 +157,18 @@ pub(super) async fn plan_virtual_store(
         build_policy,
         removes_outdated_entries,
         default_trust_enabled,
+        force,
     } = inputs;
+
+    // The graph is known here, and nothing of it is in place yet.
+    for (dep_path, package) in &graph.packages {
+        if force {
+            store.replace_copies(strip_peer_context_suffix(dep_path));
+        }
+        if let Some(name) = &package.alias_of {
+            store.add_alias(name, &package.version, &package.name);
+        }
+    }
 
     // Probe linker built exactly the way the prewarm and link phases
     // build theirs, so all three agree on whether the global virtual
@@ -644,6 +659,28 @@ async fn run_aube_dir_materializer(
         limit.persist(&state, PER_PROJECT_LIMIT);
     }
     Ok((total, None))
+}
+
+#[cfg(test)]
+mod virtual_store_plan_tests {
+    use super::VirtualStorePlan;
+
+    #[test]
+    fn a_copy_that_is_to_be_replaced_is_not_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let aube_dir = dir.path().join("node_modules/.aube");
+        let entry = aube_dir.join("foo@1.0.0");
+        std::fs::create_dir_all(&entry).unwrap();
+        let plan = VirtualStorePlan::PerProject {
+            outdated: Default::default(),
+        };
+        assert!(plan.entry_is_current(&entry, "foo@1.0.0", 120));
+
+        let store = aube_store::Store::at(dir.path().join("store/files"));
+        store.set_project_copies(move || aube_store::entries_in(&aube_dir).collect());
+        store.replace_project_copies();
+        assert!(!plan.entry_is_current(&entry, "foo@1.0.0", 120));
+    }
 }
 
 #[cfg(test)]

@@ -1161,6 +1161,109 @@ fn a_selected_local_entry_follows_its_edges_across_installs() {
 }
 
 #[test]
+fn a_copy_that_is_to_be_replaced_makes_way_for_a_new_one() {
+    type Layout = fn(Linker) -> Linker;
+    let layouts: [(&str, bool, Layout); 4] = [
+        ("own copies", false, |linker| linker),
+        ("shared store", true, |linker| linker),
+        ("ejected", true, |linker| {
+            linker.with_disk_materialize(&["foo".to_string()])
+        }),
+        ("kept in the project", true, |linker| {
+            linker.with_project_local_dep_paths(["foo@1.0.0".to_string()])
+        }),
+    ];
+    let cases = layouts.iter().flat_map(|layout| {
+        [(false, true), (true, true), (false, false), (true, false)].map(|case| (layout, case))
+    });
+    for (&(name, gvs, layout), (workspace, in_project)) in cases {
+        let what = format!("{name}, workspace: {workspace}, in the project too: {in_project}");
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (store, indices) = setup_store_with_files(dir.path());
+        let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, gvs).with_hoist(false);
+        let linker = layout(linker);
+        let link = || {
+            let graph = make_graph();
+            if workspace {
+                linker.link_workspace(&project, &graph, &indices, &BTreeMap::new())
+            } else {
+                linker.link_all(&project, &graph, &indices)
+            }
+            .unwrap();
+        };
+        link();
+        let aube_dir = project.join("node_modules/.aube");
+        let mut stores = vec![store.virtual_store_dir()];
+        if in_project {
+            stores.push(aube_dir.clone());
+            store.set_project_copies(move || aube_store::entries_in(&aube_dir).collect());
+        }
+        let copies = stores.iter().flat_map(|dir| {
+            [("foo@1.0.0", "foo"), ("bar@2.0.0", "bar")]
+                .map(|(entry, name)| dir.join(format!("{entry}/node_modules/{name}/index.js")))
+        });
+        let copies: Vec<_> = copies.filter(|file| file.exists()).collect();
+        assert_eq!(copies.is_empty(), !gvs && !in_project, "{what}");
+        for file in &copies {
+            std::fs::write(file, "damaged").unwrap();
+        }
+
+        store.replace_copies("foo@1.0.0");
+        link();
+        for file in &copies {
+            let expected = match file.ends_with("foo/index.js") {
+                true => "module.exports = 'foo';",
+                false => "damaged",
+            };
+            let content = std::fs::read_to_string(file).unwrap();
+            assert_eq!(content, expected, "{what}: {}", file.display());
+            let entry = file.ancestors().nth(3).unwrap();
+            assert!(aube_store::copy_stays(entry), "{what}");
+        }
+    }
+}
+
+/// The store finds the copies of a package by names that the linker gives them.
+#[test]
+fn the_copies_of_a_package_are_found_by_its_key_in_the_graph() {
+    let key = "@scope/package@1.0.0-beta.1+build";
+    let with_peers = format!("{key}(react@19.0.0)(react-dom@19.0.0(react@19.0.0))");
+    let upper = "JSONStream@1.3.5";
+    let dep_paths = [
+        key,
+        &with_peers,
+        upper,
+        "@scope/package@1.0.0",
+        "other@1.0.0",
+    ];
+    for max_length in [34, 40, 60, DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH] {
+        for of in [key, upper] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::at(dir.path().join("store/files"));
+            let entry = |dep_path: &str| {
+                let name = dep_path_to_filename(dep_path, max_length);
+                store.virtual_store_dir().join(name)
+            };
+            for dep_path in dep_paths {
+                std::fs::create_dir_all(entry(dep_path)).unwrap();
+            }
+
+            store.replace_copies(of);
+            for dep_path in dep_paths {
+                let replaced = !aube_store::copy_stays(&entry(dep_path));
+                if dep_path.starts_with(of) {
+                    assert!(replaced, "{dep_path} cut to {max_length}");
+                } else if max_length == DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH {
+                    assert!(!replaced, "{dep_path} is not {of}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn workspace_selected_package_materializes_locally_while_dependencies_use_gvs() {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");

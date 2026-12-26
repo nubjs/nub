@@ -1,5 +1,6 @@
+use crate::diagnostic::IntoDiagnostic;
 use crate::state;
-use miette::miette;
+use miette::{Context, miette};
 use std::path::{Path, PathBuf};
 
 pub(super) fn resolve_global_virtual_store_override(
@@ -370,6 +371,11 @@ fn upsert_modules_metadata(
     existing: &[u8],
     fields: &[(&'static str, String)],
 ) -> std::io::Result<Vec<u8>> {
+    // An empty one says nothing that could be kept.
+    let existing = match existing.trim_ascii() {
+        [] => &b"{}"[..],
+        _ => existing,
+    };
     if let Ok(mut metadata) =
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(existing)
     {
@@ -900,6 +906,7 @@ impl PendingModeReset {
         state::remove_state(&self.cwd).map_err(|e| {
             miette!("global virtual store transition: failed to remove install state: {e}")
         })?;
+        remove_packages(&self.aube_dir, &keep)?;
         remove_dir_all_except(&modules_dir_path, &keep).map_err(|e| {
             miette!(
                 "global virtual store transition: failed to remove {}: {e}",
@@ -944,6 +951,21 @@ impl KeepPaths {
     fn is_kept(&self, written: &Path, real: &Path) -> bool {
         self.written.iter().any(|k| k == written) || self.real.iter().any(|k| k == real)
     }
+}
+
+/// Remove the packages of the virtual store `aube_dir`, ahead of the tree that they are in. If
+/// that is cut short, the next install finds each package either whole or not at all.
+pub(super) fn remove_packages(aube_dir: &Path, keep: &KeepPaths) -> miette::Result<()> {
+    let real = std::fs::canonicalize(aube_dir).unwrap_or_else(|_| aube_dir.to_path_buf());
+    for (name, dir) in aube_store::entries_in(aube_dir) {
+        if keep.covers(&dir, &real.join(name)) {
+            continue;
+        }
+        aube_store::remove_entry(&dir)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to remove {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// [`remove_dir_all_if_exists`], sparing every kept path and the entries
@@ -1351,6 +1373,15 @@ mod tests {
             "node_modules",
             Some(&store)
         ));
+    }
+
+    #[test]
+    fn metadata_that_lost_its_content_is_written_anew() {
+        let fields = owned_modules_metadata("/shared/store");
+        assert_eq!(
+            upsert_modules_metadata(b"", &fields).unwrap(),
+            upsert_modules_metadata(b"{}", &fields).unwrap()
+        );
     }
 
     #[test]

@@ -98,10 +98,36 @@ pub(crate) fn cached_checkout_at(
             Some((dir, commit, None))
         })?
     };
-    dir.is_dir().then(|| CachedCheckout {
+    is_whole(&dir).then(|| CachedCheckout {
         tag,
         ..checkout_at(dir, commit)
     })
+}
+
+/// Whether the checkout at `dir` is there with what its files hold. A power cut soon after
+/// it was made leaves them empty, which no `package.json` ever is.
+fn is_whole(dir: &Path) -> bool {
+    let manifest = dir.join("package.json").metadata();
+    dir.is_dir() && !manifest.is_ok_and(|manifest| manifest.len() == 0)
+}
+
+/// Remove what [`cached_checkout`] finds, with the hash and without it, for a caller that
+/// wants the commit fetched again.
+pub fn forget_checkout(url: &str, commit: &str, integrity: Option<&str>) {
+    forget_checkout_at(&git_cache_dir(), url, commit, integrity);
+}
+
+pub(crate) fn forget_checkout_at(
+    git_root: &Path,
+    url: &str,
+    commit: &str,
+    integrity: Option<&str>,
+) {
+    for integrity in [integrity, None] {
+        while let Some(cached) = cached_checkout_at(git_root, url, commit, integrity)
+            && crate::copies::remove(&cached.dir)
+        {}
+    }
 }
 
 /// The checkout, its commit, and the annotated tag's id that it was asked for by.
@@ -671,6 +697,7 @@ fn clone_into_cache(
     let noted = cached_checkout_at(git_root, url, commit, None).map(|cached| cached.dir);
     for dir in noted.into_iter().chain([target.clone()]) {
         if dir.join(".git").is_dir()
+            && is_whole(&dir)
             && let Ok(out) = output(git_command().args(["rev-parse", "HEAD"]).current_dir(&dir))
             && out.status.success()
         {
@@ -820,6 +847,7 @@ fn clone_into_cache(
         )),
         Err(_) => {
             if target.join(".git").is_dir()
+                && is_whole(&target)
                 && let Ok(out) = output(
                     git_command()
                         .args(["rev-parse", "HEAD"])
@@ -929,10 +957,13 @@ fn canonicalize_clone_dir(
     }
     let canonical = clone_cache_path(git_root, url, head_sha);
     if canonical.join(".git").is_dir() {
-        // Race: another caller already wrote the canonical entry.
-        // Drop our duplicate so disk doesn't bloat with two copies.
-        let _ = std::fs::remove_dir_all(target);
-        return canonical;
+        if is_whole(&canonical) {
+            // Race: another caller already wrote the canonical entry.
+            // Drop our duplicate so disk doesn't bloat with two copies.
+            let _ = std::fs::remove_dir_all(target);
+            return canonical;
+        }
+        crate::copies::remove(&canonical);
     }
     match aube_util::fs_atomic::rename_with_retry(target, &canonical) {
         Ok(()) => canonical,
@@ -1139,7 +1170,7 @@ fn extract_into_cache(
     // Reuse a prior successful extraction for this exact (url, commit).
     // The atomic-rename pattern below makes a populated `target` always
     // a complete tree — no half-extracted state to worry about.
-    if target.is_dir() {
+    if is_whole(&target) {
         return Ok((target, head_sha));
     }
 
@@ -1264,7 +1295,7 @@ fn extract_into_cache(
             // Two concurrent extracts of the same (url, commit) — the
             // loser sees `target` already populated. Drop the loser's
             // scratch and reuse the winner's directory.
-            if target.is_dir() {
+            if is_whole(&target) {
                 let _ = std::fs::remove_dir_all(&scratch);
                 return Ok((target, head_sha));
             }

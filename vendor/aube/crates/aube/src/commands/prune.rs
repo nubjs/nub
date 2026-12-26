@@ -534,7 +534,10 @@ fn prune_aube_store(
             continue;
         }
         if !allowed.contains(name.as_ref()) {
-            super::remove_existing(&entry.path())?;
+            let path = entry.path();
+            aube_store::remove_entry(&path)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
             stats.aube_store += 1;
         }
     }

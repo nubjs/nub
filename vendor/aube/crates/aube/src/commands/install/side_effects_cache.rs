@@ -1,15 +1,54 @@
 use crate::diagnostic::IntoDiagnostic;
 use aube_util::tree_lock::{Attempt, TreeLock};
 use miette::{Context, miette};
+use rayon::prelude::*;
 use sha2::Digest;
 
-/// True for a LEGACY in-package marker under ANY brand —
-/// `.<tool>-side-effects-cache`. Markers now live beside the package rather
-/// than inside it; the directory hash still skips the old spelling so a tree
-/// stamped by an earlier build is not re-hashed over a file this cache wrote.
+/// True for `.<tool>-side-effects-cache` under ANY brand, which the hash of a
+/// directory leaves out. It is [`content_hash_file`] in a cached build, and in a
+/// package a LEGACY marker, as an earlier build put there. Markers now live
+/// beside the package.
 fn is_side_effects_marker_name(name: &str) -> bool {
     name.starts_with('.') && name.ends_with("-side-effects-cache")
 }
+
+/// Where a cached build says which content it was saved with. Its files can lose that to a
+/// power cut, or to a tool that changes them in a project, which has hard links to them.
+fn content_hash_file(build: &std::path::Path) -> std::path::PathBuf {
+    build.join(format!(".{}-side-effects-cache", aube_util::prog()))
+}
+
+/// The hash of the names and contents in `build`. Not of the modes: a project that links a
+/// command makes its file executable, through a hard link here too.
+fn content_hash(build: &std::path::Path) -> miette::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut files = Vec::new();
+    hash_dir_inner(build, build, false, &mut |part| {
+        match part {
+            HashPart::Bytes(bytes) => {
+                hasher.update(bytes);
+            }
+            HashPart::File(path) => files.push(path.to_path_buf()),
+        }
+        Ok(())
+    })?;
+    // A build can have thousands of files.
+    let contents: Vec<_> = files
+        .par_iter()
+        .map(|file| Ok(blake3::hash(&read_for_hash(file)?)))
+        .collect::<miette::Result<_>>()?;
+    for content in contents {
+        hasher.update(content.as_bytes());
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Whether the cached build at `dir`, or a copy of one, is as it was saved.
+fn is_intact(dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(content_hash_file(dir))
+        .is_ok_and(|saved| content_hash(dir).is_ok_and(|hash| hash == saved))
+}
+
 const SIDE_EFFECTS_CACHE_TMP_PREFIX: &str = ".tmp-side-effects-";
 const SIDE_EFFECTS_CACHE_TMP_STALE_AFTER: std::time::Duration =
     std::time::Duration::from_secs(60 * 60);
@@ -287,7 +326,9 @@ impl BuildRecord {
                 .into_iter()
                 .filter(|other| named(other, '@').as_ref() == Some(&name))
                 .map(|other| other.join(engine).join(input_hash))
-                .find(|build| build.is_dir())
+                .find(|build| {
+                    build.is_dir() && (is_intact(build) || !content_hash_file(build).exists())
+                })
         };
         if let Some(build) = cached() {
             let _ = aube_util::fs::record_use(&build);
@@ -398,6 +439,13 @@ impl SideEffectsCacheEntry {
                 path.display()
             )
         })?;
+        // The copy is what goes on, so it is what has to be right.
+        if !is_intact(&staged) {
+            tracing::debug!("side-effects-cache: damaged {}", path.display());
+            let _ = crate::commands::remove_existing(&staged);
+            return Ok(SideEffectsCacheRestore::Miss);
+        }
+        let _ = std::fs::remove_file(content_hash_file(&staged));
         // Build output is locally compiled, so on macOS it is ad-hoc
         // signed at best and Gatekeeper refuses it outright once
         // quarantined. Both restore modes carry the attribute in: a
@@ -456,6 +504,7 @@ impl SideEffectsCacheEntry {
         };
         let staged = beside_marker(&self.record.marker_path, "restoring");
         copy_dir(&build, &staged, CopyMode::Copy)?;
+        let _ = std::fs::remove_file(content_hash_file(&staged));
         aube_linker::strip_quarantine_from_tree(&staged);
         put_in_place(&staged)?;
         // The copy from before the build stays, and is what the next one starts from.
@@ -473,13 +522,12 @@ impl SideEffectsCacheEntry {
             return Ok(());
         };
         if path.is_dir() {
-            if overwrite_existing {
-                aube_linker::remove_published_dir(&path)
-                    .into_diagnostic()
-                    .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
-            } else {
+            if !overwrite_existing && is_intact(&path) {
                 return Ok(());
             }
+            aube_linker::remove_published_dir(&path)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
         }
         let parent = path.parent().ok_or_else(|| {
             miette!(
@@ -496,9 +544,12 @@ impl SideEffectsCacheEntry {
             "{SIDE_EFFECTS_CACHE_TMP_PREFIX}{}",
             aube_util::fs_atomic::unique_token()
         ));
-        copy_dir(package_dir, &tmp, CopyMode::Copy).wrap_err_with(|| {
-            format!("failed to write side effects cache into {}", path.display())
-        })?;
+        copy_dir(package_dir, &tmp, CopyMode::Copy)
+            .and_then(|()| content_hash(&tmp))
+            .and_then(|hash| std::fs::write(content_hash_file(&tmp), hash).into_diagnostic())
+            .wrap_err_with(|| {
+                format!("failed to write side effects cache into {}", path.display())
+            })?;
         match aube_util::fs_atomic::rename_with_retry(&tmp, &path) {
             Ok(()) => {
                 tracing::debug!("side-effects-cache: saved {}", path.display());
@@ -738,14 +789,33 @@ fn write_side_effects_marker(
 
 fn hash_dir_for_side_effects_cache(package_dir: &std::path::Path) -> miette::Result<String> {
     let mut hasher = sha2::Sha512::new();
-    hash_dir_inner(package_dir, package_dir, &mut hasher)?;
+    hash_dir_inner(package_dir, package_dir, true, &mut |part| {
+        match part {
+            HashPart::Bytes(bytes) => hasher.update(bytes),
+            HashPart::File(path) => hasher.update(read_for_hash(path)?),
+        }
+        Ok(())
+    })?;
     Ok(hex::encode(hasher.finalize()))
+}
+
+enum HashPart<'a> {
+    Bytes(&'a [u8]),
+    /// A file whose content comes here.
+    File(&'a std::path::Path),
+}
+
+fn read_for_hash(path: &std::path::Path) -> miette::Result<Vec<u8>> {
+    std::fs::read(path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read {}", path.display()))
 }
 
 fn hash_dir_inner(
     base: &std::path::Path,
     current: &std::path::Path,
-    hasher: &mut sha2::Sha512,
+    with_modes: bool,
+    hash: &mut dyn FnMut(HashPart) -> miette::Result<()>,
 ) -> miette::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(current)
         .into_diagnostic()
@@ -757,10 +827,9 @@ fn hash_dir_inner(
 
     for entry in entries {
         let path = entry.path();
-        // Skip a LEGACY in-package marker under ANY brand. A tree installed
-        // by an earlier build carries one, and folding that file into the hash
-        // would invalidate every cached entry exactly once, for a file this
-        // cache wrote itself.
+        // A tree installed by an earlier build carries one, and folding that
+        // file into the hash would invalidate every cached entry exactly once,
+        // for a file this cache wrote itself.
         if path
             .file_name()
             .and_then(|n| n.to_str())
@@ -782,27 +851,25 @@ fn hash_dir_inner(
         let meta = std::fs::symlink_metadata(&path)
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
-        hasher.update(rel.as_bytes());
+        hash(HashPart::Bytes(rel.as_bytes()))?;
         if meta.file_type().is_symlink() {
-            hasher.update(b"\0symlink\0");
+            hash(HashPart::Bytes(b"\0symlink\0"))?;
             let target = std::fs::read_link(&path)
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read symlink {}", path.display()))?;
-            hasher.update(target.to_string_lossy().as_bytes());
+            hash(HashPart::Bytes(target.to_string_lossy().as_bytes()))?;
         } else if meta.is_dir() {
-            hasher.update(b"\0dir\0");
-            hash_dir_inner(base, &path, hasher)?;
+            hash(HashPart::Bytes(b"\0dir\0"))?;
+            hash_dir_inner(base, &path, with_modes, hash)?;
         } else if meta.is_file() {
-            hasher.update(b"\0file\0");
+            hash(HashPart::Bytes(b"\0file\0"))?;
             #[cfg(unix)]
-            {
+            if with_modes {
                 use std::os::unix::fs::PermissionsExt;
-                hasher.update((meta.permissions().mode() & 0o7777).to_le_bytes());
+                let mode = (meta.permissions().mode() & 0o7777).to_le_bytes();
+                hash(HashPart::Bytes(&mode))?;
             }
-            let bytes = std::fs::read(&path)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-            hasher.update(bytes);
+            hash(HashPart::File(&path))?;
         }
     }
     Ok(())
@@ -1156,6 +1223,61 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_build_that_lost_its_content_is_made_again() {
+        type Damage = fn(&std::path::Path);
+        let damages: [(&str, Damage); 3] = [
+            ("empty", |build| {
+                std::fs::write(build.join("built"), "").unwrap()
+            }),
+            ("without its hash", |build| {
+                std::fs::remove_file(content_hash_file(build)).unwrap()
+            }),
+            ("without a file", |build| {
+                std::fs::remove_file(build.join("built")).unwrap()
+            }),
+        ];
+        for (what, damage) in damages {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("cache");
+            let install = |project: &str| {
+                let pkg = package_fixture(&dir.path().join(project));
+                let entry = entry(&root, &pkg, None);
+                let found = entry.restore_if_available(&pkg).unwrap();
+                let is_restored = matches!(found, SideEffectsCacheRestore::Restored);
+                if !is_restored {
+                    assert!(!pkg.join("built").exists(), "{what}: nothing of it is used");
+                    entry.begin_build(&pkg).unwrap();
+                    std::fs::write(pkg.join("built"), "whole").unwrap();
+                    entry.save(&pkg, false).unwrap();
+                }
+                assert_eq!(std::fs::read(pkg.join("built")).unwrap(), b"whole");
+                let mut names: Vec<_> = std::fs::read_dir(&pkg)
+                    .unwrap()
+                    .map(|file| file.unwrap().file_name())
+                    .collect();
+                names.sort();
+                assert_eq!(names, ["built", "package.json"], "{what}");
+                assert!(self::entry(&root, &pkg, None).already_applied, "{what}");
+                (is_restored, entry.path().unwrap())
+            };
+
+            let (is_restored, cached) = install("first");
+            assert!(!is_restored);
+            assert!(install("second").0);
+            damage(&cached);
+            assert!(!install("third").0, "{what}");
+            #[cfg(unix)]
+            {
+                // As linking a command does it, in a project that has a hard link.
+                use std::os::unix::fs::PermissionsExt;
+                let executable = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(cached.join("built"), executable).unwrap();
+            }
+            assert!(install("fourth").0, "{what}");
+        }
+    }
+
+    #[test]
     fn engineless_marker_restores_rather_than_skipping() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = package_fixture(dir.path());
@@ -1348,7 +1470,7 @@ mod tests {
         assert!(stopped.is_err());
         assert!(pkg.join("package.json").exists(), "the package is whole");
 
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir(&unreadable).unwrap();
         let restored = entry(&root, &pkg, None).restore_if_available(&pkg).unwrap();
         assert!(matches!(restored, SideEffectsCacheRestore::Restored));
         assert!(pkg.join("built").exists() && pkg.join("package.json").exists());

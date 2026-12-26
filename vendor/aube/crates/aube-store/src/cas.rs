@@ -56,6 +56,19 @@ pub(crate) fn cas_file_matches_len(path: &Path, expected_len: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the CAS entry at `path` holds the content whose hash is its name.
+pub(crate) fn cas_file_matches_name(path: &Path) -> bool {
+    let name = |path: Option<&Path>| Some(path?.file_name()?.to_str()?.to_string());
+    let Some((shard, rest)) = name(path.parent()).zip(name(Some(path))) else {
+        return false;
+    };
+    let mut hasher = blake3::Hasher::new();
+    std::fs::File::open(path).is_ok_and(|file| {
+        hasher.update_reader(file).is_ok()
+            && hasher.finalize().to_hex().as_str() == format!("{shard}{rest}")
+    })
+}
+
 /// The opt-in store-compression gate, resolved once from the
 /// environment. Returns `Some(gate)` only when `AUBE_COMPRESS_STORE` is
 /// set; otherwise `None` and the CAS write path is byte-for-byte the
@@ -185,12 +198,24 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the entry at `path` holds the `len` bytes that its name stands for.
+    /// One that was written since this store was opened isn't read for that. A
+    /// third of a large first install's files are there already from another of
+    /// its packages.
+    pub(crate) fn holds(&self, path: &Path, len: u64) -> bool {
+        let Ok(found) = path.metadata() else {
+            return false;
+        };
+        let now = std::time::SystemTime::now();
+        let is_new = |written| self.health.opened <= written && written <= now;
+        found.len() == len && (found.modified().is_ok_and(is_new) || cas_file_matches_name(path))
+    }
+
     /// Create `path` without overwriting a complete CAS entry. On `Ok`, `path`
     /// holds every byte of `content`, and no other importer will take it away.
-    /// An entry of the wrong length is replaced (see [`Self::replace_torn_entry`]).
-    /// We intentionally do not fsync every CAS file:
-    /// cold installs import tens of thousands of files, and package-index
-    /// loading rejects missing/truncated entries so they can be fetched again.
+    /// An entry with other bytes is replaced (see [`Self::replace_damaged_entry`]).
+    /// We intentionally do not fsync every CAS file: cold installs import tens
+    /// of thousands of them, and what a power cut takes is fetched again.
     /// `NotFound` means a concurrent prune or a missed `ensure_shards_exist`
     /// removed the parent shard; recreate it and retry exactly once before
     /// surfacing.
@@ -367,20 +392,22 @@ impl Store {
         match content {
             Some(bytes)
                 if outcome == CasWriteOutcome::AlreadyExisted
-                    && !cas_file_matches_len(path, bytes.len() as u64) =>
+                    && !self.holds(path, bytes.len() as u64) =>
             {
-                Self::replace_torn_entry(stage_cas_file(path, bytes)?, path, bytes.len() as u64)
+                self.replace_damaged_entry(stage_cas_file(path, bytes)?, path, bytes.len() as u64)
             }
             _ => Ok(outcome),
         }
     }
 
-    /// Put a finished sibling tempfile where a CAS entry has the wrong length.
+    /// Put a finished sibling tempfile where a CAS entry has the wrong bytes.
     ///
-    /// The entry is either what a killed direct writer left behind or one that
-    /// another process is filling right now, and the two look the same. One
-    /// rename is right for both: a live writer carries on into an inode nobody
-    /// can reach by name, and its import still ends with every byte at `path`.
+    /// The entry is damaged, or one that another process is filling right now,
+    /// and the two look the same. One rename is right for both: a live writer
+    /// carries on into an inode nobody can reach by name, and its import still
+    /// ends with every byte at `path`. The new file has an inode of its own, so
+    /// a project that has a hard link to the old one and changed it on purpose
+    /// keeps that change.
     /// `std::fs::rename` does so on NTFS too, where `persist` refuses a file
     /// that is open.
     ///
@@ -389,7 +416,8 @@ impl Store {
     /// check. Waiting on the store's `.install.lock` hangs a nested install (a
     /// git dependency's `prepare`, or a lifecycle script running an install)
     /// for good, because its parent holds that lock until the child is done.
-    fn replace_torn_entry(
+    fn replace_damaged_entry(
+        &self,
         staged: tempfile::NamedTempFile,
         path: &Path,
         len: u64,
@@ -398,12 +426,13 @@ impl Store {
         // Takes off the mark by which Windows keeps a tempfile off the disk.
         let (_, staged) = staged.keep().map_err(|e| io_err(e.error))?;
         let Err(e) = aube_util::fs_atomic::rename_with_retry(&staged, path) else {
+            self.health.was_damaged.store(true, Ordering::Relaxed);
             return Ok(CasWriteOutcome::Created);
         };
         let _ = std::fs::remove_file(&staged);
         // A file system without that rename refuses one someone has open, which
         // is harmless once that someone has published the complete entry.
-        if cas_file_matches_len(path, len) {
+        if self.holds(path, len) {
             return Ok(CasWriteOutcome::AlreadyExisted);
         }
         Err(io_err(e))
@@ -451,10 +480,10 @@ impl Store {
                     retried_missing_parent = true;
                 }
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    break if cas_file_matches_len(&store_path, len) {
+                    break if self.holds(&store_path, len) {
                         CasWriteOutcome::AlreadyExisted
                     } else {
-                        Self::replace_torn_entry(e.file, &store_path, len)?
+                        self.replace_damaged_entry(e.file, &store_path, len)?
                     };
                 }
                 Err(e) => return Err(Error::Io(store_path.clone(), e.error)),
@@ -505,7 +534,7 @@ impl Store {
         // Content the read-only fallback store already holds is shared from
         // there: no bytes, and no `-exec` marker (a prune-time hint the
         // index does not need), are ever written toward that store.
-        if let Some(shared) = self.fallback_file_with_len(&hex_hash, content.len() as u64) {
+        if let Some(shared) = self.fallback_file(&hex_hash, content.len() as u64) {
             if aube_util::diag::enabled() {
                 aube_util::diag::instant_lazy(aube_util::diag::Category::Store, "cas_hit", || {
                     format!(r#"{{"size":{}}}"#, content.len())
@@ -586,7 +615,7 @@ impl Store {
     /// as a transparently-compressed file in ONE pass via
     /// [`decmpfs::compress_bytes`] — never a write-then-read-back. The
     /// kernel decompresses on read, so the stored file keeps its logical
-    /// size and exact bytes; `cas_file_matches_len` and the BLAKE3 CAS
+    /// size and exact bytes; [`Store::holds`] and the BLAKE3 CAS
     /// key are computed against that logical content, unchanged.
     ///
     /// Fail-soft: `compress_bytes` itself falls back to a plain atomic
@@ -642,7 +671,7 @@ impl Store {
                 || format!(r#"{{"size":{}}}"#, stored_bytes.len()),
             );
         }
-        if let Some(shared) = self.fallback_file_with_len(&hex_hash, stored_bytes.len() as u64) {
+        if let Some(shared) = self.fallback_file(&hex_hash, stored_bytes.len() as u64) {
             if aube_util::diag::enabled() {
                 aube_util::diag::instant_lazy(aube_util::diag::Category::Store, "cas_hit", || {
                     format!(r#"{{"size":{}}}"#, stored_bytes.len())
@@ -660,7 +689,7 @@ impl Store {
         // If a prior import already committed this content, reuse it —
         // the file is already stored (compressed or not) and the kernel
         // reads it back identically. Matches `import_bytes`'s CAS-dedupe.
-        if cas_file_matches_len(&store_path, stored_bytes.len() as u64) {
+        if self.holds(&store_path, stored_bytes.len() as u64) {
             if aube_util::diag::enabled() {
                 aube_util::diag::instant_lazy(aube_util::diag::Category::Store, "cas_hit", || {
                     format!(r#"{{"size":{}}}"#, stored_bytes.len())
@@ -701,7 +730,7 @@ impl Store {
         // does. decmpfs verifies the kernel read-back equals the bytes
         // for a compressed Outcome, but a fail-soft plain fallback inside
         // `compress_bytes` could still race a concurrent writer.
-        if !cas_file_matches_len(&store_path, stored_bytes.len() as u64) {
+        if !self.holds(&store_path, stored_bytes.len() as u64) {
             return self.import_bytes(stored_bytes, executable);
         }
 
