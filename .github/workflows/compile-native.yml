@@ -9,6 +9,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/config.toml'
       - 'Cross.toml'
       - 'crates/**'
       - 'runtime/**'
@@ -33,6 +34,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/config.toml'
       - 'Cross.toml'
       - 'crates/**'
       - 'runtime/**'

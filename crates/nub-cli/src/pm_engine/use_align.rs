@@ -841,7 +841,8 @@ fn refuse_registry_names(target: &str, named: &ByRegistryName) -> Result<()> {
     bail!(
         "only pnpm knows a registry by a name, and this project gets {} that way. \
          Depend on the address of the archive, or on a scope that `.npmrc` sends to \
-         that registry, before `nub pm use {target}`, or stay with pnpm.",
+         that registry, and run `pnpm install`, before `nub pm use {target}`, or stay with \
+         pnpm.",
         named.join(", ")
     );
 }
