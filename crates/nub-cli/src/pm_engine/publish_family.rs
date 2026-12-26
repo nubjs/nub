@@ -198,7 +198,9 @@ macro_rules! verb_cli {
                     return Parsed::Exit(0);
                 }
                 set_display_name(bin);
-                let args = match crate::switches::normalize(Self::command(), args, &[]) {
+                let args = crate::switches::normalize(Self::command(), args, &[])
+                    .and_then(|args| crate::switches::take_settings(Self::command(), args, &[]));
+                let args = match args {
                     Ok(args) => args,
                     Err(message) => {
                         eprint_page(Some(crate::switches::usage_error(&message)));

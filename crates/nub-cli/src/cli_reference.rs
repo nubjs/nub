@@ -747,27 +747,13 @@ const LEFT_OUT: &[(&[&str], &[&str], &str)] = &[
     (
         &["install"],
         &[
-            "--dangerously-allow-all-builds",
             "--merge-git-branch-lockfiles",
-            "--network-concurrency",
             "--no-side-effects-cache",
             "--no-verify-store-integrity",
-            "--package-import-method",
             "--public-hoist-pattern",
             "--resolution-mode",
             "--side-effects-cache",
             "--verify-store-integrity",
-        ],
-        "a setting does the same",
-    ),
-    (
-        &["install", "ci"],
-        &[
-            "--fetch-retries",
-            "--fetch-retry-factor",
-            "--fetch-retry-maxtimeout",
-            "--fetch-retry-mintimeout",
-            "--fetch-timeout",
         ],
         "a setting does the same",
     ),
@@ -830,7 +816,11 @@ fn install_and_ci_take_what_the_engines_do() {
             .flat_map(|(_, options, _)| *options)
             .copied()
             .collect();
-        for option in theirs.iter().filter(|option| !ours.contains(option)) {
+        let refused = |option: &&String| {
+            !ours.contains(option)
+                && crate::setting_options::span(std::slice::from_ref(*option)).is_none()
+        };
+        for option in theirs.iter().filter(refused) {
             if !left_out.contains(&option.as_str()) {
                 problems.push(format!(
                     "the engine takes `{command} {option}` and `nub {command}` refuses it: add it \

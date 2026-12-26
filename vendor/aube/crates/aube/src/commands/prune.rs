@@ -46,6 +46,9 @@ pub struct PruneArgs {
     #[usage(long)]
     pub no_optional: bool,
 
+    #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
+
     /// An install has just run, so its report has said already what's gone.
     #[usage(skip)]
     pub installed: bool,

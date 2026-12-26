@@ -151,6 +151,11 @@ impl WorkspaceRule {
         })
     }
 
+    /// Whether every project is one by itself, the workspace's root included.
+    fn is_ignored(self) -> bool {
+        self.membership == WorkspaceMembership::NoProject
+    }
+
     fn is_root(self, dir: &Path) -> bool {
         let manifest = dir.join("package.json");
         self.yaml(dir).is_some() || (manifest.is_file() && package_json_has_workspaces(&manifest))
@@ -162,6 +167,9 @@ impl WorkspaceRule {
 
     fn find_root(self, start: &Path, is_root: impl Fn(&Path) -> bool) -> Option<PathBuf> {
         use WorkspaceMembership::{EveryProject, ListedByAny, ListedInTurn};
+        if self.is_ignored() {
+            return None;
+        }
         let mut project: Option<&Path> = None;
         for dir in aube_util::path::project_ancestors(start) {
             if is_root(dir) {
@@ -416,6 +424,11 @@ mod tests {
                 false => listed_by_any,
             };
             check(by_manifest.path(), ListedInTurn, in_turn);
+            let alone = match start {
+                "packages/a" | "group/m" => (start, Some("")),
+                _ => listed_by_nearest,
+            };
+            check(by_manifest.path(), NoProject, alone);
             // pnpm knows no workspace but a yaml's, so before it looked at the list it
             // took in what lies below that file, and nothing below another root.
             check(by_manifest.path(), EveryProject, listed_by_nearest);
@@ -466,6 +479,7 @@ mod tests {
             (ListedByNearest, "whole/below", &["whole"]),
             // Without a yaml of its own it would be the workspace's.
             (EveryProject, "alone", &[]),
+            (NoProject, "whole", &[""]),
         ] {
             let rule = WorkspaceRule {
                 pnpm_yaml: true,

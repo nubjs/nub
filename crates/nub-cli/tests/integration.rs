@@ -10933,6 +10933,79 @@ fn bareword_local_or_common_script_leads_with_the_run_hint() {
     );
 }
 
+/// Behind options of `run`, too, as in pnpm's `-r test`. A name that Node can load stays Node's:
+/// `-r` is its `--require`.
+#[test]
+fn a_script_behind_options_of_run_leads_with_the_run_hint() {
+    let dir = scratch::dir().join("app");
+    let write = |file: &str, text: &str| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let scripts = |name: &str| format!(r#"{{ "name": "{name}", "scripts": {{ "{name}": "" }} }}"#);
+    write(
+        "package.json",
+        r#"{ "name": "app", "workspaces": ["packages/*"],
+            "scripts": { "app": "", "e2e": "", "tap": "" } }"#,
+    );
+    write("packages/a/package.json", &scripts("unit"));
+    write("packages/b/package.json", &scripts("other"));
+    write("elsewhere/package.json", &scripts("solo"));
+    // Before 22.15, Node loads them once more in the thread of the loader.
+    let print =
+        |name: &str| format!("if (require('worker_threads').isMainThread) console.log('{name}')");
+    write("node_modules/tap/index.js", &print("tap"));
+    write("setup.js", &print("setup"));
+    write("app.js", "console.log('app')");
+    write("global/other/index.js", &print("other"));
+    let nub = |line: &str| {
+        let mut command = scratch::nub();
+        command.args(line.split(' ')).current_dir(&dir);
+        command.env("NODE_PATH", dir.join("global"));
+        let out = command.output().expect("spawn nub");
+        let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
+        (text(&out.stdout), text(&out.stderr), out.status.success())
+    };
+
+    for (line, meant) in [
+        ("-r e2e", "nub -r run e2e"),
+        ("-r unit -- --watch", "nub -r run unit"),
+        ("--filter unit unit", "nub --filter unit run unit"),
+        (
+            "--silent --filter=./packages/* e2e",
+            "nub --silent '--filter=./packages/*' run e2e",
+        ),
+        ("-C elsewhere solo", "nub -C elsewhere run solo"),
+        ("--if-present e2e", "nub --if-present run e2e"),
+    ] {
+        let (stdout, stderr, passes) = nub(line);
+        assert!(!passes && stdout.is_empty(), "nub {line}: {stdout}");
+        assert!(
+            stderr.contains(&format!("did you mean `{meant}`?")),
+            "nub {line}: {stderr}"
+        );
+    }
+    for (line, printed) in [
+        ("-r ./setup.js app.js", "setup\napp\n"),
+        ("-r tap app.js", "tap\napp\n"),
+        ("-r other app.js", "other\napp\n"),
+        ("-C development app", "app\n"),
+    ] {
+        assert_eq!(nub(line).0, printed, "nub {line}");
+    }
+    for line in ["-r unknown", "--inspect-port=0 e2e"] {
+        let (_, stderr, passes) = nub(line);
+        assert!(
+            !passes && !stderr.contains("did you mean"),
+            "nub {line}: {stderr}"
+        );
+    }
+    // Yarn's Plug'n'Play knows packages that no folder has.
+    write(".pnp.cjs", "");
+    assert!(!nub("-r e2e").1.contains("did you mean"));
+}
+
 /// Appended script args are escaped the way npm does (A42), so a multi-word arg
 /// stays one arg and shell metacharacters stay literal — not split, expanded, or
 /// re-parsed. Verified byte-identical to `npm run … --` with npm 11.9.0.

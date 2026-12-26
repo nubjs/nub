@@ -21,7 +21,14 @@
 //! means to the parse. An attached value other than `true`, `false` or empty is
 //! refused: nopt would set the switch and read the value as a stray positional,
 //! which for `install` or `add` names a package to install.
+//!
+//! pnpm also takes every option as `--config.<name>[=<value>]`, and every setting
+//! that way too. [`normalize`] spells the ones that are options of the command as
+//! those, and [`take_settings`] takes the rest off the line, together with the
+//! options that only spell a setting ([`setting_options`]).
 
+use crate::setting_options;
+use aube_settings::values::to_kebab_case;
 use usage_rs::argv::{Command, Error, Event, Flag, Parser};
 
 type Table = &'static Command<'static>;
@@ -44,6 +51,11 @@ pub(crate) fn normalize(
         if scope.stopped {
             out.extend(words[i..].iter().map(|w| Word::plain(w.clone())));
             break;
+        }
+        if !scope.awaiting_value
+            && let Some(option) = generic_option(&scope.flags, &words[i])
+        {
+            words[i] = option;
         }
         // nopt reads `-Pg` as `-P -g`, and so does the parser for a cluster of
         // switches. Spelled out, each letter takes part in the rewrites below,
@@ -81,9 +93,7 @@ pub(crate) fn normalize(
                 } else {
                     format!("--{}", flag.longs.first().copied().unwrap_or(flag.name))
                 };
-                return Err(format!(
-                    "invalid value '{other}' for '{shown}'\n  [possible values: true, false]"
-                ));
+                return Err(refused_value(other, &shown));
             }
         };
         if attached.is_none()
@@ -116,6 +126,83 @@ pub(crate) fn normalize(
         }
     }
     Ok(out.into_iter().map(|w| w.text).collect())
+}
+
+/// `words` without the settings that they name, which count for this process from here on.
+pub(crate) fn take_settings(
+    root: Table,
+    mut words: Vec<String>,
+    forwarding: &[&str],
+) -> Result<Vec<String>, String> {
+    let settings = named_settings(root, &mut words, forwarding)?;
+    let named = |(name, _): &&(String, String)| name == setting_options::IGNORE_WORKSPACE;
+    if settings
+        .iter()
+        .rfind(named)
+        .is_some_and(|(_, on)| on == "true")
+    {
+        crate::pm_engine::ignore_workspace();
+    }
+    aube_settings::add_global_cli_overrides(settings);
+    Ok(words)
+}
+
+/// pnpm ignores a name that it doesn't know, and nothing looks one up here either. A
+/// registry or a login that went ignored would send requests elsewhere, so that's an error.
+fn named_settings(
+    root: Table,
+    words: &mut Vec<String>,
+    forwarding: &[&str],
+) -> Result<Vec<(String, String)>, String> {
+    let mut settings = Vec::new();
+    let names_one = |word: &String| {
+        generic(word).is_some() || setting_options::span(std::slice::from_ref(word)).is_some()
+    };
+    if !words.iter().any(names_one) {
+        return Ok(settings);
+    }
+    let mut out: Vec<Word> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        let scope = replay(root, &replayed(&out), forwarding);
+        i += 1;
+        if scope.awaiting_value || scope.stopped {
+            keep(root, &mut out, Word::plain(word.clone()), forwarding);
+        } else if let Some((name, value)) = generic(word) {
+            if name == "registry" || name.contains(':') {
+                let word = word.split('=').next().unwrap_or(word);
+                return Err(format!("'{word}' isn't supported here. Set it in `.npmrc`"));
+            }
+            if name != setting_options::IGNORE_WORKSPACE {
+                settings.push((name, value.to_string()));
+            }
+        } else if option_width(&scope.flags, word).is_none()
+            && let Some(option) = setting_options::read(&words[i - 1..])?
+        {
+            i += option.width - 1;
+            settings.push((option.name, option.value));
+        } else {
+            keep(root, &mut out, Word::plain(word.clone()), forwarding);
+        }
+    }
+    *words = out.into_iter().map(|w| w.text).collect();
+    Ok(settings)
+}
+
+/// The name in `--config.<name>[=<value>]`, in kebab case, and the value. A value stands
+/// behind a `=`: after a space, two of three pnpm versions take it for a package.
+fn generic(word: &str) -> Option<(String, &str)> {
+    let body = word.strip_prefix("--config.")?;
+    let (name, value) = body.split_once('=').unwrap_or((body, "true"));
+    (!name.is_empty()).then(|| (to_kebab_case(name), value))
+}
+
+/// `word` as the option `--<name>=<value>`, if `flags` has it.
+fn generic_option(flags: &[Switch], word: &str) -> Option<String> {
+    let (name, value) = generic(word)?;
+    let option = format!("--{name}");
+    option_width(flags, &option)?;
+    Some(format!("{option}={value}"))
 }
 
 /// An output word, the switch it was written for, and whether the parser
@@ -375,6 +462,10 @@ pub(crate) fn replay(root: Table, words: &[String], forwarding: &[&str]) -> Scop
     }
 }
 
+pub(crate) fn refused_value(value: &str, option: &str) -> String {
+    format!("invalid value '{value}' for '{option}'\n  [possible values: true, false]")
+}
+
 /// A refused value, worded as the parser words its own usage errors.
 pub(crate) fn usage_error(message: &str) -> String {
     format!("error: {message}\n\nFor more information, try '--help'.")
@@ -623,5 +714,85 @@ mod tests {
         );
         let argv = words(&["install", "--", "--prod=false"]);
         assert_eq!(normalize(cli, &argv, &[]).unwrap(), argv);
+    }
+
+    /// pnpm takes any option and any setting as `--config.<name>`.
+    #[test]
+    fn a_generic_option_is_the_commands_own_or_a_setting() {
+        let cli = crate::cli::Cli::command();
+        let read = |list: &[&str]| {
+            let mut words = normalize(cli, &words(list), &["run"])?;
+            let settings = named_settings(cli, &mut words, &["run"])?;
+            Ok::<_, String>((words, settings))
+        };
+        let settings = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let line = [
+            "install",
+            "--config.frozenLockfile",
+            "--config.node-linker=hoisted",
+            "--config.prod=false",
+            "--config.strictDepBuilds=false",
+            "--config.unknown",
+        ];
+        let known = words(&["install", "--frozen-lockfile", "--node-linker=hoisted"]);
+        let rest = settings(&[("strict-dep-builds", "false"), ("unknown", "true")]);
+        assert_eq!(read(&line).unwrap(), (known, rest));
+
+        let line = [
+            "run",
+            "--config.store-dir=x",
+            "build",
+            "--config.store-dir=y",
+        ];
+        let known = words(&["run", "build", "--config.store-dir=y"]);
+        assert_eq!(
+            read(&line).unwrap(),
+            (known, settings(&[("store-dir", "x")]))
+        );
+
+        // A few options are taken without a parser's knowledge, on every command.
+        let line = [
+            "install",
+            "--store-dir",
+            "../st",
+            "--unsafe-perm",
+            "false",
+            "--network-concurrency=1",
+            "--no-lockfile",
+            "--strict-peer-dependencies",
+        ];
+        let named = settings(&[
+            ("store-dir", "../st"),
+            ("unsafe-perm", "false"),
+            ("network-concurrency", "1"),
+            ("lockfile", "false"),
+            ("strict-peer-dependencies", "true"),
+        ]);
+        assert_eq!(read(&line).unwrap(), (words(&["install"]), named));
+        // These are the value of another option, an option of the command, and a script's.
+        for line in [
+            ["install", "--filter", "--no-lockfile"],
+            ["install", "--filter", "--config.prod=true"],
+            ["run", "--aggregate-output", "build"],
+            ["run", "build", "--no-lockfile"],
+        ] {
+            assert_eq!(read(&line).unwrap(), (words(&line), vec![]));
+        }
+        assert!(read(&["install", "--store-dir"]).is_err());
+        assert!(read(&["install", "--lockfile=maybe"]).is_err());
+
+        let refused = read(&[
+            "run",
+            "--config.@acme:registry=https://me:secret@npm.example.com",
+        ]);
+        let refused = refused.unwrap_err();
+        assert!(read(&["run", "--config.registry=https://npm.example.com"]).is_err());
+        assert!(refused.contains("'--config.@acme:registry'"), "{refused}");
+        assert!(!refused.contains("secret"), "{refused}");
     }
 }

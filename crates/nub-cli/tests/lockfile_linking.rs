@@ -23037,6 +23037,149 @@ fn strict_peers_stop_only_a_command_that_resolves() {
     }
 }
 
+/// pnpm takes every option and every setting as `--config.<name>`, on any command.
+#[test]
+fn a_config_option_is_the_option_or_the_setting_of_that_name() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "lib@1.0.0",
+            dependencies: &["leaf@^1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "new@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for (manager, lockfile) in [
+        ("pnpm@10.34.10", "pnpm-lock.yaml"),
+        ("pnpm@12.30.1", "pnpm-lock.yaml"),
+        ("npm@11.6.2", "package-lock.json"),
+        ("nub@0.11.0", "nub.lock"),
+    ] {
+        let project = registry.project();
+        let depend = |dependencies: Value| {
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": dependencies, "scripts": { "ok": "node -e 0" },
+            });
+            project.write("package.json", &manifest.to_string());
+        };
+        let has = |name: &str| project.dir.join("node_modules").join(name).exists();
+        let fails = |args: &[&str]| {
+            let out = project.command(args).env("CI", "false").output();
+            let out = out.expect("spawn nub");
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success(), "{manager}, {args:?}: {stderr}");
+            stderr
+        };
+
+        depend(json!({ "lib": "^1.0.0" }));
+        project.nub_outside_ci(&["install", "--config.nodeLinker=hoisted"]);
+        assert!(has("leaf"), "{manager}: an option, behind the command");
+        project.nub_outside_ci(&["install"]);
+        assert!(!has("leaf"), "{manager}: without it");
+        project.nub_outside_ci(&["--config.node-linker=hoisted", "install"]);
+        assert!(has("leaf"), "{manager}: an option, ahead of the command");
+
+        // `lockfile` is a setting without an option, and the release age an option for one.
+        let locked = project.read(lockfile);
+        let settings = ["--config.lockfile=true", "--config.lockfile=false"];
+        let add = [&["add", "new", "--minimum-release-age=0"], &settings[..]].concat();
+        project.nub_outside_ci(&add);
+        assert!(has("new"), "{manager}");
+        assert_eq!(project.read(lockfile), locked, "{manager}");
+
+        depend(json!({ "lib": "^1.0.0", "other": "^1.0.0" }));
+        fails(&["run", "--config.verify-deps-before-run=error", "ok"]);
+        project.nub_outside_ci(&["run", "--config.verify-deps-before-run=false", "ok"]);
+
+        registry.asked();
+        fails(&["prune", "--config.offline=true"]);
+        assert_eq!(registry.asked(), Vec::<String>::new(), "{manager}");
+
+        let out = fails(&["install", "--config.@acme:registry=https://npm.example.com"]);
+        assert!(out.contains("Set it in `.npmrc`"), "{manager}: {out}");
+        // One of Nub's own commands, which pnpm's option says nothing to.
+        let out = fails(&["init", "--config.offline=true"]);
+        assert!(out.contains("--config.offline"), "{manager}: {out}");
+    }
+}
+
+/// pnpm takes these on most commands, on either side of it.
+#[test]
+fn an_option_that_only_spells_a_setting_counts_for_every_command() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "plug@1.0.0",
+            peers: &["lib@^2.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "lib@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for (manager, lockfile) in [
+        ("pnpm@10.34.10", "pnpm-lock.yaml"),
+        ("pnpm@12.30.1", "pnpm-lock.yaml"),
+        ("npm@11.6.2", "package-lock.json"),
+        ("nub@0.11.0", "nub.lock"),
+    ] {
+        let project = registry.project();
+        let depend = |dependencies: Value| {
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": dependencies,
+            });
+            project.write("package.json", &manifest.to_string());
+        };
+        let has = |name: &str| project.dir.join("node_modules").join(name).exists();
+
+        depend(json!({}));
+        let line = [
+            "install",
+            "lib",
+            "--store-dir",
+            "one",
+            "--config.save-dev=true",
+        ];
+        project.nub_outside_ci(&line);
+        assert!(project.read("package.json").contains("devDependencies"));
+        project.nub_outside_ci(&["--store-dir", "two", "install"]);
+        project.nub_outside_ci(&["fetch", "--store-dir=three"]);
+        for store in ["one", "two", "three"] {
+            assert!(project.dir.join(store).is_dir(), "{manager}: {store}");
+        }
+        assert!(has("lib"), "{manager}");
+
+        let locked = project.read(lockfile);
+        depend(json!({ "lib": "^1.0.0", "plug": "^1.0.0" }));
+        let stderr = project.nub_outside_ci(&["install", "--no-lockfile"]);
+        assert!(has("plug"), "{manager}: {stderr}");
+        assert_eq!(project.read(lockfile), locked, "{manager}");
+
+        let strict = "--strict-peer-dependencies";
+        let mut command = project.command(&["install", strict]);
+        let out = command.env("CI", "false").output().unwrap();
+        assert!(!out.status.success(), "{manager}");
+        project.configure("strict-peer-dependencies=true");
+        project.nub_outside_ci(&["install", "--no-strict-peer-dependencies"]);
+
+        // Only a switch has a negated form.
+        let out = project.nub_fails(&["install", "--no-store-dir", "two"]);
+        assert!(out.contains("'--no-store-dir'"), "{manager}: {out}");
+    }
+}
+
 /// The first lockfile formats of npm and Yarn don't say which packages the project itself
 /// depends on.
 #[test]
@@ -30270,6 +30413,76 @@ fn a_yarn_4_workspace_holds_the_projects_its_projects_list() {
     );
     let refused = root.nub_fails(&["ci"]);
     assert!(refused.contains(missing), "{refused}");
+}
+
+/// Under `--ignore-workspace`, any project is one that the workspace doesn't list, the root
+/// included.
+#[test]
+fn a_project_that_ignores_its_workspace_installs_alone() {
+    let registry = two_releases_of_each();
+    let depends = |name: &str| {
+        let scripts = json!({ "say": format!("echo from {name}") });
+        json!({ "dependencies": { name: "^1.0.0" }, "scripts": scripts })
+    };
+    let members = [("a", depends("left")), ("b", depends("right"))];
+    for (file, manager) in [
+        ("package-lock.json", "npm@11.21.3"),
+        ("bun.lock", "bun@1.5.0"),
+        ("pnpm-lock.yaml", "pnpm@10.34.10"),
+        ("pnpm-lock.yaml", "pnpm@12.30.1"),
+        ("nub.lock", ""),
+    ] {
+        let mut whole = depends("direct");
+        whole["overrides"] = json!({ "left": "1.0.0", "right": "1.0.0" });
+        let root = registry.workspace(manager, &whole, &members);
+        if manager.starts_with("pnpm") {
+            let yaml = "packages: ['packages/*']\noverrides: { left: 1.0.0, right: 1.0.0 }\n";
+            root.write("pnpm-workspace.yaml", yaml);
+        }
+        let (a, b) = (root.member("a"), root.member("b"));
+        let has = |project: &Project, name: &str| project.dir.join(name).exists();
+
+        a.nub(&["install", "--ignore-workspace"]);
+        assert_eq!(a.load("left"), "1.1.0", "{manager}");
+        assert!(has(&a, file), "{manager}");
+        for project in [&root, &b] {
+            assert!(!has(project, "node_modules"), "{manager}");
+            assert!(!has(project, file), "{manager}");
+        }
+
+        root.nub(&["install", "--ignore-workspace", "--no-ignore-workspace"]);
+        assert_eq!(a.load("left"), "1.0.0", "{manager}");
+        // No override in the project's own yaml counts either.
+        a.write("pnpm-workspace.yaml", "overrides: { left: 1.0.0 }\n");
+        a.nub(&["--ignore-workspace", "ci"]);
+        std::fs::remove_file(a.dir.join("pnpm-workspace.yaml")).unwrap();
+        assert_eq!(a.load("left"), "1.1.0", "{manager}");
+        assert_eq!(b.load("right"), "1.0.0", "{manager}");
+
+        let said = |project: &Project, args: &[&str]| -> Vec<String> {
+            let said = project.nub(args);
+            let said = said.lines().filter_map(|line| line.split("from ").nth(1));
+            said.map(str::to_string).collect()
+        };
+        let all = said(&a, &["-r", "run", "--config.ignore-workspace=true", "say"]);
+        assert_eq!(all.len(), 2, "{manager}");
+        let single = registry.project();
+        single.write("package.json", &b.read("package.json"));
+        for (project, name) in [(&a, "left"), (&root, "direct"), (&single, "right")] {
+            let alone = said(project, &["-r", "--ignore-workspace", "run", "say"]);
+            assert_eq!(alone, [name], "{manager}");
+        }
+
+        // The root's lockfile keeps the other projects.
+        let root = registry.workspace(manager, &depends("direct"), &members);
+        root.nub(&["install"]);
+        let locked = root.read(file);
+        root.nub_outside_ci(&["install", "--ignore-workspace"]);
+        root.nub(&["ci", "--ignore-workspace"]);
+        assert_eq!(root.read(file), locked, "{manager}");
+        assert_eq!(root.load("direct"), "1.1.0,1.1.0", "{manager}");
+        assert_eq!(root.member("b").load("right"), "1.1.0", "{manager}");
+    }
 }
 
 /// What may be installed and what may run its scripts holds below a workspace, in a

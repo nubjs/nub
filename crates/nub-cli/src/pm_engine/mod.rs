@@ -2831,14 +2831,28 @@ fn npmrc_home_rule(surface: &ConfigSurface) -> NpmrcHome {
     }
 }
 
+/// Set by `--ignore-workspace`, for the whole process.
+static IGNORES_WORKSPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn ignore_workspace() {
+    IGNORES_WORKSPACE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn ignores_workspace() -> bool {
+    IGNORES_WORKSPACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Which folders below a workspace the package manager of `surface` counts as its
 /// projects. Read from single directories: [`nub_core::pm::resolve`] asks
 /// [`install_root`] where to look for a declaration.
 fn workspace_rule(surface: &ConfigSurface, cwd: &Path) -> WorkspaceRule {
-    use WorkspaceMembership::{EveryProject, ListedByAny, ListedByNearest, ListedInTurn};
+    use WorkspaceMembership::{
+        EveryProject, ListedByAny, ListedByNearest, ListedInTurn, NoProject,
+    };
     let is_yarn_1 = matches!(surface, ConfigSurface::NonPnpmCompat { role: "yarn", dir }
         if yarn_surface_is_classic(dir));
     let membership = match surface {
+        _ if ignores_workspace() => NoProject,
         ConfigSurface::NonPnpmCompat { role: "bun", .. } => ListedByNearest,
         _ if is_yarn_1 => ListedByNearest,
         ConfigSurface::NonPnpmCompat { role: "yarn", .. } => ListedInTurn,
