@@ -1459,7 +1459,13 @@ pub(crate) fn run_use_nub(
         println!("  - corepack-enabled shells hard-error on packageManager \"nub@…\" —");
         println!("    fix: install nub (npm i -g @nubjs/nub) or `corepack disable`");
     }
-    println!("  - real pnpm refuses to run here (ERR_PNPM_OTHER_PM_EXPECTED) — by design;");
+    // By default, only 9 and 10 stop, and only at the exact field.
+    if exact_pin.is_some() {
+        println!("  - pnpm 9 and 10 refuse to run here (ERR_PNPM_OTHER_PM_EXPECTED) — by");
+        println!("    design; other versions run and write a pnpm-lock.yaml of their own.");
+    } else {
+        println!("  - pnpm still runs here and writes a pnpm-lock.yaml of its own.");
+    }
     println!("    `nub pm use pnpm` switches back");
     // Turborepo recognizes nub from 2.10.2 (vercel/turborepo#13120), through the
     // exact `packageManager` field only; 2.10.3 (vercel/turborepo#13189) also
