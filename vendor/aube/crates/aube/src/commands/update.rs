@@ -9,8 +9,8 @@ use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, Lockfile
 use aube_manifest::PackageJson;
 use aube_registry::{NetworkMode, RegistryPackage};
 use aube_settings::resolved::CatalogMode;
+use aube_util::name_match::pattern_matches;
 use aube_util::pkg::catalog_name;
-use aube_workspace::selector::glob_match;
 use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::IsTerminal;
@@ -2653,8 +2653,8 @@ fn expand_patterns(
         args.iter()
             .fold(all.then_some(None), |found, (name, spec)| {
                 match name.strip_prefix('!') {
-                    Some(name) if glob_match(name, candidate) => None,
-                    None if found.is_none() && glob_match(name, candidate) => Some(*spec),
+                    Some(name) if pattern_matches(name, candidate) => None,
+                    None if found.is_none() && pattern_matches(name, candidate) => Some(*spec),
                     _ => found,
                 }
             })

@@ -122,6 +122,17 @@ fn install_fast_path_eligible(
     if paranoid_requires_full_pipeline(cwd, opts) {
         return false;
     }
+    // pnpm takes a branch lockfile that the install would merge for one that is out of
+    // date. A read of the directory comes before the `git` call that names the branch.
+    if aube_lockfile::merge::has_branch_lockfiles(cwd) {
+        let files = super::super::FileSources::load(cwd);
+        let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+        let ctx = files.ctx(&raw_workspace, &opts.env_snapshot, &opts.cli_flags);
+        if merges_branch_lockfiles(cwd, &ctx, false) {
+            tracing::debug!("install warm path skipped: branch lockfiles to merge");
+            return false;
+        }
+    }
     // A lockfile that does not record the pnpm the project pins is not
     // current under pnpm 11+, whose frozen install refuses it, so a
     // non-frozen install takes the full path that records it. A frozen one
@@ -290,6 +301,18 @@ pub(super) fn emit_up_to_date(cwd: &Path, opts: &InstallOptions) -> miette::Resu
     Ok(())
 }
 
+/// Whether this install merges branch lockfiles: on `--merge-git-branch-lockfiles`,
+/// or on a branch that `mergeGitBranchLockfilesBranchPattern` names.
+fn merges_branch_lockfiles(
+    cwd: &Path,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+    force_merge: bool,
+) -> bool {
+    let patterns = aube_settings::resolved::merge_git_branch_lockfiles_branch_pattern(settings_ctx)
+        .unwrap_or_default();
+    force_merge || aube_lockfile::merge::current_branch_matches(cwd, &patterns)
+}
+
 pub(super) fn merge_branch_lockfiles_if_needed(
     cwd: &Path,
     manifest: &aube_manifest::PackageJson,
@@ -301,10 +324,7 @@ pub(super) fn merge_branch_lockfiles_if_needed(
         return Ok(());
     }
 
-    let patterns = aube_settings::resolved::merge_git_branch_lockfiles_branch_pattern(settings_ctx)
-        .unwrap_or_default();
-    let should_merge = force_merge || aube_lockfile::merge::current_branch_matches(cwd, &patterns);
-    if !should_merge {
+    if !merges_branch_lockfiles(cwd, settings_ctx, force_merge) {
         return Ok(());
     }
 
@@ -321,7 +341,7 @@ pub(super) fn merge_branch_lockfiles_if_needed(
                     })
                     .collect();
                 tracing::info!(
-                    "merged {} branch lockfile(s) into aube-lock.yaml: {}",
+                    "merged {} branch lockfile(s): {}",
                     report.merged_files.len(),
                     filenames.join(", ")
                 );

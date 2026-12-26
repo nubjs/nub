@@ -49,6 +49,7 @@ pub use engine_context::{
     engine_context, set_engine_context, update_engine_context,
 };
 pub use named_registry::{NamedRegistries, NamedRegistry};
+pub mod name_match;
 pub mod named_registry;
 mod network;
 pub mod overrides;

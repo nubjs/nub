@@ -10379,6 +10379,108 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
     }
 }
 
+/// pnpm 11 began to read `?` in a name pattern as one character, where pnpm 10 takes it
+/// as itself.
+#[test]
+fn a_question_mark_in_a_hoist_pattern_follows_the_pnpm_release() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["ms@1.0.0"],
+            ..Package::default()
+        },
+        Package {
+            spec: "ms@1.0.0",
+            ..Package::default()
+        },
+    ]);
+    for (pnpm, hoisted) in [("10.34.4", false), ("11.29.1", true)] {
+        let project = registry.project();
+        let npmrc = format!("{}public-hoist-pattern[]=m?\n", project.read(".npmrc"));
+        project.write(".npmrc", &npmrc);
+        let manifest = json!({ "name": "app", "packageManager": format!("pnpm@{pnpm}"),
+            "dependencies": { "parent": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install"]);
+        assert_eq!(
+            project.dir.join("node_modules/ms").exists(),
+            hoisted,
+            "{pnpm}"
+        );
+    }
+}
+
+/// On a branch that `mergeGitBranchLockfilesBranchPattern` names, as pnpm reads the list,
+/// an install merges the branch lockfiles of the lockfile it reads, and leaves another
+/// tool's.
+#[test]
+fn an_install_merges_the_branch_lockfiles_of_pnpms_lockfile() {
+    let registry = Registry::start(&[Package {
+        spec: "leaf@1.0.0",
+        ..Package::default()
+    }]);
+    let project = registry.project();
+    let gitconfig = registry.root.join("gitconfig");
+    let identity = "[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n";
+    std::fs::write(&gitconfig, identity).unwrap();
+    git(&project.dir, &gitconfig, "init -q -b main --template=");
+    git(&project.dir, &gitconfig, "commit -q --allow-empty -m init");
+    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "pnpm@11.29.1",
+        "dependencies": { "leaf": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    // Ignores alone: every other branch, `main` among them.
+    let pattern = "mergeGitBranchLockfilesBranchPattern: ['!feature/*']\n";
+    project.write("pnpm-workspace.yaml", pattern);
+    project.nub(&["install"]);
+    let lockfile = project.read("pnpm-lock.yaml");
+    for name in ["pnpm-lock.feature.yaml", "nub.feature.lock"] {
+        project.write(name, &lockfile);
+    }
+    // `node_modules` is current, and the branch lockfile still makes it out of date.
+    project.nub(&["install"]);
+    assert!(!project.dir.join("pnpm-lock.feature.yaml").exists());
+    assert!(project.dir.join("nub.feature.lock").exists());
+}
+
+/// A merge writes back what a branch lockfile records, so a package of a named registry
+/// still comes from it: by its key from pnpm 11.20 on, and by its address before.
+#[test]
+fn a_merge_keeps_a_package_of_a_named_registry() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Package::default()
+    };
+    let public = Registry::start(&[package("tool@1.0.0", "module.exports = 'public';")]);
+    let own = Registry::start(&[package("tool@1.0.0", "module.exports = 'own';")]);
+    let gitconfig = public.root.join("gitconfig");
+    let identity = "[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n";
+    std::fs::write(&gitconfig, identity).unwrap();
+    for manager in ["pnpm@11.15.0", "pnpm@11.29.1"] {
+        let project = public.project();
+        git(&project.dir, &gitconfig, "init -q -b main --template=");
+        git(&project.dir, &gitconfig, "commit -q --allow-empty -m init");
+        let manifest = json!({ "name": "app", "packageManager": manager,
+            "dependencies": { "tool": "work:^1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!(
+            "namedRegistries:\n  work: {}\nmergeGitBranchLockfilesBranchPattern: ['main']\n",
+            own.url
+        );
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        project.write("pnpm-lock.feature.yaml", &lockfile);
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert!(
+            !project.dir.join("pnpm-lock.feature.yaml").exists(),
+            "{manager}"
+        );
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{manager}");
+        assert_eq!(project.load("./node_modules/tool"), "own", "{manager}");
+    }
+}
+
 /// pnpm 11 reads its settings from `pnpm-workspace.yaml` alone, so the switch takes those
 /// that Nub keeps in `.npmrc` there.
 #[test]
