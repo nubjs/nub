@@ -202,7 +202,7 @@ pub(super) fn parse_classic_str(
                 };
                 let extra_meta = tarball_url
                     .as_deref()
-                    .filter(|url| yarn_resolved_tarball_url_needs_preserve(url))
+                    .filter(|url| crate::is_outside_npm_registry(url))
                     .map(|_| {
                         BTreeMap::from([(
                             EXTRA_PRESERVE_TARBALL_URL.to_string(),
@@ -715,17 +715,10 @@ fn yarn_resolved_tarball_url(resolved: &str) -> Option<String> {
     if crate::parse_git_spec(url).is_some() {
         return None;
     }
-    if !yarn_resolved_tarball_url_needs_preserve(url) {
+    if !crate::is_outside_npm_registry(url) {
         return None;
     }
     LocalSource::looks_like_remote_tarball_url(url).then(|| url.to_string())
-}
-
-fn yarn_resolved_tarball_url_needs_preserve(url: &str) -> bool {
-    let Some(host) = http_url_host(url) else {
-        return false;
-    };
-    !matches!(host.as_str(), "registry.npmjs.org" | "registry.yarnpkg.com")
 }
 
 fn http_url_host(url: &str) -> Option<String> {

@@ -2183,20 +2183,29 @@ fn set_package_metadata(
 ) {
     pkg.os = manifest.os.clone();
     pkg.cpu = manifest.cpu.clone();
-    pkg.libc = manifest.libc.clone();
+    // npm's abbreviated packument has none, so without one it's still unknown.
+    if !manifest.libc.is_unset() {
+        pkg.libc = manifest.libc.clone();
+    }
     pkg.engines = manifest.engines.clone();
     let optional = |name: &String| manifest.optional_dependencies.contains_key(name);
     let edges = pkg.dependencies.iter().filter(|(name, _)| optional(name));
     pkg.optional_dependencies
         .extend(edges.map(|(name, edge)| (name.clone(), edge.clone())));
     pkg.peer_dependencies = manifest.peer_dependencies.clone();
+    pkg.peer_dependencies_meta = peer_dependencies_meta(manifest);
+}
+
+fn peer_dependencies_meta(
+    manifest: &aube_resolver::LocalManifest,
+) -> BTreeMap<String, aube_lockfile::PeerDepMeta> {
     let peers = manifest.peer_dependencies_meta.iter();
-    pkg.peer_dependencies_meta = peers
+    peers
         .map(|(name, peer)| {
             let optional = peer.optional;
             (name.clone(), aube_lockfile::PeerDepMeta { optional })
         })
-        .collect();
+        .collect()
 }
 
 /// [`set_package_metadata`] from every manifest on disk. Returns the keys of the
@@ -2278,12 +2287,91 @@ fn lacks_libc(meta: &aube_registry::VersionMetadata) -> bool {
     meta.libc.is_unset() && meta.os.as_slice().iter().any(|os| os == "linux")
 }
 
+/// Everything that a resolve takes from a package's manifest, for a lockfile that is about to
+/// say it.
+fn set_resolved_metadata(
+    pkg: &mut aube_lockfile::LockedPackage,
+    manifest: &aube_resolver::LocalManifest,
+) {
+    set_package_metadata(pkg, manifest);
+    set_manifest_fields(pkg, manifest);
+}
+
+/// [`set_resolved_metadata`] for a package that has its platforms, and the peers that a
+/// resolve gives it. npm's lockfile has those of the manifest instead.
+fn set_manifest_fields(
+    pkg: &mut aube_lockfile::LockedPackage,
+    manifest: &aube_resolver::LocalManifest,
+) {
+    let bin_name = pkg.registry_name().to_string();
+    aube_resolver::set_manifest_fields(pkg, manifest, &bin_name);
+    let peers = aube_lockfile::ManifestPeers {
+        peer_dependencies: manifest.peer_dependencies.clone(),
+        peer_dependencies_meta: peer_dependencies_meta(manifest),
+    };
+    pkg.manifest_peers = peers.unless_same(&pkg.peer_dependencies, &pkg.peer_dependencies_meta);
+}
+
+/// Run `set` on every package of `graph`. The registry is asked about all of its packages, so
+/// what is written doesn't depend on the store. That is for what the registry can't tell,
+/// such as offline. Returns the keys of the registry's packages that neither knows.
+///
+/// `target` is what the graph is for. npm's lockfile has all that a manifest says of a
+/// package, and the others have the `libc`.
+async fn fill_from_every_manifest(
+    graph: &mut LockfileGraph,
+    target: LockfileKind,
+    client: &aube_registry::client::RegistryClient,
+    project_dir: &Path,
+    set: impl Fn(&mut aube_lockfile::LockedPackage, &aube_resolver::LocalManifest) + Sync,
+) -> miette::Result<std::collections::BTreeSet<String>> {
+    let store = crate::commands::open_store_for_maintenance(project_dir)?;
+    let mut unread = fill_from_manifests_on_disk(graph, &store, project_dir, &set);
+    let of_registry = |pkg: &aube_lockfile::LockedPackage| pkg.local_source.is_none();
+    let Some(first) = graph.packages.values().find(|pkg| of_registry(pkg)) else {
+        return Ok(unread);
+    };
+    let cache = crate::commands::packument_cache_dir_for_cwd(project_dir);
+    if registry_answers(first, client, &cache, project_dir).await? {
+        let packages = graph.packages.iter().filter(|(_, pkg)| of_registry(pkg));
+        let keys: Vec<String> = packages.map(|(key, _)| key.clone()).collect();
+        let wants_all = |meta: &aube_registry::VersionMetadata| {
+            lacks_libc(meta) || target.is_npm() && meta.license.is_unset()
+        };
+        for_each_locked_version(graph, keys, client, &cache, wants_all, |pkg, meta| {
+            if describes_locked_artifact(meta, pkg) {
+                set(pkg, meta);
+                unread.remove(&pkg.dep_path);
+            }
+        })
+        .await;
+    }
+    Ok(unread)
+}
+
+/// Whether there is a registry to ask about `package`, or its answer from before. Without a
+/// network every fetch would go through its retries, minutes in all.
+async fn registry_answers(
+    package: &aube_lockfile::LockedPackage,
+    client: &aube_registry::client::RegistryClient,
+    packument_cache_dir: &Path,
+    project_dir: &Path,
+) -> miette::Result<bool> {
+    use aube_registry::Error::{Http, NetworkDenied};
+
+    let probe = crate::commands::make_client(project_dir)
+        .with_network_mode(client.network_mode())
+        .with_quick_retries(1);
+    let package = crate::commands::locked_package(client, package)?;
+    let answer = probe
+        .fetch_packument_cached(&package, packument_cache_dir)
+        .await;
+    Ok(!matches!(answer, Err(Http(_) | NetworkDenied(_))))
+}
+
 /// `locked` with what npm's later lockfiles say of each package, if it was read from one of
 /// version 1. A resolve takes a locked package as it is, and what it writes is version 3,
 /// which claims to say where a package runs and which peers it needs.
-///
-/// Like npm, it asks the registry about all of them, so the new lockfile doesn't depend on
-/// the store. That is for what the registry can't tell, such as offline.
 pub(crate) async fn with_later_npm_fields(
     locked: Option<&LockfileGraph>,
     client: &aube_registry::client::RegistryClient,
@@ -2292,45 +2380,29 @@ pub(crate) async fn with_later_npm_fields(
     let Some(locked) = locked.filter(|it| it.npm_header.lockfile_version == Some(1)) else {
         return Ok(None);
     };
+    let mut graph = locked.clone();
+    let target = LockfileKind::Npm;
     let set = |pkg: &mut aube_lockfile::LockedPackage, manifest: &aube_resolver::LocalManifest| {
-        let bin_name = pkg.registry_name().to_string();
-        aube_resolver::set_manifest_fields(pkg, manifest, &bin_name);
-        set_package_metadata(pkg, manifest);
+        set_resolved_metadata(pkg, manifest);
         set_declared_ranges(pkg, manifest);
     };
-    let mut graph = locked.clone();
-    let store = crate::commands::open_store_for_maintenance(project_dir)?;
-    let mut unread = fill_from_manifests_on_disk(&mut graph, &store, project_dir, set);
-    let registry = graph.packages.iter();
-    let registry = registry.filter(|(_, pkg)| pkg.local_source.is_none());
-    let registry: Vec<String> = registry.map(|(key, _)| key.clone()).collect();
-    let cache = crate::commands::packument_cache_dir_for_cwd(project_dir);
-    for_each_locked_version(
-        &mut graph,
-        registry,
-        client,
-        &cache,
-        |_| false,
-        |pkg, meta| {
-            if describes_locked_artifact(meta, pkg) {
-                set(pkg, meta);
-                unread.remove(&pkg.dep_path);
-            }
-        },
-    )
-    .await;
+    let unread = fill_from_every_manifest(&mut graph, target, client, project_dir, set);
+    warn_of_unread_manifests(&unread.await?);
+    graph.npm_header.lockfile_version = Some(3);
+    Ok(Some(graph))
+}
+
+fn warn_of_unread_manifests(unread: &std::collections::BTreeSet<String>) {
     if !unread.is_empty() {
         let unread: Vec<&str> = unread.iter().map(String::as_str).collect();
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
-            "could not read the manifests of {} packages, so the new lockfile doesn't say where \
-             they run or which peers they need: {}",
+            "could not read the manifests of {} packages, so the new lockfile only has what the \
+             old one says of them: {}",
             unread.len(),
             first_few(&unread),
         );
     }
-    graph.npm_header.lockfile_version = Some(3);
-    Ok(Some(graph))
 }
 
 /// Run `f` on each package of `keys` with the (cached) packument's entry for
@@ -2596,6 +2668,15 @@ pub async fn backfill_imported_graph(
         [true, false] => graph.lock_archives_by_address(),
         _ => {}
     }
+    if !graph.records_manifests_for(kind, target) {
+        let set = match graph.records_package_metadata(kind) {
+            true => set_manifest_fields,
+            false => set_resolved_metadata,
+        };
+        let unread = fill_from_every_manifest(graph, target, &client, project_dir, set).await?;
+        warn_of_unread_manifests(&unread);
+    }
+    graph.unlink_shipped();
     if kind == LockfileKind::YarnBerry {
         drop_yarns_node_gyp(graph, &client, &packument_cache_dir).await;
     }
@@ -2616,31 +2697,23 @@ pub async fn backfill_imported_graph(
     resolver_for(project_dir, target)?.record_sections(graph, target, &projects);
     record_overrides(graph, target, project_dir, project_dir)?;
     crate::patches::complete_recorded_patches(project_dir, graph, target);
-    if !graph.records_package_metadata(kind) {
-        let store = crate::commands::open_store_for_maintenance(project_dir)?;
-        let missing = fill_package_metadata_from_disk(graph, &store, project_dir);
-        let set = set_package_metadata;
-        fill_from_registry_manifests(
-            graph,
-            missing,
-            &client,
-            &packument_cache_dir,
-            |_| false,
-            set,
-        )
-        .await;
-    }
     if target.records_declared_ranges() {
         if !kind.records_declared_ranges() {
             fill_declared_ranges(graph, &client, &packument_cache_dir, project_dir).await?;
         }
         graph.pin_excluded_versions();
     }
-    if !kind.records_integrity() {
-        fill_integrity_from_registry(graph, &client, &packument_cache_dir).await;
-    }
-    if target.requires_tarball_url() {
+    fill_integrity_from_registry(graph, &client, &packument_cache_dir, project_dir).await?;
+    if target.records_tarball_url() {
         crate::commands::record_tarball_urls(&client, graph);
+    } else {
+        // As a resolve has it, by the project's registries. The readers don't know those.
+        let packages = graph.packages.values_mut();
+        for pkg in packages.filter(|pkg| pkg.local_source.is_none()) {
+            let address = pkg.tarball_url.as_deref();
+            let address = address.filter(|address| aube_lockfile::is_outside_npm_registry(address));
+            pkg.force_tarball_url |= client.is_pinned_elsewhere(pkg.registry_name(), address);
+        }
     }
     if target.records_peer_contexts() {
         let read = std::mem::take(graph);
@@ -2808,22 +2881,7 @@ async fn fill_declared_ranges(
     let Some(first) = missing.first().and_then(|key| graph.packages.get(key)) else {
         return Ok(());
     };
-    // Without a network every fetch would go through its retries, minutes in all.
-    let mut policy = crate::commands::resolve_fetch_policy(project_dir);
-    policy.retries = policy.retries.min(1);
-    policy.retry_min_timeout_ms = policy.retry_min_timeout_ms.min(1000);
-    policy.retry_max_timeout_ms = policy.retry_max_timeout_ms.min(1000);
-    let config = crate::commands::load_npm_config(project_dir);
-    let probe = aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
-        .with_named_registries(client.named_registries().clone());
-    let probe = probe
-        .fetch_packument_cached(
-            &crate::commands::locked_package(client, first)?,
-            packument_cache_dir,
-        )
-        .await;
-    use aube_registry::Error::{Http, NetworkDenied};
-    if !matches!(probe, Err(Http(_) | NetworkDenied(_))) {
+    if registry_answers(first, client, packument_cache_dir, project_dir).await? {
         let cache = packument_cache_dir;
         fill_from_registry_manifests(graph, missing, client, cache, |_| false, set).await;
     }
@@ -2848,21 +2906,29 @@ async fn fill_declared_ranges(
 }
 
 /// The integrity of every registry package without one. pnpm can't read an
-/// entry that has none. With it comes the address of an archive that is not
-/// where a registry has it by default.
+/// entry that has none. Yarn 2 and later never record it, and npm leaves it out
+/// of some entries (npm/cli#4263). With it comes the address of an archive that
+/// is not where a registry has it by default.
 async fn fill_integrity_from_registry(
     graph: &mut LockfileGraph,
     client: &aube_registry::client::RegistryClient,
     packument_cache_dir: &Path,
-) {
+    project_dir: &Path,
+) -> miette::Result<()> {
     let unpinned =
         |pkg: &aube_lockfile::LockedPackage| pkg.local_source.is_none() && pkg.integrity.is_none();
-    let keys: Vec<String> = graph
+    let mut keys: Vec<String> = graph
         .packages
         .iter()
         .filter(|(_, pkg)| unpinned(pkg))
         .map(|(key, _)| key.clone())
         .collect();
+    let Some(first) = keys.first().and_then(|key| graph.packages.get(key)) else {
+        return Ok(());
+    };
+    if !registry_answers(first, client, packument_cache_dir, project_dir).await? {
+        keys.clear();
+    }
     let set = |pkg: &mut aube_lockfile::LockedPackage, meta: &aube_registry::VersionMetadata| {
         let (name, version) = (pkg.registry_name(), &pkg.version);
         if let (Some(dist), Some(_)) = (&meta.dist, &pkg.yarn_archive_url)
@@ -2899,6 +2965,7 @@ async fn fill_integrity_from_registry(
             first_few(&unpinned),
         );
     }
+    Ok(())
 }
 
 pub(super) fn first_few(keys: &[&str]) -> String {

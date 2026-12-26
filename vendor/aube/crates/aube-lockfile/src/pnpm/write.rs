@@ -792,11 +792,7 @@ pub(super) fn build(
                 cpu: pkg.cpu.declared().map(std::borrow::Cow::into_owned),
                 os: pkg.os.declared().map(std::borrow::Cow::into_owned),
                 libc: pkg.libc.declared().map(std::borrow::Cow::into_owned),
-                deprecated: pkg
-                    .extra_meta
-                    .get("deprecated")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                deprecated: pkg.deprecation().map(str::to_string),
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,

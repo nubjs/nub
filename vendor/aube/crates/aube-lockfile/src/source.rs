@@ -1276,6 +1276,13 @@ pub fn registry_tarball_url_is_not_derivable(name: &str, version: &str, url: &st
     !path.ends_with(&format!("/-/{basename}-{version}.tgz"))
 }
 
+/// Whether an archive is in another registry than npm's, which Yarn 1 has under a name of its
+/// own.
+pub fn is_outside_npm_registry(url: &str) -> bool {
+    aube_util::url::registry_host_key(url)
+        .is_some_and(|host| !["registry.npmjs.org", "registry.yarnpkg.com"].contains(&&*host))
+}
+
 /// `source` narrowed to the directory `spec` declares inside the repository.
 /// yarn.lock v1 has no field for that directory, and older Nub versions left it
 /// out of bun.lock, so the entry alone names the repository root. Both files

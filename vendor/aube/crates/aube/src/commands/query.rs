@@ -303,7 +303,7 @@ impl Pseudo {
             Self::Transitive => entry.transitive,
             Self::Scripts => entry.pkg.has_install_script,
             Self::Bin => !entry.pkg.bin.is_empty(),
-            Self::Deprecated => entry.pkg.extra_meta.contains_key("deprecated"),
+            Self::Deprecated => entry.pkg.deprecation().is_some(),
             Self::Type(kind) => source_kind(entry.pkg) == kind.as_str(),
             Self::License(license) => entry.pkg.license.summary() == Some(license.as_str()),
         }
@@ -498,7 +498,7 @@ fn attr_matches(entry: &QueryEntry<'_>, key: &str, value: Option<&str>) -> bool 
             .is_some_and(|l| value.is_none_or(|v| l == v)),
         "source" | "type" => value.is_none_or(|v| source_kind(entry.pkg) == v),
         "bin" => !entry.pkg.bin.is_empty() && value.is_none(),
-        "deprecated" => entry.pkg.extra_meta.contains_key("deprecated") && value.is_none(),
+        "deprecated" => entry.pkg.deprecation().is_some() && value.is_none(),
         _ => false,
     }
 }
@@ -720,6 +720,22 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].pkg.name, "react");
         assert!(matched[0].transitive);
+    }
+
+    #[test]
+    fn matches_what_either_lockfile_calls_deprecated() {
+        let mut graph = graph();
+        let packages = &mut graph.packages;
+        packages.get_mut("react@18.2.0").unwrap().deprecated = Some("npm".to_string());
+        let recorded = &mut packages.get_mut("app@1.0.0").unwrap().extra_meta;
+        recorded.insert("deprecated".to_string(), "pnpm".into());
+        let entries = collect_entries(&graph, super::super::DepFilter::All, None);
+        for selector in [":deprecated", "[deprecated]"] {
+            let selector = Selector::parse(selector).unwrap();
+            let matched = entries.iter().filter(|entry| selector.matches(entry));
+            let matched: Vec<&str> = matched.map(|entry| entry.pkg.name.as_str()).collect();
+            assert_eq!(matched, ["app", "react"]);
+        }
     }
 
     #[test]

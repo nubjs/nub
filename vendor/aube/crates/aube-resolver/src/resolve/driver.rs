@@ -6430,6 +6430,9 @@ fn manifest_fields(meta: &aube_registry::VersionMetadata, bin_name: &str) -> Loc
 /// Sets on `package` what an entry takes from its manifest besides the dependencies and
 /// peers, for a lockfile that doesn't have it. `bin_name` as in a fresh resolve: the real
 /// package's name.
+///
+/// What npm's abbreviated packument leaves out is unknown if `meta` doesn't have it, so
+/// `package` keeps its own.
 pub fn set_manifest_fields(
     package: &mut LockedPackage,
     meta: &aube_registry::VersionMetadata,
@@ -6437,15 +6440,21 @@ pub fn set_manifest_fields(
 ) {
     package.os = meta.os.clone();
     package.cpu = meta.cpu.clone();
-    package.libc = meta.libc.clone();
+    if !meta.libc.is_unset() {
+        package.libc = meta.libc.clone();
+    }
     package.bundled_dependencies = meta.bundled_names();
     package.bundled_dependencies_declared =
         aube_lockfile::BundledDeclaration::of(meta.bundled_dependencies.as_ref());
     package.engines = meta.engines.clone();
     package.bin = meta.bin.commands(bin_name).into_iter().collect();
-    package.license = meta.license.clone();
+    if !meta.license.is_unset() {
+        package.license = meta.license.clone();
+    }
     package.funding = meta.funding.clone();
-    package.npm_only = meta.npm_only.clone();
+    if !meta.npm_only.is_unset() {
+        package.npm_only = meta.npm_only.clone();
+    }
     // The slots a bun.lock read fills, so the bun and pnpm writers copy
     // the manifest's shape: `deprecated` (the raw message: the
     // `allowedDeprecatedVersions` gate only silences the install
@@ -6532,6 +6541,27 @@ mod tests {
         )]
         .into_iter()
         .collect()
+    }
+
+    /// npm's abbreviated packument leaves these out.
+    #[test]
+    fn a_manifest_without_libc_and_license_leaves_the_lockfiles_own() {
+        let manifest = |own: serde_json::Value| {
+            serde_json::from_value::<aube_registry::VersionMetadata>(own).unwrap()
+        };
+        let full = manifest(serde_json::json!({
+            "name": "tool", "version": "1.0.0", "os": ["linux"], "libc": ["musl"],
+            "license": "MIT", "workspaces": ["packages/*"],
+        }));
+        let short = manifest(serde_json::json!({
+            "name": "tool", "version": "1.0.0", "os": ["linux"], "engines": {"node": ">=20"},
+        }));
+        let mut package = manifest_fields(&full, "tool");
+        set_manifest_fields(&mut package, &short, "tool");
+        assert_eq!(package.engines, short.engines);
+        assert_eq!(package.libc, full.libc);
+        assert_eq!(package.license, full.license);
+        assert_eq!(package.npm_only, full.npm_only);
     }
 
     #[test]

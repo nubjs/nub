@@ -219,12 +219,19 @@ The formats don't record the same of a project's dependencies. So a lockfile con
 - **A patch** is a path in `bun.lock`, a path and a hash in the lockfile of pnpm 9 and 10, and a hash from pnpm 11 on. pnpm 11 also takes the older form. pnpm 10 refuses the newer one. npm 12 puts a path and a sha512 into the entry of each patched package. No earlier npm has patches.
 - **An override with the value `catalog:`** gives a dependency that text as its range in pnpm 9 and 10. From pnpm 11 on it is the range from the catalog.
 - **A dependency that the package manager adds** has an entry in its lockfile and in no other. The compatibility database of pnpm and Yarn gives `got@9` two packages with types. Yarn 2 and later also gives `node-gyp@latest` to a package whose scripts run it. npm and Bun install neither. Bun 1.3 refuses a `bun.lock` with an entry that nothing asks for, and `npm ci` a locked `node-gyp` that is no longer the latest.
+- **What a package's own manifest says** is in no lockfile whole but npm's from version 2 on. npm and Bun link the commands and run the install scripts that their lockfile names, and no others. pnpm links no command of a package without `hasBin`. Yarn 1 reads each package. Only npm's and Bun's lockfiles say which packages have an install script. Yarn 1's and npm's version 1 name no commands either, and pnpm's says only that there are some.
+- **A hash** belongs to each package of a registry in pnpm's lockfile. pnpm stops on one without: `Cannot use 'in' operator to search for 'directory' in undefined`. npm sometimes writes a package without its hash and address ([npm/cli#4263](https://github.com/npm/cli/issues/4263)), and never records a hash for what a package ships in its own archive. Yarn 2 and later have a hash of their own archive, which no other package manager can check.
+- **The address of an archive** is in npm's and Yarn 1's lockfiles for each package. Bun's has it for a registry other than npm's. pnpm's and Yarn 2's have it where it doesn't follow from the project's registries.
 - **An override below a package** is `parent/child` in Yarn, `parent>child` in pnpm, and either in Bun, all for the package's own dependencies. Yarn 1 applies it only below a `parent` that the project itself depends on. npm's nested object reaches the packages further below too, as `parent/**/child` does in Yarn 1. pnpm has no form for that or for two parents, and stops on a key that it can't read.
 
 `nub pm use` and `nub import` leave the lockfile that a first install of the next package manager writes:
 
 - [[vendor/aube/crates/aube-resolver/src/conversion.rs#Resolver#record_sections]] settles the sections. A locked version that doesn't fit the range of the section that counts keeps its row, and a frozen install refuses the lockfile.
 - [[vendor/aube/crates/aube-resolver/src/conversion.rs#Resolver#record_overrides]] records the overrides and the peers' ranges. An override that the locked versions don't follow isn't recorded, for the same reason.
+- [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockfileGraph#records_manifests_for]] tells whether the old lockfile has what the new one says of each package. If not, Nub asks the registry about all of them, as npm does for version 1, and takes the store's copy of what the registry can't tell, such as offline. It names what neither has.
+- [[vendor/aube/crates/aube/src/commands/install/resolve.rs#fill_integrity_from_registry]] gets a missing hash from the registry.
+- [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockfileGraph#unlink_shipped]] leaves out what a package ships itself. A resolve doesn't list it either.
+- The project's own registries decide which addresses are recorded, as in a resolve.
 - [[vendor/aube/crates/aube-util/src/overrides.rs#pnpm_selector]] spells the keys of `overrides` and `resolutions` for pnpm. A switch writes them so in `package.json`, or in `pnpm-workspace.yaml` for pnpm 11 and later, which don't read `resolutions`. It names what pnpm applies less widely, and what it leaves out.
 - [[vendor/aube/crates/aube/src/patches.rs#complete_recorded_patches]] adds the path or the hash of a patch that the project declares as well, and what npm 12 records of it.
 - [[vendor/aube/crates/aube/src/commands/install/resolve.rs#drop_yarns_node_gyp]] takes off Yarn's `node-gyp` where the registry's manifest of the package has none. `yarn.lock` lists it among the package's own.
@@ -519,20 +526,19 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
-- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-22 — Initial publication.
+- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added which manifests a project rewrites.
 - 2026-12-23 — Added the `packageExtensions` of npm 12 and Bun 1.4.4.
+- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
+- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what a plain install updates, projects without a name, and how an npm project's overrides are compared.
 - 2026-12-24 — Added which changes to a workspace's projects are refused, and which wrong copies `npm ci` accepts.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
 - 2026-12-24 — Added the document that pins pnpm.
-- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
-- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
-- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
 - 2026-12-24 — Added a registry package in the place of a workspace's project.
 - 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
@@ -551,11 +557,13 @@ Revision history.
 - 2026-12-24 — Several of Yarn's patches on a package are applied now, not refused.
 - 2026-12-24 — Added what a switch does with `patchedDependencies`.
 - 2026-12-24 — **REVERSAL:** `npm ci` does look at the packages below the root, and refuses a lockfile in which one lacks an override. The page said that it looks only at what the projects declare. That holds below a link. Added which wrong copies `npm ci` takes, what npm does where nested overrides meet, and how many projects need a record for each copy.
+- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added the `file:` folders that npm copies under `install-links`.
 - 2026-12-25 — Added the optional packages for other platforms that npm leaves out of its lockfile.
 - 2026-12-25 — Added what becomes of an optional dependency whose request fails.
+- 2026-12-25 — Added what a converted lockfile says of commands and install scripts, of hashes, and of addresses, measured on npm 11.21, pnpm 10.34, Bun 1.5, and Yarn 1.22.
 - 2026-12-25 — Added what a switch does with a patch that matches no locked package.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.

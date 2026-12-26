@@ -950,7 +950,7 @@ mod tests {
     async fn a_busy_registry_gets_no_larger_request_than_the_one_for_a_manifest() {
         let answer = serve_answers("429 Too Many Requests", vec![Vec::new()]).await;
         let (registry, requests, server) = answer;
-        let client = RegistryClient::new(&registry).without_retries();
+        let client = RegistryClient::new(&registry).with_quick_retries(0);
         let resolver = Resolver::new(Arc::new(client));
         let mut scheduler =
             FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), PackumentNeed::Time);

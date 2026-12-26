@@ -60,7 +60,11 @@ That was so for all versions of eleven packages in December 2026: 274 had a `lib
 
 npm always reads the full form. pnpm 10 and 11 read it for optional dependencies, for the sake of `libc` ([pnpm/pnpm#9950](https://github.com/pnpm/pnpm/issues/9950)). A resolve in Nub needs the publish times for its checks of a release's age, which only the full form has.
 
-Where the lockfile doesn't say where a package runs, an install reads the short form. For an optional package for Linux whose `os` and `cpu` fit, it asks for the version's own document as well, before it downloads the package. A registry without such documents is asked for the full form. One that has too much to do (`429`, `502`, `503`, `504`) is asked again later, and then not at all, since a lockfile can do without the answer. The answer stays in the cache, so an offline install has it too.
+Where Nub reads the short form for a lockfile, it asks for a version's own document as well when that can matter. A registry without such documents is asked for the full form. One that has too much to do (`429`, `502`, `503`, `504`) is asked again later, and then not at all, since a lockfile can do without the answer. The answer stays in the cache, so an offline install has it too.
+
+- An install asks for an optional package for Linux whose `os` and `cpu` fit, before it downloads it.
+- A conversion asks for every package for Linux, as the lockfile is for other machines too.
+- npm's lockfile has the `license` of each package, so a conversion to it asks for all of them.
 
 [[vendor/aube/crates/aube-registry/src/client/packument.rs#RegistryClient#fetch_packument_completed]] does it.
 
