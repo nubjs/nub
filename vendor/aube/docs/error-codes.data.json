@@ -1197,6 +1197,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_PROJECT_NOT_IN_LOCKFILE",
+      "category": "Lockfile",
+      "description": "Bun before 1.4.4 left a workspace project out of `bun.lock`, because the root project has a registry package of the same name. As in Bun, a frozen install takes the lockfile and installs nothing for that project.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_YARN_BERRY_UNSUPPORTED",
       "category": "Lockfile",
       "description": "A Yarn Berry `patch:` / `portal:` / `exec:` protocol — or any unrecognized protocol — was found in `yarn.lock`. Entry was skipped.",

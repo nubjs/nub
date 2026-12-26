@@ -44,7 +44,9 @@ mod sweep;
 mod unreviewed_builds;
 mod workspace;
 
-pub(crate) use resolve::{check_patch_drift, read_replaced_members, warn_replaced_members};
+pub(crate) use resolve::{
+    check_patch_drift, lacks_what_projects_ask, read_replaced_members, warn_replaced_members,
+};
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
 use advisory::resolve_osv_routing_settings;

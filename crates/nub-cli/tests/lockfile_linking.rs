@@ -22273,6 +22273,265 @@ fn an_npm_install_follows_a_change_to_the_overrides() {
     }
 }
 
+/// npm and Bun list every project and pnpm those that declare something, which up to
+/// version 11 counts the peers. A project of Nub's own does as pnpm 12.
+#[test]
+fn a_frozen_install_refuses_what_the_projects_package_manager_refuses() {
+    let registry = Registry::start(&[Package {
+        spec: "leaf@1.0.0",
+        ..Default::default()
+    }]);
+    let (npm, bun) = ("npm@12.2.3", "bun@1.5.0");
+    let (pnpm_10, pnpm_11) = ("pnpm@10.34.4", "pnpm@11.29.1");
+    let (pnpm_12, nub) = ("pnpm@12.30.1", "nub@0.12.0");
+    let all = [npm, bun, pnpm_10, pnpm_11, pnpm_12, nub];
+    let (one, two, new) = ("packages/one", "packages/two", "packages/new");
+    let three = "packages/three";
+    let (npm_and_bun, unlisted) = (&all[..2], "packages/new is in the workspace");
+    let own_peer = json!({ "name": "new", "peerDependencies": { "leaf": "^1.0.0" } });
+    let mut optional_peer = own_peer.clone();
+    optional_peer["peerDependenciesMeta"] = json!({ "leaf": { "optional": true } });
+    let published = json!({ "name": "new", "publishConfig": { "directory": "dist" } });
+    let nobody_has = json!({ "name": "new", "optionalDependencies": { "nobody": "^1.0.0" } });
+    let renamed = "packages/two is named zwei";
+    let left_behind = "packages/two asks for one ^1.0.0, but packages/one has version 2.0.0";
+    let of_root = "the root project asks for three ^1.0.0, but packages/three has version 2.0.0";
+    let edits = [
+        (new, json!({ "name": "new" }), unlisted, npm_and_bun),
+        (
+            new,
+            json!({ "name": "leaf", "version": "1.0.0" }),
+            unlisted,
+            npm_and_bun,
+        ),
+        (new, own_peer, unlisted, &all[..4]),
+        (new, optional_peer, unlisted, &all[..4]),
+        (new, published, unlisted, &all[..4]),
+        (new, nobody_has, new, &[npm, bun, pnpm_10, pnpm_12, nub]),
+        (
+            new,
+            json!({ "name": "new", "dependencies": { "leaf": "^1.0.0" } }),
+            new,
+            &all[..],
+        ),
+        (two, json!({ "name": "zwei" }), renamed, npm_and_bun),
+        (one, json!({ "version": "2.0.0" }), left_behind, npm_and_bun),
+        (three, json!({ "version": "2.0.0" }), of_root, &all[1..2]),
+        (
+            one,
+            json!({ "version": "1.1.0", "license": "MIT", "bin": "cli.js" }),
+            "",
+            &[],
+        ),
+        (".", json!({ "name": "main", "version": "2.0.0" }), "", &[]),
+        (".", json!({ "workspaces": [one, three] }), "", &[]),
+    ];
+    for manager in all {
+        let project = registry.project();
+        // Each `package.json`, with `fields` in the one at `path`.
+        let write = |path: &str, fields: &Value| {
+            let range = if manager.starts_with("pnpm") {
+                "workspace:*"
+            } else {
+                "^1.0.0"
+            };
+            let leaf = json!({ "leaf": "^1.0.0" });
+            let mut manifests = BTreeMap::from([
+                (
+                    ".",
+                    json!({ "name": "app", "packageManager": manager, "workspaces": ["packages/*"],
+                        "dependencies": { "three": range } }),
+                ),
+                (
+                    one,
+                    json!({ "name": "one", "version": "1.0.0", "dependencies": leaf }),
+                ),
+                (
+                    two,
+                    json!({ "name": "two", "dependencies": { "one": range } }),
+                ),
+                (three, json!({ "name": "three", "version": "1.0.0" })),
+            ]);
+            let edited = manifests.entry(path).or_insert_with(|| json!({}));
+            let fields = fields.as_object().unwrap().clone();
+            edited.as_object_mut().unwrap().extend(fields);
+            let _ = std::fs::remove_dir_all(project.dir.join(new));
+            for (path, manifest) in &manifests {
+                project.write(&format!("{path}/package.json"), &manifest.to_string());
+            }
+            if manager.starts_with("pnpm") {
+                let globs = manifests["."]["workspaces"].to_string();
+                project.write("pnpm-workspace.yaml", &format!("packages: {globs}\n"));
+            }
+        };
+        write(".", &json!({}));
+        project.nub_outside_ci(&["install"]);
+        let frozen = ["install", "--frozen-lockfile", "--lockfile-only"];
+        for (path, fields, reason, refused_by) in &edits {
+            let case = format!("{manager}, {path}: {fields}");
+            write(path, fields);
+            if refused_by.contains(&manager) {
+                let refusal = project.nub_fails(&frozen);
+                assert!(
+                    refusal.contains("ERR_NUB_OUTDATED_LOCKFILE"),
+                    "{case}: {refusal}"
+                );
+                let refusal = refusal.replace(['│', '\n'], " ");
+                let refusal = refusal.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(refusal.contains(reason), "{case}: {refusal}");
+            } else {
+                project.nub(&frozen);
+            }
+        }
+        // An install repairs the lockfile, whatever freezes the next one.
+        write(new, &json!({ "name": "new" }));
+        for frozen in [&["ci"][..], &["install"], &["install", "--frozen-lockfile"]] {
+            if npm_and_bun.contains(&manager) {
+                let refusal = project.nub_fails(frozen);
+                assert!(
+                    refusal.contains("`nub install` and commit"),
+                    "{manager}: {refusal}"
+                );
+                assert!(refusal.contains("0.11.9"), "{manager}: {refusal}");
+            } else {
+                project.nub(frozen);
+            }
+        }
+        project.nub_outside_ci(&["install"]);
+        project.nub(&["ci"]);
+    }
+}
+
+/// Bun before 1.4.4 leaves a project out of `bun.lock` where the root has the registry's
+/// package of its name, in a range that the project doesn't meet. Its frozen install takes the
+/// file whatever that project declares, and installs nothing for it. It refuses a file that has
+/// both, so any other install leaves that one alone until there is something to install.
+#[test]
+fn an_install_takes_a_lockfile_that_bun_left_a_project_out_of() {
+    let registry = Registry::start(&["leaf@1.0.0", "other@1.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let locked = |manager: &str, section: &str, member: &str| {
+        let root = json!({ section: { "leaf": "^1.0.0" } });
+        let project = registry.workspace(manager, &root, &[(member, json!({}))]);
+        project.nub(&["install"]);
+        project
+    };
+    let add = |project: &Project, name: &str, version: &str, declared: &Value| {
+        let mut manifest = json!({ "name": name, "version": version });
+        let fields = declared.as_object().unwrap().clone();
+        manifest.as_object_mut().unwrap().extend(fields);
+        std::fs::create_dir_all(project.dir.join("packages/new")).unwrap();
+        project.write("packages/new/package.json", &manifest.to_string());
+    };
+    let nothing = json!({});
+    for section in ["dependencies", "peerDependencies"] {
+        let project = locked("bun@1.4.0", section, "one");
+        let lockfile = project.read("bun.lock");
+        for (declared, warns) in [
+            (&nothing, false),
+            (&json!({ "dependencies": { "other": "1.0.0" } }), true),
+            (&json!({ "peerDependencies": { "other": "1.0.0" } }), true),
+        ] {
+            let case = format!("{section}, {declared}");
+            add(&project, "leaf", "2.0.0", declared);
+            let said = project.nub_outside_ci(&["install", "--frozen-lockfile"]);
+            let warning = "packages/new is not in bun.lock";
+            assert_eq!(said.contains(warning), warns, "{case}: {said}");
+            assert_eq!(project.read("bun.lock"), lockfile, "{case}");
+            project.nub_outside_ci(&["install"]);
+            let stays = project.read("bun.lock") == lockfile;
+            assert_eq!(stays, !warns, "{case}: {}", project.read("bun.lock"));
+            project.write("bun.lock", &lockfile);
+        }
+    }
+    for (manager, section, member, name, version) in [
+        ("bun@1.4.0", "dependencies", "one", "leaf", "1.5.0"),
+        ("bun@1.4.0", "peerDependencies", "one", "leaf", "1.5.0"),
+        ("bun@1.4.0", "dependencies", "one", "new", "2.0.0"),
+        ("bun@1.4.0", "dependencies", "leaf", "leaf", "2.0.0"),
+        ("npm@12.2.3", "dependencies", "one", "leaf", "2.0.0"),
+    ] {
+        let case = format!("{manager}, {section}, {member}, {name}@{version}");
+        let project = locked(manager, section, member);
+        if member == name {
+            let moved = project.dir.join("packages/new");
+            std::fs::rename(project.dir.join("packages/leaf"), moved).unwrap();
+        }
+        add(&project, name, version, &nothing);
+        let refusal = project.nub_fails(&["ci"]);
+        assert!(
+            refusal.contains("ERR_NUB_OUTDATED_LOCKFILE"),
+            "{case}: {refusal}"
+        );
+    }
+}
+
+/// The check goes by what the projects declare. `npm ci` also refuses a lockfile for what is
+/// below them.
+#[test]
+fn a_frozen_npm_install_refuses_an_override_that_a_projects_own_dependency_lacks() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "mid@1.0.0",
+            dependencies: &["deep@^1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "deep@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "deep@1.1.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "gone@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let written = json!({ "mid": "^1.0.0", "gone": "^1.0.0" });
+    let own = json!({ "mid": "^1.0.0", "gone": "^1.0.0", "deep": "^1.0.0" });
+    for (in_root, in_member, overrides, asked_in) in [
+        (&written, &written, json!({ "deep": "1.0.0" }), None),
+        (&own, &written, json!({ "mid": { "deep": "1.0.0" } }), None),
+        (&own, &written, json!({ "deep": "^1.1.0" }), None),
+        (
+            &own,
+            &written,
+            json!({ "deep": "1.0.0" }),
+            Some("the root project"),
+        ),
+        (&written, &own, json!({ "deep": "1.0.0" }), Some("member")),
+    ] {
+        let case = format!("{in_root} {in_member} {overrides}");
+        let project = registry.project();
+        let write = |overrides: &Value| {
+            let root = json!({ "name": "app", "packageManager": "npm@12.2.3",
+                "workspaces": ["member"], "dependencies": in_root, "overrides": overrides });
+            let member = json!({ "name": "member", "dependencies": in_member });
+            project.write("package.json", &root.to_string());
+            project.write("member/package.json", &member.to_string());
+        };
+        write(&json!({}));
+        project.nub_outside_ci(&["install"]);
+        write(&overrides);
+        if let Some(owner) = asked_in {
+            let refusal = project.nub_fails(&["ci"]);
+            let refusal = refusal.replace(['│', '\n'], " ");
+            let refusal = refusal.split_whitespace().collect::<Vec<_>>().join(" ");
+            let reason = format!("an override asks for deep 1.0.0 in {owner}, but the lockfile");
+            assert!(refusal.contains(&reason), "{case}: {refusal}");
+        } else {
+            let said = project.nub(&["ci"]);
+            assert!(!said.contains("deep"), "{case}: {said}");
+        }
+        project.nub_outside_ci(&["install"]);
+        project.nub(&["ci"]);
+    }
+}
+
 /// What an install leaves behind has to pass in CI. Otherwise the next `nub ci` asks for an
 /// install that changes nothing, whatever the lockfile says of an override and wherever.
 #[test]
@@ -22548,5 +22807,89 @@ fn a_frozen_install_takes_what_an_install_left_for_every_kind_of_override() {
             project.nub_outside_ci(&["install"]);
             keeps(&locked, "corrected");
         }
+    }
+}
+
+/// `remove` installs from the lockfile it has trimmed, unless that lacks more than what is
+/// removed.
+#[test]
+fn a_removal_repairs_a_lockfile_that_lacks_what_the_project_asks_for() {
+    let registry =
+        Registry::start(
+            &["leaf@1.0.0", "leaf@1.1.0", "gone@1.0.0"].map(|spec| Package {
+                spec,
+                ..Default::default()
+            }),
+        );
+    for (manager, change) in [
+        ("npm@12.2.3", json!({ "overrides": { "leaf": "1.0.0" } })),
+        ("npm@12.2.3", json!({ "workspaces": ["empty"] })),
+        ("bun@1.5.0", json!({ "workspaces": ["empty"] })),
+    ] {
+        let project = registry.project();
+        let mut root = json!({ "name": "app", "packageManager": manager,
+            "dependencies": { "leaf": "^1.0.0", "gone": "^1.0.0" } });
+        project.write("package.json", &root.to_string());
+        project.write(
+            "empty/package.json",
+            &json!({ "name": "empty" }).to_string(),
+        );
+        project.nub_outside_ci(&["install"]);
+        root.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        project.write("package.json", &root.to_string());
+        project.nub_outside_ci(&["remove", "gone"]);
+        project.nub(&["ci"]);
+        let leaf = if change.get("overrides").is_some() {
+            "1.0.0"
+        } else {
+            "1.1.0"
+        };
+        let version = project.load("leaf/package.json");
+        assert!(
+            version.contains(&format!("version: '{leaf}'")),
+            "{manager}: {version}"
+        );
+    }
+}
+
+/// `allow-git` holds what the lockfile has as well, unlike `blockExoticSubdeps`.
+#[test]
+fn npm_12_has_the_last_word_on_a_locked_git_dependency() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let from = Registry::start(&[package("old@1.0.0", &[])]);
+    let repository = &*format!("old@{}", git_repo_of(&from, "old@1.0.0")).leak();
+    let registry = Registry::start(&[
+        package("clones@1.0.0", &*vec![repository].leak()),
+        package("other@1.0.0", &[]),
+    ]);
+    let root = json!({ "dependencies": { "clones": "1.0.0" } });
+    let project = registry.workspace("npm@12.2.3", &root, &[("one", json!({}))]);
+    let npmrc = project.read(".npmrc");
+    let set = |lines: &str| project.write(".npmrc", &format!("{npmrc}{lines}"));
+    set("allow-git=all\nblock-exotic-subdeps=false\n");
+    project.nub(&["install"]);
+    for (setting, passes) in [
+        ("", false),
+        ("allow-git=root\n", false),
+        ("allow-git=all\n", true),
+    ] {
+        set(setting);
+        let add = project
+            .member("one")
+            .command(&["add", "other@1.0.0"])
+            .output();
+        let add = add.unwrap();
+        let stderr = String::from_utf8_lossy(&add.stderr);
+        assert_eq!(add.status.success(), passes, "{setting:?}: {stderr}");
+        assert!(
+            passes || stderr.contains("ERR_NUB_SOURCE_NOT_ALLOWED"),
+            "{setting:?}: {stderr}"
+        );
     }
 }

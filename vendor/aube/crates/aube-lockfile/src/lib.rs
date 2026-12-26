@@ -37,7 +37,7 @@ pub use override_blocks::{
     Projects, linked_directories, project_blocks, project_ident, without_peers,
 };
 pub use projects::{ProjectFold, locked_key};
-pub use recorded_projects::EditedLockfile;
+pub use recorded_projects::{EditedLockfile, project_label};
 pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registry_in_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
@@ -144,11 +144,11 @@ pub struct LockfileGraph {
     /// (which is *not* drift). Without it, every `--frozen-lockfile`
     /// install on a platform that skipped a fixture would hard-fail.
     pub skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
-    /// What npm's lockfile copies from the `package.json` of each importer, by the
-    /// importer's path: its name, version, license, commands, and every
-    /// declaration it makes. `importers` keeps one row per name, the one
-    /// installed, so a change to a declaration another section replaces shows
-    /// only here, like one to any other field. Only the npm reader fills it.
+    /// What npm's lockfile copies from the `package.json` of each importer, and of a
+    /// member it lists without a link to it, by the project's path: its name, version,
+    /// license, commands, and every declaration it makes. `importers` keeps one row per
+    /// name, the one installed, so a change to a declaration another section replaces
+    /// shows only here, like one to any other field. Only the npm reader fills it.
     pub recorded_projects: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     /// npm's tree, by install path (`node_modules/a`,
     /// `packages/a/node_modules/b/node_modules/c`): which package or link
