@@ -38,6 +38,7 @@ use aube_lockfile::LockfileKind;
 use aube_manifest::PackageJson;
 use aube_util::overrides::{OverrideMap, bun_selector};
 use std::borrow::Cow;
+use std::path::Path;
 
 /// Which top-level / namespaced source a dependency-override entry came from.
 /// Preserved un-merged so the per-dialect scoping policy can keep only the
@@ -593,6 +594,44 @@ pub(crate) fn pnpm_manifest_settings_ignored(
         field: "pnpm".into(),
         fix: format!("move {} to `pnpm-workspace.yaml`", dead.join(", ")),
     })
+}
+
+/// The settings in `pnpm-workspace.yaml` that the project's pnpm takes from another file,
+/// unless that file has them.
+pub(crate) fn pnpm_yaml_settings_ignored(root: &Path, manifest: &PackageJson) -> Vec<IgnoredField> {
+    let Ok(Some(yaml)) = super::use_nub::read_workspace_yaml(root) else {
+        return Vec::new();
+    };
+    let npmrc = aube_registry::config::load_npmrc_entries_split(root).project;
+    let ignored = |key: &String| {
+        let (major, minor, patch) = super::pnpm_settings::first_in_yaml(key);
+        let newer = format!("pin pnpm {major}.{minor}.{patch} or later");
+        let fix = if aube_util::PNPM_MANIFEST_SETTINGS.contains(&key.as_str()) {
+            let given = manifest.gives_pnpm_setting(key);
+            (!given).then(|| format!("move it to `pnpm.{key}` in `package.json`, or {newer}"))?
+        } else {
+            let mut settings = aube_settings::all();
+            let meta = settings.find(|it| it.workspace_yaml_keys.contains(&key.as_str()))?;
+            let names = |line: &str| {
+                meta.npmrc_keys
+                    .contains(&aube_settings::npmrc_base_key(line))
+            };
+            if npmrc.iter().any(|(line, _)| names(line)) {
+                return None;
+            }
+            match meta.npmrc_keys.first() {
+                // Nub reads the layout from `.npmrc` under every pnpm.
+                Some(name) if meta.layout => format!("move it to `{name}` in `.npmrc`"),
+                Some(name) => format!("move it to `{name}` in `.npmrc`, or {newer}"),
+                None => newer,
+            }
+        };
+        let field = format!("pnpm-workspace.yaml#{key}").into();
+        Some(IgnoredField { field, fix })
+    };
+    let mut unread = yaml.keys().collect::<Vec<_>>();
+    unread.retain(|key| !aube_manifest::workspace::yaml_setting_counts(key));
+    unread.into_iter().filter_map(ignored).collect()
 }
 
 /// Drop the warning about a field whose every entry the project's

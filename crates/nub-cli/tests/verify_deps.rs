@@ -513,7 +513,7 @@ fn pnpm_10_takes_the_workspace_yaml_over_npmrc() {
     let d = tmp("pnpm10yaml");
     write(
         &d.join("package.json"),
-        r#"{"name":"y10","version":"1.0.0","packageManager":"pnpm@10.5.0","scripts":{"build":"echo OK"},"devDependencies":{"typescript":"^5.0.0"}}"#,
+        r#"{"name":"y10","version":"1.0.0","packageManager":"pnpm@10.12.0","scripts":{"build":"echo OK"},"devDependencies":{"typescript":"^5.0.0"}}"#,
     );
     write(
         &d.join("pnpm-workspace.yaml"),

@@ -1,54 +1,28 @@
 //! Where each pnpm reads a project's settings, and the move there on `nub pm use pnpm`.
 //!
 //! Up to 10.4 a setting is in `.npmrc`, or in the `pnpm` object of `package.json` if it
-//! is one of [`MANIFEST_SETTINGS`]. pnpm 10.5 began to read those from
-//! `pnpm-workspace.yaml` too, 10.6 every other setting, and pnpm 11 reads them from nowhere
-//! else. A switch that leaves one in another file turns it off without a word.
+//! is one of [`PNPM_MANIFEST_SETTINGS`]. pnpm 10.5 began to read those from
+//! `pnpm-workspace.yaml` too, 10.6 almost every other setting, and pnpm 11 reads them from
+//! nowhere else. An install goes by the same table, [`pnpm_yaml_since`]. A switch that leaves
+//! one in another file turns it off without a word.
 // @lat: [[research/pnpm-settings-files]]
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use aube_settings::meta;
-use aube_util::PnpmSettings;
+use aube_util::{PNPM_MANIFEST_SETTINGS, PnpmRelease as Release, pnpm_yaml_since};
 use serde_json::{Map, Value, json};
 
 use super::present;
 use super::store_config_family::npmrc_replace;
 use super::use_nub::{
-    ENGINE_UNSUPPORTED, NPMRC_KEYS, OWN_KEYS, WARN_TAIL, fill_in, fold_build_lists, npmrc_value,
+    ENGINE_UNSUPPORTED, NPMRC_KEYS, WARN_TAIL, fill_in, fold_build_lists, not_in_pnpm, npmrc_value,
     read_workspace_yaml, to_kebab_case,
 };
 
-type Release = (u64, u64, u64);
-
 /// An edit of `.npmrc`: the keys whose lines go, and the lines in their place.
 type NpmrcEdit = (Vec<String>, Vec<(String, String)>);
-
-/// What pnpm 10 and older read from the `pnpm` object in `package.json`, and never from
-/// `.npmrc`.
-const MANIFEST_SETTINGS: &[&str] = &[
-    "allowBuilds",
-    "allowNonAppliedPatches",
-    "allowUnusedPatches",
-    "allowedDeprecatedVersions",
-    "auditConfig",
-    "configDependencies",
-    "executionEnv",
-    "ignorePatchFailures",
-    "ignoredBuiltDependencies",
-    "ignoredOptionalDependencies",
-    "neverBuiltDependencies",
-    "onlyBuiltDependencies",
-    "onlyBuiltDependenciesFile",
-    "overrides",
-    "packageExtensions",
-    "patchedDependencies",
-    "peerDependencyRules",
-    "requiredScripts",
-    "supportedArchitectures",
-    "updateConfig",
-];
 
 /// pnpm 10's lists of the packages whose builds may run, and of those that may not. pnpm 11
 /// has `allowBuilds` alone.
@@ -71,6 +45,59 @@ const MACHINE_SETTINGS: &[&str] = &[
     "scope",
     "stateDir",
 ];
+
+/// What pnpm 11 and later take from a project alone: `pnpm config set --global` refuses
+/// these.
+const PROJECT_ONLY: &[&str] = &[
+    "addMissingPeerTypes",
+    "autoDedupe",
+    "autoInstallPeers",
+    "catalogMode",
+    "catalogPrune",
+    "cleanupUnusedCatalogs",
+    "dedupeDirectDeps",
+    "dedupeInjectedDeps",
+    "dedupePeerDependents",
+    "dedupePeers",
+    "deployAllFiles",
+    "frozenLockfile",
+    "gitBranchLockfile",
+    "ignoreCompatibilityDb",
+    "ignorePnpmfile",
+    "ignoredOptionalDependencies",
+    "injectWorkspacePackages",
+    "linkWorkspacePackages",
+    "lockfile",
+    "lockfileDir",
+    "lockfileIncludeTarballUrl",
+    "managePackageManagerVersions",
+    "mergeGitBranchLockfiles",
+    "mergeGitBranchLockfilesBranchPattern",
+    "peersSuffixMaxLength",
+    "pnpmfile",
+    "preferWorkspacePackages",
+    "recursiveInstall",
+    "requiredScripts",
+    "resolvePeersFromWorkspaceRoot",
+    "runtimeOnFail",
+    "saveCatalogName",
+    "saveTypes",
+    "saveWorkspaceProtocol",
+    "sharedWorkspaceLockfile",
+    "skipManifestObfuscation",
+    "strictPeerDependencies",
+    "strictStorePkgContentCheck",
+];
+
+/// Whether pnpm 11 or later takes `setting` from its global `config.yaml` by its name, for
+/// an install under nub to read there too. The layout, which nub takes from no file of
+/// pnpm's, isn't this function's to answer.
+pub(super) fn settable_globally(setting: &meta::SettingMeta) -> bool {
+    let mut keys = setting.workspace_yaml_keys.iter();
+    keys.any(|key| !key.contains('.'))
+        && !setting.not_in_pnpm
+        && !PROJECT_ONLY.contains(&setting.name)
+}
 
 /// The release that brought each setting younger than pnpm 9.0.0: the first whose
 /// program has the name, among all releases.
@@ -143,6 +170,10 @@ const REQUEST_SETTINGS: &[&str] = &[
     "registry",
     "userAgent",
 ];
+
+/// The first pnpm that stops on a setting it doesn't know in the yaml of a project that pins
+/// a release it satisfies. An earlier one warns and goes on.
+const REFUSES_UNKNOWN: Release = (12, 0, 0);
 
 /// npm's spelling of two settings that pnpm's yaml has in camel case.
 const RESPELLED: &[(&str, &str)] = &[("maxsockets", "maxSockets"), ("noproxy", "noProxy")];
@@ -230,54 +261,67 @@ impl Pnpm {
         Self(version.map_or((u64::MAX, 0, 0), |it| (it.major, it.minor, it.patch)))
     }
 
-    fn settings(self) -> PnpmSettings {
-        PnpmSettings::of(self.0)
+    /// Whether this pnpm takes settings from `package.json`, and all of them from `.npmrc`.
+    fn reads_manifest(self) -> bool {
+        self.0 < (11, 0, 0)
     }
 
+    /// Whether a project of this pnpm reads the setting. One that no pnpm has, Nub reads
+    /// under every release.
     fn has(self, name: &str) -> bool {
         let release = |of: &[(&str, Release)]| of.iter().find(|(it, _)| *it == name).map(|it| it.1);
         release(SINCE).is_none_or(|since| self.0 >= since)
             && release(UNTIL).is_none_or(|until| self.0 < until)
-            && !OWN_KEYS.contains(&name)
     }
 
-    /// Whether this pnpm finds the setting in `.npmrc`. A map has no form there.
+    /// Whether this pnpm finds the setting in `.npmrc`, or Nub does for one that no pnpm
+    /// has. A map has no form there.
     fn reads_npmrc(self, name: &str, value: &Value) -> bool {
         match name {
             "httpProxy" => self.0 >= (11, 0, 0),
             // pnpm 10 has this one in both.
-            "onlyBuiltDependencies" => self.settings() != PnpmSettings::Workspace,
+            "onlyBuiltDependencies" => self.reads_manifest(),
+            _ if not_in_pnpm(name) => !value.is_object(),
             _ => {
-                let elsewhere = MANIFEST_SETTINGS.contains(&name) || YAML_ONLY.contains(&name);
-                self.settings() != PnpmSettings::Workspace && !elsewhere && !value.is_object()
+                let elsewhere = PNPM_MANIFEST_SETTINGS.contains(&name) || YAML_ONLY.contains(&name);
+                self.reads_manifest() && !elsewhere && !value.is_object()
             }
         }
     }
 
     /// The file this pnpm reads the setting from, `None` where it reads it from none. One
-    /// that only Nub has goes where Nub reads it under this pnpm.
+    /// that only Nub has goes to `.npmrc`, which Nub reads it from under every pnpm, and
+    /// out of the yaml, where pnpm 12 refuses a setting it doesn't know once the project
+    /// pins it. A map has no form in `.npmrc`, so it stays in the yaml.
     fn home(self, name: &str, value: &Value) -> Option<Home> {
-        let manifest = MANIFEST_SETTINGS.contains(&name);
-        let yaml = match self.settings() {
-            PnpmSettings::Manifest => false,
-            PnpmSettings::ManifestOverrides => manifest && name != "overrides",
-            PnpmSettings::ManifestFirst => manifest || self.0 >= (10, 6, 0),
-            PnpmSettings::Workspace => {
-                let dropped = UNTIL
-                    .iter()
-                    .any(|(it, until)| *it == name && self.0 >= *until);
-                let read = !OWN_KEYS.contains(&name)
-                    || meta::find(name).is_some_and(|it| !it.workspace_yaml_keys.is_empty());
-                let home = read && !dropped && !MACHINE_SETTINGS.contains(&name);
-                return home.then_some(Home::Yaml);
-            }
-        };
-        match (yaml, manifest) {
+        if not_in_pnpm(name) {
+            let yaml = meta::find(name).is_some_and(|it| !it.workspace_yaml_keys.is_empty());
+            return match value.is_object() {
+                false => Some(Home::Npmrc),
+                true => yaml.then_some(Home::Yaml),
+            };
+        }
+        let manifest = PNPM_MANIFEST_SETTINGS.contains(&name);
+        if !self.reads_manifest() {
+            let mut until = UNTIL.iter();
+            let dropped = until.any(|(it, until)| *it == name && self.0 >= *until);
+            let home = !dropped && !MACHINE_SETTINGS.contains(&name);
+            return home.then_some(Home::Yaml);
+        }
+        match (self.0 >= pnpm_yaml_since(name), manifest) {
             (true, _) => Some(Home::Yaml),
             (false, true) => Some(Home::Manifest),
             (false, false) => (!value.is_object()).then_some(Home::Npmrc),
         }
     }
+}
+
+/// The first pnpm that has the setting `name` and takes it from `pnpm-workspace.yaml`.
+pub(super) fn first_in_yaml(name: &str) -> Release {
+    let since = SINCE.iter().find(|(it, _)| *it == name);
+    since
+        .map_or((0, 0, 0), |it| it.1)
+        .max(pnpm_yaml_since(name))
 }
 
 /// Whether pnpm takes a setting that is in both files from the yaml, where the project at
@@ -350,8 +394,8 @@ fn setting_name(key: &str) -> Option<&'static str> {
     }
     let kebab = to_kebab_case(key);
     let unsupported = ENGINE_UNSUPPORTED.iter().map(|(name, _)| name);
-    let listed = (NPMRC_KEYS.iter().chain(OWN_KEYS).chain(WARN_TAIL))
-        .chain(MANIFEST_SETTINGS)
+    let listed = (NPMRC_KEYS.iter().chain(WARN_TAIL))
+        .chain(PNPM_MANIFEST_SETTINGS)
         .chain(unsupported)
         .chain(UNTIL.iter().map(|(name, _)| name));
     let found = listed.copied().find(|name| to_kebab_case(name) == kebab);
@@ -495,8 +539,7 @@ impl SettingsBefore {
         Ok(Self {
             npmrc: npmrc_settings(&read_npmrc(root)?),
             yaml_wins: yaml_outranks_npmrc(root),
-            files_read: !context.read_branded_pnpm_config
-                || context.pnpm_settings != PnpmSettings::Workspace,
+            files_read: !context.read_branded_pnpm_config || context.pnpm_reads_manifest,
         })
     }
 }
@@ -575,11 +618,12 @@ impl SettingsMove {
         if before.files_read {
             self.settle_npmrc(before.npmrc, !before.yaml_wins);
         }
-        if self.pnpm.settings() == PnpmSettings::Workspace {
+        if !self.pnpm.reads_manifest() {
             if before.files_read {
                 self.settle_manifest();
             }
             self.fold_builds();
+            self.settle_yaml(root, before.yaml_wins);
         } else {
             self.settle_yaml(root, before.yaml_wins);
             self.split_builds();
@@ -609,8 +653,7 @@ impl SettingsMove {
                 one_line,
             } = setting;
             let key = keys.last().cloned().unwrap_or_default();
-            let build_list =
-                self.pnpm.settings() == PnpmSettings::Workspace && BUILD_LISTS.contains(&name);
+            let build_list = !self.pnpm.reads_manifest() && BUILD_LISTS.contains(&name);
             let leaves = match build_list {
                 true => Some(Home::Yaml),
                 false if self.pnpm.reads_npmrc(name, &value) => None,
@@ -705,8 +748,9 @@ impl SettingsMove {
                 continue;
             }
             match self.put(&name, value.clone(), true) {
-                Some(_) => moved.push(format!("pnpm.{name}")),
-                None => {
+                Some(Home::Yaml | Home::Manifest) => moved.push(format!("pnpm.{name}")),
+                // Nub doesn't read one that no pnpm has from here either.
+                Some(Home::Npmrc) | None => {
                     self.manifest.insert(name, value);
                 }
             }
@@ -718,7 +762,8 @@ impl SettingsMove {
         }
     }
 
-    /// Take out of the yaml what a pnpm before 10.6 reads elsewhere.
+    /// Take out of the yaml what a pnpm before 10.6 reads elsewhere, and a setting that no
+    /// pnpm has.
     fn settle_yaml(&mut self, root: &Path, yaml_wins: bool) {
         let (mut to_manifest, mut to_npmrc) = (Vec::new(), Vec::new());
         for (name, value) in self.yaml.clone() {
@@ -929,15 +974,20 @@ impl SettingsMove {
             let read = |name: &str, value: &Value| match (name, file) {
                 ("packages" | "catalog" | "catalogs", Home::Yaml) => true,
                 // pnpm 10 takes these from both.
-                (name, Home::Manifest) if self.pnpm.settings() != PnpmSettings::Workspace => {
-                    self.pnpm.has(name) && MANIFEST_SETTINGS.contains(&name)
+                (name, Home::Manifest) if self.pnpm.reads_manifest() => {
+                    self.pnpm.has(name) && PNPM_MANIFEST_SETTINGS.contains(&name)
                 }
                 (name, file) => self.pnpm.has(name) && self.pnpm.home(name, value) == Some(file),
             };
             let names = settings.iter().filter(|(name, value)| !read(name, value));
             names.map(|(name, _)| name.clone()).collect::<Vec<_>>()
         };
+        // pnpm 12 stops on a setting it doesn't know in the yaml of a project that pins
+        // it, as this switch does, where an earlier pnpm warns.
+        let refuses = |name: &String| self.pnpm.0 >= REFUSES_UNKNOWN && not_in_pnpm(name);
+        let refused: Vec<&String> = self.yaml.keys().filter(|it| refuses(it)).collect();
         let yaml = unread(&self.yaml, Home::Yaml);
+        let yaml: Vec<String> = yaml.into_iter().filter(|it| !refuses(it)).collect();
         let manifest = unread(&self.manifest, Home::Manifest);
         let found = [
             (Home::Yaml, yaml),
@@ -948,6 +998,14 @@ impl SettingsMove {
         let mut lines: Vec<String> = found
             .map(|(file, names)| unread_line(file, &self.target, &names))
             .collect();
+        if !refused.is_empty() {
+            let names: Vec<&str> = refused.iter().map(|it| it.as_str()).collect();
+            let (target, names) = (&self.target, names.join(", "));
+            lines.push(format!(
+                "pnpm-workspace.yaml: kept, though {target} refuses {names} once the project \
+                 pins it"
+            ));
+        }
         for why in [Private::Login, Private::Variable] {
             for home in [Home::Yaml, Home::Manifest] {
                 let keys: Vec<String> = (self.private.iter())
@@ -1017,7 +1075,10 @@ pub(crate) fn unread_npmrc_line(root: &Path, name: &str, version: &str) -> Resul
         _ => &[],
     };
     let settings = npmrc_settings(&read_npmrc(root)?);
-    let unread = settings.into_iter().filter(|it| !reads.contains(&it.name));
+    // Nub reads one that no pnpm has under every package manager.
+    let unread = settings
+        .into_iter()
+        .filter(|it| !reads.contains(&it.name) && !not_in_pnpm(it.name));
     let keys: Vec<String> = unread.filter_map(|it| it.keys.last().cloned()).collect();
     let target = format!("{name}@{version}");
     Ok((!keys.is_empty()).then(|| unread_line(Home::Npmrc, &target, &keys)))
@@ -1025,6 +1086,8 @@ pub(crate) fn unread_npmrc_line(root: &Path, name: &str, version: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     /// A project with `files`, switched from a package manager by whose rules `npmrc_wins`
@@ -1050,14 +1113,9 @@ mod tests {
     }
 
     /// The engine context of a project that Nub reads `.npmrc` lists in as a pnpm does or not.
-    fn context(lists_verbatim: bool) -> std::sync::MutexGuard<'static, ()> {
-        let guard = crate::pm_engine::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        aube_util::update_engine_context(|c| {
-            c.declared_pnpm = None;
-            c.npmrc_lists_verbatim = lists_verbatim;
-        });
+    fn context(lists_verbatim: bool) -> crate::pm_engine::EngineGuard {
+        let guard = crate::pm_engine::EngineGuard::take();
+        aube_util::update_engine_context(|c| c.npmrc_lists_verbatim = lists_verbatim);
         guard
     }
 
@@ -1105,6 +1163,14 @@ mod tests {
             ),
             ("10.34.9", "httpProxy", &scalar, false, Some(Home::Yaml)),
             (
+                "10.7.1",
+                "sharedWorkspaceLockfile",
+                &scalar,
+                true,
+                Some(Home::Npmrc),
+            ),
+            ("10.34.9", "lockfile", &scalar, true, Some(Home::Npmrc)),
+            (
                 "11.29.1",
                 "strictPeerDependencies",
                 &scalar,
@@ -1131,7 +1197,7 @@ mod tests {
         let npmrc = "registry=https://registry.example.com/\nstrict-peer-dependencies=true\n\
                      minimum-release-age=1440\npublic-hoist-pattern=[\"a\",\"b\"]\n\
                      global-bin-dir=/tmp/bin\nupdate-config.ignore-dependencies=[\"acme\"]\n\
-                     shared-workspace-lockfile=false\n";
+                     shared-workspace-lockfile=false\ndefault-trust=false\njail-builds=true\n";
         let files = [("package.json", "{}"), (".npmrc", npmrc)];
         let lines = switch(dir.path(), &files, (true, true), "11.29.1");
 
@@ -1150,10 +1216,110 @@ mod tests {
         assert_eq!(
             read(dir.path(), ".npmrc"),
             "registry=https://registry.example.com/\npublic-hoist-pattern[]=a\n\
-             public-hoist-pattern[]=b\nglobal-bin-dir=/tmp/bin\n"
+             public-hoist-pattern[]=b\nglobal-bin-dir=/tmp/bin\ndefault-trust=false\n\
+             jail-builds=true\n"
         );
         let unread = ".npmrc: kept, though pnpm@11.29.1 doesn't read global-bin-dir";
         assert!(lines.iter().any(|it| it == unread), "{lines:?}");
+        // No pnpm has these, and Nub reads them from `.npmrc` under any.
+        let named = |it: &String| it.contains("default-trust") || it.contains("jail-builds");
+        assert!(!lines.iter().any(named), "{lines:?}");
+    }
+
+    /// pnpm 12 stops on a setting it doesn't know in the yaml of a project that pins it, as
+    /// the switch does. One that no pnpm has goes to `.npmrc`, and a map, which has no form
+    /// there, is named.
+    #[test]
+    fn a_switch_to_pnpm_12_takes_settings_no_pnpm_has_out_of_the_yaml() {
+        let _context = context(false);
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = "packages:\n  - .\nstrictPeerDependencies: true\njailBuilds: true\n\
+                         jailBuildPermissions:\n  sharp:\n    network: true\n";
+        let files = [
+            ("package.json", "{}"),
+            ("pnpm-workspace.yaml", workspace),
+            (".npmrc", "jail-builds=false\n"),
+        ];
+        let lines = switch(dir.path(), &files, (false, true), "12.30.1");
+
+        let permissions = json!({ "sharp": { "network": true } });
+        assert_eq!(
+            yaml(dir.path()),
+            json!({
+                "packages": ["."],
+                "strictPeerDependencies": true,
+                "jailBuildPermissions": permissions,
+            }),
+            "{lines:?}"
+        );
+        // The yaml's value counted, and still does.
+        assert_eq!(read(dir.path(), ".npmrc"), "jail-builds=true\n");
+        let moved = "pnpm-workspace.yaml: jailBuilds moved to .npmrc";
+        let refused = "pnpm-workspace.yaml: kept, though pnpm@12.30.1 refuses \
+                       jailBuildPermissions once the project pins it";
+        for line in [moved, refused] {
+            assert!(lines.iter().any(|it| it == line), "{lines:?}");
+        }
+    }
+
+    /// pnpm 11's list of what counts in `.npmrc` is for pnpm's settings, so one that no
+    /// pnpm has must be marked to be read there, and must have a file that a pnpm 11
+    /// project can set it in. pnpm's names are pnpm 12's, recorded from its source by
+    /// `tests/reference-answers/record.mjs`, and the ones earlier releases had.
+    #[test]
+    fn a_setting_no_pnpm_has_is_marked_and_can_be_set_under_pnpm_11() {
+        let recorded = recorded("settings");
+        let earlier = SINCE.iter().chain(UNTIL).map(|(name, _)| *name);
+        let pnpm: BTreeSet<&str> = (recorded.iter().map(String::as_str))
+            .chain(earlier)
+            .chain(MACHINE_SETTINGS.iter().copied())
+            .collect();
+        let npmrc = |setting: &meta::SettingMeta, read: fn(&str) -> bool| {
+            setting.npmrc_keys.iter().any(|key| read(key))
+        };
+        for setting in meta::all_unfiltered() {
+            let top = setting.name.split('.').next().unwrap_or_default();
+            let has = pnpm.contains(top)
+                || npmrc(setting, aube_registry::config::is_pnpm11_npmrc_readable_key);
+            assert_eq!(
+                setting.not_in_pnpm, !has,
+                "{}: `notInPnpm` in settings.toml should say {}",
+                setting.name, !has
+            );
+            let counts = |key: &str| aube_registry::config::is_read_from_pnpm11_npmrc(key, false);
+            let settable = npmrc(setting, counts) || !setting.workspace_yaml_keys.is_empty();
+            assert!(
+                !setting.not_in_pnpm || !meta::is_supported(setting.name) || settable,
+                "{} has no file that a pnpm 11 project can set it in",
+                setting.name
+            );
+        }
+    }
+
+    /// The names under `field` that `tests/reference-answers/record.mjs` had from pnpm.
+    fn recorded(field: &str) -> BTreeSet<String> {
+        let answers = include_str!("../../../../tests/reference-answers/settings.json");
+        let answers: Value = serde_json::from_str(answers).unwrap();
+        serde_json::from_value(answers[field].clone()).unwrap()
+    }
+
+    /// Where `config set --global` says to hand a setting to pnpm, pnpm takes it, and
+    /// where it doesn't, pnpm wouldn't. A map isn't asked about: `config set` takes none.
+    #[test]
+    fn a_setting_is_pnpms_to_set_globally_where_pnpm_takes_it() {
+        let (settings, refused) = (recorded("settings"), recorded("notGlobal"));
+        let in_yaml = |it: &&meta::SettingMeta| {
+            it.workspace_yaml_keys.contains(&it.name) && it.type_ != "object"
+        };
+        let asked = meta::all_unfiltered().iter().filter(in_yaml);
+        for setting in asked.filter(|it| settings.contains(it.name) && !it.layout) {
+            assert_eq!(
+                settable_globally(setting),
+                !refused.contains(setting.name),
+                "{}: `PROJECT_ONLY` differs from pnpm",
+                setting.name
+            );
+        }
     }
 
     #[test]

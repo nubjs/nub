@@ -797,7 +797,10 @@ fn pnpm11_npmrc_allowlist_drops_layout_keys_but_keeps_auth_registry_network() {
          //example.test/:_authToken=TKN\n\
          strict-ssl=false\n\
          no-proxy=example.test\n\
-         noproxy=other.test\n",
+         noproxy=other.test\n\
+         default-trust=false\n\
+         jail-builds=true\n\
+         global-dir=/elsewhere\n",
     )
     .unwrap();
 
@@ -822,6 +825,15 @@ fn pnpm11_npmrc_allowlist_drops_layout_keys_but_keeps_auth_registry_network() {
     assert!(
         !has("noproxy"),
         "npm's `noproxy` spelling is not allowlisted"
+    );
+    assert!(
+        has("default-trust"),
+        "no pnpm has this setting, so .npmrc still sets it"
+    );
+    assert!(has("jail-builds"), "no pnpm has this setting either");
+    assert!(
+        !has("global-dir"),
+        "pnpm 11 has this one, and reads it elsewhere"
     );
     assert!(has("registry"), "registry must survive");
     assert!(has("@myorg:registry"), "scoped registry must survive");

@@ -936,6 +936,7 @@ pub(super) fn register(output: OutputFlags) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pm_engine::EngineGuard;
 
     fn plain(text: &str) -> String {
         console::strip_ansi_codes(text).to_string()
@@ -974,39 +975,6 @@ mod tests {
             declared_packages: Vec::new(),
             branded_layout_ignored: false,
             ci: false,
-        }
-    }
-
-    fn engine_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::pm_engine::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    /// Holds the engine lock and restores the process-global engine context on
-    /// DROP, not by a statement at the end: the asserts in between can panic, and
-    /// a tail restore would leave every later test in this binary reading the
-    /// postures this one set. Since every holder takes the lock with
-    /// `unwrap_or_else(into_inner)`, they proceed on that corrupted state rather
-    /// than failing — one real failure would spray unrelated ones and bury which
-    /// test actually broke.
-    struct EngineGuard {
-        context: std::sync::Arc<aube_util::EngineContext>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl EngineGuard {
-        fn take() -> Self {
-            Self {
-                _lock: engine_lock(),
-                context: aube_util::engine_context(),
-            }
-        }
-    }
-
-    impl Drop for EngineGuard {
-        fn drop(&mut self) {
-            aube_util::set_engine_context(self.context.clone());
         }
     }
 
@@ -1576,7 +1544,7 @@ mod tests {
     /// notice the sort disappearing; this goes through the recording path.
     #[test]
     fn a_recorded_plan_is_ordered_regardless_of_insertion() {
-        let _guard = engine_lock();
+        let _guard = EngineGuard::take();
         struct RestorePlan(Vec<Materialized>);
         impl Drop for RestorePlan {
             fn drop(&mut self) {

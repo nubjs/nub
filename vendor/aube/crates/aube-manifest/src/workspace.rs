@@ -34,13 +34,13 @@ pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
     config_write_target, included_files, load_both, load_key, load_raw, load_raw_by_origin,
     read_workspace_yaml, script_shell_in, workspace_yaml_existing, workspace_yaml_names,
-    workspace_yaml_target,
+    workspace_yaml_target, yaml_setting_counts,
 };
 pub use document::unenforced_settings;
 pub use edits::{
     add_overrides, edit_setting_map, edit_workspace_yaml, extend_manifest_map, extend_pnpm_setting,
     read_workspace_yaml_string_list, remove_map_entry, remove_setting_entry,
-    set_workspace_yaml_string_list, upsert_map_entry,
+    set_workspace_yaml_string_list, upsert_map_entry, workspace_yaml_submap,
 };
 pub use members::{
     MemberPattern, matches_member_patterns, member_patterns, relative_key, workspace_patterns,
@@ -271,7 +271,6 @@ fn package_json_has_workspaces(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::edits::workspace_yaml_submap;
     use super::*;
 
     /// A Yarn 1 member may set only `nohoist` in `workspaces` (cypress's

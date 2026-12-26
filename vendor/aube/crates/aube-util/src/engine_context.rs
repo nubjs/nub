@@ -340,12 +340,15 @@ pub struct EngineContext {
     /// paths; an embedder may still derive both from the active project identity.
     pub read_branded_pnpm_config: bool,
 
-    /// Which file holds pnpm's settings, where
+    /// Whether the project's pnpm takes settings from the `pnpm` object in
+    /// `package.json`, where
     /// [`read_branded_pnpm_config`](Self::read_branded_pnpm_config) reads
-    /// pnpm's files at all. What a command records goes there too. Which builds
-    /// `package.json` approves or turns down counts under every pnpm: see
-    /// `PackageJson::build_policy_objects`.
-    pub pnpm_settings: PnpmSettings,
+    /// pnpm's files at all. One there replaces the workspace file's as a whole.
+    /// pnpm 11 stopped reading them. What a command records goes by this too.
+    /// Which builds `package.json` approves or turns down counts under every
+    /// pnpm: see `PackageJson::build_policy_objects`. What counts in the
+    /// workspace file is `aube_manifest::workspace::yaml_setting_counts`.
+    pub pnpm_reads_manifest: bool,
 
     /// What a dependency on a plain range gets where the project doesn't set
     /// `linkWorkspacePackages`. npm, Yarn 1, Bun and pnpm 8 link the workspace
@@ -896,31 +899,50 @@ pub struct ScriptShell {
     pub busybox: bool,
 }
 
-/// Where a pnpm reads its settings: the `pnpm` object in `package.json`, or
-/// `pnpm-workspace.yaml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PnpmSettings {
-    /// `package.json`: pnpm before 10.5.0.
-    Manifest,
-    /// As [`Self::ManifestFirst`], but overrides from `package.json` alone:
-    /// pnpm 10.5.0.
-    ManifestOverrides,
-    /// Both files: later releases of pnpm 10. A setting in `package.json`
-    /// replaces the workspace file's as a whole.
-    ManifestFirst,
-    /// The workspace file: pnpm 11 and later.
-    Workspace,
-}
+/// A release of pnpm: major, minor, patch.
+pub type PnpmRelease = (u64, u64, u64);
 
-impl PnpmSettings {
-    /// Where the pnpm `release` reads them.
-    pub fn of(release: (u64, u64, u64)) -> Self {
-        match release {
-            release if release >= (11, 0, 0) => Self::Workspace,
-            release if release < (10, 5, 0) => Self::Manifest,
-            release if release < (10, 5, 1) => Self::ManifestOverrides,
-            _ => Self::ManifestFirst,
-        }
+/// What pnpm 10 and older read from the `pnpm` object in `package.json`, and never from
+/// `.npmrc`.
+pub const PNPM_MANIFEST_SETTINGS: &[&str] = &[
+    "allowBuilds",
+    "allowNonAppliedPatches",
+    "allowUnusedPatches",
+    "allowedDeprecatedVersions",
+    "auditConfig",
+    "configDependencies",
+    "executionEnv",
+    "ignorePatchFailures",
+    "ignoredBuiltDependencies",
+    "ignoredOptionalDependencies",
+    "neverBuiltDependencies",
+    "onlyBuiltDependencies",
+    "onlyBuiltDependenciesFile",
+    "overrides",
+    "packageExtensions",
+    "patchedDependencies",
+    "peerDependencyRules",
+    "requiredScripts",
+    "supportedArchitectures",
+    "updateConfig",
+];
+
+/// The first pnpm that takes the setting `name` from `pnpm-workspace.yaml`. The late ones
+/// are settings that pnpm had worked out before it opened the file. pnpm 10 never stopped
+/// doing that with `lockfile`.
+// @lat: [[research/pnpm-settings-files#Where each pnpm reads a project's settings#Three files]]
+pub fn pnpm_yaml_since(name: &str) -> PnpmRelease {
+    match name {
+        "catalog" | "catalogs" | "packages" => (0, 0, 0),
+        "overrides" => (10, 5, 1),
+        name if PNPM_MANIFEST_SETTINGS.contains(&name) => (10, 5, 0),
+        "sharedWorkspaceLockfile" => (10, 8, 0),
+        "sideEffectsCache" | "sideEffectsCacheReadonly" => (10, 8, 1),
+        "gitBranchLockfile"
+        | "mergeGitBranchLockfiles"
+        | "mergeGitBranchLockfilesBranchPattern" => (10, 21, 0),
+        "lockfile" => (11, 0, 0),
+        _ => (10, 6, 0),
     }
 }
 
@@ -945,7 +967,7 @@ impl Default for EngineContext {
             trusted_dependencies_honored: true,
             runtime_downloads: None,
             read_branded_pnpm_config: true,
-            pnpm_settings: PnpmSettings::ManifestFirst,
+            pnpm_reads_manifest: true,
             plain_ranges: PlainRanges::Members,
             member_pick: MemberPick::Member,
             nameless_members: NamelessMembers::Kept,
@@ -1036,6 +1058,14 @@ impl EngineContext {
     /// Whether the project's pnpm has `addMissingPeerTypes`.
     pub fn adds_missing_peer_types(&self) -> bool {
         self.read_branded_pnpm_config && self.pnpm_reaches((12, 0, 0))
+    }
+
+    /// Whether the project's pnpm builds only what the list `onlyBuiltDependencies` has.
+    /// pnpm 9 runs every build until there is such a list, and 10.26 brought `allowBuilds`.
+    pub fn approves_builds_by_list(&self) -> bool {
+        self.declared_pnpm.is_some()
+            && self.pnpm_reaches((10, 0, 0))
+            && !self.pnpm_reaches((10, 26, 0))
     }
 
     /// Whether the project's pnpm leaves out a dependency that its package also declares
@@ -1139,6 +1169,34 @@ mod tests {
     }
 
     #[test]
+    fn pnpm_10_took_settings_from_the_workspace_file_one_group_at_a_time() {
+        let names = [
+            "catalogs",
+            "supportedArchitectures",
+            "overrides",
+            "autoInstallPeers",
+            "sharedWorkspaceLockfile",
+            "sideEffectsCache",
+            "gitBranchLockfile",
+            "lockfile",
+        ];
+        for (release, read) in [
+            ((9, 15, 9), 1),
+            ((10, 5, 0), 2),
+            ((10, 5, 2), 3),
+            ((10, 6, 0), 4),
+            ((10, 8, 0), 5),
+            ((10, 20, 0), 6),
+            ((10, 34, 10), 7),
+            ((11, 0, 0), 8),
+        ] {
+            let mut names = names.to_vec();
+            names.retain(|name| release >= pnpm_yaml_since(name));
+            assert_eq!(names.len(), read, "pnpm {release:?} reads {names:?}");
+        }
+    }
+
+    #[test]
     fn an_optional_peer_replaces_a_dependency_up_to_pnpm_11_27_and_12_6() {
         for (declared, replaces) in [
             (None, false),
@@ -1226,6 +1284,7 @@ mod tests {
         assert!(!ctx.read_bun_config);
         assert!(!ctx.read_manifest_root_config);
         assert!(ctx.pnpmfile_default_enabled);
+        assert!(ctx.pnpm_reads_manifest);
         assert!(ctx.synthetic_user_npmrc_entries.is_empty());
         assert!(ctx.synthetic_project_npmrc_entries.is_empty());
         assert!(ctx.project_config_settings.is_empty());

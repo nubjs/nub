@@ -93,6 +93,7 @@ pub(super) const NPMRC_KEYS: &[&str] = &[
     "globalDir",
     "hoist",
     "hoistPattern",
+    "hoistingLimits",
     "hoistWorkspacePackages",
     "httpProxy",
     "httpsProxy",
@@ -174,28 +175,12 @@ pub(super) const NPMRC_KEYS: &[&str] = &[
     "provenance",
 ];
 
-/// The engine's own settings that a yaml it wrote may carry; all have npmrc homes. No pnpm
-/// reads them.
-pub(super) const OWN_KEYS: &[&str] = &[
-    "defaultLockfileFormat",
-    "defaultTrust",
-    "deprecationWarnings",
-    "advisoryCheck",
-    "advisoryCheckOnInstall",
-    "advisoryBloomCheck",
-    "advisoryCheckEveryInstall",
-    "lowDownloadThreshold",
-    "allowedUnpopularPackages",
-    "securityScanner",
-    "paranoid",
-    "jailBuilds",
-    "jailBuildExclusions",
-    "strictStoreIntegrity",
-    "linkConcurrency",
-    "hoistingLimits",
-    "disableGlobalVirtualStoreForPackages",
-    "diskMaterializePackages",
-];
+/// Whether no pnpm release has the setting, as `notInPnpm` in the settings table marks it.
+/// Nub reads it from `.npmrc` under every package manager.
+pub(super) fn not_in_pnpm(name: &str) -> bool {
+    let table = aube_settings::meta::all_unfiltered();
+    table.iter().any(|it| it.name == name && it.not_in_pnpm)
+}
 
 /// Only a pnpm project can name registries.
 const NAMED_REGISTRIES: &str = "named registry aliases are not implemented — inline the URLs as registry= / @scope:registry= in .npmrc";
@@ -501,7 +486,7 @@ pub(crate) fn plan_migration(source: &Map<String, Value>) -> Result<YamlMigratio
                     .unwrap_or_default();
                 m.dropped.push(format!("{key} — {note}"));
             }
-            _ if NPMRC_KEYS.contains(&key.as_str()) || OWN_KEYS.contains(&key.as_str()) => {
+            _ if NPMRC_KEYS.contains(&key.as_str()) || not_in_pnpm(key) => {
                 if key == "nodeLinker" && value.as_str() == Some("pnp") {
                     m.notes.push(
                         "node-linker=pnp migrated, but the pnp linker is not implemented — \
@@ -2342,10 +2327,7 @@ mod tests {
     #[test]
     fn regenerate_adds_to_a_yaml_that_includes_other_files() {
         // What the yaml may hold depends on the pnpm a sibling test declared.
-        let _guard = crate::pm_engine::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        aube_util::update_engine_context(|c| c.declared_pnpm = None);
+        let _guard = crate::pm_engine::EngineGuard::take();
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| dir.path().join(name);
         let manifest = json!({

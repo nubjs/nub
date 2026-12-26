@@ -377,6 +377,7 @@ name = "aube-manifest"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-semver",
  "aube-settings",
  "aube-util",
  "indexmap 2.14.0",
