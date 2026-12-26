@@ -603,10 +603,8 @@ pub(super) fn resolve_link_strategy(
                     gvs_dir = %probe_dst.display(),
                     "global virtual store dir is on a different volume than `storeDir`; \
                      install will fall back to per-file copy. Move the two onto one \
-                     volume with `globalVirtualStoreDir` \
-                     (`AUBE_GLOBAL_VIRTUAL_STORE_DIR`, virtual store only), \
-                     `cacheDir` (`AUBE_CACHE_DIR`, the whole cache), or `storeDir` \
-                     (`AUBE_STORE_DIR`)."
+                     volume with `globalVirtualStoreDir` (virtual store only), \
+                     `cacheDir` (the whole cache), or `storeDir`."
                 );
             } else {
                 tracing::debug!(
@@ -1892,7 +1890,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
                 })?;
             if !matched {
                 return Err(local(miette!(
-                    "{display_name}@{version}: SRI uses non-SHA-512 algo, streaming path cannot re-hash. Set AUBE_DISABLE_TARBALL_STREAM=1 to force buffered fetch{}",
+                    "{display_name}@{version}: SRI uses non-SHA-512 algo, streaming path cannot re-hash{}",
                     crate::dep_chain::format_chain_for(registry_name, version)
                 )));
             }

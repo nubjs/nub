@@ -764,9 +764,11 @@ mod config_set {
     use aube::commands::config;
     use aube_registry::config::npmrc_setting_counts;
     use aube_settings::meta::{self, SettingMeta};
-    use aube_util::engine_context;
+    use aube_util::{engine_context, env::branded_env_alias_enabled};
 
+    use crate::cli::Cli;
     use crate::pm_engine::{pnpm_settings, present};
+    use crate::switches;
 
     /// The settings that a global install alone reads, from the user's files whatever
     /// project it runs in (the engine's `with_user_settings_ctx`).
@@ -967,17 +969,24 @@ mod config_set {
         }
     }
 
-    /// What sets `meta` where no file does. An `AUBE_*` variable is never offered:
-    /// `env_prefix: None` means nub does not read the engine's env family.
+    /// What sets `meta` where no file does: an option of `nub install`, or else a variable.
+    ///
+    /// The settings table lists what the engine's own command line takes, so Nub's parser
+    /// and the reader of the environment have to know a name before it is offered. A
+    /// setting's first option takes its value, and the others are switches for one value.
     fn for_one_command(meta: &SettingMeta) -> Option<String> {
         if aube_settings::is_pnpm_only(meta.name) {
             let npm = engine_context().peer_hoisting == aube_util::PeerHoisting::Npm;
             return npm.then(|| "set npm's `legacy-peer-deps` instead".to_string());
         }
-        if let Some(flag) = meta.cli_flags.first() {
-            return Some(format!("pass `--{flag}=<value>` on the command line"));
+        let install = switches::replay(Cli::command(), &["install".to_string()], &[]);
+        let takes = |option: &&str| install.flags.iter().any(|it| it.longs.contains(option));
+        let option = meta.cli_flags.first().map(|it| it.trim_start_matches('-'));
+        if let Some(option) = option.filter(takes) {
+            return Some(format!("for one install: nub install --{option}=<value>"));
         }
-        let var = meta.env_vars.iter().find(|var| !var.starts_with("AUBE_"))?;
+        let mut vars = meta.env_vars.iter();
+        let var = vars.find(|var| branded_env_alias_enabled(var))?;
         Some(format!("export `{var}`"))
     }
 
@@ -1284,6 +1293,11 @@ mod config_set {
                 let key = meta.name;
                 let before = config::effective_value(&root, key).unwrap();
                 let value = another_value(meta, before.as_deref());
+                if let Some(advice) = for_one_command(meta)
+                    && !can_be_followed(&advice, meta, &value)
+                {
+                    lost.push(format!("{key}: {advice}"));
+                }
                 for global in [false, true] {
                     // The engine keeps what it read in a folder, so each has its own.
                     let dir = project(root.join(format!("{key}-{global}")));
@@ -1317,6 +1331,12 @@ mod config_set {
                 }
             }
             assert!(lost.is_empty(), "{}", lost.join("\n"));
+            // The engine has an option for each of these, and `nub install` for the first.
+            let said = |key| for_one_command(meta::find(key).unwrap()).unwrap();
+            let option = "for one install: nub install --node-linker=<value>";
+            assert_eq!(said("nodeLinker"), option);
+            let variable = "export `npm_config_resolution_mode`";
+            assert_eq!(said("resolutionMode"), variable);
             let (_, expected) = KINDS.iter().find(|(it, _)| *it == kind).unwrap();
             refused.sort_unstable();
             assert_eq!(refused, *expected, "refused for the project");
@@ -1330,6 +1350,24 @@ mod config_set {
             assert_eq!(other.file_name(), ".npmrc");
             let pnpm_11 = kind.starts_with("pnpm@11") || kind.starts_with("pnpm@12");
             assert_eq!(other.note.is_some(), pnpm_11);
+        }
+
+        /// Whether `advice` gives `meta` a value: Nub's parser takes the command, or the
+        /// setting is read from the variable. npm's own setting is another test's.
+        fn can_be_followed(advice: &str, meta: &SettingMeta, value: &str) -> bool {
+            if aube_settings::is_pnpm_only(meta.name) {
+                return true;
+            }
+            if let Some((_, option)) = advice.split_once("nub install ") {
+                let option = option.replace("<value>", value);
+                let words = ["install".to_string(), option];
+                let words = switches::normalize(Cli::command(), &words, &[]).unwrap();
+                let argv = std::iter::once("nub").chain(words.iter().map(String::as_str));
+                let argv: Vec<_> = argv.map(std::ffi::OsStr::new).collect();
+                return Cli::try_parse_from(&argv).is_ok();
+            }
+            let variable = advice.split('`').nth(1).unwrap().to_string();
+            aube_settings::values::env_source(meta.name, &[(variable, value.to_string())]).is_some()
         }
 
         /// A value for `meta` that isn't the one it has.

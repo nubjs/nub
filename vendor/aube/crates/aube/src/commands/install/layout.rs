@@ -86,10 +86,10 @@ pub(super) fn resolve_lockfile_location(
         Some(resolved) => {
             std::fs::create_dir_all(&resolved)
                 .into_diagnostic()
-                .wrap_err_with(|| format!("--lockfile-dir: {}", resolved.display()))?;
+                .wrap_err_with(|| format!("lockfileDir: {}", resolved.display()))?;
             let canon = std::fs::canonicalize(&resolved)
                 .into_diagnostic()
-                .wrap_err_with(|| format!("--lockfile-dir: {}", resolved.display()))?;
+                .wrap_err_with(|| format!("lockfileDir: {}", resolved.display()))?;
             let canon_cwd = std::fs::canonicalize(cwd).into_diagnostic()?;
             if canon == canon_cwd {
                 (cwd.to_path_buf(), ".".to_string())

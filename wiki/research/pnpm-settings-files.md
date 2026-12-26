@@ -58,6 +58,7 @@ So the last three count in every project. The first is in [[vendor/aube/crates/a
 - The rest go to `pnpm-workspace.yaml`, and only a project that declares pnpm gets a new one. A setting that no pnpm has never goes there, because a pinned pnpm 12 stops on it.
 - With `--global`, a setting goes to `~/.npmrc`. pnpm 11 and 12 keep the user's settings in a global `config.yaml`, which Nub reads in such a project and doesn't write. The command then says that the project doesn't read the value, and names what works.
 - pnpm refuses some settings there because only a project can have them, `autoInstallPeers` for one. Asked of pnpm 11.29.1 and 12.30.1 for each setting that pnpm 12 has. The names are in [[crates/nub-cli/src/pm_engine/pnpm_settings.rs#PROJECT_ONLY]].
+- Where no file will do, the command names an option of `nub install` or a variable. The settings table lists more options than Nub has, so the option comes from Nub's own parser. The variable is one that the settings are read from.
 
 ## Settings that came later
 
@@ -139,3 +140,4 @@ Revision history.
 - 2026-12-24 — Added where `nub config set` writes, and which settings pnpm refuses in its global file.
 - 2026-12-24 — Added where an approved or denied build is written for each pnpm.
 - 2026-12-24 — Added which of pnpm's peer settings count in npm and Bun projects.
+- 2026-12-24 — Added what `nub config set` names where no file sets a value.
