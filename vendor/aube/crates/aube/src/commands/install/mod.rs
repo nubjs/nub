@@ -83,7 +83,8 @@ use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycl
 use old_tree::OldTree;
 pub(crate) use resolve::lockfile_to_update;
 pub use resolve::{
-    adapt_projects, backfill_imported_graph, members_to_link, prepare_to_convert, record_overrides,
+    adapt_checksums, adapt_projects, backfill_imported_graph, members_to_link, prepare_to_convert,
+    record_overrides,
 };
 pub(crate) use sweep::linked_entries;
 pub use workspace::{

@@ -98,6 +98,7 @@ webpki-root-certs = "1"
 # Hashing
 sha1 = "0.11"
 sha2 = "0.11"
+md-5 = "0.11"
 blake3 = { version = "1", features = ["rayon", "mmap"] }
 hex = "0.4"
 

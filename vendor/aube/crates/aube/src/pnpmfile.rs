@@ -163,7 +163,7 @@ impl Folders {
 pub enum LockfileChecksum {
     /// The checksum of the running project's pnpmfiles; `None` when none of
     /// them exports hooks, so none is recorded.
-    Expected(Option<String>),
+    Expected(Option<aube_lockfile::pnpm::RecordedHash>),
     /// Not compared: pnpm 11 leaves a recorded checksum standing for a run
     /// that skips the pnpmfile with `ignorePnpmfile`.
     Unchecked,
@@ -275,10 +275,15 @@ impl Pnpmfiles {
     /// hooks. A global file's hooks alone record the hash of no files. A file
     /// that fails to load or read counts as hookless, with a warning. A
     /// project file that is also the global one is hashed as pnpm 11 does;
-    /// pnpm 10 loads it once, as the global, and leaves it out.
-    pub async fn checksum(&self) -> Option<String> {
+    /// pnpm 10 loads it once, as the global, and leaves it out. pnpm 9 looks
+    /// at the project's file alone.
+    pub async fn checksum(&self) -> Option<aube_lockfile::pnpm::RecordedHash> {
+        let context = aube_util::engine_context();
         let mut hooked = false;
-        for path in self.ordered() {
+        for path in match context.pnpm_9_checksums {
+            true => self.local.clone(),
+            false => self.ordered(),
+        } {
             match exports_hooks(&path).await {
                 Ok(exports) => hooked |= exports,
                 Err(e) => tracing::warn!(
@@ -291,7 +296,7 @@ impl Pnpmfiles {
         if !hooked {
             return None;
         }
-        let global_hashed = aube_util::engine_context().global_pnpmfile_duplicate_hashed;
+        let global_hashed = context.pnpm_9_checksums || context.global_pnpmfile_duplicate_hashed;
         hash_off_worker(self.hashed_files(global_hashed)).await
     }
 
@@ -1326,7 +1331,7 @@ loadPnpmfile(process.env.AUBE_PNPMFILE)
 "#;
 
 /// `pnpmfile_checksum` on a blocking thread, since it reads with std I/O.
-async fn hash_off_worker(files: Vec<PathBuf>) -> Option<String> {
+async fn hash_off_worker(files: Vec<PathBuf>) -> Option<aube_lockfile::pnpm::RecordedHash> {
     let hashed =
         tokio::task::spawn_blocking(move || aube_lockfile::pnpm::pnpmfile_checksum(&files)).await;
     match hashed {

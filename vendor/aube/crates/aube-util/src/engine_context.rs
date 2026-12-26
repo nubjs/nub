@@ -584,6 +584,11 @@ pub struct EngineContext {
     /// embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub ignored_pnpmfile_keeps_checksum: bool,
 
+    /// Whether a `pnpm-lock.yaml` has the checksums of pnpm 9 and older, of each patch,
+    /// the `packageExtensions` and the pnpmfile. pnpm 10 changed all of them, and either
+    /// refuses a frozen install with the other's; an embedder mirroring pnpm 9 sets it.
+    pub pnpm_9_checksums: bool,
+
     /// Whether a `pnpm-lock.yaml` names a patch's file beside its hash, as pnpm 9
     /// and 10 write and require it. pnpm 11 reads that and writes the hash alone;
     /// an embedder mirroring it sets it `false`.
@@ -1089,6 +1094,7 @@ impl Default for EngineContext {
             pins_github_tag_ids: false,
             declared_pnpm: None,
             ignored_pnpmfile_keeps_checksum: true,
+            pnpm_9_checksums: false,
             patches_record_path: true,
             global_pnpmfile_duplicate_hashed: true,
             lockfile_dir_moves_named_pnpmfiles: true,

@@ -16236,6 +16236,7 @@ fn registry_for_patches_of_yarn() -> Registry {
         manager("bun@1.5.0"),
         manager("npm@11.21.3"),
         manager("npm@12.2.3"),
+        manager("pnpm@9.15.9"),
         manager("pnpm@10.34.4"),
         manager("pnpm@11.29.1"),
         manager("yarn@1.22.22"),
@@ -16532,7 +16533,7 @@ fn project_with_patches(registry: &Registry, manager: &str, patches: Value) -> P
     });
     let patches = json!({ "patchedDependencies": patches });
     match manager {
-        "pnpm@10.34.4" => manifest["pnpm"] = patches,
+        "pnpm@9.15.9" | "pnpm@10.34.4" => manifest["pnpm"] = patches,
         "pnpm@11.29.1" => project.write("pnpm-workspace.yaml", &patches.to_string()),
         _ => manifest["patchedDependencies"] = patches["patchedDependencies"].clone(),
     }
@@ -27454,6 +27455,179 @@ fn an_update_that_a_patch_refuses_changes_no_file() {
     for (file, before) in files.iter().zip(before) {
         assert_eq!(project.read(file), before, "{file}");
     }
+}
+
+/// pnpm 10 changed how each checksum in its lockfile is made, and a frozen install of
+/// pnpm 9 or 10 refuses those of the other. These are the ones that pnpm 9.15.9 and
+/// 10.34.10 write for these files. Nub used to write pnpm 10's in every project, so a
+/// pnpm 9 project's frozen install takes those too, and the next plain one replaces them.
+#[test]
+fn a_lockfile_has_the_checksums_of_the_projects_pnpm() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "is-number@7.0.0",
+            source: "/*!\n */\n",
+            ..Default::default()
+        },
+        Package {
+            spec: "isarray@2.0.5",
+            ..Default::default()
+        },
+    ]);
+    let pnpm_9 = [
+        "7542a14eea88771fe8914a10088bae92",
+        "whstzl4b4oyx7txg2xqxliuchq",
+        "vaomgfo2tntqtdlzzzjkp66wwq",
+    ];
+    let pnpm_10 = [
+        "sha256-vEDI6dcpCgFwIpOtdGvhVtTOARRqtQblB3hRg0pAbsA=",
+        "sha256-sg5AWGIQR8R+Vnl0DynKv3ft2T2rt9eG/w9BNLk21us=",
+        "1a72dd5d2472e393b437c7423fd181990431dbb5e2b789002c893b20416cb523",
+    ];
+    let checksums = |project: &Project| {
+        let lockfile = project.read("pnpm-lock.yaml");
+        [
+            "packageExtensionsChecksum: ",
+            "pnpmfileChecksum: ",
+            "hash: ",
+        ]
+        .map(|key| {
+            let row = lockfile.split_once(key).expect(key).1;
+            row.lines().next().unwrap().to_string()
+        })
+    };
+    let project = registry.project();
+    project.write(
+        "is-number.patch",
+        "diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n\
+         @@ -1,1 +1,2 @@\n+// patched\n /*!\n",
+    );
+    project.write(
+        ".pnpmfile.cjs",
+        "module.exports = { hooks: { readPackage(p) { return p } } }\n// é\n",
+    );
+    let declare = |pin: Value| {
+        let mut manifest = json!({
+            "name": "a", "version": "1.0.0", "private": true,
+            "dependencies": { "is-number": "7.0.0" },
+            "pnpm": {
+                "patchedDependencies": { "is-number@7.0.0": "is-number.patch" },
+                "packageExtensions": {
+                    "zeta": { "peerDependencies": { "b": "*", "a": "*" } },
+                    "is-number@7": {
+                        "dependencies": { "isarray": "^2.0.0" },
+                        "peerDependenciesMeta": { "é": { "optional": true } },
+                    },
+                },
+            },
+        });
+        for (key, value) in pin.as_object().unwrap() {
+            manifest[key] = value.clone();
+        }
+        project.write("package.json", &manifest.to_string());
+    };
+    let dev_engines =
+        |range| json!({ "devEngines": { "packageManager": { "name": "pnpm", "version": range } } });
+
+    declare(json!({ "packageManager": "pnpm@10.34.10" }));
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(checksums(&project), pnpm_10);
+    declare(json!({ "packageManager": "pnpm@9.15.9" }));
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(checksums(&project), pnpm_10);
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(checksums(&project), pnpm_9);
+
+    // Where the project doesn't say which pnpm it has, the lockfile does.
+    for pin in [
+        json!({ "packageManager": "pnpm@9.15.9" }),
+        json!({}),
+        dev_engines("^9 || ^10"),
+        dev_engines("^9"),
+    ] {
+        declare(pin.clone());
+        project.nub(&["install", "--frozen-lockfile"]);
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["update"]);
+        assert_eq!(checksums(&project), pnpm_9, "{pin}");
+    }
+    declare(dev_engines(">=10"));
+    assert!(
+        !project
+            .run(&["install", "--frozen-lockfile"])
+            .status
+            .success()
+    );
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(checksums(&project), pnpm_10);
+}
+
+/// A frozen install of pnpm 9 refuses the checksums that all others make, and theirs refuses
+/// those of pnpm 9. So a switch to or from it writes them anew.
+#[test]
+fn a_switch_writes_the_checksums_as_the_next_package_manager_makes_them() {
+    let registry = registry_for_patches_of_yarn();
+    let (pnpm_9, pnpm_10) = ("pnpm@9.15.9", "pnpm@10.34.4");
+    let checksums = |project: &Project, lockfile: &str| {
+        let lockfile = project.read(lockfile);
+        let lines = lockfile
+            .lines()
+            .filter_map(|line| line.trim().split_once(": "));
+        let of = |name| {
+            lines
+                .clone()
+                .filter(move |it| it.0 == name)
+                .map(|it| it.1.len())
+        };
+        let of = |name| of(name).collect::<Vec<_>>();
+        (of("hash"), of("packageExtensionsChecksum"))
+    };
+    let md5 = (vec![26, 26], vec![32]);
+    let sha256 = (vec![64, 64], vec![51]);
+    let patches = json!({ "direct@1.0.0": "direct.patch", "real@1.0.0": "real.patch" });
+    let project = |from: &str| {
+        let project = project_with_patches(&registry, from, patches.clone());
+        let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        let extensions = json!({ "direct@1": { "dependencies": { "deep": "1.0.0" } } });
+        manifest["pnpm"]["packageExtensions"] = extensions;
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install"]);
+        project
+    };
+    for (steps, lockfile, expected) in [
+        (vec!["nub"], "nub.lock", Some(&sha256)),
+        (vec!["nub", pnpm_9], "pnpm-lock.yaml", Some(&md5)),
+        (vec!["nub", pnpm_10], "pnpm-lock.yaml", Some(&sha256)),
+        (vec!["bun@1.5.0"], "bun.lock", None),
+        (vec!["bun@1.5.0", pnpm_9], "pnpm-lock.yaml", None),
+        (vec!["npm@12.2.3"], "package-lock.json", None),
+    ] {
+        let about = format!("pnpm 9 to {}", steps.join(" to "));
+        let project = project(pnpm_9);
+        assert_eq!(checksums(&project, "pnpm-lock.yaml"), md5);
+        let told: String = steps
+            .iter()
+            .map(|to| project.nub(&["pm", "use", to]))
+            .collect();
+        if let Some(expected) = expected {
+            assert_eq!(&checksums(&project, lockfile), expected, "{about}: {told}");
+        } else if lockfile == "pnpm-lock.yaml" {
+            assert_eq!(checksums(&project, lockfile).0, md5.0, "{about}: {told}");
+        }
+        let written = files_of(&project.dir);
+        project.nub(&["ci"]);
+        let loaded = ["direct", "renamed"].map(|name| project.load(name));
+        assert_eq!(loaded, ["direct", "real"], "{about}");
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(files_of(&project.dir), written, "{about}: {told}");
+    }
+
+    // A patch that changed before the switch still is another one after it.
+    let changed = project(pnpm_9);
+    changed.write("direct.patch", &adds_patched_txt("changed"));
+    changed.nub(&["pm", "use", "nub"]);
+    let refused = changed.nub_fails(&["ci"]);
+    assert!(refused.contains("patch file contents changed"), "{refused}");
 }
 
 /// The hash of a patched package goes wherever its peers are spelled out, in the
