@@ -29,6 +29,7 @@ mod lifecycle;
 mod link;
 mod lockfile_write_overlap;
 mod materialize;
+mod old_tree;
 // `pub` (not `pub(crate)`) so an embedder whose `current_exe()` is the binary
 // the lazy node-gyp shim re-execs can reach `bootstrap_node_gyp` to service
 // the re-entry by module path as well as through `embed`. Standalone aube
@@ -79,6 +80,7 @@ pub(crate) use lifecycle::{
     run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
 use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
+use old_tree::OldTree;
 pub(crate) use resolve::lockfile_to_update;
 pub use resolve::{
     adapt_projects, backfill_imported_graph, members_to_link, prepare_to_convert, record_overrides,
@@ -1198,6 +1200,17 @@ async fn run_inner(
             relinked_importers,
         )
     };
+    let old_tree = if opts.clean {
+        let importers = manifests.iter().map(|(importer, _)| importer.as_str());
+        let root = std::collections::BTreeSet::from([".".to_string()]);
+        let selected = match per_project_write_selection.as_ref() {
+            None if has_workspace && !link_all_workspace_importers => Some(&root),
+            selected => selected,
+        };
+        OldTree::find(&cwd, &modules_dir_name, &aube_dir, importers, selected)?
+    } else {
+        OldTree::default()
+    };
     let (build_policy, policy_warnings) =
         if let Some(override_policy) = opts.build_policy_override.as_deref() {
             (override_policy.clone(), Vec::new())
@@ -1724,7 +1737,35 @@ async fn run_inner(
     let legacy_peer_deps = aube_util::engine_context().legacy_peer_deps;
     let removes_outdated_entries =
         link::removes_outdated_entries(&settings_ctx, resolved_node_linker, &opts);
-    let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
+    // `effective_gvs`, not the raw `requested_gvs`: the callee only compares its
+    // argument against the on-disk tree, so passing the raw request is what
+    // produced the spurious `disabled → enabled` wipe (#71). The reset itself
+    // waits until just before the link phase (#841).
+    let cleans_store = old_tree.holds(&aube_dir);
+    let pending_mode_reset = if cleans_store {
+        None
+    } else {
+        gvs::PendingModeReset::detect(
+            &cwd,
+            &aube_dir,
+            &modules_dir_name,
+            effective_gvs,
+            &settings_ctx,
+        )
+    };
+    let store_goes = cleans_store || pending_mode_reset.is_some();
+    let mut relinked_importers =
+        workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
+    if pending_mode_reset.is_some() {
+        // The links of every member lead to packages that go.
+        let has_links = |importer: &&String| {
+            importer_project_dir(&cwd, importer)
+                .join(&modules_dir_name)
+                .is_dir()
+        };
+        let importers = manifests.iter().map(|(importer, _)| importer);
+        relinked_importers.extend(importers.filter(has_links).cloned());
+    }
     // A member relinked from this resolution gets its lockfile rewritten to
     // match, or the next `prune` would read the old one.
     let lockfile_write_selection = per_project_write_selection.as_ref().map(|selected| {
@@ -1758,21 +1799,8 @@ async fn run_inner(
             aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
         }),
     };
-    // `effective_gvs`, not the raw `requested_gvs`: the callee only compares its
-    // argument against the on-disk tree, so passing the raw request is what
-    // produced the spurious `disabled → enabled` wipe (#71). The reset itself
-    // waits until just before the link phase (#841).
-    let pending_mode_reset = gvs::PendingModeReset::detect(
-        &cwd,
-        &aube_dir,
-        &modules_dir_name,
-        effective_gvs,
-        &settings_ctx,
-    );
-    let mode_reset_pending = pending_mode_reset.is_some();
     // The flat layout has no store in the project to fill ahead of the link phase.
-    let skip_prewarm =
-        mode_reset_pending || resolved_node_linker == aube_linker::NodeLinker::Hoisted;
+    let skip_prewarm = store_goes || resolved_node_linker == aube_linker::NodeLinker::Hoisted;
 
     // The fetch-pipelined materializer (`spawn_gvs_prewarm`) must target the
     // SAME virtual store the link phase reads from, or its work is wasted and
@@ -2466,7 +2494,7 @@ async fn run_inner(
                 // always disables it: the entry on disk was linked against a
                 // different store.
                 /*already_linked_shortcut=*/
-                (!(mode_reset_pending
+                (!(store_goes
                     || explicit_store_dir_override
                     || has_workspace && warm_store_verify()))
                 .then_some(&lock_virtual_store_plan),
@@ -3725,7 +3753,7 @@ async fn run_inner(
                         // above: re-enable the workspace `AlreadyLinked`
                         // shortcut only under fast-trust.
                         /*already_linked_shortcut=*/
-                        (!(mode_reset_pending
+                        (!(store_goes
                             || explicit_store_dir_override
                             || has_workspace && warm_store_verify()))
                         .then_some(&materialize_virtual_store_plan),
@@ -3901,8 +3929,8 @@ async fn run_inner(
     let node_version = crate::engines::effective_node_version(node_version_override.as_deref());
     let build_node_version = crate::engines::build_node_version();
     crate::engines::run_checks(
-        // While a mode reset is pending the tree on disk is the old one.
-        (!mode_reset_pending).then_some(aube_dir.as_path()),
+        // The tree on disk is the old one.
+        (!store_goes).then_some(aube_dir.as_path()),
         &manifest,
         &manifests,
         &graph_for_link,
@@ -3946,13 +3974,18 @@ async fn run_inner(
         inherited_picks,
     )?;
     // Every pre-link gate has passed: only now is it safe to drop a tree
-    // linked under the other virtual-store mode (#841).
-    if let Some(reset) = pending_mode_reset {
+    // linked under the other virtual-store mode (#841), or the one that a
+    // clean install replaces.
+    let kept_dirs = || {
         let mut keep = vec![store.store_v1_dir(), store.virtual_store_dir()];
         let projects = lockfile_projects.iter();
         keep.extend(projects.filter_map(|dir| aube_lockfile::kept_lockfile_dir(dir)));
-        reset.reset(&keep)?;
+        keep
+    };
+    if let Some(reset) = pending_mode_reset {
+        reset.reset(&kept_dirs())?;
     }
+    old_tree.remove(&cwd, kept_dirs, write_kind)?;
     let tree_change = crate::state::TreeChange::begin(&cwd)
         .into_diagnostic()
         .wrap_err("failed to mark the install as unfinished")?;

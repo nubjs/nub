@@ -8733,6 +8733,229 @@ fn an_unreadable_lockfile_of_the_workspace_stops_a_command_in_a_project() {
     }
 }
 
+/// Whatever stops a clean install before it links, the packages of every project stay as
+/// they were.
+#[test]
+fn a_clean_install_that_fails_leaves_every_project_working() {
+    let registry = two_releases_of_each();
+    let depends = |name: &str| json!({ "dependencies": { name: "^1.0.0" } });
+    for (file, manager) in FORMATS {
+        let project = registry.workspace(manager, &depends("direct"), &[("a", depends("left"))]);
+        let a = project.member("a");
+        project.nub(&["install"]);
+        let marks = [&project, &a].map(|it| it.dir.join("node_modules/mark"));
+        let mark = || {
+            marks
+                .iter()
+                .for_each(|it| std::fs::create_dir_all(it).unwrap())
+        };
+        mark();
+
+        let files = [file, "package.json", "packages/a/package.json"];
+        let [lockfile, root, member] = files.map(|file| project.read(file));
+        let edited = |manifest: &str, field: &str, value: Value| {
+            let mut manifest: Value = serde_json::from_str(manifest).unwrap();
+            manifest[field] = value;
+            manifest.to_string()
+        };
+        let more = |name: &str| json!({ name: "^1.0.0", "right": "^1.0.0" });
+        let conflict = format!("<<<<<<< HEAD\n{lockfile}=======\n{lockfile}>>>>>>> theirs\n");
+        for (why, file, text) in [
+            (
+                "cut off",
+                files[0],
+                lockfile[..lockfile.len() * 2 / 3].into(),
+            ),
+            ("conflict", files[0], conflict),
+            (
+                "root",
+                files[1],
+                edited(&root, "dependencies", more("direct")),
+            ),
+            (
+                "project",
+                files[2],
+                edited(&member, "dependencies", more("left")),
+            ),
+            ("no JSON", files[1], "{".into()),
+            ("no JSON in the project", files[2], "{".into()),
+            (
+                "script",
+                files[1],
+                edited(&root, "scripts", json!({ "preinstall": "exit 3" })),
+            ),
+            ("archive", files[1], root.clone()),
+        ] {
+            let before = project.read(file);
+            project.write(file, &text);
+            let mut ci = project.command(&["ci"]);
+            if why == "archive" {
+                registry.answer(404, &["deep@1.1.0"]);
+                ci.envs(scratch::home_env(&project.home.join("another")));
+            }
+            let out = ci.env("CI", "true").output().unwrap();
+            registry.answer(404, &[]);
+            project.write(file, &before);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{manager} {why}:\n{stderr}");
+            let stays = marks.iter().all(|it| it.exists());
+            assert!(stays, "{manager} {why}:\n{stderr}");
+            assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{manager} {why}");
+            assert_eq!(a.load("left"), "1.1.0", "{manager} {why}");
+        }
+
+        project.nub(&["ci"]);
+        assert!(!marks.iter().any(|it| it.exists()), "{manager}");
+        assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{manager}");
+        assert_eq!(a.load("left"), "1.1.0", "{manager}");
+    }
+}
+
+/// With a filter, a clean install replaces the packages of the projects that it selects. The
+/// others go on working, also where the packages move from the shared store into the project.
+#[test]
+fn a_clean_install_leaves_the_projects_alone_that_a_filter_leaves_out() {
+    let registry = two_releases_of_each();
+    let depends = |name: &str| json!({ "dependencies": { name: "^1.0.0" } });
+    let members = [("a", depends("left")), ("b", depends("right"))];
+    for (file, manager) in FORMATS {
+        let project = registry.workspace(manager, &depends("direct"), &members);
+        let (a, b) = (project.member("a"), project.member("b"));
+        project.nub(&["install"]);
+        let sweeps = ["package-lock.json", "bun.lock"].contains(&file);
+        for (filter, cleaned) in [("app", "."), ("a", "a"), ("none", "")] {
+            for moves in [false, true] {
+                match moves {
+                    // The last install leaves out `b`, whose links lead to the same store.
+                    true => {
+                        project.nub_shared_store(&["install", "--force"]);
+                        project.nub_shared_store(&["install", "--force", "--filter", "a"]);
+                    }
+                    false => project.nub_shared_store(&["ci"]),
+                }
+                let places = [(".", &project), ("a", &a), ("b", &b)];
+                let mark = |it: &Project| it.dir.join("node_modules/mark");
+                let cache = |it: &Project| it.dir.join("node_modules/.vite");
+                for (_, it) in places {
+                    std::fs::create_dir_all(mark(it)).unwrap();
+                    std::fs::create_dir_all(cache(it)).unwrap();
+                }
+                project.nub(&["ci", "--filter", filter]);
+                let why = format!("{file} --filter {filter}, moves: {moves}");
+                for (place, it) in places {
+                    let is_cleaned = place == cleaned;
+                    // The root's folder holds the packages that move.
+                    if moves && place == "." {
+                        continue;
+                    }
+                    let takes_all = is_cleaned && file == "package-lock.json";
+                    assert_eq!(cache(it).exists(), !takes_all, "{why}: {place}");
+                    // In npm and Bun projects, an install sweeps the folders that it fills.
+                    if !sweeps {
+                        assert_eq!(mark(it).exists(), !is_cleaned, "{why}: {place}");
+                    }
+                }
+                assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{why}");
+                assert_eq!(a.load("left"), "1.1.0", "{why}");
+                assert_eq!(b.load("right"), "1.1.0", "{why}");
+            }
+        }
+
+        // One that was never installed stays so.
+        let project = registry.workspace(manager, &depends("direct"), &members);
+        project.nub_shared_store(&["install", "--filter", "a"]);
+        project.nub(&["ci", "--filter", "a"]);
+        assert_eq!(project.member("a").load("left"), "1.1.0", "{file}");
+        let modules = project.member("b").dir.join("node_modules");
+        assert!(!modules.exists(), "{file}");
+    }
+}
+
+/// Where a removal fails halfway, the next install doesn't take what is left for a whole tree.
+/// Under the hoisted linker, it still knows whose packages are in the root's folder.
+#[cfg(unix)]
+#[test]
+fn an_install_repairs_what_a_failed_removal_leaves() {
+    use std::os::unix::fs::PermissionsExt;
+    let registry = two_releases_of_each();
+    let depends = |name: &str| json!({ "dependencies": { name: "^1.0.0" } });
+    let members = [("a", depends("left")), ("b", depends("right"))];
+    let both: &[&str] = &["--filter", "a", "--filter", "b"];
+    for (_, manager) in FORMATS {
+        for (linker, cleaned, linked) in [
+            ("isolated", &[][..], &[][..]),
+            ("isolated", both, both),
+            ("hoisted", both, &both[..2]),
+        ] {
+            let why = format!("{manager}, {linker}, {cleaned:?}");
+            let project = registry.workspace(manager, &depends("direct"), &members);
+            let (a, b) = (project.member("a"), project.member("b"));
+            project.configure(&format!("node-linker={linker}"));
+            project.nub(&["install"]);
+            // The last project's, so that the packages of the others are gone by then.
+            let held = b.dir.join("node_modules/held");
+            std::fs::create_dir_all(&held).unwrap();
+            std::fs::write(held.join("file"), "").unwrap();
+            let allow = |mode| std::fs::set_permissions(&held, PermissionsExt::from_mode(mode));
+            allow(0o555).unwrap();
+            // Root removes it all the same.
+            if std::fs::write(held.join("more"), "").is_ok() {
+                return;
+            }
+            let stderr = project.nub_fails(&[&["ci"], cleaned].concat());
+            allow(0o755).unwrap();
+            assert!(stderr.contains("failed to remove"), "{why}: {stderr}");
+
+            project.nub(&[&["install"], linked].concat());
+            assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{why}");
+            assert_eq!(a.load("left"), "1.1.0", "{why}");
+            assert_eq!(b.load("right"), "1.1.0", "{why}");
+        }
+    }
+}
+
+/// Without a filter, `recursive-install=false` limits an install to the root.
+#[test]
+fn a_clean_install_of_the_root_alone_leaves_the_other_projects() {
+    let registry = two_releases_of_each();
+    let depends = |name: &str| json!({ "dependencies": { name: "^1.0.0" } });
+    let project = registry.workspace("", &depends("direct"), &[("a", depends("left"))]);
+    let a = project.member("a");
+    project.nub(&["install"]);
+    project.configure("recursive-install=false");
+    let [root, member] = [&project, &a].map(|it| it.dir.join("node_modules/mark"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&member).unwrap();
+    project.nub(&["ci"]);
+    assert!(!root.exists() && member.exists());
+    assert_eq!(project.load("direct"), "1.1.0,1.1.0");
+    assert_eq!(a.load("left"), "1.1.0");
+}
+
+/// The project's own scripts run ahead of the install, as in a plain one. What npm recorded
+/// about its tree goes with the tree.
+#[test]
+fn what_a_preinstall_puts_into_node_modules_outlives_the_clean_install() {
+    let registry = two_releases_of_each();
+    for (_, manager) in &FORMATS[..2] {
+        let script = "node -e \"fs.mkdirSync('node_modules/made', { recursive: true })\"";
+        let project = registry.project();
+        project.depend(manager, &["direct"]);
+        let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        manifest["scripts"] = json!({ "preinstall": script });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install"]);
+        std::fs::remove_dir(project.dir.join("node_modules/made")).unwrap();
+        std::fs::create_dir(project.dir.join("node_modules/old")).unwrap();
+        project.write("node_modules/.package-lock.json", "{}");
+        project.nub(&["ci"]);
+        let there = |name: &str| project.dir.join("node_modules").join(name).exists();
+        assert!(there("made") && !there("old"), "{manager}");
+        assert!(!there(".package-lock.json"), "{manager}");
+        assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{manager}");
+    }
+}
+
 /// Of two versions that the lockfile has, the one tagged `latest` goes to a range that comes
 /// along, although the other is higher. A dedupe writes that down for a project's own
 /// dependency, too. Before one, a later pnpm gives a project the highest that is locked.
