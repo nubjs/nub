@@ -25,6 +25,9 @@ pub struct DatabasePeers<'a> {
 enum Owner<'g> {
     Importer(&'g [DirectDep]),
     Package(&'g str, &'g LockedPackage),
+    /// A package it was installed for as a peer. What that one depends on is below it, and
+    /// a peer comes from above it.
+    Consumer(&'g str),
 }
 
 impl DatabasePeers<'_> {
@@ -98,13 +101,26 @@ impl DatabasePeers<'_> {
                 owners.entry(&dep.dep_path).or_default().push(owner);
             }
         }
+        let mut bound_peers = Vec::new();
         for (key, pkg) in &graph.packages {
             for (name, tail) in &pkg.dependencies {
-                if let Some((dependency, _)) = target(name, tail) {
+                let Some((dependency, _)) = target(name, tail) else {
+                    continue;
+                };
+                if pkg.is_own_dependency(name) {
                     let owner = Owner::Package(key, pkg);
                     owners.entry(dependency).or_default().push(owner);
+                } else {
+                    bound_peers.push((dependency, key));
                 }
             }
+        }
+        // Something on the way to the consumer has the peer, which makes that its owner.
+        // Only a peer that was installed for want of one has none.
+        bound_peers.retain(|(peer, _)| !owners.contains_key(peer.as_str()));
+        for (peer, consumer) in bound_peers {
+            let owner = Owner::Consumer(consumer);
+            owners.entry(peer).or_default().push(owner);
         }
         let root = graph.importers.get(".");
         let root = root.filter(|_| self.resolve_from_workspace_root);
@@ -132,6 +148,10 @@ impl DatabasePeers<'_> {
                                     None
                                 }
                             },
+                            Owner::Consumer(key) => {
+                                above.extend(seen.insert(*key).then_some(*key));
+                                None
+                            }
                         };
                         providers.extend(provider.map(|(key, pkg)| (key.as_str(), pkg)));
                     }

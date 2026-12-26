@@ -46,7 +46,7 @@ use aube_util::PeerHoisting;
 use bind::{Binding, Reached};
 pub use database::DatabasePeers;
 use own::OwnDependency;
-pub(crate) use own::{restore_own_peers, take_own_peers};
+pub(crate) use own::{peers_in_scope, restore_own_peers, take_own_peers};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A peer dependency whose declared range doesn't match the version the

@@ -36,6 +36,19 @@ impl Resolver {
         !self.auto_install_peers || (optional && !self.optional_peer_replaces_dependency())
     }
 
+    pub(crate) fn peer_options(&self) -> PeerContextOptions {
+        PeerContextOptions {
+            dedupe_peer_dependents: self.dedupe_peer_dependents,
+            dedupe_peers: self.dedupe_peers,
+            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
+            peers_suffix_max_length: self.peers_suffix_max_length,
+            hoisting: self.peer_hoisting,
+            auto_install_peers: self.auto_install_peers,
+            optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
+            parent_replaces_dependency: false,
+        }
+    }
+
     /// Resolve all dependencies from a package.json.
     ///
     /// Uses batch-parallel BFS: each "wave" drains the queue, identifies
@@ -446,16 +459,7 @@ impl Resolver {
             canonical.merge_registries();
         }
 
-        let peer_options = PeerContextOptions {
-            dedupe_peer_dependents: self.dedupe_peer_dependents,
-            dedupe_peers: self.dedupe_peers,
-            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
-            peers_suffix_max_length: self.peers_suffix_max_length,
-            hoisting: self.peer_hoisting,
-            auto_install_peers: self.auto_install_peers,
-            optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
-            parent_replaces_dependency: false,
-        };
+        let peer_options = self.peer_options();
 
         // Second pass: temporarily hoist every auto-installed peer to its
         // importer's direct deps so the peer-context pass below resolves

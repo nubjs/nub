@@ -34,6 +34,7 @@ use crate::locked_versions::warn_undated;
 use crate::named_registry::{abandoned_packages, is_from, misplaced_packages};
 use crate::package_ext::apply_package_extensions;
 use crate::peer_context::ProjectCopies;
+use crate::peer_context::peers_in_scope;
 use crate::semver_util::{
     AgeGateCause, AgeVerdict, PickResult, PublishTimes, Regime, classify_regime, is_newer,
     is_semver_range, peer_version_range, pick_version, range_resolves_via_dist_tag,
@@ -306,8 +307,10 @@ pub(crate) struct ResolveDriver<'a> {
     deferred_peers: Vec<RecordedPeer>,
     /// The versions importers depend on directly, by name, for [`Self::deferred_peers`].
     importer_versions: Option<FxHashMap<String, Vec<String>>>,
-    /// See [`Self::lost_provider`], by name.
-    lost_providers: FxHashMap<String, bool>,
+    /// See [`Self::is_dropped`], by name.
+    dropped: FxHashMap<String, bool>,
+    /// See [`Self::has_left_scope`], by package and peer.
+    left_scope: FxHashMap<(String, String), bool>,
     /// The versions [`Self::deferred_peers`] took from the lockfile because nothing
     /// resolved was in range, by name.
     lockfile_only_versions: FxHashMap<String, FxHashSet<String>>,
@@ -589,7 +592,8 @@ impl<'a> ResolveDriver<'a> {
             deferred_database_edges: Vec::new(),
             deferred_peers: Vec::new(),
             importer_versions: None,
-            lost_providers: FxHashMap::default(),
+            dropped: FxHashMap::default(),
+            left_scope: FxHashMap::default(),
             lockfile_only_versions: FxHashMap::default(),
             published_by,
             time_cutoff: None,
@@ -3291,6 +3295,27 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Park the peer of `edge`, whose provider is gone, as that of a package that isn't
+    /// locked.
+    fn park_lost_peer(&mut self, edge: ResolveTask, range: String) {
+        let Some(parent) = edge.parent else {
+            return;
+        };
+        self.parked_peers_checked = None;
+        self.parked_peers.push(ResolveTask {
+            auto_peer: true,
+            ..ResolveTask::transitive(
+                edge.name,
+                range,
+                DepType::Production,
+                parent,
+                edge.importer,
+                edge.ancestors,
+                edge.blocks,
+            )
+        });
+    }
+
     /// The names whose version in the workspace root serves every project. npm takes
     /// one only in range, which is known once the root is resolved: `try_root_peer`.
     fn root_provided_peers(&self) -> &BTreeSet<String> {
@@ -4579,7 +4604,7 @@ impl<'a> ResolveDriver<'a> {
         }
         // A workspace link or local path has no version to judge.
         if shared && node_semver::Version::parse(plain_version(version)).is_err() {
-            return None;
+            return Some(RecordedBinding::Linked);
         }
         match self.locked_peer(name, &range) {
             Some(provider) => {
@@ -4625,12 +4650,20 @@ impl<'a> ResolveDriver<'a> {
         // nothing provides the peer. As that depends on where the package is, it goes to
         // the peer pass, as on a fresh resolve. A peer alone is bound again.
         let optional = self.parent_names_optional_peer(&edge);
-        if self.resolver.restores_dependency(optional) && self.lost_provider(&edge.name) {
+        let is_linked = matches!(binding, RecordedBinding::Linked);
+        let restores = is_linked || self.resolver.restores_dependency(optional);
+        if restores && self.lost_provider(&edge) {
+            if is_linked && self.installs_peer_instead(optional) {
+                self.park_lost_peer(edge, range);
+                return Ok(());
+            }
             match self.own_dependency(&edge).await? {
                 OwnDependency::Range(dep_type, range) => {
                     self.queue_own_dependency(edge, dep_type, range);
                     return Ok(());
                 }
+                // No project that is left has the folder for others to share.
+                OwnDependency::No if is_linked => return Ok(()),
                 // pnpm installs nothing for such a peer, whether the lockfile has it or not.
                 OwnDependency::No if !self.resolver.auto_install_peers => return Ok(()),
                 OwnDependency::No if binding.is_kept() => {
@@ -4646,6 +4679,7 @@ impl<'a> ResolveDriver<'a> {
             }
         }
         match binding {
+            RecordedBinding::Linked => self.queue.push_back(edge),
             // An edge in range outranks an importer's own version out of range, which
             // pnpm binds, so it goes when an importer has one.
             RecordedBinding::InRange => {
@@ -4752,13 +4786,17 @@ impl<'a> ResolveDriver<'a> {
             .is_some_and(|parent| peer_is_optional(parent, &edge.name))
     }
 
-    /// Whether a project or a package that depends on `name` in the lockfile no longer does,
-    /// so that a peer of that name can have lost what provided it.
-    fn lost_provider(&mut self, name: &str) -> bool {
-        if let Some(lost) = self.lost_providers.get(name) {
-            return *lost;
+    /// Whether what provided the peer `edge` in the lockfile can be gone.
+    fn lost_provider(&mut self, edge: &ResolveTask) -> bool {
+        self.is_dropped(&edge.name) || self.has_left_scope(edge)
+    }
+
+    /// Whether a project or a package that depends on `name` in the lockfile no longer does.
+    fn is_dropped(&mut self, name: &str) -> bool {
+        if let Some(dropped) = self.dropped.get(name) {
+            return *dropped;
         }
-        let lost = self.existing.is_some_and(|locked| {
+        let dropped = self.existing.is_some_and(|locked| {
             let mut projects = locked.importers.iter();
             let mut packages = locked.packages.values();
             projects.any(|(path, deps)| {
@@ -4771,8 +4809,50 @@ impl<'a> ResolveDriver<'a> {
                     && !now.is_some_and(|package| package.dependencies.contains_key(name))
             })
         });
-        self.lost_providers.insert(name.to_string(), lost);
-        lost
+        self.dropped.insert(name.to_string(), dropped);
+        dropped
+    }
+
+    /// Whether the package of the peer `edge` has [the peer in scope](peers_in_scope) in the
+    /// lockfile and no longer does, for it is reached another way now.
+    fn has_left_scope(&mut self, edge: &ResolveTask) -> bool {
+        let (Some(parent), Some(locked)) = (&edge.parent, self.existing) else {
+            return false;
+        };
+        let peer = (parent.clone(), edge.name.clone());
+        if let Some(left) = self.left_scope.get(&peer) {
+            return *left;
+        }
+        // All that wait at once, since each look walks both trees.
+        let mut peers: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+        let waiting = self.deferred_peers.iter().map(|peer| &peer.edge);
+        for edge in waiting.chain([edge]) {
+            let parent = edge.parent.as_deref().unwrap_or_default();
+            peers.entry(parent).or_default().push(&edge.name);
+        }
+        let of_locked = locked.packages.keys().map(String::as_str);
+        let of_locked = of_locked.filter_map(|key| Some((key, peers.get(without_peers(key))?)));
+        let of_locked = of_locked.map(|(key, names)| (key, names.clone())).collect();
+
+        let options = self.resolver.peer_options();
+        let installed = crate::AutoInstalledPeers::new();
+        let (projects, packages) = (&locked.importers, &locked.packages);
+        let before = peers_in_scope(projects, packages, &of_locked, &installed, &options);
+        let before = before.into_iter();
+        let before = before.map(|(key, name)| (without_peers(key), name));
+        let before: FxHashSet<_> = before.collect();
+        let (projects, packages) = (&self.importers, &self.resolved);
+        let now = peers_in_scope(projects, packages, &peers, &installed, &options);
+
+        let peers = peers.iter();
+        let peers =
+            peers.flat_map(|(parent, names)| names.iter().map(move |name| (*parent, *name)));
+        for peer in peers {
+            let left = before.contains(&peer) && !now.contains(&peer);
+            let peer = (peer.0.to_string(), peer.1.to_string());
+            self.left_scope.insert(peer, left);
+        }
+        self.left_scope[&peer]
     }
 
     fn importer_versions(&mut self) -> &FxHashMap<String, Vec<String>> {
@@ -5444,6 +5524,8 @@ enum OwnDependency {
 enum RecordedBinding {
     /// Every variant recorded this version, and it is in range.
     InRange,
+    /// Every variant recorded this workspace link or local path.
+    Linked,
     /// The variants differ or the version is out of range, and the lockfile holds
     /// this one in range.
     Replace(String),
@@ -5454,7 +5536,7 @@ enum RecordedBinding {
 
 impl RecordedBinding {
     fn is_kept(&self) -> bool {
-        matches!(self, Self::InRange)
+        matches!(self, Self::InRange | Self::Linked)
     }
 }
 

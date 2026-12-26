@@ -42,7 +42,9 @@ What provided the peer can go again, while the lockfile still has the peer's ver
 | Optional, earlier pnpm | On | The peer's version stays | The peer's version stays |
 | Either, except 12.0 to 12.6 | Off | The dependency is back | The version goes, unless something else needs it |
 
-To see a dependency in a peer of the lockfile, pnpm reads the package's manifest. [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] does so once a project or a package that depended on the name no longer does (`lost_provider`). The dependency is then resolved like any other, and the rules above decide between it and the peer.
+To see a dependency in a peer of the lockfile, pnpm reads the package's manifest. [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] does so once the peer can have lost what provided it (`lost_provider`). That is when a project or a package that depended on the name no longer does, or when the name was in scope of the package in the lockfile and isn't where the package is reached now. The dependency is then resolved like any other, and the rules above decide between it and the peer.
+
+A project of the workspace can provide a peer too, and the lockfile then has a `link:` in the place of a version. No pnpm keeps such a link once the project that had the `workspace:` dependency drops it. The package gets its own dependency back, a required peer is installed from the registry, and an optional one is left out. Before 11.28 and 12.7 pnpm leaves out both the link and the dependency, and Nub installs the dependency there as it does on a fresh resolve.
 
 [[vendor/aube/crates/aube-resolver/src/peer_context/own.rs#take_own_peers]] follows these rules, and leaves the peers that a dependency stands for out of the graph while the others are bound. It differs in one case. Where early pnpm installs neither, Nub keeps the dependency, because the package loads it at run time.
 
@@ -233,7 +235,7 @@ Applied as a peer it would split packages: two members on `typescript` 5.8.3 and
 
 Every install takes this step, on a graph it resolved and on one from a lockfile, whichever package manager wrote that. `loglevel-plugin-prefix` finds `loglevel` after a frozen install from a `package-lock.json` as it does after a fresh one. The database belongs to the running Nub and not to the project, so the install state holds its hash: a Nub with other entries links again.
 
-The target is what the paths to the package provide, and the highest version of those. Binding from the path rather than from anywhere in the graph is deliberate. An edge to a target that only sits on a cousin's path stops the package's phantom eject, which takes the target's `@types` package out of reach: `gradient-string` importing `tinycolor2` goes from resolved to TS7016.
+The target is what the paths to the package provide, and the highest version of those. Binding from the path rather than from anywhere in the graph is deliberate. An edge to a target that only sits on a cousin's path stops the package's phantom eject, which takes the target's `@types` package out of reach: `gradient-string` importing `tinycolor2` goes from resolved to TS7016. A package that has the repaired one as a peer is not on the path either: a peer comes from above its consumer, and what the consumer depends on is below it.
 
 The step comes after the peer pass. In the pass the edge would be a path pnpm does not have: `nx` holds `supports-color` 7 and has an entry for `@nx/js`, so `debug` under `@nx/js` would bind 7 while every other `debug` binds the 8 the hoist chose. It also comes after the platform and `--prod` filters, since an edge would revive what they drop, such as `@img/sharp-wasm32` under `next`. An install takes these steps once for the entries it writes while the downloads run and once for the links it makes at the end, in the one function [[vendor/aube/crates/aube/src/commands/install/mod.rs#filter_graph_for_install]]. An entry of the shared store is named after a hash of what its package links to, so a second order would put a link under a name that stands for none. A hoisted tree gets no edges: there the import finds what npm's layout gives it.
 
@@ -274,5 +276,7 @@ Revision history.
 - 2026-12-23 — Added which version and which optional peers Bun keeps, and what a conversion does with them.
 - 2026-12-23 — The compatibility database's edges are added to the tree of every install and to no lockfile. The page had them added to the resolved graph, and so written into the lockfile.
 - 2026-12-23 — Added how a copy of an injected project is resolved, and when it becomes a link.
+- 2026-12-23 — Added that a package doesn't provide the database's peers to a package that it has as a peer itself.
+- 2026-12-23 — Added a provider that is a project of the workspace, and a package that is reached another way than in the lockfile.
 - 2026-12-23 — Added which of its own peers a project gets from each package manager, and that a conversion adds them.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.
