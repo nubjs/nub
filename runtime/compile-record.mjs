@@ -41,6 +41,7 @@ function publish() {
     requireArg: `--require=${bootstrapPath}`,
     needsChildProcess: false,
     needsWorker: false,
+    hideFetchNames: undefined,
   });
   Object.defineProperty(process, key, {
     value: record,
