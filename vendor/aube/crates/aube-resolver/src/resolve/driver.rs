@@ -34,7 +34,7 @@ use super::fetch::{FetchKey, FetchScheduler, FetchSource, PackumentNeed, TrustHi
 use super::seed::{kept_optional_peers, seed_direct_deps};
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::allowed_sources::SourceNotAllowedDetails;
-use crate::asked::{self, can_stand_for};
+use crate::asked::{self, Overrides, can_stand_for};
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::drop_unresolved;
 use crate::local_source::{
@@ -779,7 +779,7 @@ impl<'a> ResolveDriver<'a> {
             .existing
             .filter(|it| !it.npm_tree.is_empty())
             .map(|existing| {
-                let overrides = self.resolver.overrides_in_effect();
+                let overrides = self.overrides_in_effect();
                 let (projects, blocks) = (&self.importer_idents, &self.importer_blocks);
                 overrides.places(existing, projects, blocks).judged_finds()
             });
@@ -3343,11 +3343,8 @@ impl<'a> ResolveDriver<'a> {
         let Some(value) = self.enter_override(peer, above).0 else {
             return Some(declared.to_string());
         };
-        let value = self
-            .expand_catalog(name, value)
-            .unwrap_or_else(|| value.to_string());
-        let range = if gives_peer_range(&value) {
-            value.as_str()
+        let range = if gives_peer_range(value) {
+            value
         } else {
             declared
         };
@@ -4044,6 +4041,19 @@ impl<'a> ResolveDriver<'a> {
         let links = self.resolver.member_pick == MemberPick::Member
             && self.resolver.links_plain_range(member);
         links.then(found)
+    }
+
+    /// Whether a project links what the workspace has under `name`. One that this resolve
+    /// leaves alone does as the lockfile says.
+    fn is_linked(&self, name: &str) -> bool {
+        let mut links = self.importer_member_links.values();
+        let locked = self.existing.into_iter().flat_map(|it| &it.importers);
+        let mut kept = locked
+            .filter(|(importer, _)| !self.importers.contains_key(*importer))
+            .flat_map(|(_, rows)| rows);
+        let is_link = |spec: &str| spec.starts_with("workspace:");
+        links.any(|of_project| of_project.contains_key(name))
+            || kept.any(|row| row.name == name && row.specifier.as_deref().is_some_and(is_link))
     }
 
     /// The member to weigh against the registry's package, by one of pnpm's
@@ -5657,7 +5667,7 @@ impl<'a> ResolveDriver<'a> {
             range,
             is_peer: false,
         };
-        let overrides = self.resolver.overrides_in_effect();
+        let overrides = self.overrides_in_effect();
         overrides.wanted(declared, held, above).0.is_none()
     }
 
@@ -5740,11 +5750,20 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
-    /// The value the override that applies to `declared` gives it, and the nested
-    /// ones in force below; see [`override_rule::OverrideSelection::enter`].
+    /// The value the override that applies to `declared` gives it, a catalog's range in place
+    /// of a reference to it, and the nested ones in force below; see
+    /// [`override_rule::OverrideSelection::enter`].
     fn enter_override(&self, declared: Declared<'_>, above: Above<'_>) -> (Option<&str>, Blocks) {
         let selection = self.resolver.override_selection;
-        selection.enter(&self.resolver.override_rules, declared, above)
+        selection.enter(&self.recorded_override_rules, declared, above)
+    }
+
+    fn overrides_in_effect(&self) -> Overrides<'_> {
+        Overrides {
+            rules: &self.recorded_override_rules,
+            selection: self.resolver.override_selection,
+            root: &self.resolver.project_root,
+        }
     }
 
     /// The manifest that `package` published at `version`, as a fresh resolve rewrites it.
@@ -6294,11 +6313,11 @@ impl<'a> ResolveDriver<'a> {
         self.highest_of_tree(task, |_| true)
     }
 
-    /// The same, but for what only the lockfile has.
-    fn highest_brought(&self, task: &ResolveTask) -> Option<String> {
+    /// The same, but for what only the lockfile has, and for the `late` ones.
+    fn highest_brought(&self, task: &ResolveTask, late: &BTreeSet<String>) -> Option<String> {
         let from_lockfile = self.lockfile_only_versions.get(&task.name);
         self.highest_of_tree(task, |keyed| {
-            !from_lockfile.is_some_and(|versions| versions.contains(keyed))
+            !late.contains(keyed) && !from_lockfile.is_some_and(|it| it.contains(keyed))
         })
     }
 

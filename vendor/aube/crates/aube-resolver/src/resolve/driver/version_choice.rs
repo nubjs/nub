@@ -829,7 +829,22 @@ impl<'a> ResolveDriver<'a> {
             let all = self.versions_by_name(peer);
             let resolved = all.clone().filter(|keyed| in_range(keyed)).cloned();
             let resolved = resolved.chain(aliased).reduce(higher);
-            if resolved.is_some() && is_last || weights.locked_peers == LockedPeers::Dropped {
+            if weights.locked_peers == LockedPeers::Dropped {
+                // The version of a project that another one links is one of the tree's.
+                let member = self.members.get(peer).filter(|_| self.is_linked(peer));
+                let member = member.map(|member| &member.version).filter(|version| {
+                    let locked = self.highest_locked(peer, version);
+                    in_range(version) && locked.is_some_and(|locked| locked == **version)
+                });
+                let is_highest = |version: &&String| {
+                    let resolved = resolved.as_deref();
+                    resolved.is_none_or(|it| is_newer(version, plain_version(it)))
+                };
+                let member = member.filter(is_highest);
+                found.extend(member.map(|version| (peer.to_string(), version.clone())));
+                continue;
+            }
+            if resolved.is_some() && is_last {
                 continue;
             }
             // Each project takes its own of these.

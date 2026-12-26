@@ -37,9 +37,9 @@ pub struct RebuildArgs {
     /// scripts aren't approved is skipped.
     #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
-    /// Build only what hasn't been built yet, as after `--ignore-scripts`.
+    /// Build only what hasn't been built yet, and run your project's own scripts that `--ignore-scripts` left out.
     ///
-    /// If you name packages, those are built in any case.
+    /// If you name packages, those are built in any case, and your project's scripts don't run.
     #[usage(long)]
     pub pending: bool,
 }

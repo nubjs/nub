@@ -13671,7 +13671,8 @@ fn a_lockfile_that_has_a_registrys_package_for_a_member_is_outdated() {
 /// A release moves a member into a range that had the registry's package. pnpm's and npm's
 /// lockfiles keep that one until an update. Bun's frozen install refuses it, and so does
 /// that of a project of Nub's own, where any other install links the member. An installed
-/// package keeps its own in all four, and in npm and Bun a new one gets the member.
+/// package keeps its own in all four, and in npm and Bun a new one gets the member. So does
+/// each one in Bun once its override gives another range, also through a catalog.
 #[test]
 fn a_release_that_fits_takes_the_place_of_a_registrys_package() {
     let release = |spec| Package {
@@ -13695,12 +13696,14 @@ fn a_release_that_fits_takes_the_place_of_a_registrys_package() {
         .into_iter()
         .flat_map(|format| ["2.0.0", "2.1.0"].map(|version| (format, version, json!({}))));
     // npm refuses an override for the name of a member.
-    let overridden = (FORMATS[3], "2.1.0", json!({ "lib": "^2.0.0" }));
-    for ((file, manager), version, overrides) in runs.chain([overridden]) {
+    let overridden =
+        ["^2.0.0", "catalog:"].map(|value| (FORMATS[3], "2.1.0", json!({ "lib": value })));
+    for ((file, manager), version, overrides) in runs.chain(overridden) {
         let app = json!({ "dependencies": { "lib": "^2.0.0" } });
         let user = json!({ "peerDependencies": { "lib": "^2.0.0" } });
         let members = [("app", app), ("lib", json!({})), ("user", user)];
         let root = json!({
+            "workspaces": { "packages": ["packages/*"], "catalog": { "lib": "^2.0.0" } },
             "dependencies": { "lib": "*", "tool": "1.0.0" },
             "overrides": overrides,
         });
@@ -13753,6 +13756,21 @@ fn a_release_that_fits_takes_the_place_of_a_registrys_package() {
         if file == "package-lock.json" {
             project.nub(&["update", "-r"]);
             check("update", "member", "member");
+        }
+        if overrides != json!({}) {
+            let before = project.read(file);
+            let changed = project.read("package.json").replace("^2.0.0", "^2.1.0");
+            project.write("package.json", &changed);
+            project.nub_outside_ci(&["install"]);
+            check("another override", "member", "member");
+            project.nub(&["ci"]);
+            // Bun 1.3 writes a catalog's new entry and leaves the package.
+            let entry = |range: &str| format!("\n    \"lib\": \"{range}\"");
+            let left = before.replace(&entry("^2.0.0"), &entry("^2.1.0"));
+            assert_ne!(left, before, "{overrides}");
+            project.write(file, &left);
+            project.nub_outside_ci(&["update", "-r", "other"]);
+            check("update beside a new entry", "member", "member");
         }
     }
 }
@@ -37190,7 +37208,8 @@ fn what_ran(project: &Project, args: &str, env: &[(&str, &str)]) -> (bool, Strin
 }
 
 /// As measured with each release, except that pnpm up to 11 builds the packages of the root alone
-/// in the root of a workspace. npm runs the root's scripts first.
+/// in the root of a workspace. npm runs the root's scripts beside the builds, and those of the
+/// other projects after both.
 #[test]
 fn rebuild_runs_the_projects_own_scripts_as_the_declared_manager_does() {
     let registry = packages_that_note_their_builds();
@@ -37217,8 +37236,8 @@ fn rebuild_runs_the_projects_own_scripts_as_the_declared_manager_does() {
         ("packages/a", "rebuild", "native other"),
     ];
     let npm_11 = [
-        ("", "rebuild", "native other z:O a:PRIO app:PIO"),
-        ("packages/a", "rebuild", "native other z:O a:PRIO app:PIO"),
+        ("", "rebuild", "native other app:PIO z:O a:PRIO"),
+        ("packages/a", "rebuild", "native other app:PIO z:O a:PRIO"),
         ("", "rebuild native", "native"),
         ("", "rebuild --config.ignore-scripts=true", "native other"),
         // What npm's `rebuild` doesn't run is still pending.

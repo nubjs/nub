@@ -6,7 +6,6 @@ pub(crate) mod vulnerable;
 pub(crate) use driver::attach_integrity_to_git_source;
 pub use driver::set_manifest_fields;
 
-use crate::asked::Overrides;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::manifest_rewrite::rewrite_projects;
 use crate::peer_context::{
@@ -63,6 +62,7 @@ impl Resolver {
                     CandidatePeers::Needed
                 }
             },
+            hoisted_ask_alone: (self.version_weights).is_some_and(|it| it.hoisted_ask_alone),
         }
     }
 
@@ -295,14 +295,6 @@ impl Resolver {
         let declared = Declared::new(name, spec, section).with_range(range);
         self.override_selection
             .pick(&self.override_rules, declared, above)
-    }
-
-    pub(crate) fn overrides_in_effect(&self) -> Overrides<'_> {
-        Overrides {
-            rules: &self.override_rules,
-            selection: self.override_selection,
-            root: &self.project_root,
-        }
     }
 
     /// What pnpm records as the specifier of a dependency of the project at
