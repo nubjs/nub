@@ -41,7 +41,8 @@ pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,
     names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
-    resolve_dep_edge, shared_local_dep_path, with_declared_subpath,
+    registry_tarball_url_is_not_derivable, resolve_dep_edge, shared_local_dep_path,
+    with_declared_subpath,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
@@ -958,6 +959,11 @@ pub struct LockedPackage {
     /// `checksum:` field, which berry tolerates at the default
     /// `checksumBehavior: throw` when the cache is fresh.
     pub yarn_checksum: Option<String>,
+    /// Where Yarn 2 and later found the archive, which their lockfile tells only of a
+    /// package that its registry doesn't keep at the usual address (`__archiveUrl`).
+    /// No install follows it, as nothing beside it says what the archive has to be:
+    /// it is the sign that the registry has to be asked.
+    pub yarn_archive_url: Option<String>,
     /// The third element of a git entry in `bun.lock`, bun's name for its copy of
     /// the repository. For a GitHub archive it is the root folder, which has the
     /// owner's and the repository's present names, however the specifier spells them.
@@ -1489,6 +1495,7 @@ mod locked_package_tests {
             force_tarball_url: false,
             alias_of: None,
             yarn_checksum: None,
+            yarn_archive_url: None,
             bun_git_tag: None,
             bun_bundled: Vec::new(),
             version_unrecorded: false,

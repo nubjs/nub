@@ -618,11 +618,10 @@ pub(super) fn build(
                             .get(crate::EXTRA_PRESERVE_TARBALL_URL)
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false)
-                        || registry_tarball_url_is_not_derivable(
-                            pkg.registry_name(),
-                            &pkg.version,
-                            pkg.tarball_url.as_deref(),
-                        )
+                        || pkg.tarball_url.as_deref().is_some_and(|url| {
+                            let name = pkg.registry_name();
+                            crate::registry_tarball_url_is_not_derivable(name, &pkg.version, url)
+                        })
                 },
                 |is_told| !is_told,
             );
@@ -1135,23 +1134,6 @@ fn pnpm_repo(url: &str) -> String {
         Some(hosted) if url.starts_with("ssh://") => hosted.scp_url(),
         _ => url.to_string(),
     }
-}
-
-fn registry_tarball_url_is_not_derivable(
-    name: &str,
-    version: &str,
-    tarball_url: Option<&str>,
-) -> bool {
-    let Some(url) = tarball_url else {
-        return false;
-    };
-    let basename = name.rsplit('/').next().unwrap_or(name);
-    let expected_suffix = format!("/-/{basename}-{version}.tgz");
-    let path_only = url.split_once('?').map_or(url, |(path, _)| path);
-    let path_only = path_only
-        .split_once('#')
-        .map_or(path_only, |(path, _)| path);
-    !path_only.ends_with(&expected_suffix)
 }
 
 fn pruned_time_entries(

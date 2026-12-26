@@ -4005,6 +4005,7 @@ impl<'a> ResolveDriver<'a> {
                 force_tarball_url: locked_pkg.force_tarball_url,
                 alias_of: locked_pkg.alias_of.clone(),
                 yarn_checksum: locked_pkg.yarn_checksum.clone(),
+                yarn_archive_url: locked_pkg.yarn_archive_url.clone(),
                 bun_git_tag: locked_pkg.bun_git_tag.clone(),
                 bun_bundled: locked_pkg.bun_bundled.clone(),
                 version_unrecorded: locked_pkg.version_unrecorded,

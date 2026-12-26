@@ -1,4 +1,4 @@
-use crate::source::percent_decode;
+use crate::source::{percent_decode, percent_encode, scp_as_ssh_url};
 use crate::{
     DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     RemoteTarballSource,
@@ -307,10 +307,14 @@ pub(super) fn parse_berry_str(
             p if p == "git" || p == "ssh" || p.starts_with("git+") || p.starts_with("ssh+") => {
                 Some(git_source_from_url(&format!("{res_protocol}:{res_body}")))
             }
-            _ => {
-                reject(res_protocol);
-                continue;
-            }
+            // `git@example.com:acme/foo.git`, whose colon is no protocol's.
+            _ => match scp_as_ssh_url(&format!("{res_protocol}:{res_body}")) {
+                Some(url) => Some(git_source_from_url(&url)),
+                None => {
+                    reject(res_protocol);
+                    continue;
+                }
+            },
         };
 
         // Canonical dep_path: `name@version` for registry packages,
@@ -390,6 +394,11 @@ pub(super) fn parse_berry_str(
                 }
             }
         }
+
+        let yarn_archive_url = match res_protocol {
+            "npm" => qualifier(&source, "__archiveUrl"),
+            _ => None,
+        };
 
         // Transitive deps: `name: "protocol:range"`. We store the raw
         // header-style spec (`name@protocol:range`) and rewrite to a
@@ -471,6 +480,7 @@ pub(super) fn parse_berry_str(
                     ),
                     integrity: None,
                     yarn_checksum: block.checksum,
+                    yarn_archive_url,
                     dependencies: raw_deps_specs,
                     optional_dependencies: optional_deps_specs,
                     os,
@@ -1054,11 +1064,14 @@ pub(super) fn parse_conditions(
 /// (`…::locator=app%40workspace%3Apackages%2Fapp` gives
 /// `app@workspace:packages/app`).
 fn spec_locator(spec: &str) -> Option<String> {
+    qualifier(spec, "locator")
+}
+
+/// What `spec` has for `key` among the `::a=1&b=2` that Yarn puts behind one.
+fn qualifier(spec: &str, key: &str) -> Option<String> {
     let (_, qualifiers) = spec.split_once("::")?;
-    let locator = qualifiers
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("locator="))?;
-    percent_decode(locator)
+    let mut pairs = qualifiers.split('&').filter_map(|it| it.split_once('='));
+    percent_decode(pairs.find(|(name, _)| *name == key)?.1)
 }
 
 /// The first of yarn's ordered `resolutions` that rewrites `name@range` as
@@ -1594,7 +1607,13 @@ pub(crate) fn render_berry(
         out.push_str(&pkg.version);
         out.push('\n');
         out.push_str("  resolution: ");
-        out.push_str(&quote_yaml_scalar(&exact_spec));
+        let resolution = match unusual_archive_url(pkg) {
+            Some(url) if !resolved_patched.contains_key(&pkg.spec_key()) => {
+                format!("{exact_spec}::__archiveUrl={}", percent_encode(url))
+            }
+            _ => exact_spec,
+        };
+        out.push_str(&quote_yaml_scalar(&resolution));
         out.push('\n');
 
         // Dependencies / peerDependencies / dependenciesMeta /
@@ -1669,6 +1688,19 @@ pub(crate) fn render_berry(
     }
 
     Ok(out)
+}
+
+/// Where the archive of a registry package is, unless it is where Yarn looks for one
+/// that its lockfile says nothing about.
+fn unusual_archive_url(pkg: &LockedPackage) -> Option<&str> {
+    let unusual = |url: &&String| {
+        pkg.local_source.is_none()
+            && crate::registry_tarball_url_is_not_derivable(pkg.registry_name(), &pkg.version, url)
+    };
+    let known = pkg.yarn_archive_url.as_ref();
+    known
+        .or_else(|| pkg.tarball_url.as_ref().filter(unusual))
+        .map(String::as_str)
 }
 
 /// The canonical header-spec used for a berry block's first
