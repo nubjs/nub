@@ -11,7 +11,7 @@ Nub's types package declares the proposal APIs that TypeScript's libraries do no
 
 ## JavaScript APIs
 
-These are ECMAScript globals and methods. Each entry gives the Node version that ships it and how Nub supplies it below that version.
+ECMAScript globals and methods, each with the Node version that ships it.
 
 ### `Temporal`
 
@@ -107,7 +107,7 @@ for (const row of Iterator.zipKeyed({ id: ids, name: names })) {
 
 ### `Iterator.prototype.chunks()`
 
-These helpers [batch or window an iterator](https://github.com/tc39/proposal-iterator-chunking), [search it for a value](https://github.com/tc39/proposal-iterator-includes), or [join it into a string](https://github.com/tc39/proposal-iterator-join). `includes` and `join` are native from Node 27. `chunks` and `windows` ship in no Node release yet. Nub polyfills whichever are missing.
+These helpers [batch or window an iterator](https://github.com/tc39/proposal-iterator-chunking), [search it for a value](https://github.com/tc39/proposal-iterator-includes), or [join it into a string](https://github.com/tc39/proposal-iterator-join). The `includes` and `join` methods are native from Node 27. No Node release ships `chunks` or `windows` yet. Nub polyfills whichever are missing.
 
 ```ts
 const batches = Iterator.from(records).chunks(100).toArray();
@@ -312,7 +312,12 @@ Math.sumPrecise([1, 1e100, 1, -1e100]); // 2
 
 ### `JSON.parse()`
 
-An options object as the second argument controls the objects that `JSON.parse()` creates. The `freeze` option deep-freezes every object and array in the result, and `preferNullPrototype` gives each object a `null` prototype and defaults to the value of `freeze`. Both must be booleans. The [options proposal](https://github.com/tc39/proposal-json-parseimmutable) is at Stage 2.7. No Node release ships it yet; Nub polyfills it.
+Pass an options object as the second argument to control the objects that `JSON.parse()` creates. Both options must be booleans:
+
+- `freeze` deep-freezes every object and array in the result.
+- `preferNullPrototype` gives each object a `null` prototype. It defaults to the value of `freeze`.
+
+The [options proposal](https://github.com/tc39/proposal-json-parseimmutable) is at Stage 2.7. No Node release ships it yet; Nub polyfills it.
 
 ```ts
 const config = JSON.parse(text, { freeze: true });
@@ -359,7 +364,7 @@ console.log(match?.pathname.groups.id); // "42"
 
 ### `File`
 
-A [`File`](https://developer.mozilla.org/en-US/docs/Web/API/File) is a Blob with a name, media type, and modification time. Native on Node 20+; Nub polyfills it on Node 18 and 19.
+A [`File`](https://developer.mozilla.org/en-US/docs/Web/API/File) is a Blob with a name, media type, and modification time. Native on Node 20+; Nub polyfills it on Node 18.
 
 ```ts
 const file = new File([JSON.stringify(payload)], "payload.json", {
@@ -388,7 +393,7 @@ await navigator.locks.request("database-migration", async () => {
 
 ### `Worker`
 
-Nub adds a browser-style [`Worker`](https://developer.mozilla.org/en-US/docs/Web/API/Worker) global backed by `node:worker_threads`, with TypeScript entry points. When Node's native Web Worker is enabled with `--experimental-web-worker` (Node 26.9+), Nub keeps it and its worker scope intact, and [a TypeScript entry file is left to Node's type stripping](/docs/runtime/workers). Nub does not enable that flag automatically.
+Nub adds a browser-style [`Worker`](https://developer.mozilla.org/en-US/docs/Web/API/Worker) global backed by `node:worker_threads`, with TypeScript entry points. Node 26.9+ has a native one behind `--experimental-web-worker`, a flag Nub doesn't pass for you. With the flag on, Nub keeps the native `Worker` and its scope, and [leaves a TypeScript entry file to Node's type stripping](/docs/runtime/workers).
 
 ```ts
 const worker = new Worker(new URL("./worker.ts", import.meta.url), {
@@ -403,7 +408,7 @@ See [Web Workers](/docs/runtime/workers) for lifecycle events, options, and Node
 
 ### `localStorage`
 
-The [storage globals](https://developer.mozilla.org/en-US/docs/Web/API/Web_Storage_API) are Node's built-in synchronous key/value store. Available on Node 22.4+; Nub passes the experimental flag before Node 25, and a storage file is still required.
+The [storage globals](https://developer.mozilla.org/en-US/docs/Web/API/Web_Storage_API) are Node's built-in synchronous key/value store. Available on Node 22.4+. Nub passes the experimental flag before Node 25. For `localStorage`, you also need a storage file.
 
 ```ts
 localStorage.setItem("theme", "dark");
@@ -455,11 +460,11 @@ channel.port1.onmessage = (event) => {
 
 ## Node.js APIs and module loading
 
-Most of these entries turn on features that a given Node release already contains, and Nub does not emulate those on a Node that lacks them. The `node:util` rate helpers are plain JavaScript, so Nub polyfills them.
+Most of these entries turn on a feature the Node release already contains. Nub doesn't emulate those on a Node that lacks them. The `node:util` rate helpers are plain JavaScript, so Nub polyfills them.
 
 ### `util.debounce()` and `util.throttle()`
 
-[`util.debounce()`](https://nodejs.org/api/util.html#utildebouncefn-wait-options) delays a call until activity stops, and [`util.throttle()`](https://nodejs.org/api/util.html#utilthrottlefn-limit-interval-options) limits calls within an interval and queues the excess. Both return promises and expose cancellation, pending-call state, and timer controls. Native on Node 24.22–24.x and 26.10+; on other versions Nub polyfills both, including named `node:util` imports and compiled artifacts.
+Use [`util.debounce()`](https://nodejs.org/api/util.html#utildebouncefn-wait-options) to delay a call until activity stops, and [`util.throttle()`](https://nodejs.org/api/util.html#utilthrottlefn-limit-interval-options) to limit calls within an interval and queue the excess. Both return promises and expose cancellation, pending-call state, and timer controls. Native on Node 24.22–24.x and 26.10+. On other versions, Nub polyfills both, including named `node:util` imports.
 
 ```ts
 import { debounce, throttle } from "node:util";
@@ -550,7 +555,7 @@ console.log(await text(from("Hello, world!")));
 
 ### `node:ffi`
 
-The [FFI module](https://nodejs.org/api/ffi.html) calls functions in native shared libraries. Available on Node 26.1+, where Nub passes `--experimental-ffi`; permission flags stay the application's choice.
+The [FFI module](https://nodejs.org/api/ffi.html) calls functions in native shared libraries. Available on Node 26.1+, where Nub passes `--experimental-ffi`. Permission flags stay your choice.
 
 ```ts
 import { dlopen } from "node:ffi";

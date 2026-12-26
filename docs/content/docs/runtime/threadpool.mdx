@@ -3,7 +3,7 @@ title: Threadpool
 description: Nub sizes libuv's threadpool to the cores available to the process instead of Node's fixed four, and on Linux runs the extra threads at a lower priority.
 ---
 
-Node runs async `fs`, `dns.lookup`, async `zlib` and `crypto`, and native addons such as `bcrypt` and `sharp` on libuv's threadpool, which has four threads on any machine. Nub sizes it to the cores available to the process by setting `UV_THREADPOOL_SIZE` when it starts Node.
+Node runs async `fs`, `dns.lookup`, async `zlib` and `crypto`, and native addons such as `bcrypt` and `sharp` on libuv's threadpool. That pool has four threads on any machine. Nub sizes it to the cores available to the process, by setting `UV_THREADPOOL_SIZE` when it starts Node:
 
 ```sh
 nub server.ts                        # sized to the cores: 16 on 16 vCPUs
@@ -11,7 +11,7 @@ node server.ts                       # pool of 4
 UV_THREADPOOL_SIZE=6 nub server.ts   # your value, used as is
 ```
 
-The size is the larger of four and the available cores, so a container gets its CPU quota rather than the host's core count. A container's thread limit caps it, and Windows stops at eight.
+The size is the larger of four and the available cores. In a container, the available cores are its CPU quota, not the host's core count. The container's thread limit caps the size, and Windows stops at eight.
 
 <Callout>
 Read the [full docs](https://docs.libuv.org/en/v1.x/threadpool.html) for the threadpool on docs.libuv.org.
@@ -19,7 +19,7 @@ Read the [full docs](https://docs.libuv.org/en/v1.x/threadpool.html) for the thr
 
 ## Priority
 
-On Linux, the threads beyond the first four run at [nice](https://man7.org/linux/man-pages/man7/sched.7.html) 10. On an idle machine they run at full speed; under contention they yield most of the CPU to the other threads in the same cgroup, including your event loop.
+On Linux, when Nub sizes the pool, the threads beyond the first four run at [nice](https://man7.org/linux/man-pages/man7/sched.7.html) 10. On an idle machine, they run at full speed. Under contention, they yield most of the CPU to the other threads in the same cgroup, including your event loop.
 
 ## Child processes
 
@@ -33,6 +33,6 @@ A `UV_THREADPOOL_SIZE` of your own wins, from the shell or an env file. On Node 
 process.env.UV_THREADPOOL_SIZE = "4";
 ```
 
-The pool size is also how many tasks run at once, so memory-heavy work such as resizing large images holds more in flight on a bigger pool. Set a smaller value when memory is the limit rather than CPU.
+The pool size is also how many tasks run at once. A bigger pool holds more memory-heavy work in flight, such as resizing large images. If memory is the limit rather than CPU, set a smaller value.
 
 Under [`--node`](/docs/runtime#--node) or [`NODE_COMPAT`](/docs/runtime#node_compat) the pool keeps Node's default.

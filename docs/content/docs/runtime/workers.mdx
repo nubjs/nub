@@ -4,12 +4,12 @@ description: A browser-style Worker global on stock Node, covering its construct
 ---
 
 <TypesSetup>
-The browser-shape `Worker` global is typed by Nub's own types package — `@types/node` declares only `node:worker_threads`. Install `@nubjs/types` as a devDependency alongside `@types/node` 26.
+Nub's types package declares the browser-style `Worker` global. `@types/node` declares only `node:worker_threads`. Install `@nubjs/types` as a devDependency alongside `@types/node` 26.
 </TypesSetup>
 
-Nub adds a browser-style `Worker` global when one is missing. Node 26.9+ also offers an [experimental native Web Worker](https://nodejs.org/docs/latest-v26.x/api/globals.html#class-worker), enabled with `--experimental-web-worker`. With that flag, Nub preserves the native constructor, worker scope, and Blob URL handling instead of installing its fallback. The flag stays opt-in.
+Nub adds a browser-style `Worker` global when one is missing. Node 26.9+ also has an [experimental native Web Worker](https://nodejs.org/docs/latest-v26.x/api/globals.html#class-worker) behind `--experimental-web-worker`, a flag you pass yourself. With that flag, Nub keeps the native constructor, worker scope, and Blob URL handling.
 
-The examples and options below describe Nub's fallback. Native workers follow Node's documented behavior, including its supported URL schemes and worker options. Node also reads a native worker's entry file itself, so Nub does not transpile that file. A `.ts` entry relies on Node's type stripping, which needs a module worker and a recent Node, and syntax such as `enum` fails. Modules the entry imports still go through Nub.
+This page describes Nub's own `Worker`. Native workers follow Node's documented behavior, including its URL schemes and worker options. Node reads a native worker's entry file itself, so Nub doesn't transpile it. A `.ts` entry relies on Node's type stripping, which needs Node 26.11+ and a module worker. Syntax such as `enum` fails. Modules the entry imports still go through Nub.
 
 ```ts
 const url = import.meta.resolve("./worker.ts");
@@ -36,25 +36,25 @@ Read the [full docs](https://developer.mozilla.org/en-US/docs/Web/API/Worker) fo
 
 ## Creating a worker
 
-The constructor takes a file path or `URL` (including `file://`), a `data:` URL, or a `blob:` URL. For a file, use `import.meta.resolve`, which resolves against the current module:
+Pass a file path or `URL` (including `file://`), a `data:` URL, or a `blob:` URL. For a file, use `import.meta.resolve`, which resolves against the current module:
 
 ```ts
 new Worker(import.meta.resolve("./worker.ts"));
 ```
 
-When a bundler is in the pipeline, use the `new URL(...)` form instead. Vite, webpack, and esbuild trace it into its own chunk; they do not trace `import.meta.resolve`.
+With a bundler, use the `new URL(...)` form instead. Vite and webpack trace it into its own chunk. They don't trace `import.meta.resolve`.
 
 ```ts
 new Worker(new URL("./worker.ts", import.meta.url));
 ```
 
-A bare relative string resolves against `process.cwd()`, not the calling module, as with `node:worker_threads`. It breaks when the file runs from another directory.
+A bare relative string resolves against `process.cwd()`, not the calling module, as with `node:worker_threads`. It breaks when you run the file from another directory:
 
 ```ts
 new Worker("./worker.ts"); // cwd-relative
 ```
 
-A `data:` URL runs directly, and a `blob:` URL from `URL.createObjectURL` works too, up to 4 MB.
+A `data:` URL runs directly. A `blob:` URL from `URL.createObjectURL` works too, up to 4 MB:
 
 ```ts
 const src = "self.postMessage('ready')";
@@ -75,7 +75,7 @@ The second argument is a `WorkerOptions` object:
 
 ## Messaging
 
-The two threads exchange messages with `postMessage` and `onmessage`, or `addEventListener("message")`. Messages arrive as `MessageEvent`s, with the payload on `ev.data`.
+The two threads exchange messages with `postMessage` and `onmessage`, or `addEventListener("message")`. Messages arrive as `MessageEvent`s, with the payload on `ev.data`:
 
 ```ts
 worker.postMessage({ n: 41 });
@@ -83,13 +83,13 @@ worker.onmessage = (ev) => console.log(ev.data);
 worker.addEventListener("message", (ev) => console.log(ev.data));
 ```
 
-An error thrown in the worker reaches the main thread as an `ErrorEvent` with `message`, `error`, and the source location.
+An error thrown in the worker reaches the main thread as an `ErrorEvent` with `message`, `error`, and the source location:
 
 ```ts
 worker.onerror = (ev) => console.error(ev.message, ev.filename, ev.lineno);
 ```
 
-Payloads are cloned with Node's structured serializer. Pass a transfer list as the second argument to move an `ArrayBuffer` or `MessagePort` instead of copying it; the sending side's copy is detached.
+Payloads are cloned with Node's structured serializer. To move an `ArrayBuffer` or `MessagePort` instead of copying it, pass a transfer list as the second argument. The sending side's copy is detached:
 
 ```ts
 const buf = new ArrayBuffer(8);
@@ -99,13 +99,13 @@ worker.postMessage(buf, [buf]); // buf.byteLength is now 0 on this side
 | Category | Members |
 | --- | --- |
 | Cloned | plain objects and arrays, `Map` / `Set` / `Date`, typed arrays |
-| Transferred | `ArrayBuffer`, `MessagePort`, `FileHandle` — Node's transferable set |
+| Transferred | `ArrayBuffer`, `MessagePort`, `FileHandle`, web streams — Node's transferable set |
 | Shared | `SharedArrayBuffer` (shared by reference, not copied) |
-| Unavailable | `ImageBitmap`, `OffscreenCanvas`, stream transfer — no DOM substrate on Node |
+| Unavailable | `ImageBitmap`, `OffscreenCanvas` — no DOM substrate on Node |
 
 ## Inside the worker
 
-The worker's global `self` (the same object as `globalThis`) carries the WHATWG dedicated-worker scope. The messaging types `MessageEvent`, `MessageChannel`, and `MessagePort` are Node's own globals.
+Inside the worker, `self` (the same object as `globalThis`) carries the WHATWG dedicated-worker scope. The messaging types `MessageEvent`, `MessageChannel`, and `MessagePort` are Node's own globals.
 
 ```ts title="worker.ts"
 self.name; // the { name } constructor option
@@ -114,7 +114,7 @@ self.addEventListener("message", (ev) => {});
 self.close(); // stop this worker from the inside
 ```
 
-A module worker is the default, and uses `import`. A classic worker (`{ type: "classic" }`) gets the synchronous `importScripts()` loader, which runs local files and `data:` URLs in order; remote URLs are not supported.
+Module workers are the default, and use `import`. A classic worker (`{ type: "classic" }`) gets the synchronous `importScripts()` loader. It runs local files and `data:` URLs in order. Remote URLs aren't supported.
 
 ```ts title="worker.cjs"
 importScripts("./setup.cjs"); // runs synchronously, in order
@@ -125,7 +125,7 @@ The `type` option only chooses the loader. Node still decides whether the entry 
 
 ## Node `worker_threads` compatibility
 
-The same handle also mirrors `node:worker_threads.Worker` for Node-style code: its `EventEmitter` methods, the `online` and `exit` events, a `Promise`-returning `terminate()`, and `{ eval: true }` for an inline source string.
+The same handle also has part of the `node:worker_threads.Worker` API: `EventEmitter` methods such as `on` and `once`, the `online` and `exit` events, a `terminate()` that returns a `Promise`, and `{ eval: true }` for an inline source string:
 
 ```ts
 const worker = new Worker(
@@ -156,7 +156,7 @@ Read the [full docs](https://nodejs.org/api/worker_threads.html#class-worker) fo
 
 The main-thread `Worker` global and `WorkerOptions` are typed by `@nubjs/types`. With `lib: ["dom"]` in your `tsconfig.json`, the DOM's own `Worker` type is used instead.
 
-A worker file's global scope is the worker scope, which neither `@types/node` nor `@nubjs/types` declares. Set `lib: ["webworker"]` for the full types, or add a one-line declaration for the common handlers:
+Neither `@types/node` nor `@nubjs/types` declares a worker file's global scope. Set `lib: ["webworker"]` for the full types, or add a one-line declaration for the common handlers:
 
 ```ts title="worker.ts"
 declare var self: Worker;
@@ -169,8 +169,8 @@ self.onmessage = (ev: MessageEvent) => {
 ## Limitations
 
 - **No `SharedWorker`.** It needs a browser document and origin model. Use a single worker with message passing.
-- **Workers are real threads.** Each is an OS thread with its own V8 isolate and module graph, heavier than a browser worker. Pool them for hot paths instead of spawning one per task.
+- **Workers are real threads.** Each is an OS thread with its own V8 isolate and module graph. Pool them for hot paths instead of spawning one per task.
 
 ## How it works
 
-The `Worker` global is a preload, since Node has no flag that exposes one. It wraps a `node:worker_threads.Worker` in an `EventTarget` subclass, installs only when no native `Worker` global exists, and loads on the first `new Worker(...)`. A vendored slice of the [web-platform-tests](https://github.com/web-platform-tests/wpt) runs against it on both tiers. Messaging and structured clone pass, apart from browser DOM types such as `ImageBitmap` and `OffscreenCanvas`.
+Nub's `Worker` wraps a `node:worker_threads.Worker` in an `EventTarget` subclass. It installs only when no native `Worker` global exists. On the fast tier, it loads on the first `new Worker(...)`. A vendored slice of the [web-platform-tests](https://github.com/web-platform-tests/wpt) runs against it on both tiers. Most messaging and structured-clone tests pass. The exceptions are browser DOM types such as `ImageBitmap`, and a few behaviors that come from Node.

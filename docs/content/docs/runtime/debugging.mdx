@@ -3,7 +3,7 @@ title: Debugging
 description: Attach the VS Code debugger to a program run through Nub, with breakpoints and stepping working while augmentation is on.
 ---
 
-VS Code's Node debugger launches your program with its own `node`, which skips Nub. Point it at the `nub` binary instead.
+VS Code's Node debugger launches your program with its own `node`, which skips Nub. Point it at the `nub` binary instead:
 
 ```json title=".vscode/launch.json"
 {
@@ -16,15 +16,15 @@ VS Code's Node debugger launches your program with its own `node`, which skips N
 }
 ```
 
-Set a breakpoint and run the configuration. VS Code passes `--inspect-brk` ahead of your file, Nub forwards it to Node, and the debugger attaches.
+Set a breakpoint and run the configuration. VS Code attaches its debugger through `NODE_OPTIONS`, which Nub passes on to Node.
 
 <Callout title="If VS Code cannot find nub">
-VS Code resolves `runtimeExecutable` against its own `PATH`. Set the field to the absolute path that `which nub` prints, for example `~/.nub/bin/nub`.
+VS Code looks up `runtimeExecutable` on its own `PATH`. Set the field to the absolute path that `which nub` prints, such as `/Users/me/.nub/bin/nub`.
 </Callout>
 
 ## Program arguments
 
-Pass your program's arguments through `args`. They appear on `process.argv`, as they would after the file on the command line.
+Put your program's arguments in `args`. They appear on `process.argv`, as they would after the file on the command line:
 
 ```json title=".vscode/launch.json"
 {
@@ -44,7 +44,7 @@ Breakpoints in `.ts` files resolve to the source line, through the inline [sourc
 
 ## Running without augmentation
 
-To debug on plain Node, with the project's pinned version, add `--node` through `runtimeArgs`.
+To debug on plain Node, with the version your project pins, add `--node` through `runtimeArgs`:
 
 ```json title=".vscode/launch.json"
 {

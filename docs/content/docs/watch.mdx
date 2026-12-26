@@ -10,20 +10,20 @@ nub watch src/server.ts
 nub --watch src/server.ts   # same thing, in node --watch's spelling
 ```
 
-Everything [`nub <file>`](/docs/runtime) does is active: TypeScript, JSX, `.env*` loading, and `tsconfig.json` paths. A project [`nub.jsonc`](/docs/config) applies on every restart, including its preloads, environment files, loaders, conditions, and tsconfig selection.
+Everything [`nub <file>`](/docs/runtime) does is active: TypeScript, JSX, `.env*` loading, and `tsconfig.json` paths. The project's [`nub.jsonc`](/docs/config) applies too. Nub reads it once, so restart `nub watch` itself to pick up an edit.
 
 The watcher takes a file, not a script name. A `--watch` after a script name goes to the script, so `nub run test --watch` runs your test tool's own watch mode (see [argument forwarding](/docs/run#argument-forwarding)).
 
 ## Watched files
 
-The watch set comes from what the run actually loads, not from a glob. A restart fires on a change to:
+Nub watches what the run actually loads, not a glob. It restarts on a change to:
 
 - Any file in the entry's resolved import graph, including `.ts` and `.tsx` files Nub transpiles in memory
 - Environment files: `.env*`, plus any file named with `--env-file` or `--env-file-if-exists`
 - The `tsconfig.json` `extends` chain, so editing a `paths` mapping restarts the process
 - `package.json`
 
-Every restart re-reads the environment files, so an edited value is live on the next run. On Node older than 20.6, environment files are read once at startup; restart `nub watch` itself to pick up an edit.
+On Node 22 and later, every restart re-reads the environment files. For a value that uses `${VAR}`, and on older Node, restart `nub watch` itself to pick up an edit.
 
 A build output such as `dist/foo.js` triggers a restart only if the run imported it.
 
@@ -40,7 +40,7 @@ Restarting 'src/server.ts'
 
 ## How it works
 
-The engine is Node's own `--watch`, run with `--watch-preserve-output`. Nub reports the in-memory-transpiled import graph and the off-graph files above to Node's watcher over its `WATCH_REPORT_DEPENDENCIES` channel.
+Nub runs Node's own `--watch` with `--watch-preserve-output`. It reports the import graph and the other files listed above to Node's watcher, over the `WATCH_REPORT_DEPENDENCIES` channel.
 
 For vanilla Node watch mode, run `node --watch` directly:
 
