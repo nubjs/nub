@@ -1631,6 +1631,10 @@ pub(crate) fn configure_resolver(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),
         )
+        .with_archives_by_version(
+            target_lockfile_kind
+                .is_some_and(aube_lockfile::LockfileKind::records_archives_by_version),
+        )
         .with_section_precedence(
             target_lockfile_kind
                 .map(aube_lockfile::SectionPrecedence::of)

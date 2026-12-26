@@ -15,6 +15,7 @@ pub mod pnpm;
 mod projects;
 mod recorded_projects;
 mod registries;
+mod registry_archives;
 mod source;
 pub mod yarn;
 
@@ -2799,6 +2800,11 @@ impl LockfileGraph {
             });
             renames.insert(key.clone(), format!("{}{rest}", local.dep_path(&pkg.name)));
         }
+        self.rename_packages(renames);
+    }
+
+    /// Moves each package to its new key, with every edge that points at it.
+    fn rename_packages(&mut self, mut renames: BTreeMap<String, String>) {
         renames.retain(|old, new| old != new);
         if renames.is_empty() {
             return;
@@ -2828,6 +2834,13 @@ impl LockfileGraph {
         for dep in self.importers.values_mut().flatten() {
             if let Some(new) = renames.get(&dep.dep_path) {
                 dep.dep_path.clone_from(new);
+            }
+        }
+        for node in self.npm_tree.values_mut() {
+            if let NpmNode::Package(key) = node
+                && let Some(new) = renames.get(key)
+            {
+                key.clone_from(new);
             }
         }
     }

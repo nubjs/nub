@@ -55,6 +55,7 @@ impl Resolver {
             read_package_hook: None,
             dependency_policy: DependencyPolicy::default(),
             highest_locked_version: false,
+            archives_by_version: false,
             missing_integrity_read: false,
             preferred_versions: BTreeMap::new(),
             registries_in_keys: false,
@@ -132,6 +133,7 @@ impl Resolver {
                 read_package_hook: None,
                 dependency_policy: DependencyPolicy::default(),
                 highest_locked_version: false,
+                archives_by_version: false,
                 missing_integrity_read: false,
                 preferred_versions: BTreeMap::new(),
                 registries_in_keys: false,
@@ -493,6 +495,13 @@ impl Resolver {
     /// first one settled earlier in the same resolve.
     pub fn with_highest_locked_version(mut self, value: bool) -> Self {
         self.highest_locked_version = value;
+        self
+    }
+
+    /// Ask the registry for the package and version that a dependency names by the address of
+    /// its archive there, so the lockfile has them under that version, as pnpm's does.
+    pub fn with_archives_by_version(mut self, value: bool) -> Self {
+        self.archives_by_version = value;
         self
     }
 

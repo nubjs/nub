@@ -86,6 +86,23 @@ Only a pnpm project has names for registries. `nub pm use` stops for every other
 
 A scope isn't affected, even where its registry has a name, because `.npmrc` can send it to the same address.
 
+## An archive by its address
+
+A project can depend on the address of an archive that is on its own registry, such as `https://registry.npmjs.org/tool/-/tool-1.0.0.tgz`. pnpm locks the package's version for that. The others lock the address.
+
+Measured with pnpm 10.34, 11.29, and 12.30, npm 11.21 and 12.2, Bun 1.3.14 and 1.5.0, and Yarn 1.22:
+
+| | The locked package | Beside a range that the version satisfies |
+| --- | --- | --- |
+| pnpm | `tool@1.0.0`, with the address only as the project's specifier | the same package |
+| npm | `resolved` has the address | the same entry |
+| Bun | `tool@https://…` | an entry of its own for the range |
+| Yarn 1 | an entry for the address | an entry of its own for the range |
+
+Bun installs from a lockfile with one entry for both, too, and `npm ci` from one without `resolved`.
+
+So a conversion writes the form of the new package manager ([[vendor/aube/crates/aube-lockfile/src/registry_archives.rs#LockfileGraph#lock_archives_by_address]], [[vendor/aube/crates/aube-lockfile/src/registry_archives.rs#LockfileGraph#lock_archives_by_version]]), with one entry for everybody who depends on that version. An address that an override has counts as well.
+
 ## Approving a build
 
 pnpm 12 reads a package's name in `allowBuilds` as the configured registry's package. One from a named registry is approved by its key, `tool@work:1.0.0`.
@@ -105,3 +122,4 @@ Revision history.
 
 - 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a switch to another package manager does.
+- 2026-12-24 — Added how each package manager locks an archive on the registry.

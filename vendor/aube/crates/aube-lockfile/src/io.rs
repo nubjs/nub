@@ -212,6 +212,20 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format's own tool records a package under its version where a project
+    /// depends on the address of its archive on the configured registry. The lockfile named
+    /// for the embedder goes as pnpm's.
+    pub fn records_archives_by_version(self) -> bool {
+        match self {
+            LockfileKind::Aube | LockfileKind::Pnpm => true,
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether the format's dedupe moves each range to the highest version the
     /// lockfile holds that satisfies it, as Yarn's does. pnpm's weighs the
     /// versions project manifests name above the rest, so a range there dedupes

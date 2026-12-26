@@ -53,6 +53,11 @@ impl Resolver {
             return false;
         }
         let value = &self.with_path_protocol(value.to_string());
+        if locked.local_source.is_none()
+            && let Some((package, version)) = self.archived_version(&locked.name, value)
+        {
+            return locked.registry_name() == package && locked.version == version;
+        }
         if is_non_registry_specifier(value) {
             let root = &self.project_root;
             let asked = LocalSource::declared(value, root, root);
