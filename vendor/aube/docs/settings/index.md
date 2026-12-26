@@ -3050,15 +3050,17 @@ Link workspace siblings to plain version ranges, and to `aube add <name>`.
 When `true` or `"deep"`, `aube add <name>` checks the workspace for
 a package whose `name` matches the spec before falling back to the registry.
 A match wires the dep up as a workspace link; the manifest specifier
-written to `package.json` is controlled by `saveWorkspaceProtocol`.
+written to `package.json` is controlled by `saveWorkspaceProtocol`. In an npm
+project it is a plain range, and in a Bun one always `workspace:*`.
 
 If the user typed an explicit range (`aube add pkg@^1.2.0`), the
 sibling's version must satisfy it — otherwise the spec falls through
 to the registry path so an incompatible local copy isn't silently
 linked.
 
-`aube add` prefers the registry's copy unless this is on. Set it in
-`pnpm-workspace.yaml` when you want every `aube add` to take the sibling.
+With `false`, `aube add` takes the registry's copy. Unset, it does so in a pnpm
+project, and every other project takes the sibling. A dist-tag
+(`aube add pkg@latest`) asks the registry there.
 
 An install links the sibling a project's plain range (`^1.2.0`) meets when
 this is on. With `false` it takes the registry's copy, so that only

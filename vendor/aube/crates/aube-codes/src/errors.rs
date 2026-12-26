@@ -655,7 +655,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
         category: category::MANIFEST_WORKSPACE,
-        description: "A `workspace:` dependency named a package that is not a member of this workspace.",
+        description: "A `workspace:` dependency, or a name that a command got with `--workspace`, named a package that is not a member of this workspace.",
         exit_code: None,
     },
     CodeMeta {

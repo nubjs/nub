@@ -34,14 +34,14 @@ pub(super) struct ParsedPkgSpec {
     /// `link:../sibling`, `https://host/bundle.tgz`). It is saved as it is and
     /// the resolver reads it, without a look at the registry.
     pub(super) local_spec: Option<String>,
-    /// Set when `linkWorkspacePackages=true` matched a local sibling
-    /// for this spec. The string is the sibling's `package.json#version`
+    /// Set when a local sibling stands in for the registry's package
+    /// this spec names. The string is the sibling's `package.json#version`
     /// (or `"0.0.0"` when the sibling has no version). The packument
     /// fetch is skipped and the manifest-write path branches on
     /// `saveWorkspaceProtocol` to choose between rolling
     /// (`workspace:^`), pinned (`workspace:^<version>`), or
     /// registry-style (`^<version>`) — the resolver picks up the
-    /// sibling either way, because the same setting links plain ranges.
+    /// sibling either way, because the same rule links plain ranges.
     pub(super) linked_workspace_version: Option<String>,
 }
 

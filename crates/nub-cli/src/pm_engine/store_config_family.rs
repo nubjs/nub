@@ -1118,7 +1118,10 @@ mod config_set {
         }
         let mut text = out.join("\n");
         text.push('\n');
-        std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
+        std::fs::write(path, text)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        aube_registry::config::reread_npmrc();
+        Ok(())
     }
 
     fn map_setting_error(name: &str) -> anyhow::Error {

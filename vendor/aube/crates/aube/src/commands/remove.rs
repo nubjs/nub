@@ -28,8 +28,11 @@ pub struct RemoveArgs {
     /// from cwd looking for `aube-workspace.yaml`, `pnpm-workspace.yaml`,
     /// or a `package.json` with a `workspaces` field and runs the
     /// remove against that directory. Takes precedence over `--filter`
-    /// when both are supplied (same as `add --workspace`).
+    /// when both are supplied (same as `add --workspace-root`).
     #[usage(short = 'w', long, conflicts = "--global")]
+    pub workspace_root: bool,
+    /// The name `--workspace-root` had here before `add` got its own `--workspace`.
+    #[usage(long, conflicts = "--global", hide)]
     pub workspace: bool,
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
@@ -66,7 +69,8 @@ pub async fn run(
         ));
     }
 
-    if !filter.is_empty() && !args.global && !args.workspace {
+    let in_root = args.workspace_root || args.workspace;
+    if !filter.is_empty() && !args.global && !in_root {
         return run_filtered(args, &filter).await;
     }
 
@@ -74,13 +78,13 @@ pub async fn run(
         return run_global(packages);
     }
 
-    // `--workspace` / `-w`: redirect the remove at the workspace root
+    // `--workspace-root` / `-w`: redirect the remove at the workspace root
     // before anything reads `dirs::cwd()`.
-    if args.workspace {
+    if in_root {
         let start = std::env::current_dir()
             .into_diagnostic()
             .wrap_err("failed to read current dir")?;
-        let root = super::find_workspace_root(&start).wrap_err("--workspace")?;
+        let root = super::find_workspace_root(&start).wrap_err("--workspace-root")?;
         if root != start {
             std::env::set_current_dir(&root)
                 .into_diagnostic()

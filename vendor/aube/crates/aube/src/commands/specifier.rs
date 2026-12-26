@@ -1,8 +1,9 @@
 //! The range a command saves in `package.json` for a version it picked.
 
+use aube_settings::resolved::SaveWorkspaceProtocol;
 use aube_util::AddConvention;
 use aube_util::named_registry::is_registry_alias;
-use aube_util::pkg::{NpmSpec, parse_npm_spec};
+use aube_util::pkg::{NpmSpec, WorkspaceSpec, parse_npm_spec, parse_workspace_spec};
 
 /// `<protocol>[<name>@]<range>` taken apart. The protocol is `npm:`, or in a
 /// pnpm project the name of one of its `namedRegistries`.
@@ -53,6 +54,14 @@ pub(crate) fn configured_package<'a>(key: &'a str, spec: &'a str) -> Option<&'a 
 /// The range `spec` declares, past any `npm:<name>@` or registry.
 pub(crate) fn range_of(spec: &str) -> &str {
     parts(spec).2
+}
+
+/// The range in which `spec` asks for a project of the workspace, or would.
+pub(crate) fn member_range(spec: &str) -> &str {
+    match parse_workspace_spec(spec) {
+        Some(WorkspaceSpec::Alias { range, .. } | WorkspaceSpec::Range(range)) => range,
+        _ => range_of(spec),
+    }
 }
 
 /// `spec` declaring `range` instead, for the same package of the same registry.
@@ -176,6 +185,74 @@ pub(crate) fn saved(
     }
 }
 
+/// What is saved for a project of the workspace with that `version`. `name` is the project's
+/// where the dependency has another.
+pub(crate) fn of_member(
+    protocol: SaveWorkspaceProtocol,
+    name: Option<&str>,
+    operator: &str,
+    version: &str,
+) -> String {
+    let name = name.map(|name| format!("{name}@")).unwrap_or_default();
+    match protocol {
+        // Without a version, `*` stands for the one the project has.
+        SaveWorkspaceProtocol::Rolling => {
+            let operator = if pins(operator) { "*" } else { operator };
+            format!("workspace:{name}{operator}")
+        }
+        SaveWorkspaceProtocol::True => format!("workspace:{name}{operator}{version}"),
+        SaveWorkspaceProtocol::False => {
+            let npm = if name.is_empty() { "" } else { "npm:" };
+            format!("{npm}{name}{operator}{version}")
+        }
+    }
+}
+
+/// The same for one that is asked for by `workspace:<range>`. As in pnpm, only the operator
+/// counts: the project is linked whatever its version. The protocol stays, since without it
+/// the range may lead to the registry.
+fn of_member_by_range(
+    protocol: SaveWorkspaceProtocol,
+    name: Option<&str>,
+    range: &str,
+    prefix: &str,
+    version: &str,
+) -> String {
+    let rolls = protocol == SaveWorkspaceProtocol::Rolling;
+    let (protocol, operator) = match rolls {
+        true if range == "*" => (protocol, Some("")),
+        true => (protocol, operator(range)),
+        false => {
+            let has_version = range.contains(|c: char| c.is_ascii_digit());
+            let operator = operator(range).filter(|_| has_version);
+            (SaveWorkspaceProtocol::True, operator)
+        }
+    };
+    of_member(protocol, name, operator.unwrap_or(prefix), version)
+}
+
+/// What a project of the workspace is saved as where it is asked for as one. npm knows no
+/// `workspace:`, and links a project whose version is in the range.
+pub(crate) fn from_workspace(
+    convention: AddConvention,
+    protocol: SaveWorkspaceProtocol,
+    name: Option<&str>,
+    range: &str,
+    prefix: &str,
+    version: Option<&str>,
+) -> String {
+    let known = version.unwrap_or("0.0.0");
+    if convention != AddConvention::Npm {
+        return of_member_by_range(protocol, name, range, prefix, known);
+    }
+    let asked = match admits(range, known) {
+        true => Asked::Range(range),
+        false => Asked::Tag,
+    };
+    let saved = |version| saved(convention, asked, None, version, prefix);
+    version.map_or_else(|| "*".to_string(), saved)
+}
+
 /// Whether `prefix` goes in front of a saved version. npm writes anything it is given, which
 /// is taken here as far as it makes a range. pnpm knows `=` since 11.14 and saves `^` for the
 /// rest.
@@ -221,6 +298,36 @@ mod tests {
                 (name, range),
                 "{spec}"
             );
+        }
+    }
+
+    /// What pnpm 10, 11, and 12 save, but for the exact version, which 10 saves with a `^`.
+    #[test]
+    fn a_project_of_the_workspace_is_saved_by_the_operator_that_asks_for_it() {
+        use SaveWorkspaceProtocol::{False, Rolling, True};
+        for (declared, rolling, with_version) in [
+            ("*", "workspace:*", "workspace:^1.2.3"),
+            ("workspace:*", "workspace:*", "workspace:^1.2.3"),
+            ("workspace:~", "workspace:~", "workspace:^1.2.3"),
+            ("latest", "workspace:^", "workspace:^1.2.3"),
+            ("^2.0.0", "workspace:^", "workspace:^1.2.3"),
+            (">=1.0.0", "workspace:^", "workspace:^1.2.3"),
+            ("npm:tool@^1.0.0", "workspace:^", "workspace:^1.2.3"),
+            ("link:../ui", "workspace:^", "workspace:^1.2.3"),
+            ("~1.2.0", "workspace:~", "workspace:~1.2.3"),
+            ("1.x", "workspace:~", "workspace:~1.2.3"),
+            ("1.2.3", "workspace:*", "workspace:1.2.3"),
+        ] {
+            let range = member_range(declared);
+            for (protocol, expected) in [
+                (Rolling, rolling),
+                (True, with_version),
+                (False, with_version),
+            ] {
+                let pnpm = AddConvention::Pnpm;
+                let saved = from_workspace(pnpm, protocol, None, range, "^", Some("1.2.3"));
+                assert_eq!(saved, expected, "{declared}, {protocol:?}");
+            }
         }
     }
 

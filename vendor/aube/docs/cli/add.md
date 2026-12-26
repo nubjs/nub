@@ -74,7 +74,10 @@ Add a dependency
 
   Only meaningful when `linkWorkspacePackages` (or a workspace sibling already exists for the named package). With this flag the entry written to `package.json` is `workspace:^` (rolling) or `workspace:^<version>` (pinned), depending on the resolved `saveWorkspaceProtocol` value.
 - **`--tilde`** — Same as `--save-prefix=~`.
-- **`-w --workspace`** — Add the dependency to the workspace root's `package.json`.
+- **`--workspace`** — Add only packages of the workspace.
+
+  Each one is linked and saved as `workspace:*`, or with the operator of the range given for it. A name that no project of the workspace has is an error.
+- **`-w --workspace-root`** — Add the dependency to the workspace root's `package.json`.
 
   Applies regardless of the current working directory: walks up from cwd looking for `aube-workspace.yaml`, `pnpm-workspace.yaml`, or a `package.json` with a `workspaces` field and runs the add against that directory.
 - **`-W --ignore-workspace-root-check`** — Allow `add` to run in a workspace root.

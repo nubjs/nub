@@ -811,6 +811,7 @@ fn append_npmrc(
             lines.join("\n") + "\n"
         };
         std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+        aube_registry::config::reread_npmrc();
     }
     for (spellings, key, value) in replacements {
         super::store_config_family::npmrc_set(&path, &spellings, key, value)?;

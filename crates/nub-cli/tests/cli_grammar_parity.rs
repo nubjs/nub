@@ -433,6 +433,8 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "-g"], "pnpm -g / --global"),
             (&["add", "foo", "--global"], "pnpm --global"),
             (&["add", "foo", "-w"], "pnpm -w (add to workspace root)"),
+            (&["add", "foo", "--workspace-root"], "pnpm --workspace-root"),
+            (&["add", "foo", "--workspace"], "pnpm --workspace"),
             (&["add", "foo", "-r"], "pnpm -r"),
             (&["add", "foo", "-F", "bar"], "pnpm -F <pattern>"),
             (&["add", "foo", "--ignore-scripts"], "pnpm --ignore-scripts"),
@@ -484,6 +486,15 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["un", "foo"], "pnpm un (alias)"),
             (&["remove", "foo", "-g"], "pnpm remove -g"),
             (&["remove", "foo", "-D"], "remove from devDependencies"),
+            (&["remove", "foo", "-w"], "pnpm -w"),
+            (
+                &["remove", "foo", "--workspace-root"],
+                "pnpm --workspace-root",
+            ),
+            (
+                &["remove", "foo", "--workspace"],
+                "Nub's earlier name for -w",
+            ),
             (&["remove", "foo", "-r"], "pnpm -r remove"),
             (
                 &["remove", "foo", "--lockfile-only"],
@@ -503,6 +514,9 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["update", "-L"], "pnpm -L / --latest"),
             (&["update", "-i"], "pnpm -i (interactive)"),
             (&["update", "-r"], "pnpm -r update"),
+            (&["update", "-w"], "pnpm -w"),
+            (&["update", "--workspace-root"], "pnpm --workspace-root"),
+            (&["update", "foo", "--workspace"], "pnpm --workspace"),
             (&["update", "--offline"], "pnpm update --offline"),
             (
                 &["update", "--prefer-offline"],

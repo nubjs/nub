@@ -1,6 +1,7 @@
 use super::catalog_saving::{CatalogSaving, ToSave};
 use super::install;
 use super::locked_versions::{LockedGate, LockedPolicy};
+use super::member_versions::{MemberVersions, ensure_workspace};
 use super::specifier;
 use super::update_picker;
 use crate::diagnostic::IntoDiagnostic;
@@ -70,7 +71,7 @@ pub struct UpdateArgs {
     pub prod: bool,
     /// Update the workspace root package.
     #[usage(short = 'w', long)]
-    pub workspace: bool,
+    pub workspace_root: bool,
     /// Levels of the dependency tree to update. Defaults to all of them.
     ///
     /// `0` updates direct dependencies alone, `1` theirs as well, and so
@@ -117,6 +118,16 @@ pub struct UpdateArgs {
     /// over the `pnpmfile` setting.
     #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
+    /// Take the packages from the workspace.
+    ///
+    /// Links each one to the project of that name and saves it as
+    /// `workspace:*`, or with the operator that its range has. A name that
+    /// no project of the workspace has is an error. If you name none, it
+    /// takes all dependencies that are projects of the workspace, and
+    /// leaves the others alone. In a project that uses pnpm 11 or older,
+    /// it needs a name.
+    #[usage(long, conflicts("--global", "--latest", "--no-save"))]
+    pub workspace: bool,
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
@@ -183,6 +194,9 @@ async fn run_inner(
     if args.global {
         return run_global(args).await;
     }
+    if args.workspace {
+        ensure_workspace(&crate::dirs::cwd()?)?;
+    }
     if !filter.is_empty() {
         // Discussion #602: `aube update -r` is expected to bump the
         // workspace root's deps too — pnpm leaves that off by default
@@ -192,7 +206,10 @@ async fn run_inner(
         filter.include_workspace_root = true;
         return run_filtered(args, &filter).await;
     }
-    reject_unsupported_pkg_specs(&args.packages)?;
+    // `--workspace` takes the name alone, as pnpm does.
+    if !args.workspace {
+        reject_unsupported_pkg_specs(&args.packages)?;
+    }
     let mut cwd = crate::dirs::project_root()?;
     // `-w/--workspace-root`: act on the workspace root manifest
     // regardless of which sub-package the user ran from. Mirrors
@@ -200,7 +217,7 @@ async fn run_inner(
     // there's no workspace above (single-project install) so the
     // flag stays safe in shell aliases. Must run before the project
     // lock is acquired so we lock the right directory.
-    if args.workspace
+    if args.workspace_root
         && let Some(root) = crate::dirs::find_workspace_root(&cwd)
     {
         cwd = root;
@@ -271,6 +288,8 @@ struct Update<'a> {
     lockfile_kind: aube_lockfile::LockfileKind,
     /// For `--latest`, the projects of the workspace and how an install links them.
     workspace: Option<(Vec<(PathBuf, PackageJson)>, aube_workspace::graph::Linking)>,
+    /// For `--workspace`, the projects that packages are taken from.
+    members: Option<MemberVersions>,
 }
 
 enum Planned {
@@ -304,6 +323,8 @@ struct ProjectUpdate {
     peers: BTreeSet<String>,
     /// What the command asks for by `<name>@<spec>`, or a picker's choice.
     explicit_specs: BTreeMap<String, String>,
+    /// What is saved for those that `--workspace` takes from the workspace.
+    from_workspace: BTreeMap<String, String>,
     latest: bool,
     /// Whether a `^` or `~` range follows the version it resolved to.
     follows: bool,
@@ -389,6 +410,7 @@ impl<'a> Update<'a> {
                 }
                 _ => None,
             },
+            members: args.workspace.then(|| MemberVersions::of(&root)),
             manifest,
             root,
         })
@@ -438,6 +460,30 @@ impl<'a> Update<'a> {
             is_local(name, spec) || siblings.resolve(dir, manifest, name, spec).is_some()
         });
         linked.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// What `--workspace` saves for those of `keys` that it takes from the workspace.
+    fn workspace_specs(
+        &self,
+        keys: &[String],
+        specifiers: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let Some(members) = &self.members else {
+            return BTreeMap::new();
+        };
+        let protocol = super::with_settings_ctx(&self.root, |ctx| {
+            aube_settings::resolved::save_workspace_protocol(ctx)
+        });
+        let saved = keys.iter().filter_map(|key| {
+            let version = members.version_of(key).ok()?;
+            let range = specifier::member_range(&specifiers[key]);
+            let prefix = specifier::operator(range).unwrap_or("^");
+            let convention = aube_util::engine_context().add_convention;
+            let saved =
+                specifier::from_workspace(convention, protocol, None, range, prefix, version);
+            Some((key.clone(), saved))
+        });
+        saved.collect()
     }
 
     /// Works out what the project in `dir` updates. In a `recursive` run each
@@ -547,7 +593,7 @@ impl<'a> Update<'a> {
             &own_names
                 .iter()
                 .map(String::as_str)
-                .filter(|name| !all_direct_keys.contains(name))
+                .filter(|name| self.members.is_none() && !all_direct_keys.contains(name))
                 .collect(),
             &ignored_updates,
         );
@@ -560,7 +606,7 @@ impl<'a> Update<'a> {
                 args.packages.join(", ")
             ));
         }
-        let packages: Vec<String> = requested
+        let mut packages: Vec<String> = requested
             .iter()
             .map(|raw| {
                 let (name, spec) = split_pkg_arg(raw);
@@ -569,12 +615,25 @@ impl<'a> Update<'a> {
                 // flows the same path as bare `foo`.
                 if let Some(s) = spec
                     && !s.is_empty()
+                    && self.members.is_none()
                 {
                     explicit_specs.insert(name.to_string(), s.to_string());
                 }
                 name.to_string()
             })
             .collect();
+        if let Some(members) = &self.members {
+            for name in &packages {
+                members.version_of(name)?;
+            }
+            // Alone, the option names what the project has from the workspace, since pnpm 12.
+            // Where that's nothing, and in older releases, it's a plain update.
+            let names_none = packages.is_empty() && !args.interactive;
+            if names_none && aube_util::engine_context().pnpm_reaches((12, 0, 0)) {
+                let held = all_specifiers.keys().filter(|name| members.has(name));
+                packages.extend(held.filter(|name| !ignored_updates.matches(name)).cloned());
+            }
+        }
         let packages = &packages[..];
 
         // The package each one installs and in what range, by its own spec or its catalog
@@ -954,6 +1013,12 @@ impl<'a> Update<'a> {
             }
         }
 
+        let from_workspace = match update_all && !args.interactive {
+            true => BTreeMap::new(),
+            false => self.workspace_specs(&manifest_keys_to_update, &all_specifiers),
+        };
+        explicit_specs.retain(|key, _| !from_workspace.contains_key(key));
+
         // Derived after the picker, whose choices count as named specs. In the rich
         // one they are all that counts: `-i` and `-i --latest` are the same picker,
         // and the flag must not drag an in-range pick past its range.
@@ -1044,6 +1109,10 @@ impl<'a> Update<'a> {
                 let new_spec = specifier::with_range(original, real_name, target);
                 section_mut(&mut asks, declarations[key].1).insert(key.clone(), new_spec);
             }
+        }
+
+        for (key, saved) in &from_workspace {
+            section_mut(&mut asks, declarations[key].1).insert(key.clone(), saved.clone());
         }
 
         let peers: BTreeSet<String> = own_peers
@@ -1137,6 +1206,7 @@ impl<'a> Update<'a> {
             indirect: indirect_arg_names,
             peers,
             explicit_specs,
+            from_workspace,
             latest,
             follows,
             catalog_targets,
@@ -1148,11 +1218,15 @@ impl<'a> Update<'a> {
     /// catalogs and the lockfile. The caller installs it.
     async fn apply(&self, mut projects: Vec<ProjectUpdate>) -> miette::Result<()> {
         let args = self.args;
-        if args.packages.is_empty() {
-            eprintln!("Updating all dependencies...");
-        } else {
-            let names = args.packages.iter().map(|arg| split_pkg_arg(arg).0);
-            eprintln!("Updating: {}", names.collect::<Vec<_>>().join(", "));
+        let mut names: Vec<&str> = args.packages.iter().map(|it| split_pkg_arg(it).0).collect();
+        if names.is_empty() && projects.iter().all(|it| !it.from_workspace.is_empty()) {
+            let linked = projects.iter().flat_map(|it| it.from_workspace.keys());
+            let linked: BTreeSet<&str> = linked.map(String::as_str).collect();
+            names.extend(linked);
+        }
+        match names.is_empty() {
+            true => eprintln!("Updating all dependencies..."),
+            false => eprintln!("Updating: {}", names.join(", ")),
         }
 
         let mut catalogs = self.catalogs.clone();
@@ -1525,6 +1599,10 @@ impl<'a> Update<'a> {
         let version = |graph, name| installed_version(graph, importer, name);
         let peers = project.peers.difference(&project.indirect);
         for name in project.keys.iter().chain(peers) {
+            if let Some(saved) = project.from_workspace.get(name) {
+                eprintln!("  {name}: {saved}");
+                continue;
+            }
             let old = self.lockfile.as_ref().and_then(|g| version(g, name));
             match (old, version(graph, name)) {
                 (Some(old), Some(new)) if old != new => eprintln!("  {name}: {old} -> {new}"),
@@ -1574,6 +1652,12 @@ impl<'a> Update<'a> {
         let mut ranges = BTreeMap::new();
         for key in &project.keys {
             let original = &project.specifiers[key];
+            if let Some(saved) = project.from_workspace.get(key) {
+                if saved != original {
+                    ranges.insert(key.clone(), saved.clone());
+                }
+                continue;
+            }
             // The operator is what a range follows by. Dist-tags, exact pins and
             // raw ranges (`>=1.0`) stay as they are.
             if !project.renames_range(key)
@@ -1687,6 +1771,7 @@ async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
             inner.exact = true;
             inner.no_save = false;
             inner.workspace = false;
+            inner.workspace_root = false;
 
             Box::pin(run(
                 inner,
@@ -2398,7 +2483,9 @@ async fn run_filtered(
     mut args: UpdateArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<Option<i32>> {
-    reject_unsupported_pkg_specs(&args.packages)?;
+    if !args.workspace {
+        reject_unsupported_pkg_specs(&args.packages)?;
+    }
     let depth = parse_depth(args.depth.as_deref())?;
     let cwd = crate::dirs::cwd()?;
     let (root, matched) = super::select_workspace_packages(&cwd, filter, "update")?;
@@ -2422,7 +2509,7 @@ async fn run_filtered(
         if !resolve_shared_workspace_lockfile(&root) {
             // Each project has a lockfile, and so an install, of its own.
             let mut args = args.clone();
-            args.workspace = false;
+            args.workspace_root = false;
             let mut ignored_builds = None;
             for pkg in matched {
                 super::retarget_cwd(&pkg.dir)?;
