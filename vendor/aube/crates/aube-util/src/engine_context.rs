@@ -79,9 +79,10 @@ pub enum AddConvention {
 }
 
 /// What a dist-tag stands for while the version it names is too new (measured on npm
-/// 10.9 to 12.2, pnpm 10.34 to 12.30, Bun 1.4 and Yarn 4.19). A version that is
-/// deprecated is the last choice everywhere, and none is above the one it names. pnpm 10
-/// goes above it, to a release that `latest` was moved back from.
+/// 10.9 to 12.2, pnpm 10.34 to 12.30, Bun 1.4 and Yarn 4.19) or refused by
+/// `trustPolicy`. A version that is deprecated is the last choice everywhere, and none is
+/// above the one it names. pnpm 10 goes above it, to a release that `latest` was moved
+/// back from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TagStandIn {
     /// The highest version of the same major, a prerelease for a prerelease. Then, for a

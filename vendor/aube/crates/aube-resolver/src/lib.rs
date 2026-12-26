@@ -39,7 +39,9 @@ pub use local_source::{
     LocalManifest, fetch_bun_archive, fetch_tarball_package_json, is_non_registry_specifier,
     read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };
-pub use locked_versions::{LockedCheck, LockedFindings, LockedVersion};
+pub use locked_versions::{
+    LISTED, LockedCheck, LockedFindings, LockedVersion, listed, warn_undated,
+};
 pub use named_registry::misplaced_packages;
 pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
 pub use package_ext::{is_deprecation_allowed, unapplied_extension};
@@ -66,7 +68,7 @@ pub use trust::{
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
     AgeLimit, DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, Picks, ReadPackageHook,
-    ResolutionMode, ResolvedPackage,
+    ResolutionMode, ResolvedPackage, UndatedVersions,
 };
 
 pub const YARN_EXEC_WRAPPER: &str = r#"
@@ -103,7 +105,7 @@ use package_ext::{
 #[cfg(test)]
 use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix};
 #[cfg(test)]
-use semver_util::{pick_version, strip_alias_prefix, version_satisfies};
+use semver_util::{strip_alias_prefix, version_satisfies};
 #[cfg(test)]
 use types::format_iso8601_utc;
 

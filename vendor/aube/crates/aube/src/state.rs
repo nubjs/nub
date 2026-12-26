@@ -3488,6 +3488,10 @@ fn hash_release_age_settings(hasher: &mut blake3::Hasher, ctx: &aube_settings::R
     let minimum_release_age_strict = aube_settings::resolved::minimum_release_age_strict(ctx)
         || aube_settings::resolved::paranoid(ctx);
     hasher.update(format!("minimum_release_age_strict={minimum_release_age_strict}\0").as_bytes());
+    // Only what isn't the default, so that the trees of earlier versions stay as they are.
+    if !aube_settings::resolved::minimum_release_age_ignore_missing_time(ctx) {
+        hasher.update(b"minimum_release_age_ignore_missing_time=false\0");
+    }
 }
 
 /// A path as the filesystem names it, so that two spellings of one place hash

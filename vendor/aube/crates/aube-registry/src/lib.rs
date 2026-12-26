@@ -152,6 +152,16 @@ where
     de.deserialize_any(V)
 }
 
+/// A packument's `time`. An empty string dates nothing, as in pnpm.
+fn publish_times<'de, D>(de: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut times = non_string_tolerant_map(de)?;
+    times.retain(|_, time| !time.is_empty());
+    Ok(times)
+}
+
 pub mod client;
 pub mod config;
 pub mod jsr;
@@ -194,7 +204,7 @@ pub fn drop_optional_overlap(
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Packument {
     pub name: String,
-    #[serde(default, deserialize_with = "tolerant_string")]
+    #[serde(default, deserialize_with = "non_empty_string")]
     pub modified: Option<String>,
     #[serde(default)]
     pub versions: BTreeMap<String, VersionMetadata>,
@@ -212,7 +222,7 @@ pub struct Packument {
     /// resolver round-trips it into the lockfile's top-level `time:`
     /// block — matching pnpm's `publishedAt` wiring — and, in
     /// time-based mode, uses it to derive the publish-date cutoff.
-    #[serde(default, deserialize_with = "non_string_tolerant_map")]
+    #[serde(default, deserialize_with = "publish_times")]
     pub time: BTreeMap<String, String>,
 }
 
@@ -230,8 +240,7 @@ pub fn dates_all_versions<'a>(
     time: &BTreeMap<String, String>,
     versions: impl IntoIterator<Item = &'a String>,
 ) -> bool {
-    let has_time = |version| time.get(version).is_some_and(|time| !time.is_empty());
-    dates_versions(time) && versions.into_iter().all(has_time)
+    dates_versions(time) && versions.into_iter().all(|it| time.contains_key(it))
 }
 
 /// The subset of a full packument needed to enforce publish-time and
@@ -242,7 +251,7 @@ pub fn dates_all_versions<'a>(
 /// its compact on-disk cache (`trust-history-v2/`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PackumentTrustHistory {
-    #[serde(default, deserialize_with = "non_string_tolerant_map")]
+    #[serde(default, deserialize_with = "publish_times")]
     pub time: BTreeMap<String, String>,
     #[serde(default)]
     pub versions: BTreeMap<String, VersionTrustMetadata>,
@@ -304,7 +313,7 @@ impl<'de> Visitor<'de> for ExactVersionPackumentVisitor<'_> {
                     history = decoded.1;
                 }
                 "time" => {
-                    time = access.next_value::<TolerantStringMap>()?.0;
+                    time = access.next_value::<TolerantPublishTimes>()?.0;
                 }
                 _ => {
                     access.next_value::<IgnoredAny>()?;
@@ -381,9 +390,7 @@ impl<'de> Visitor<'de> for ExactVersionMapVisitor<'_> {
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct TolerantStringMap(
-    #[serde(deserialize_with = "non_string_tolerant_map")] BTreeMap<String, String>,
-);
+struct TolerantPublishTimes(#[serde(deserialize_with = "publish_times")] BTreeMap<String, String>);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -496,7 +503,7 @@ pub struct VersionMetadata {
     #[serde(skip)]
     pub has_prepare_script: bool,
     /// Deprecation message from the registry, if this version is deprecated.
-    #[serde(default, deserialize_with = "deprecated_string")]
+    #[serde(default, deserialize_with = "non_empty_string")]
     pub deprecated: Option<String>,
     /// npm staged-publish approval metadata. When present, the
     /// resolver treats it as the strongest trust evidence because the
@@ -592,7 +599,7 @@ struct VersionMetadataRaw {
         deserialize_with = "declares_install_script"
     )]
     declares_install_script: bool,
-    #[serde(default, deserialize_with = "deprecated_string")]
+    #[serde(default, deserialize_with = "non_empty_string")]
     deprecated: Option<String>,
     #[serde(default)]
     approver: Option<serde_json::Value>,
@@ -967,20 +974,9 @@ where
     Ok(b)
 }
 
-/// A string when the registry sends one, `None` for every other shape.
-/// Backs the packument's top-level `modified`, whose only reader is the
-/// publish-age fallback in `aube-resolver`'s `semver_util` — and that
-/// reader treats `None` as "no publish time known", the conservative
-/// side of the age gate.
-fn tolerant_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let MaybeString(maybe) = MaybeString::deserialize(de)?;
-    Ok(maybe)
-}
-
-fn deprecated_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
+/// A string when the registry sends one, `None` for an empty one and every other
+/// shape. A `modified` of `None` proves no version's age.
+fn non_empty_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -1865,6 +1861,14 @@ mod tests {
         );
         assert_eq!(p.time.len(), 1);
         assert!(p.time.contains_key("1.0.0"));
+    }
+
+    /// It sorts before every other time, so it would pass each age limit.
+    #[test]
+    fn an_empty_publish_time_counts_as_none() {
+        let json = r#"{"name": "pkg", "modified": "", "time": {"1.0.0": "", "modified": ""}}"#;
+        let packument = parse_packument(json);
+        assert_eq!((packument.modified, packument.time.len()), (None, 0));
     }
 
     #[test]

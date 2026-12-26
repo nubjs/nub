@@ -687,6 +687,7 @@ pub(crate) fn resolve_trust_check(
         true if engine.checks_locked_versions => TrustRules::Pnpm11,
         true => TrustRules::Pnpm10,
     };
+    let undated = super::super::release_age::undated_versions(ctx);
     Some(match rules {
         // An explicit user `trustPolicyIgnoreAfter` wins (including `0`, which
         // re-enables the full check); when unset, fall back to the embedder-fixed
@@ -696,14 +697,13 @@ pub(crate) fn resolve_trust_check(
             rules,
             exclude: TrustExcludeRules::with_defaults_and_user_rules(exclude),
             ignore_after: ignore_after.or(aube_util::embedder().trust_policy_ignore_after_default),
-            needs_times: false,
+            undated,
         },
         TrustRules::Pnpm10 | TrustRules::Pnpm11 => TrustCheck {
             rules,
             exclude,
             ignore_after,
-            needs_times: rules == TrustRules::Pnpm10
-                || !resolved::minimum_release_age_ignore_missing_time(ctx),
+            undated,
         },
     })
 }

@@ -6960,11 +6960,12 @@ fn import_fills_a_yarn_1_lockfile_within_the_release_age() {
     let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
     project.write(".npmrc", &format!("{npmrc}minimumReleaseAgeStrict=true\n"));
     // A century: the registry dates every package 2020.
-    let import = ["import", "--minimum-release-age", "5200w"];
+    let mut import = vec!["import", "--minimum-release-age", "5200w"];
+    import.extend(["--minimum-release-age-exclude", "parent"]);
     let stderr = project.nub_fails(&import);
     assert!(stderr.contains("child@1.0.0"), "{stderr}");
-    let exempt = ["--minimum-release-age-exclude", "child"];
-    project.nub(&[&import[..], &exempt].concat());
+    import.extend(["--minimum-release-age-exclude", "child"]);
+    project.nub(&import);
 }
 
 /// npm installs a workspace member's package without a dependency that has no entry,
@@ -17616,6 +17617,303 @@ fn a_registry_without_publish_times_passes_unless_the_project_minds() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.success(), installs, "{yaml:?}:\n{stderr}");
         assert!(stderr.contains("a@1.0.0"), "{yaml:?}:\n{stderr}");
+        if installs {
+            // The tree is up to date, but not checked by this rule.
+            let mut again = project.command(&["install"]);
+            let minds = "npm_config_minimum_release_age_ignore_missing_time";
+            let out = again.env("CI", "true").env(minds, "false").output();
+            let out = out.expect("spawn nub");
+            assert!(!out.status.success(), "{yaml:?}, then the environment");
+        }
+    }
+}
+
+/// What a limit makes of versions without a publish time. `none` has no times at all,
+/// `some` lacks that of its newest version and `late` that of its oldest, while its newest
+/// is too young. Measured with three majors of pnpm, npm 11.20 and 12.2, and Bun 1.4.
+#[test]
+fn an_undated_version_is_picked_where_the_projects_package_manager_picks_it() {
+    let release = |spec, published| Package {
+        spec,
+        published,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        release("none@1.0.0", UNDATED),
+        release("none@1.1.0", UNDATED),
+        release("some@1.0.0", ""),
+        release("some@1.1.0", UNDATED),
+        release("late@1.0.0", UNDATED),
+        release("late@1.1.0", ""),
+        release("late@1.2.0", JUST_NOW),
+    ]);
+    // Of `none`, `some` and `late`; an empty one is refused.
+    let refused = [""; 3];
+    let by_version = ["", "1.0.0", "1.1.0"];
+    let as_in_npm = ["1.1.0", "1.1.0", "1.1.0"];
+    let by_package = ["1.1.0", "1.1.0", "1.2.0"];
+    // Not even where a young version would do as the last resort.
+    let minded = &format!(
+        "{ONE_DAY}minimumReleaseAgeIgnoreMissingTime: false\nminimumReleaseAgeStrict: false\n"
+    );
+    let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
+    let bunfig = "[install]\nminimumReleaseAge = 86400\n";
+    for (manager, file, settings, picks) in [
+        ("pnpm@10.34.4", "pnpm-workspace.yaml", ONE_DAY, by_version),
+        ("pnpm@11.29.1", "pnpm-workspace.yaml", ONE_DAY, by_package),
+        ("pnpm@12.30.1", "pnpm-workspace.yaml", ONE_DAY, by_package),
+        // Their own limit of a day.
+        ("pnpm@11.29.1", "", "", by_package),
+        ("pnpm@11.29.1", "pnpm-workspace.yaml", minded, refused),
+        ("npm@11.20.0", ".npmrc", "min-release-age=1\n", as_in_npm),
+        ("npm@11.20.0", ".npmrc", SUMMER_2020, as_in_npm),
+        ("bun@1.4.4", "bunfig.toml", bunfig, as_in_npm),
+        // Nub's own limit.
+        ("npm@11.20.0", "", "", by_version),
+        ("bun@1.4.4", "", "", by_version),
+        (nub, ".npmrc", "minimumReleaseAge=1440\n", by_version),
+    ] {
+        for (name, version) in ["none", "some", "late"].into_iter().zip(picks) {
+            let row = format!("{manager}, {settings:?}, {name}");
+            let project = registry.project();
+            project.depend(manager, &[name]);
+            if !file.is_empty() {
+                let has = std::fs::read_to_string(project.dir.join(file)).unwrap_or_default();
+                project.write(file, &(has + settings));
+            }
+            let out = project.run(&["install"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if version.is_empty() {
+                let code = "ERR_NUB_RELEASE_AGE_MISSING_TIME";
+                assert!(stderr.contains(code), "{row}:\n{stderr}");
+                continue;
+            }
+            assert!(out.status.success(), "{row}:\n{stderr}");
+            assert_eq!(project.installed(name), version, "{row}");
+            let unchecked = format!("minimumReleaseAge wasn't checked for {name}@{version}");
+            let is_unknown = picks != by_version && (name, version) != ("late", "1.1.0");
+            assert_eq!(
+                one_line(&stderr).contains(&unchecked),
+                is_unknown,
+                "{row}:\n{stderr}"
+            );
+            // Which checks the version that it has just picked.
+            project.nub(&["install", "--frozen-lockfile"]);
+        }
+    }
+}
+
+/// `pnpm import` picks under the project's limits, and gives up where one leaves nothing.
+/// Measured with pnpm 10.34, 11.29 and 12.30.
+#[test]
+fn an_import_replaces_the_versions_that_the_projects_limits_refuse() {
+    let release = |spec, published| Package {
+        spec,
+        published,
+        ..Default::default()
+    };
+    let both: &[&str] = &["publisher", "provenance"];
+    let [trusted, dropped] = two_releases(["drop@1.0.0", "drop@1.1.0"], [both, &[]]);
+    // A downgrade only to pnpm 11 and 12.
+    let [approved, attested] =
+        two_releases(["staged@1.0.0", "staged@1.1.0"], [&["approver"], both]);
+    let wants = Package {
+        spec: "wants@1.0.0",
+        dependencies: &["tool@^1.0.0"],
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        release("still@1.0.0", ""),
+        release("still@1.1.0", ""),
+        release("tool@1.0.0", ""),
+        release("tool@1.1.0", ""),
+        release("tool@1.2.0", JUST_NOW),
+        release("young@1.0.0", JUST_NOW),
+        release("young@1.1.0", JUST_NOW),
+        wants,
+        trusted,
+        dropped,
+        approved,
+        attested,
+    ]);
+    // What the project asks for, beside `still`, and what the lockfile has for it.
+    let asks: [(&[&str], &[&str]); 5] = [
+        (
+            &["tool@^1.0.0", "wants@1.0.0"],
+            &["tool@1.2.0", "wants@1.0.0"],
+        ),
+        (&["young@^1.0.0"], &["young@1.1.0"]),
+        (&["tool@1.2.0"], &["tool@1.2.0"]),
+        (&["drop@^1.0.0"], &["drop@1.1.0"]),
+        (&["staged@^1.0.0"], &["staged@1.1.0"]),
+    ];
+    // An empty one is refused.
+    let kept = ["1.2.0", "1.1.0", "1.2.0", "1.1.0", "1.1.0"];
+    let limited = ["1.1.0", "", "", "1.1.0", "1.1.0"];
+    let where_possible = ["1.1.0", "1.1.0", "1.2.0", "1.1.0", "1.1.0"];
+    let day = |more: &str| format!("{ONE_DAY}{more}\n");
+    let pnpm = "pnpm-workspace.yaml";
+    let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
+    for (manager, file, settings, picks) in [
+        ("pnpm@10.34.4", pnpm, String::new(), kept),
+        ("pnpm@10.34.4", pnpm, day(""), limited),
+        (
+            "pnpm@10.34.4",
+            pnpm,
+            NO_DOWNGRADE.into(),
+            ["1.2.0", "1.1.0", "1.2.0", "", "1.1.0"],
+        ),
+        // The limit of a day that pnpm 11 has by itself.
+        ("pnpm@11.29.1", pnpm, String::new(), where_possible),
+        (
+            "pnpm@11.29.1",
+            pnpm,
+            "minimumReleaseAgeStrict: true\n".into(),
+            limited,
+        ),
+        ("pnpm@11.29.1", pnpm, "minimumReleaseAge: 0\n".into(), kept),
+        ("pnpm@11.29.1", pnpm, day(""), limited),
+        ("pnpm@11.29.1", pnpm, day("trustLockfile: true"), limited),
+        (
+            "pnpm@11.29.1",
+            pnpm,
+            day("minimumReleaseAgeStrict: false"),
+            where_possible,
+        ),
+        (
+            "pnpm@11.29.1",
+            pnpm,
+            day("minimumReleaseAgeExclude: [tool@1.2.0]"),
+            ["1.2.0", "", "1.2.0", "1.1.0", "1.1.0"],
+        ),
+        (
+            "pnpm@11.29.1",
+            pnpm,
+            NO_DOWNGRADE.into(),
+            ["1.1.0", "1.1.0", "1.2.0", "1.0.0", "1.0.0"],
+        ),
+        ("pnpm@12.30.1", pnpm, String::new(), where_possible),
+        ("pnpm@12.30.1", pnpm, day(""), limited),
+        ("", pnpm, day(""), limited),
+        // What another package manager's limit is says nothing to pnpm.
+        ("npm@11.20.0", ".npmrc", "min-release-age=1\n".into(), kept),
+        (nub, ".npmrc", "minimumReleaseAge=1440\n".into(), kept),
+    ] {
+        for ((asked, locked), version) in asks.into_iter().zip(picks) {
+            let row = format!("{manager}, {settings:?}, {asked:?}");
+            let project = registry.project();
+            let asked: Vec<&str> = asked.iter().copied().chain(["still@^1.0.0"]).collect();
+            let locked: Vec<&str> = locked.iter().copied().chain(["still@1.0.0"]).collect();
+            let mut manifest = json!({ "name": "app", "version": "1.0.0" });
+            manifest["dependencies"] = ranges(&asked).into();
+            if !manager.is_empty() {
+                manifest["packageManager"] = manager.into();
+            }
+            project.write("package.json", &manifest.to_string());
+            let lockfile = registry.lockfile(LockfileKind::Npm, &asked, &locked);
+            project.write("package-lock.json", &lockfile);
+            let has = std::fs::read_to_string(project.dir.join(file)).unwrap_or_default();
+            project.write(file, &(has + &settings));
+
+            let out = project.run(&["import"]);
+            let said = [out.stdout, out.stderr].concat();
+            let said = one_line(&String::from_utf8_lossy(&said));
+            let (name, before) = split(locked[0]);
+            if version.is_empty() {
+                let code = match name {
+                    "drop" => "ERR_NUB_TRUST_DOWNGRADE",
+                    _ => "ERR_NUB_NO_MATURE_MATCHING_VERSION",
+                };
+                assert!(said.contains(code), "{row}:\n{said}");
+                assert!(!project.dir.join("pnpm-lock.yaml").exists(), "{row}");
+                continue;
+            }
+            assert!(out.status.success(), "{row}:\n{said}");
+            let lockfile = project.read("pnpm-lock.yaml");
+            for spec in [&format!("{name}@{version}"), "still@1.0.0"] {
+                assert!(
+                    lockfile.contains(&format!("\n  {spec}:")),
+                    "{row}:\n{lockfile}"
+                );
+            }
+            let moves = version != before;
+            let gone = format!("\n  {name}@{before}:");
+            assert_eq!(moves, !lockfile.contains(&gone), "{row}:\n{lockfile}");
+            let replaced = format!("minimumReleaseAge or trustPolicy: {name}@{before}");
+            assert_eq!(moves, said.contains(&replaced), "{row}:\n{said}");
+            // Its own check of the lockfile agrees.
+            if manager.starts_with("pnpm") {
+                project.nub(&["install", "--frozen-lockfile"]);
+                assert_eq!(project.installed(name), version, "{row}");
+            }
+        }
+    }
+}
+
+/// npm links the projects of a workspace by plain ranges, which pnpm asks a registry for.
+/// They stay linked where a version makes way for another.
+#[test]
+fn an_import_replaces_a_refused_version_in_each_projects_lockfile() {
+    let release = |spec, published| Package {
+        spec,
+        published,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        release("tool@1.0.0", ""),
+        release("tool@1.1.0", JUST_NOW),
+        release("still@1.0.0", ""),
+        release("still@1.1.0", ""),
+    ]);
+    for shared in [true, false] {
+        let a = json!({ "dependencies": { "b": "1.0.0", "tool": "^1.0.0" } });
+        let b = json!({ "dependencies": { "still": "^1.0.0" } });
+        let members = [("a", a.clone()), ("b", b.clone())];
+        let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+        let yaml = project.read("pnpm-workspace.yaml");
+        let shares = format!("sharedWorkspaceLockfile: {shared}\n");
+        project.write("pnpm-workspace.yaml", &(yaml + ONE_DAY + &shares));
+        let of = |spec: &str| {
+            let (name, version) = split(spec);
+            json!({ "version": version, "integrity": registry.integrity[spec],
+                "resolved": format!("{}{name}/-/{name}-{version}.tgz", registry.url) })
+        };
+        let member = |name: &str, fields: &Value| {
+            let mut entry = json!({ "name": name, "version": "1.0.0" });
+            entry["dependencies"] = fields["dependencies"].clone();
+            entry
+        };
+        let root: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        let packages = json!({
+            "": root,
+            "node_modules/a": { "resolved": "packages/a", "link": true },
+            "node_modules/b": { "resolved": "packages/b", "link": true },
+            "node_modules/still": of("still@1.0.0"),
+            "node_modules/tool": of("tool@1.1.0"),
+            "packages/a": member("a", &a),
+            "packages/b": member("b", &b),
+        });
+        let lockfile = json!({ "name": "app", "version": "1.0.0", "lockfileVersion": 3,
+            "requires": true, "packages": packages });
+        project.write("package-lock.json", &lockfile.to_string());
+
+        project.nub(&["import"]);
+        let read = |dir: &str| project.read(&format!("{dir}pnpm-lock.yaml"));
+        let [a, b] = match shared {
+            true => [read(""), read("")],
+            false => [read("packages/a/"), read("packages/b/")],
+        };
+        assert!(a.contains("version: link:../b"), "shared: {shared}\n{a}");
+        assert!(
+            a.contains("\n  tool@1.0.0:") && !a.contains("tool@1.1.0"),
+            "{a}"
+        );
+        assert!(
+            b.contains("\n  still@1.0.0:") && !b.contains("still@1.1.0"),
+            "{b}"
+        );
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.member("a").installed("tool"), "1.0.0", "{shared}");
     }
 }
 
@@ -18399,6 +18697,79 @@ fn add_passes_over_a_version_the_trust_policy_refuses() {
             let case = format!("{manager}, {spec}");
             assert_eq!(manifest["dependencies"]["signed"], saved, "{case}");
             assert_eq!(project.installed("signed"), "1.0.0", "{case}");
+        }
+    }
+}
+
+/// pnpm 11 and 12 give a tag the best version below the refused one, as they do where the
+/// one it names is too new. `add` in pnpm 12 saves the version that the tag names.
+#[test]
+fn a_tag_moves_past_a_version_the_trust_policy_refuses() {
+    let release = |spec, published, tag, is_signed| Package {
+        spec,
+        published,
+        tag,
+        evidence: if is_signed {
+            &["publisher", "provenance"]
+        } else {
+            &[]
+        },
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        release("tool@1.0.0", "2020-01-01T00:00:00.000Z", "latest", true),
+        release("tool@1.1.0", "2020-02-01T00:00:00.000Z", "", true),
+        release("tool@1.1.1", "2020-02-02T00:00:00.000Z", "", false),
+        release("tool@1.2.0", "2020-03-01T00:00:00.000Z", "next", false),
+        release("tool@2.0.0-beta.1", "2020-04-01T00:00:00.000Z", "", true),
+        release(
+            "tool@2.0.0-beta.2",
+            "2020-05-01T00:00:00.000Z",
+            "beta",
+            false,
+        ),
+        release("lone@1.0.0", "2020-01-01T00:00:00.000Z", "latest", true),
+        release("lone@2.0.0", "2020-02-01T00:00:00.000Z", "next", false),
+    ]);
+    // Only Nub's own projects go to another major.
+    for (manager, installs, adds, lone) in [
+        ("pnpm@10.34.4", false, false, None),
+        ("pnpm@11.29.1", true, true, None),
+        ("pnpm@12.30.1", true, false, None),
+        ("nub@1.0.0", true, true, Some("1.0.0")),
+    ] {
+        for (name, tag, below) in [
+            ("tool", "next", Some("1.1.0")),
+            ("tool", "beta", Some("2.0.0-beta.1")),
+            ("lone", "next", lone),
+        ] {
+            let spec = format!("{name}@{tag}");
+            for (args, moves) in [(&["install"][..], installs), (&["add", &spec], adds)] {
+                let project = registry.project();
+                let asked = match args.len() {
+                    1 => json!({ name: tag }),
+                    _ => json!({}),
+                };
+                let manifest = json!({ "name": "app", "packageManager": manager,
+                    "dependencies": asked });
+                project.write("package.json", &manifest.to_string());
+                project.write("pnpm-workspace.yaml", NO_DOWNGRADE);
+                // Nub's own check leaves out what is this old.
+                let npmrc = project.read(".npmrc") + "trustPolicyIgnoreAfter=0\n";
+                project.write(".npmrc", &npmrc);
+                match below.filter(|_| moves) {
+                    Some(version) => {
+                        project.nub(args);
+                        let installed = project.installed(name);
+                        assert_eq!(installed, version, "{manager}, {args:?} {tag}");
+                    }
+                    None => {
+                        let stderr = project.nub_fails(args);
+                        let is_refused = stderr.contains("ERR_NUB_TRUST_DOWNGRADE");
+                        assert!(is_refused, "{manager}, {args:?} {tag}:\n{stderr}");
+                    }
+                }
+            }
         }
     }
 }

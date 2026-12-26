@@ -31,6 +31,7 @@ pub mod global;
 pub(crate) mod gvs_registry;
 pub mod ignored_builds;
 pub mod import;
+pub mod imported_versions;
 pub mod init;
 pub mod inject;
 pub mod install;

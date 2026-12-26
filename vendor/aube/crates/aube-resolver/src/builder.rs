@@ -547,12 +547,12 @@ impl Resolver {
         self
     }
 
-    /// The preferred version for `task`, weighed as pnpm's resolver does: each
+    /// The versions to prefer for `task`, weighed as pnpm's resolver does: each
     /// manifest specifier other than its range itself adds a million to every version
-    /// it admits, a version the lockfile holds adds one, and the heaviest wins, the
-    /// higher on a tie. Without manifest preferences that is the highest version the
+    /// it admits, a version the lockfile holds adds one, and the heaviest comes first,
+    /// the higher on a tie. Without manifest preferences those are the versions the
     /// lockfile holds. A plain specifier says nothing of a named registry's versions.
-    pub(crate) fn preferred_version(&self, task: &crate::ResolveTask) -> Option<String> {
+    pub(crate) fn preferred_versions(&self, task: &crate::ResolveTask) -> Vec<String> {
         use crate::semver_util::version_satisfies;
         let (name, range) = (task.registry_name(), task.range.as_str());
         let locked = self.preferred_versions.get(name).into_iter().flatten();
@@ -563,10 +563,7 @@ impl Resolver {
             .filter(|_| !task.names_registry)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let named = specifiers
-            .iter()
-            .map(String::as_str)
-            .filter(|spec| node_semver::Version::parse(spec).is_ok());
+        let named = specifiers.iter().map(String::as_str);
         let weight = |version: &str| {
             let admitting = specifiers
                 .iter()
@@ -574,23 +571,17 @@ impl Resolver {
                 .count() as u64;
             admitting * 1_000_000 + u64::from(locked.contains(&version))
         };
-        locked
-            .iter()
-            .copied()
-            .chain(named)
-            .filter(|version| version_satisfies(version, range))
-            .max_by(|a, b| {
-                weight(a).cmp(&weight(b)).then_with(|| {
-                    match (
-                        node_semver::Version::parse(a),
-                        node_semver::Version::parse(b),
-                    ) {
-                        (Ok(a), Ok(b)) => a.cmp(&b),
-                        _ => a.cmp(b),
-                    }
-                })
-            })
-            .map(str::to_string)
+        let versions = locked.iter().copied().chain(named);
+        let mut versions: Vec<_> = versions
+            .filter_map(|version| Some((version, node_semver::Version::parse(version).ok()?)))
+            .filter(|(version, _)| version_satisfies(version, range))
+            .collect();
+        versions.sort_by_cached_key(|(version, parsed)| {
+            std::cmp::Reverse((weight(version), parsed.clone()))
+        });
+        versions.dedup();
+        let versions = versions.into_iter();
+        versions.map(|(version, _)| version.to_string()).collect()
     }
 
     /// Keep the git dependencies of `graph` at their commits, in a resolve without an
