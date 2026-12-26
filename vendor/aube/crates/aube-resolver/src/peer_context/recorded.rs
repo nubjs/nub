@@ -4,14 +4,14 @@
 //! where a pnpm lockfile has one for each set of them. Two projects can stay on two
 //! versions of an optional peer only if the lockfile is asked for each of them.
 
-use super::canonical_tail;
+use super::{PickedPeers, canonical_tail};
 use crate::locked_index::{is_same_package, kept_dependency};
 use crate::{FxHashMap, FxHashSet, Resolver};
 use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
 use aube_util::{KeepsPeers, KeptProviders, PeersFrom, VersionWeights};
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Peer → the versions that provide it.
 pub(crate) type PeerVersions<'g> = FxHashMap<&'g str, FxHashSet<&'g str>>;
@@ -20,8 +20,9 @@ pub(crate) type PeerVersions<'g> = FxHashMap<&'g str, FxHashSet<&'g str>>;
 pub struct RecordedPeers<'g> {
     lockfile: &'g LockfileGraph,
     weights: VersionWeights,
+    picked: Option<&'g PickedPeers>,
     of_all: OnceCell<PeerVersions<'g>>,
-    children: RefCell<FxHashMap<&'g str, Rc<[&'g LockedPackage]>>>,
+    children: RefCell<FxHashMap<&'g str, Arc<[&'g LockedPackage]>>>,
 }
 
 impl Resolver {
@@ -30,22 +31,32 @@ impl Resolver {
         &'g self,
         existing: Option<&'g LockfileGraph>,
     ) -> Option<RecordedPeers<'g>> {
-        let weights = self.version_weights?;
-        let keeps = weights.keeps_peers != KeepsPeers::Never
-            || weights.kept_providers != KeptProviders::None;
-        let lockfile = existing.or(self.recorded_lockfile.as_deref());
-        let lockfile = lockfile.filter(|_| keeps)?;
-        Some(RecordedPeers::new(lockfile, weights))
+        RecordedPeers::of(
+            existing.or(self.recorded_lockfile.as_deref()),
+            self.version_weights?,
+        )
     }
 }
 
 impl<'g> RecordedPeers<'g> {
-    fn new(lockfile: &'g LockfileGraph, weights: VersionWeights) -> Self {
-        Self {
-            lockfile,
+    /// `None` for a pnpm that goes by the lockfile for no peer.
+    pub(crate) fn of(lockfile: Option<&'g LockfileGraph>, weights: VersionWeights) -> Option<Self> {
+        let keeps = weights.keeps_peers != KeepsPeers::Never
+            || weights.kept_providers != KeptProviders::None;
+        Some(Self {
+            lockfile: lockfile.filter(|_| keeps)?,
             weights,
+            picked: None,
             of_all: OnceCell::new(),
             children: RefCell::default(),
+        })
+    }
+
+    /// The same beside what this resolve has `picked` for the projects.
+    pub(crate) fn beside(self, picked: &'g PickedPeers) -> Self {
+        Self {
+            picked: Some(picked),
+            ..self
         }
     }
 
@@ -149,6 +160,7 @@ impl<'g> RecordedPeers<'g> {
             lockfile: self.lockfile,
             providers,
             same_specifier: self.weights.peers_from == PeersFrom::SameSpecifier,
+            picked: self.picked,
         })
     }
 
@@ -216,7 +228,7 @@ impl<'g> RecordedPeers<'g> {
         providers
     }
 
-    fn children(&self, pkg: &'g LockedPackage) -> Rc<[&'g LockedPackage]> {
+    fn children(&self, pkg: &'g LockedPackage) -> Arc<[&'g LockedPackage]> {
         let mut known = self.children.borrow_mut();
         let children = known.entry(pkg.dep_path.as_str()).or_insert_with(|| {
             let edges = pkg.dependencies.iter();
@@ -237,6 +249,7 @@ pub(super) struct Pins<'g> {
     lockfile: &'g LockfileGraph,
     providers: KeptProviders,
     same_specifier: bool,
+    picked: Option<&'g PickedPeers>,
 }
 
 impl<'g> Pins<'g> {
@@ -260,6 +273,16 @@ impl<'g> Pins<'g> {
     ) -> Option<&'g LockedPackage> {
         self.edge(parent, name)
             .filter(|locked| is_same_package(locked, now))
+    }
+
+    pub fn has_picks(self) -> bool {
+        self.picked.is_some_and(|picked| !picked.is_empty())
+    }
+
+    /// Whether the resolve has picked a version of `peer` for `project`.
+    pub fn is_picked(self, project: &str, peer: &str) -> bool {
+        let picked = self.picked.and_then(|picked| picked.get(project));
+        picked.is_some_and(|picked| picked.contains_key(peer))
     }
 
     /// What provides `peer` to `locked`, if that stays.
@@ -357,7 +380,7 @@ mod tests {
     fn versions(lockfile: &LockfileGraph, project: &str, peer: &str) -> Vec<String> {
         let weights = aube_util::EngineContext::default().version_weights(true);
         assert_eq!(weights.peers_from, PeersFrom::SameSpecifier);
-        let recorded = RecordedPeers::new(lockfile, weights);
+        let recorded = RecordedPeers::of(Some(lockfile), weights).unwrap();
         let deps = lockfile.importers.get(project).into_iter().flatten();
         let now = deps.map(|dep| (dep, &lockfile.packages[&dep.dep_path]));
         let of_project = recorded.of_project(project, now);
@@ -446,6 +469,7 @@ mod tests {
             lockfile: &lockfile,
             providers: KeptProviders::Any,
             same_specifier: false,
+            picked: None,
         };
         let key = |it: Option<&LockedPackage>| it.map(|it| it.dep_path.clone());
 
@@ -488,7 +512,7 @@ mod tests {
         let app = lockfile.importers.get_mut("app").unwrap();
         app[2].dep_type = DepType::Dev;
         let weights = aube_util::EngineContext::default().version_weights(false);
-        let recorded = RecordedPeers::new(&lockfile, weights);
+        let recorded = RecordedPeers::of(Some(&lockfile), weights).unwrap();
         for (project, below, expected) in [
             ("app", "2.0.0", None),
             ("app", "1.1.0", Some("1.0.0")),

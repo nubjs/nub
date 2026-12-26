@@ -54,6 +54,15 @@ pub struct VersionWeights {
     pub keeps_root_peers: bool,
     /// What a version that the lockfile has is to a required peer that keeps none.
     pub locked_providers: LockedProviders,
+    /// Whether a missing required peer goes by the packages, too, that have it as an optional
+    /// one.
+    pub narrows_peers: NarrowsPeers,
+    /// Whether all packages of a project take the version that is picked for a missing required
+    /// peer, those included that the lockfile has another one for.
+    pub aligns_locked_peers: bool,
+    /// Whether a project that misses a required peer gets the version that the lockfile has
+    /// for it there before the highest one that the lockfile has.
+    pub recalls_peers: bool,
     /// Which of a project's dependencies tell what versions those are.
     pub peers_from: PeersFrom,
     /// What a version that only the lockfile still has is to an optional peer.
@@ -149,11 +158,18 @@ pub enum PeersFrom {
 pub enum LockedProviders {
     /// It counts like those of the tree. The highest one wins.
     Equal,
-    /// Like [`Self::Equal`], until something in the tree asks for the package where the
-    /// lockfile has no answer. Then like [`Self::Last`].
-    UntilAsked,
     /// Only where the tree has none in range.
     Last,
+}
+
+/// Whether a required peer that a project misses has to be in the range of the packages, too,
+/// that have it as an optional one there, if one range is left then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrowsPeers {
+    Never,
+    /// Unless the tree or the lockfile has a version for those that need it.
+    UnlessThere,
+    Always,
 }
 
 /// Whether an optional peer that nothing on its path provides takes a version that the
@@ -256,13 +272,17 @@ impl EngineContext {
                 KeptProviders::Any
             },
             keeps_root_peers: !dedupe && is_12 && self.pnpm_reaches((12, 30, 0)),
-            locked_providers: if !self.pnpm_has_change((28, 5), (10, 0)) {
-                LockedProviders::Equal
-            } else if dedupe || self.pnpm_has_change((28, 12), (20, 0)) {
-                LockedProviders::Last
-            } else {
-                LockedProviders::UntilAsked
+            locked_providers: match self.pnpm_has_change((28, 5), (10, 0)) {
+                true => LockedProviders::Last,
+                false => LockedProviders::Equal,
             },
+            narrows_peers: match is_12 {
+                true => NarrowsPeers::Never,
+                false if self.pnpm_reaches((11, 14, 0)) => NarrowsPeers::Always,
+                false => NarrowsPeers::UnlessThere,
+            },
+            aligns_locked_peers: self.pnpm_reaches((11, 14, 0)),
+            recalls_peers: self.pnpm_has_change((28, 12), (21, 0)) && (is_12 || !dedupe),
             peers_from: match is_12 {
                 true if !self.pnpm_reaches((12, 21, 0)) => PeersFrom::Lockfile,
                 true if !dedupe => PeersFrom::SamePackage,
@@ -474,24 +494,23 @@ mod tests {
     }
 
     /// What keeps providing a required peer, whether one that the root asks for stays, and
-    /// what a version of the lockfile is to the others in an install and in a dedupe.
+    /// what a version of the lockfile is to the others.
     #[test]
     fn required_peers_stay_as_they_do_in_each_release_of_pnpm() {
         use KeptProviders::{Any, Leaves, None};
-        use LockedProviders::{Equal, Last, UntilAsked};
+        use LockedProviders::{Equal, Last};
         for (pnpm, kept, of_root, locked) in [
-            ("10.34.10", None, false, (Equal, Equal)),
-            ("11.5.1", None, false, (Equal, Equal)),
-            ("11.5.2", Any, false, (Equal, Equal)),
-            ("11.28.4", Any, false, (Equal, Equal)),
-            ("11.28.5", Any, false, (UntilAsked, Last)),
-            ("11.28.12", Leaves, false, (Last, Last)),
-            ("12.9.0", None, false, (Equal, Equal)),
-            ("12.10.0", None, false, (UntilAsked, Last)),
-            ("12.20.0", None, false, (Last, Last)),
-            ("12.21.0", Leaves, false, (Last, Last)),
-            ("12.29.0", Leaves, false, (Last, Last)),
-            ("12.30.0", Leaves, true, (Last, Last)),
+            ("10.34.10", None, false, Equal),
+            ("11.5.1", None, false, Equal),
+            ("11.5.2", Any, false, Equal),
+            ("11.28.4", Any, false, Equal),
+            ("11.28.5", Any, false, Last),
+            ("11.28.12", Leaves, false, Last),
+            ("12.9.0", None, false, Equal),
+            ("12.10.0", None, false, Last),
+            ("12.21.0", Leaves, false, Last),
+            ("12.29.0", Leaves, false, Last),
+            ("12.30.0", Leaves, true, Last),
         ] {
             let context = EngineContext {
                 declared_pnpm: aube_semver::Range::parse(pnpm),
@@ -507,8 +526,54 @@ mod tests {
             let keeps_root_peers = (it.keeps_root_peers, dedupe.keeps_root_peers);
             assert_eq!(keeps_root_peers, (of_root, false), "{pnpm}");
             let providers = (it.locked_providers, dedupe.locked_providers);
-            assert_eq!(providers, locked, "{pnpm}");
+            assert_eq!(providers, (locked, locked), "{pnpm}");
         }
+    }
+
+    #[test]
+    fn a_project_gets_its_own_locked_peer_from_pnpm_11_28_12_and_12_21_on() {
+        for (pnpm, install, dedupe) in [
+            ("10.34.10", false, false),
+            ("11.28.11", false, false),
+            ("11.28.12", true, false),
+            ("12.20.0", false, false),
+            ("12.21.0", true, true),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: aube_semver::Range::parse(pnpm),
+                ..EngineContext::default()
+            };
+            let recalls = |dedupe| context.version_weights(dedupe).recalls_peers;
+            assert_eq!((recalls(false), recalls(true)), (install, dedupe), "{pnpm}");
+        }
+    }
+
+    #[test]
+    fn optional_peers_narrow_a_required_one_up_to_pnpm_11() {
+        use NarrowsPeers::{Always, Never, UnlessThere};
+        for (pnpm, narrows) in [
+            ("9.15.0", UnlessThere),
+            ("11.13.0", UnlessThere),
+            ("11.14.0", Always),
+            ("11.29.1", Always),
+            ("12.0.0", Never),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: aube_semver::Range::parse(pnpm),
+                ..EngineContext::default()
+            };
+            for dedupe in [false, true] {
+                let weights = context.version_weights(dedupe);
+                assert_eq!(weights.narrows_peers, narrows, "{pnpm}, dedupe: {dedupe}");
+                assert_eq!(
+                    weights.aligns_locked_peers,
+                    narrows != UnlessThere,
+                    "{pnpm}"
+                );
+            }
+        }
+        let newest = EngineContext::default().version_weights(false);
+        assert_eq!(newest.narrows_peers, Never);
     }
 
     /// (minds a peer's name, minds peers below), (respecifies bound ones, lists bare projects,

@@ -161,19 +161,47 @@ A `pnpm dedupe` gives every package what is hoisted. So does an install where th
 
 ## Required peers that nothing provides
 
-A required peer that nothing on its path provides takes the highest version in range that the tree has, or else a new one. Where the package doesn't keep the version it had, the releases differ in what they choose from:
+Each project picks a version for a required peer that nothing on its path provides: the highest in range that the tree has, or else a new one. The range is the one that all of the project's packages agree on (`mergePkgsDeps`).
+
+A version counts for its package, whatever name it is installed under. If anything in the workspace has `"old": "npm:leaf@1.2.0"`, a missing peer `leaf` gets 1.2.0 as well, and pnpm installs that under its own name too. Optional peers follow the same rule. Every release does this.
+
+An override for the peer's name alone comes first from 11.18 on. pnpm installs what it says, such as another package or a tag, and looks neither at the tree nor at the ranges. One for a single parent only changes the range that this package asks for.
+
+Say one project needs `^1.0.0`, a later one `>=1.0.0`, and 1.2.0 and 2.0.0 are out:
+
+- Up to pnpm 11, no project sees what another one picks, so they get 1.2.0 and 2.0.0.
+- pnpm 12 looks at one project after another, by path, and what one gets is in the tree for the next. Both get 1.2.0. With the ranges the other way round, they get 2.0.0 and 1.2.0 there too.
+
+What is installed for a missing peer can miss peers itself. pnpm 12 settles those before it looks at the next project. pnpm 11 settles them after the first ones of every project. If the first project gets a package that needs `>=1.0.0` this way, and the second project needs `^1.0.0` itself, pnpm 12 gives them 2.0.0 and 1.2.0, and pnpm 11 gives both 1.2.0.
+
+A package can come to a project where the lockfile already has the peer for another one, but out of the new one's range. Since 11.14 the project then picks one version for both, so 2.0.0 gives way to 1.2.0 when a package comes that needs `^1.0.0`. The first package only stays where it is if something depends on 2.0.0 itself, as in the table above (`pinLockedPeerProviders`).
+
+Since 12.10, each project picks again in every resolve. If the lockfile has 2.0.0 for a project and an earlier one comes to need `^1.0.0`, both have 1.2.0 after that.
+
+Where a package doesn't keep the version it had, the releases differ in what they choose from:
 
 | Releases | The highest of |
 | --- | --- |
 | 9, 10, 11.0 to 11.28.4, 12.0 to 12.9 | The tree and the lockfile |
-| 11.28.5 to 11.28.11, 12.10 to 12.19 | The same for an install that finds every dependency on the package in the lockfile, else as below |
-| 11.28.12 and later 11, from 12.20 on | The tree, or the lockfile if the tree has none in range |
+| 11.28.5 and later 11, from 12.10 on | The tree, or the lockfile if the tree has none in range |
 
-A dedupe goes by the last row from 11.28.5 and 12.10 on.
+An `update` goes by the project here, for no manifest names the peer. One that names it leaves out what the lockfile has, from 11.28 on and in every 12. One that names nothing does so in pnpm 12 alone, whatever its `--depth`.
+
+From 11.28.12 and 12.21 on, the version that the lockfile has for the project itself comes before the highest one that it has (`getRequiredPeerTiers`). Say two projects depend on 1.2.0 and 2.0.0, a package in each needs the peer, and both projects drop their own dependency:
+
+- In pnpm 11, one keeps 1.2.0 and the other 2.0.0. A dedupe moves both to 2.0.0.
+- In pnpm 12, the first one decides. If it had 1.2.0, both have that now, also after a dedupe.
 
 If the workspace root depends on the peer, that decides instead: the project that misses the peer installs it as if it asked for the root's range itself (`workspaceRootDeps` in `hoistPeers`). The project's own reasons pick the version then, and not the root's. With `^1.0.0` in the root, locked at 1.0.0, and 1.1.0 in another project, the peer gets 1.1.0. Every release leaves it there when 1.2.0 comes, or when the other project drops 1.1.0.
 
 Once both 1.1.0 and 1.2.0 are there, a second package that misses the peer makes the project choose again, and the higher one wins. From 12.30 on the choice stays at 1.1.0 while every package of the project that has the peer in the lockfile has it at that version (`locked_peer_binding_key`). A dedupe chooses again in every release.
+
+Up to pnpm 11, optional peers narrow a required one. If some packages of a project need a peer and others have it as an optional one, the version has to be in the range of them all. With `>=1.0.0` needed and `^1.0.0` optional, that is the highest 1.x even where 2.0.0 is out. pnpm 12 goes by the packages that need the peer.
+
+- Each project does it with what its own packages miss, so the next one can have 2.0.0.
+- It takes the packages together that miss the peer in the same round. One that only comes with another missing peer is too late.
+- Since 11.14 a version of the tree or the lockfile counts only if it is in the range of them all. Before that the narrower range is for a new version, and one that is there for those that need it wins. pnpm 10 then gives every project the highest one in the lockfile at the next change.
+- Where the ranges leave nothing in common, the packages that need the peer decide since 11.28. Older releases install nothing.
 
 The peers of a package that is only there as an optional peer are settled after the optional ones. They share what the project got for those, and take the highest version of the tree otherwise.
 
@@ -187,7 +215,10 @@ The peers of a package that is only there as an optional peer are settled after 
 - pnpm reads the manifest of every locked package that it reaches by a new way. Nub does so only if some reason speaks for another version than the locked one, since that one is sure to win otherwise.
 - A resolve has one copy of each package for the whole workspace until its peers are bound. `RecordedPeers` therefore reads from the lockfile what each project had, and `LockedPlaces` which packages pnpm 12 takes whole.
 - The peer pass follows the lockfile from each project down, so it knows what every package had in its place. pnpm 11.8 to 11.29 lose that place for a provider without dependencies when they hoist the same version again, and move the peer then. Nub leaves it.
-- The resolver picks the required peers that the workspace root asks for too (`pick_root_peers`), since the peer pass knows no reasons. The pass then finds each at its project, as if that depended on it.
+- The resolver picks the required peers that the workspace root asks for too (`pick_root_peers`), since the peer pass knows no reasons. The pass then finds each at its project, as if that depended on it. The same goes for every other required peer: each project that misses it gets a pick of its own, or it would take another project's. An override for the name alone leaves nothing to pick.
+- pnpm's rounds are distances here: how many missing peers lie on the way from the project to the package. So a lockfile needs no replay. For pnpm 12, one project is finished after the other (`finish_projects`). Before that, all projects are looked at in the same state, round by round (`open_project_peers`).
+- What the resolver has settled is listed by the name it is installed under. The versions of a package under other names come from the list that the weights use for the same question (`aliased_versions`).
+- Where the ranges have nothing in common, or no version that is published, Nub goes by the packages that need the peer in every release. pnpm 10 and 11 stop with an error in the second case.
 - In a pnpm project, `LockfileGraph::edited` proposes the lockfile with the change written into it, and an install goes on with it if it passes the check of a frozen install. A change that it doesn't know, such as a setting, leads to a resolve.
 - After a change of the extensions or hooks, the resolver reads each manifest again at the locked version.
 - A chosen version stands in for the range until the release age limit or the trust policy refuses it. The range then takes another version, as in `pnpm dedupe`, which doesn't weigh a version that is too new.

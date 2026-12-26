@@ -89,6 +89,8 @@ A required peer is missing when some path from a project leads to the package wi
 
 The root does not count as a provider while an optional peer is hoisted. From 11.18 on, the range that the root asks for bounds the versions (`getRootRange`), that of its catalog entry if it names one. With `^1.0.0` in the root, locked at 1.1.0, a member's peer takes the 1.2.0 that another member has. A root that asks for 1.1.0 itself leaves only that. A range that has nothing in common with the peer's doesn't count, and earlier releases take the highest in range whatever the root has. A root version out of range is bound only if nothing can be hoisted. A member with `vite` 8, which peers on `esbuild` 0.27 or 0.28, therefore binds the 0.28 that `tsx` brings, beside a root that depends on 0.25.
 
+In all of this the root has only what its manifest names. pnpm notes that before it installs anything for a peer. So a version that is there for a package of the root goes ahead of nothing and bounds nothing: beside a root that got 1.2.0 this way, a member's optional peer takes 2.0.0 if another project has it. It does count in step 3, where a candidate is passed over if one of its own peers doesn't admit what the root got.
+
 [[vendor/aube/crates/aube-util/src/engine_context.rs#PeerHoisting]] names each set of rules, and the project's package manager and its major pick one. The last three are described under [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Projects npm, Bun and Yarn manage]]:
 
 | Rules | A required peer takes | An optional peer takes |
@@ -358,3 +360,4 @@ Revision history.
 - 2026-12-23 — Added the releases that check a hoisted version's own peers. The page had every pnpm 11 count the lockfile's versions second.
 - 2026-12-24 — Added that a peer gets its version in the round that first misses it.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.
+- 2026-12-25 — Added that a version installed for a peer of the root isn't one that the root asks for.

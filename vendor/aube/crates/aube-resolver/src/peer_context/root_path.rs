@@ -7,7 +7,7 @@
 //! (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`). A project of the workspace is everyone's, and
 //! so is a path that an override gives.
 
-use super::{LockedPackage, LockfileGraph, PeerContextOptions};
+use super::{AutoInstalledPeers, LockedPackage, LockfileGraph, PeerContextOptions};
 use crate::semver_util::version_satisfies;
 use aube_lockfile::{DirectDep, LocalSource};
 use aube_util::RootPathPeers;
@@ -80,13 +80,22 @@ pub(super) fn own_path_of(
 
 impl PeerContextOptions {
     /// What the root provides for the peers that the other projects miss: its dependencies,
-    /// but for those from a path of its own.
-    pub(super) fn offered_by_root(&self, graph: &LockfileGraph) -> Vec<DirectDep> {
-        let root = graph.importers.get(".");
-        let root = root.filter(|_| self.resolve_from_workspace_root);
+    /// but for those from a path of its own, and without what was `hoisted` there, which pnpm
+    /// keeps apart (`workspaceRootDeps`). For others that's in the root's `node_modules` like
+    /// the rest.
+    pub(super) fn offered_by_root(
+        &self,
+        graph: &LockfileGraph,
+        hoisted: &AutoInstalledPeers,
+    ) -> Vec<DirectDep> {
+        let hoisted = hoisted.get(".").filter(|_| self.hoisting.is_pnpm());
+        let is_hoisted = |dep: &DirectDep| hoisted.is_some_and(|names| names.contains(&dep.name));
         let is_own = |dep: &DirectDep| own_path_of(self.root_path_peers, graph, dep).is_some();
-        let offered = root.into_iter().flatten().filter(|dep| !is_own(dep));
-        offered.cloned().collect()
+        let root = graph.importers.get(".").into_iter().flatten();
+        let root = root.filter(|_| self.resolve_from_workspace_root);
+        root.filter(|dep| !is_own(dep) && !is_hoisted(dep))
+            .cloned()
+            .collect()
     }
 }
 
