@@ -485,64 +485,51 @@ pub(crate) fn classify_local_entry_state(path: &Path) -> EntryState {
     }
 }
 
-/// Reconcile a directory link against its expected target.
+/// Whether the folder link at `link` leads to `target`, by what the link stores.
 ///
-/// Returns `Ok(true)` when the existing link stores the expected target.
-/// Missing, incorrectly-targeted, and non-link entries are removed and return
-/// `Ok(false)` so the caller can recreate the link. The target is not probed,
-/// so a dangling link that stores the expected target is considered current.
-pub(crate) fn reconcile_dir_link(link_path: &Path, expected_target: &Path) -> Result<bool, Error> {
+/// `target` need not be there. Installs that run side by side fill the shared
+/// store together, and a package can be in place before what it links to. An
+/// install that took such a link for a wrong one deleted it under the others.
+pub(crate) fn dir_link_is_current(link: &Path, target: &Path) -> bool {
+    let Ok(stored) = std::fs::read_link(link) else {
+        return false;
+    };
     #[cfg(windows)]
     {
-        // NTFS junctions store normalized absolute targets, sometimes with a
-        // `\\?\` prefix, so compare canonical destinations rather than the
-        // relative target passed to `create_dir_link`.
-        let expected_abs = if expected_target.is_absolute() {
-            expected_target.to_path_buf()
-        } else {
-            link_path
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .join(expected_target)
+        // A junction stores an absolute path, whatever it was made from. The same
+        // folder can still have another spelling, as a short name or a `subst` drive.
+        let wanted = link.parent().unwrap_or(Path::new("")).join(target);
+        let plain = |path: &Path| {
+            let path = aube_util::path::strip_verbatim_prefix(path);
+            std::path::absolute(&path).unwrap_or(path)
         };
-        // The link destination is mutable during reconciliation and shared
-        // installs can repair it concurrently, so it must never be cached.
-        if let Ok(link_canon) = link_path.canonicalize()
-            && let Ok(exp_canon) = expected_abs.canonicalize()
-            && link_canon == exp_canon
-        {
-            return Ok(true);
-        }
-        if link_path.symlink_metadata().is_err() {
-            return Ok(false);
-        }
-        match std::fs::remove_dir(link_path).or_else(|_| std::fs::remove_file(link_path)) {
-            Ok(()) => Ok(false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(Error::Io(link_path.to_path_buf(), e)),
-        }
+        plain(&stored) == plain(&wanted)
+            || matches!((link.canonicalize(), wanted.canonicalize()), (Ok(a), Ok(b)) if a == b)
     }
     #[cfg(not(windows))]
     {
-        match std::fs::read_link(link_path) {
-            Ok(existing) if existing == expected_target => Ok(true),
-            Ok(_) => {
-                let _ = std::fs::remove_dir(link_path).or_else(|_| std::fs::remove_file(link_path));
-                Ok(false)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(_) => {
-                let _ =
-                    std::fs::remove_dir_all(link_path).or_else(|_| std::fs::remove_file(link_path));
-                Ok(false)
-            }
-        }
+        stored == target
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_current_before_its_package_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for (name, target) in [("full", at("wanted")), ("short", "wanted".into())] {
+            crate::create_dir_link(&target, &at(name)).unwrap();
+            assert!(dir_link_is_current(&at(name), &target), "{name}");
+            assert!(!dir_link_is_current(&at(name), &at("other")), "{name}");
+        }
+        std::fs::create_dir(at("folder")).unwrap();
+        for name in ["folder", "nothing"] {
+            assert!(!dir_link_is_current(&at(name), &at("wanted")), "{name}");
+        }
+    }
 
     #[test]
     fn a_scope_keeps_what_is_kept_beside_its_packages() {

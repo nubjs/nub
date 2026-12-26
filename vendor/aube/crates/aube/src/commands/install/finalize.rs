@@ -1,6 +1,6 @@
 use super::bin_linking::{
-    LinkAllBinsInput, ManagedBinLinks, is_built, link_all_bins, packages_in,
-    remove_managed_bin_links, remove_unclaimed_preserved_bin_links, unbuilt_links,
+    LinkAllBinsInput, ManagedBinLinks, bin_links_changed_by_scripts, is_built, link_all_bins,
+    packages_in, remove_undeclared_bin_links, unbuilt_links,
 };
 use super::dep_selection::DepSelection;
 use super::lifecycle::{
@@ -326,7 +326,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // symlink/wrapper for the ones that turned native. Shared by the
     // dependency build pass and npm's link build pass below.
     let relink_bins = |graph: &aube_lockfile::LockfileGraph| -> miette::Result<()> {
-        let preserved = remove_managed_bin_links(managed_bin_links)?;
+        let preserved = bin_links_changed_by_scripts(managed_bin_links)?;
         let relinked = link_all_bins(LinkAllBinsInput {
             project_dir: cwd,
             settings_ctx,
@@ -346,7 +346,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             floor_may_allow_any: default_trust_floor.may_allow_any(),
             preserved: Some(&preserved),
         })?;
-        remove_unclaimed_preserved_bin_links(managed_bin_links, &preserved, &relinked)?;
+        remove_undeclared_bin_links(managed_bin_links, &relinked)?;
         Ok(())
     };
 

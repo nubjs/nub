@@ -50,9 +50,9 @@ pub use crate::patches::refuse_yarn_patches;
 use advisory::resolve_osv_routing_settings;
 pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, ProjectStages};
 pub(crate) use bin_linking::{
-    LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, dep_modules_dir_for, is_built, link_dep_bins,
-    materialized_pkg_dir, packages_in, project_published_from, remove_managed_bin_links,
-    remove_unclaimed_preserved_bin_links, unbuilt_links,
+    LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, bin_links_changed_by_scripts,
+    dep_modules_dir_for, is_built, link_dep_bins, materialized_pkg_dir, packages_in,
+    project_published_from, remove_undeclared_bin_links, unbuilt_links,
 };
 pub(crate) use bin_sweep::{dangling_commands, remove_commands};
 pub use control::{

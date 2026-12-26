@@ -2,8 +2,8 @@ use tracing::{debug, trace, warn};
 
 use crate::patches::apply_multi_file_patch;
 use crate::sweep::{
-    EntryState, classify_entry_state, mkdirp, reconcile_dir_link, sweep_stale_top_level_entries,
-    try_remove_entry,
+    EntryState, classify_entry_state, dir_link_is_current, mkdirp, remove_dir_all_with_retry,
+    sweep_stale_top_level_entries, try_remove_entry,
 };
 use crate::{Error, LinkStats, LinkStrategy, Linker, sys};
 use aube_lockfile::{LockedPackage, LockfileGraph, shared_local_dep_path};
@@ -581,18 +581,19 @@ impl Linker {
                     sibling_abs
                 }
             };
-            if reconcile_dir_link(&symlink_path, &target)? {
+            if dir_link_is_current(&symlink_path, &target) {
                 continue;
             }
             if let Some(parent) = symlink_path.parent() {
                 mkdirp(parent)?;
             }
-            if let Err(create_err) = sys::create_dir_link(&target, &symlink_path) {
-                let won_race = create_err.kind() == std::io::ErrorKind::AlreadyExists
-                    && reconcile_dir_link(&symlink_path, &target).unwrap_or(false);
-                if !won_race {
-                    return Err(Error::Io(symlink_path, create_err));
-                }
+            if aube_util::fs::is_real_dir(&symlink_path) {
+                let _ = remove_dir_all_with_retry(&symlink_path);
+            }
+            if let Err(e) = sys::replace_dir_link(&target, &symlink_path)
+                && !dir_link_is_current(&symlink_path, &target)
+            {
+                return Err(Error::Io(symlink_path, e));
             }
         }
         Ok(())

@@ -371,7 +371,7 @@ async fn rebuild_with(
                 None,
             )
             .await?;
-            let preserved = super::install::remove_managed_bin_links(&managed_bin_links)?;
+            let preserved = super::install::bin_links_changed_by_scripts(&managed_bin_links)?;
             let mut refreshed_pkg_json_cache = super::install::PkgJsonCache::new();
             let mut refreshed_bin_links = super::install::ManagedBinLinks::default();
             super::install::link_dep_bins(super::install::LinkDepBinsInput {
@@ -384,11 +384,7 @@ async fn rebuild_with(
                 managed: &mut refreshed_bin_links,
                 preserved: Some(&preserved),
             })?;
-            super::install::remove_unclaimed_preserved_bin_links(
-                &managed_bin_links,
-                &preserved,
-                &refreshed_bin_links,
-            )?;
+            super::install::remove_undeclared_bin_links(&managed_bin_links, &refreshed_bin_links)?;
         }
         return super::install::report_unreviewed_rebuilds(
             &cwd,
