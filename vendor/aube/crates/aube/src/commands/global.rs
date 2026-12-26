@@ -618,17 +618,7 @@ pub fn link_bins(
         let Some(bin_field) = json.get("bin") else {
             continue;
         };
-        let bins: Vec<(String, String)> = match bin_field {
-            serde_json::Value::String(path) => {
-                let name = alias.rsplit('/').next().unwrap_or(alias).to_string();
-                vec![(name, path.clone())]
-            }
-            serde_json::Value::Object(map) => map
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect(),
-            _ => continue,
-        };
+        let bins = aube_manifest::Bin::from_declared(bin_field.clone()).commands(alias);
         for (name, rel) in bins {
             if aube_linker::validate_bin_name(&name).is_err()
                 || aube_linker::validate_bin_target(&rel).is_err()
@@ -741,17 +731,7 @@ pub fn owned_bins(install_dir: &Path, aliases: &[String]) -> Vec<OwnedBin> {
         let Some(bin_field) = json.get("bin") else {
             continue;
         };
-        let bins: Vec<(String, String)> = match bin_field {
-            serde_json::Value::String(rel) => {
-                let name = alias.rsplit('/').next().unwrap_or(alias).to_string();
-                vec![(name, rel.clone())]
-            }
-            serde_json::Value::Object(map) => map
-                .iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect(),
-            _ => continue,
-        };
+        let bins = aube_manifest::Bin::from_declared(bin_field.clone()).commands(alias);
         for (name, rel) in bins {
             out.push(OwnedBin {
                 name,

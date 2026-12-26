@@ -38,7 +38,12 @@ pub(super) fn seed_direct_deps(
         let links_members = importer_path == "." && precedence == SectionPrecedence::Npm;
         let member = move |name: &str| workspace_members.get(name).filter(|_| links_members);
         let mut linked_members = BTreeSet::new();
-        for (name, range, dep_type) in aube_lockfile::declared_dependencies(
+        for aube_lockfile::Declaration {
+            name,
+            range,
+            dep_type,
+            ..
+        } in aube_lockfile::declared_dependencies(
             manifest,
             ignored_optional_dependencies,
             precedence.for_importer(importer_path),

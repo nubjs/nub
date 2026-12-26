@@ -1198,9 +1198,10 @@ pub(super) fn declared_bins(
 /// The `(shim name, target path)` pairs a package.json `bin` field declares,
 /// resolving relative targets against `pkg_dir`.
 ///
-/// String-form `bin: "./x.js"` uses the basename of `pkg_name` as the
-/// shim name (scope `@a/b` → `b`); the entry is silently skipped when
-/// `pkg_name` is `None`. A dep's `pkg_name` is the name its own manifest
+/// The names come from [`aube_manifest::Bin::commands`], the view the
+/// lockfile writers read. String-form `bin: "./x.js"` uses the basename of
+/// `pkg_name` as the shim name (scope `@a/b` → `b`); the entry is silently
+/// skipped when `pkg_name` is `None`. A dep's `pkg_name` is the name its own manifest
 /// declares rather than the alias it was installed under, as in npm, pnpm
 /// and bun: `"mk": "npm:mkdirp"` provides `mkdirp`. Object-form
 /// `bin: { foo: "./f" }` uses each key as-is. Entries whose name or target
@@ -1212,32 +1213,18 @@ fn bin_entries(
     pkg_name: Option<&str>,
     bin: &serde_json::Value,
 ) -> Vec<(String, std::path::PathBuf)> {
-    let mut entries = Vec::new();
-    match bin {
-        serde_json::Value::String(bin_path) => {
-            let Some(name) = pkg_name else {
-                return entries;
-            };
-            let bin_name = name.split('/').next_back().unwrap_or(name);
-            if aube_linker::validate_bin_name(bin_name).is_ok()
-                && aube_linker::validate_bin_target(bin_path).is_ok()
-            {
-                entries.push((bin_name.to_string(), pkg_dir.join(bin_path)));
-            }
-        }
-        serde_json::Value::Object(bins) => {
-            for (bin_name, path) in bins {
-                if let Some(path_str) = path.as_str()
-                    && aube_linker::validate_bin_name(bin_name).is_ok()
-                    && aube_linker::validate_bin_target(path_str).is_ok()
-                {
-                    entries.push((bin_name.clone(), pkg_dir.join(path_str)));
-                }
-            }
-        }
-        _ => {}
+    let bin = aube_manifest::Bin::from_declared(bin.clone());
+    if matches!(bin, aube_manifest::Bin::Path(_)) && pkg_name.is_none() {
+        return Vec::new();
     }
-    entries
+    bin.commands(pkg_name.unwrap_or_default())
+        .into_iter()
+        .filter(|(name, path)| {
+            aube_linker::validate_bin_name(name).is_ok()
+                && aube_linker::validate_bin_target(path).is_ok()
+        })
+        .map(|(name, path)| (name, pkg_dir.join(path)))
+        .collect()
 }
 
 /// Fallback bin-linking for a package that declares no top-level

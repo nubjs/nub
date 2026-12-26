@@ -31,7 +31,9 @@
 //! allowed. We pre-process the content to strip those before handing it
 //! to `serde_json`.
 
+mod bundle;
 mod jsonc;
+mod platform;
 mod projects;
 mod raw;
 mod read;

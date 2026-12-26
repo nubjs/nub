@@ -85,6 +85,20 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format is npm's, under either name it gives the file. npm
+    /// reads and writes a shrinkwrap exactly as it does a package-lock.json, so
+    /// ask this rather than compare with one of the two.
+    pub fn is_npm(self) -> bool {
+        match self {
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => true,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether a project's own required peers are among its dependencies when
     /// `auto-install-peers` is on, as pnpm, npm 7+ and Bun install them. Yarn
     /// installs none, so a yarn.lock never lists them. Exhaustive, so a new
@@ -558,7 +572,11 @@ fn changed_text(
     manifest: &aube_manifest::PackageJson,
     kind: LockfileKind,
 ) -> Result<Option<String>, Error> {
-    if kind != LockfileKind::Bun && lockfile_write_is_noop(existing, kind, graph) {
+    let project_dir = path.parent().unwrap_or(Path::new(""));
+    if kind != LockfileKind::Bun
+        && lockfile_write_is_noop(existing, kind, graph)
+        && records_declarations(existing, project_dir, manifest)
+    {
         return Ok(None);
     }
     let text = render(path, graph, manifest, kind)?;
@@ -690,9 +708,8 @@ fn settle_runtime_pins(
             if range == pin.specifier {
                 return true;
             }
-            pin.specifier = range.to_string();
             let keeps =
-                aube_semver::Range::parse(range).is_some_and(|r| r.satisfies_str(&pin.version));
+                aube_semver::Range::parse(&range).is_some_and(|r| r.satisfies_str(&pin.version));
             if !keeps {
                 tracing::warn!(
                     code = aube_codes::warnings::WARN_AUBE_RUNTIME_PIN_NOT_RECORDED,
@@ -701,6 +718,7 @@ fn settle_runtime_pins(
                     project_dir.join(importer).join("package.json").display(),
                 );
             }
+            pin.specifier = range;
             keeps
         });
         !pins.is_empty()
@@ -753,8 +771,25 @@ fn records_the_same(existing: &LockfileGraph, kind: LockfileKind, new: &Lockfile
     }
     lockfile_write_is_noop(existing, kind, new)
         && existing.bun_lockfile_version == new.bun_lockfile_version
+        && existing.recorded_declarations == new.recorded_declarations
         && project_fields(existing).eq(project_fields(new))
         && project_peers(existing).eq(project_peers(new))
+}
+
+/// Whether `existing`, as read from the lockfile a write replaces, records the
+/// declarations every `package.json` makes now. The graphs of the two are the
+/// same where one that another section replaces has changed.
+fn records_declarations(
+    existing: &LockfileGraph,
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> bool {
+    let drift = existing.check_declarations_drift(crate::Projects {
+        root: project_dir,
+        manifests: &[(".".to_string(), manifest.clone())],
+        read: &|path| aube_manifest::PackageJson::from_path(path).ok(),
+    });
+    drift == crate::DriftStatus::Fresh
 }
 
 /// Whether `a` and `b` record the same config in a `kind` lockfile.
@@ -780,12 +815,17 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         workspace_extra_fields,
         // Read as if it had been right, `b` has to be written.
         unlinked_members: _,
+        // A resolve has none, so `b` is written if it has some that need not stay.
+        nested_peers,
         // The file keeps its form until something else changes in it.
         registries_in_keys: _,
+        // Only the file has it: `changed_text` compares it.
+        recorded_declarations: _,
         // The identity hash covers these.
         importers: _,
         packages: _,
         // What a resolve finds out, or carries over from the file.
+        npm_tree: _,
         times: _,
         skipped_optional_dependencies: _,
         bun_config_version: _,
@@ -842,7 +882,9 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && *patched_dependencies == b.patched_dependencies
                 && ranges(a) == ranges(b)
         }
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => b.unlinked_members.is_empty(),
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+            b.unlinked_members.is_empty() && *nested_peers == b.nested_peers
+        }
         LockfileKind::Yarn | LockfileKind::YarnBerry => true,
     }
 }

@@ -41,7 +41,6 @@ sha2 = { workspace = true }
 blake3 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-smallvec = { workspace = true }
 memchr = "2"
 
 [features]

@@ -1,0 +1,28 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "dep": "file:./dep"
+      }
+    },
+    "dep": {
+      "version": "1.0.0",
+      "bundleDependencies": [
+        "alpha"
+      ],
+      "dependencies": {
+        "alpha": "1.0.0"
+      }
+    },
+    "node_modules/dep": {
+      "resolved": "dep",
+      "link": true
+    }
+  }
+}

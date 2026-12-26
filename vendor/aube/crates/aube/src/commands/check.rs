@@ -365,13 +365,14 @@ fn check_package(
             continue;
         }
         if bundled.contains(dep_name) {
-            // Bundled deps ship inside the tarball at `<pkg>/node_modules/<dep>`;
-            // they're a separate resolution path from sibling symlinks, so
-            // report a distinct error when that copy is missing instead of
-            // falling through to a generic "cannot resolve". A packaging
-            // problem (corrupted tarball, bad publish) reads very
-            // differently from a link-tree problem.
-            if !pkg_dir.join("node_modules").join(dep_name).exists() {
+            // Bundled deps ship inside the tarball at `<pkg>/node_modules/<dep>`,
+            // and one that the tarball lacks can have the copy npm's lockfile
+            // has for others beside the package. Without either, report a
+            // distinct error instead of falling through to a generic "cannot
+            // resolve". A packaging problem (corrupted tarball, bad publish)
+            // reads very differently from a link-tree problem.
+            let shipped = pkg_dir.join("node_modules").join(dep_name);
+            if !shipped.exists() && !cell_nm.join(dep_name).exists() {
                 report.issues.push(BrokenLink {
                     consumer_name: consumer_name.clone(),
                     consumer_version: consumer_version.clone(),
@@ -630,6 +631,10 @@ mod tests {
         let report = run_report(&cwd).unwrap();
         assert_eq!(report.issues.len(), 1);
         assert!(matches!(report.issues[0].kind, BrokenKind::Bundled));
+
+        // npm's lockfile can hold a copy for something else, which is linked then.
+        std::fs::create_dir_all(cell.join("bar")).unwrap();
+        assert!(run_report(&cwd).unwrap().issues.is_empty());
     }
 
     #[test]

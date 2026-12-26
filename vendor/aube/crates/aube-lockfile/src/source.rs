@@ -1456,16 +1456,6 @@ pub fn names_git_subpath(lockfile: &str) -> bool {
     })
 }
 
-/// Whether the `lockfile` text holds a git package, which is at a commit or at the
-/// first digits of one.
-pub fn names_git_commit(lockfile: &str) -> bool {
-    lockfile.match_indices('#').any(|(at, _)| {
-        let fragment = &lockfile[at + 1..];
-        let commit = fragment.strip_prefix("commit=").unwrap_or(fragment);
-        commit.bytes().take_while(u8::is_ascii_hexdigit).count() >= 7
-    })
-}
-
 /// Whether the `lockfile` text holds a package at an absolute path.
 pub fn names_absolute_path(lockfile: &str) -> bool {
     ["file:", "link:"].iter().any(|protocol| {
