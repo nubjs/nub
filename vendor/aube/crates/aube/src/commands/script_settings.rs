@@ -32,8 +32,8 @@ impl LifecycleScripts {
         in_project_script: false,
     };
 
-    /// For `rebuild`, which is itself the request to run them: pnpm's does
-    /// not read the setting.
+    /// For the packages that `rebuild` builds: it is itself the request to run
+    /// their scripts.
     pub(crate) const REQUESTED: Self = Self {
         ignored: false,
         flag: None,

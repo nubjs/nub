@@ -36,6 +36,7 @@ mod old_tree;
 // reaches it the same way; widening visibility changes no behavior.
 pub mod node_gyp_bootstrap;
 mod own_stack;
+mod project_hooks;
 mod resolve;
 pub(crate) mod settings;
 mod side_effects_cache;
@@ -56,8 +57,8 @@ pub use crate::patches::refuse_yarn_patches;
 use advisory::resolve_osv_routing_settings;
 pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, PeerCheck, ProjectStages};
 pub(crate) use bin_linking::{
-    LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, bin_links_changed_by_scripts,
-    dep_modules_dir_for, is_built, link_dep_bins, materialized_pkg_dir, packages_in,
+    LinkAllBinsInput, ManagedBinLinks, PreservedBinLinks, bin_links_changed_by_scripts,
+    dep_modules_dir_for, is_built, link_all_bins, materialized_pkg_dir, packages_in,
     project_published_from, remove_undeclared_bin_links, unbuilt_links,
 };
 pub(crate) use bin_sweep::{dangling_commands, remove_commands};
@@ -81,20 +82,22 @@ pub(crate) use lifecycle::{
 };
 use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
 use old_tree::OldTree;
+pub(crate) use project_hooks::ProjectHooks;
 pub(crate) use resolve::lockfile_to_update;
 pub use resolve::{
     adapt_checksums, adapt_projects, backfill_imported_graph, members_to_link, prepare_to_convert,
     record_overrides,
 };
 pub(crate) use sweep::linked_entries;
+pub(crate) use workspace::{
+    WorkspaceInstallPlan, discover_workspace_plan, importer_project_dir, in_script_order,
+    into_workspace_frame, link_npm_peers, link_projects_of_update, link_workspace_projects,
+    order_lifecycle_manifests, parse_installed_graph, parse_project_lockfile,
+    per_project_lockfile_root, project_lockfile_graph,
+};
 pub use workspace::{
     fold_project_lockfile, import_destinations, projects_missing_from,
     unshared_lockfile_workspace_root, write_imported_lockfile,
-};
-pub(crate) use workspace::{
-    importer_project_dir, into_workspace_frame, link_npm_peers, link_projects_of_update,
-    link_workspace_projects, order_lifecycle_manifests, parse_installed_graph,
-    parse_project_lockfile, per_project_lockfile_root, project_lockfile_graph,
 };
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
@@ -187,8 +190,8 @@ use startup::{
 use summary::print_already_up_to_date;
 use unfetched::UnfetchedArchives;
 use workspace::{
-    discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
-    per_project_write_selection, pre_parse_member_lockfile, project_hook_importers,
+    filter_graph_to_importers, fold_member_lockfiles, per_project_write_selection,
+    pre_parse_member_lockfile, project_hook_importers,
 };
 
 /// Process-global toggle for the warm-relink store verification depth.
@@ -1177,6 +1180,7 @@ async fn run_inner(
 
     let workspace_plan =
         discover_workspace_plan(&cwd, &manifest, &settings_ctx, &opts.workspace_filter)?;
+    let ws_dirs = workspace_plan.project_dirs(&cwd);
     let workspace_packages = workspace_plan.workspace_packages;
     let has_workspace = workspace_plan.has_workspace;
     let is_workspace_project = workspace_plan.is_workspace_project;
@@ -1186,10 +1190,6 @@ async fn run_inner(
     manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
     let left_out = workspace_plan.left_out;
     let members = workspace_plan.members;
-    let ws_dirs: BTreeMap<String, std::path::PathBuf> = members
-        .iter()
-        .map(|(name, it)| (name.to_string(), importer_project_dir(&cwd, &it.importer)))
-        .collect();
     let lifecycle_manifests = workspace_plan.lifecycle_manifests;
     let default_trust_enabled = aube_settings::resolved::default_trust(&settings_ctx);
     // The setting's env and `.npmrc` sources, not only the CLI flag, decide
