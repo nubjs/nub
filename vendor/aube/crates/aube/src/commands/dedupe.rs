@@ -85,6 +85,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
     let mut total = 0;
     let mut changed = Vec::new();
+    let mut unmet_peers = Ok(());
     for projects in lockfiles {
         let (importer, project) = &projects[0];
         // Read the existing lockfile for the diff and the versions it holds. We do
@@ -155,6 +156,10 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             &Default::default(),
         );
         hooks.finish(resolver, &cwd, project, &mut graph).await?;
+        let checked = super::with_settings_ctx(&cwd, |ctx| {
+            install::check_resolved_peers(ctx, &manifest, &graph, install::PeerCheck::Every)
+        })?;
+        unmet_peers = unmet_peers.and(checked);
 
         total += graph.packages.len();
         let existing_graph = existing.as_ref().map(|(graph, kind)| (&**graph, *kind));
@@ -165,14 +170,13 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
 
     if changed.is_empty() {
         eprintln!("Lockfile is already deduped ({total} packages)");
-        if args.check {
-            return Ok(());
-        }
-        return resync(&lock, args.ignore_scripts, goes_as_pnpm).await;
     }
-
     if args.check {
-        return Err(miette!("dedupe --check: lockfile is not deduped"));
+        unmet_peers?;
+        return match changed.is_empty() {
+            true => Ok(()),
+            false => Err(miette!("dedupe --check: lockfile is not deduped")),
+        };
     }
 
     // The install below checks them too, but by then the lockfile is written.
@@ -190,6 +194,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             super::write_and_log_lockfile(&dir, &graph, project)?;
         }
     }
+    unmet_peers?;
     resync(&lock, args.ignore_scripts, goes_as_pnpm).await
 }
 

@@ -99,6 +99,7 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         project_stages: install::ProjectStages::Install,
         run_dev_preinstall: true,
         script_command: "install",
+        peer_check: crate::commands::install::PeerCheck::Every,
         // `aube ci` is the canonical "lockfile is law" path —
         // strict frozen, no drift allowed. Don't force the live
         // API; install::run's fresh-resolution detection and the

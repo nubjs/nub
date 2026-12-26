@@ -302,6 +302,7 @@ impl InstallArgs {
             project_stages: ProjectStages::Install,
             run_dev_preinstall: true,
             script_command: "install",
+            peer_check: PeerCheck::Every,
             // Argumentless `aube install` doesn't force the live-API
             // transitive gate by itself. `install::run` still runs
             // the gate when it detects fresh resolution (no
@@ -523,6 +524,7 @@ pub struct InstallOptions {
     /// `npm_command`. Chained callers override the install default so hooks
     /// can distinguish `add` and `update`.
     pub script_command: &'static str,
+    pub peer_check: PeerCheck,
     /// Run the post-resolve transitive OSV `MAL-*` gate against
     /// the live OSV API (not the mirror). Flipped on by commands
     /// whose whole point is fresh resolution — `aube add` and
@@ -547,6 +549,17 @@ pub struct InstallOptions {
     /// [`crate::runtime::set_embedder_runtime`]. `None` falls back to the
     /// process-wide runtime, else aube's normal switching / PATH fallback.
     pub embedder_runtime: Option<crate::runtime::EmbedderRuntime>,
+}
+
+/// Under `strict-peer-dependencies`, which pnpm checks the peers of what a command resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerCheck {
+    /// `install` and `dedupe`, and what installs by itself.
+    Every,
+    /// `add` and `update`.
+    Since12,
+    /// `remove`.
+    None,
 }
 
 /// The stage list a command runs in each project whose own hooks it runs.
@@ -652,6 +665,7 @@ impl InstallOptions {
             project_stages: ProjectStages::Install,
             run_dev_preinstall: false,
             script_command: "install",
+            peer_check: PeerCheck::Every,
             // Default `false`. `aube add` and `aube update` flip
             // this on at construction. Other chained callers
             // (remove, dedupe, patch_commit, ...) leave it off so

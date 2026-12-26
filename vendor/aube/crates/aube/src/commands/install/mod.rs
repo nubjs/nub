@@ -54,7 +54,7 @@ pub(crate) use unreviewed_builds::defer_ignored_builds;
 
 pub use crate::patches::refuse_yarn_patches;
 use advisory::resolve_osv_routing_settings;
-pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, ProjectStages};
+pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, PeerCheck, ProjectStages};
 pub(crate) use bin_linking::{
     LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, bin_links_changed_by_scripts,
     dep_modules_dir_for, is_built, link_dep_bins, materialized_pkg_dir, packages_in,
@@ -158,8 +158,8 @@ use materialize::{
     GvsPrewarmInputs, MaterializeSender, VirtualStorePlanInputs, combine_install_pipeline_errors,
     plan_virtual_store, spawn_gvs_prewarm,
 };
-pub(crate) use settings::PeerDependencyRules;
 pub(crate) use settings::allowed_sources;
+pub(crate) use settings::check_resolved_peers;
 pub(crate) use settings::declared_overrides;
 pub(crate) use settings::maybe_cleanup_unused_catalogs;
 pub(crate) use settings::resolve_catalog_prune;
@@ -174,9 +174,8 @@ pub(crate) use side_effects_cache::{
 };
 
 use settings::{
-    check_unmet_peers, default_streaming_network_concurrency, resolve_git_shallow_hosts,
-    resolve_link_concurrency, resolve_network_concurrency, resolve_side_effects_cache,
-    resolve_side_effects_cache_readonly, resolve_strict_peer_dependencies,
+    default_streaming_network_concurrency, resolve_git_shallow_hosts, resolve_link_concurrency,
+    resolve_network_concurrency, resolve_side_effects_cache, resolve_side_effects_cache_readonly,
     resolve_strict_store_pkg_content_check, resolve_verify_store_integrity,
 };
 use startup::{
@@ -1675,6 +1674,7 @@ async fn run_inner(
             members: &members,
             missing_optionals: &missing_optionals,
             write_lockfile: !opts.dry_run,
+            peer_check: opts.peer_check,
             prog_ref,
         })
         .await?;
@@ -2114,6 +2114,7 @@ async fn run_inner(
     // not leave state that lets the next one report "already up to date"
     // without it.
     let mut lacks_optional = false;
+    let mut unmet_peers = Ok(());
     let mut unfetched = UnfetchedArchives::default();
     // `dlx` deletes its project, with the lockfile.
     let keeps_lockfile = lockfile_enabled && opts.register_in_store;
@@ -3361,6 +3362,7 @@ async fn run_inner(
                     aube_lockfile::npm::tree(&cwd.join(write_kind.filename()), &graph, &manifest);
             }
             tracing::debug!("Resolved {} packages", graph.packages.len());
+            unmet_peers = check_resolved_peers(&settings_ctx, &manifest, &graph, opts.peer_check)?;
             // Seed the chain index for diagnostic enrichment. Any
             // post-resolver error wrapping `(name, version)` via
             // `crate::dep_chain::format_chain_for` now sees a
@@ -3895,25 +3897,10 @@ async fn run_inner(
         &graph.catalogs,
     )?;
 
-    // 5a. Under `strict-peer-dependencies=true`, scan the resolved
-    //     graph for unmet required peers and fail the install with the
-    //     list. Default (strict=false) is silent, matching bun/npm/yarn
-    //     — the previous pnpm-style warn-on-every-mismatch default
-    //     produced a lot of noise on real-world trees and buried the
-    //     genuinely actionable ones. Optional peers
-    //     (peerDependenciesMeta.optional) are skipped either way, and
-    //     `peerDependencyRules` escape hatches filter out matches
-    //     before the strict check fires.
-    //
-    //     The `PeerDependencyRules::resolve` call is gated on strict
-    //     because it reads across package.json / .npmrc /
-    //     pnpm-workspace.yaml to build the three escape-hatch lists —
-    //     allocation + file-source iteration nobody consumes on the
-    //     silent default path.
-    if resolve_strict_peer_dependencies(&settings_ctx) {
-        let peer_rules = PeerDependencyRules::resolve(&manifest, &settings_ctx);
-        check_unmet_peers(&graph, &peer_rules)?;
-    }
+    // 5a. The verdict on what was resolved, now that the lockfile is written.
+    //     Without `strict-peer-dependencies`, unmet peers are silent, matching
+    //     bun/npm/yarn: a warning for every mismatch buried the few that matter.
+    unmet_peers?;
 
     // 5b. Apply --prod / --dev / --no-optional filters. Drops the corresponding
     //     direct dep roots from every importer and prunes transitive packages

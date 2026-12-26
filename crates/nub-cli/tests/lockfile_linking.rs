@@ -22949,6 +22949,94 @@ fn catalog_prune_writes_for_the_commands_that_prune_in_pnpm() {
     }
 }
 
+/// Under `strict-peer-dependencies`, pnpm checks the peers of what a command resolves, never those
+/// of a lockfile that it only reads.
+#[test]
+fn strict_peers_stop_only_a_command_that_resolves() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "plug@1.0.0",
+            peers: &["lib@^2.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "lib@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    // Whether `add` and `update` check too, and whether a command that fails writes the lockfile.
+    for (manager, checks_all, writes) in [
+        ("pnpm@10.34.10", false, true),
+        ("pnpm@11.29.1", false, true),
+        ("pnpm@12.27.0", true, true),
+        ("pnpm@12.30.1", true, false),
+        ("nub@0.11.0", true, false),
+    ] {
+        let (lockfile, config) = match manager.starts_with("pnpm") {
+            true => ("pnpm-lock.yaml", "pnpm-workspace.yaml"),
+            false => ("nub.lock", ".npmrc"),
+        };
+        let fresh = || {
+            let project = registry.project();
+            project.depend(manager, &["plug", "lib", "other"]);
+            let npmrc = project.read(".npmrc");
+            let set = move |project: &Project, is_strict: bool| match config {
+                ".npmrc" => {
+                    let line = format!("{npmrc}strict-peer-dependencies={is_strict}\n");
+                    project.write(config, &line);
+                }
+                _ => {
+                    let line = format!("packages: []\nstrictPeerDependencies: {is_strict}\n");
+                    project.write(config, &line);
+                }
+            };
+            set(&project, true);
+            (project, set)
+        };
+        let run = |project: &Project, args: &[&str], fails: bool| {
+            let out = project.command(args).env("CI", "false").output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let is_strict = stderr.contains("strict-peer-dependencies is enabled");
+            let why = format!("{manager}, {args:?}: {stderr}");
+            assert_eq!((out.status.success(), is_strict), (!fails, fails), "{why}");
+        };
+
+        for args in [&["install"][..], &["install", "--lockfile-only"]] {
+            let (project, _) = fresh();
+            run(&project, args, true);
+            let is_written = project.dir.join(lockfile).exists();
+            assert_eq!(is_written, writes, "{manager}, {args:?}");
+        }
+
+        for (args, fails) in [
+            (&["install"][..], false),
+            (&["install", "--frozen-lockfile"], false),
+            // It resolves anew, but not in a pnpm project whose lockfile is current.
+            (&["install", "--force"], !manager.starts_with("pnpm")),
+            (&["ci"], false),
+            (&["remove", "other"], false),
+            (&["add", "extra"], checks_all),
+            (&["update"], checks_all),
+            (&["dedupe"], true),
+            (&["dedupe", "--check"], true),
+        ] {
+            let (project, set) = fresh();
+            set(&project, false);
+            project.nub_outside_ci(&["install"]);
+            set(&project, true);
+            run(&project, args, fails);
+        }
+    }
+}
+
 /// The first lockfile formats of npm and Yarn don't say which packages the project itself
 /// depends on.
 #[test]

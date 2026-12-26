@@ -330,6 +330,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     let mut opts = install::InstallOptions::with_mode(mode);
     opts.set_ignore_scripts(args.ignore_scripts);
     opts.lockfile_only = args.lockfile_only;
+    opts.peer_check = install::PeerCheck::None;
     opts.locked_versions_checked = locked_versions_checked;
     if let Some(graph) = graph.as_ref() {
         // A verified index means every referenced CAS shard exists. Keep the
