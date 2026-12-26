@@ -24,7 +24,6 @@ pub const ERR_AUBE_LOCKFILE_CONFIG_MISMATCH: &str = "ERR_AUBE_LOCKFILE_CONFIG_MI
 pub const ERR_AUBE_MISSING_NAMED_REGISTRY: &str = "ERR_AUBE_MISSING_NAMED_REGISTRY";
 #[rustfmt::skip] pub const ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY: &str = "ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY";
 pub const ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE: &str = "ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE";
-#[rustfmt::skip] pub const ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION: &str = "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION";
 
 // ── resolver ─────────────────────────────────────────────────────────
 pub const ERR_AUBE_NO_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATCHING_VERSION";
@@ -198,7 +197,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT,
         category: category::LOCKFILE,
-        description: "Lockfile filename was recognized but its format isn't supported on this aube version.",
+        description: "A pnpm lockfile that aube can't read: a `lockfileVersion` other than 9 (pnpm 8.x and earlier, or pnpm 12's v13 format), a malformed version, or a v9 header over a pre-v9 body.",
         exit_code: Some(12),
     },
     CodeMeta {
@@ -257,12 +256,6 @@ pub const ALL: &[CodeMeta] = &[
         category: category::LOCKFILE,
         description: "A bun.lock was not written: packages in it each need a nested copy of the next, without an end.",
         exit_code: Some(95),
-    },
-    CodeMeta {
-        name: ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION,
-        category: category::LOCKFILE,
-        description: "A pnpm lockfile aube cannot read: a `lockfileVersion` older than 9 (the pnpm 8.x and earlier formats), a malformed version, or a v9 header over a pre-v9 body.",
-        exit_code: Some(93),
     },
     // Resolver
     CodeMeta {

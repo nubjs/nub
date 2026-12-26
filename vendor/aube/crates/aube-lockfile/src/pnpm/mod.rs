@@ -22,7 +22,7 @@ pub use env::{
 pub(crate) use project_fields::PROJECT_FIELDS;
 pub use project_fields::linked_dir;
 pub(crate) use read::parse_str;
-pub use read::{parse, parse_with_options};
+pub use read::{check_version, parse, parse_with_options};
 pub(crate) use write::render;
 pub use write::write;
 

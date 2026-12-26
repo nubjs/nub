@@ -2443,14 +2443,28 @@ pub(crate) fn refine_yarn_kind(path: &Path, kind: LockfileKind) -> LockfileKind 
     }
 }
 
+/// `path` as someone in the current directory would write it.
+fn from_current_dir(path: &Path) -> std::path::Display<'_> {
+    let current = std::env::current_dir().ok();
+    let below = current.and_then(|dir| path.strip_prefix(dir).ok());
+    below.unwrap_or(path).display()
+}
+
+/// The pnpm that wrote a `lockfileVersion`, for those still around.
+fn pnpm_era(version: &str) -> &'static str {
+    match version {
+        "6.0" | "6" => " (pnpm 8)",
+        "5.4" => " (pnpm 7)",
+        "5.3" => " (pnpm 6)",
+        _ => "",
+    }
+}
+
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum Error {
     #[error("no lockfile found in {0}")]
     #[diagnostic(code(ERR_AUBE_NO_LOCKFILE))]
     NotFound(std::path::PathBuf),
-    #[error("unsupported lockfile format: {0}")]
-    #[diagnostic(code(ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT))]
-    UnsupportedFormat(String),
     /// `package.json` declares a package manager but the only
     /// lockfile(s) on disk belong to other tools. Emitted by
     /// [`crate::resolve_project_lockfile_kind`]; the fields stay
@@ -2498,16 +2512,17 @@ pub enum Error {
     /// parse into an *empty* graph rather than failing, so without
     /// this guard an install would link nothing and still exit 0.
     /// A format newer than v9 is refused too, rather than half read.
-    #[error("lockfile {path} declares lockfileVersion {version}, which aube does not support")]
-    #[diagnostic(
-        code(ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION),
-        help(
-            "aube reads pnpm lockfile version 9, which pnpm v9 and newer write unless `lockfile.format` in pnpm-workspace.yaml says otherwise. regenerate it with `npx pnpm@latest install`, or delete the lockfile and run `aube install` to resolve from package.json"
-        )
+    #[error(
+        "{} is lockfileVersion {version}{}; aube reads v9 (pnpm 9+).",
+        from_current_dir(.path),
+        pnpm_era(.version)
     )]
+    #[diagnostic(code(ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT))]
     UnsupportedPnpmLockfileVersion {
         path: std::path::PathBuf,
         version: String,
+        #[help]
+        remedy: &'static str,
     },
     /// A lockfile whose declared `lockfileVersion` is v9 or newer but
     /// whose body is pre-v9 (top-level `dependencies:`, no
@@ -2518,7 +2533,7 @@ pub enum Error {
         "lockfile {path} declares lockfileVersion {version} but its body uses the pre-v9 pnpm layout ({marker})"
     )]
     #[diagnostic(
-        code(ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION),
+        code(ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT),
         help(
             "aube reads pnpm lockfile version 9 (pnpm v9 and newer). regenerate it with `npx pnpm@latest install`, or delete the lockfile and run `aube install` to resolve from package.json"
         )
