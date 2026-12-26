@@ -16477,8 +16477,8 @@ fn a_setting_in_the_workspace_file_counts_where_the_projects_pnpm_takes_it() {
 }
 
 /// An approval takes the package name as written, as pnpm, npm 12 and Bun do, and npm 12
-/// reads `name@*` in `allowScripts` as the name. A denial keeps its `*`, over allowing
-/// every build.
+/// reads `name@*` in `allowScripts` as the name, for which a denial wins. A denial keeps its
+/// `*`, over allowing every build.
 #[test]
 fn an_approval_takes_the_name_as_written() {
     let registry = Registry::start(&[Package {
@@ -16510,6 +16510,16 @@ fn an_approval_takes_the_name_as_written() {
     let any_version = project(json!({ "buildy@*": true }), false);
     any_version.nub(&["install"]);
     assert!(built(&any_version));
+
+    for scripts in [
+        json!({ "buildy": false, "buildy@*": true }),
+        json!({ "buildy@*": true, "buildy": false }),
+        json!({ "buildy": true, "buildy@*": false }),
+    ] {
+        let project = project(scripts.clone(), false);
+        project.nub(&["install"]);
+        assert!(!built(&project), "{scripts}");
+    }
 
     for (denial, runs) in [("build*", false), ("other*", true)] {
         let project = project(json!({ denial: false }), true);
