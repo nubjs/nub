@@ -256,6 +256,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             && (shared_workspace_lockfile || !has_workspace)
         {
             super::sync_with_manifests(
+                cwd,
                 lockfile_dir,
                 write_kind,
                 graph,
@@ -442,7 +443,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                 .unwrap_or_else(|| lo_written.display().to_string())
         );
         if matches!(lo_write_kind, LockfileKind::Pnpm) {
-            super::sync_package_manager_pin(lockfile_dir, network_mode).await;
+            super::sync_package_manager_pin(cwd, lockfile_dir, network_mode).await;
         }
     } else {
         write_per_project_lockfiles_with(

@@ -10,6 +10,9 @@
 //! one pnpm accepts frozen and leaves byte-identical. pnpm 10 has no env
 //! document, and a pin that resolves to a pnpm below 11 records nothing.
 //!
+//! As in pnpm, the pin and the registry it resolves from are the project's,
+//! and only the record is where `lockfileDir` puts the lockfile.
+//!
 //! References: pnpm 12 `crates/cli/src/cli_args/package_manager.rs`
 //! (`wanted_package_manager`, `should_persist_package_manager_lockfile`)
 //! and `crates/env-installer/src/resolve_package_manager_integrities.rs`;
@@ -245,19 +248,19 @@ fn recorded_shape(wanted: &WantedPnpm, version: &str) -> (&'static [&'static str
     )
 }
 
-/// Whether `<lockfile_dir>/pnpm-lock.yaml`'s env document already records
-/// the pnpm `<lockfile_dir>/package.json` pins — what
+/// Whether the env document of the project's `pnpm-lock.yaml` already records
+/// the pnpm `<project_dir>/package.json` pins — what
 /// [`sync_pnpm_env_lockfile`] would leave alone. No network, and only the
 /// lockfile's leading document is read, so the warm install path can ask.
-pub fn env_document_is_current(lockfile_dir: &Path) -> bool {
-    let Some(manifest) = read_manifest(lockfile_dir) else {
+pub fn env_document_is_current(project_dir: &Path, cli_flags: &[(String, String)]) -> bool {
+    let Some(manifest) = read_manifest(project_dir) else {
         return true;
     };
     if wanted_pnpm(&manifest).is_none() {
         return true;
     }
-    let path = lockfile_dir.join(LOCKFILE);
-    let Ok(file) = std::fs::File::open(&path) else {
+    let lockfile_dir = crate::commands::install::lockfile_dir(project_dir, cli_flags);
+    let Ok(file) = std::fs::File::open(lockfile_dir.join(LOCKFILE)) else {
         return true;
     };
     let env = aube_lockfile::pnpm::read_env_document(file)
@@ -268,7 +271,7 @@ pub fn env_document_is_current(lockfile_dir: &Path) -> bool {
 }
 
 /// Bring the env document of `<lockfile_dir>/pnpm-lock.yaml` in line with
-/// the pnpm pin in `<lockfile_dir>/package.json`. Rewrites only that
+/// the pnpm pin in `<project_dir>/package.json`. Rewrites only that
 /// document, leaving the project document's bytes alone, and only when it
 /// does not already pin the wanted pnpm. Returns the pnpm version newly
 /// recorded, `None` when nothing was written.
@@ -277,22 +280,24 @@ pub fn env_document_is_current(lockfile_dir: &Path) -> bool {
 /// no-op: the env document is never removed, as pnpm keeps it after a pin
 /// is dropped.
 pub async fn sync_pnpm_env_lockfile(
+    project_dir: &Path,
     lockfile_dir: &Path,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<Option<String>> {
-    record_pnpm_env_lockfile(lockfile_dir, None, network_mode).await
+    record_pnpm_env_lockfile(project_dir, lockfile_dir, None, network_mode).await
 }
 
 /// [`sync_pnpm_env_lockfile`], recording `target` when the pin allows it
 /// rather than keeping a recorded version, and creating the lockfile when
 /// there is none. A `target` the pin does not allow is ignored.
 pub async fn record_pnpm_env_lockfile(
+    project_dir: &Path,
     lockfile_dir: &Path,
     target: Option<&str>,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<Option<String>> {
     // A project that turned its lockfile off gets none for this either.
-    if aube_lockfile::kept_lockfile_dir(lockfile_dir).is_some() {
+    if aube_lockfile::kept_lockfile_dir(project_dir).is_some() {
         return Ok(None);
     }
     let lockfile_path = lockfile_dir.join(LOCKFILE);
@@ -301,7 +306,7 @@ pub async fn record_pnpm_env_lockfile(
     let Some(content) = read_lockfile(&lockfile_path, target.is_some())? else {
         return Ok(None);
     };
-    let Some(manifest) = read_manifest(lockfile_dir) else {
+    let Some(manifest) = read_manifest(project_dir) else {
         return Ok(None);
     };
     let existing = EnvLockfile::from_lockfile_content(&content);
@@ -316,7 +321,7 @@ pub async fn record_pnpm_env_lockfile(
             version: None,
         } => {
             let Some(version) =
-                newest_in_range(lockfile_dir, &wanted.specifier, network_mode).await?
+                newest_in_range(project_dir, &wanted.specifier, network_mode).await?
             else {
                 return Ok(None);
             };
@@ -337,7 +342,7 @@ pub async fn record_pnpm_env_lockfile(
         dependencies: deps.clone(),
         ..Default::default()
     };
-    let closure = resolve(lockfile_dir, &closure_manifest, false, network_mode)
+    let closure = resolve(project_dir, &closure_manifest, false, network_mode)
         .await
         .wrap_err_with(|| format!("resolve pnpm@{version} for {LOCKFILE}"))?;
     let recorded: BTreeMap<String, EnvDependency> = deps
@@ -400,7 +405,7 @@ fn offline_version(wanted: &WantedPnpm) -> Option<String> {
 /// The newest release in `range` the project's `minimumReleaseAge` admits —
 /// the version pnpm itself switches to for a range pin.
 async fn newest_in_range(
-    lockfile_dir: &Path,
+    project_dir: &Path,
     range: &str,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<Option<String>> {
@@ -408,7 +413,7 @@ async fn newest_in_range(
         dependencies: BTreeMap::from([("pnpm".to_string(), range.to_string())]),
         ..Default::default()
     };
-    let graph = resolve(lockfile_dir, &manifest, true, network_mode)
+    let graph = resolve(project_dir, &manifest, true, network_mode)
         .await
         .wrap_err_with(|| format!("resolve pnpm@{range}"))?;
     Ok(graph
@@ -424,7 +429,7 @@ async fn newest_in_range(
 /// lockfile records. The project's own overrides and catalogs do not apply:
 /// the closure is pnpm's, not the project's.
 async fn resolve(
-    lockfile_dir: &Path,
+    project_dir: &Path,
     manifest: &aube_manifest::PackageJson,
     honor_release_age: bool,
     network_mode: aube_registry::NetworkMode,
@@ -432,24 +437,24 @@ async fn resolve(
     // The install's own network mode: `--offline` answers from the
     // metadata cache or fails, never reaching the registry.
     let client =
-        Arc::new(crate::commands::make_client(lockfile_dir).with_network_mode(network_mode));
+        Arc::new(crate::commands::make_client(project_dir).with_network_mode(network_mode));
     let minimum_release_age = honor_release_age
         .then(|| {
-            crate::commands::with_settings_ctx(lockfile_dir, |ctx| {
+            crate::commands::with_settings_ctx(project_dir, |ctx| {
                 crate::commands::release_age::resolve(ctx, None)
             })
         })
         .transpose()?
         .flatten();
     let mut resolver = aube_resolver::Resolver::new(client)
-        .with_packument_cache(crate::commands::packument_cache_dir_for_cwd(lockfile_dir))
+        .with_packument_cache(crate::commands::packument_cache_dir_for_cwd(project_dir))
         // The full-document cache too: an age or trust check needs publish
         // times, and without this cache the resolver fetches them through
         // an uncached path that does not honor `--offline`.
         .with_packument_full_cache(crate::commands::packument_full_cache_dir_for_cwd(
-            lockfile_dir,
+            project_dir,
         ))
-        .with_project_root(lockfile_dir.to_path_buf())
+        .with_project_root(project_dir.to_path_buf())
         .with_minimum_release_age(minimum_release_age)
         .with_supported_architectures(aube_resolver::SupportedArchitectures {
             accept_all: true,
@@ -573,6 +578,7 @@ mod tests {
         }
         let read = read_lockfile(&lockfile, true);
         let result = record_pnpm_env_lockfile(
+            dir.path(),
             dir.path(),
             Some("11.29.0"),
             aube_registry::NetworkMode::Offline,

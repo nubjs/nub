@@ -15499,8 +15499,12 @@ fn a_pnpm_lockfile_without_the_pinned_pnpm_gets_it() {
     let engine = json!({ "name": "pnpm", "version": "^12.16.1", "onFail": "warn" });
     let pin = json!({ "devEngines": { "packageManager": engine } });
     let leaf = json!({ "dependencies": { "leaf": "1.0.0" } });
-    let (manager, file) = ("pnpm@12.16.1", "pnpm-lock.yaml");
-    for layout in ["project", "settings", "member", "no lockfile"] {
+    let manager = "pnpm@12.16.1";
+    for layout in ["project", "settings", "member", "elsewhere", "no lockfile"] {
+        let file = match layout {
+            "elsewhere" => "locks/pnpm-lock.yaml",
+            _ => "pnpm-lock.yaml",
+        };
         let (project, at) = if layout == "member" {
             let project = registry.workspace(manager, &pin, &[("a", leaf.clone())]);
             let at = project.dir.join("packages/a");
@@ -15517,6 +15521,9 @@ fn a_pnpm_lockfile_without_the_pinned_pnpm_gets_it() {
         if layout == "settings" {
             // Settings alone make no workspace, so this one doesn't waive the pin.
             project.write("pnpm-workspace.yaml", "sharedWorkspaceLockfile: false\n");
+        }
+        if layout == "elsewhere" {
+            project.write("pnpm-workspace.yaml", "lockfileDir: ./locks\n");
         }
         let home = project.home.clone();
         let at = Project { dir: at, home };

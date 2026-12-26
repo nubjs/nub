@@ -37,10 +37,10 @@ pub struct IncumbentProbe {
     /// case, and the incumbent's own variables): the default `registry` and the
     /// auth that goes with it.
     pub env_config: fn() -> Vec<(String, String)>,
-    /// The integrity `<dir>/pnpm-lock.yaml` records for the pinned pnpm at a
-    /// version (its `packageManagerDependencies`), as an SRI string.
+    /// The integrity the `pnpm-lock.yaml` of the project at `dir` records for the
+    /// pinned pnpm at a version (its `packageManagerDependencies`), as an SRI string.
     pub pnpm_lockfile_integrity: fn(&Path, &str) -> Option<String>,
-    /// The pnpm version `<dir>/pnpm-lock.yaml` records in its
+    /// The pnpm version the `pnpm-lock.yaml` of the project at `dir` records in its
     /// `packageManagerDependencies`.
     pub pnpm_lockfile_version: fn(&Path) -> Option<String>,
 }
