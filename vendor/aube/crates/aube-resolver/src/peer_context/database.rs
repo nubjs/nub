@@ -29,9 +29,45 @@ pub struct DatabasePeers<'a> {
 enum Owner<'g> {
     Importer(&'g [DirectDep]),
     Package(&'g str, &'g LockedPackage),
-    /// A package it was installed for as a peer. What that one depends on is below it, and
-    /// a peer comes from above it.
+    /// A package that has it as a peer. A peer comes from above its consumer, and what the
+    /// consumer depends on is below it.
     Consumer(&'g str),
+}
+
+/// What each package belongs to, by its key.
+type Owners<'g> = FxHashMap<&'g str, Vec<Owner<'g>>>;
+
+/// The projects that `package` was installed for as a peer, since nothing on the way from
+/// them to a consumer of it has it. The resolver gives them such a peer as if it were a
+/// dependency of theirs, so what they have comes first for it.
+fn projects_without<'g>(package: &str, owners: &Owners<'g>) -> Vec<&'g [DirectDep]> {
+    let of = |key: &str| owners.get(key).into_iter().flatten();
+    let mut holders: FxHashSet<&str> = FxHashSet::default();
+    let mut above = Vec::new();
+    for owner in of(package) {
+        match owner {
+            Owner::Importer(_) => {}
+            Owner::Package(key, _) => _ = holders.insert(key),
+            Owner::Consumer(key) => above.push(*key),
+        }
+    }
+    let mut projects = Vec::new();
+    let mut seen: FxHashSet<&str> = above.iter().copied().collect();
+    while let Some(key) = above.pop() {
+        for owner in of(key) {
+            match *owner {
+                Owner::Importer(deps) => {
+                    let has_it = deps.iter().any(|dep| dep.dep_path == package);
+                    projects.extend((!has_it).then_some(deps));
+                }
+                Owner::Package(key, _) | Owner::Consumer(key) => {
+                    let goes_on = !holders.contains(key) && seen.insert(key);
+                    above.extend(goes_on.then_some(key));
+                }
+            }
+        }
+    }
+    projects
 }
 
 impl DatabasePeers<'_> {
@@ -108,33 +144,24 @@ impl DatabasePeers<'_> {
             let key = graph.edge_target(name, tail)?;
             graph.packages.get_key_value(&key)
         };
-        let mut owners: FxHashMap<&str, Vec<Owner>> = FxHashMap::default();
+        let mut owners = Owners::default();
         for deps in graph.importers.values() {
             for dep in deps {
                 let owner = Owner::Importer(deps);
                 owners.entry(&dep.dep_path).or_default().push(owner);
             }
         }
-        let mut bound_peers = Vec::new();
         for (key, pkg) in &graph.packages {
             for (name, tail) in &pkg.dependencies {
                 let Some((dependency, _)) = target(name, tail) else {
                     continue;
                 };
-                if pkg.is_own_dependency(name) {
-                    let owner = Owner::Package(key, pkg);
-                    owners.entry(dependency).or_default().push(owner);
-                } else {
-                    bound_peers.push((dependency, key));
-                }
+                let owner = match pkg.is_own_dependency(name) {
+                    true => Owner::Package(key, pkg),
+                    false => Owner::Consumer(key),
+                };
+                owners.entry(dependency).or_default().push(owner);
             }
-        }
-        // Something on the way to the consumer has the peer, which makes that its owner.
-        // Only a peer that was installed for want of one has none.
-        bound_peers.retain(|(peer, _)| !owners.contains_key(peer.as_str()));
-        for (peer, consumer) in bound_peers {
-            let owner = Owner::Consumer(consumer);
-            owners.entry(peer).or_default().push(owner);
         }
         let root = graph.importers.get(".");
         let root = root.filter(|_| self.resolve_from_workspace_root);
@@ -142,33 +169,49 @@ impl DatabasePeers<'_> {
             let dep = deps.iter().rfind(|dep| dep.name == peer)?;
             graph.packages.get_key_value(&dep.dep_path)
         };
+        let in_scope = |deps: &[DirectDep], peer: &str| {
+            let provider = direct(deps, peer).or_else(|| direct(root?, peer));
+            provider.map(|(key, pkg)| (key.as_str(), pkg))
+        };
 
+        let mut without: FxHashMap<&str, Vec<&[DirectDep]>> = FxHashMap::default();
+        let mut provided_above = |key, peer: &str, through_consumers: bool| {
+            let mut providers: BTreeMap<&str, &LockedPackage> = BTreeMap::new();
+            let mut seen: FxHashSet<&str> = FxHashSet::default();
+            let mut above: Vec<&str> = vec![key];
+            while let Some(key) = above.pop() {
+                let projects = without.entry(key);
+                let projects = projects.or_insert_with(|| projects_without(key, &owners));
+                providers.extend(projects.iter().filter_map(|deps| in_scope(deps, peer)));
+                for owner in owners.get(key).into_iter().flatten() {
+                    let next = match owner {
+                        Owner::Importer(deps) => {
+                            providers.extend(in_scope(deps, peer));
+                            continue;
+                        }
+                        Owner::Package(key, pkg) => {
+                            if let Some(tail) = pkg.dependencies.get(peer) {
+                                let provider = target(peer, tail);
+                                providers.extend(provider.map(|(key, it)| (key.as_str(), it)));
+                                continue;
+                            }
+                            *key
+                        }
+                        Owner::Consumer(key) if through_consumers && !projects.is_empty() => *key,
+                        Owner::Consumer(_) => continue,
+                    };
+                    above.extend(seen.insert(next).then_some(next));
+                }
+            }
+            providers
+        };
         let mut edges = Vec::new();
         for (key, peers) in &wanted {
             for peer in peers.keys() {
-                let mut providers: BTreeMap<&str, &LockedPackage> = BTreeMap::new();
-                let mut seen: FxHashSet<&str> = FxHashSet::default();
-                let mut above = vec![key.as_str()];
-                while let Some(key) = above.pop() {
-                    for owner in owners.get(key).into_iter().flatten() {
-                        let provider = match owner {
-                            Owner::Importer(deps) => {
-                                direct(deps, peer).or_else(|| direct(root?, peer))
-                            }
-                            Owner::Package(key, pkg) => match pkg.dependencies.get(peer) {
-                                Some(tail) => target(peer, tail),
-                                None => {
-                                    above.extend(seen.insert(*key).then_some(*key));
-                                    None
-                                }
-                            },
-                            Owner::Consumer(key) => {
-                                above.extend(seen.insert(*key).then_some(*key));
-                                None
-                            }
-                        };
-                        providers.extend(provider.map(|(key, pkg)| (key.as_str(), pkg)));
-                    }
+                let mut providers = provided_above(key.as_str(), peer, false);
+                // The project's version comes before that of a package on the way to the consumer.
+                if providers.is_empty() {
+                    providers = provided_above(key.as_str(), peer, true);
                 }
                 if providers.is_empty() && graph.packages[key].peer_dependencies.contains_key(peer)
                 {
