@@ -324,8 +324,17 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // aube installs no hook, so the plan is the seed verbatim — byte-for-byte the
     // prior behavior.
     let patched = crate::patch_package::patched_packages(cwd, manifests);
-    let dm_plan =
-        aube_linker::expand_disk_materialize(graph_for_link, &disk_materialize_packages, &patched);
+    // Without the shared store every package is the project's already.
+    let dm_plan = if shared_store {
+        aube_linker::expand_disk_materialize(
+            graph_for_link,
+            package_indices,
+            &disk_materialize_packages,
+            &patched,
+        )
+    } else {
+        aube_linker::DiskMaterializePlan::default()
+    };
 
     let mut linker = aube_linker::Linker::new(store, strategy)
         .with_shamefully_hoist(shamefully_hoist)

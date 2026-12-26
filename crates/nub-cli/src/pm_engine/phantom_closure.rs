@@ -46,6 +46,7 @@ use std::sync::{LazyLock, PoisonError, RwLock};
 
 use aube_linker::DiskMaterializePlan;
 use aube_lockfile::{LockedPackage, LockfileGraph};
+use aube_store::PackageIndex;
 use rayon::prelude::*;
 
 /// The SINGLE phantom-eject arm — [`crate::dynamic_phantom::enabled`] — shared
@@ -197,11 +198,12 @@ fn nub_internal_seed(resolved_seed: &[String]) -> Vec<String> {
 /// the host store. The resolved seed is filtered through [`nub_internal_seed`].
 fn expand(
     graph: &LockfileGraph,
+    indices: &BTreeMap<String, PackageIndex>,
     seed_names: &[String],
     patched: &BTreeSet<String>,
 ) -> DiskMaterializePlan {
     let seed = nub_internal_seed(seed_names);
-    let flags = dynamic_phantom_flags(graph);
+    let flags = dynamic_phantom_flags(graph, indices);
     let plan = plan_from_flags(graph, &seed, patched, &flags);
     // The install report's digest names what moved and why. Labelling runs as a
     // second pass over the FINISHED plan rather than inside the planner, so the
@@ -535,15 +537,18 @@ fn plan_from_flags(
 /// override), so the two cannot drift. Best-effort: a package absent from the
 /// store, or a failed on-demand scan degrades to "not flagged" — a scan miss never
 /// itself forces materialization. Fans out across rayon. A warm sidecar is a
-/// cached-JSON index load + a blake3 fingerprint + a small sidecar read; a
-/// missing, torn, corrupt, or not-yet-written sidecar is scanned here and cached
-/// when publication succeeds.
+/// blake3 fingerprint of the package's index + a small sidecar read; a missing, torn,
+/// corrupt, or not-yet-written sidecar is scanned here and cached when publication
+/// succeeds.
 ///
 /// Empty under the internal A/B seam ([`enabled`] false). In production `expand`
 /// installs the hook only when armed, so this gate is belt-and-suspenders; the
 /// pure planning logic is tested through [`plan_from_flags`] with injected flags,
 /// so the unit tests never reach this store-IO path.
-fn dynamic_phantom_flags(graph: &LockfileGraph) -> Vec<FlaggedImporter> {
+fn dynamic_phantom_flags(
+    graph: &LockfileGraph,
+    indices: &BTreeMap<String, PackageIndex>,
+) -> Vec<FlaggedImporter> {
     if !enabled() {
         return Vec::new();
     }
@@ -565,10 +570,18 @@ fn dynamic_phantom_flags(graph: &LockfileGraph) -> Vec<FlaggedImporter> {
     packages
         .into_par_iter()
         .filter_map(|(dep_path, pkg)| {
-            // `registry_name()` + `integrity` key the index the same way the
-            // linker does, so npm-alias deps resolve to the right blob.
-            let index =
-                store.load_index(pkg.registry_name(), &pkg.version, pkg.integrity.as_deref())?;
+            // The install has read this index, unless the package was linked already.
+            // `registry_name()` + `integrity` key it the same way the linker does, so
+            // npm-alias deps resolve to the right blob.
+            let stored;
+            let index = match indices.get(dep_path) {
+                Some(index) if pkg.local_source.is_none() => index,
+                _ => {
+                    let integrity = pkg.integrity.as_deref();
+                    stored = store.peek_index(pkg.registry_name(), &pkg.version, integrity)?;
+                    &stored
+                }
+            };
             // Read the cached verdict, or SCAN the loaded index on-demand when no
             // sidecar exists yet — the warm-cache-first-install gap. The extract
             // hook writes a sidecar only on a fresh FETCH, so a warm-cached package
@@ -580,7 +593,7 @@ fn dynamic_phantom_flags(graph: &LockfileGraph) -> Vec<FlaggedImporter> {
             let result = crate::dynamic_phantom::cached_or_scan_verdict(
                 &sidecar_dir,
                 fallback_sidecar_dir.as_deref(),
-                &index,
+                index,
             )?;
             // A package flags for EITHER an undeclared phantom (`targets`) OR a
             // `.d.ts` peer-type coupling (`type_coupled_peers`, nub#450). react-pdf
