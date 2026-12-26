@@ -1,8 +1,8 @@
 # Windows dispatch benchmark
 
-Measures what a `nub` call costs from `cmd.exe` through npm's generated `nub.cmd` shim against the real `nub.exe` the launcher hardlinks beside it.
+Measures what a `nub` call costs from `cmd.exe` through npm's generated `nub.cmd` shim against the `nub.exe` the launcher puts beside it.
 
-Every `nub` call from `cmd.exe` used to be `cmd.exe → nub.cmd → node → spawn nub.exe`, and the Node boot is most of that. Since 0.7.0 the launcher places a real `nub.exe` in npm's global bin directory on the first call ([`npm/nub/bin/launch.js`](../../../npm/nub/bin/launch.js), `healWindowsBinDir`); `PATHEXT` resolves `.exe` ahead of `.cmd`, so `cmd.exe` reaches the binary directly. PowerShell and sh-family shells keep preferring npm's other shims and see no change.
+Every `nub` call from `cmd.exe` used to be `cmd.exe → nub.cmd → node → spawn nub.exe`, and the Node boot is most of that. Since 0.7.0 the launcher puts a `nub.exe` in npm's global bin directory on the first call ([`npm/nub/bin/launch.js`](../../../npm/nub/bin/launch.js), `healWindowsBinDir`), and `PATHEXT` resolves `.exe` ahead of `.cmd`, so `cmd.exe` skips Node. Up to 0.11 it was a hardlink to the binary; now it is a small program that starts the installed binary. PowerShell and sh-family shells keep preferring npm's other shims and see no change.
 
 ## Cells
 

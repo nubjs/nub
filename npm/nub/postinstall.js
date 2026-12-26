@@ -195,25 +195,17 @@ function refreshShimsIn(shimDir, binPath, binStat, ext) {
   }
 }
 
-// Drop any `<binDir>\<verb>.exe` that a previous version's heal installed.
+// Drop any `<binDir>\<verb>.exe` that the launcher put beside npm's shims.
 //
-// bin/launch.js drops a hardlinked `nub.exe` beside npm's shims on Windows so PATHEXT
-// reaches the binary directly. That is the point — and it is also why the heal cannot
-// maintain itself: once the `.exe` wins PATHEXT, cmd.exe never dispatches through npm's
-// `.cmd` again, so launch.js never runs again, so its "is this link current?" check is
-// structurally unreachable for exactly the users the feature serves. After
-// `npm i -g @nubjs/nub@<newer>` the old hardlink still pins the PREVIOUS version's inode
-// and those users silently keep executing the old binary — no error, no version warning.
+// Up to 0.11 that was a hardlink to the binary, so after an upgrade it still is the
+// PREVIOUS version, and cmd.exe takes it ahead of npm's `.cmd`. Without it, the next `nub`
+// goes through npm's shim into launch.js, which puts the alias program there. That one
+// starts whatever binary the package has, so it needs no refresh, and dropping it as well
+// costs one start through Node.
 //
-// Removing it here is the self-correcting fix rather than re-linking: the next `nub` call
-// finds no `.exe`, falls through npm's shim into launch.js, and the heal recreates the
-// link against the new binary. All the PATH-walk and verify-before-clobber logic stays in
-// one place instead of being duplicated here.
-//
-// KNOWN GAP: this runs only when lifecycle scripts do. Under `--ignore-scripts` (or npm
-// v12's default) an upgrade leaves the stale `.exe` in place and cmd.exe keeps running the
-// old binary. Same class as every other postinstall-dependent step here, and the reason
-// the launcher's own recovery paths never rely on this file having run.
+// This runs only when install scripts do, which npm 12 doesn't by default. There, cmd.exe
+// keeps an old hardlink until the first `nub` from PowerShell or Git Bash, which reach
+// launch.js by themselves.
 function dropStaleWindowsExe() {
   if (process.platform !== "win32") return;
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {
@@ -224,13 +216,7 @@ function dropStaleWindowsExe() {
       // delete — there is a real unrelated `nub@1.0.0` on npm.
       if (!fs.existsSync(path.join(dir, `${verb}.cmd`))) continue;
       try { fs.rmSync(path.join(dir, `${verb}.exe`), { force: true }); } catch {}
-      // The bundled POSIX shell the launcher carried in beside that `.exe`
-      // (healWindowsBinDir -> `nub-sh/`). The heal re-stages this
-      // unconditionally, so unlike the `.exe` it is not stranded by being left here —
-      // but its currency check falls back to comparing SIZE when the inode differs,
-      // and a busybox that changed while keeping its size would be kept forever.
-      // Dropping the nub-owned dir at install time closes that, and costs one hardlink
-      // on the next call.
+      // The script shell that went with the hardlink.
       try { fs.rmSync(path.join(dir, "nub-sh"), { recursive: true, force: true }); } catch {}
     }
   }
@@ -240,5 +226,5 @@ const pkg = platformPkg();
 if (pkg) {
   chmodExecutable(pkg);
   refreshShims(pkg); // after chmod, so the linked inode already carries +x
-  dropStaleWindowsExe(); // the next launch.js run re-heals against the new binary
+  dropStaleWindowsExe(); // the next launch.js run puts the alias program there
 }

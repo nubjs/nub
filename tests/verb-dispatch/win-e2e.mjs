@@ -14,7 +14,8 @@
 // The A/B holds the BINARY FIXED and swaps only launch.js, so the only variable is the
 // launcher change. Comparing two different builds would confound it with codegen noise.
 //
-// Usage: node tests/verb-dispatch/win-e2e.mjs <release-nub.exe> <launcher-dir> <old-launch.js>
+// Usage: node tests/verb-dispatch/win-e2e.mjs <release-nub.exe> <launcher-dir> <old-launch.js> [nub-alias.exe]
+// The alias program (crates/nub-alias) is required on Windows and has no use elsewhere.
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -25,7 +26,7 @@ import { requireDisposableHost, sandboxUserEnv } from "../lib/host-guard.mjs";
 // npm resolves the packed package's optionalDependencies against the registry.
 requireDisposableHost("tests/verb-dispatch/win-e2e.mjs runs a real npm global install");
 
-const [nativeSrc, launcherSrc, oldLaunchJs] = process.argv.slice(2).map((p) => path.resolve(p));
+const [nativeSrc, launcherSrc, oldLaunchJs, aliasSrc] = process.argv.slice(2).map((p) => path.resolve(p));
 const isWin = process.platform === "win32";
 const exe = isWin ? ".exe" : "";
 const N = Number(process.env.VERB_TIMING_N || 40);
@@ -50,16 +51,14 @@ fs.cpSync(launcherSrc, rootDir, { recursive: true });
 // ONE binary. The platform package declares no `bin` field — it is a carrier, exactly
 // like the published @nubjs/nub-<platform> packages.
 fs.copyFileSync(nativeSrc, path.join(platDir, "bin", `nub${exe}`));
-// The bundled POSIX shell the real win32 package lays beside its binary. A STUB, not a
-// real busybox: this harness asserts the launcher CARRIES the shell when it relocates
-// the .exe (#687), which is a file-placement contract. That the shell actually runs
-// script bodies is tests/busybox-run-probe/'s job, against a real one.
-const SHELLS = ["busybox.exe", "busybox-unicode.exe"];
-const shellStub = (name) => `stub bytes of ${name}\n`;
-if (isWin) for (const name of SHELLS) fs.writeFileSync(path.join(platDir, "bin", name), shellStub(name));
-const platName = `@nubjs/nub-e2e-${process.platform}-${process.arch}`;
+if (isWin) {
+  fs.mkdirSync(path.join(platDir, "alias"));
+  fs.copyFileSync(aliasSrc, path.join(platDir, "alias", "nub-alias.exe"));
+}
+// Its real name, which the alias program looks for.
+const platName = `@nubjs/nub-${process.platform}-${process.arch}`;
 fs.writeFileSync(path.join(platDir, "package.json"), JSON.stringify({
-  name: platName, version: "9.9.9", files: ["bin"],
+  name: platName, version: "9.9.9", files: ["alias", "bin"],
 }));
 // Point the launcher's platform resolver at our fake platform package.
 fs.writeFileSync(path.join(rootDir, "platform.js"),
@@ -161,18 +160,13 @@ for (const [verb, mark, label] of [["nub", NUB_MARK, "nub"], ["nubx", NUBX_MARK,
 // matter equally: that the .exe appears, AND that npm's own shims are untouched.
 if (isWin) {
   console.log("== windows add-only heal ==");
-  const healed = path.join(binHome, "nub.exe");
-  if (fs.existsSync(healed)) {
-    ok("first call dropped nub.exe into the bin dir");
-    try {
-      const a = fs.statSync(healed);
-      const b = fs.statSync(path.join(globalNm, ...platName.split("/"), "bin", "nub.exe"));
-      a.ino && a.ino === b.ino && a.dev === b.dev
-        ? ok("nub.exe is a hardlink to the platform binary (no second copy on disk)")
-        : console.log(`     note: nub.exe is a COPY not a hardlink (likely EXDEV) — ${a.size} bytes`);
-    } catch {}
-  } else {
-    no("first call did not create nub.exe — the Windows heal did not fire");
+  // The alias program and not the binary: a copy or a link of the binary would still be
+  // this version after the next upgrade.
+  const { size } = fs.statSync(aliasSrc);
+  for (const f of ["nub.exe", "nubx.exe", "nubr.exe"]) {
+    fs.statSync(path.join(binHome, f), { throwIfNoEntry: false })?.size === size
+      ? ok(`the first call put the alias program there as ${f}`)
+      : no(`${f} is missing or is not the alias program`);
   }
   // THE ADD-ONLY CONTRACT, asserted rather than left to a comment. This is precisely the
   // half that a later "just delete the shims, it's measurably faster" change would break
@@ -184,30 +178,6 @@ if (isWin) {
     fs.existsSync(path.join(binHome, f))
       ? ok(`npm's ${f} left untouched (add-only)`)
       : no(`npm's ${f} was REMOVED — the heal must be add-only`);
-  }
-
-  // #687: THE SHELL MUST TRAVEL WITH THE BINARY. `nub run` resolves its bundled busybox
-  // relative to the running executable, so relocating nub.exe here — and nothing else —
-  // left every `nub run` on a Windows npm install unable to find a shell from the second
-  // invocation onward. This directory pairing IS the contract; assert it, because the
-  // regression was invisible to every check above (all of them only ran `--version`,
-  // which never touches the script shell).
-  for (const name of SHELLS) {
-    const stagedShell = path.join(binHome, "nub-sh", name);
-    if (fs.existsSync(stagedShell)) {
-      ok(`first call staged nub-sh/${name} beside the relocated nub.exe`);
-      fs.readFileSync(stagedShell, "utf8") === shellStub(name)
-        ? ok(`the staged ${name} is the platform package's own`)
-        : no(`the staged ${name} does not match the platform package's`);
-    } else {
-      no(`first call did not stage nub-sh/${name} — \`nub run\` would fail (#687)`);
-    }
-    // And it must NOT land beside the .exe: binHome is on PATH, so a bare `busybox.exe`
-    // here would shadow a busybox the user installed themselves. The subdirectory is what
-    // keeps the fix from creating a second, quieter problem.
-    fs.existsSync(path.join(binHome, name))
-      ? no(`${name} was placed directly on PATH — it must go in the nub-sh/ subdir`)
-      : ok(`no bare ${name} on PATH (cannot shadow a user's own)`);
   }
 }
 
@@ -230,8 +200,7 @@ function timeIt(verb, forceReheal = true) {
     // absorb that noise makes the assertion unable to fail at all. Removing the .exe
     // before every sample forces each one back through npm's shim into launch.js, which
     // is the path under comparison. The heal recreates it during the call; deleting it
-    // again next iteration keeps every sample on the same path, and the heal's own cost
-    // (one hardlink) is present in BOTH arms so it cancels out of the delta.
+    // again next iteration keeps every sample on the same path.
     if (isWin && forceReheal) { try { fs.rmSync(path.join(binHome, `${verb}.exe`), { force: true }); } catch {} }
     const t = process.hrtime.bigint();
     spawnSync(`${verb} --version`, { shell: true, encoding: "utf8", env, cwd: root });
@@ -264,6 +233,9 @@ if (!fs.existsSync(installedLaunch)) {
   // thing the feature actually claims: that the STEADY state is faster than the shipped
   // path, not that a re-healed first call is free.
   if (isWin) {
+    // The old launcher put its own file there last.
+    fs.rmSync(path.join(binHome, "nub.exe"), { force: true });
+    viaShim("nub");
     const steady = timeIt("nub", false); // heal already landed; this is what users live with
     console.log(`  steady/nub median ${steady.med.toFixed(1)} ms (IQR ${steady.iqr.toFixed(1)})  <- post-heal, the shipped experience`);
     const firstCall = results["new/nub"].med - results["old/nub"].med;

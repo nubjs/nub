@@ -5,7 +5,8 @@
 // cross-platform @nubjs/nub package cannot ship a native binary (it doesn't know
 // the target platform at publish time). On Windows that is the whole story: npm's
 // generated nub.cmd / nubx.cmd invoke `node bin/nub`, which spawns the platform
-// .exe (no shebang/symlink fast path on Windows).
+// .exe (no shebang/symlink fast path on Windows). For cmd.exe the first call puts a
+// small program beside them that skips Node (healWindowsBinDir).
 //
 // On its FIRST POSIX invocation this launcher SELF-HEALS into a tiny `#!/bin/sh`
 // sh/node POLYGLOT trampoline that exec's the native binary. Under pnpm it rewrites the
@@ -201,7 +202,7 @@ function leadsToUs(entry, st, ourReal) {
 // The Windows analogue of leadsToUs, and needed for the same reason: healWindowsBinDir
 // drops a `nub.exe` into a directory on the user's PATH, and there is a real unrelated
 // `nub@1.0.0` on npm. Matching on the NAME alone would shadow someone else's tool with
-// our binary — worse than the POSIX case, because PATHEXT makes our `.exe` win over
+// ours — worse than the POSIX case, because PATHEXT makes our `.exe` win over
 // their `.cmd` silently.
 //
 // Only npm's. Nub's own global bin dir holds batch shims that read the same, and a
@@ -211,8 +212,9 @@ function leadsToUs(entry, st, ourReal) {
 // the same shape as the sh one: pull quoted tokens, expand the basedir variable, realpath,
 // compare. `%dp0%` already ends in a separator (`%~dp0` expands with a trailing slash),
 // hence the `\\?` in the pattern.
-function cmdShimLeadsToUs(dir, verb, ourReal) {
+function cmdShimLeadsToUs(dir, verb) {
   try {
+    const ourReal = fs.realpathSync(path.join(__dirname, verb));
     const body = fs.readFileSync(path.join(dir, `${verb}.cmd`), "utf8");
     if (!/^@echo off/i.test(body)) return false;
     for (const q of body.match(/"([^"]*)"/g) || []) {
@@ -225,121 +227,89 @@ function cmdShimLeadsToUs(dir, verb, ourReal) {
   return false;
 }
 
-// Place `src` at `dest` as a hardlink, idempotently. Extracted from the .exe path so
-// the shell sidecar below gets identical staleness + fallback semantics.
-//
-// Idempotent, and correct across an upgrade: `npm i -g` extracts a NEW binary at a
-// new inode, so an existing file from a previous version is stale and must be
-// re-linked. Comparing ino+dev is exact for a hardlink; the size fallback covers
-// the copy path, where ino necessarily differs.
-function stageWindowsLink(srcPath, srcStat, dest) {
+// Whether the alias program finds the binary at `nativeReal` when it stands in `dir`,
+// npm's global folder or a project's `node_modules/.bin`. Must match nub_candidates in
+// crates/nub-alias/src/main.rs. Other layouts keep going through Node.
+function aliasFinds(dir, nativeReal) {
+  const { pkg } = platformPackage();
+  const modules = path.basename(dir) === ".bin" ? path.dirname(dir) : path.join(dir, "node_modules");
+  const found = ["@nubjs/nub/node_modules", ""]
+    .map((at) => path.join(modules, at, pkg, "bin", "nub.exe"))
+    .find((p) => fs.existsSync(p));
+  return found !== undefined && fs.realpathSync(found) === nativeReal;
+}
+
+// By size first: a whole nub of an earlier version can be at `dest`.
+function isAlias(alias, dest) {
   try {
-    const cur = fs.statSync(dest);
-    if ((cur.ino && cur.ino === srcStat.ino && cur.dev === srcStat.dev) || cur.size === srcStat.size) return;
-    fs.rmSync(dest, { force: true });
-  } catch {}
-  try {
-    fs.linkSync(srcPath, dest);
+    return fs.statSync(dest).size === alias.length && fs.readFileSync(dest).equals(alias);
   } catch {
-    // EXDEV (prefix on a different volume from the store) or a filesystem without
-    // hardlinks: fall back to a copy. Costs the file's size on disk once, which is
-    // why it is the fallback and not the default.
-    try { fs.copyFileSync(srcPath, dest); } catch {}
+    return false;
   }
 }
 
-// The nub-owned subdirectory the bundled POSIX shell is carried into. Must match
-// NUB_SHELL_SUBDIR in crates/nub-cli/src/cli.rs (resolve_bundled_busybox).
-const SHELL_SUBDIR = "nub-sh";
-
-// The builds of that shell a win32 package carries. Must match BUNDLED_SHELLS there.
-const SHELLS = ["busybox-unicode.exe", "busybox.exe"];
-
-// Carry the bundled POSIX shell along with the .exe we just linked.
-//
-// `nub run` executes script bodies through the bundled busybox-w32 `sh`, and the
-// binary resolves it RELATIVE TO ITSELF (cli.rs resolve_bundled_busybox). The win32
-// package lays it beside `bin/nub.exe`, so that holds — until the .exe is
-// hardlinked into npm's global bin dir, whose parent has no sidecar, and every
-// `nub run` then dies "bundled POSIX shell (busybox.exe) was not found" (#687).
-//
-// It goes in a SUBDIRECTORY, not beside the .exe, because `dir` is by construction a
-// directory on the user's PATH: a bare `busybox.exe` there would shadow a busybox the
-// user installed themselves, which is the same shadowing hazard cmdShimLeadsToUs
-// exists to prevent — and worse here, since the name is not even ours. A subdirectory
-// is not searched by PATH, so it is invisible to command resolution.
-//
-// A missing source is not an error: a NEWER launcher can run against an OLDER platform
-// package that predates the bundled shell (<0.6.0) or its Unicode build, and the arm64
-// package has only `busybox.exe`.
-function stageWindowsShell(pkgBinDir, dir) {
-  const into = path.join(dir, SHELL_SUBDIR);
-  for (const shell of SHELLS) {
-    const from = path.join(pkgBinDir, shell);
-    let st; try { st = fs.statSync(from); } catch { continue; }
-    try { fs.mkdirSync(into, { recursive: true }); } catch { return; }
-    stageWindowsLink(from, st, path.join(into, shell));
+// Put the alias program at `dest`, and return whether that worked. Written beside `dest`
+// and renamed, so nobody starts half a file. A copy and not a link: npm has to replace the
+// package while the alias of a `nub upgrade` runs. Windows refuses the rename while an
+// older Nub's whole binary runs from `dest`; the next call tries again.
+function stageAlias(alias, dest) {
+  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, alias);
+    fs.renameSync(tmp, dest);
+    return true;
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    return false;
   }
 }
 
-// WINDOWS: put a real `<verb>.exe` next to npm's shims, plus the shell it needs.
+// WINDOWS: put `nub.exe`, `nubx.exe` and `nubr.exe` next to npm's shims.
 //
 // The heal below is POSIX-only because there is no shebang or symlink fast path on
-// Windows — every call goes cmd.exe -> nub.cmd -> node -> spawn nub.exe, and the node
-// boot is ~58 ms of it. A hardlinked `nub.exe` in the same directory is resolved AHEAD
-// of `nub.cmd` by PATHEXT, so cmd.exe reaches the binary directly. Measured on
-// windows-latest, N=40: 95.6 -> 35.8 ms.
+// Windows: every call goes cmd.exe -> nub.cmd -> node -> nub.exe, and booting that node
+// is most of it. PATHEXT makes cmd.exe take a `nub.exe` in the same directory ahead of
+// `nub.cmd`. Medians of 200 starts on Windows Server 2022: 47 ms through node, 13 ms
+// through the alias program, 10 ms for the binary itself.
+//
+// THE ALIAS PROGRAM (crates/nub-alias) AND NOT THE BINARY. Up to 0.11 this was a hardlink
+// to the binary. Once an `.exe` wins, cmd.exe never comes through here again, so after an
+// upgrade that link went on being the previous version wherever npm skips install scripts
+// (npm 12 does by default). `nub upgrade` didn't work from it either, as it stood outside
+// of node_modules, and the script shell had to be carried along (#687). The alias starts
+// whatever binary the package has, so it is right for every version.
+//
+// All three verbs at once, so that one call replaces what an older version left behind.
 //
 // ADD-ONLY WITH RESPECT TO FILES NPM OWNS. npm's `.ps1` and extensionless shims are
 // left exactly as generated: we are not the first package to start editing files npm
 // owns (checked — esbuild, bun and @pnpm/exe all modify only files inside their OWN
 // package and never touch the global bin dir). The cost is that PowerShell and every
-// sh-family shell keep preferring those shims and see no improvement — including nub's
-// OWN Windows script shell, the bundled busybox (cli.rs `resolve_bundled_busybox`),
-// measured 170.3 -> 169.0 ms, i.e. nothing. `nub run` therefore does not benefit on
-// SPEED. It does depend on this function for CORRECTNESS: relocating the .exe moves
-// the binary away from the sidecar it resolves relative to itself, which is what
-// stageWindowsShell repairs (#687). Reading that trade as "nub run is unaffected"
-// is how the regression shipped.
+// sh-family shell keep preferring those shims and see no improvement.
 //
-// THREE RESIDUES THIS SHAPE OWNS, all from writing files npm does not track:
-//
-//   UNINSTALL. `npm uninstall -g @nubjs/nub` removes only the shims npm generated;
-//   cmd-shim never created `<verb>.exe` and npm has run no uninstall lifecycle script
-//   since v7, so there is no hook to clean it up. The file STAYS ON PATH and keeps
-//   answering `nub` from cmd.exe after the user believes nub is gone — and on the
-//   hardlink path the surviving link also keeps the binary's bytes on disk. This is a
-//   real user-visible residue, not merely wasted space; do not describe it as "npm's
-//   uninstall is unaffected". The `nub-sh/` shell dir survives the same way, but it is
-//   NOT on PATH, so it wastes space without answering any command.
-//
-//   UPGRADE. Once the `.exe` wins PATHEXT, cmd.exe never dispatches through npm's `.cmd`
-//   again, so THIS FUNCTION NEVER RUNS AGAIN for the users it serves and its currency
-//   check below cannot fire for them. `postinstall.js` (dropStaleWindowsExe) removes both
-//   the file and `nub-sh/` on every install so the next call re-heals against the new
-//   binary — but that only runs when lifecycle scripts do, so an `--ignore-scripts`
-//   upgrade still leaves cmd.exe executing the previous version silently.
+// UNINSTALL leaves the aliases: npm removes only the shims it generated and has run no
+// uninstall script since v7. They then say that Nub isn't installed, and which file to
+// delete.
 //
 // Best-effort and silent, like every other heal step: any failure leaves a working
 // (slower) install rather than a broken one.
 function healWindowsBinDir(verb, nativePath) {
   if (process.platform !== "win32") return;
   try {
-    const ourBin = path.join(__dirname, verb);
-    let ourReal; try { ourReal = fs.realpathSync(ourBin); } catch { ourReal = ourBin; }
-    let nativeReal; try { nativeReal = fs.realpathSync(nativePath); } catch { nativeReal = nativePath; }
-    let src; try { src = fs.statSync(nativeReal); } catch { return; }
-
-    for (const dir of (process.env.PATH || "").split(path.delimiter)) {
-      if (!dir) continue;
-      if (!cmdShimLeadsToUs(dir, verb, ourReal)) continue;
-      stageWindowsLink(nativeReal, src, path.join(dir, `${verb}.exe`));
-      // Unconditional, NOT gated on the .exe having been (re)linked above: the
-      // 0.7.0-0.7.2 installs this fixes already carry a current .exe, so a shell
-      // staged only alongside a fresh link would never reach them.
-      stageWindowsShell(path.dirname(nativeReal), dir);
-      break; // the first PATH entry that dispatches to us is the one that matters
-    }
+    const alias = fs.readFileSync(path.join(path.dirname(nativePath), "..", "alias", "nub-alias.exe"));
+    // The first PATH entry that dispatches to us is the one that matters.
+    const dir = (process.env.PATH || "").split(path.delimiter)
+      .find((dir) => dir && cmdShimLeadsToUs(dir, verb));
+    if (!dir) return;
+    // What PowerShell and the sh family come to on every start: usually all is in place.
+    const exe = (v) => path.join(dir, `${v}.exe`);
+    const missing = ["nub", "nubx", "nubr"].filter((v) => !isAlias(alias, exe(v)));
+    if (missing.length === 0 || !aliasFinds(dir, fs.realpathSync(nativePath))) return;
+    const staged = missing
+      .filter((v) => cmdShimLeadsToUs(dir, v))
+      .map((v) => stageAlias(alias, exe(v)));
+    // The script shell that went with the hardlink, once nothing there needs it.
+    if (staged.every(Boolean)) fs.rmSync(path.join(dir, "nub-sh"), { recursive: true, force: true });
   } catch {}
 }
 
