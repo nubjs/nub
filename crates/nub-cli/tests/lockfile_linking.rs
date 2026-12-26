@@ -18815,7 +18815,7 @@ fn a_publish_time_that_cannot_be_learned_stops_the_install() {
 }
 
 /// `dedupe` checks a changed lockfile before it writes one, and `--offline` holds for that
-/// too: it stops at versions that only the registry could say something about.
+/// too: it goes by the packuments that are here, and stops at a version without one.
 #[test]
 fn an_offline_dedupe_asks_the_registry_nothing() {
     let package = |spec| Package {
@@ -18853,14 +18853,22 @@ fn an_offline_dedupe_asks_the_registry_nothing() {
     project.write("pnpm-lock.yaml", &widened);
     registry.asked();
 
+    // A resolve takes `holder` from the lockfile, so only the check misses it.
+    let cached = project.home.join("cache/nub/pm/packuments-full-v1");
+    let origin = std::fs::read_dir(cached).unwrap().next().unwrap().unwrap();
+    let holder = origin.path().join("holder.json");
+    let packument = std::fs::read(&holder).unwrap();
+    std::fs::remove_file(&holder).unwrap();
     let refused = project.nub_fails(&["dedupe", "--offline"]);
-    assert!(refused.contains("offline: packument for"), "{refused}");
-    assert_eq!(registry.asked(), [""; 0]);
+    let missing = "offline: packument for holder";
+    assert!(refused.contains(missing), "{refused}");
     assert_eq!(project.read("pnpm-lock.yaml"), widened);
 
-    project.nub(&["dedupe"]);
+    std::fs::write(&holder, packument).unwrap();
+    project.nub(&["dedupe", "--offline"]);
     let lock = project.read("pnpm-lock.yaml");
     assert!(!lock.contains("leaf@1.0.0"), "{lock}");
+    assert_eq!(registry.asked(), [""; 0]);
 }
 
 /// Releases of `name` a year apart, long ago, with this evidence.

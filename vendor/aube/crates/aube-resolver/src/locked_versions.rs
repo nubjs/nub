@@ -339,8 +339,13 @@ impl Lookup {
         }
         let abbreviated = client
             .fetch_packument_cached(&self.package, &check.abbreviated_dir())
-            .await?;
-        self.settle_from(&abbreviated.into());
+            .await;
+        match abbreviated {
+            Ok(abbreviated) => self.settle_from(&abbreviated.into()),
+            // The full packument may be the one that is here.
+            Err(Error::Offline(_)) => {}
+            Err(error) => return Err(error),
+        }
 
         for one in std::mem::take(&mut self.open) {
             match client.attested_at(&one.package, &one.version).await {
