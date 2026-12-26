@@ -24,16 +24,14 @@
 //! recursive `install --ignore-scripts --silent` would be parsed as
 //! host arguments.
 //!
-//! The outer project's `.npmrc` (if any) is copied into the tool dir
-//! as its own project-level `.npmrc` so private-registry URLs and
-//! auth tokens configured by monorepo / enterprise setups flow
-//! through to the bootstrap install, which resolves against the tool
-//! dir and would otherwise only pick up `~/.npmrc`.
+//! The bootstrap install resolves against the tool dir, so by itself it
+//! would only pick up `~/.npmrc`. What the outer project says about its
+//! registries, their logins, and what may be installed comes along as for
+//! a `dlx`. All projects share the result, so nothing else does.
 //!
-//! The tool dir is its own single-package project (stub workspace
-//! yaml), so its project lock is keyed off the tool dir and both
-//! serializes concurrent bootstraps across processes and stays
-//! disjoint from the outer install's lock. The fast-path existence
+//! The tool dir is a project of its own, whose lock stays disjoint from
+//! the outer install's. The one of the folder above serializes concurrent
+//! bootstraps across processes. The fast-path existence
 //! check short-circuits every subsequent invocation.
 use crate::diagnostic::IntoDiagnostic;
 use miette::{WrapErr, miette};
@@ -50,16 +48,15 @@ const BINARY_NAMES: &[&str] = &["node-gyp.cmd", "node-gyp.exe", "node-gyp"];
 #[cfg(not(windows))]
 const BINARY_NAMES: &[&str] = &["node-gyp"];
 
+/// Whether the user has a `node-gyp`. An install that a script starts finds the lazy shims on
+/// `PATH`, which don't work in a jail.
 fn node_gyp_on_path() -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    for dir in std::env::split_paths(&path) {
-        if node_gyp_bin_exists(&dir) {
-            return true;
-        }
-    }
-    false
+    let shim_dir = lazy_shim_dir().ok();
+    std::env::split_paths(&path)
+        .any(|dir| Some(&dir) != shim_dir.as_ref() && node_gyp_bin_exists(&dir))
 }
 
 /// True if `bin_dir` contains any of the platform's accepted
@@ -112,38 +109,40 @@ fn tool_root() -> miette::Result<PathBuf> {
     Ok(cache.join("tools").join("node-gyp"))
 }
 
+fn lazy_shim_dir() -> miette::Result<PathBuf> {
+    Ok(tool_root()?.join("lazy-bin"))
+}
+
 /// Install (or reuse) the pinned node-gyp under the tool dir and return its
 /// `.bin`. Reached only through the lazy shims — nothing bootstraps eagerly,
 /// so an install whose builds never invoke node-gyp never pays for this.
 ///
-/// `project_dir` is the outer install's project root; its `.npmrc`
-/// (if any) is propagated to the tool dir so the bootstrap inherits
-/// the same registry/auth configuration.
+/// It takes what a `dlx` run in `project_dir` would take of the settings there.
 pub(crate) async fn ensure_cached(project_dir: &Path) -> miette::Result<PathBuf> {
     let root = tool_root()?;
     let tool_dir = root.join(BUCKET);
-    let bin_dir = tool_dir.join("node_modules").join(".bin");
-    if cached_node_gyp_binary(&bin_dir).is_some() {
+    std::fs::create_dir_all(&tool_dir).into_diagnostic()?;
+    // They lie in the user's home, perhaps inside a workspace, whose lock the outer install holds.
+    aube_util::path::mark_standalone_root(&root);
+    aube_util::path::mark_standalone_root(&tool_dir);
+    // The settings of a folder are read once, also by its lock, and those of the tool dir aren't
+    // there yet. For the layout only the user's count, which hold for the folder above as well.
+    let modules_dir = crate::commands::resolve_modules_dir_name_for_cwd(&root);
+    let bin_dir = tool_dir.join(modules_dir).join(".bin");
+    // The project's logins can be in there, so none is left behind.
+    let remove_npmrc = || std::fs::remove_file(tool_dir.join(".npmrc"));
+    let is_installed = || cached_node_gyp_binary(&bin_dir).is_some();
+    if is_installed() {
+        let _ = remove_npmrc();
         return Ok(bin_dir);
     }
-    let tool_dir_blocking = tool_dir.clone();
-    let project_npmrc = project_dir.join(".npmrc");
-    tokio::task::spawn_blocking(move || {
-        write_bootstrap_project(&tool_dir_blocking, &project_npmrc)
-    })
-    .await
-    .into_diagnostic()
-    .wrap_err("node-gyp bootstrap task panicked")??;
-
-    // The tool dir is its own single-package project (see the stub workspace
-    // yaml written above), so this lock is keyed on `tool_dir` and cannot
-    // contend with the outer install's lock on the real project.
+    let _writing = crate::commands::take_project_lock(&root)?;
+    // Another process may have been faster.
+    if is_installed() {
+        return Ok(bin_dir);
+    }
+    write_bootstrap_project(&tool_dir, project_dir)?;
     let lock = crate::commands::take_project_lock(&tool_dir)?;
-    // Re-check under the lock: another process may have raced us between the
-    // check above and acquisition.
-    if cached_node_gyp_binary(&bin_dir).is_some() {
-        return Ok(bin_dir);
-    }
 
     tracing::info!("bootstrapping node-gyp {SPEC} into {}", tool_dir.display());
     let mut opts = super::InstallOptions::with_mode(super::FrozenMode::Prefer);
@@ -152,18 +151,18 @@ pub(crate) async fn ensure_cached(project_dir: &Path) -> miette::Result<PathBuf>
     // running them here would recurse straight back into this bootstrap.
     opts.set_ignore_scripts(Some(true));
     opts.control = super::InstallControl::silent();
-    super::run_with_project_lock(opts, &lock)
-        .await
-        .wrap_err_with(|| {
-            format!(
-                "failed to bootstrap node-gyp {SPEC} into {} — \
-                 pre-populate it or run `{}` once while online",
-                tool_dir.display(),
-                aube_util::cmd("install")
-            )
-        })?;
+    let installed = super::run_with_project_lock(opts, &lock).await;
+    let _ = remove_npmrc();
+    installed.wrap_err_with(|| {
+        format!(
+            "failed to bootstrap node-gyp {SPEC} into {} — \
+             pre-populate it or run `{}` once while online",
+            tool_dir.display(),
+            aube_util::cmd("install")
+        )
+    })?;
 
-    if cached_node_gyp_binary(&bin_dir).is_none() {
+    if !is_installed() {
         return Err(miette!(
             "node-gyp bootstrap into {} reported success but left no node-gyp binary in {}",
             tool_dir.display(),
@@ -205,7 +204,7 @@ pub(crate) fn lazy_shim_bin_dir(project_bin_dir: &Path) -> miette::Result<Option
     if node_gyp_bin_exists(project_bin_dir) || node_gyp_on_path() {
         return Ok(None);
     }
-    let shim_dir = tool_root()?.join("lazy-bin");
+    let shim_dir = lazy_shim_dir()?;
     write_lazy_shims(&shim_dir)?;
     Ok(Some(shim_dir))
 }
@@ -226,7 +225,7 @@ pub(crate) fn lazy_shim_bin_dir(project_bin_dir: &Path) -> miette::Result<Option
 // `npm_config_node_gyp` at this shim so a `node-gyp` invocation inside the
 // child resolves through the cached bootstrap.
 pub fn lazy_js_shim_path() -> miette::Result<PathBuf> {
-    let shim_dir = tool_root()?.join("lazy-bin");
+    let shim_dir = lazy_shim_dir()?;
     write_lazy_shims(&shim_dir)?;
     Ok(shim_dir.join("node-gyp.js"))
 }
@@ -277,9 +276,16 @@ exec "$real" "$@"
 /// `node-gyp.js`: the value of `npm_config_node_gyp`. Consumers run it
 /// as `node $npm_config_node_gyp …`, so it must be a Node script (not
 /// the shell `node-gyp` shim above). It resolves the real node-gyp the
-/// same way — via the hidden `__node-gyp-bootstrap` subcommand — then
+/// same way, via the hidden `__node-gyp-bootstrap` subcommand, then
 /// forwards argv. Falls back to a `node-gyp` on PATH when aube's env
 /// markers are absent (e.g. a script spawned outside aube's wrappers).
+///
+/// On Windows it runs the script behind the command, which is a `.cmd`
+/// there and needs a shell: a space or an `&` in the user's folder is enough
+/// for cmd to look for another program. Not elsewhere, since the command
+/// starts the `node` on PATH. That one can be the embedder's, which puts the
+/// headers where node-gyp's arguments say, and a tool that runs this file
+/// with `process.execPath`, as node-pre-gyp does, has gone past it once.
 const JS_SHIM: &str = r#"#!/usr/bin/env node
 "use strict";
 // aube lazy node-gyp stand-in for npm_config_node_gyp. Resolves (and
@@ -288,50 +294,45 @@ const JS_SHIM: &str = r#"#!/usr/bin/env node
 // when something actually invokes it. Bare `require` (no `node:` prefix)
 // so the shim runs under any Node the user drives, including pre-16.
 const { execFileSync, spawnSync } = require("child_process");
+const { join } = require("path");
 const isWin = process.platform === "win32";
-let real;
+const args = process.argv.slice(2);
+let program = isWin ? "node-gyp.cmd" : "node-gyp";
 const exe = process.env.AUBE_NODE_GYP_EXE;
 if (exe) {
   const dir = process.env.AUBE_NODE_GYP_PROJECT_DIR || process.cwd();
-  real = execFileSync(exe, ["__node-gyp-bootstrap", dir], { encoding: "utf8" }).trim();
-} else {
-  real = isWin ? "node-gyp.cmd" : "node-gyp";
+  program = execFileSync(exe, ["__node-gyp-bootstrap", dir], { encoding: "utf8" }).trim();
+  if (isWin) {
+    const root = join(program, "..", "..", "node-gyp");
+    const { bin } = require(join(root, "package.json"));
+    args.unshift(join(root, typeof bin === "string" ? bin : bin["node-gyp"]));
+    program = process.execPath;
+  }
 }
-const result = spawnSync(real, process.argv.slice(2), { stdio: "inherit", shell: isWin });
+const result = spawnSync(program, args, { stdio: "inherit", shell: isWin && !exe });
 if (result.error) {
-  console.error("aube: failed to run node-gyp (" + real + "): " + result.error.message);
+  console.error("aube: failed to run node-gyp (" + program + "): " + result.error.message);
   process.exit(1);
 }
 process.exit(result.status === null ? 1 : result.status);
 "#;
 
-/// The Windows `node-gyp.cmd` shim. Two cmd.exe rules bite here, and both
-/// were live bugs that never surfaced while the eager bootstrap kept a real
-/// node-gyp on PATH:
+/// The Windows `node-gyp.cmd` shim, which leaves the work to the `.js` one
+/// beside it. Batch can't do it: `for /f` reads what a program prints in the
+/// console's code page, so a path with an `ö` comes out wrong, and it takes
+/// neither an `&` in an argument nor a program at `\\?\C:\…`, which is how
+/// an embedder may spell itself.
 ///
-/// 1. `for /f` runs its command through `cmd /c`, which STRIPS the outer
-///    quote pair when the string both starts and ends with a quote. The
-///    natural spelling therefore degrades to
-///    `C:\...\nub.exe" __node-gyp-bootstrap "C:\...\proj` and dies with
-///    "The filename, directory name, or volume label syntax is incorrect" —
-///    measured on windows-latest, with and without spaces in the path.
-///    Wrapping the whole command in one MORE quote pair makes that strip
-///    leave exactly the intended string.
-/// 2. An undefined `%VAR%` expands to its own literal text, so without the
-///    fallback the bootstrap receives `%AUBE_NODE_GYP_PROJECT_DIR%` as a
-///    path. `setlocal` keeps that fallback out of the caller's env.
+/// Outside a script it says so itself. The `.js` one would look for a
+/// `node-gyp` on `PATH` there, and that is this file.
 #[cfg(windows)]
-const CMD_SHIM: &str = r#"@echo off
-setlocal
-if not defined AUBE_NODE_GYP_EXE (
-  echo node-gyp shim invoked outside a lifecycle script ^(AUBE_NODE_GYP_EXE unset^)>&2
-  exit /b 1
-)
-if not defined AUBE_NODE_GYP_PROJECT_DIR set "AUBE_NODE_GYP_PROJECT_DIR=%CD%"
-for /f "usebackq delims=" %%i in (`""%AUBE_NODE_GYP_EXE%" __node-gyp-bootstrap "%AUBE_NODE_GYP_PROJECT_DIR%""`) do set "AUBE_REAL_NODE_GYP=%%i"
-if not defined AUBE_REAL_NODE_GYP exit /b 1
-"%AUBE_REAL_NODE_GYP%" %*
-"#;
+fn cmd_shim() -> String {
+    let call = aube_linker::sys::cmd_shim_beside("node-gyp.js");
+    format!(
+        "@IF NOT DEFINED AUBE_NODE_GYP_EXE (ECHO node-gyp shim invoked outside a lifecycle script \
+         ^(AUBE_NODE_GYP_EXE unset^)>&2 & EXIT /B 1)\r\n{call}"
+    )
+}
 
 /// Write one shim, skipping the write when the file on disk already
 /// matches — see [`write_lazy_shims`] for why that matters.
@@ -406,16 +407,12 @@ fn write_lazy_shims(shim_dir: &Path) -> miette::Result<()> {
     write_shim_if_stale(&shim_dir.join("node-gyp"), SH_SHIM)?;
     write_shim_if_stale(&shim_dir.join("node-gyp.js"), JS_SHIM)?;
     #[cfg(windows)]
-    write_shim_if_stale(&shim_dir.join("node-gyp.cmd"), CMD_SHIM)?;
+    write_shim_if_stale(&shim_dir.join("node-gyp.cmd"), &cmd_shim())?;
     Ok(())
 }
 
-/// Materialize the synthetic single-package project that the bootstrap
-/// install runs against. Writes are atomic and idempotent, so racing
-/// processes converge on the same content; serialization is the caller's
-/// project lock on `tool_dir`.
-fn write_bootstrap_project(tool_dir: &Path, project_npmrc: &Path) -> miette::Result<()> {
-    std::fs::create_dir_all(tool_dir).into_diagnostic()?;
+/// Write the project that node-gyp is installed in.
+fn write_bootstrap_project(tool_dir: &Path, project_dir: &Path) -> miette::Result<()> {
     // The scratch manifest lands in the embedder's own cache tree, so even its
     // `name` follows the active brand rather than hardcoding the engine's.
     let manifest = format!(
@@ -424,45 +421,14 @@ fn write_bootstrap_project(tool_dir: &Path, project_npmrc: &Path) -> miette::Res
     );
     aube_util::fs_atomic::atomic_write(&tool_dir.join("package.json"), manifest.as_bytes())
         .into_diagnostic()?;
-    // Pin the bootstrap install to `tool_dir` so its workspace-root
-    // walk-up stops here instead of escaping upward. `tool_dir` lives under `$XDG_CACHE_HOME/aube/tools/` —
-    // i.e. inside the user's HOME and inside any test temp dir set
-    // via `HOME=$TEST_TEMP_DIR`. Without this stub yaml,
-    // `find_workspace_root` would walk past `$XDG_CACHE_HOME`,
-    // discover the outer project's `pnpm-workspace.yaml`, and run
-    // the bootstrap install against the *outer* tree — taking, and
-    // deadlocking on, the project lock the outer install already holds. Any `pnpm-workspace.yaml`
-    // is a hard boundary, so the empty stub hits the first marker
-    // check at the start of the walk, returns `tool_dir`, and the
-    // install runs as a single-package install (`workspace_packages`
-    // is empty so `has_workspace` is false).
-    // Use whichever workspace-yaml name this tool's discovery recognizes
-    // first (its branded YAML, or the shared `pnpm-workspace.yaml`).
-    let marker = aube_manifest::workspace::workspace_yaml_names()
-        .first()
-        .copied()
-        .unwrap_or("pnpm-workspace.yaml");
-    aube_util::fs_atomic::atomic_write(&tool_dir.join(marker), b"").into_diagnostic()?;
-    // Forward the outer project's `.npmrc` so private registries and
-    // auth tokens configured at project scope carry through to the
-    // bootstrap install. It resolves against `tool_dir`, so without
-    // this copy its `.npmrc` walk would only ever see `~/.npmrc`. Overwrite on every bootstrap so a user updating
-    // their project `.npmrc` between runs picks up fresh config;
-    // delete the stale copy if the project no longer has one.
-    let tool_npmrc = tool_dir.join(".npmrc");
-    if project_npmrc.exists() {
-        std::fs::copy(project_npmrc, &tool_npmrc)
-            .into_diagnostic()
-            .wrap_err_with(|| {
-                format!(
-                    "failed to propagate {} to node-gyp bootstrap dir",
-                    project_npmrc.display()
-                )
-            })?;
-    } else if tool_npmrc.exists() {
-        let _ = std::fs::remove_file(&tool_npmrc);
+    // An earlier try can have left those of another project.
+    let yaml_names = aube_manifest::workspace::workspace_yaml_names();
+    for file in yaml_names.into_iter().chain([".npmrc"]) {
+        let _ = std::fs::remove_file(tool_dir.join(file));
     }
-    Ok(())
+    let root = crate::dirs::find_install_root(project_dir);
+    let root = root.as_deref().unwrap_or(project_dir);
+    crate::commands::scratch::take_project_config(root, tool_dir)
 }
 
 #[cfg(test)]
@@ -562,6 +528,42 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&sh).unwrap(), SH_SHIM);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// All projects share it, so it takes how a project gets its packages and nothing of where
+    /// they go. A failed install can have left another project's files.
+    #[test]
+    fn the_install_takes_the_registries_of_the_workspace_that_needs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("workspace/package.json", "{}");
+        write("workspace/a/package.json", "{}");
+        let yaml = "minimumReleaseAge: 5\n";
+        let members = "packages: [a]\nmodulesDir: modules\n";
+        write("workspace/pnpm-workspace.yaml", &format!("{members}{yaml}"));
+        let npmrc = "registry=https://npm.acme.test/\n";
+        write("workspace/.npmrc", &format!("{npmrc}modules-dir=modules\n"));
+        write("bare/package.json", "{}");
+
+        let tool_dir = dir.path().join("tool");
+        std::fs::create_dir(&tool_dir).unwrap();
+        let taken_from = |project: &str| {
+            write_bootstrap_project(&tool_dir, &dir.path().join(project)).unwrap();
+            let files = std::fs::read_dir(&tool_dir).unwrap();
+            let files = files.map(|file| file.unwrap().path());
+            let files = files.filter(|file| !file.ends_with("package.json"));
+            let mut texts: Vec<_> = files
+                .map(|file| std::fs::read_to_string(file).unwrap())
+                .collect();
+            texts.sort();
+            texts
+        };
+        assert_eq!(taken_from("workspace/a"), [yaml, npmrc]);
+        assert!(taken_from("bare").is_empty());
     }
 
     #[test]

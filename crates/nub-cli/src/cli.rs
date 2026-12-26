@@ -6348,12 +6348,15 @@ fn build_script_command(
     command.args(&shell_args);
     command.current_dir(&project.root);
 
-    // PATH: shim dir (when augmenting) → `.bin` walk-up chain → system PATH.
+    // Written on each run, for a script to install the real one with when it needs it.
+    let node_gyp_js = aube::commands::install::node_gyp_bootstrap::lazy_js_shim_path().ok();
+
+    // PATH: shim dir (when augmenting) → `.bin` walk-up chain → system PATH → `node-gyp`.
     // `bin_path` is already `<.bin dirs>:<system PATH>`, so prepending the bare
     // shim dir gives `shim:.bin:system` — `.bin` BEFORE the system PATH so a local
     // tool shadows a global one (npm/pnpm parity), with the system PATH appearing
     // exactly once.
-    let path: std::ffi::OsString = match aug.as_ref().and_then(|a| a.shim_dir.as_deref()) {
+    let mut path: std::ffi::OsString = match aug.as_ref().and_then(|a| a.shim_dir.as_deref()) {
         Some(shim) => {
             let mut combined = std::ffi::OsString::from(shim);
             if !bin_path.is_empty() {
@@ -6364,6 +6367,12 @@ fn build_script_command(
         }
         None => std::ffi::OsString::from(bin_path.clone()),
     };
+    // npm and pnpm bring a `node-gyp` for scripts. Last, for the project's and the user's own
+    // to go first, as in the engine's lifecycle scripts.
+    if let Some(dir) = node_gyp_js.as_deref().and_then(Path::parent) {
+        path.push(nub_core::PATH_LIST_SEPARATOR);
+        path.push(dir);
+    }
     command.env("PATH", path);
 
     // Default-on compile cache for script children (same decision as spawn_node,
@@ -6464,7 +6473,7 @@ fn build_script_command(
     // user-set value still wins; the bootstrap markers are nub-internal env
     // (brand-exempt) and only meaningful to the shim. Failure to write the
     // (cheap) shim degrades to leaving the var unset — same as a plain Node.
-    if let Ok(node_gyp_js) = aube::commands::install::node_gyp_bootstrap::lazy_js_shim_path() {
+    if let Some(node_gyp_js) = &node_gyp_js {
         command.env("npm_config_node_gyp", node_gyp_js);
         command.env("AUBE_NODE_GYP_EXE", &nub_binary);
         command.env("AUBE_NODE_GYP_PROJECT_DIR", &project.root);

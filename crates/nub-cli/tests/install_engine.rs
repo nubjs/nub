@@ -1793,7 +1793,17 @@ fn failed_dependency_builds_are_all_reported_and_exit_with_the_first_scripts_cod
 /// `node`, so scrubbing cannot take the interpreter with it.
 #[test]
 fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
-    let dir = pm_tmpdir("jail-no-gyp");
+    // A script has the lazy shim on PATH, which works in no jail.
+    for (name, args) in [
+        ("jail-no-gyp", &["install"][..]),
+        ("jail-no-gyp-in-script", &["run", "setup"][..]),
+    ] {
+        check_jailed_build_without_node_gyp(name, args);
+    }
+}
+
+fn check_jailed_build_without_node_gyp(name: &str, args: &[&str]) {
+    let dir = pm_tmpdir(name);
     let dep = dir.join("plainbuild");
     std::fs::create_dir_all(&dep).unwrap();
     // `echo x > file` is spelled the same for sh and cmd.exe, so this needs no
@@ -1805,7 +1815,7 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
     .unwrap();
     std::fs::write(
         dir.join("package.json"),
-        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"plainbuild":"file:./plainbuild"},"allowScripts":{"plainbuild@file:./plainbuild":true}}"#,
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"plainbuild":"file:./plainbuild"},"scripts":{"setup":"\"$npm_execpath\" install"},"allowScripts":{"plainbuild@file:./plainbuild":true}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -1829,7 +1839,7 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
     });
 
     let mut cmd = scratch::nub();
-    cmd.arg("install").current_dir(&dir);
+    cmd.args(args).current_dir(&dir);
     if let Some(p) = scrubbed {
         cmd.env("PATH", p);
     }

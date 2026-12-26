@@ -26624,6 +26624,205 @@ fn a_script_in_an_unlisted_project_still_runs_in_its_workspace() {
     assert_eq!(x.nub(&["run", "tool"]).lines().last(), Some("true"));
 }
 
+/// npm and pnpm bring one of their own, for `node-gyp rebuild` in a project's scripts.
+#[test]
+fn a_script_finds_node_gyp_where_nobody_has_installed_one() {
+    let registry = Registry::start(&["10.0.0", "11.0.0", "12.0.0"].map(node_gyp));
+    let bare = gyp_project(&registry, json!({}));
+    assert_eq!(run_gyp(&bare, None), "12.0.0");
+    // The user's own goes first, and before that the project's.
+    let users = gyp_project(&registry, json!({ "node-gyp": "11.0.0" }));
+    let users = users.dir.join("node_modules/.bin");
+    assert_eq!(run_gyp(&bare, Some(&users)), "11.0.0");
+    let own = gyp_project(&registry, json!({ "node-gyp": "10.0.0" }));
+    assert_eq!(run_gyp(&own, Some(&users)), "10.0.0");
+}
+
+/// All projects share it, so it can't go by the layout of the first one that needs it.
+#[test]
+fn node_gyp_is_installed_whatever_its_node_modules_is_called() {
+    for place in ["the project", "the user", "the environment"] {
+        let registry = Registry::start(&[node_gyp("12.0.0")]);
+        let project = gyp_project(&registry, json!({}));
+        let layout = "modules-dir=modules\n";
+        match place {
+            "the project" => {
+                let npmrc = project.read(".npmrc");
+                project.write(".npmrc", &format!("{npmrc}{layout}"));
+            }
+            "the user" => std::fs::write(project.home.join(".npmrc"), layout).unwrap(),
+            _ => {}
+        }
+        let run = || {
+            let mut command = gyp_command(&project, None);
+            if place == "the environment" {
+                command.env("npm_config_modules_dir", "modules");
+            }
+            last_line(command)
+        };
+        assert_eq!([run(), run()], ["12.0.0", "12.0.0"], "{place}");
+    }
+}
+
+/// Wherever a script calls it, and nothing of the project stays in the cache.
+#[test]
+fn node_gyp_is_installed_by_the_settings_of_the_project_that_needs_it() {
+    let newer = Package {
+        spec: "node-gyp@12.1.0",
+        published: "2025-01-01T00:00:00.000Z",
+        ..node_gyp("12.0.0")
+    };
+    for manager in ["npm@11.21.3", "bun@1.3.5"] {
+        let registry = Registry::start(&[node_gyp("12.0.0"), newer]);
+        let project = registry.project();
+        let url = &registry.url;
+        // What is younger than five years is too new for it.
+        let npmrc = format!("registry={url}\nminimumReleaseAge=2628000\n");
+        let bunfig = format!("[install]\nregistry = \"{url}\"\nminimumReleaseAge = 157680000\n");
+        let of_bun = manager.starts_with("bun");
+        project.write(".npmrc", if of_bun { "" } else { &npmrc });
+        project.write("bunfig.toml", if of_bun { &bunfig } else { "" });
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": manager,
+            "scripts": { "gyp": "cd .. && node-gyp" },
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install"]);
+        let installed = project.home.join(".cache/nub/pm/tools/node-gyp/v12");
+        for state in ["installed now", "there already, with a file from before"] {
+            let case = format!("{manager}, {state}");
+            assert_eq!(run_gyp(&project, None), "12.0.0", "{case}");
+            assert!(installed.join("package.json").exists(), "{case}");
+            assert!(!installed.join(".npmrc").exists(), "{case}");
+            std::fs::write(installed.join(".npmrc"), "").unwrap();
+        }
+    }
+}
+
+/// On Windows with `cmd`, which takes such paths apart where nobody quotes them, reads what a
+/// program prints in a code page of its own, and tells a command that's started by its quoted
+/// name that it lies in the current folder.
+#[test]
+fn node_gyp_starts_whatever_the_folders_are_called() {
+    let registry = Registry::start(&[Package {
+        source: "console.log(process.argv[2])",
+        ..node_gyp("12.0.0")
+    }]);
+    let mut project = registry.project();
+    project.home.push("Jörg & Söhne");
+    project.dir.push("a & b");
+    let (shell, by_variable) = if cfg!(windows) {
+        ("cmd.exe", r#"node "%npm_config_node_gyp%""#)
+    } else {
+        ("sh", r#"node "$npm_config_node_gyp""#)
+    };
+    let npmrc = format!("registry={}\nscript-shell={shell}\n", registry.url);
+    project.write(".npmrc", &npmrc);
+    for call in ["node-gyp", r#""node-gyp""#, by_variable] {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+            "scripts": { "gyp": format!(r#"{call} "1 2""#) },
+        });
+        project.write("package.json", &manifest.to_string());
+        assert_eq!(run_gyp(&project, None), "1 2", "{call}");
+    }
+}
+
+/// node-pre-gyp runs the file that `npm_config_node_gyp` names with `process.execPath`, past the
+/// `node` on `PATH`. Nub's is what reads where node-gyp's arguments want the headers, so it has
+/// to come after that.
+#[cfg(unix)]
+#[test]
+fn node_gyp_has_its_headers_when_a_package_runs_it_with_its_own_node() {
+    let registry = Registry::start(&[node_gyp("12.0.0")]);
+    let project = registry.project();
+    let start = "require('child_process').spawnSync(process.execPath, \
+        [process.env.npm_config_node_gyp, 'rebuild', '--devdir=headers'], { stdio: 'inherit' })";
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+        "scripts": { "gyp": format!("node -e \"{start}\"") },
+    });
+    project.write("package.json", &manifest.to_string());
+    // The Node running this, as one that Nub has downloaded.
+    let mut node = scratch::command("node");
+    let node = node.args(["-p", "process.versions.node + ' ' + process.execPath"]);
+    let node = String::from_utf8(node.output().unwrap().stdout).unwrap();
+    let (version, binary) = node.trim().split_once(' ').unwrap();
+    let store = project.home.join(".cache/nub/node").join(version);
+    std::fs::create_dir_all(store.join("bin")).unwrap();
+    std::os::unix::fs::symlink(binary, store.join("bin/node")).unwrap();
+    std::fs::create_dir_all(store.join("include/node")).unwrap();
+    let header: String = ["MAJOR", "MINOR", "PATCH"]
+        .iter()
+        .zip(version.split('.'))
+        .map(|(part, number)| format!("#define NODE_{part}_VERSION {number}\n"))
+        .collect();
+    std::fs::write(store.join("include/node/node_version.h"), header).unwrap();
+
+    let mut command = gyp_command(&project, None);
+    command.env("NODE_EXECUTABLE", store.join("bin/node"));
+    assert_eq!(last_line(command), "12.0.0");
+    let given = project.dir.join("headers").join(version);
+    let given = given.join("include/node/node_version.h");
+    assert!(given.is_file(), "{}", given.display());
+}
+
+fn node_gyp(version: &str) -> Package {
+    Package {
+        spec: match version {
+            "10.0.0" => "node-gyp@10.0.0",
+            "11.0.0" => "node-gyp@11.0.0",
+            _ => "node-gyp@12.0.0",
+        },
+        // Where the real one has it. Nub knows it by this name.
+        manifest: r#"{"bin": "./bin/node-gyp.js"}"#,
+        files: &[(
+            "bin/node-gyp.js",
+            "#!/usr/bin/env node\nrequire('../index.js')",
+        )],
+        source: "console.log(require('./package.json').version)",
+        ..Package::default()
+    }
+}
+
+/// An installed project with a script that runs `node-gyp`.
+fn gyp_project(registry: &Registry, dependencies: Value) -> Project {
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+        "scripts": { "gyp": "node-gyp" }, "dependencies": dependencies,
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install"]);
+    project
+}
+
+/// That script, with no `node-gyp` on `PATH` but the one in `last`.
+fn gyp_command(project: &Project, last: Option<&Path>) -> Command {
+    let has_one = |dir: &PathBuf| {
+        let mut names = ["node-gyp", "node-gyp.cmd"].iter();
+        names.any(|name| dir.join(name).exists())
+    };
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::split_paths(&path).filter(|dir| !has_one(dir));
+    let path = std::env::join_paths(path.chain(last.map(Path::to_path_buf))).unwrap();
+    let mut command = project.command(&["run", "gyp"]);
+    command.env("CI", "true").env("PATH", path);
+    command
+}
+
+fn run_gyp(project: &Project, last: Option<&Path>) -> String {
+    last_line(gyp_command(project, last))
+}
+
+/// What the command says at the end, or its errors where it says nothing.
+fn last_line(mut command: Command) -> String {
+    let out = command.output().expect("spawn nub");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let last = said.lines().last().map(str::to_string);
+    last.unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
 /// The package manager of an unlisted project is the workspace's until the project
 /// names its own, which `nub pm use` writes there.
 #[test]

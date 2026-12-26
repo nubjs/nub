@@ -613,14 +613,17 @@ pub(crate) fn run_node_gyp_bootstrap(args: &[String]) -> Result<i32> {
     // `cache_namespace`) rather than aube's. This re-entry runs as a fresh
     // child process spawned by the engine's lazy shim (`AUBE_NODE_GYP_EXE
     // __node-gyp-bootstrap <dir>`, where `current_exe()` is nub) before any other
-    // preflight, so the namespace registration has to happen here.
+    // preflight, so the namespace registration has to happen here. Whose rules hold goes by
+    // the working directory, which is the built package's folder or wherever a script went.
+    let project = std::path::Path::new(project_dir);
+    std::env::set_current_dir(project)
+        .with_context(|| format!("could not enter {}", project.display()))?;
     engine_brand_preflight();
     // The embed facade's bootstrap entry resolves/bootstraps the cached
     // node-gyp and returns its executable, which is printed on stdout for the
     // shim to exec. Drive it on a fresh runtime; route any failure through the
     // brand rewrite like every other engine report.
     let rt = build_runtime()?;
-    let project = std::path::Path::new(project_dir);
     match rt.block_on(aube::embed::bootstrap_node_gyp(project)) {
         Ok(binary) => {
             // node-gyp runs next, under the project's Node, so put that Node's
