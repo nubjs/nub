@@ -288,7 +288,8 @@ pub(crate) fn find_workspace_root(start: &Path) -> miette::Result<PathBuf> {
 }
 
 /// Resolve `--filter` to the matching workspace packages, returning the
-/// workspace root alongside the matches. Callers need the root to
+/// workspace root alongside the matches. Outside a workspace a project is
+/// alone, and its own root. Callers need the root to
 /// compute importer paths, resolve the lockfile, etc., and `cwd`
 /// alone isn't it in yarn / npm / bun subpackage installs where only
 /// the monorepo root carries `package.json#workspaces`.
@@ -297,17 +298,10 @@ pub(crate) fn select_workspace_packages(
     filter: &aube_workspace::selector::EffectiveFilter,
     command: &str,
 ) -> miette::Result<(PathBuf, Vec<aube_workspace::selector::SelectedPackage>)> {
-    let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let root =
+        crate::dirs::find_install_root(cwd).ok_or_else(|| crate::dirs::no_root_error(cwd))?;
     let workspace_pkgs = aube_workspace::find_workspace_packages(&root)
         .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
-    if workspace_pkgs.is_empty() {
-        return Err(miette!(
-            "{}: --filter requires a workspace root ({}, or package.json with a `workspaces` field) at or above {}",
-            aube_util::cmd(command),
-            aube_util::workspace_markers(),
-            cwd.display()
-        ));
-    }
     let matched = select_projects(&root, &workspace_pkgs, filter, command)?;
     Ok((root, matched))
 }
@@ -315,7 +309,7 @@ pub(crate) fn select_workspace_packages(
 /// Settle a `--filter` that selects no project before `command` touches
 /// anything: report it as pnpm does and return `true`, so the caller
 /// skips the command and every step after it, or fail under
-/// `--fail-if-no-match`. `false` when there is no filter, no workspace,
+/// `--fail-if-no-match`. `false` when there is no filter, no project,
 /// or a selection to act on.
 pub fn empty_selection_noop(
     cwd: &Path,
@@ -325,7 +319,7 @@ pub fn empty_selection_noop(
     if filter.is_empty() {
         return Ok(false);
     }
-    let Some(root) = crate::dirs::find_workspace_root(cwd) else {
+    let Some(root) = crate::dirs::find_install_root(cwd) else {
         return Ok(false);
     };
     // A workspace whose globs match no member yet still has the root as

@@ -19,6 +19,9 @@ pub struct RemoveArgs {
     /// Skip the project's lifecycle scripts.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
+    /// Update `package.json` and the lockfile, and leave `node_modules` alone.
+    #[usage(long)]
+    pub lockfile_only: bool,
     /// Remove from the workspace root package.
     ///
     /// Applies regardless of the current working directory: walks up
@@ -88,7 +91,7 @@ pub async fn run(
 
     let cwd = crate::dirs::project_root()?;
     let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
-    install::run_dev_preinstall(scripts, &cwd, false, false, Some("remove")).await?;
+    install::run_dev_preinstall(scripts, &cwd, false, args.lockfile_only, Some("remove")).await?;
     remove_from_project(args, None).await
 }
 
@@ -98,7 +101,7 @@ pub async fn run(
 /// itself, across every project, and says in `filtered` whether it has checked
 /// the versions that stay ([`check_remaining_versions`]).
 async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette::Result<()> {
-    let uninstall_hooks = filtered.is_none();
+    let uninstall_hooks = filtered.is_none() && !args.lockfile_only;
     let packages = &args.packages[..];
     let cwd = crate::dirs::project_root()?;
     let lock = super::take_install_project_lock(&cwd)?;
@@ -306,6 +309,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     };
     let mut opts = install::InstallOptions::with_mode(mode);
     opts.set_ignore_scripts(args.ignore_scripts);
+    opts.lockfile_only = args.lockfile_only;
     opts.locked_versions_checked = locked_versions_checked;
     if let Some(graph) = graph.as_ref() {
         // A verified index means every referenced CAS shard exists. Keep the
@@ -551,7 +555,10 @@ async fn run_filtered(
             continue;
         }
         let importer = super::workspace_importer_path(&root, &pkg.dir)?;
-        hook_order.push((importer.clone(), pkg.manifest));
+        // With `--lockfile-only` nothing is uninstalled, so that no such script runs.
+        if !args.lockfile_only {
+            hook_order.push((importer.clone(), pkg.manifest));
+        }
         plan.push((importer, pkg.dir, present));
     }
     // pnpm runs every project's `preuninstall`/`uninstall` before it
@@ -576,7 +583,8 @@ async fn run_filtered(
         .collect();
     let locked_versions_checked = check_remaining_versions(&root, &removed, args.save_dev).await?;
     let result = async {
-        install::run_dev_preinstall(scripts, &root, false, false, Some("remove")).await?;
+        install::run_dev_preinstall(scripts, &root, false, args.lockfile_only, Some("remove"))
+            .await?;
         run_uninstall_hooks(
             scripts,
             &root,

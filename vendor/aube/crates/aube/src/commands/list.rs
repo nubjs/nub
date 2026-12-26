@@ -232,14 +232,6 @@ pub async fn run(args: ListArgs, filter: EffectiveFilter) -> miette::Result<()> 
     let selected = if !filter.is_empty() {
         let workspace_pkgs = aube_workspace::find_workspace_packages(&cwd)
             .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
-        if workspace_pkgs.is_empty() {
-            return Err(miette!(
-                "{}: --filter requires a workspace root ({}, or package.json with a `workspaces` field) at or above {}",
-                aube_util::cmd("list"),
-                aube_util::workspace_markers(),
-                cwd.display()
-            ));
-        }
         let mut selected = super::select_projects(&cwd, &workspace_pkgs, &filter, "list")?;
         if selected.is_empty() {
             return super::no_projects_matched(&cwd, &filter, super::NoMatchReport::Quiet);

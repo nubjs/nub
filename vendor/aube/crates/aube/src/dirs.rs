@@ -148,7 +148,7 @@ pub fn find_install_root(start: &Path) -> Option<PathBuf> {
     find_workspace_root(start).or_else(|| find_project_root(start))
 }
 
-fn no_root_error(initial_cwd: &Path) -> miette::Report {
+pub(crate) fn no_root_error(initial_cwd: &Path) -> miette::Report {
     miette!(
         "no package.json or workspace yaml \
          (pnpm-workspace.yaml / aube-workspace.yaml) found in {} \

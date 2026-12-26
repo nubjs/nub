@@ -732,6 +732,9 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
 
 fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(RemoveCli, typed, args);
+    if verb.lockfile_only {
+        super::note_project_lockfile_is_named();
+    }
     let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &globals.output,
@@ -1547,6 +1550,7 @@ pub struct InstallFlags {
     pub lockfile_only: bool,
     pub force: bool,
     pub node_linker: Option<String>,
+    pub shamefully_hoist: Option<bool>,
     pub registry: Option<String>,
     pub dir: Option<std::path::PathBuf>,
     /// Run every lifecycle script, as npm does. Not a CLI flag: set only by the
@@ -1714,6 +1718,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     args.lockfile_only = flags.lockfile_only;
     args.force = flags.force;
     args.node_linker = flags.node_linker.clone();
+    args.shamefully_hoist = flags.shamefully_hoist;
     args.network.registry = flags.registry.clone();
     args.dangerously_allow_all_builds = flags.allow_all_builds;
     // Config-requested frozen seeds the strict mode unless the CLI explicitly

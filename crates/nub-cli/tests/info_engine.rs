@@ -520,31 +520,17 @@ fn missing_lockfile_reports_the_nub_install_hint_and_exits_zero() {
     assert_no_engine_branding(&[("stdout", &stdout), ("stderr", &stderr)]);
 }
 
-/// The `--filter requires a workspace root (…)` error names the workspace
-/// markers the engine looks for. The engine's own phrasing lists
-/// `aube-workspace.yaml` — a brand leak in nub's public output (the
-/// conformance sweep hit it on `nub list -r` across 5/6 fixtures). nub's
-/// embedder has no branded workspace yaml, so the error must name only
-/// `pnpm-workspace.yaml`, with zero `aube` on either stream. Exercised across
-/// the verbs that share the workspace-root resolver (list/why).
+/// The engine's own error for `-w` outside a workspace also lists `aube-workspace.yaml`,
+/// which Nub doesn't read.
 #[test]
-fn filter_workspace_root_error_is_brand_clean() {
-    let dir = pm_tmpdir("filter-nonws");
-    std::fs::write(
-        dir.join("package.json"),
-        r#"{"name":"app","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    for verb in [
-        vec!["list", "--filter", "foo"],
-        vec!["list", "-r", "--filter", "foo"],
-        vec!["why", "react", "--filter", "foo"],
-    ] {
-        let (stdout, stderr, _code) = run_nub(&dir, &verb);
-        assert!(
-            stderr.contains("pnpm-workspace.yaml"),
-            "{verb:?} must name pnpm-workspace.yaml as the workspace marker: {stderr}"
-        );
+fn a_missing_workspace_root_is_named_by_the_files_that_mark_one() {
+    let dir = pm_tmpdir("no-workspace-root");
+    let manifest = r#"{"name":"app","version":"1.0.0"}"#;
+    std::fs::write(dir.join("package.json"), manifest).unwrap();
+    for args in [["add", "-w", "react"], ["remove", "-w", "react"]] {
+        let (stdout, stderr, code) = run_nub(&dir, &args);
+        assert_ne!(code, 0, "{args:?}: {stderr}");
+        assert!(stderr.contains("pnpm-workspace.yaml"), "{args:?}: {stderr}");
         assert_no_engine_branding(&[("stdout", &stdout), ("stderr", &stderr)]);
     }
 }

@@ -176,6 +176,22 @@ pub(crate) fn saved(
     }
 }
 
+/// Whether `prefix` goes in front of a saved version. npm writes anything it is given, which
+/// is taken here as far as it makes a range. pnpm knows `=` since 11.14 and saves `^` for the
+/// rest.
+pub(crate) fn is_save_prefix(
+    convention: AddConvention,
+    prefix: &str,
+    engine: &aube_util::EngineContext,
+) -> bool {
+    match (convention, prefix) {
+        (_, "^" | "~" | "") => true,
+        (AddConvention::Pnpm, "=") => engine.pnpm_reaches((11, 14, 0)),
+        (AddConvention::Pnpm, _) => false,
+        _ => aube_semver::Range::parse(&format!("{prefix}1.0.0")).is_some(),
+    }
+}
+
 /// Whether nothing but the version behind `operator` satisfies it.
 fn pins(operator: &str) -> bool {
     matches!(operator, "" | "=")

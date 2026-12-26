@@ -433,7 +433,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_INVALID_SAVE_PREFIX,
         category: category::SETTINGS_CONFIG,
-        description: "`save-prefix` was something other than `^`, `~`, or empty. Falling back to `^`.",
+        description: "`save-prefix` was something other than `^`, `~`, `=`, or empty. Falling back to `^`.",
         exit_code: None,
     },
     CodeMeta {
