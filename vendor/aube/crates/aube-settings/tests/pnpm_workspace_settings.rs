@@ -103,7 +103,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "initVersion",
             "legacyDirFiltering",
             "maxTarballUnpackedSize",
-            "mergeGitBranchLockfiles",
             "minimumReleaseAgeExcludePrune",
             "packageConfigs",
             "packageLock",

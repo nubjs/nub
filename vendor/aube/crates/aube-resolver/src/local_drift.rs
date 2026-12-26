@@ -12,6 +12,7 @@ use crate::local_source::{LocalManifest, read_local_manifest};
 use crate::package_ext::{apply_package_extensions_to_deps, package_selector_matches};
 use crate::semver_util::{is_semver_range, strip_alias_prefix, version_satisfies};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use aube_util::name_match::NamePatternSet;
 use aube_util::overrides::OverrideMap;
 use aube_util::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +33,7 @@ pub(crate) fn apply_local_manifest_rules(
     aube_registry::drop_optional_overlap(dependencies, optional_dependencies);
     dependencies.retain(|dep, _| !bundled.contains(dep));
     optional_dependencies
-        .retain(|dep, _| !bundled.contains(dep) && !ignored_optional.contains(dep));
+        .retain(|dep, _| !bundled.contains(dep) && !ignored_optional.matches_name(dep));
 }
 
 /// What [`local_dependency_drift`] needs besides the lockfile graph.
@@ -287,7 +288,7 @@ fn package_drift(
                 && !optional_dependencies.contains_key(*name)
                 && !peers.contains(name)
                 && !overridden.contains(*name)
-                && !context.ignored_optional.contains(*name)
+                && !context.ignored_optional.matches_name(name)
                 && !pkg.peer_dependencies.contains_key(*name)
                 && !pkg.peer_dependencies_meta.contains_key(*name)
                 && !extensions

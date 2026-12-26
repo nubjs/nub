@@ -92,7 +92,8 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`lockfileIncludeTarballUrl`](#setting-lockfileincludetarballurl) | `bool` | Add the full tarball URL to each lockfile entry. |
 | [`excludeLinksFromLockfile`](#setting-excludelinksfromlockfile) | `bool` | Skip local `link:` dependencies when writing the lockfile. |
 | [`gitBranchLockfile`](#setting-gitbranchlockfile) | `bool` | Generate branch-specific lockfile names (`aube-lock.&lt;branch&gt;.yaml`). |
-| [`mergeGitBranchLockfilesBranchPattern`](#setting-mergegitbranchlockfilesbranchpattern) | `list<string>` | Branch-name glob list for auto-merging branch lockfiles. |
+| [`mergeGitBranchLockfiles`](#setting-mergegitbranchlockfiles) | `bool` | Merge the branch lockfiles on every install, or on none. |
+| [`mergeGitBranchLockfilesBranchPattern`](#setting-mergegitbranchlockfilesbranchpattern) | `list<string>` | Branch-name patterns for auto-merging branch lockfiles. |
 | [`sharedWorkspaceLockfile`](#setting-sharedworkspacelockfile) | `bool` | Record every workspace package in a single shared root lockfile instead of one lockfile per package. |
 | [`peersSuffixMaxLength`](#setting-peerssuffixmaxlength) | `int` | Max length of the peer-ID suffix in lockfile dep_paths. |
 | [`gitShallowHosts`](#setting-gitshallowhosts) | `list<string>` | Hosts for which aube performs shallow git clones. |
@@ -1951,9 +1952,25 @@ See [`mergeGitBranchLockfilesBranchPattern`](#setting-mergegitbranchlockfilesbra
 and the `--merge-git-branch-lockfiles` install flag for folding branch
 lockfiles back into `aube-lock.yaml` automatically or on demand.
 
+### `mergeGitBranchLockfiles` {#setting-mergegitbranchlockfiles}
+
+Merge the branch lockfiles on every install, or on none.
+
+- Type: `bool`
+- Default: `undefined`
+- Environment: `npm_config_merge_git_branch_lockfiles`, `pnpm_config_merge_git_branch_lockfiles`, `NPM_CONFIG_MERGE_GIT_BRANCH_LOCKFILES`, `PNPM_CONFIG_MERGE_GIT_BRANCH_LOCKFILES`, `AUBE_MERGE_GIT_BRANCH_LOCKFILES`
+- .npmrc keys: `merge-git-branch-lockfiles`, `mergeGitBranchLockfiles`
+- Workspace YAML keys: `mergeGitBranchLockfiles`
+
+Complements `gitBranchLockfile`. `true` merges the branch lockfiles of the
+project's lockfile into it on every install and deletes them, whatever the
+branch. `false` merges on no branch, `mergeGitBranchLockfilesBranchPattern`
+included. Unset, the pattern decides. The `--merge-git-branch-lockfiles`
+install flag merges whatever this says.
+
 ### `mergeGitBranchLockfilesBranchPattern` {#setting-mergegitbranchlockfilesbranchpattern}
 
-Branch-name glob list for auto-merging branch lockfiles.
+Branch-name patterns for auto-merging branch lockfiles.
 
 - Type: `list<string>`
 - Default: `null`
@@ -1961,11 +1978,11 @@ Branch-name glob list for auto-merging branch lockfiles.
 - .npmrc keys: `mergeGitBranchLockfilesBranchPattern`, `merge-git-branch-lockfiles-branch-pattern`
 - Workspace YAML keys: `mergeGitBranchLockfilesBranchPattern`
 
-Complements `gitBranchLockfile`. Accepts a list of glob patterns. When
-`aube install` runs on a branch whose name matches any pattern, aube
-discovers every `aube-lock.*.yaml` file in the project directory,
-merges their package graphs into `aube-lock.yaml`, and deletes the
-branch-specific files. Typical usage:
+Complements `gitBranchLockfile`. When `aube install` runs on a branch whose
+name matches, aube merges the branch lockfiles of the project's lockfile
+(`aube-lock.<branch>.yaml`, or `pnpm-lock.<branch>.yaml` in a pnpm project)
+into it and deletes them. An install that is otherwise up to date merges too.
+Typical usage:
 
 ```yaml
 mergeGitBranchLockfilesBranchPattern:
@@ -1974,10 +1991,10 @@ mergeGitBranchLockfilesBranchPattern:
   - "!release/legacy-*"
 ```
 
-`!`-prefixed patterns are negations — a branch that matches any
-positive pattern AND does NOT match any negative pattern triggers the
-merge. The `--merge-git-branch-lockfiles` install flag forces the
-same merge regardless of the pattern list.
+The list reads as pnpm reads it: `*` is any run of characters, `?` one
+character from pnpm 11, and a leading `!` takes names out. A list of `!`
+patterns alone matches every other branch, and a mixed list goes in order.
+`mergeGitBranchLockfiles` set to `true` or `false` decides over the list.
 
 Conflict rule: when two branch lockfiles record the same `dep_path`
 with different `version` or `integrity`, the higher semver version
@@ -2734,10 +2751,11 @@ Grant package-specific privileges inside jailed builds.
 - Workspace YAML keys: `jailBuildPermissions`
 
 Package-pattern map of extra privileges for approved dependency scripts
-that still run inside the build jail. Keys use the same package glob
-forms as `allowBuilds` (`sharp`, `@scope/*`, `*-native`,
-`pkg@1.2.3 || 1.2.4`). Values may grant specific environment variables,
-extra readable paths, extra writable paths, or network access.
+that still run inside the build jail. Keys are package names, exact
+versions (`sharp`, `pkg@1.2.3 || 1.2.4`), or names with `*` for any run
+of characters (`@scope/*`, `*-native`). Values may grant specific
+environment variables, extra readable paths, extra writable paths, or
+network access.
 
 `env` entries are exact variable names inherited from the parent process.
 Use this sparingly: explicit env grants can expose secrets. `write` entries
@@ -2824,13 +2842,15 @@ Explicitly allow or disallow script execution per package.
 
 Per-package review map for dependency lifecycle scripts. Read from
 `package.json`'s `pnpm.allowBuilds` field and workspace yaml's
-`allowBuilds`. Keys are package name patterns (`esbuild`, `@scope/*`,
+`allowBuilds`. Keys name a package as written (`esbuild`,
 `pkg@1.0.0 || 2.0.0`, exact non-registry sources like
 `pkg@https://example.com/pkg.tgz`); values are `true` to allow `preinstall` /
 `install` / `postinstall` scripts for that package or `false` to record
-an intentional skip. Packages not listed are skipped by default, and
-install adds unreviewed build packages to workspace `allowBuilds` as
-`false` for later review.
+an intentional skip. A `false` key may also hold `*` for any run of
+characters, so `@scope/*` skips a whole scope, while a `true` key with
+`*` approves nothing, as in pnpm. Packages not listed are skipped by
+default, and install adds unreviewed build packages to workspace
+`allowBuilds` as `false` for later review.
 
 Examples:
 

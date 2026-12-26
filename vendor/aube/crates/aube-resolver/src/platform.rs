@@ -25,6 +25,7 @@ use crate::FxHashSet;
 use crate::allowed_sources::{SourceNotAllowedDetails, is_direct};
 use aube_lockfile::{DepType, LockedPackage, LockfileGraph, RequiredElsewhere, resolve_dep_edge};
 use aube_util::AllowedSources;
+use aube_util::name_match::NamePatternSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// User-declared override for the host triple used when filtering
@@ -322,7 +323,7 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
     let installed = installed_packages(graph, filter);
     let mut answers = BTreeMap::new();
     let mut leaves_out = |name: &str, key: &str, optional: bool| {
-        if optional && filter.ignored.contains(name) {
+        if optional && filter.ignored.matches_name(name) {
             return true;
         }
         let Some(pkg) = graph.packages.get(key) else {
@@ -418,7 +419,7 @@ fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashS
         .importers
         .values()
         .flatten()
-        .filter(|dep| dep.dep_type != DepType::Optional || !filter.ignored.contains(&dep.name))
+        .filter(|dep| dep.dep_type != DepType::Optional || !filter.ignored.matches_name(&dep.name))
         .map(|dep| (dep.dep_path.clone(), dep.dep_type == DepType::Optional))
         .collect();
     while let Some((key, optional)) = reached.pop() {
@@ -430,7 +431,7 @@ fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashS
             continue;
         }
         for (name, tail, optional) in edges(pkg) {
-            if optional && filter.ignored.contains(name) {
+            if optional && filter.ignored.matches_name(name) {
                 continue;
             }
             if let Some(child) = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k)) {

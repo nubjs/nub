@@ -1679,8 +1679,8 @@ pub(super) fn check_unmet_peers(
 /// pnpm's tolerance for config typos.
 #[derive(Debug, Default)]
 pub(crate) struct PeerDependencyRules {
-    ignore_missing: Vec<glob::Pattern>,
-    allow_any: Vec<glob::Pattern>,
+    ignore_missing: aube_util::name_match::NameMatcher,
+    allow_any: aube_util::name_match::NameMatcher,
     /// Keys are pnpm selectors: either a bare peer name (`react`) or a
     /// scoped `parent>peer` pair (`styled-components>react`). Values are
     /// additional semver ranges; a peer resolving inside *either* the
@@ -1714,8 +1714,8 @@ impl PeerDependencyRules {
         );
 
         Self {
-            ignore_missing: compile_peer_patterns("ignoreMissing", &ignore_missing_raw),
-            allow_any: compile_peer_patterns("allowAny", &allow_any_raw),
+            ignore_missing: aube_util::name_match::NameMatcher::for_project(&ignore_missing_raw),
+            allow_any: aube_util::name_match::NameMatcher::for_project(&allow_any_raw),
             allowed_versions,
         }
     }
@@ -1723,10 +1723,10 @@ impl PeerDependencyRules {
     /// True when an `UnmetPeer` should be suppressed from warn/error
     /// output because one of the three rules covers it.
     pub(crate) fn silences(&self, u: &aube_resolver::UnmetPeer) -> bool {
-        if u.found.is_none() && self.ignore_missing.iter().any(|p| p.matches(&u.peer_name)) {
+        if u.found.is_none() && self.ignore_missing.matches(&u.peer_name) {
             return true;
         }
-        if self.allow_any.iter().any(|p| p.matches(&u.peer_name)) {
+        if self.allow_any.matches(&u.peer_name) {
             return true;
         }
         if let Some(found) = u.found.as_deref()
@@ -1758,21 +1758,6 @@ fn matches_range(range: &str, found: &node_semver::Version) -> bool {
         Ok(r) => r.satisfies_node(found),
         Err(_) => false,
     }
-}
-
-fn compile_peer_patterns(field: &str, raw: &[String]) -> Vec<glob::Pattern> {
-    raw.iter()
-        .filter_map(|p| match glob::Pattern::new(p) {
-            Ok(pat) => Some(pat),
-            Err(err) => {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_INVALID_PEER_PATTERN,
-                    "ignoring invalid peerDependencyRules.{field} pattern {p:?}: {err}"
-                );
-                None
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -2080,19 +2065,22 @@ mod peer_dependency_rules_tests {
         allowed_versions: &[(&str, &str)],
     ) -> PeerDependencyRules {
         PeerDependencyRules {
-            ignore_missing: ignore_missing
-                .iter()
-                .map(|p| glob::Pattern::new(p).unwrap())
-                .collect(),
-            allow_any: allow_any
-                .iter()
-                .map(|p| glob::Pattern::new(p).unwrap())
-                .collect(),
+            ignore_missing: aube_util::name_match::NameMatcher::new(ignore_missing, true),
+            allow_any: aube_util::name_match::NameMatcher::new(allow_any, true),
             allowed_versions: allowed_versions
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
         }
+    }
+
+    /// pnpm's matcher: ignores alone take every other peer.
+    #[test]
+    fn a_list_of_ignores_alone_silences_every_other_peer() {
+        let r = rules(&["!other"], &["!other"], &[]);
+        assert!(r.silences(&unmet("parent", "react", "^18.0.0", None)));
+        assert!(r.silences(&unmet("parent", "react", "^18.0.0", Some("17.0.2"))));
+        assert!(!r.silences(&unmet("parent", "other", "^1.0.0", Some("2.0.0"))));
     }
 
     #[test]

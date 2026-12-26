@@ -57,6 +57,7 @@ use aube_registry::client::RegistryClient;
 use aube_registry::{NetworkMode, RegistryPackage};
 use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
+use aube_util::name_match::NamePatternSet;
 use aube_util::named_registry::{is_registry_alias, plain_version, split_registry_version};
 use aube_util::overrides::{Above, Blocks};
 use aube_util::path::normalize_dep_path;
@@ -1115,7 +1116,7 @@ impl<'a> ResolveDriver<'a> {
         let optional = manifest.optional_dependencies.remove(&edge.name);
         let ignored = &self.resolver.ignored_optional_dependencies;
         Ok(match (optional, manifest.dependencies.remove(&edge.name)) {
-            (Some(_), _) if ignored.contains(&edge.name) => OwnDependency::No,
+            (Some(_), _) if ignored.matches_name(&edge.name) => OwnDependency::No,
             (Some(range), _) => OwnDependency::Range(DepType::Optional, range),
             (None, Some(range)) => OwnDependency::Range(DepType::Production, range),
             (None, None) => OwnDependency::No,
@@ -2469,7 +2470,7 @@ impl<'a> ResolveDriver<'a> {
             if self
                 .resolver
                 .ignored_optional_dependencies
-                .contains(dep_name)
+                .matches_name(dep_name)
             {
                 continue;
             }
@@ -3123,7 +3124,7 @@ impl<'a> ResolveDriver<'a> {
             let parents = &selection.named_parents(ancestors, real_name);
             self.override_peers(&mut ranges, &mut meta, Above { parents, blocks });
             let ignored = &self.resolver.ignored_optional_dependencies;
-            for name in optional.keys().filter(|name| !ignored.contains(*name)) {
+            for name in optional.keys().filter(|name| !ignored.matches_name(name)) {
                 ranges.remove(name);
                 meta.remove(name);
             }

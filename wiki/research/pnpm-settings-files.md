@@ -40,6 +40,27 @@ The settings that approve a package's build scripts changed shape:
 
 A version in a package's name, as `esbuild@0.25.0`, counts from 10.19.
 
+## Lists of names
+
+How pnpm and Nub read the package names in each list that takes them.
+
+Most lists go through one matcher in pnpm: `*` stands for any run of characters, `/` included, `?` for one character from pnpm 11 and for itself before, and everything else for itself. A list of `!name` entries alone takes every other name, and a mixed list is read in order. Hoist patterns, filters, `list`, `why`, `outdated`, `update`, `peerDependencyRules.ignoreMissing` and `allowAny`, and `ignoredOptionalDependencies` use it, in pnpm and in Nub, through [[vendor/aube/crates/aube-util/src/name_match.rs#NameMatcher]].
+
+Build approvals take a name as written. `allowBuilds: { "esb*": true }` approves no package in pnpm 10.34, 11.29 and 12.30, and neither does `esb*` in the `allowScripts` of npm 12.2 or the `trustedDependencies` of Bun 1.5. npm 12 reads `esbuild@*` as `esbuild`. An entry that denies keeps its `*` in Nub, in every field, so `"@babel/*": false` still skips a scope when every other build is allowed.
+
+`minimumReleaseAgeExclude` and `trustPolicyExclude` share code of their own in pnpm, which matches each entry by itself and takes exact versions only. Nub reads the first another way, measured with pnpm 10.34, 11.29 and 12.30:
+
+- `!ms` alone exempts every package but `ms` in pnpm, and none in Nub.
+- `m?` exempts `ms` in pnpm 11 and 12, and none in Nub.
+- `ms@^2.0.0` stops pnpm's install with `ERR_PNPM_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE`, and exempts `ms` 2.x in Nub.
+
+`updateConfig.ignoreDependencies` keeps a package at its version in `update`, also measured with those releases:
+
+- pnpm 10.34 keeps nothing for the list in `pnpm-workspace.yaml`, and Nub keeps what the list names.
+- `[m]s` keeps nothing in pnpm 11 and 12, and keeps `ms` in Nub.
+- `!ms` alone keeps nothing in pnpm 11 and Nub, and every package but `ms` in pnpm 12.
+- `*` with `!ms` keeps every package in pnpm 11 and Nub, and every package but `ms` in pnpm 12.
+
 ## The default catalog
 
 `catalog` and `catalogs.default` name one catalog. Every pnpm from 9 to 12 refuses a file that has both, with `The 'default' catalog was defined multiple times`. Nub reads both, and for a package in each it takes `catalogs.default`.
@@ -65,3 +86,4 @@ The default catalog keeps the name that the yaml already has for it, and `catalo
 Revision history.
 
 - 2026-12-23 — Initial publication.
+- 2026-12-23 — Added how each list of package names is read.

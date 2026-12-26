@@ -3,6 +3,7 @@ use crate::{
     dep_type_label,
 };
 use aube_manifest::catalogs::catalog_range;
+use aube_util::name_match::NamePatternSet;
 use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideRule, target_name};
 use aube_util::pkg::{NpmSpec, is_path_spec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet};
@@ -502,7 +503,7 @@ impl LockfileGraph {
             };
             for (name, spec) in &manifest.optional_dependencies {
                 if rows.iter().any(|row| row.name == *name)
-                    || self.ignored_optional_dependencies.contains(name)
+                    || self.ignored_optional_dependencies.matches_name(name)
                     || !was_skipped(importer, spec)
                 {
                     continue;
@@ -1054,7 +1055,7 @@ impl LockfileGraph {
                 manifest
                     .optional_dependencies
                     .iter()
-                    .filter(|(name, _)| !ignored.contains(name.as_str()))
+                    .filter(|(name, _)| !ignored.matches_name(name.as_str()))
                     .map(|(k, v)| (k, v, true, DepType::Optional)),
             )
             // Yarn never installs an importer's own peers, so a yarn.lock has
@@ -1222,7 +1223,7 @@ impl LockfileGraph {
             declare_dep_type(&mut manifest_dep_types, name.as_str(), DepType::Dev);
         }
         for name in manifest.optional_dependencies.keys() {
-            if ignored.contains(name.as_str()) {
+            if ignored.matches_name(name.as_str()) {
                 continue;
             }
             declare_dep_type(&mut manifest_dep_types, name.as_str(), DepType::Optional);
@@ -1301,7 +1302,7 @@ impl LockfileGraph {
                 manifest
                     .optional_dependencies
                     .keys()
-                    .filter(|name| !ignored.contains(name.as_str())),
+                    .filter(|name| !ignored.matches_name(name.as_str())),
             )
             .chain(
                 self.settings
