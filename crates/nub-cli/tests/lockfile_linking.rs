@@ -20222,6 +20222,57 @@ fn an_update_shares_the_version_the_project_pins() {
     }
 }
 
+/// `*` is whatever `latest` names, and some packages have nothing but prereleases.
+#[test]
+fn a_star_takes_the_prerelease_that_latest_names() {
+    let package = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("early@1.0.0-rc.1"),
+        package("moved@0.9.0"),
+        package("moved@1.0.0-rc.1"),
+        Package {
+            dependencies: &["early@*"],
+            peers: &["moved@*"],
+            source: "module.exports = [require('early'), require('moved')].join();",
+            ..package("plugin@1.0.0")
+        },
+    ]);
+    for (file, manager) in FORMATS {
+        let project = registry.project();
+        let mut manifest = json!({ "name": "app", "version": "1.0.0" });
+        manifest["dependencies"] = json!({ "early": "*", "plugin": "1.0.0" });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = project.read(file);
+        for args in [&["install", "--no-frozen-lockfile"][..], &["ci"]] {
+            project.nub(args);
+            assert_eq!(project.read(file), lockfile, "{file}, {args:?}");
+            assert_eq!(project.load("early"), "1.0.0-rc.1", "{file}");
+            assert_eq!(project.load("plugin"), "1.0.0-rc.1,1.0.0-rc.1", "{file}");
+        }
+    }
+
+    for (manager, moved) in [
+        ("npm@11.0.0", "1.0.0-rc.1"),
+        ("pnpm@10.34.9", "1.0.0-rc.1"),
+        ("pnpm@11.29.1", "0.9.0"),
+        ("pnpm@12.30.1", "0.9.0"),
+    ] {
+        let project = registry.project();
+        project.depend_on(manager, json!({ "early": "*", "moved": "*" }));
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("early"), "1.0.0-rc.1", "{manager}");
+        assert_eq!(project.load("moved"), moved, "{manager}");
+    }
+}
+
 /// A peer that only the project itself asks for is a dependency like the others,
 /// but for its range, which stays.
 #[test]
@@ -20246,6 +20297,185 @@ fn an_update_moves_the_peers_of_the_project() {
             let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
             assert_eq!(manifest["peerDependencies"]["direct"], "^1.0.0", "{file}");
         }
+    }
+}
+
+/// A project can depend on `latest`, and the tag moves on. npm, Yarn, Bun, and pnpm up to 10
+/// leave the locked version where something else is added, and so do Nub's own projects.
+/// pnpm 11 and 12 take the new one then. An update takes it everywhere.
+#[test]
+fn a_locked_tag_stays_until_an_update() {
+    let registry = two_releases_of_each();
+    // An override gives `left` the tag as well. npm refuses one that isn't what is declared.
+    for (file, manager, declared, after_add) in [
+        ("package-lock.json", "npm@11.21.3", "latest", "1.0.0"),
+        ("bun.lock", "bun@1.5.0", "latest", "1.0.0"),
+        ("bun.lock", "bun@1.5.0", "^1.0.0", "1.0.0"),
+        ("pnpm-lock.yaml", "pnpm@10.34.4", "latest", "1.0.0"),
+        ("pnpm-lock.yaml", "pnpm@10.34.4", "^1.0.0", "1.0.0"),
+        ("pnpm-lock.yaml", "pnpm@11.29.1", "latest", "1.1.0"),
+        ("nub.lock", "", "latest", "1.0.0"),
+        ("nub.lock", "", "^1.0.0", "1.0.0"),
+    ] {
+        let project = registry.project();
+        let dependencies = json!({ "direct": "^1.0.0", "left": declared });
+        let mut manifest = json!({ "name": "app", "dependencies": dependencies });
+        manifest["overrides"] = json!({ "deep": "latest", "left": "latest" });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        registry.lock_behind(&project, file);
+        project.nub(&["add", "right"]);
+        let case = format!("{file} of {manager:?}, {declared}");
+        assert_eq!(project.load("left"), after_add, "{case}, add");
+        assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{case}, add");
+        project.nub(&["update", "deep"]);
+        assert_eq!(project.load("direct"), "1.0.0,1.1.0", "{case}, update deep");
+        project.nub(&["update"]);
+        assert_eq!(project.load("left"), "1.1.0", "{case}, update");
+        assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{case}, update");
+    }
+}
+
+/// The locked version needs no tag.
+#[test]
+fn a_locked_version_stays_where_its_tag_is_gone() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "t@1.1.0",
+            tag: "next",
+            source: "module.exports = '1.1.0';",
+            ..Default::default()
+        },
+        Package {
+            spec: "plain@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for (file, manager) in FORMATS {
+        let project = registry.project();
+        let mut manifest = json!({ "name": "app", "dependencies": { "t": "next" } });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--lockfile-only"]);
+        for file in [file, "package.json"] {
+            let gone = project.read(file).replace("next", "gone");
+            project.write(file, &gone);
+        }
+        project.nub(&["add", "plain"]);
+        assert_eq!(project.load("t"), "1.1.0", "{file}");
+    }
+}
+
+/// Something else asks for it than what the lockfile was made for.
+#[test]
+fn a_changed_tag_is_resolved_again() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "t@1.1.0",
+            tag: "next",
+            source: "module.exports = '1.1.0';",
+            ..Default::default()
+        },
+        Package {
+            spec: "t@1.2.0",
+            source: "module.exports = '1.2.0';",
+            ..Default::default()
+        },
+        Package {
+            spec: "w@1.0.0",
+            dependencies: &["t@^1.0.0"],
+            source: "module.exports = require('t');",
+            ..Default::default()
+        },
+    ]);
+    let by_catalog = |tag| {
+        let catalogs = json!({ "packages": ["packages/*"], "catalog": { "t": tag } });
+        json!({ "dependencies": { "t": "catalog:" }, "workspaces": catalogs })
+    };
+    let latest = json!({ "dependencies": { "t": "latest" } });
+    let mut overridden = latest.clone();
+    overridden["overrides"] = json!({ "t": "next" });
+    let of_a_package = |tag| {
+        let overrides = json!({ "t": tag });
+        json!({ "dependencies": { "w": "1.0.0" }, "overrides": overrides })
+    };
+    for (before, after) in [
+        (json!({ "dependencies": { "t": "next" } }), latest.clone()),
+        (by_catalog("next"), by_catalog("latest")),
+        (overridden, latest),
+        (of_a_package("next"), of_a_package("latest")),
+    ] {
+        let project = registry.project();
+        for (mut manifest, version) in [(before.clone(), "1.1.0"), (after, "1.2.0")] {
+            manifest["name"] = "app".into();
+            manifest["packageManager"] = "bun@1.5.0".into();
+            project.write("package.json", &manifest.to_string());
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            let name = manifest["dependencies"].as_object().unwrap().keys().next();
+            assert_eq!(project.load(name.unwrap()), version, "{before}");
+        }
+    }
+    // A version isn't a tag. A merge of two lockfiles can leave another one locked for it.
+    let project = registry.project();
+    for version in ["1.2.0", "1.1.0"] {
+        project.depend_on("bun@1.5.0", json!({ "t": version }));
+        if project.dir.join("bun.lock").exists() {
+            let lockfile = project.read("bun.lock");
+            let merged = lockfile.replace(r#""t": "1.2.0""#, r#""t": "1.1.0""#);
+            assert_ne!(merged, lockfile);
+            project.write("bun.lock", &merged);
+        }
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("t"), version);
+    }
+}
+
+/// npm and Bun leave `*` at a prerelease that it is locked at, for a peer too, and so do Nub's
+/// own projects. pnpm takes the newest release.
+#[test]
+fn a_star_stays_at_a_locked_prerelease_until_an_update() {
+    let package = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("early@1.0.0-rc.1"),
+        package("early@1.0.0"),
+        package("plain@1.0.0"),
+    ]);
+    let on = |range| json!({ "early": range });
+    // One that YAML quotes, as it does `*`.
+    let first = ">=1.0.0-rc.1 <1.0.0-rc.2";
+    for (file, manager) in FORMATS {
+        let project = registry.workspace(
+            manager,
+            &json!({ "dependencies": on("1.0.0-rc.1") }),
+            &[
+                ("a", json!({ "dependencies": on(first) })),
+                ("b", json!({ "peerDependencies": on(first) })),
+            ],
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        for file in [file, "packages/a/package.json", "packages/b/package.json"] {
+            let locked_since = project.read(file).replace(first, "*");
+            project.write(file, &locked_since);
+        }
+        project.nub(&["add", "-W", "plain"]);
+        if file == "pnpm-lock.yaml" {
+            assert_eq!(project.member("a").load("early"), "1.0.0", "{file}");
+            continue;
+        }
+        assert_eq!(project.member("a").load("early"), "1.0.0-rc.1", "{file}");
+        for release in [&archive_path("early", "1.0.0"), "early@1.0.0:"] {
+            assert!(!project.read(file).contains(release), "{file}");
+        }
+        project.nub(&["update", "-r"]);
+        assert_eq!(project.member("a").load("early"), "1.0.0", "{file}");
     }
 }
 

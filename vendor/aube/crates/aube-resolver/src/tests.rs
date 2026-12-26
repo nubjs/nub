@@ -1065,6 +1065,47 @@ fn test_pick_version_falls_through_when_latest_outside_range() {
     assert_eq!(result.version, "1.1.0");
 }
 
+/// As in npm, pnpm, and Bun 1.5.
+#[test]
+fn a_star_takes_the_prerelease_that_latest_names() {
+    let releases = ["0.9.0", "1.0.0-rc.1"];
+    let pick = |range, versions: &[&str], latest, locked, lowest| {
+        let packument = make_packument("foo", versions, latest);
+        let exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        let result = pick_version(&packument, range, locked, lowest, None, None, false, exempt);
+        match result {
+            PickResult::Found(it) => it.version.clone(),
+            other => format!("{other:?}"),
+        }
+    };
+    for range in ["*", ""] {
+        let pick = |versions, latest, locked| pick(range, versions, latest, locked, false);
+        assert_eq!(pick(&releases[1..], "1.0.0-rc.1", None), "1.0.0-rc.1");
+        assert_eq!(pick(&releases, "1.0.0-rc.1", None), "1.0.0-rc.1");
+        assert_eq!(pick(&releases, "0.9.0", None), "0.9.0");
+        // A tag that is left from a version that is gone.
+        assert_eq!(pick(&releases, "1.0.0-rc.2", None), "0.9.0");
+        // The locked one still fits.
+        assert_eq!(pick(&releases, "1.0.0-rc.1", Some("0.9.0")), "0.9.0");
+    }
+    assert_eq!(pick("*", &releases, "1.0.0-rc.1", None, true), "0.9.0");
+    assert_eq!(pick(">=0", &releases, "1.0.0-rc.1", None, false), "0.9.0");
+
+    for (versions, version) in [(&releases[..], "0.9.0"), (&releases[1..], "1.0.0-rc.1")] {
+        let mut packument = make_packument("foo", versions, "1.0.0-rc.1");
+        deprecate(&mut packument, "1.0.0-rc.1", "Gone");
+        let exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        let result = pick_version(&packument, "*", None, false, None, None, false, exempt);
+        assert_eq!(result.unwrap().version, version);
+    }
+
+    // The release age counts for it as it does for the tag. A release goes by the range.
+    let fresh = make_timed_packument("foo", &["1.0.0-rc.1"], &["1.0.0-rc.2"], "1.0.0-rc.2");
+    assert_eq!(pick_gated(&fresh, "*", true).unwrap().version, "1.0.0-rc.1");
+    let fresh = make_timed_packument("foo", &[], &["1.0.0", "1.1.0"], "1.1.0");
+    assert_eq!(pick_gated(&fresh, "*", false).unwrap().version, "1.0.0");
+}
+
 /// Mark `version` deprecated in an already-built test packument.
 fn deprecate(packument: &mut Packument, version: &str, reason: &str) {
     packument

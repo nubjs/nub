@@ -56,6 +56,7 @@ impl Resolver {
             dependency_policy: DependencyPolicy::default(),
             highest_locked_version: false,
             archives_by_version: false,
+            locked_tags: false,
             missing_integrity_read: false,
             peers_unlocked: false,
             preferred_versions: BTreeMap::new(),
@@ -136,6 +137,7 @@ impl Resolver {
                 dependency_policy: DependencyPolicy::default(),
                 highest_locked_version: false,
                 archives_by_version: false,
+                locked_tags: false,
                 missing_integrity_read: false,
                 peers_unlocked: false,
                 preferred_versions: BTreeMap::new(),
@@ -520,6 +522,13 @@ impl Resolver {
     /// npm made with `legacy-peer-deps` once the setting is off.
     pub fn with_peers_unlocked(mut self, value: bool) -> Self {
         self.peers_unlocked = value;
+        self
+    }
+
+    /// Keep the version that a dependency on a tag, such as `latest`, is locked at, although the
+    /// tag may name another by now. An override can give one too. An update still moves it.
+    pub fn with_locked_tags(mut self, value: bool) -> Self {
+        self.locked_tags = value;
         self
     }
 

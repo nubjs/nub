@@ -253,6 +253,12 @@ pub(crate) fn pick_version<'a>(
         classify_cutoff(ver, parsed) == AgeVerdict::Clears
     };
 
+    let is_met = || preferred.iter().any(|it| version_satisfies(it, range_str));
+    let range_str = match pick_lowest || is_met() {
+        true => range_str,
+        false => star_as_latest(packument, range_str),
+    };
+
     // Handle dist-tag references. If the requested range is a tag
     // name and the packument has that tag, use the tagged version
     // as the effective range. Special case `latest`: some registries
@@ -514,6 +520,24 @@ pub(crate) fn outranks(
         return live;
     }
     if lowest { v < cur_v } else { v > cur_v }
+}
+
+/// `latest` for a `*` where that names a prerelease, else `range_str`. No range admits one by
+/// itself, but npm, pnpm, and Bun 1.5 give `*` whatever `latest` names. A deprecated one gives
+/// way to a release, as in [`pick_version`].
+pub(crate) fn star_as_latest<'r>(packument: &Packument, range_str: &'r str) -> &'r str {
+    let latest = packument.dist_tags.get("latest");
+    let latest = latest.and_then(|latest| packument.versions.get(latest));
+    let is_taken = |it: &aube_registry::VersionMetadata| {
+        node_semver::Version::parse(&it.version).is_ok_and(|it| !it.pre_release.is_empty())
+            && (it.deprecated.is_none()
+                || aube_util::engine_context().takes_deprecated_latest
+                || highest_stable_version(packument).is_none())
+    };
+    match normalize_range(range_str) == "*" && latest.is_some_and(is_taken) {
+        true => "latest",
+        false => range_str,
+    }
 }
 
 /// True when `range_str` is a dist-tag reference (`latest`, `next`, a

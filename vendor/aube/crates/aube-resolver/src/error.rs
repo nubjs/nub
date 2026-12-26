@@ -1,6 +1,6 @@
 use crate::allowed_sources::SourceNotAllowedDetails;
 use crate::git_workspace::GitWorkspaceDetails;
-use crate::semver_util::highest_stable_version;
+use crate::semver_util::{highest_stable_version, star_as_latest};
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
 use crate::{AgeGateCause, AgeLimit, MinimumReleaseAge, ResolveTask, UndatedVersions};
 use aube_codes::errors::*;
@@ -498,6 +498,7 @@ fn range_names_prerelease(range: &str) -> bool {
 /// Falls back to the raw input when nothing matches — callers treat a
 /// subsequent semver parse failure as "skip, best-effort".
 fn resolve_dist_tag_range(packument: &Packument, range_str: &str) -> String {
+    let range_str = star_as_latest(packument, range_str);
     if let Some(tagged) = packument.dist_tags.get(range_str) {
         tagged.clone()
     } else if range_str == "latest"

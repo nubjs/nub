@@ -39,9 +39,9 @@ use crate::manifest_rewrite::rewrite_dependency;
 use crate::named_registry::{abandoned_packages, is_from, misplaced_packages};
 use crate::peer_context::{OwnPath, ProjectCopies, names_a_path, peers_in_scope};
 use crate::semver_util::{
-    AgeGateCause, AgeVerdict, PickResult, PublishTimes, Regime, classify_regime, is_newer,
-    is_semver_range, peer_version_range, pick_version, range_resolves_via_dist_tag,
-    sparse_pick_needs_refetch, version_satisfies,
+    AgeGateCause, AgeVerdict, PickResult, PublishTimes, Regime, classify_regime,
+    highest_stable_version, is_newer, is_semver_range, normalize_range, peer_version_range,
+    pick_version, range_resolves_via_dist_tag, sparse_pick_needs_refetch, version_satisfies,
 };
 use crate::workspace_spec::range_binds_member;
 use crate::{
@@ -1645,14 +1645,24 @@ impl<'a> ResolveDriver<'a> {
             kept.is_some_and(|kept| kept.iter().any(|version| version == ver))
                 || age.is_some_and(|age| age.exempts(&registry_name, ver, parsed))
         };
+        // pnpm 11 and 12 first look for a version within a range that a project declares, and
+        // that finds a release for `*` even where `latest` names a prerelease.
+        let member_pick = self.resolver.member_pick;
+        let prefers_release = task.is_root
+            && task.range == "*"
+            && matches!(member_pick, MemberPick::Pnpm11 | MemberPick::Pnpm12);
         let selected_pick = loop {
             let packument = self.resolver.cache.get(&package).ok_or_else(|| {
                 Error::Registry(registry_name.clone(), "packument not in cache".to_string())
             })?;
             let undated = self.undated_versions(&package);
+            let range = match prefers_release && highest_stable_version(packument).is_some() {
+                true => ">=0.0.0",
+                false => &task.range,
+            };
             let pick = pick_version(
                 packument,
-                &task.range,
+                range,
                 &preferred,
                 pick_lowest,
                 cutoff_for_pkg,
@@ -5198,38 +5208,43 @@ impl<'a> ResolveDriver<'a> {
                 .then(|| self.reused_edge(name, edge, None));
         };
         let (picked, below) = self.enter_override(name, declared, above);
+        let previous = self.resolver.override_selection.pick(
+            &self.previous_override_rules,
+            name,
+            declared,
+            declared,
+            above,
+        );
         let package = self.locked_index.alias_target(name, edge).unwrap_or(name);
+        let npm = self.resolver.peer_hoisting == PeerHoisting::Npm;
+        let held = || self.existing?.dependency(locked_pkg, name);
+        // What a tag names now says nothing about the version it was locked at. npm's
+        // lockfile records no overrides, and npm takes any version for a tag.
+        let holds_tag = |tag: &str| {
+            self.resolver.locked_tags
+                && aube_util::pkg::is_tag(tag)
+                && (npm || previous == Some(tag))
+                && held().is_some_and(|it| it.local_source.is_none() && it.registry_name() == name)
+        };
         // Off a vulnerable version, the declared range is what leads to a patched one.
         // One with a package's workspace name is refused, whatever it is locked to.
-        if picked.is_some()
+        if picked.is_some_and(|value| !holds_tag(value))
             || is_vulnerable(package, edge, &self.resolver.vulnerable_ranges)
             || aube_lockfile::git_workspace_name(declared).is_some()
         {
             return Some(ReusedEdge::declared(declared));
         }
+        if picked.is_some() {
+            return Some(self.reused_edge(name, edge, Some(below)));
+        }
         if self.given_by_root(name, declared).is_some() {
             return Some(ReusedEdge::declared(declared));
         }
-        // npm's lockfile records no overrides, so one that is gone shows in a package that
-        // the declared range can't have picked.
-        let held = || self.existing?.dependency(locked_pkg, name);
-        if self.resolver.peer_hoisting == PeerHoisting::Npm
-            && held().is_some_and(|held| !can_stand_for(held, declared, None))
-        {
+        // One that is gone shows in a package that the declared range can't have picked.
+        if npm && held().is_some_and(|held| !can_stand_for(held, declared, None)) {
             return Some(ReusedEdge::declared(declared));
         }
-        let was_overridden = self
-            .resolver
-            .override_selection
-            .pick(
-                &self.previous_override_rules,
-                name,
-                declared,
-                declared,
-                above,
-            )
-            .is_some()
-            || self.held_nested_override(locked_pkg, name);
+        let was_overridden = previous.is_some() || self.held_nested_override(locked_pkg, name);
         // An npm or yarn lockfile records no overrides, so a source the package
         // does not declare is what tells that one put it there.
         let declares_the_source = || {
@@ -5395,24 +5410,55 @@ impl<'a> ResolveDriver<'a> {
         // (`x` from `npm:old@1` to `npm:new@1`) can keep a satisfying version. npm and
         // Bun can have bound another project's alias, which holds until the manifest or
         // an override asks for something else.
-        let shares_alias = matches!(
-            self.resolver.peer_hoisting,
-            PeerHoisting::Npm | PeerHoisting::Bun
-        ) && task.is_root
-            && specifier == task.original_specifier.as_deref()
-            && self.override_in(&self.previous_override_rules, task)
-                == self.override_in(&self.recorded_override_rules, task);
+        let declared = task.original_specifier.as_deref();
+        let asked_alike = |without_override: Option<&str>| {
+            let given = |rules| self.override_in(rules, task).or(without_override);
+            // pnpm's lockfile has what an override gives, and the others what is declared.
+            let is_recorded = specifier == declared
+                || specifier.is_some() && specifier == task.lockfile_specifier().as_deref();
+            task.is_root
+                && is_recorded
+                && self.catalog_entry_stands(graph, task)
+                && given(&self.previous_override_rules) == given(&self.recorded_override_rules)
+        };
+        let hoisting = self.resolver.peer_hoisting;
+        let shares_alias =
+            matches!(hoisting, PeerHoisting::Npm | PeerHoisting::Bun) && asked_alike(None);
+        // What a tag names now says nothing about the version it was locked at, and neither
+        // does `*` about a prerelease. pnpm looks a `*` up again. An override that gives the
+        // declared one changes nothing.
+        let holds_any = || {
+            let is_tag = self.resolver.locked_tags && aube_util::pkg::is_tag(&task.range);
+            let is_star = self.resolver.member_pick == MemberPick::Member
+                && normalize_range(&task.range) == "*";
+            (is_tag || is_star) && asked_alike(declared)
+        };
         (!pkg.in_bundle
             && pkg.local_source.is_none()
             && is_from(&self.resolver.client, pkg, task.registry.as_deref())
             && (shares_alias || pkg.registry_name() == task.registry_name())
-            && version_satisfies(&pkg.version, &task.range)
+            && (version_satisfies(&pkg.version, &task.range) || holds_any())
             && !is_vulnerable(
                 pkg.registry_name(),
                 &pkg.version,
                 &self.resolver.vulnerable_ranges,
             ))
         .then_some(pkg)
+    }
+
+    /// Whether a project's dependency on a catalog's entry finds there what `graph` records
+    /// of it. One that names no catalog does.
+    fn catalog_entry_stands(&self, graph: &LockfileGraph, task: &ResolveTask) -> bool {
+        let Some(declared) = task.original_specifier.as_deref() else {
+            return true;
+        };
+        match self.resolver.resolve_catalog_spec(&task.name, declared) {
+            Ok(None) => true,
+            Ok(Some((catalog, range))) => (graph.catalogs.get(&catalog))
+                .and_then(|entries| entries.get(&task.name))
+                .is_some_and(|entry| entry.specifier == range),
+            Err(_) => false,
+        }
     }
 
     /// What the override among `rules` that applies to a project's own dependency gives it.

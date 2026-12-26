@@ -79,6 +79,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[pnpm-filter-grammar]] — the pnpm filter grammar and its resolution algorithm
 - [[frozen-lockfile-checks]] — what each package manager's frozen install refuses, and how Nub follows it
 - [[installs-without-a-lockfile]] — what an install goes by when a project turns its lockfile off, and which lines turn it off
+- [[lockfile-rewrites]] — which lines of a lockfile npm and Bun change when a dependency is added, and how Nub follows them
 - [[pnpm-peer-copies]] — what keeps pnpm's count of a package's copies low, and how the compatibility database stays out of it
 - [[pnpm-named-registries]] — where pnpm keeps the registry a package comes from, and what tells two packages of one name apart
 - [[pnpm-settings-files]] — which file each pnpm reads a project's settings from, and where a switch to pnpm puts them
