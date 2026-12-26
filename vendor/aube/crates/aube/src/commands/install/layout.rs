@@ -1,10 +1,6 @@
-use super::lockfile_dir::guard_against_foreign_importers;
-use crate::diagnostic::IntoDiagnostic;
-use miette::{Context, miette};
+use miette::miette;
 
 pub(super) struct InstallLayoutConfig {
-    pub(super) lockfile_dir: std::path::PathBuf,
-    pub(super) lockfile_importer_key: String,
     pub(super) modules_dir_name: String,
     pub(super) aube_dir: std::path::PathBuf,
     /// Whether the install goes by a lockfile: the project's own, or the one kept for a
@@ -19,20 +15,15 @@ pub(super) struct InstallLayoutConfig {
 
 pub(super) fn resolve_install_layout(
     cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     lockfile_only: bool,
     strict_no_lockfile: bool,
 ) -> miette::Result<InstallLayoutConfig> {
-    let (lockfile_dir, lockfile_importer_key) =
-        resolve_lockfile_location(cwd, manifest, settings_ctx)?;
-
     let modules_dir_name = aube_settings::resolved::modules_dir(settings_ctx);
     let aube_dir = super::super::resolve_virtual_store_dir(settings_ctx, cwd);
 
     let has_lockfile = aube_settings::resolved::lockfile(settings_ctx);
-    let shared_workspace_lockfile =
-        aube_settings::resolved::shared_workspace_lockfile(settings_ctx);
+    let shared_workspace_lockfile = shares_lockfile(settings_ctx);
     let modules_dir_enabled = aube_settings::resolved::enable_modules_dir(settings_ctx);
     let lockfile_only_effective = lockfile_only || !modules_dir_enabled;
 
@@ -52,8 +43,6 @@ pub(super) fn resolve_install_layout(
     );
 
     Ok(InstallLayoutConfig {
-        lockfile_dir,
-        lockfile_importer_key,
         modules_dir_name,
         aube_dir,
         lockfile_enabled,
@@ -64,81 +53,20 @@ pub(super) fn resolve_install_layout(
     })
 }
 
-/// The directory `--lockfile-dir` / `lockfileDir` names, which may not be there yet. With
-/// `lockfile=false` no project shares one.
-pub(super) fn shared_lockfile_dir(
+/// The directory `lockfileDir` names, which may not be there yet.
+pub(crate) fn configured_lockfile_dir(
     cwd: &std::path::Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> Option<std::path::PathBuf> {
     aube_settings::resolved::lockfile_dir(settings_ctx)
-        .filter(|_| aube_settings::resolved::lockfile(settings_ctx))
-        .map(|dir| cwd.join(dir))
+        .map(|dir| aube_util::path::normalize_lexical(&cwd.join(dir)))
 }
 
-/// Resolve [`shared_lockfile_dir`] into the physical lockfile directory plus the
-/// importer key this project owns inside that lockfile.
-pub(super) fn resolve_lockfile_location(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<(std::path::PathBuf, String)> {
-    let location = match shared_lockfile_dir(cwd, settings_ctx) {
-        Some(resolved) => {
-            std::fs::create_dir_all(&resolved)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("lockfileDir: {}", resolved.display()))?;
-            let canon = std::fs::canonicalize(&resolved)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("lockfileDir: {}", resolved.display()))?;
-            let canon_cwd = std::fs::canonicalize(cwd).into_diagnostic()?;
-            if canon == canon_cwd {
-                (cwd.to_path_buf(), ".".to_string())
-            } else {
-                let key = pathdiff::diff_paths(&canon_cwd, &canon)
-                    .map(|p| {
-                        // Lockfile importer keys are portable forward-slash paths.
-                        let s = p.to_string_lossy().into_owned();
-                        if std::path::MAIN_SEPARATOR == '/' {
-                            s
-                        } else {
-                            s.replace(std::path::MAIN_SEPARATOR, "/")
-                        }
-                    })
-                    .ok_or_else(|| {
-                        miette!(
-                            "lockfile-dir {} cannot be related to project {}",
-                            canon.display(),
-                            canon_cwd.display()
-                        )
-                    })?;
-                (canon, key)
-            }
-        }
-        None => (cwd.to_path_buf(), ".".to_string()),
-    };
-
-    guard_lockfile_location(manifest, &location)?;
-    Ok(location)
-}
-
-/// Reject multi-project shared lockfiles before the resolver can rewrite
-/// someone else's importer entries.
-fn guard_lockfile_location(
-    manifest: &aube_manifest::PackageJson,
-    (lockfile_dir, lockfile_importer_key): &(std::path::PathBuf, String),
-) -> miette::Result<()> {
-    if lockfile_importer_key == "." {
-        return Ok(());
-    }
-    match aube_lockfile::parse_lockfile(lockfile_dir, manifest) {
-        Ok(graph) => {
-            guard_against_foreign_importers(lockfile_dir, lockfile_importer_key, &graph)
-                .map_err(miette::Report::new)?;
-        }
-        Err(aube_lockfile::Error::NotFound(_)) => {}
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
-    }
-    Ok(())
+/// Whether the projects of a workspace have one lockfile. In pnpm `lockfileDir` names the one
+/// for all of them, whatever `sharedWorkspaceLockfile` says.
+pub(crate) fn shares_lockfile(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    aube_settings::resolved::shared_workspace_lockfile(ctx)
+        || aube_settings::resolved::lockfile_dir(ctx).is_some()
 }
 
 /// Collapse persistent `enableModulesDir=false` onto lockfile-only mode and

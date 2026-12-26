@@ -237,6 +237,9 @@ pub fn local_dependency_drift(
         .filter(|rule| rule.replacement.is_some())
         .map(|rule| rule.target.name)
         .collect();
+    if let Some(reason) = moved_dependency(graph, context.project_root) {
+        return Some(reason);
+    }
     graph.packages.iter().find_map(|(dep_path, pkg)| {
         let (local, path) = compared_source(pkg)?;
         let read = context.manifests.0.get(path)?;
@@ -251,6 +254,23 @@ pub fn local_dependency_drift(
         }
         package_drift(graph, pkg, read, &overridden, context)
             .map(|reason| format!("{} ({}): {reason}", pkg.name, local.specifier()))
+    })
+}
+
+/// A project's own `file:` dependency that the lockfile has somewhere else, where nothing is.
+/// Versions up to 0.11.9 wrote such a path with `lockfileDir`.
+fn moved_dependency(graph: &LockfileGraph, project_root: &Path) -> Option<String> {
+    graph.importers.iter().find_map(|(importer, dependencies)| {
+        let directory = project_root.join(importer);
+        dependencies.iter().find_map(|dependency| {
+            let spec = dependency.specifier.as_deref()?;
+            let package = graph.packages.get(&dependency.dep_path)?;
+            let locked = package.local_source.as_ref()?;
+            let is_gone = !project_root.join(locked.path()?).exists();
+            let has_moved = is_gone && path_moved(spec, Some(locked), &directory, project_root);
+            let (name, locked) = (&dependency.name, locked.specifier());
+            has_moved.then(|| format!("{name}: manifest says {spec}, lockfile says {locked}"))
+        })
     })
 }
 
@@ -651,6 +671,29 @@ mod tests {
             },
         );
         assert!(moved.unwrap().contains("a: manifest says file:../other"));
+    }
+
+    #[test]
+    fn a_folder_that_the_lockfile_has_somewhere_else_is_drift() {
+        let locked_at = |folder: &str| {
+            drift_from("{}", &[], &[], &[], |graph| {
+                let dep = graph.packages.get_mut("dep@file+x").unwrap();
+                dep.local_source = Some(LocalSource::Directory(folder.into()));
+                let dep = aube_lockfile::DirectDep {
+                    name: "dep".into(),
+                    dep_path: "dep@file+x".into(),
+                    dep_type: aube_lockfile::DepType::Production,
+                    specifier: Some("file:./vendor/dep".into()),
+                };
+                graph.importers.insert(".".into(), vec![dep]);
+            })
+        };
+        assert_eq!(locked_at("vendor/dep"), None);
+        let moved = locked_at("locks/vendor/dep").unwrap();
+        assert!(
+            moved.contains("dep: manifest says file:./vendor/dep"),
+            "{moved}"
+        );
     }
 
     /// The lockfile records a local package as the project's extensions rewrite it. An install

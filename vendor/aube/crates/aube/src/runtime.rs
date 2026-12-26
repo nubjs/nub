@@ -824,7 +824,7 @@ pub(crate) fn lockfile_node_pin(
         )
         .chain(std::iter::once("pnpm-lock.yaml"))
         .any(|name| {
-            std::fs::read_to_string(project_dir.join(name))
+            aube_lockfile::read_lockfile(&project_dir.join(name))
                 .map(|s| s.contains("specifier: runtime:"))
                 .unwrap_or(false)
         });

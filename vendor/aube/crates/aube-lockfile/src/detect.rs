@@ -52,6 +52,7 @@
 //! [`Embedder::canonical_lockfile_always_wins`]: aube_util::Embedder::canonical_lockfile_always_wins
 
 use crate::io::{Error, LockfileKind, lockfile_candidates, refine_yarn_kind};
+use crate::place::{kept_lockfile_dir, on_disk};
 use std::path::Path;
 
 /// Whether `name` is one of the active embedder's self-names — the names whose
@@ -324,10 +325,16 @@ pub fn resolve_project_lockfile_kind(project_dir: &Path) -> Result<ResolvedLockf
     }
 }
 
-/// The lockfiles in `project_dir`, of whichever package manager, by precedence.
+/// The lockfiles of the project in `project_dir`, of whichever package manager, by
+/// precedence. One that is only kept for it is none of its own.
 pub fn existing_lockfiles(project_dir: &Path) -> Vec<(std::path::PathBuf, LockfileKind)> {
+    let kept = kept_lockfile_dir(project_dir).is_some();
     lockfile_candidates(project_dir, /*include_aube=*/ true)
         .into_iter()
+        .map(|(path, kind)| match kept {
+            true => (path, kind),
+            false => (on_disk(&path).into_owned(), kind),
+        })
         .filter(|(path, _)| path.exists())
         .collect()
 }

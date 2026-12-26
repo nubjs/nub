@@ -50,7 +50,7 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
     // existence check matches what `write_lockfile` will produce.
     let aube_lock_name = aube_lockfile::aube_lock_filename(&cwd);
     let aube_lock = cwd.join(&aube_lock_name);
-    if aube_lock.exists() && !args.force {
+    if aube_lockfile::on_disk(&aube_lock).exists() && !args.force {
         return Err(miette!(
             "{aube_lock_name} already exists\n\
              Remove it first, or pass --force to overwrite"

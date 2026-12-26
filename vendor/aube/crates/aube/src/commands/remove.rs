@@ -341,7 +341,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // The follow-up install runs frozen after a prune, which skips recording
     // the pnpm pin, so record it first.
     if used_lockfile_prune {
-        install::sync_package_manager_pin(&cwd, &cwd, opts.network_mode).await;
+        install::sync_package_manager_pin(&cwd, opts.network_mode).await;
     }
     // pnpm runs `postuninstall` before it reports an unapproved build.
     let mut ignored_builds = None;
@@ -383,7 +383,7 @@ async fn check_remaining_versions(
         if !remaining.contains_key(home) {
             let manifest = aube_manifest::PackageJson::from_path(&home.join("package.json"));
             let manifest = manifest.unwrap_or_default();
-            let Ok(graph) = install::read_active_lockfile(home, &manifest) else {
+            let Ok(graph) = aube_lockfile::parse_lockfile(home, &manifest) else {
                 return Ok(false);
             };
             remaining.insert(home, graph);

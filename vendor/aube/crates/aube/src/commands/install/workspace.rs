@@ -499,10 +499,7 @@ pub fn unshared_lockfile_workspace_root(project_dir: &Path) -> Option<PathBuf> {
 /// lockfile per project (`sharedWorkspaceLockfile: false`).
 pub(crate) fn per_project_lockfile_root(project_dir: &Path) -> Option<PathBuf> {
     let root = crate::dirs::find_workspace_root(project_dir)?;
-    let shared = crate::commands::with_settings_ctx(
-        &root,
-        aube_settings::resolved::shared_workspace_lockfile,
-    );
+    let shared = crate::commands::with_settings_ctx(&root, super::shares_lockfile);
     (!shared).then_some(root)
 }
 
@@ -538,10 +535,7 @@ pub(crate) fn parse_installed_graph(
 ) -> Result<aube_lockfile::LockfileGraph, aube_lockfile::Error> {
     let unshared_root = unshared_lockfile_workspace_root(project_dir);
     let per_project = unshared_root.is_none()
-        && !crate::commands::with_settings_ctx(
-            project_dir,
-            aube_settings::resolved::shared_workspace_lockfile,
-        );
+        && !crate::commands::with_settings_ctx(project_dir, super::shares_lockfile);
     let (mut graph, kind) = match unshared_root
         .as_ref()
         .and_then(|root| Some((root, workspace_importer_path(root, project_dir).ok()?)))
@@ -979,26 +973,10 @@ pub(crate) fn order_lifecycle_manifests(
 /// filtered installs (`aube install --filter <pkg>`); `None` writes every
 /// importer. See [`per_project_write_selection`] for how the selection is
 /// derived and why a filtered command must not touch the root lockfile.
+///
+/// `rewrite` writes each member's file even when its resolved graph is
+/// unchanged (`--fix-lockfile`).
 pub(super) fn write_per_project_lockfiles(
-    workspace_root: &std::path::Path,
-    graph: &aube_lockfile::LockfileGraph,
-    workspace_manifests: &[(String, aube_manifest::PackageJson)],
-    fallback_kind: aube_lockfile::LockfileKind,
-    write_selection: Option<&std::collections::BTreeSet<String>>,
-) -> miette::Result<()> {
-    write_per_project_lockfiles_with(
-        workspace_root,
-        graph,
-        workspace_manifests,
-        fallback_kind,
-        write_selection,
-        false,
-    )
-}
-
-/// [`write_per_project_lockfiles`], where `rewrite` writes each member's file
-/// even when its resolved graph is unchanged (`--fix-lockfile`).
-pub(super) fn write_per_project_lockfiles_with(
     workspace_root: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     workspace_manifests: &[(String, aube_manifest::PackageJson)],
@@ -1242,8 +1220,15 @@ mod per_project_lockfile_tests {
 
         // Fallback kind is the workspace default (aube's own) — what an
         // install with no root lockfile would pass.
-        write_per_project_lockfiles(root.path(), &graph, &manifests, LockfileKind::Aube, None)
-            .unwrap();
+        write_per_project_lockfiles(
+            root.path(),
+            &graph,
+            &manifests,
+            LockfileKind::Aube,
+            None,
+            false,
+        )
+        .unwrap();
 
         // `lib`: pnpm lockfile is rewritten in place, no aube-lock.yaml.
         assert!(
@@ -1278,8 +1263,15 @@ mod per_project_lockfile_tests {
             ("packages/fresh".to_string(), manifest("@test/fresh")),
         ];
 
-        write_per_project_lockfiles(root.path(), &graph, &manifests, LockfileKind::Pnpm, None)
-            .unwrap();
+        write_per_project_lockfiles(
+            root.path(),
+            &graph,
+            &manifests,
+            LockfileKind::Pnpm,
+            None,
+            false,
+        )
+        .unwrap();
 
         assert!(
             pkg_dir.join("pnpm-lock.yaml").exists(),
@@ -1324,6 +1316,7 @@ mod per_project_lockfile_tests {
             &manifests,
             LockfileKind::Aube,
             Some(&selection),
+            false,
         )
         .unwrap();
 
@@ -1373,8 +1366,15 @@ mod per_project_lockfile_tests {
             ("packages/lib".to_string(), manifest("@test/lib")),
         ];
 
-        write_per_project_lockfiles(root.path(), &graph, &manifests, LockfileKind::Aube, None)
-            .unwrap();
+        write_per_project_lockfiles(
+            root.path(),
+            &graph,
+            &manifests,
+            LockfileKind::Aube,
+            None,
+            false,
+        )
+        .unwrap();
 
         // Root: its own pnpm-lock.yaml is (re)written at the workspace
         // root, format preserved — no aube-lock.yaml beside it.
@@ -1415,8 +1415,15 @@ mod per_project_lockfile_tests {
             ("packages/lib".to_string(), manifest("@test/lib")),
         ];
 
-        write_per_project_lockfiles(root.path(), &graph, &manifests, LockfileKind::Aube, None)
-            .unwrap();
+        write_per_project_lockfiles(
+            root.path(),
+            &graph,
+            &manifests,
+            LockfileKind::Aube,
+            None,
+            false,
+        )
+        .unwrap();
 
         // No root lockfile of any kind — the root isn't a project.
         assert!(
@@ -1484,8 +1491,15 @@ mod member_graph_merge_tests {
             (".".to_string(), manifest("root")),
             ("packages/app".to_string(), manifest("@test/app")),
         ];
-        write_per_project_lockfiles(root.path(), &full, &manifests, LockfileKind::Aube, None)
-            .unwrap();
+        write_per_project_lockfiles(
+            root.path(),
+            &full,
+            &manifests,
+            LockfileKind::Aube,
+            None,
+            false,
+        )
+        .unwrap();
 
         // Simulate the warm/fresh path: only the root importer is loaded.
         let mut root_only = LockfileGraph {
@@ -1576,8 +1590,15 @@ mod member_graph_merge_tests {
             ("packages/a".to_string(), manifest("a")),
             ("packages/b".to_string(), manifest("b")),
         ];
-        write_per_project_lockfiles(root.path(), &full, &manifests, LockfileKind::Pnpm, None)
-            .unwrap();
+        write_per_project_lockfiles(
+            root.path(),
+            &full,
+            &manifests,
+            LockfileKind::Pnpm,
+            None,
+            false,
+        )
+        .unwrap();
 
         let written =
             std::fs::read_to_string(root.path().join("packages/b/pnpm-lock.yaml")).unwrap();
@@ -1653,7 +1674,8 @@ mod member_graph_merge_tests {
             (".".to_string(), manifest("root")),
             ("../app".to_string(), manifest("app")),
         ];
-        write_per_project_lockfiles(&root, &full, &manifests, LockfileKind::Pnpm, None).unwrap();
+        write_per_project_lockfiles(&root, &full, &manifests, LockfileKind::Pnpm, None, false)
+            .unwrap();
         let written = std::fs::read_to_string(tmp.path().join("app/pnpm-lock.yaml")).unwrap();
         assert!(
             written.contains("version: file:../workspace/vendor/dep"),
@@ -1858,6 +1880,7 @@ mod member_graph_merge_tests {
             &manifests[1..],
             LockfileKind::Pnpm,
             None,
+            false,
         )
         .unwrap();
         let written =

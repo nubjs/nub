@@ -798,6 +798,7 @@ impl NamedRequests {
 pub(crate) async fn run_pnpmfile_pre_resolution(
     paths: &[std::path::PathBuf],
     cwd: &std::path::Path,
+    cli_flags: &[(String, String)],
     existing: Option<&aube_lockfile::LockfileGraph>,
     manifest: &aube_manifest::PackageJson,
     importer_ids: &[String],
@@ -822,20 +823,20 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
         aube_store::dirs::store_dir()
             .and_then(|p| p.parent()?.parent().map(std::path::Path::to_path_buf))
     });
-    // Only read when there is no lockfile to project — the settings a
-    // hook sees then are the ones pnpm stamps into its synthesized
-    // empty lockfile. When a lockfile exists its own `settings:` header
-    // is authoritative and this is never consulted.
-    let settings = if existing.is_some() {
-        // Unread on this arm: with a lockfile to project, the synthesized
-        // object it feeds is never built.
-        aube_lockfile::LockfileSettings::default()
-    } else {
-        with_settings_ctx(cwd, super::install::settings::recorded_settings)
-    };
+    // The settings are only read when there is no lockfile to project — the
+    // ones a hook sees then are what pnpm stamps into its synthesized empty
+    // lockfile. When a lockfile exists its own `settings:` header is
+    // authoritative and these are never consulted.
+    let (lockfile_dir, settings) = with_settings_ctx_and_cli(cwd, cli_flags, |ctx| {
+        (
+            super::install::configured_lockfile_dir(cwd, ctx),
+            super::install::settings::recorded_settings(ctx),
+        )
+    });
     let ctx = crate::pnpmfile::PreResolutionContext::from_existing(
         crate::pnpmfile::PreResolutionInputs {
-            lockfile_dir: cwd,
+            project_dir: cwd,
+            lockfile_dir: lockfile_dir.as_deref().unwrap_or(cwd),
             store_dir: store_dir.as_deref(),
             existing,
             manifest,
@@ -866,10 +867,10 @@ impl ResolveHooks {
         locked: Option<&aube_lockfile::LockfileGraph>,
         manifest: &aube_manifest::PackageJson,
     ) -> miette::Result<(aube_resolver::Resolver, Self)> {
-        let paths = flags.resolve(cwd)?.ordered();
+        let paths = flags.resolve(cwd, &[])?.ordered();
         // The importer ids count only when there is no lockfile at all, where an
         // empty list means the root.
-        run_pnpmfile_pre_resolution(&paths, cwd, locked, manifest, &[]).await?;
+        run_pnpmfile_pre_resolution(&paths, cwd, &[], locked, manifest, &[]).await?;
         let host = crate::pnpmfile::ReadPackageHostChain::spawn(&paths, cwd)
             .await
             .wrap_err("failed to start pnpmfile readPackage host")?;

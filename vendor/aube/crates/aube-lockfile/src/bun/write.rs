@@ -40,7 +40,7 @@ pub fn write(
 /// frozen install refuses an entry that no package asks for, so the package has to list
 /// these. Bun reads one entry of a package that has several, so all of them do.
 fn repairs_alone<'g>(
-    tree: &BTreeMap<Vec<String>, String>,
+    tree: &place::Places,
     canonical: &BTreeMap<String, &'g LockedPackage>,
     roots: &[place::Root],
 ) -> BTreeSet<(String, &'g str)> {

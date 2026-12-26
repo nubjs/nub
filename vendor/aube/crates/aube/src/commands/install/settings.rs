@@ -558,7 +558,7 @@ pub(super) fn resolve_peers_from_workspace_root(ctx: &aube_settings::ResolveCtx<
 
 /// Whether each project has a lockfile of its own.
 pub(super) fn resolve_lockfile_per_project(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    !aube_settings::resolved::shared_workspace_lockfile(ctx)
+    !super::shares_lockfile(ctx)
 }
 
 /// The compatibility database's optional peers for a layout that needs them. Under the
@@ -996,7 +996,7 @@ pub(crate) async fn finalize_lockfile_graph(
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
-    let pnpmfiles = pnpmfile_flags.resolve(cwd)?;
+    let pnpmfiles = pnpmfile_flags.resolve(cwd, &[])?;
     stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await;
     crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     Ok(())
@@ -2384,7 +2384,7 @@ mod finalize_lockfile_graph_tests {
             return;
         }
         // Resolving the local pnpmfiles reaches the cwd-default arm of
-        // `Pnpmfiles::resolve`, whose gate is a process-global shared with
+        // `PnpmfileFlags::resolve`, whose gate is a process-global shared with
         // pnpmfile's own tests across this one lib test binary.
         let _lock = crate::pnpmfile::default_gate_lock();
         let dir = tempfile::tempdir().unwrap();

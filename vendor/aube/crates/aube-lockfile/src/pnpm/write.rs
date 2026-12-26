@@ -5,6 +5,7 @@ use super::dep_path::{
 use super::format::to_pnpm_yaml;
 use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
 use crate::patch_groups::PatchResolveError;
+use crate::place::Frame;
 use crate::{
     BundledDeclaration, DepType, Error, LocalSource, LockedPackage, LockfileGraph,
     LockfileSettings, link_from_importer,
@@ -154,6 +155,17 @@ pub(super) fn build(
     // importers' manifests (read best-effort from disk, same pattern
     // as the bun writer). Key: `name@version` → importer path.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // Every path but a project's `link:` starts where the file is.
+    let frame = Frame::writing(path);
+    let path_in_file = |path: &str| match &frame {
+        Some(frame) => frame.path(path),
+        None => path.to_string(),
+    };
+    let source_in_file = |local: &LocalSource| {
+        let source = local.pnpm_specifier();
+        let moved = frame.as_ref().and_then(|it| it.source(&source));
+        moved.unwrap_or(source)
+    };
     let mut workspace_member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: BTreeMap<&str, PackageJson> = BTreeMap::new();
     // `workspace:` reaches the root too.
@@ -260,7 +272,7 @@ pub(super) fn build(
             })?;
             let own = pkg.registry_name();
             let hash = dep_path_tail(key.split('(').next()?, &pkg.name);
-            let spec = format!("{own}@{}", local.pnpm_specifier());
+            let spec = format!("{own}@{}", source_in_file(local));
             Some([own, &pkg.name].map(|name| (format!("{name}@{hash}"), spec.clone())))
         })
         .flatten()
@@ -276,11 +288,11 @@ pub(super) fn build(
             let peers = key.find('(').map_or("", |i| &key[i..]);
             format!(
                 "{}{}",
-                local.pnpm_specifier(),
+                source_in_file(local),
                 rewrite_peer_suffix(peers, &peer_suffix_to_spec)
             )
         }
-        _ => local.pnpm_specifier(),
+        _ => source_in_file(local),
     };
     // An edge to a package keyed by a name the edge doesn't have says which:
     // `db: '@acme/database@file:packages/database'`.
@@ -505,7 +517,7 @@ pub(super) fn build(
             importer.skipped_optional_dependencies = Some(map);
         }
 
-        importers.insert(importer_path.clone(), importer);
+        importers.insert(path_in_file(importer_path), importer);
     }
 
     // pnpm v9 splits the lockfile into two sections:
@@ -546,7 +558,7 @@ pub(super) fn build(
             Some(LocalSource::Link(_)) | Some(LocalSource::Exec(_)) => continue,
             Some(local) => {
                 let name = key_name(pkg, native_pnpm_aliases);
-                format!("{name}@{}", local.pnpm_specifier())
+                format!("{name}@{}", source_in_file(local))
             }
             None => {
                 if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
@@ -641,7 +653,7 @@ pub(super) fn build(
             Some(local @ LocalSource::Directory(_)) => Some(WritableResolution {
                 integrity: None,
                 git_hosted: false,
-                directory: Some(local.pnpm_path()),
+                directory: Some(path_in_file(&local.pnpm_path())),
                 tarball: None,
                 commit: None,
                 repo: None,
@@ -653,7 +665,7 @@ pub(super) fn build(
                 integrity: pkg.integrity.clone(),
                 git_hosted: false,
                 directory: None,
-                tarball: Some(format!("file:{}", local.pnpm_path())),
+                tarball: Some(source_in_file(local)),
                 commit: None,
                 repo: None,
                 type_: None,
@@ -664,7 +676,7 @@ pub(super) fn build(
             Some(local @ LocalSource::Portal(_)) => Some(WritableResolution {
                 integrity: None,
                 git_hosted: false,
-                directory: Some(local.pnpm_path()),
+                directory: Some(path_in_file(&local.pnpm_path())),
                 tarball: None,
                 commit: None,
                 repo: None,
@@ -1103,13 +1115,15 @@ pub(super) fn build(
                                 (Some(hash), Some(path)) => {
                                     WritablePatchedDependency::HashAndPath {
                                         hash: hash.clone(),
-                                        path: path.clone(),
+                                        path: path_in_file(path),
                                     }
                                 }
                                 (Some(hash), None) => {
                                     WritablePatchedDependency::HashOnly { hash: hash.clone() }
                                 }
-                                (None, Some(path)) => WritablePatchedDependency::Bare(path.clone()),
+                                (None, Some(path)) => {
+                                    WritablePatchedDependency::Bare(path_in_file(path))
+                                }
                                 // Selector came from the union of both maps;
                                 // it must appear in at least one.
                                 (None, None) => unreachable!(

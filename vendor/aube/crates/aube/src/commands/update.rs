@@ -221,7 +221,7 @@ async fn run_inner(
         Some(ws) if ws != cwd && resolve_shared_workspace_lockfile(&ws) => ws,
         _ => cwd.clone(),
     };
-    let update = Update::at(root, &args, depth, args.pnpmfile_flags().anchored(&cwd))?;
+    let update = Update::at(root, &args, depth)?;
     match update.plan(&cwd, manifest, recursive).await? {
         Planned::Update(project) => update.apply(vec![*project]).await?,
         Planned::Nothing => return Ok(None),
@@ -264,7 +264,6 @@ struct Update<'a> {
     root: PathBuf,
     /// The manifest at `root`.
     manifest: PackageJson,
-    pnpmfile: crate::pnpmfile::PnpmfileFlags,
     lockfile: Option<LockfileGraph>,
     catalogs: super::CatalogMap,
     ignored_optional: BTreeSet<String>,
@@ -335,12 +334,7 @@ impl ProjectUpdate {
 }
 
 impl<'a> Update<'a> {
-    fn at(
-        root: PathBuf,
-        args: &'a UpdateArgs,
-        depth: usize,
-        pnpmfile: crate::pnpmfile::PnpmfileFlags,
-    ) -> miette::Result<Self> {
+    fn at(root: PathBuf, args: &'a UpdateArgs, depth: usize) -> miette::Result<Self> {
         let manifest = super::load_manifest_or_default(&root)?;
         let (workspace, _) = aube_manifest::workspace::load_both(&root).unwrap_or_default();
         let lockfile_kind = super::lockfile_kind_for_write(&root)?;
@@ -372,7 +366,6 @@ impl<'a> Update<'a> {
         Ok(Update {
             args,
             depth,
-            pnpmfile,
             lockfile,
             catalogs: super::load_workspace_catalogs(&root)?,
             ignored_optional: aube_manifest::effective_ignored_optional_dependencies(
@@ -1197,7 +1190,7 @@ impl<'a> Update<'a> {
         let (mut resolver, hooks) = super::ResolveHooks::attach(
             resolver,
             &self.root,
-            &self.pnpmfile,
+            &args.pnpmfile_flags(),
             self.lockfile.as_ref(),
             &self.manifest,
         )
@@ -1416,7 +1409,8 @@ impl<'a> Update<'a> {
             .iter()
             .find(|project| project.importer == ".")
             .map_or(&self.manifest, |project| &project.manifest);
-        install::finalize_lockfile_graph(&self.root, &mut graph, manifest, &self.pnpmfile).await?;
+        let pnpmfile = args.pnpmfile_flags();
+        install::finalize_lockfile_graph(&self.root, &mut graph, manifest, &pnpmfile).await?;
         super::write_and_log_lockfile(&self.root, &graph, manifest)?;
         Ok(())
     }
@@ -2432,8 +2426,7 @@ async fn run_filtered(
 
         super::retarget_cwd(&root)?;
         let lock = super::take_install_project_lock(&root)?;
-        let pnpmfile = args.pnpmfile_flags().anchored(&root);
-        let update = Update::at(root, &args, depth, pnpmfile)?;
+        let update = Update::at(root, &args, depth)?;
         let mut projects = Vec::new();
         for pkg in matched {
             match update
@@ -2543,7 +2536,7 @@ fn record_recursive_catalog_choices(
 }
 
 fn resolve_shared_workspace_lockfile(cwd: &std::path::Path) -> bool {
-    super::with_settings_ctx(cwd, aube_settings::resolved::shared_workspace_lockfile)
+    super::with_settings_ctx(cwd, super::install::shares_lockfile)
 }
 
 /// `updated` (the resolve of the projects an update covers, with its own top-level

@@ -161,7 +161,8 @@ fn resolve_target(cwd: &Path) -> WriteTarget {
     let ctx = aube_util::engine_context();
     let since = aube_util::pnpm_yaml_since(EXCLUDE_KEY);
     let read_there = ctx.read_branded_pnpm_config && ctx.pnpm_reaches(since);
-    if read_there && cwd.join("pnpm-lock.yaml").is_file() {
+    let lockfile = cwd.join("pnpm-lock.yaml");
+    if read_there && aube_lockfile::on_disk(&lockfile).is_file() {
         return WriteTarget::WorkspaceYaml(cwd.join("pnpm-workspace.yaml"));
     }
     WriteTarget::Npmrc

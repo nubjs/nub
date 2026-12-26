@@ -41,7 +41,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 pub const PNPMFILE_MJS_NAME: &str = ".pnpmfile.mjs";
 pub const PNPMFILE_CJS_NAME: &str = ".pnpmfile.cjs";
 
-/// Whether [`Pnpmfiles::resolve`] reads the `pnpmfile` / `globalPnpmfile`
+/// Whether [`PnpmfileFlags::resolve`] reads the `pnpmfile` / `globalPnpmfile`
 /// settings and probes the cwd-default `.pnpmfile.mjs` / `.pnpmfile.cjs`.
 /// Sourced from the engine context; defaults to `true` (upstream
 /// behavior). An embedder whose active package manager isn't pnpm — and
@@ -104,9 +104,9 @@ const HOOK_STDOUT_SENTINEL: &str = "__AUBE_HOOK_STDOUT__ ";
 /// (one path or several), else the cwd-default `.pnpmfile.mjs` (preferred)
 /// or `.pnpmfile.cjs`. A named file replaces the default rather than joining
 /// it. The global one is `--global-pnpmfile`, else the `globalPnpmfile`
-/// setting. A named path resolves against `cwd` (`~/` against the home
-/// directory), and a named file that is missing is an error, as in pnpm 10
-/// and 11; only the default may be absent.
+/// setting. [`Folders`] says where they are looked for, `~/` being the home
+/// directory. A named file that is missing is an error, as in pnpm; only the
+/// default may be absent.
 ///
 /// None run when `--ignore-pnpmfile` says so, or, with no such flag, the
 /// `ignorePnpmfile` setting. The engine context's `pnpmfile_default_enabled`
@@ -135,38 +135,24 @@ pub struct PnpmfileFlags {
     pub global: Option<PathBuf>,
 }
 
-impl PnpmfileFlags {
-    /// The pnpmfiles these flags select at `cwd`.
-    pub fn resolve(&self, cwd: &Path) -> Result<Pnpmfiles> {
-        Pnpmfiles::resolve(
-            cwd,
-            self.ignore,
-            self.local.as_deref(),
-            self.global.as_deref(),
-        )
-    }
+/// Where the pnpmfiles of the project at `cwd` are looked for. pnpm keeps them with the
+/// lockfile, so `lockfileDir` moves them.
+struct Folders {
+    default: PathBuf,
+    /// What a relative path in a flag or a setting starts from.
+    named: PathBuf,
+}
 
-    /// The same flags with relative paths anchored at `cwd`, for a command
-    /// that resolves them again from another directory (a workspace root
-    /// stamping a member's update). `~/` paths stay home-relative.
-    pub fn anchored(&self, cwd: &Path) -> Self {
-        let anchor = |path: &Option<PathBuf>| {
-            path.as_ref().map(|p| {
-                let home_relative = p
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("~/") || s.starts_with("~\\"));
-                if p.is_absolute() || home_relative {
-                    p.clone()
-                } else {
-                    cwd.join(p)
-                }
-            })
+impl Folders {
+    fn of(cwd: &Path, ctx: &aube_settings::ResolveCtx<'_>) -> Self {
+        let cwd = cwd.to_path_buf();
+        let default = crate::commands::install::configured_lockfile_dir(&cwd, ctx);
+        let default = default.unwrap_or_else(|| cwd.clone());
+        let named = match aube_util::engine_context().lockfile_dir_moves_named_pnpmfiles {
+            true => default.clone(),
+            false => cwd,
         };
-        Self {
-            ignore: self.ignore,
-            local: anchor(&self.local),
-            global: anchor(&self.global),
-        }
+        Self { default, named }
     }
 }
 
@@ -182,50 +168,47 @@ pub enum LockfileChecksum {
     Unchecked,
 }
 
-impl Pnpmfiles {
-    /// The pnpmfiles to run at `cwd`. `ignore` is `--ignore-pnpmfile[=BOOL]`.
-    pub fn resolve(
-        cwd: &Path,
-        ignore: Option<bool>,
-        cli: Option<&Path>,
-        cli_global: Option<&Path>,
-    ) -> Result<Self> {
-        let none_run = Self {
+impl PnpmfileFlags {
+    /// The pnpmfiles to run at `cwd`. `cli_flags` are the settings on the command line.
+    pub fn resolve(&self, cwd: &Path, cli_flags: &[(String, String)]) -> Result<Pnpmfiles> {
+        let none_run = Pnpmfiles {
             ignored: true,
-            ..Self::default()
+            ..Pnpmfiles::default()
         };
-        if ignore == Some(true) {
+        if self.ignore == Some(true) {
             return Ok(none_run);
         }
         let configured = pnpmfile_default_enabled();
-        let (local, global, ignored) = if configured {
-            crate::commands::with_settings_ctx(cwd, |ctx| {
+        let (folders, local, global, ignored) = if configured {
+            crate::commands::with_settings_ctx_and_cli(cwd, cli_flags, |ctx| {
                 (
+                    Folders::of(cwd, ctx),
                     aube_settings::resolved::pnpmfile(ctx),
                     aube_settings::resolved::global_pnpmfile(ctx),
                     aube_settings::resolved::ignore_pnpmfile(ctx),
                 )
             })
         } else {
-            (None, None, false)
+            let (default, named) = (cwd.to_path_buf(), cwd.to_path_buf());
+            (Folders { default, named }, None, None, false)
         };
-        if ignore.unwrap_or(ignored) {
+        if self.ignore.unwrap_or(ignored) {
             return Ok(none_run);
         }
-        Self::from_names(
-            cwd,
-            cli.map(|p| vec![p.to_path_buf()])
-                .or_else(|| local.map(|names| names.into_iter().map(PathBuf::from).collect())),
-            cli_global
-                .map(Path::to_path_buf)
-                .or_else(|| global.map(PathBuf::from)),
+        let local = local.map(|names| names.into_iter().map(PathBuf::from).collect());
+        Pnpmfiles::from_names(
+            &folders,
+            self.local.clone().map(|path| vec![path]).or(local),
+            self.global.clone().or(global.map(PathBuf::from)),
             configured,
             aube_util::home::user_home().as_deref(),
         )
     }
+}
 
+impl Pnpmfiles {
     fn from_names(
-        cwd: &Path,
+        folders: &Folders,
         local: Option<Vec<PathBuf>>,
         global: Option<PathBuf>,
         default_enabled: bool,
@@ -234,7 +217,7 @@ impl Pnpmfiles {
         // Every path here reaches a `node -e` shim that `require()`s it, and
         // Node cannot dereference a Windows verbatim path: `path.resolve(r"\\?\C:\…")`
         // mangles the prefix and the require dies with `EISDIR … lstat 'C:'`.
-        // `cwd` is sometimes canonicalized (and so verbatim), so strip on the
+        // A folder is sometimes canonicalized (and so verbatim), so strip on the
         // way out rather than trusting every producer.
         let plain = aube_util::path::strip_verbatim_prefix;
         let named = |name: &Path| {
@@ -243,7 +226,7 @@ impl Pnpmfiles {
                 .and_then(|n| n.strip_prefix("~/").or_else(|| n.strip_prefix("~\\")));
             let path = match (home_relative, home) {
                 (Some(rest), Some(home)) => home.join(rest),
-                _ => cwd.join(name),
+                _ => folders.named.join(name),
             };
             let path = plain(&path);
             if path.is_file() {
@@ -262,7 +245,10 @@ impl Pnpmfiles {
                 .map(PathBuf::as_path)
                 .map(&named)
                 .collect::<Result<_>>()?,
-            None if default_enabled => default_path(cwd).map(|p| plain(&p)).into_iter().collect(),
+            None if default_enabled => default_path(&folders.default)
+                .map(|p| plain(&p))
+                .into_iter()
+                .collect(),
             None => Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
@@ -844,6 +830,7 @@ pub struct PreResolutionContext<'a> {
 /// positionally: seven arguments of which three are paths and two are
 /// borrowed slices is a signature that invites a silent swap.
 pub struct PreResolutionInputs<'a> {
+    pub project_dir: &'a Path,
     pub lockfile_dir: &'a Path,
     pub store_dir: Option<&'a Path>,
     /// The on-disk lockfile graph, or `None` when there is none.
@@ -861,7 +848,7 @@ pub struct PreResolutionInputs<'a> {
 }
 
 impl<'a> PreResolutionContext<'a> {
-    /// Build the snapshot for `inputs.lockfile_dir`. Both
+    /// Build the snapshot for `inputs.project_dir`. Both
     /// `currentLockfile` and `wantedLockfile` are derived from the
     /// on-disk lockfile because at preResolution time they're identical
     /// — pnpm only diverges them after resolve has produced the wanted
@@ -874,6 +861,7 @@ impl<'a> PreResolutionContext<'a> {
     /// empty object. The error is logged.
     pub fn from_existing(inputs: PreResolutionInputs<'a>) -> Self {
         let PreResolutionInputs {
+            project_dir,
             lockfile_dir,
             store_dir,
             existing,
@@ -882,21 +870,18 @@ impl<'a> PreResolutionContext<'a> {
             settings,
             registries,
         } = inputs;
-        let empty =
-            || aube_lockfile::pnpm::hook_view::empty_lockfile_object(importer_ids, &settings);
+        use aube_lockfile::pnpm::hook_view;
+        let empty = || hook_view::empty_lockfile_object(project_dir, importer_ids, &settings);
         let lockfile = match existing {
-            Some(graph) => {
-                match aube_lockfile::pnpm::hook_view::lockfile_object(lockfile_dir, graph, manifest)
-                {
-                    Ok(value) => value,
-                    Err(e) => {
-                        tracing::warn!(
-                            "[pnpmfile] could not project the lockfile for preResolution: {e}"
-                        );
-                        empty()
-                    }
+            Some(graph) => match hook_view::lockfile_object(project_dir, graph, manifest) {
+                Ok(value) => value,
+                Err(e) => {
+                    tracing::warn!(
+                        "[pnpmfile] could not project the lockfile for preResolution: {e}"
+                    );
+                    empty()
                 }
-            }
+            },
             None => empty(),
         };
         let exists_current_lockfile = existing.is_some();
@@ -909,7 +894,7 @@ impl<'a> PreResolutionContext<'a> {
         // exactly that shape. Reading it off the projected object also leaves
         // one definition of empty rather than two that can drift.
         let exists_non_empty_wanted_lockfile =
-            existing.is_some() && !aube_lockfile::pnpm::hook_view::is_empty(&lockfile);
+            existing.is_some() && !hook_view::is_empty(&lockfile);
         Self {
             lockfile_dir,
             store_dir,
@@ -1428,7 +1413,7 @@ pub async fn exports_hooks(pnpmfile: &Path) -> Result<bool> {
 /// It lives at module scope, not inside `mod tests`, because the readers are
 /// NOT all in this file: every module of this crate shares one lib test binary,
 /// so `state`'s and `commands::install::settings`'s tests reach the same seam
-/// through [`Pnpmfiles::resolve`] and have to be able to take the same lock.
+/// through [`PnpmfileFlags::resolve`] and have to be able to take the same lock.
 ///
 /// Restoring the seam from a trailing statement is not enough on its own
 /// either: a panic mid-body would skip it and leak the flipped value into the
@@ -1506,12 +1491,19 @@ mod tests {
         }
     }
 
+    impl Folders {
+        fn both(dir: &Path) -> Self {
+            let (default, named) = (dir.to_path_buf(), dir.to_path_buf());
+            Self { default, named }
+        }
+    }
+
     /// The default is `.pnpmfile.mjs`, else `.pnpmfile.cjs`, and may be absent.
     #[test]
     fn the_default_pnpmfile_prefers_mjs_and_may_be_absent() {
         let dir = tempfile::tempdir().unwrap();
         let local = || {
-            Pnpmfiles::from_names(dir.path(), None, None, true, None)
+            Pnpmfiles::from_names(&Folders::both(dir.path()), None, None, true, None)
                 .unwrap()
                 .local
         };
@@ -1539,7 +1531,7 @@ mod tests {
             std::fs::write(file, "").unwrap();
         }
         let found = Pnpmfiles::from_names(
-            dir.path(),
+            &Folders::both(dir.path()),
             Some(vec!["a.cjs".into(), absolute.clone()]),
             Some("~/g.cjs".into()),
             true,
@@ -1555,7 +1547,7 @@ mod tests {
             ]
         );
         let twice = Pnpmfiles::from_names(
-            dir.path(),
+            &Folders::both(dir.path()),
             Some(vec!["a.cjs".into()]),
             Some("a.cjs".into()),
             true,
@@ -1566,7 +1558,7 @@ mod tests {
         // The list hooks run from is the list the checksum hashes, so a file
         // named twice is in it once.
         let repeated = Pnpmfiles::from_names(
-            dir.path(),
+            &Folders::both(dir.path()),
             Some(vec!["a.cjs".into(), "b.cjs".into(), "a.cjs".into()]),
             None,
             true,
@@ -1578,7 +1570,7 @@ mod tests {
             [dir.path().join("a.cjs"), dir.path().join("b.cjs")]
         );
         let missing = Pnpmfiles::from_names(
-            dir.path(),
+            &Folders::both(dir.path()),
             Some(vec!["missing.cjs".into()]),
             None,
             true,
@@ -1593,9 +1585,58 @@ mod tests {
             )
         );
         assert!(
-            Pnpmfiles::from_names(dir.path(), None, Some("missing.cjs".into()), true, None)
-                .is_err()
+            Pnpmfiles::from_names(
+                &Folders::both(dir.path()),
+                None,
+                Some("missing.cjs".into()),
+                true,
+                None
+            )
+            .is_err()
         );
+    }
+
+    /// `lockfileDir` takes the default pnpmfile with it, and the ones a project names
+    /// unless pnpm 12 runs it.
+    #[test]
+    fn lockfile_dir_moves_the_pnpmfiles() {
+        let _lock = default_gate_lock();
+        let _gate = DefaultGateGuard::set(true);
+        let named = PnpmfileFlags {
+            local: Some("a.cjs".into()),
+            global: Some("b.cjs".into()),
+            ignore: None,
+        };
+        // A folder for each case: a process reads an `.npmrc` once.
+        let run = |npmrc: &str, moves_named: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("locks")).unwrap();
+            for file in [PNPMFILE_CJS_NAME, "a.cjs", "b.cjs"] {
+                std::fs::write(dir.path().join(file), "").unwrap();
+                std::fs::write(dir.path().join("locks").join(file), "").unwrap();
+            }
+            std::fs::write(dir.path().join(".npmrc"), npmrc).unwrap();
+            aube_util::update_engine_context(|c| {
+                c.lockfile_dir_moves_named_pnpmfiles = moves_named;
+            });
+            let run = [PnpmfileFlags::default(), named.clone()].map(|flags| {
+                let run = flags.resolve(dir.path(), &[]).unwrap().ordered();
+                run.iter()
+                    .map(|path| path.strip_prefix(dir.path()).unwrap())
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            aube_util::update_engine_context(|c| c.lockfile_dir_moves_named_pnpmfiles = true);
+            run
+        };
+
+        let setting = "lockfile-dir=./locks\n";
+        let beside_the_lockfile = ["locks/.pnpmfile.cjs", "locks/b.cjs locks/a.cjs"];
+        assert_eq!(run("", true), [".pnpmfile.cjs", "b.cjs a.cjs"]);
+        assert_eq!(run(setting, true), beside_the_lockfile);
+        let of_pnpm_12 = ["locks/.pnpmfile.cjs", "b.cjs a.cjs"];
+        assert_eq!(run(setting, false), of_pnpm_12);
     }
 
     /// A non-pnpm embedder gates off the default and both settings; a path
@@ -1612,12 +1653,13 @@ mod tests {
             "pnpmfile=a.cjs\nglobal-pnpmfile=a.cjs\n",
         )
         .unwrap();
-        let resolve = |cli: Option<&Path>| Pnpmfiles::resolve(dir.path(), None, cli, None).unwrap();
-        assert_eq!(resolve(None), Pnpmfiles::default());
-        assert_eq!(
-            resolve(Some(Path::new("a.cjs"))).local,
-            [dir.path().join("a.cjs")]
-        );
+        let resolve = |flags: PnpmfileFlags| flags.resolve(dir.path(), &[]).unwrap();
+        assert_eq!(resolve(PnpmfileFlags::default()), Pnpmfiles::default());
+        let named = PnpmfileFlags {
+            local: Some("a.cjs".into()),
+            ..PnpmfileFlags::default()
+        };
+        assert_eq!(resolve(named).local, [dir.path().join("a.cjs")]);
     }
 
     /// `ignorePnpmfile` drops every pnpmfile, and `--ignore-pnpmfile[=BOOL]`
@@ -1633,11 +1675,12 @@ mod tests {
             std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
             dir
         };
-        let run = |dir: &tempfile::TempDir, flag: Option<bool>| {
-            Pnpmfiles::resolve(dir.path(), flag, None, None)
-                .unwrap()
-                .ordered()
-                .len()
+        let run = |dir: &tempfile::TempDir, ignore: Option<bool>| {
+            let flags = PnpmfileFlags {
+                ignore,
+                ..PnpmfileFlags::default()
+            };
+            flags.resolve(dir.path(), &[]).unwrap().ordered().len()
         };
         let plain = project("");
         assert_eq!(run(&plain, None), 1);
@@ -1662,9 +1705,10 @@ mod tests {
         // unopenable `\\?\\\?\C:\…` a blind prefix would build.
         let plain_dir = aube_util::path::strip_verbatim_prefix(dir.path());
         let verbatim = PathBuf::from(format!(r"\\?\{}", plain_dir.display()));
-        let default = Pnpmfiles::from_names(&verbatim, None, None, true, None).unwrap();
+        let default =
+            Pnpmfiles::from_names(&Folders::both(&verbatim), None, None, true, None).unwrap();
         let named = Pnpmfiles::from_names(
-            &verbatim,
+            &Folders::both(&verbatim),
             Some(vec!["hooks.cjs".into()]),
             Some("hooks.cjs".into()),
             true,

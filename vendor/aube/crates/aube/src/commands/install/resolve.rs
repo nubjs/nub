@@ -15,15 +15,11 @@ use std::path::Path;
 
 use super::args::InstallOptions;
 use super::frozen::FrozenMode;
-use super::lockfile_dir::{
-    merge_conflicted_lockfile_dir_remapped, parse_lockfile_dir_remapped_with_kind_and_options,
-    write_lockfile_dir_remapped,
-};
+use super::lockfile_write_overlap::{lockfile_graph_for_write, write_one};
 use super::settings::{
     ResolverConfigInputs, configure_resolver, maybe_cleanup_unused_catalogs,
     stamp_pnpm_config_checksums,
 };
-use super::workspace::write_per_project_lockfiles_with;
 
 /// The lockfile an install starts from.
 #[derive(Default)]
@@ -37,47 +33,42 @@ pub(super) struct PreParsedLockfile {
 
 pub(super) fn pre_parse_lockfile(
     mode: FrozenMode,
-    lockfile_dir: &Path,
-    lockfile_importer_key: &str,
+    cwd: &Path,
     manifest: &aube_manifest::PackageJson,
     parse_options: aube_lockfile::ParseOptions,
 ) -> miette::Result<PreParsedLockfile> {
-    let error = match parse_lockfile_dir_remapped_with_kind_and_options(
-        lockfile_dir,
-        lockfile_importer_key,
-        manifest,
-        parse_options,
-    ) {
-        Ok(parsed) => {
-            return Ok(PreParsedLockfile {
-                parsed: Some(parsed),
-                conflicted: false,
-            });
-        }
-        Err(aube_lockfile::Error::NotFound(_)) => return Ok(PreParsedLockfile::default()),
-        Err(e) => e,
-    };
-    if let Some(merged) = merge_conflicted_lockfile_dir_remapped(
-        lockfile_dir,
-        lockfile_importer_key,
-        manifest,
-        parse_options,
-    ) {
+    let mut error =
+        match aube_lockfile::parse_lockfile_with_kind_and_options(cwd, manifest, parse_options) {
+            Ok(parsed) => {
+                return Ok(PreParsedLockfile {
+                    parsed: Some(parsed),
+                    conflicted: false,
+                });
+            }
+            Err(aube_lockfile::Error::NotFound(_)) => return Ok(PreParsedLockfile::default()),
+            Err(e) => e,
+        };
+    let merged = aube_lockfile::merge_conflicted_lockfile(cwd, manifest, parse_options);
+    if let Some(Err(refused @ aube_lockfile::Error::OtherProjects(..))) = merged {
+        error = refused;
+    } else if let Some(merged) = merged {
         let outcome = match &merged {
             Ok(_) => "keeping the versions its two sides lock".to_string(),
             Err(e) => format!("regenerating from package.json ({e})"),
         };
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONFLICT_MARKERS,
-            "lockfile in {} contains Git conflict markers; {outcome}",
-            lockfile_dir.display()
+            "the lockfile of {} contains Git conflict markers; {outcome}",
+            cwd.display()
         );
         return Ok(PreParsedLockfile {
             parsed: merged.ok(),
             conflicted: true,
         });
     }
-    if mode == FrozenMode::No {
+    // Starting over would drop the other projects.
+    let is_shared = matches!(error, aube_lockfile::Error::OtherProjects(..));
+    if mode == FrozenMode::No && !is_shared {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_LOCKFILE_IGNORED,
             "resolving without the lockfile: {error}"
@@ -145,8 +136,6 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub cwd: &'a Path,
     pub mode: FrozenMode,
     pub reuse: Reuse,
-    pub lockfile_dir: &'a Path,
-    pub lockfile_importer_key: &'a str,
     pub manifest: &'a aube_manifest::PackageJson,
     pub manifests: &'a [(String, aube_manifest::PackageJson)],
     /// See [`SelectLockfileInput::manifests`].
@@ -172,12 +161,10 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub shared_workspace_lockfile: bool,
     pub has_workspace: bool,
     pub is_workspace_project: bool,
-    pub ignore_pnpmfile: Option<bool>,
+    pub pnpmfiles: &'a crate::pnpmfile::Pnpmfiles,
     /// See [`SelectLockfileInput::pnpmfile_checksum`].
     pub pnpmfile_checksum: &'a crate::pnpmfile::LockfileChecksum,
     pub network_mode: aube_registry::NetworkMode,
-    pub global_pnpmfile: Option<&'a Path>,
-    pub pnpmfile: Option<&'a Path>,
     pub minimum_release_age_override: Option<u64>,
     pub members: &'a aube_workspace::Members,
     pub write_lockfile: bool,
@@ -194,7 +181,6 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
         cwd,
         mode,
         reuse,
-        lockfile_dir,
         manifest,
         manifests,
         declared_manifests,
@@ -214,11 +200,9 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
         shared_workspace_lockfile,
         has_workspace,
         is_workspace_project,
-        ignore_pnpmfile,
+        pnpmfiles,
         pnpmfile_checksum,
         network_mode,
-        global_pnpmfile,
-        pnpmfile,
         minimum_release_age_override,
         members,
         write_lockfile,
@@ -250,7 +234,6 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
         frozen: false,
     };
     let compared = Compared {
-        lockfile_dir,
         project: &local_project,
         config: &config,
         catalogs: workspace_catalogs,
@@ -307,7 +290,6 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
         {
             super::sync_with_manifests(
                 cwd,
-                lockfile_dir,
                 write_kind,
                 graph,
                 manifests,
@@ -339,9 +321,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     super::control::check_cancelled()?;
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(network_mode));
-    let pnpmfile_paths =
-        crate::pnpmfile::Pnpmfiles::resolve(cwd, ignore_pnpmfile, pnpmfile, global_pnpmfile)?
-            .ordered();
+    let pnpmfile_paths = pnpmfiles.ordered();
     // `preResolution` already ran in `install::run_inner`, ahead of the
     // `--lockfile-only` short-circuit that reaches this function — and
     // ahead of the up-to-date early return above it, which used to skip
@@ -448,16 +428,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     // Mirror the streaming path: stamp pnpm's config checksums (pnpm-lock
     // only) before the graph hits disk so `--lockfile-only` and a regular
     // install stay byte-identical.
-    let lo_pnpmfiles =
-        crate::pnpmfile::Pnpmfiles::resolve(cwd, ignore_pnpmfile, pnpmfile, global_pnpmfile)?;
-    stamp_pnpm_config_checksums(
-        &mut graph,
-        write_kind,
-        manifest,
-        settings_ctx,
-        &lo_pnpmfiles,
-    )
-    .await;
+    stamp_pnpm_config_checksums(&mut graph, write_kind, manifest, settings_ctx, pnpmfiles).await;
     finish_lockfile_only(input, graph).await
 }
 
@@ -468,8 +439,6 @@ async fn finish_lockfile_only(
 ) -> miette::Result<()> {
     let LockfileOnlyInput {
         cwd,
-        lockfile_dir,
-        lockfile_importer_key,
         manifest,
         manifests,
         per_project_write_selection,
@@ -508,37 +477,20 @@ async fn finish_lockfile_only(
     // with `minimumReleaseAge` keeping publish times in memory.
     let persist_times = super::settings::resolve_resolution_mode(settings_ctx)
         == aube_resolver::ResolutionMode::TimeBased;
-    let write_graph = super::lockfile_dir::lockfile_graph_for_write(&graph, persist_times);
-    if shared_workspace_lockfile || !has_workspace {
-        let lo_written = write_lockfile_dir_remapped(
-            lockfile_dir,
-            lockfile_importer_key,
-            &write_graph,
-            manifest,
-            write_kind,
-            rewrite_lockfile,
-        )
-        .map_err(miette::Report::new)
-        .wrap_err("failed to write lockfile")?;
-        tracing::debug!(
-            "--lockfile-only: wrote {}",
-            lo_written
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| lo_written.display().to_string())
-        );
-        if matches!(write_kind, LockfileKind::Pnpm) {
-            super::sync_package_manager_pin(cwd, lockfile_dir, network_mode).await;
-        }
-    } else {
-        write_per_project_lockfiles_with(
-            cwd,
-            &write_graph,
-            manifests,
-            write_kind,
-            per_project_write_selection,
-            rewrite_lockfile,
-        )?;
+    let write_graph = lockfile_graph_for_write(&graph, persist_times);
+    write_one(
+        &write_graph,
+        manifest,
+        manifests,
+        cwd,
+        write_kind,
+        shared_workspace_lockfile,
+        has_workspace,
+        per_project_write_selection,
+        rewrite_lockfile,
+    )?;
+    if matches!(write_kind, LockfileKind::Pnpm) && (shared_workspace_lockfile || !has_workspace) {
+        super::sync_package_manager_pin(cwd, network_mode).await;
     }
     // Prune unused catalog entries *after* the lockfile hits disk —
     // same ordering as the main install path below, so a
@@ -570,8 +522,6 @@ pub(super) struct SelectLockfileInput<'a> {
     pub mode: FrozenMode,
     pub reuse: Reuse,
     pub cwd: &'a Path,
-    pub lockfile_dir: &'a Path,
-    pub lockfile_importer_key: &'a str,
     pub manifest: &'a aube_manifest::PackageJson,
     pub parse_options: aube_lockfile::ParseOptions,
     /// The projects after [`aube_resolver::rewrite_projects`], as the lockfile records
@@ -1470,8 +1420,6 @@ pub(super) struct SelectedLockfile {
 
 /// What [`accept_frozen_lockfile`] compares the lockfile with.
 struct FrozenProject<'a> {
-    lockfile_dir: &'a Path,
-    lockfile_importer_key: &'a str,
     member_lockfiles: bool,
     workspace_catalogs: &'a crate::commands::CatalogMap,
     is_workspace_project: bool,
@@ -1553,10 +1501,7 @@ async fn accept_frozen_lockfile(
         _ => false,
     };
     behind |= graph.skip_unresolved_optionals(manifests, was_skipped);
-    // The paths a relocated lockfile records don't start here.
-    if project.lockfile_importer_key == "." {
-        graph.restore_excluded_links(projects, project.plain_ranges);
-    }
+    graph.restore_excluded_links(projects, project.plain_ranges);
     if let DriftStatus::Stale { reason } = graph.check_catalogs_drift(catalogs) {
         let home = match kind {
             LockfileKind::Bun => "package.json",
@@ -1613,8 +1558,7 @@ async fn accept_frozen_lockfile(
             aube_util::cmd("install")
         )
     };
-    // The paths of a lockfile elsewhere don't start at this project.
-    let lists_projects = project.lockfile_importer_key == "." && !project.member_lockfiles;
+    let lists_projects = !project.member_lockfiles;
     if lists_projects
         && let DriftStatus::Stale { reason } = graph.check_frozen_projects(kind, projects)
     {
@@ -1659,10 +1603,7 @@ async fn accept_frozen_lockfile(
     }
     if let DriftStatus::Stale { reason } = drift {
         // The lockfile's directory is what its importers' paths start from.
-        if !(npm || kind == LockfileKind::Bun)
-            || project.lockfile_importer_key != "."
-            || project.member_lockfiles
-        {
+        if !(npm || kind == LockfileKind::Bun) || project.member_lockfiles {
             return Err(outdated(reason));
         }
         let linked = match npm {
@@ -1671,15 +1612,10 @@ async fn accept_frozen_lockfile(
             }
             false => Vec::new(),
         };
-        let declared = aube_lockfile::parse_lockfile_for_projects(
-            project.lockfile_dir,
-            manifest,
-            manifests,
-            &linked,
-            &graph,
-        )
-        .map_err(miette::Report::new)
-        .wrap_err("failed to parse lockfile")?;
+        let declared =
+            aube_lockfile::parse_lockfile_for_projects(cwd, manifest, manifests, &linked, &graph)
+                .map_err(miette::Report::new)
+                .wrap_err("failed to parse lockfile")?;
         let Some(mut declared) = declared else {
             return Err(outdated(reason));
         };
@@ -1718,7 +1654,7 @@ async fn accept_frozen_lockfile(
             aube_resolver::AtNpmCi::Installs(places) => graph.drop_npm_places(&places),
         }
     }
-    let lockfile = project.lockfile_dir.join(kind.filename());
+    let lockfile = cwd.join(kind.filename());
     behind |= !graph.unlinked_members.is_empty()
         || aube_lockfile::npm::misplaced_peer(&lockfile, &graph, manifest).is_some();
     behind |= frozen_local_drift(
@@ -1731,7 +1667,7 @@ async fn accept_frozen_lockfile(
     .await?;
     // Bun installs a lockfile with an older list of the packages the project trusts.
     behind |= super::bun_project_trusts(kind, &graph, manifests)
-        && !aube_lockfile::records_trusted_dependencies(&graph, project.lockfile_dir, manifest);
+        && !aube_lockfile::records_trusted_dependencies(&graph, cwd, manifest);
     // `bun install --frozen-lockfile` compares no patch and applies the ones the
     // project declares now. A `bun.lock` records each one's path and no hash.
     if kind == LockfileKind::Bun {
@@ -1776,7 +1712,6 @@ enum Verdict {
 
 /// What a lockfile is compared with before an install does without a resolve.
 struct Compared<'a> {
-    lockfile_dir: &'a Path,
     project: &'a LocalDriftProject<'a>,
     config: &'a LockfileConfig<'a>,
     catalogs: &'a crate::commands::CatalogMap,
@@ -1843,7 +1778,6 @@ async fn lockfile_verdict(
     hook: Option<&mut Box<dyn ReadPackageHook>>,
 ) -> miette::Result<Verdict> {
     let Compared {
-        lockfile_dir,
         project,
         config,
         catalogs,
@@ -1878,8 +1812,7 @@ async fn lockfile_verdict(
     let edited = match recorded {
         None => None,
         Some(drift) => {
-            // The paths of a lockfile elsewhere don't start at this project.
-            let here = drift.only_fields && !config.member_lockfiles && lockfile_dir == cwd;
+            let here = drift.only_fields && !config.member_lockfiles;
             let edited = here.then(|| {
                 let projects = project.projects();
                 graph.with_projects_now(cwd, kind, manifest, projects, config.plain_ranges)
@@ -1899,7 +1832,7 @@ async fn lockfile_verdict(
     let reason = match local {
         None => stale(misplaced_package_drift(
             cwd,
-            &lockfile_dir.join(kind.filename()),
+            &cwd.join(kind.filename()),
             manifest,
             graph,
             kind,
@@ -1928,8 +1861,6 @@ pub(super) async fn select_lockfile_result(
         mode,
         reuse,
         cwd,
-        lockfile_dir,
-        lockfile_importer_key,
         manifest,
         parse_options,
         manifests,
@@ -1977,12 +1908,8 @@ pub(super) async fn select_lockfile_result(
     match mode {
         FrozenMode::Frozen => {
             // Use the lockfile, but error out on any drift across all workspace importers.
-            let mut parsed = parse_lockfile_dir_remapped_with_kind_and_options(
-                lockfile_dir,
-                lockfile_importer_key,
-                manifest,
-                parse_options,
-            );
+            let mut parsed =
+                aube_lockfile::parse_lockfile_with_kind_and_options(cwd, manifest, parse_options);
             if member_lockfiles && matches!(parsed, Ok(_) | Err(aube_lockfile::Error::NotFound(_)))
             {
                 let (folded, mismatch) = super::workspace::fold_member_lockfiles(
@@ -2004,8 +1931,6 @@ pub(super) async fn select_lockfile_result(
             match parsed {
                 Ok((graph, kind)) => {
                     let project = FrozenProject {
-                        lockfile_dir,
-                        lockfile_importer_key,
                         member_lockfiles,
                         workspace_catalogs,
                         is_workspace_project,
@@ -2052,7 +1977,6 @@ pub(super) async fn select_lockfile_result(
                 }
                 Some((graph, kind)) => {
                     let compared = Compared {
-                        lockfile_dir,
                         project: &local_project,
                         config: &config,
                         catalogs: workspace_catalogs,

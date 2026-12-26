@@ -41,7 +41,7 @@ npm 11 has a second name for it, `shrinkwrap`. npm 12 dropped that name along wi
 
 Nub keeps the lockfile it would have written in `node_modules/.store/.nub-lockfile`, in the project's own format. Every command that reads or writes a lockfile goes there instead, so none of them needs a rule of its own.
 
-[[vendor/aube/crates/aube-lockfile/src/kept.rs#on_disk]] is the one place that knows. Everything else passes the path that the lockfile has in the project, which its entries are relative to.
+[[vendor/aube/crates/aube-lockfile/src/place.rs#on_disk]] is the one place that knows, for this and for [[lockfile-dir]]. Everything else passes the path that the lockfile has in the project, which its entries are relative to.
 
 - `lockfile=false` turns it off in every project. `package-lock=false` does where the project's own package manager reads it: in npm projects, and in pnpm projects that declare pnpm 10 or older ([[crates/nub-cli/src/pm_engine/mod.rs#package_lock_is_off]]).
 - A pnpm project that declares no version and commits a `pnpm-lock.yaml` keeps using it. The file shows that its pnpm doesn't follow the line.

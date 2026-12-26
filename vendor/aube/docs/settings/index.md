@@ -364,9 +364,9 @@ The project's pnpmfiles, run in place of the default one.
 - Workspace YAML keys: `pnpmfile`
 
 Names the project's pnpmfile, or several, run in order in place of
-`<project>/.pnpmfile.mjs` / `<project>/.pnpmfile.cjs`. Relative paths resolve
-against the project root and `~/` against the home directory. A named file
-that is missing fails the command, as it does in pnpm.
+`.pnpmfile.mjs` / `.pnpmfile.cjs`. Both are looked for in the project root, or
+in `lockfileDir` when that is set. `~/` stands for the home directory. A named
+file that is missing fails the command, as it does in pnpm.
 
 `--pnpmfile <path>` takes precedence over the setting.
 
@@ -386,9 +386,9 @@ Path to a second pnpmfile that runs before the project's pnpmfile.
 
 Mirrors pnpm's `globalPnpmfile`. The global hook runs first and the
 project's pnpmfiles run after it, so per-project hooks can override
-org-wide rules. Relative paths resolve against the project root and `~/`
-against the home directory. A missing file fails the command, as it does
-in pnpm.
+org-wide rules. A relative path starts from the project root, or from
+`lockfileDir` when that is set, and `~/` from the home directory. A missing
+file fails the command, as it does in pnpm.
 
 Examples:
 
@@ -1797,26 +1797,22 @@ Directory the lockfile is written to and read from.
 
 - Type: `path`
 - Default: `null`
-- CLI flags: `lockfile-dir`
 - Environment: `npm_config_lockfile_dir`, `pnpm_config_lockfile_dir`, `NPM_CONFIG_LOCKFILE_DIR`, `PNPM_CONFIG_LOCKFILE_DIR`, `AUBE_LOCKFILE_DIR`
 - .npmrc keys: `lockfile-dir`, `lockfileDir`
 - Workspace YAML keys: `lockfileDir`
 
 By default the lockfile lives at `<project_root>/aube-lock.yaml`. Set
-this to relocate it. When the resolved path differs from the project
-root, the project becomes an importer keyed by its relative path
-(e.g. `project` if the lockfile is one directory above).
+this to keep it in another directory. Every path in it then starts
+there, so the project is keyed by its relative path (e.g. `project` if
+the lockfile is one directory above).
 
-Single-project relocation only — multi-project shared lockfiles
-require a `pnpm-workspace.yaml` workspace. Pointing two unrelated
-projects at the same `lockfileDir` is rejected at install time.
+One lockfile serves one project or one workspace. A project that is
+pointed at the lockfile of another one is refused. A lockfile in
+another package manager's format stays in the project, where that
+package manager looks for it.
 
-Mirrors pnpm's `--lockfile-dir` / `lockfile-dir`. A relative path is
-resolved against the project root, not the current working directory.
-
-Examples:
-
-- `aube install --lockfile-dir ..`
+Mirrors pnpm's `lockfile-dir`. A relative path is resolved against the
+project root, not the current working directory.
 
 ### `skipManifestObfuscation` {#setting-skipmanifestobfuscation}
 

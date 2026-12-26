@@ -7348,26 +7348,6 @@
             "global": false
           },
           {
-            "name": "lockfile-dir",
-            "usage": "--lockfile-dir <PATH>",
-            "help": "Read and write the lockfile in the given directory.",
-            "help_long": "Read and write the lockfile in the given directory.\n\nInstead of placing the lockfile alongside `package.json`, the project becomes an importer keyed by its relative path from the lockfile directory. Mirrors pnpm's `--lockfile-dir`.",
-            "help_first_line": "Read and write the lockfile in the given directory.",
-            "short": [],
-            "long": [
-              "lockfile-dir"
-            ],
-            "hide": false,
-            "global": false,
-            "arg": {
-              "name": "PATH",
-              "usage": "<PATH>",
-              "required": true,
-              "double_dash": "Optional",
-              "hide": false
-            }
-          },
-          {
             "name": "lockfile-only",
             "usage": "--lockfile-only",
             "help": "Resolve dependencies and write the lockfile, but don't link `node_modules`.",

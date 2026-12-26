@@ -143,7 +143,6 @@ fn install_fast_path_eligible(
     if matches!(mode, FrozenMode::Prefer)
         && !crate::package_manager_pin::env_document_is_current(
             workspace_root.as_deref().unwrap_or(cwd),
-            &opts.cli_flags,
         )
         && pin_sync_writes_lockfile(cwd, opts)
     {
@@ -203,7 +202,7 @@ fn pin_sync_writes_lockfile(cwd: &Path, opts: &InstallOptions) -> bool {
     let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
     let ctx = files.ctx(&raw_workspace, &opts.env_snapshot, &opts.cli_flags);
     aube_settings::resolved::lockfile(&ctx)
-        && (aube_settings::resolved::shared_workspace_lockfile(&ctx)
+        && (super::shares_lockfile(&ctx)
             || aube_workspace::find_workspace_packages(cwd).map_or(true, |p| p.is_empty()))
 }
 

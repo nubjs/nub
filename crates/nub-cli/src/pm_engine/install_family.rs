@@ -1227,6 +1227,7 @@ fn import_to_pnpm_lock(force: bool, output: &super::output::OutputFlags) -> miet
         .map_err(miette::Report::new)
         .wrap_err("failed to read package.json")?;
     super::scope_config_to_import(&root).map_err(|e| miette!("{e:#}"))?;
+    aube_util::update_engine_context(|c| c.lockfile_place = Some(super::moved_lockfile));
 
     // pnpm-lock.yaml is the *target*, never a source. An existing one is
     // moved aside for the parse (so detection falls through to the foreign
@@ -1238,10 +1239,14 @@ fn import_to_pnpm_lock(force: bool, output: &super::output::OutputFlags) -> miet
         .map(|dir| dir.join(aube_lockfile::pnpm_lock_filename(dir)))
         .collect();
     let shown = |target: &Path| {
-        let path = target.strip_prefix(&root).unwrap_or(target);
+        let target = aube_lockfile::on_disk(target);
+        let path = target.strip_prefix(&root).unwrap_or(&target);
         path.display().to_string()
     };
-    let taken = |target: &&PathBuf| target.exists() && !use_align::locks_nothing(target);
+    let taken = |target: &&PathBuf| {
+        let target = aube_lockfile::on_disk(target);
+        target.exists() && !use_align::locks_nothing(&target)
+    };
     if let Some(target) = targets.iter().find(taken).filter(|_| !force) {
         return Err(miette!(
             "{} already exists\nRemove it first, or pass --force to overwrite",
@@ -1318,6 +1323,7 @@ impl ReplacedLockfiles {
     /// `pnpm import` does.
     fn set_aside(&mut self, target: &Path) -> std::io::Result<()> {
         let env = aube_lockfile::pnpm::preserved_env_document(target);
+        let target = &*aube_lockfile::on_disk(target);
         let aside = if target.exists() {
             let mut name = target.as_os_str().to_owned();
             name.push(".import-backup");
