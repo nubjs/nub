@@ -13,7 +13,7 @@ cargo test -p nub-cli
 stop_registry
 ```
 
-A test that needs the registry fails without one there, since a skipped test reports a pass. `NUB_TEST_REGISTRY=none` skips it instead, and so does a developer machine. Network tests whose packages are not seeded stay `#[ignore]` and still talk to registry.npmjs.org — run those with `-- --ignored` and `NUB_TEST_REGISTRY` unset.
+A test that needs the registry fails without one there, since a skipped test reports a pass. `NUB_TEST_REGISTRY=none` skips it instead, and so does a developer machine. CI's `Test` legs for Node 24 start the registry on Linux, Windows, and macOS, and the other Node versions run with `none`. Network tests whose packages are not seeded stay `#[ignore]` and still talk to registry.npmjs.org — run those with `-- --ignored` and `NUB_TEST_REGISTRY` unset.
 
 The conformance tight set uses the same variable: `NUB_TEST_REGISTRY=http://localhost:4874 tests/conformance/run.sh <nub> <fixtures…>`.
 
@@ -27,6 +27,6 @@ node seed.mts $(node resolve-fixtures.mts <fixture>…)   # or: node seed.mts <n
 node scan.mts                                            # re-check everything in storage/
 ```
 
-Commit the new files under `storage/`. Seeding keeps each version's original publish time, so release-age gates behave as they would against npm. A version whose `os`/`cpu` exclude every host the suite runs on (linux-x64, linux-arm64, darwin-arm64) is seeded as a packument without its tarball: the package managers only read its metadata to record a skipped optional dependency.
+Commit the new files under `storage/`. Seeding keeps each version's original publish time, so release-age gates behave as they would against npm. A version whose `os`/`cpu` exclude linux-x64, linux-arm64, and darwin-arm64 is seeded as a packument without its tarball: the package managers only read its metadata to record a skipped optional dependency. That leaves a Windows binary out too, so a test that installs a platform binding serves a small one from its own registry, as `lockfile_linking.rs` does.
 
 `npm test` here runs the scripts' own unit tests.

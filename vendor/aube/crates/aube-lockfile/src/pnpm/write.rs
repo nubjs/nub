@@ -658,7 +658,11 @@ pub(super) fn build(
                 variants: None,
             }),
             Some(LocalSource::Git(g)) => Some(WritableResolution {
-                integrity: g.integrity.clone().or_else(|| pkg.integrity.clone()),
+                integrity: g
+                    .integrity
+                    .clone()
+                    .or_else(|| pkg.integrity.clone())
+                    .filter(|_| g.is_hashed()),
                 // Only an archive's marker: pnpm 12 can't read a lockfile that
                 // has it on a clone.
                 git_hosted: false,
