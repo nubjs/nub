@@ -14250,6 +14250,103 @@ fn a_member_comes_before_the_root_or_a_directory_of_its_name() {
     }
 }
 
+/// npm links the root into its own `node_modules` where `workspaces` lists it as `.`, and `npm
+/// ci` refuses a lockfile that lacks the link, as Nub up to 0.11.9 wrote it. A frozen install
+/// takes that one, and a plain one adds the link.
+#[test]
+fn an_npm_root_that_its_workspace_lists_links_itself() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("app@1.5.0", &[]),
+        package("leaf@1.0.0", &[]),
+        package("tool@1.0.0", &["leaf@1.0.0"]),
+        Package {
+            runs: true,
+            ..package("pnpm@11.29.1", &[])
+        },
+        Package {
+            runs: true,
+            ..package("bun@1.5.0", &[])
+        },
+    ]);
+    let link = json!({ "resolved": "", "link": true });
+    for (linker, other, file) in [
+        ("isolated", "pnpm@11.29.1", "pnpm-lock.yaml"),
+        ("hoisted", "bun@1.5.0", "bun.lock"),
+    ] {
+        let root = |workspaces: Value| {
+            json!({
+                "workspaces": workspaces,
+                "dependencies": { "leaf": "1.0.0" },
+                "devDependencies": { "tool": "1.0.0" },
+            })
+        };
+        let listed = root(json!([".", "packages/*"]));
+        let project = registry.workspace("npm@11.21.3", &listed, &[("one", json!({}))]);
+        let npmrc = project.read(".npmrc");
+        project.write(".npmrc", &format!("{npmrc}node-linker={linker}\n"));
+        project.write("index.js", "module.exports = 'root';");
+        let locked = || {
+            let lockfile: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+            lockfile["packages"].get("node_modules/app").cloned()
+        };
+        let list = |workspaces: Value| {
+            let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+            let mut manifest = manifest.as_object().unwrap().clone();
+            manifest.insert("workspaces".to_string(), workspaces);
+            project.write("package.json", &Value::from(manifest).to_string());
+        };
+        for args in [
+            &["install"][..],
+            &["dedupe"],
+            &["add", "-w", "leaf@1.0.0"],
+            &["ci"],
+        ] {
+            project.nub(args);
+            assert_eq!(project.load("app"), "root", "{linker}, {args:?}");
+            assert_eq!(locked().as_ref(), Some(&link), "{linker}, {args:?}");
+        }
+        project.nub(&["install", "--frozen-lockfile", "--prod"]);
+        assert!(!project.dir.join("node_modules/tool").exists(), "{linker}");
+        project.nub(&["dedupe", "--check"]);
+
+        // What an earlier Nub wrote.
+        let lockfile = project.read("package-lock.json");
+        let mut older: Value = serde_json::from_str(&lockfile).unwrap();
+        let packages = older["packages"].as_object_mut().unwrap();
+        packages.shift_remove("node_modules/app").unwrap();
+        let older = format!("{older:#}\n");
+        project.write("package-lock.json", &older);
+        project.nub(&["ci"]);
+        assert_eq!(project.read("package-lock.json"), older, "{linker}");
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.read("package-lock.json"), lockfile, "{linker}");
+        project.write("package-lock.json", &older);
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.read("package-lock.json"), lockfile, "{linker}");
+        assert_eq!(project.load("app"), "root", "{linker}");
+
+        // Only a literal `.` lists the root.
+        list(json!(["./", "packages/*"]));
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(locked(), None, "{linker}");
+        assert!(!project.dir.join("node_modules/app").exists(), "{linker}");
+
+        // pnpm and Bun link it nowhere.
+        list(json!([".", "packages/*"]));
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(locked().as_ref(), Some(&link), "{linker}");
+        project.nub(&["pm", "use", other]);
+        let lockfile = project.read(file);
+        let has_link = lockfile.contains("link:") || lockfile.contains("app@");
+        assert!(!has_link, "{lockfile}");
+    }
+}
+
 /// npm puts a folder or an archive that the root depends on at the top of `node_modules`,
 /// where whatever else asks for the name finds it. The registry can have somebody else's
 /// package of that name. Bun gives a package that one all the same.

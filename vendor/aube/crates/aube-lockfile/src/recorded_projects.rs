@@ -6,7 +6,7 @@
 //! check here compares with it, so no project is stale after a write.
 
 use crate::io::{ParseOptions, atomic_write_lockfile, parse_one, read_lockfile};
-use crate::{DriftStatus, Error, LockfileGraph, LockfileKind, NpmNode, Projects};
+use crate::{DirectDep, DriftStatus, Error, LockfileGraph, LockfileKind, NpmNode, Projects};
 use aube_manifest::PackageJson;
 use aube_util::pkg::{PlainRanges, range_binds_member, workspace_alias_target};
 use serde_json::Value;
@@ -58,6 +58,33 @@ impl LockfileGraph {
     pub fn unlisted_project<'a>(&self, manifests: &'a [(String, PackageJson)]) -> Option<&'a str> {
         let mut projects = manifests.iter().map(|(importer, _)| importer.as_str());
         projects.find(|importer| !self.importers.contains_key(*importer))
+    }
+
+    /// Whether `dep` is npm's link of the workspace's root in the root, which nobody declares.
+    pub(crate) fn is_link_npm_adds_to_root(&self, dep: &DirectDep) -> bool {
+        dep.specifier.is_none() && self.link_importer(dep) == Some(".")
+    }
+
+    /// Whether npm's lockfile has the link to the workspace's `root` that npm makes where
+    /// `workspaces` lists the root. `npm ci` refuses one without it, as up to Nub 0.11.9
+    /// wrote it, and npm drops the link of a root that is no longer listed.
+    pub fn check_root_link(&self, root: &PackageJson) -> DriftStatus {
+        let is_listed = root.workspaces.as_ref().is_some_and(|it| it.lists_root());
+        let is_linked = |name: &String| {
+            let at_root = self.npm_tree.get(&format!("node_modules/{name}"));
+            matches!(at_root, Some(NpmNode::Link(_)))
+        };
+        let mut rows = self.importers.get(".").into_iter().flatten();
+        let reason = if is_listed && root.name.as_ref().is_some_and(|name| !is_linked(name)) {
+            "the root is in the workspace but not in the lockfile"
+        } else if !is_listed && rows.any(|dep| self.is_link_npm_adds_to_root(dep)) {
+            "the root is in the lockfile but not in the workspace"
+        } else {
+            return DriftStatus::Fresh;
+        };
+        DriftStatus::Stale {
+            reason: reason.to_string(),
+        }
     }
 
     /// What makes the package manager that writes a `kind` lockfile refuse this one under

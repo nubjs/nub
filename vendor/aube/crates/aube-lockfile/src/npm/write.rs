@@ -1288,7 +1288,8 @@ fn place_tree(
         let mut members = member_manifests.values();
         members.any(|member| member.name.as_ref() == Some(name))
     };
-    if let Some(name) = manifest.name.as_ref().filter(|name| !is_member(name)) {
+    let root_name = manifest.name.as_ref().filter(|name| !is_member(name));
+    if let Some(name) = root_name {
         let key = format!("{name}@{}", manifest.version.as_deref().unwrap_or("0.0.0"));
         if !canonical.contains_key(&key) {
             link_dirs.insert(key, String::new());
@@ -1319,6 +1320,14 @@ fn place_tree(
         if !root_packages.contains(name) {
             root_held.insert(format!("node_modules/{name}"), path.to_string());
         }
+    }
+    // npm links the root there too where `workspaces` lists it.
+    let lists_root = (manifest.workspaces.as_ref()).is_some_and(|it| it.lists_root());
+    if let Some(name) = root_name.filter(|_| lists_root)
+        && !root_packages.contains(name.as_str())
+    {
+        let slot = root_held.entry(format!("node_modules/{name}"));
+        slot.or_default();
     }
     // Each edge's type, for its flags: a required peer the importer only
     // declares is a peer edge.

@@ -471,6 +471,12 @@ impl Workspaces {
         }
     }
 
+    /// Whether the workspace's root is one of its projects, which npm and Yarn 1 then link
+    /// like the others. They go by a literal `.`: `./`, `*` and `**` don't name the root.
+    pub fn lists_root(&self) -> bool {
+        self.patterns().iter().any(|pattern| pattern == ".")
+    }
+
     /// Bun-style default catalog (`workspaces.catalog`). Empty when the
     /// `workspaces` field is an array or the object form has no catalog.
     pub fn catalog(&self) -> &BTreeMap<String, String> {

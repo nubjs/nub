@@ -204,12 +204,13 @@ fn build_graph(
     manifest: &aube_manifest::PackageJson,
     members: Option<&BTreeSet<&str>>,
 ) -> Result<LockfileGraph, Error> {
-    let member_patterns = member_patterns(&raw, manifest);
+    let workspaces = workspaces_of(&raw, manifest);
+    let member_patterns = workspaces.as_ref().map_or(&[][..], |it| it.patterns());
     let is_member = |target: &str| match members {
         Some(members) => members.contains(target),
         None => {
             !member_patterns.is_empty()
-                && aube_workspace::matches_member_patterns(target, &member_patterns)
+                && aube_workspace::matches_member_patterns(target, member_patterns)
         }
     };
 
@@ -742,14 +743,21 @@ fn build_graph(
     // The root's link to a member under the member's own name, which npm
     // installs whatever section declares it, `--omit=dev` included
     // (`aube_lockfile::declared_dependencies`). Another name linked to the
-    // member is an ordinary dependency.
+    // member is an ordinary dependency. So is the link to the root itself, which npm records
+    // with an empty target, unless `workspaces` lists the root.
+    let lists_root = workspaces.as_ref().is_some_and(|it| it.lists_root());
     let links_a_member = |dep_name: &str| {
         raw.packages
             .get(&format!("node_modules/{dep_name}"))
             .filter(|entry| entry.link)
             .and_then(|entry| entry.resolved.as_deref())
-            .filter(|target| !target.is_empty() && is_member(target))
-            .is_some_and(|target| directory_name(target, raw.packages.get(target)) == dep_name)
+            .is_some_and(|target| match target {
+                "" => lists_root && raw.name.as_deref() == Some(dep_name),
+                _ => {
+                    is_member(target)
+                        && directory_name(target, raw.packages.get(target)) == dep_name
+                }
+            })
     };
     for (dep_name, specifier) in root
         .dependencies
@@ -792,8 +800,7 @@ fn build_graph(
     // its dependent (a member's dev alias of another member under
     // `--omit=dev`). The root sees it when it declares it, which `direct`
     // covers, and a fresh resolve gives the root no other edge to it. Nor a
-    // member's link back to the root itself, which npm records with an empty
-    // target.
+    // member's link back to a root that `workspaces` doesn't list.
     let file_targets = file_dependency_targets(&raw, &link_targets, &install_path_info);
     let already_added: BTreeSet<&str> = direct.iter().map(|d| d.name.as_str()).collect();
     let mut workspace_links: Vec<DirectDep> = Vec::new();
@@ -805,12 +812,11 @@ fn build_graph(
             continue;
         };
         if raw_entry.resolved.as_ref().is_some_and(|target| {
-            target.is_empty()
-                || if is_member(target) {
-                    !links_a_member(rest)
-                } else {
-                    members.is_some() || file_targets.contains(target)
-                }
+            if target.is_empty() || is_member(target) {
+                !links_a_member(rest)
+            } else {
+                members.is_some() || file_targets.contains(target)
+            }
         }) {
             continue;
         }
@@ -943,25 +949,23 @@ fn build_graph(
 /// [`LockfileGraph::unlinked_members`] of the npm lockfile at `path` alone.
 pub fn unlinked_members(path: &Path) -> Result<BTreeSet<UnlinkedMember>, Error> {
     let mut raw: RawNpmLockfile = crate::parse_json(path, &crate::read_lockfile(path)?)?;
-    let patterns = member_patterns(&raw, &Default::default());
+    let workspaces = workspaces_of(&raw, &Default::default());
+    let patterns = workspaces.as_ref().map_or(&[][..], |it| it.patterns());
     Ok(link_members(&mut raw, |path| {
-        aube_workspace::matches_member_patterns(path, &patterns)
+        aube_workspace::matches_member_patterns(path, patterns)
     }))
 }
 
-/// The patterns of the workspace's members, from the lockfile's own copy of them
-/// where it has one.
-fn member_patterns(raw: &RawNpmLockfile, manifest: &aube_manifest::PackageJson) -> Vec<String> {
-    let recorded = raw
-        .packages
+/// The root's `workspaces`, from the lockfile's own copy where it has one.
+fn workspaces_of(
+    raw: &RawNpmLockfile,
+    manifest: &aube_manifest::PackageJson,
+) -> Option<aube_manifest::Workspaces> {
+    raw.packages
         .get("")
         .and_then(|root| root.workspaces.as_ref())
-        .and_then(|declared| aube_manifest::Workspaces::deserialize(declared).ok());
-    recorded
-        .as_ref()
-        .or(manifest.workspaces.as_ref())
-        .map(|workspaces| workspaces.patterns().to_vec())
-        .unwrap_or_default()
+        .and_then(|declared| aube_manifest::Workspaces::deserialize(declared).ok())
+        .or_else(|| manifest.workspaces.clone())
 }
 
 /// The package name of the directory at `path`, which npm records in its entry

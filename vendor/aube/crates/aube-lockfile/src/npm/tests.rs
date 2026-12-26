@@ -5657,6 +5657,59 @@ fn test_npm_workspace_root_gaining_its_first_dependency_is_drift() {
     }
 }
 
+/// npm links the root into its own `node_modules` where `workspaces` lists it as `.`, and
+/// `npm ci` refuses a lockfile without that link (npm 11.21.3 and 12.2.3).
+#[test]
+fn the_root_links_itself_where_the_workspace_lists_it() {
+    let project = |workspaces: &str| {
+        format!(r#"{{"name":"app","version":"1.0.0","workspaces":{workspaces}}}"#)
+    };
+    let manifest = |json: &str| serde_json::from_str::<aube_manifest::PackageJson>(json).unwrap();
+    let unlisted = r#"["./","packages/*"]"#;
+    for (workspaces, is_listed) in [
+        (r#"[".","packages/*"]"#, true),
+        (r#"{"packages":[".","packages/*"]}"#, true),
+        (unlisted, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package-lock.json");
+        std::fs::create_dir_all(dir.path().join("packages/one")).unwrap();
+        std::fs::write(
+            dir.path().join("packages/one/package.json"),
+            r#"{"name":"one","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let root = manifest(&project(workspaces));
+        let importers = [".", "packages/one"].map(|it| (it.to_string(), Vec::new()));
+        let graph = LockfileGraph {
+            importers: importers.into(),
+            ..Default::default()
+        };
+        write(&path, &graph, &root).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let locked: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let link = locked["packages"].get("node_modules/app");
+        let own = serde_json::json!({ "resolved": "", "link": true });
+        assert_eq!(link, is_listed.then_some(&own), "{text}");
+
+        let graph = super::read::parse(&path, &root).unwrap();
+        let rows = graph.importers["."].iter();
+        let rows: Vec<_> = rows
+            .map(|row| (row.name.as_str(), graph.link_importer(row)))
+            .collect();
+        let expected = [("app", Some(".")), ("one", Some("packages/one"))];
+        assert_eq!(rows, expected[usize::from(!is_listed)..], "{workspaces}");
+        assert_eq!(graph.check_root_link(&root), DriftStatus::Fresh);
+        let other = if is_listed { unlisted } else { r#"["."]"# };
+        assert_ne!(
+            graph.check_root_link(&manifest(&project(other))),
+            DriftStatus::Fresh,
+            "{workspaces} to {other}"
+        );
+    }
+}
+
 /// A root link holds its name at the root: npm nests every other package of
 /// that name under what depends on it, here a linked directory's `^6` and a
 /// registry package's `^3`. Two names for one directory each get a link, and

@@ -95,6 +95,7 @@ pnpm added its checks over several releases, and separately for `^1.0.0` and `wo
 - A project without a version counts as `0.0.0`.
 - pnpm 12 links a folder that is gone on purpose, because a Docker build can leave out a project. It refuses one that is still there without its `package.json`, from 12.7 on. 12.7 and 12.8 refused both.
 - npm links every workspace into the root's `node_modules`, so a range that the root project has for one isn't compared with its version. The name still is.
+- npm links the root there too if `workspaces` lists it as `.`, and `npm ci` refuses a lockfile without that link. `./`, `*`, and `**` don't list the root.
 - For a range in `peerDependencies`, Bun compares the name alone, and pnpm 11 compares nothing.
 - Where a catalog holds the range, Bun compares the name alone, and pnpm 12 compares nothing. From 11.28, pnpm 11 refuses its own lockfile when a catalog's range leads to a project, whether the project fits or not.
 - Yarn 1 records no link. It installs the registry's package when the project no longer fits.
@@ -315,12 +316,13 @@ A lockfile that has more than the project needs is accepted, and the rest isn't 
 A plain install keeps comparing the text of the ranges for every format, because npm and Bun rewrite the recorded ones there as well. It also compares [everything else the lockfile copies](#what-a-plain-install-updates) from a project:
 
 - [[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#unlisted_project]] finds a project the lockfile doesn't have, whatever that one declares.
+- [[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#check_root_link]] does that for the root of an npm workspace that lists it, and finds the link of one that no longer does.
 - [[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#check_projects_drift]] compares the rest. Each format has one function that says what it copies from a `package.json`. The writer writes that and the check compares with it, so a lockfile Nub has just written is never out of date.
 - [[vendor/aube/crates/aube-util/src/hash.rs#manifest_install_shape_digest]] decides whether an edited `package.json` needs an install at all. It covers every field some format copies, and a test keeps it that way.
 
 How a change is written depends on whether an installed package can depend on it:
 
-- **A field that installs nothing**, such as `license` or `bin`, is changed in the lockfile's own text, and the rest of the file stays as it is ([[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#with_projects_now]]). So is a new `version` that every range on the project still treats the same. The root's `version` and `name` count only for a `workspace:` range, since no other links the root.
+- **A field that installs nothing**, such as `license` or `bin`, is changed in the lockfile's own text, and the rest of the file stays as it is ([[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#with_projects_now]]). So is a new `version` that every range on the project still treats the same. The root's `version` and `name` count only for a `workspace:` range, or if `workspaces` lists the root, since no other range links it.
 - **Everything else** takes a normal resolve that keeps the locked versions. It needs no network: only a package that isn't locked is looked up.
 
 A resolve isn't used for the first group because it also places packages anew.
@@ -335,24 +337,25 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
-- 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
+- 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added which manifests a project rewrites.
 - 2026-12-23 — Added the `packageExtensions` of npm 12 and Bun 1.4.4.
-- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
-- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what a plain install updates, projects without a name, and how an npm project's overrides are compared.
 - 2026-12-24 — Added which changes to a workspace's projects are refused, and which wrong copies `npm ci` accepts.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
+- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
+- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
-- 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
 - 2026-12-24 — Added a registry package in the place of a workspace's project.
+- 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
 - 2026-12-24 — Added what each does when a project starts to fit a range that has the registry's package.
 - 2026-12-24 — A project of Nub's own no longer keeps a registry package where the range takes a project.
 - 2026-12-24 — Added the required peers that `package-lock.json` has below the package that needs them.
+- 2026-12-24 — Added npm's link to a root that the workspace lists.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added how a path in an npm project's override is compared.

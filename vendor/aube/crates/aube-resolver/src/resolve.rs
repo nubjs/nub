@@ -90,6 +90,16 @@ impl Resolver {
             )
             .filter(|(_, path)| path != ".")
             .collect();
+        // npm links the root too where `workspaces` lists it.
+        let root = manifests.iter().find(|(path, _)| path == ".");
+        if self.section_precedence == SectionPrecedence::Npm
+            && let Some((path, root)) = root
+            && let Some(name) = &root.name
+            && root.workspaces.as_ref().is_some_and(|it| it.lists_root())
+        {
+            let members = &mut self.workspace_members;
+            members.entry(name.clone()).or_insert_with(|| path.clone());
+        }
         let with_linked;
         let manifests = if self.npm_links {
             let found = crate::npm_linked_directories(

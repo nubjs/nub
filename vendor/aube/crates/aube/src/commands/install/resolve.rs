@@ -656,6 +656,15 @@ fn lockfile_config_drift(
             only_fields: false,
         }));
     }
+    let mut manifests = projects.manifests.iter();
+    let root = manifests.find(|(path, _)| !frozen && kind.is_npm() && path == ".");
+    if let Some(reason) = root.and_then(|(_, root)| stale(graph.check_root_link(root))) {
+        return Ok(Some(ConfigDrift {
+            what: "package.json",
+            reason,
+            only_fields: false,
+        }));
+    }
     let peers = (!frozen).then(|| peers_drift(graph, kind, config.settings, projects.manifests));
     if let Some(reason) = peers.flatten() {
         return Ok(Some(ConfigDrift {

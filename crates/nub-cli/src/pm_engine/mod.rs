@@ -2039,7 +2039,7 @@ fn root_is_member(surface: &ConfigSurface, dir: Option<&Path>) -> bool {
     }
     let manifest = dir.and_then(|dir| cached_aube_manifest(&dir.join("package.json")));
     let workspaces = manifest.as_ref().and_then(|it| it.workspaces.as_ref());
-    workspaces.is_some_and(|it| it.patterns().iter().any(|pattern| pattern == "."))
+    workspaces.is_some_and(|it| it.lists_root())
 }
 
 /// Whether an exact Bun pin is older than 1.4.
