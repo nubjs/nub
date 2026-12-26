@@ -239,6 +239,17 @@ pub struct ExoticSubdepDetails {
 }
 
 impl Error {
+    /// Whether the limit for new versions or the trust policy refuses a version.
+    pub(crate) fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::AgeGate(_)
+                | Self::ReleaseAgeMissingTime(_)
+                | Self::TrustDowngrade(_)
+                | Self::TrustCheckMissingTime(_)
+        )
+    }
+
     /// The refusal of a version that `add` picks for the project, before any resolve.
     pub fn age_gated(
         name: &str,

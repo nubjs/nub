@@ -207,6 +207,8 @@ pub(super) struct ProjectPicks {
     pub(super) project: BTreeMap<String, Pick>,
     /// By catalog and name, for those that refer to a catalog.
     pub(super) catalogs: BTreeMap<String, BTreeMap<String, Pick>>,
+    /// See [`crate::commands::install::InstallOptions::picks_anew`].
+    pub(super) anew: bool,
 }
 
 impl ProjectPicks {
@@ -593,7 +595,13 @@ pub(super) async fn update_manifest_for_add(
     // `--save-types` candidates: (manifest key, package, installed version).
     let mut types_candidates: Vec<(String, RegistryPackage, String)> = Vec::new();
 
-    let mut picks = ProjectPicks::default();
+    let is_range = |Request { spec, .. }: &Request| {
+        spec.has_explicit_range && aube_semver::parse_range(&spec.range).is_ok()
+    };
+    let mut picks = ProjectPicks {
+        anew: !parsed.iter().all(is_range),
+        ..Default::default()
+    };
 
     // Resolve each package and update manifest.
     for (request, orig) in parsed.iter().zip(packages.iter()) {

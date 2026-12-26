@@ -52,8 +52,10 @@ macro_rules! lockfile_args {
             pub fn frozen_override(&self) -> Option<commands::install::FrozenOverride> {
                 if self.frozen_lockfile {
                     Some(commands::install::FrozenOverride::Frozen)
-                } else if self.no_frozen_lockfile || self.no_prefer_frozen_lockfile {
+                } else if self.no_frozen_lockfile {
                     Some(commands::install::FrozenOverride::No)
+                } else if self.no_prefer_frozen_lockfile {
+                    Some(commands::install::FrozenOverride::NoPrefer)
                 } else if self.prefer_frozen_lockfile {
                     Some(commands::install::FrozenOverride::Prefer)
                 } else {

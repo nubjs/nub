@@ -509,6 +509,10 @@ fn engine_misc_verbs_grammar_accepts_documented_forms() {
                 &["dedupe", "--prefer-offline"],
                 "pnpm dedupe --prefer-offline",
             ),
+            (
+                &["dedupe", "--ignore-scripts"],
+                "pnpm dedupe --ignore-scripts",
+            ),
             (&["link", "foo"], "pnpm link <dir>"),
             (&["unlink", "foo"], "pnpm unlink"),
             (&["why", "foo"], "pnpm why <pkg>"),

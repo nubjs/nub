@@ -232,7 +232,8 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // surviving package that took a peer from the removed one, patch or
     // catalog drift, a package from the wrong registry, a lockfile that was
     // behind the projects already — falls through to the install pipeline
-    // below.
+    // below. So does a pnpm project, whose pnpm decides there whether it
+    // resolves (`install::resolve::Reuse`).
     let workspace_config = aube_manifest::WorkspaceConfig::load(&cwd)
         .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
@@ -244,6 +245,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         .transpose()?;
     let mut graph = existing
         .as_ref()
+        .filter(|_| !aube_util::engine_context().read_branded_pnpm_config)
         .and_then(|graph| prune_removed_dependencies(graph, &manifest, packages))
         .filter(|graph| {
             matches!(patch_status, Some(aube_lockfile::DriftStatus::Fresh))

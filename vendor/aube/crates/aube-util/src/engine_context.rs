@@ -216,6 +216,9 @@ pub enum PeerHoisting {
     /// holds comes after the tree's.
     #[default]
     Pnpm11,
+    /// pnpm 11 before 11.18: as [`Self::Pnpm11`], but an optional peer takes the highest
+    /// in range even beside one of the root's.
+    EarlyPnpm11,
     /// pnpm 9 and 10. A required peer takes the root's version, else the highest
     /// there is. An optional one takes the highest in range, else the root's. Only
     /// `peerDependencies` counts, and the lockfile's versions rank with the tree's.
@@ -235,7 +238,7 @@ impl PeerHoisting {
     pub fn takes_root_first(self, optional: bool, in_range: bool) -> bool {
         match self {
             Self::Pnpm11 => in_range || !optional,
-            Self::Pnpm10 => !optional,
+            Self::EarlyPnpm11 | Self::Pnpm10 => !optional,
             Self::Npm => in_range,
             Self::Bun | Self::Placed => true,
         }
@@ -243,7 +246,12 @@ impl PeerHoisting {
 
     /// Whether these are pnpm's rules, whichever its major.
     pub fn is_pnpm(self) -> bool {
-        matches!(self, Self::Pnpm11 | Self::Pnpm10)
+        self.is_pnpm_11() || self == Self::Pnpm10
+    }
+
+    /// Whether these are the rules of pnpm 11 or later.
+    pub fn is_pnpm_11(self) -> bool {
+        matches!(self, Self::Pnpm11 | Self::EarlyPnpm11)
     }
 }
 
@@ -260,6 +268,20 @@ pub enum RootPathPeers {
     Version,
     /// The same, but the version of an archive never counts: pnpm 12.
     FolderVersion,
+}
+
+/// Which of its own peers keep a version from being hoisted for a missing optional peer,
+/// where the project provides them out of range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CandidatePeers {
+    /// None: pnpm up to 11.28.0 and 12.7.
+    Unchecked,
+    /// Those that no dependency of the package's own stands in for: later releases of
+    /// pnpm 11, and 12.8 to 12.14.
+    Needed,
+    /// All that it declares: pnpm 12.15 and later.
+    #[default]
+    Declared,
 }
 
 /// Which projects below a workspace root are the workspace's. One that isn't
@@ -503,6 +525,10 @@ pub struct EngineContext {
     /// Whether a path that the workspace's root depends on counts for the other
     /// projects. An embedder mirroring pnpm sets [`Self::pnpm_root_path_peers`].
     pub root_path_peers: RootPathPeers,
+
+    /// Whether a range takes the version that the project's pnpm would give it, see
+    /// [`crate::VersionWeights`]. Otherwise it takes any that the tree has already.
+    pub weighs_versions: bool,
 
     /// Whether a range takes a `latest` it admits although that release is
     /// deprecated and it admits another that isn't, as in pnpm before 11.28.0 and
@@ -1020,6 +1046,7 @@ impl Default for EngineContext {
             peer_hoisting: PeerHoisting::Pnpm11,
             legacy_peer_deps: false,
             root_path_peers: RootPathPeers::Copy,
+            weighs_versions: false,
             takes_deprecated_latest: false,
             tag_stand_in: TagStandIn::Pnpm,
             records_ssh_git_remote: true,
@@ -1122,6 +1149,18 @@ impl EngineContext {
             RootPathPeers::Version
         } else {
             RootPathPeers::Copy
+        }
+    }
+
+    /// Which peers the project's pnpm compares before it hoists a version for an optional
+    /// peer (`peersAcceptProvidedVersions`).
+    pub fn candidate_peers(&self) -> CandidatePeers {
+        if !self.pnpm_has_change((28, 1), (8, 0)) {
+            CandidatePeers::Unchecked
+        } else if self.pnpm_reaches((12, 15, 0)) {
+            CandidatePeers::Declared
+        } else {
+            CandidatePeers::Needed
         }
     }
 
@@ -1286,6 +1325,27 @@ mod tests {
                 ..EngineContext::default()
             };
             assert_eq!(context.pnpm_root_path_peers(), rule, "{declared:?}");
+        }
+    }
+
+    #[test]
+    fn a_hoisted_versions_own_peers_count_from_pnpm_11_28_1_and_12_8_on() {
+        use CandidatePeers::{Declared, Needed, Unchecked};
+        for (declared, counted) in [
+            (None, Declared),
+            (Some("10.34.10"), Unchecked),
+            (Some("11.28.0"), Unchecked),
+            (Some("11.28.1"), Needed),
+            (Some("12.7.0"), Unchecked),
+            (Some("12.8.0"), Needed),
+            (Some("12.14.0"), Needed),
+            (Some("12.15.0"), Declared),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            assert_eq!(context.candidate_peers(), counted, "{declared:?}");
         }
     }
 

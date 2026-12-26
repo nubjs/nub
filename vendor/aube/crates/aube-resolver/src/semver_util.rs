@@ -842,6 +842,12 @@ pub(crate) fn is_semver_range(range_str: &str) -> bool {
     with_cached_range(normalize_range(range_str), |r| r.is_some())
 }
 
+/// Whether some version is in both ranges.
+pub(crate) fn ranges_intersect(a: &str, b: &str) -> bool {
+    let parse = |range| aube_semver::parse_range(normalize_range(range));
+    matches!((parse(a), parse(b)), (Ok(a), Ok(b)) if a.intersects(&b))
+}
+
 /// The range that a version is compared with for a peer declared as `declared`. Behind a
 /// scheme, as in `workspace:^5`, `npm:bar@^5` or `work:^5`, it is the one given there. A
 /// peer that gives none, such as `workspace:*` or a path, takes any version

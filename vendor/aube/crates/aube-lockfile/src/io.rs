@@ -244,9 +244,8 @@ impl LockfileKind {
     }
 
     /// Whether the format's dedupe moves each range to the highest version the
-    /// lockfile holds that satisfies it, as Yarn's does. pnpm's weighs the
-    /// versions project manifests name above the rest, so a range there dedupes
-    /// onto one of those, and the lockfile named for the embedder goes as pnpm's.
+    /// lockfile holds that satisfies it, as Yarn's does. In the others some versions
+    /// are preferred, such as those that a project itself asks for.
     pub fn dedupes_to_highest_version(self) -> bool {
         match self {
             LockfileKind::Yarn | LockfileKind::YarnBerry => true,

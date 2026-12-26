@@ -867,15 +867,17 @@ async fn run_inner(
     let fast_path_settings_ctx =
         files.ctx(&fast_path_workspace, &opts.env_snapshot, &opts.cli_flags);
 
-    // An argumentless `update` that runs the projects' hooks is a full
-    // install to pnpm, which runs them even when nothing changed.
-    let update_runs_project_hooks =
-        opts.script_command == "update" && !opts.skip_root_lifecycle && !nested;
+    // An argumentless `update` or a `dedupe` that runs the projects' hooks is a
+    // full install to pnpm, which runs them even when nothing changed.
+    let command_runs_project_hooks =
+        matches!(opts.script_command, "update" | "dedupe") && !opts.skip_root_lifecycle && !nested;
     // `rebuild` links a tree whose state is current: another Node builds a
     // package on another path.
     let links_to_build = opts.source_scripts.is_some();
-    let decline_fast_path =
-        opts.dry_run || pre_resolution_hook_declared || update_runs_project_hooks || links_to_build;
+    let decline_fast_path = opts.dry_run
+        || pre_resolution_hook_declared
+        || command_runs_project_hooks
+        || links_to_build;
     let fast_path_total = if decline_fast_path {
         None
     } else {
@@ -1280,8 +1282,8 @@ async fn run_inner(
     // opposite of what pnpm/bun's default `install` does.
     //
     // Every mode but Frozen: `--no-frozen-lockfile`, `--force` and
-    // `preferFrozenLockfile: false` always resolve, and keep the locked
-    // versions as pnpm 10, 11 and 12 do. `update` is what upgrades. Frozen
+    // `preferFrozenLockfile: false` resolve (see `resolve::Reuse` for pnpm's
+    // exceptions), and keep the locked versions. `update` is what upgrades. Frozen
     // takes the lockfile as it is and never calls the resolver, except where
     // only the lockfile is wanted.
     //
@@ -1404,11 +1406,20 @@ async fn run_inner(
         .await?;
     }
 
+    let mut reuse = resolve::Reuse::of(&opts, &settings_ctx, lockfile_pre_parse.as_ref());
+    // A hook that takes or gives the resolved lockfile needs a resolve.
+    if member_lockfiles
+        || pre_resolution_hook_declared
+        || reuse.edits.is_some()
+            && crate::pnpmfile::any_declares_hook(&early_pnpmfile_paths, "afterAllResolved").await
+    {
+        reuse.edits = None;
+    }
     let compares_lockfile = lockfile_enabled
         && match mode {
             FrozenMode::Frozen => true,
             FrozenMode::Prefer => lockfile_pre_parse.is_some(),
-            FrozenMode::No | FrozenMode::Fix => false,
+            FrozenMode::No | FrozenMode::Fix => reuse.keeps_current || reuse.edits.is_some(),
         };
     let mut read_package = crate::pnpmfile::ReadPackage::default();
     let mut rewritten_manifests = None;
@@ -1431,14 +1442,9 @@ async fn run_inner(
         };
         graph.restore_excluded_links(projects, lockfile_parse_options.plain_ranges);
     }
-    // Withhold the resolver's existing-graph hint when reuse would defeat the
-    // very thing this install is re-resolving for — an age gate being
-    // revalidated, or a packageExtensions edit whose effect only lands when a
-    // packument is fetched. Scoped to real drift, so a steady-state install
-    // keeps full reuse: a lockfile written WITH the extensions already carries
-    // the extended deps, and reusing those is correct.
-    let existing_for_resolver: Option<&aube_lockfile::LockfileGraph> = resolve::existing_graph_hint(
+    let resolve_start = resolve::ResolveStart::new(
         lockfile_pre_parse.as_ref(),
+        mode,
         revalidate_release_policy,
         project_extensions.as_ref(),
         &pnpmfile_checksum,
@@ -1460,6 +1466,7 @@ async fn run_inner(
             match resolve::select_lockfile_result(resolve::SelectLockfileInput {
                 lockfile_enabled,
                 mode,
+                reuse,
                 cwd: &cwd,
                 lockfile_dir: &lockfile_dir,
                 lockfile_importer_key: &lockfile_importer_key,
@@ -1537,6 +1544,7 @@ async fn run_inner(
             picks: &opts.picks,
             cwd: &cwd,
             mode,
+            reuse,
             lockfile_dir: &lockfile_dir,
             lockfile_importer_key: &lockfile_importer_key,
             manifest: &manifest,
@@ -1553,7 +1561,7 @@ async fn run_inner(
             lockfile_conflicted,
             revalidate_release_policy,
             locked_policy: &locked_policy,
-            existing_for_resolver,
+            start: resolve_start,
             write_kind,
             lockfile_enabled,
             lockfile_include_tarball_url,
@@ -1788,6 +1796,7 @@ async fn run_inner(
     let mut lockfile_result = resolve::select_lockfile_result(resolve::SelectLockfileInput {
         lockfile_enabled,
         mode,
+        reuse,
         cwd: &cwd,
         lockfile_dir: &lockfile_dir,
         lockfile_importer_key: &lockfile_importer_key,
@@ -1901,6 +1910,65 @@ async fn run_inner(
     // or after the rare catch-up integrity rewrite joined it early).
     let mut lockfile_write_handle: Option<lockfile_write_overlap::LockfileWriteHandle> = None;
     let mut writes_lockfile = false;
+    // pnpm persists a top-level `time:` block only under `resolution-mode=time-based`;
+    // every other mode writes a `time:`-free lockfile even when the resolver kept
+    // publish times in memory (minimumReleaseAge / trustPolicy / the defaultTrust
+    // floor). Decided once here so EVERY lockfile write below — the main
+    // overlapped/inline write and the catch-up integrity rewrite alike — routes its
+    // graph through `lockfile_graph_for_write(_, persist_times)` and cannot diverge on
+    // the `time:` axis (the integrity rewrite once wrote its own un-stripped clone,
+    // re-introducing `time:`).
+    let persist_times = settings::resolve_resolution_mode(&settings_ctx)
+        == aube_resolver::ResolutionMode::TimeBased;
+    // Takes the full graph, before the host's platform leaves something out.
+    let write_lockfile = |graph: &aube_lockfile::LockfileGraph| -> miette::Result<_> {
+        // Strip `time:` on the writer's view (a clone) WITHOUT mutating the
+        // graph: the `defaultTrust` floor clones it further down and still
+        // needs `graph.times`. Both write paths below consume this same view,
+        // so the overlapped write and the killswitch write stay byte-identical
+        // to each other.
+        let write_graph = lockfile_dir::lockfile_graph_for_write(graph, persist_times);
+        // The serialize + reformat + atomic write is the slowest serial span
+        // before the linker (10-55 ms on large trees). When the overlap is on,
+        // hand it a clone of the prepared graph and run it on a blocking thread
+        // so it overlaps `filter_graph` + the link phase; the handle is joined
+        // before `run_finalize_phase`. `AUBE_DISABLE_LOCKFILE_WRITE_OVERLAP=1`
+        // reverts to the inline serial write — byte-identical output, same error
+        // point, and no extra graph clone (the pre-overlap cost).
+        if lockfile_write_overlap::overlap_enabled() {
+            let write_inputs = lockfile_write_overlap::LockfileWriteInputs {
+                // `into_owned` reuses the `times`-stripped clone when one was
+                // made, so the task owns exactly the bytes the inline path would
+                // have written and the strip costs no second clone.
+                graph: write_graph.into_owned(),
+                manifest: manifest.clone(),
+                manifests: manifests.clone(),
+                lockfile_dir: lockfile_dir.clone(),
+                lockfile_importer_key: lockfile_importer_key.clone(),
+                cwd: cwd.clone(),
+                write_kind,
+                shared_workspace_lockfile,
+                has_workspace,
+                per_project_write_selection: lockfile_write_selection.clone(),
+                rewrite_lockfile,
+            };
+            return Ok(Some(lockfile_write_overlap::spawn(write_inputs)));
+        }
+        lockfile_write_overlap::write_one(
+            &write_graph,
+            &manifest,
+            &manifests,
+            &lockfile_dir,
+            &lockfile_importer_key,
+            &cwd,
+            write_kind,
+            shared_workspace_lockfile,
+            has_workspace,
+            lockfile_write_selection.as_ref(),
+            rewrite_lockfile,
+        )?;
+        Ok(None)
+    };
     // An offline install that skipped an optional package for being
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
@@ -1932,8 +2000,13 @@ async fn run_inner(
     );
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok(resolve::SelectedLockfile {
-            mut graph, kind, ..
+            mut graph,
+            kind,
+            has_new_rows,
+            ..
         }) => {
+            // Whole, before the platform and the selection leave something out.
+            let with_new_rows = has_new_rows.then(|| graph.clone());
             // What a classic yarn.lock lacks is resolved, with the resolver this
             // install would use; the graph as locked comes back when anything
             // was, so the new picks are vetted as a fresh resolve's are.
@@ -2367,6 +2440,10 @@ async fn run_inner(
                 None => unreachable!("OSV JoinSet had exactly one spawned task"),
             };
             locked_gate.pass(None).await?;
+            if let Some(mut graph) = with_new_rows {
+                crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
+                lockfile_write_handle = write_lockfile(&graph)?;
+            }
             tracing::debug!(
                 "phase:fetch {:.1?} ({fetched} packages){}",
                 phase_start.elapsed(),
@@ -2489,7 +2566,7 @@ async fn run_inner(
                 },
                 read_package_hook,
             )?
-            .with_missing_integrity_read(mode == FrozenMode::No)
+            .with_locked_reads(resolve_start.reads)
             .with_peers_unlocked(peers_unlocked)
             .with_picks(opts.picks.clone())
             .with_linked_manifest_reader({
@@ -2514,15 +2591,15 @@ async fn run_inner(
             let fetch_verify_integrity = verify_store_integrity_setting;
             let fetch_strict_integrity = strict_store_integrity_setting;
             let fetch_strict_pkg_content_check = strict_store_pkg_content_check_setting;
-            // Under `No` the resolver reads those from the registry instead.
-            let fetch_locked_without_integrity: std::collections::HashSet<String> =
-                existing_for_resolver
-                    .filter(|_| mode != FrozenMode::No)
-                    .into_iter()
-                    .flat_map(|graph| graph.packages.values())
-                    .filter(|pkg| pkg.integrity.is_none())
-                    .map(|pkg| pkg.registry_key())
-                    .collect();
+            // Unless the resolver reads those from the registry.
+            let fetch_locked_without_integrity: std::collections::HashSet<String> = (resolve_start
+                .graph)
+                .filter(|_| resolve_start.reads == aube_resolver::LockedReads::None)
+                .into_iter()
+                .flat_map(|graph| graph.packages.values())
+                .filter(|pkg| pkg.integrity.is_none())
+                .map(|pkg| pkg.registry_key())
+                .collect();
             let fetch_git_shallow_hosts = resolve_git_shallow_hosts(&settings_ctx);
             let fetch_deploy_all_files = aube_settings::resolved::deploy_all_files(&settings_ctx);
             // Host-side filter for the streaming fetch. The
@@ -3022,7 +3099,7 @@ async fn run_inner(
             let fetch_handle = tokio::spawn(fetch);
 
             // Run resolution (this streams packages to the fetch coordinator).
-            // With an `existing_for_resolver`, it reuses already-pinned
+            // With a lockfile, it reuses already-pinned
             // versions for unchanged specs and only re-resolves entries whose
             // spec drifted.
             aube_util::diag::instant(aube_util::diag::Category::Install, "resolve_begin", None);
@@ -3030,10 +3107,10 @@ async fn run_inner(
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
             let resolve_result = if has_workspace {
                 resolver
-                    .resolve_workspace(&manifests, existing_for_resolver, &ws_package_versions)
+                    .resolve_workspace(&manifests, resolve_start.graph, &ws_package_versions)
                     .await
             } else {
-                resolver.resolve(&manifest, existing_for_resolver).await
+                resolver.resolve(&manifest, resolve_start.graph).await
             }
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies");
@@ -3051,7 +3128,7 @@ async fn run_inner(
                 write_kind,
                 &manifests,
                 &graph,
-                existing_for_resolver,
+                resolve_start.graph,
                 &opts.picks,
             );
             // Snapshot per-direct-dep packument facts before dropping the
@@ -3370,19 +3447,6 @@ async fn run_inner(
 
             // Write the lockfile in whatever format the project was already
             // using, or the configured creation default when none existed.
-            //
-            // pnpm persists a top-level `time:` block only under
-            // `resolution-mode=time-based`; every other mode writes a
-            // `time:`-free lockfile even when the resolver kept publish
-            // times in memory (minimumReleaseAge / trustPolicy / the
-            // defaultTrust floor). Decided once here so EVERY lockfile
-            // write below — the main overlapped/inline write and the
-            // catch-up integrity rewrite alike — routes its graph through
-            // `lockfile_graph_for_write(_, persist_times)` and cannot
-            // diverge on the `time:` axis (the integrity rewrite once
-            // wrote its own un-stripped clone, re-introducing `time:`).
-            let persist_times = settings::resolve_resolution_mode(&settings_ctx)
-                == aube_resolver::ResolutionMode::TimeBased;
             if lockfile_enabled {
                 writes_lockfile = true;
                 if lockfile_include_tarball_url {
@@ -3438,58 +3502,7 @@ async fn run_inner(
                         &manifest,
                     );
                 }
-                // Strip `time:` on the writer's view (a clone) WITHOUT
-                // mutating the shared `graph` — the `defaultTrust` floor
-                // clones `graph` further down and still needs
-                // `graph.times`. Both write paths below consume this same
-                // view, so the overlapped write and the killswitch write
-                // stay byte-identical to each other.
-                let write_graph = lockfile_dir::lockfile_graph_for_write(&graph, persist_times);
-                // The serialize + reformat + atomic write is the slowest
-                // serial span before the linker (10-55 ms on large trees).
-                // When the overlap is on, hand it a clone of the prepared
-                // graph and run it on a blocking thread so it overlaps
-                // `filter_graph` + the link phase; the handle is joined
-                // before `run_finalize_phase`.
-                // `AUBE_DISABLE_LOCKFILE_WRITE_OVERLAP=1` reverts to the
-                // inline serial write — byte-identical output, same error
-                // point, and no extra graph clone (the pre-overlap cost).
-                if lockfile_write_overlap::overlap_enabled() {
-                    let write_inputs = lockfile_write_overlap::LockfileWriteInputs {
-                        // `into_owned` reuses the `times`-stripped clone when
-                        // one was made, so the task owns exactly the bytes the
-                        // inline path would have written and the strip costs
-                        // no second clone.
-                        graph: write_graph.into_owned(),
-                        manifest: manifest.clone(),
-                        manifests: manifests.clone(),
-                        lockfile_dir: lockfile_dir.clone(),
-                        lockfile_importer_key: lockfile_importer_key.clone(),
-                        cwd: cwd.clone(),
-                        write_kind,
-                        shared_workspace_lockfile,
-                        has_workspace,
-                        per_project_write_selection: lockfile_write_selection.clone(),
-                        rewrite_lockfile,
-                    };
-                    lockfile_write_handle = Some(lockfile_write_overlap::spawn(write_inputs));
-                } else {
-                    // Killswitch-disabled inline write: borrow the call-site
-                    // values directly, same error point.
-                    lockfile_write_overlap::write_one(
-                        &write_graph,
-                        &manifest,
-                        &manifests,
-                        &lockfile_dir,
-                        &lockfile_importer_key,
-                        &cwd,
-                        write_kind,
-                        shared_workspace_lockfile,
-                        has_workspace,
-                        lockfile_write_selection.as_ref(),
-                        rewrite_lockfile,
-                    )?;
-                }
+                lockfile_write_handle = write_lockfile(&graph)?;
             } else {
                 tracing::debug!("no lockfile: skipping lockfile write");
             }

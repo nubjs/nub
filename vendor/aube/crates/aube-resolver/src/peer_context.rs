@@ -36,20 +36,25 @@ mod copies;
 mod database;
 mod name;
 mod own;
+mod recorded;
 mod root_path;
 
 pub(crate) use copies::ProjectCopies;
 
 use crate::satisfies_peer;
+use crate::semver_util::{peer_version_range, ranges_intersect, version_satisfies};
 use crate::{FxHashMap, FxHashSet, PackageExtension};
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
-use aube_util::{PeerHoisting, RootPathPeers};
+use aube_util::{CandidatePeers, PeerHoisting, RootPathPeers};
 use bind::{Binding, Reached};
 pub use database::DatabasePeers;
-use own::OwnDependency;
+use own::{OwnDependency, OwnPeers};
 pub(crate) use own::{peers_in_scope, restore_own_peers, take_own_peers};
-use root_path::is_shared;
+pub(crate) use recorded::{RecordedPeers, keeps_provider};
+pub use root_path::lends_own_paths;
 pub(crate) use root_path::{OwnPath, names_a_path};
+use root_path::{is_shared, own_path_of, own_paths};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A peer dependency whose declared range doesn't match the version the
@@ -132,6 +137,37 @@ pub fn detect_unmet_peers(graph: &LockfileGraph) -> Vec<UnmetPeer> {
 /// Feed back into [`remove_auto_installed_peers`] after the passes
 /// that needed the hoisted entries have run.
 pub type AutoInstalledPeers = BTreeMap<String, BTreeSet<String>>;
+
+/// Project → peer → the version that the resolve has already picked for it.
+pub(crate) type PickedPeers = BTreeMap<String, BTreeMap<String, String>>;
+
+/// As [`hoist_auto_installed_peers`], for those in `picked`.
+pub(crate) fn hoist_picked_peers(
+    graph: &mut LockfileGraph,
+    picked: &PickedPeers,
+) -> AutoInstalledPeers {
+    let mut hoisted = AutoInstalledPeers::new();
+    for (project, peers) in picked {
+        let Some(deps) = graph.importers.get_mut(project) else {
+            continue;
+        };
+        for (name, version) in peers {
+            let dep_path = format!("{name}@{version}");
+            if graph.packages.contains_key(&dep_path) {
+                deps.push(DirectDep {
+                    name: name.clone(),
+                    dep_path,
+                    dep_type: DepType::Optional,
+                    specifier: None,
+                });
+                let names = hoisted.entry(project.clone()).or_default();
+                names.insert(name.clone());
+            }
+        }
+        deps.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    hoisted
+}
 
 /// Temporarily promote direct dependencies' unmet peers to importer
 /// direct deps, returning the graph plus a record of what was added.
@@ -260,13 +296,30 @@ pub fn hoist_auto_installed_peers(
                 // nothing matches, we quietly drop the peer — that's the only path
                 // where aube stays stricter than pnpm today; a future PR will emit
                 // an unmet warning.
+                let in_range = |version: &str| ranges.iter().all(|r| satisfies_peer(version, r));
+                // Unless what the package has is in the root's range as well.
+                let suits_root = || {
+                    let held = pkg.dependencies.get(peer_name);
+                    let held =
+                        held.filter(|_| hoisting.is_pnpm() && !pkg.is_own_dependency(peer_name));
+                    let held = held.and_then(|tail| graph.edge_target(peer_name, tail));
+                    let held = held.and_then(|key| graph.packages.get(&key));
+                    held.is_some_and(|held| {
+                        in_range(&held.version)
+                            && root_admits(
+                                &graph,
+                                options.root_path_peers,
+                                peer_name,
+                                &held.version,
+                            )
+                    })
+                };
                 let from_root = root_deps
                     .iter()
                     .filter(|dep| dep.name == *peer_name && hoisting != PeerHoisting::Placed)
                     .find_map(|dep| graph.packages.get(&dep.dep_path))
-                    .filter(|p| {
-                        let in_range = ranges.iter().all(|r| satisfies_peer(&p.version, r));
-                        hoisting.takes_root_first(false, in_range)
+                    .filter(|root| {
+                        hoisting.takes_root_first(false, in_range(&root.version)) && !suits_root()
                     });
                 let resolved_version = from_root
                     .map(|p| {
@@ -291,8 +344,7 @@ pub fn hoist_auto_installed_peers(
                                 let accepted = ranges
                                     .iter()
                                     .filter(|range| {
-                                        hoisting == PeerHoisting::Pnpm11
-                                            && satisfies_peer(&p.version, range)
+                                        hoisting.is_pnpm_11() && satisfies_peer(&p.version, range)
                                     })
                                     .count();
                                 node_semver::Version::parse(&p.version)
@@ -384,6 +436,32 @@ pub(crate) fn highest_version<'g>(
         .map(|(_, p)| p)
 }
 
+/// The range in which the workspace root asks for `name`, that of the catalog entry if it
+/// names one. A folder of its own stands for the version that is there. pnpm hoists a peer in
+/// that range, not only at the root's version (`getRootRange`).
+fn root_range<'g>(
+    graph: &'g LockfileGraph,
+    rule: RootPathPeers,
+    name: &str,
+) -> Option<Cow<'g, str>> {
+    let mut deps = graph.importers.get(".")?.iter();
+    let dep = deps.find(|dep| dep.name == name)?;
+    if let Some(own) = own_path_of(rule, graph, dep) {
+        return own.range().map(|version| version.to_string().into());
+    }
+    let asked = dep.specifier.as_deref()?;
+    let asked = match aube_util::pkg::catalog_name(asked) {
+        Some(catalog) => &graph.catalogs.get(catalog)?.get(name)?.specifier,
+        None => asked,
+    };
+    Some(peer_version_range(asked))
+}
+
+/// Whether the workspace root asks for `name` in a range that admits `version`.
+fn root_admits(graph: &LockfileGraph, rule: RootPathPeers, name: &str, version: &str) -> bool {
+    root_range(graph, rule, name).is_some_and(|range| version_satisfies(version, &range))
+}
+
 /// Temporarily promote the peers an importer's packages miss to the importer's
 /// direct deps, from the versions the graph already holds. pnpm's `hoistPeers`,
 /// `addResolvedPeerProviders` and `getHoistableOptionalPeers`, in pnpm's order:
@@ -397,7 +475,8 @@ pub(crate) fn highest_version<'g>(
 /// optional `@babel/core` takes 7 if a package elsewhere requires `^7` with nothing
 /// providing it, or binds 7 from a parent. Otherwise it takes the highest version
 /// its range accepts. Nothing new is installed, since a peer with no version in the
-/// graph stays missing.
+/// graph stays missing. A version that is `recorded` for an optional peer of the same
+/// project goes ahead of a higher one.
 ///
 /// A peer is missing when the peer-context pass finds no provider on the package's
 /// path, so that pass decides it. Each round can expose more: a hoisted provider's
@@ -406,13 +485,15 @@ pub(crate) fn highest_version<'g>(
 ///
 /// An optional candidate whose own peers the importer provides at versions outside
 /// their ranges is passed over (pnpm's `peersAcceptProvidedVersions`): hoisting it
-/// would create a peer conflict the importer never asked for. A workspace root's
-/// own dependency needs no bound, since the pass already resolves a missing peer
-/// from the root (`resolve_from_workspace_root`). Additions are recorded in
-/// `hoisted` for [`remove_auto_installed_peers`].
-pub fn hoist_missing_peers(
+/// would create a peer conflict the importer never asked for. [`CandidatePeers`] says
+/// which peers count, `own_peers` among them. Where the workspace root depends on the peer
+/// itself, its range bounds the candidates too, since pnpm 11.18. Additions are recorded
+/// in `hoisted` for [`remove_auto_installed_peers`].
+pub(crate) fn hoist_missing_peers(
     mut graph: LockfileGraph,
     hoisted: &mut AutoInstalledPeers,
+    own_peers: &OwnPeers,
+    recorded: Option<&RecordedPeers<'_>>,
     options: &PeerContextOptions,
 ) -> LockfileGraph {
     // Where the root's version doesn't always win, it is left out of the probes and
@@ -427,15 +508,42 @@ pub fn hoist_missing_peers(
         path_only: true,
         ..probe
     };
+    // The optional peers that each importer can hoist. It needn't as long as the lockfile has
+    // one for whatever asks. pnpm gives a peer its version in the round that first misses it,
+    // so a package that is hoisted later, or that the lockfile leads to, has no say in it.
+    let mut found = FoundPeers::new();
     loop {
-        let path_only = Binding::new(&graph, hoisted, &path_probe);
-        let mut additions = hoistable_peers(&graph, &path_only, false, options);
+        let path = Binding::new(&graph, hoisted, &path_probe, None);
+        let hoistable = |missing: MissingPeers, left_out: &FxHashSet<&str>, optional| {
+            hoistable_peers(
+                &graph, missing, left_out, optional, own_peers, recorded, options,
+            )
+        };
+        let missing = missing_peers(&path, false, options);
+        let mut additions = found_before(&graph, &found, &missing);
+        if additions.is_empty() {
+            additions = hoistable(missing, &path.left_out(), false);
+        }
         if additions.is_empty() && options.auto_install_peers {
-            additions = parent_provided_peers(&graph, &path_only, options);
+            additions = parent_provided_peers(&graph, &path, options);
         }
         if additions.is_empty() {
-            let bound = Binding::new(&graph, hoisted, &probe);
-            additions = hoistable_peers(&graph, &bound, true, options);
+            let bound = Binding::new(&graph, hoisted, &probe, None);
+            let left_out = bound.left_out();
+            let missing = missing_peers(&bound, true, options);
+            if options.hoisting.is_pnpm() {
+                let asked = missing_peers(&path, true, options);
+                for (importer, deps) in hoistable(asked, &left_out, true) {
+                    let found = found.entry(importer).or_default();
+                    for dep in deps {
+                        found.entry(dep.name.clone()).or_insert(dep);
+                    }
+                }
+                additions = found_before(&graph, &found, &missing);
+            }
+            if additions.is_empty() {
+                additions = hoistable(missing, &left_out, true);
+            }
         }
         if additions.is_empty() {
             return graph;
@@ -451,15 +559,41 @@ pub fn hoist_missing_peers(
     }
 }
 
-/// One round of [`hoist_missing_peers`]: what each importer can hoist of the peers
-/// that are `optional` or else required, given `bound`, the copies of `graph`.
+/// Per importer and peer, what an earlier round of [`hoist_missing_peers`] can hoist.
+type FoundPeers = BTreeMap<String, BTreeMap<String, DirectDep>>;
+
+/// Those of `found` that are `missing` now, unless the importer has the peer already.
+fn found_before(
+    graph: &LockfileGraph,
+    found: &FoundPeers,
+    missing: &MissingPeers,
+) -> BTreeMap<String, Vec<DirectDep>> {
+    let mut additions = BTreeMap::new();
+    for (importer, found) in found {
+        let has = |peer: &str| graph.importers[importer].iter().any(|dep| dep.name == peer);
+        let missing = &missing[importer.as_str()];
+        let deps = found.values();
+        let deps = deps.filter(|dep| missing.contains_key(&dep.name) && !has(&dep.name));
+        let deps: Vec<_> = deps.cloned().collect();
+        if !deps.is_empty() {
+            additions.insert(importer.clone(), deps);
+        }
+    }
+    additions
+}
+
+/// One round of [`hoist_missing_peers`]: what each importer can hoist of its `missing`
+/// peers, which are `optional` or else required, from the packages of `graph` that aren't
+/// [`left_out`](Binding::left_out).
 fn hoistable_peers(
     graph: &LockfileGraph,
-    bound: &Binding,
+    missing: MissingPeers,
+    left_out: &FxHashSet<&str>,
     optional: bool,
+    own_peers: &OwnPeers,
+    recorded: Option<&RecordedPeers<'_>>,
     options: &PeerContextOptions,
 ) -> BTreeMap<String, Vec<DirectDep>> {
-    let left_out = bound.left_out();
     let kept = graph
         .packages
         .iter()
@@ -481,49 +615,85 @@ fn hoistable_peers(
         .map(|deps| direct_versions(deps))
         .unwrap_or_default();
     let root_deps = options.offered_by_root(graph);
+    let root_paths = own_paths(options.root_path_peers, graph);
+    let root_paths: FxHashSet<&str> = root_paths
+        .filter(|_| options.resolve_from_workspace_root)
+        .collect();
 
     let mut additions: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
-    for (importer_path, copies) in bound.reached() {
+    for (importer_path, missing) in missing {
         let direct_deps = graph.importers.get(importer_path);
         let mut provided = root_versions.clone();
         provided.extend(direct_versions(
             direct_deps.map(Vec::as_slice).unwrap_or_default(),
         ));
-        for (peer, ranges) in missing_peers(&copies, optional, options) {
+        let recorded = recorded.filter(|it| optional && it.come_first() && !missing.is_empty());
+        let recorded = recorded.map(|it| it.of_project_in(graph, importer_path));
+        for (peer, ranges) in missing {
             if direct_deps.is_some_and(|deps| deps.iter().any(|d| d.name == peer)) {
                 continue;
             }
             let in_range = |version: &str| ranges.iter().all(|r| satisfies_peer(version, r));
+            // The root's own copy of a git, tarball or folder dependency has no other version.
+            let root = root_deps
+                .iter()
+                .find(|dep| dep.name == peer)
+                .and_then(|dep| graph.packages.get(&dep.dep_path));
+            let has_range = root.is_some_and(|root| root.local_source.is_none())
+                || root_paths.contains(peer.as_str());
+            let root_range = has_range.then(|| root_range(graph, options.root_path_peers, &peer));
+            let root_range = root_range.flatten();
+            let limit = root_range.as_deref().filter(|range| {
+                optional
+                    && options.hoisting == PeerHoisting::Pnpm11
+                    && ranges.iter().all(|r| ranges_intersect(range, r))
+            });
+            let fits = |(name, range): (&String, &String)| {
+                let version = provided.get(name);
+                version.is_none_or(|version| satisfies_peer(version, range))
+            };
             let accepted = |candidate: &LockedPackage| {
+                let own = own_peers.get(&candidate.dep_path).into_iter().flatten();
+                let mut own = own.map(|(name, (range, _))| (name, range));
+                let mut needed = candidate.peer_dependencies.iter();
                 in_range(&candidate.version)
+                    && limit.is_none_or(|range| version_satisfies(&candidate.version, range))
                     && (!optional
-                        || candidate.peer_dependencies.iter().all(|(name, range)| {
-                            provided
-                                .get(name)
-                                .is_none_or(|version| satisfies_peer(version, range))
-                        }))
+                        || match options.candidate_peers {
+                            CandidatePeers::Unchecked => true,
+                            CandidatePeers::Needed => needed.all(fits),
+                            CandidatePeers::Declared => needed.all(fits) && own.all(fits),
+                        })
             };
             // The root's version is hoisted into the member like any other, so that it
             // is also what provides the member's optional peers of that name.
-            let from_root = root_deps
-                .iter()
-                .find(|dep| dep.name == peer)
-                .and_then(|dep| graph.packages.get(&dep.dep_path))
-                .filter(|p| {
-                    options
-                        .hoisting
-                        .takes_root_first(optional, in_range(&p.version))
-                });
+            let from_root = root.filter(|root| {
+                let in_range = in_range(&root.version);
+                limit.is_none() && options.hoisting.takes_root_first(optional, in_range)
+            });
             // Of the rest, a copy that some package takes from git or a tarball is that
             // package's own, so it comes last.
-            let provider = from_root.or_else(|| {
-                let bucket = providers.get(peer.as_str())?;
-                highest_version(bucket.iter().copied(), |candidate| {
-                    !is_fetched_by_url(candidate) && accepted(candidate)
+            let bucket = providers.get(peer.as_str()).into_iter().flatten().copied();
+            let highest = |suits: &dyn Fn(&LockedPackage) -> bool| {
+                highest_version(bucket.clone(), |candidate| {
+                    accepted(candidate) && suits(candidate)
                 })
-                .or_else(|| highest_version(bucket.iter().copied(), accepted))
+            };
+            let recorded = recorded.as_ref().and_then(|it| it.get(peer.as_str()));
+            let keeps = |candidate: &LockedPackage| {
+                recorded.is_some_and(|it| it.contains(&*candidate.version_in_key()))
+            };
+            let provider = from_root
+                .or_else(|| highest(&keeps))
+                .or_else(|| highest(&|candidate| !is_fetched_by_url(candidate)))
+                .or_else(|| highest(&|_| true));
+            // pnpm hoists a version, not a copy, and one from the registry.
+            let fetched =
+                provider.filter(|it| options.hoisting.is_pnpm() && it.local_source.is_some());
+            let fetched = fetched.and_then(|local| {
+                highest(&|it| it.local_source.is_none() && it.version == local.version)
             });
-            if let Some(provider) = provider {
+            if let Some(provider) = fetched.or(provider) {
                 additions
                     .entry(importer_path.to_string())
                     .or_default()
@@ -582,30 +752,37 @@ fn parent_provided_peers(
     additions
 }
 
-/// The `optional` or else required peers that `copies` have no provider for, with
-/// the ranges declared for each.
-fn missing_peers(
-    copies: &[Reached],
+/// The peers that the packages of each importer have no provider for, with the ranges
+/// declared for each.
+type MissingPeers<'g> = BTreeMap<&'g str, BTreeMap<String, BTreeSet<String>>>;
+
+/// The `optional` or else required ones of the peers that nothing provides in `bound`.
+fn missing_peers<'g>(
+    bound: &Binding<'g>,
     optional: bool,
     options: &PeerContextOptions,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for copy in copies {
-        let pkg = copy.package();
-        for (peer, range) in counted_peers(pkg, options) {
-            let is_optional = pkg
-                .peer_dependencies_meta
-                .get(peer)
-                .is_some_and(|meta| meta.optional);
-            if is_optional == optional && copy.provider(peer).is_none() {
-                missing
-                    .entry(peer.to_string())
-                    .or_default()
-                    .insert(range.to_string());
+) -> MissingPeers<'g> {
+    let of_importer = |copies: Vec<Reached>| {
+        let mut missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for copy in &copies {
+            let pkg = copy.package();
+            for (peer, range) in counted_peers(pkg, options) {
+                let is_optional = pkg
+                    .peer_dependencies_meta
+                    .get(peer)
+                    .is_some_and(|meta| meta.optional);
+                if is_optional == optional && copy.provider(peer).is_none() {
+                    let ranges = missing.entry(peer.to_string()).or_default();
+                    ranges.insert(range.to_string());
+                }
             }
         }
-    }
-    missing
+        missing
+    };
+    let reached = bound.reached();
+    reached
+        .map(|(importer, copies)| (importer, of_importer(copies)))
+        .collect()
 }
 
 /// The peers of `pkg` that hoisting weighs, with their ranges. One named only in
@@ -679,6 +856,7 @@ pub struct PeerContextOptions {
     /// Whether only the parent of a package replaces a dependency of its own by
     /// providing the peer, as with Yarn 2 and later.
     pub parent_replaces_dependency: bool,
+    pub candidate_peers: CandidatePeers,
 }
 
 impl Default for PeerContextOptions {
@@ -693,6 +871,7 @@ impl Default for PeerContextOptions {
             auto_install_peers: true,
             optional_peer_replaces_dependency: false,
             parent_replaces_dependency: false,
+            candidate_peers: CandidatePeers::default(),
         }
     }
 }
@@ -727,18 +906,21 @@ impl PeerContextOptions {
 /// siblings). Fresh resolves call it internally from
 /// `Resolver::resolve`.
 pub fn apply_peer_contexts(graph: LockfileGraph, options: &PeerContextOptions) -> LockfileGraph {
-    apply_hoisted_peer_contexts(graph, &AutoInstalledPeers::new(), options, None)
+    apply_hoisted_peer_contexts(graph, &AutoInstalledPeers::new(), None, options, None)
 }
 
-/// [`apply_peer_contexts`] over a graph whose importers also hold `auto_installed`. With
+/// [`apply_peer_contexts`] over a graph whose importers also hold `auto_installed`. What a
+/// package has `recorded` for a peer can come before those ([`recorded::Pins`]). With
 /// `copies`, a copy of a project gives way to a link where that comes to the same.
 pub(crate) fn apply_hoisted_peer_contexts(
     mut canonical: LockfileGraph,
     auto_installed: &AutoInstalledPeers,
+    recorded: Option<&RecordedPeers<'_>>,
     options: &PeerContextOptions,
     copies: Option<&ProjectCopies<'_>>,
 ) -> LockfileGraph {
-    let mut binding = Binding::new(&canonical, auto_installed, &options.rules());
+    let pins = recorded.and_then(RecordedPeers::pins);
+    let mut binding = Binding::new(&canonical, auto_installed, &options.rules(), pins);
     // npm's tree can have a version that no edge leads to. The graph keeps one copy's edges
     // per version, where another copy finds a dependency from where it sits, and a peer can
     // be bound to another version here than the one that npm installed for it.
@@ -858,6 +1040,7 @@ pub fn resolve_lockfile_peers(
     repair_lockfile_peers(&mut graph, extensions);
     let options = &PeerContextOptions {
         hoisting: PeerHoisting::Placed,
+        candidate_peers: CandidatePeers::Needed,
         ..*options
     };
     crate::package_ext::bind_repaired_peers(&mut graph, options.hoisting);
@@ -868,10 +1051,10 @@ pub fn resolve_lockfile_peers(
         let own_peers = take_own_peers(&mut graph, &AutoInstalledPeers::new(), options);
         let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph, options);
         filter(&mut graph);
-        let mut graph = hoist_missing_peers(graph, &mut auto_installed, options);
+        let mut graph = hoist_missing_peers(graph, &mut auto_installed, &own_peers, None, options);
         let links = crate::resolve::link_workspace_members(&mut graph, &importer_member_links);
         member_links.extend(links);
-        let mut graph = apply_hoisted_peer_contexts(graph, &auto_installed, options, None);
+        let mut graph = apply_hoisted_peer_contexts(graph, &auto_installed, None, options, None);
         // The hoisted importer entries were scaffolding for the passes above; pnpm
         // never surfaces auto-installed peers as importer deps.
         remove_auto_installed_peers(&mut graph, &auto_installed);

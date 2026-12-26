@@ -88,6 +88,19 @@ impl AgeLimit {
     }
 }
 
+/// Which locked registry packages a resolve reads from the registry again. Each keeps its
+/// version, and its dependencies keep theirs where what it declares admits them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LockedReads {
+    #[default]
+    None,
+    /// Those without an integrity, so that the lockfile gets one.
+    WithoutIntegrity,
+    /// All of them, for a `readPackage` hook or a package extension that the lockfile was
+    /// written without: both apply to the manifests.
+    All,
+}
+
 /// Supply-chain mitigation: forbid versions younger than `limit`
 /// unless the package (or specific version) is exempted by `exclude`.
 /// Mirrors pnpm's `minimumReleaseAge` / `minimumReleaseAgeExclude` /

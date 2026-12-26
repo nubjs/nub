@@ -7619,6 +7619,248 @@ fn dedupe_check_follows_the_formats_own_dedupe() {
     }
 }
 
+/// In a pnpm project a range takes the highest version, or the one that its own project
+/// or a package above it has. A version somewhere else in the tree is no reason, where
+/// every other lockfile's range shares it. Nothing moves until the project's own version
+/// does, and then the packages that admit it follow, by the release's rule.
+#[test]
+fn a_range_in_a_pnpm_project_takes_the_version_its_pnpm_gives_it() {
+    let part = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        part("part@1.0.0", "module.exports = '1.0.0'"),
+        part("part@1.1.0", "module.exports = '1.1.0'"),
+        part("part@1.2.0", "module.exports = '1.2.0'"),
+        part("other@1.0.0", ""),
+        Package {
+            spec: "pins@1.0.0",
+            dependencies: &["part@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "wants@1.0.0",
+            dependencies: &["part@^1.0.0"],
+            source: "module.exports = require('part')",
+            ..Default::default()
+        },
+    ]);
+    let project_with = |manager: Option<&str>, deps: &[&str]| {
+        let project = registry.project();
+        let mut manifest = json!({ "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(deps) });
+        if let Some(manager) = manager {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+    // What `wants` gets beside `pins`; then after the project itself goes from 1.0.0 to
+    // 1.1.0, by an install and by a dedupe.
+    for (manager, beside, raised, deduped) in [
+        (Some("pnpm@10.34.10"), "1.2.0", "1.1.0", "1.1.0"),
+        (Some("pnpm@11.0.0"), "1.2.0", "1.0.0", "1.1.0"),
+        (Some("pnpm@11.29.1"), "1.2.0", "1.1.0", "1.1.0"),
+        (Some("pnpm@12.30.1"), "1.2.0", "1.1.0", "1.1.0"),
+        (None, "1.0.0", "1.0.0", "1.1.0"),
+    ] {
+        let project = project_with(manager, &["pins@1.0.0", "wants@1.0.0"]);
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("wants"), beside, "{manager:?}, fresh");
+        project.nub(&["add", "other@1.0.0"]);
+        assert_eq!(project.load("wants"), beside, "{manager:?}, other added");
+        project.nub(&["dedupe", "--check"]);
+
+        let project = project_with(manager, &["part@1.0.0", "wants@1.0.0"]);
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("wants"), "1.0.0", "{manager:?}, its own");
+        project.nub(&["add", "other@1.0.0"]);
+        assert_eq!(project.load("wants"), "1.0.0", "{manager:?}, other added");
+        let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        manifest["dependencies"]["part"] = "1.1.0".into();
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("wants"), raised, "{manager:?}, raised");
+        project.nub(&["dedupe"]);
+        assert_eq!(project.load("wants"), deduped, "{manager:?}, deduped");
+    }
+}
+
+/// From 11.22 on, pnpm edits its lockfile where that has all that the projects ask for now,
+/// and moves nothing else. Any other pnpm resolves, which gives `wants` the project's version.
+#[test]
+fn a_change_that_the_lockfile_answers_moves_nothing_else() {
+    let part = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        part("part@1.0.0", "module.exports = '1.0.0'"),
+        part("part@1.1.0", "module.exports = '1.1.0'"),
+        part("part@1.2.0", "module.exports = '1.2.0'"),
+        part("other@1.0.0", ""),
+        Package {
+            spec: "pins@1.0.0",
+            dependencies: &["part@1.1.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "wants@1.0.0",
+            dependencies: &["part@^1.0.0"],
+            source: "module.exports = require('part')",
+            ..Default::default()
+        },
+    ]);
+    // What `wants` gets once the project itself goes from 1.0.0 to 1.1.0, which `pins` has,
+    // and when something is added that the lockfile doesn't have.
+    for (manager, edited, resolved) in [
+        ("pnpm@10.34.10", "1.1.0", "1.1.0"),
+        ("pnpm@11.21.0", "1.1.0", "1.1.0"),
+        ("pnpm@11.22.0", "1.0.0", "1.0.0"),
+        ("pnpm@11.29.1", "1.0.0", "1.1.0"),
+        ("pnpm@12.0.0", "1.0.0", "1.0.0"),
+        ("pnpm@12.30.1", "1.0.0", "1.0.0"),
+    ] {
+        let project = registry.project();
+        let manifest = |part: &str| {
+            let deps = ranges(&[part, "pins@1.0.0", "wants@1.0.0"]);
+            let manifest = json!({ "name": "app", "version": "1.0.0", "private": true,
+                "packageManager": manager, "dependencies": deps });
+            project.write("package.json", &manifest.to_string());
+        };
+        manifest("part@1.0.0");
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("wants"), "1.0.0", "{manager}, fresh");
+        manifest("part@1.1.0");
+        for args in [
+            &["install", "--no-frozen-lockfile"][..],
+            &["install", "--frozen-lockfile"],
+            &["install", "--no-frozen-lockfile"],
+            &["remove", "pins"],
+        ] {
+            project.nub(args);
+            assert_eq!(project.load("part"), "1.1.0", "{manager}, {args:?}");
+            assert_eq!(project.load("wants"), edited, "{manager}, {args:?}");
+        }
+        project.nub(&["add", "other@1.0.0"]);
+        assert_eq!(project.load("wants"), resolved, "{manager}, other added");
+    }
+}
+
+/// The lockfile and the store have all of it, in the releases that resolve here too, and
+/// after what the registry said about the packages has expired.
+#[test]
+fn a_removal_asks_the_registry_for_nothing() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "keeps@1.0.0",
+            dependencies: &["part@^1.0.0"],
+            peers: &["host@^1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "goes@1.0.0",
+            dependencies: &["part@^1.0.0", "below@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "part@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "part@1.1.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "below@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "host@1.0.0",
+            ..Default::default()
+        },
+        // pnpm 12's lockfile records the pnpm that the project names.
+        Package {
+            spec: "pnpm@12.30.1",
+            ..Default::default()
+        },
+    ]);
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        for settings in ["", ONE_DAY] {
+            let case = format!("{manager} {settings}");
+            let project = registry.project();
+            let deps = ranges(&["keeps@1.0.0", "goes@1.0.0"]);
+            let manifest = json!({ "name": "app", "version": "1.0.0", "private": true,
+                "packageManager": manager, "dependencies": deps });
+            project.write("package.json", &manifest.to_string());
+            project.write("pnpm-workspace.yaml", settings);
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            // With a limit, pnpm 11 and 12 look up when each version that stays was published.
+            for cached in ["packuments-v1", "packuments-full-v1"] {
+                if settings.is_empty() {
+                    std::fs::remove_dir_all(project.home.join(".cache/nub/pm").join(cached)).ok();
+                }
+            }
+            registry.asked();
+            project.nub(&["remove", "goes"]);
+            assert_eq!(registry.asked(), [""; 0], "{case}");
+            assert!(!project.read("pnpm-lock.yaml").contains("below"), "{case}");
+            assert!(project.entry("part@1.1.0").exists(), "{case}");
+        }
+    }
+}
+
+/// Both apply to manifests, which a locked package is otherwise installed without.
+#[test]
+fn a_changed_extension_or_hook_moves_no_version() {
+    let part = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        part("part@1.0.0", "module.exports = '1.0.0'"),
+        part("part@1.1.0", "module.exports = '1.1.0'"),
+        part("extra@1.0.0", ""),
+        Package {
+            spec: "wants@1.0.0",
+            dependencies: &["part@^1.0.0"],
+            source: "module.exports = require('part')",
+            ..Default::default()
+        },
+    ]);
+    let extension = "packageExtensions:\n  wants:\n    dependencies:\n      extra: 1.0.0\n";
+    let hook = "module.exports = { hooks: { readPackage: (pkg) => {\n\
+        if (pkg.name === 'wants') pkg.dependencies.extra = '1.0.0'\n\
+        return pkg\n} } }\n";
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        for (file, text) in [("pnpm-workspace.yaml", extension), (".pnpmfile.cjs", hook)] {
+            let project = registry.project();
+            let manifest = |deps: &[&str]| {
+                let manifest = json!({ "name": "app", "version": "1.0.0", "private": true,
+                    "packageManager": manager, "dependencies": ranges(deps) });
+                project.write("package.json", &manifest.to_string());
+            };
+            manifest(&["part@1.0.0", "wants@1.0.0"]);
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            manifest(&["wants@1.0.0"]);
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            assert_eq!(project.load("wants"), "1.0.0", "{manager}, before {file}");
+            project.write(file, text);
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            let lockfile = project.read("pnpm-lock.yaml");
+            assert!(
+                lockfile.contains("extra@1.0.0"),
+                "{manager}, {file}: {lockfile}"
+            );
+            assert_eq!(project.load("wants"), "1.0.0", "{manager}, {file}");
+        }
+    }
+}
+
 /// Yarn locks every platform's optional variant, with its `os` as the block's
 /// `conditions:`, whatever host writes the lockfile. `dedupe --check` passes on
 /// such a lockfile; the re-resolve it compares against once dropped the variant
@@ -8255,7 +8497,8 @@ fn a_switch_writes_a_folder_as_the_new_package_manager_does() {
 
 /// A folder has versions of its own, wherever a lockfile keeps them. What it depends on
 /// stays where it is as long as its range allows that, whatever version the project has: in
-/// an install and an `add`, and in a switch.
+/// an install and an `add`, and in a switch. Only in newer releases of pnpm an `add` moves
+/// it, see [`a_folder_goes_up_to_the_projects_version_where_it_does_in_pnpm`].
 #[test]
 fn a_folder_keeps_its_own_locked_versions() {
     let version = |spec| Package {
@@ -8273,10 +8516,10 @@ fn a_folder_keeps_its_own_locked_versions() {
         version("leaf@1.1.0"),
         version("other@1.0.0"),
         manager("npm@11.21.3"),
-        manager("pnpm@11.29.1"),
+        manager("pnpm@10.34.10"),
         manager("bun@1.5.0"),
     ]);
-    let managers = ["npm@11.21.3", "pnpm@11.29.1", "bun@1.5.0", "nub"];
+    let managers = ["npm@11.21.3", "pnpm@10.34.10", "bun@1.5.0", "nub"];
     for (own, projects) in [("1.0.0", "1.1.0"), ("1.1.0", "1.0.0")] {
         for from in managers {
             let app = registry.project();
@@ -8536,6 +8779,55 @@ fn each_commit_of_a_repository_keeps_its_own_locked_versions() {
     commit("third", "^1.0.0");
     app.nub(&["update", "cloned"]);
     assert_eq!(app.load("cloned"), "third: 1.1.0");
+}
+
+/// In newer releases of pnpm a folder's locked dependency goes up to the version that the
+/// project itself has, once something else changes. `dedupe` takes it there in every one.
+#[test]
+fn a_folder_goes_up_to_the_projects_version_where_it_does_in_pnpm() {
+    let version = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        version("leaf@1.0.0"),
+        version("leaf@1.1.0"),
+        version("other@1.0.0"),
+        Package {
+            dependencies: &["leaf@1.0.0"],
+            ..version("pins@1.0.0")
+        },
+    ]);
+    for (pnpm, expected) in [
+        ("pnpm@11.27.1", "1.0.0"),
+        ("pnpm@11.28.4", "1.1.0"),
+        ("pnpm@12.0.0", "1.1.0"),
+        ("pnpm@12.30.1", "1.1.0"),
+    ] {
+        let app = registry.project();
+        app.write("folder/index.js", "module.exports = require('leaf')");
+        let folder = |leaf: &str| {
+            let asks = json!({ "leaf": leaf });
+            let folder = json!({ "name": "folder", "version": "1.0.0", "dependencies": asks });
+            app.write("folder/package.json", &folder.to_string());
+        };
+        folder("1.0.0");
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": pnpm,
+            "dependencies": { "folder": "file:./folder", "leaf": "1.1.0", "pins": "1.0.0" },
+        });
+        app.write("package.json", &manifest.to_string());
+        app.nub_outside_ci(&["install"]);
+        folder("^1.0.0");
+        app.nub_outside_ci(&["install"]);
+        assert_eq!(app.load("folder"), "1.0.0", "{pnpm}, a wider range");
+        app.nub_outside_ci(&["add", "other"]);
+        assert_eq!(app.load("folder"), expected, "{pnpm}, an unrelated add");
+        app.nub_outside_ci(&["dedupe"]);
+        assert_eq!(app.load("folder"), "1.1.0", "{pnpm}, a dedupe");
+        app.nub(&["dedupe", "--check"]);
+    }
 }
 
 /// bun.lock has a path where package-lock.json has the version of a workspace's project,
@@ -9255,17 +9547,21 @@ fn a_pnpm_project_gets_the_registrys_copy_of_what_the_root_has_from_a_folder() {
         assert!(said.contains(part), "{part}: {said}");
     }
 
-    // One that has the folder there keeps installing, until something is resolved again.
-    let project = workspace("pnpm@10.34.10");
-    project.nub(&["install"]);
-    let manifest = project.read("package.json");
-    project.write("package.json", &manifest.replace("10.34.10", "11.29.1"));
-    project.nub(&["ci"]);
-    assert_eq!(loads(&project), ["folder", "folder"]);
-    project.nub(&["install", "--no-frozen-lockfile"]);
-    assert_eq!(loads(&project), ["1.1.0", "folder"]);
-    let lockfile = project.read("pnpm-lock.yaml");
-    assert!(!lockfile.contains("@file:dual)"), "{lockfile}");
+    // One that has the folder there keeps installing, until something is resolved again or,
+    // where the project's pnpm refuses it, for `--no-frozen-lockfile`.
+    for (release, wants) in [("11.28.13", "folder"), ("11.29.1", "1.1.0")] {
+        let project = workspace("pnpm@10.34.10");
+        project.nub(&["install"]);
+        let manifest = project.read("package.json");
+        project.write("package.json", &manifest.replace("10.34.10", release));
+        project.nub(&["ci"]);
+        assert_eq!(loads(&project), ["folder", "folder"], "{release}");
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(loads(&project), [wants, "folder"], "{release}");
+        let lockfile = project.read("pnpm-lock.yaml");
+        let has_folder = lockfile.contains("@file:dual)");
+        assert_eq!(has_folder, wants == "folder", "{release}: {lockfile}");
+    }
 
     // A switch keeps what is installed, for a folder of the other project too, and asks
     // for no version that nobody published.
@@ -22355,7 +22651,7 @@ fn an_offline_dedupe_asks_the_registry_nothing() {
     registry.asked();
 
     // A resolve takes `holder` from the lockfile, so only the check misses it.
-    let cached = project.home.join("cache/nub/pm/packuments-full-v1");
+    let cached = project.home.join(".cache/nub/pm/packuments-full-v1");
     let origin = std::fs::read_dir(cached).unwrap().next().unwrap().unwrap();
     let holder = origin.path().join("holder.json");
     let packument = std::fs::read(&holder).unwrap();
@@ -23227,6 +23523,53 @@ fn an_injected_project_is_a_copy_where_it_would_load_other_packages() {
             project.nub_outside_ci(&["update", "leaf", "--filter", "app"]);
             is_as_expected("an update");
         }
+    }
+}
+
+/// A project's copy that has the same packages as the project is a link in the lockfile, so
+/// that only the project itself has what is below it in its old place.
+#[test]
+fn what_an_injected_project_depends_on_stays_at_its_locked_version() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("part@1.0.0", "module.exports = '1.0.0'"),
+        package("part@1.1.0", "module.exports = '1.1.0'"),
+        package("peer@1.0.0", ""),
+        package("other@1.0.0", ""),
+        Package {
+            dependencies: &["part@^1.0.0"],
+            peers: &["peer@^1.0.0"],
+            ..package("themed@1.0.0", "module.exports = require('part')")
+        },
+    ]);
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        let app = json!({
+            "dependencies": { "ui": "workspace:*", "peer": "1.0.0" },
+            "dependenciesMeta": { "ui": { "injected": true } },
+        });
+        let mut ui = ui_with_a_peer("1.0.0");
+        ui["dependencies"] = json!({ "themed": "1.0.0" });
+        let part = |version: &str| json!({ "dependencies": { "part": version } });
+        let (tool, util) = (part("1.1.0"), part("1.0.0"));
+        let members = [("app", app), ("tool", tool), ("ui", ui), ("util", util)];
+        let project = registry.workspace(manager, &json!({}), &members);
+        project.write("pnpm-workspace.yaml", "packages: ['packages/*']\n");
+        project.nub_outside_ci(&["install", "--lockfile-only"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(lockfile.contains("version: link:../ui\n"), "{lockfile}");
+        let highest = "      part: 1.1.0\n      peer: 1.0.0\n";
+        assert_eq!(lockfile.matches(highest).count(), 1, "{lockfile}");
+        let lower = highest.replace("1.1.0", "1.0.0");
+        project.write("pnpm-lock.yaml", &lockfile.replace(highest, &lower));
+
+        project.nub_outside_ci(&["add", "other@1.0.0", "--filter", "util"]);
+        project.nub(&["install", "--frozen-lockfile"]);
+        let loaded = project.load("./packages/ui/node_modules/themed");
+        assert_eq!(loaded, "1.0.0", "{manager}");
     }
 }
 
@@ -25998,7 +26341,7 @@ fn a_frozen_install_refuses_what_the_projects_package_manager_refuses() {
         (
             new,
             json!({ "name": "leaf", "version": "1.0.0" }),
-            unlisted,
+            "its own package in packages/new",
             &[npm, bun, nub],
         ),
         (new, own_peer, unlisted, &all[..4]),

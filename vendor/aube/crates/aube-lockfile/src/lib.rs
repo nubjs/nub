@@ -3,6 +3,7 @@ mod declared;
 pub mod dep_path_filename;
 mod detect;
 mod drift;
+mod edit;
 mod extensions;
 pub mod graph_hash;
 mod io;
@@ -28,6 +29,7 @@ pub use detect::{
     resolve_project_lockfile_kind,
 };
 pub use drift::{DriftStatus, effective_overrides, may_admit};
+pub use edit::Changes;
 pub use extensions::{AppliedExtension, npm_package_extensions_hash};
 pub use io::{
     Error, LockfileKind, ParseOptions, RequiredElsewhere, aube_lock_filename, build_canonical_map,

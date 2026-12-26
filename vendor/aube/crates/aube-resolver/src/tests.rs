@@ -98,6 +98,7 @@ fn build_age_gate_resolves_dist_tag_range() {
     let task = ResolveTask {
         name: "foo".into(),
         range: "latest".into(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: true,
         parent: None,
@@ -109,6 +110,7 @@ fn build_age_gate_resolves_dist_tag_range() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -133,6 +135,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
     let task = ResolveTask {
         name: "foo".into(),
         range: "^1".into(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: true,
         parent: None,
@@ -144,6 +147,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -180,6 +184,7 @@ fn build_no_match_falls_back_to_prereleases() {
     let task = ResolveTask {
         name: "alpha".into(),
         range: "^2".into(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: true,
         parent: None,
@@ -191,6 +196,7 @@ fn build_no_match_falls_back_to_prereleases() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -487,6 +493,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
     let task = ResolveTask {
         name: "lodash".into(),
         range: "^4".into(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: true,
         parent: None,
@@ -498,6 +505,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -649,6 +657,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
     let task = ResolveTask {
         name: "xlsx".to_string(),
         range: "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz".to_string(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: false,
         parent: Some("pi-web-ui@file+abc123".to_string()),
@@ -660,6 +669,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -684,6 +694,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
     let task = ResolveTask {
         name: "xlsx".to_string(),
         range: "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz".to_string(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: false,
         parent: Some("pi-web-ui@file+missing".to_string()),
@@ -695,6 +706,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -708,6 +720,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
     let task = ResolveTask {
         name: "xlsx".to_string(),
         range: "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz".to_string(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: false,
         parent: Some("pi-web-ui@0.68.1".to_string()),
@@ -719,6 +732,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -4714,7 +4728,7 @@ fn apply_peer_contexts_per_range_satisfaction() {
     };
     let hoisted = [(".".to_string(), BTreeSet::from(["react".to_string()]))];
     let options = PeerContextOptions::default();
-    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), &options, None);
+    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), None, &options, None);
 
     // consumer17 should be suffixed with react@17 (satisfies ^17).
     assert!(
@@ -10718,7 +10732,13 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
             packages.clone(),
             &[("app", "1.0.0"), ("color", "1.0.0"), ("tools", "1.0.0")],
         );
-        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options);
+        let graph = hoist_missing_peers(
+            graph,
+            &mut AutoInstalledPeers::new(),
+            &Default::default(),
+            None,
+            &options,
+        );
         let out = apply_peer_contexts(graph, &options);
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
@@ -10797,7 +10817,13 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
             ..PeerContextOptions::default()
         };
         let graph = root_graph(packages.clone(), &[("debug", "4.4.3"), ("mocha", "10.2.0")]);
-        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options);
+        let graph = hoist_missing_peers(
+            graph,
+            &mut AutoInstalledPeers::new(),
+            &Default::default(),
+            None,
+            &options,
+        );
         let out = apply_peer_contexts(graph, &options);
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
@@ -10812,6 +10838,120 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         pnpm11.contains("debug@4.4.3(supports-color@8.1.1)"),
         "{pnpm11:#?}"
     );
+}
+
+// The root has `core` 2, `plugin` wants a lower one, and the project `a` has a package with
+// `plugin` as its optional peer, which only the project `b` has. pnpm doesn't take one that
+// the project's versions don't suit, but the release decides whether a peer counts that a
+// dependency of the package's own stands in for.
+#[test]
+fn a_peer_from_elsewhere_has_to_suit_what_the_project_has() {
+    let taken = |depends: bool, is_optional: bool, auto_install_peers, candidate_peers| {
+        let deps: &[_] = if depends { &[("core", "1.0.0")] } else { &[] };
+        let mut plugin = mk_locked("plugin", "1.0.0", deps, &[("core", "<2")]);
+        plugin.declared_dependencies = plugin.dependencies.clone();
+        plugin.declared_dependencies_known = true;
+        let mut host = mk_locked("host", "1.0.0", &[], &[("plugin", "*")]);
+        let optional = aube_lockfile::PeerDepMeta { optional: true };
+        if is_optional {
+            let meta = &mut plugin.peer_dependencies_meta;
+            meta.insert("core".to_string(), optional.clone());
+        }
+        let meta = &mut host.peer_dependencies_meta;
+        meta.insert("plugin".to_string(), optional);
+        let packages = vec![
+            host,
+            plugin,
+            mk_locked("user", "1.0.0", &[("plugin", "1.0.0")], &[]),
+            mk_locked("core", "1.0.0", &[], &[]),
+            mk_locked("core", "2.0.0", &[], &[]),
+        ];
+        let mut graph = root_graph(packages.clone(), &[("core", "2.0.0")]);
+        for (project, dep) in [("a", "host"), ("b", "user")] {
+            let deps = root_graph(Vec::new(), &[(dep, "1.0.0")]).importers;
+            graph
+                .importers
+                .insert(project.to_string(), deps["."].clone());
+        }
+        let options = PeerContextOptions {
+            auto_install_peers,
+            candidate_peers,
+            ..PeerContextOptions::default()
+        };
+        let mut installed = AutoInstalledPeers::new();
+        let own = crate::peer_context::take_own_peers(&mut graph, &installed, &options);
+        let graph = hoist_missing_peers(graph, &mut installed, &own, None, &options);
+        let graph = apply_hoisted_peer_contexts(graph, &installed, None, &options, None);
+        let mut deps = graph.importers["a"].iter();
+        let host = deps.find(|dep| dep.name == "host").expect("a direct one");
+        let host = &graph.packages[&host.dep_path];
+        host.dependencies.contains_key("plugin")
+    };
+    use aube_util::CandidatePeers::{Declared, Needed, Unchecked};
+    for (depends, is_optional, auto_install, expected) in [
+        (false, true, true, [true, false, false]),
+        (true, true, true, [true, true, false]),
+        (true, false, true, [true, false, false]),
+        (true, false, false, [true, true, false]),
+    ] {
+        let got = [Unchecked, Needed, Declared]
+            .map(|counted| taken(depends, is_optional, auto_install, counted));
+        assert_eq!(
+            got, expected,
+            "with a dependency of its own: {depends}, optional: {is_optional}, \
+             peers installed: {auto_install}"
+        );
+    }
+}
+
+// `lib` depends on `core` 1.0 and has it as a peer too, which the project `b` provides above
+// it. In `a` the root's 1.2 is there only for the peers of others. What the peer has replaced
+// everywhere doesn't come back for being in range.
+#[test]
+fn a_dependency_that_its_peer_replaced_stays_out_beside_a_version_out_of_range() {
+    let optional = aube_lockfile::PeerDepMeta { optional: true };
+    let mut form = mk_locked("form", "1.0.0", &[], &[("core", "^1.0.0"), ("tool", "*")]);
+    for peer in ["core", "tool"] {
+        let meta = &mut form.peer_dependencies_meta;
+        meta.insert(peer.to_string(), optional.clone());
+    }
+    let mut lib = mk_locked("lib", "1.0.0", &[("core", "1.0.0")], &[("core", "~1.0.0")]);
+    lib.declared_dependencies = lib.dependencies.clone();
+    lib.declared_dependencies_known = true;
+    let meta = &mut lib.peer_dependencies_meta;
+    meta.insert("core".to_string(), optional);
+    let packages = vec![
+        form,
+        mk_locked("tool", "1.0.0", &[("lib", "1.0.0")], &[("core", ">=1")]),
+        lib,
+        mk_locked("core", "1.0.0", &[], &[]),
+        mk_locked("core", "1.2.0", &[], &[]),
+    ];
+    let mut graph = root_graph(packages, &[("core", "1.2.0")]);
+    let of_b: &[_] = &[("core", "1.0.0"), ("tool", "1.0.0")];
+    for (project, deps) in [("a", &[("form", "1.0.0")] as &[_]), ("b", of_b)] {
+        let deps = root_graph(Vec::new(), deps).importers["."].clone();
+        graph.importers.insert(project.to_string(), deps);
+    }
+    let options = PeerContextOptions::default();
+    let mut installed = AutoInstalledPeers::new();
+    let own = crate::peer_context::take_own_peers(&mut graph, &installed, &options);
+    let graph = hoist_missing_peers(graph, &mut installed, &own, None, &options);
+    let graph = apply_hoisted_peer_contexts(graph, &installed, None, &options, None);
+    for (project, expected) in [("a", "core@1.2.0"), ("b", "core@1.0.0")] {
+        let mut deps = graph.importers[project].iter();
+        let tool = deps
+            .find(|dep| dep.name == "tool")
+            .expect("hoisted or direct");
+        let core = ["lib", "core"]
+            .iter()
+            .fold(tool.dep_path.clone(), |key, name| {
+                let package = &graph.packages[&key];
+                let edge = graph.edge_target(name, &package.dependencies[*name]);
+                edge.expect("a package of the graph")
+            });
+        assert_eq!(core, expected, "below {project}");
+    }
 }
 
 // A lockfile records debug's meta-only `supports-color` as an optional `*` peer,
@@ -11028,7 +11168,7 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
 }
 
 /// A registry that serves `packuments`: its URL, the paths it was asked for, and its task.
-async fn serve(
+pub(crate) async fn serve(
     packuments: &[aube_registry::Packument],
 ) -> (
     String,
@@ -11057,8 +11197,9 @@ async fn serve(
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let path = request.split_whitespace().nth(1).unwrap_or("");
-                    requests.lock().unwrap().push(path.to_string());
-                    let head = match bodies.get(path) {
+                    let path = path.replace("%2f", "/").replace("%2F", "/");
+                    requests.lock().unwrap().push(path.clone());
+                    let head = match bodies.get(&path) {
                         Some(body) => format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                             body.len()
@@ -11066,7 +11207,7 @@ async fn serve(
                         None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
                     };
                     socket.write_all(head.as_bytes()).await.unwrap();
-                    if let Some(body) = bodies.get(path) {
+                    if let Some(body) = bodies.get(&path) {
                         socket.write_all(body).await.unwrap();
                     }
                 });

@@ -113,6 +113,7 @@ fn install_picks(
     let root = crate::dirs::find_workspace_root(project_dir);
     let root = root.as_deref().unwrap_or(project_dir);
     let importer = super::workspace_importer_path(root, project_dir)?;
+    opts.picks_anew |= picks.anew;
     let all = &mut opts.picks;
     all.projects.insert(importer, picks.project);
     for (catalog, picks) in picks.catalogs {

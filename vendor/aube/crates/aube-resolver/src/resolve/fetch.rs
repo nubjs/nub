@@ -4,6 +4,7 @@ use aube_registry::{NetworkMode, Packument, RegistryPackage, VersionTrustMetadat
 use aube_util::adaptive::AdaptiveLimit;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 /// Bound synchronous cache reads and JSON parsing independently from registry
@@ -32,6 +33,11 @@ pub(super) struct FetchScheduler {
     active_fetches: FxHashSet<FetchKey>,
     task_keys: FxHashMap<tokio::task::Id, FetchKey>,
     primer_seeded: FxHashMap<RegistryPackage, PrimerSeed>,
+    /// Packages whose packument the registry answered on this run, so it has no newer one.
+    pub(super) live: FxHashSet<RegistryPackage>,
+    /// How many packuments the resolve got, and how long it waited for them.
+    pub(super) fetched: u32,
+    pub(super) waited: Duration,
     sem: Arc<AdaptiveLimit>,
     client: Arc<RegistryClient>,
     cache_dir: Option<PathBuf>,
@@ -143,6 +149,9 @@ impl FetchScheduler {
             active_fetches: FxHashSet::default(),
             task_keys: FxHashMap::default(),
             primer_seeded: FxHashMap::default(),
+            live: FxHashSet::default(),
+            fetched: 0,
+            waited: Duration::ZERO,
             sem,
             client: resolver.client.clone(),
             cache_dir: resolver.packument_cache_dir.clone(),
@@ -208,14 +217,33 @@ impl FetchScheduler {
     /// Fetch `package` for a caller that waits for it, past what the resolver's cache and the
     /// primer hold.
     pub(super) async fn fetch_again(
-        &self,
+        &mut self,
         package: &RegistryPackage,
     ) -> Result<FetchResult, Error> {
-        fetch_one_packument(FetchInputs {
+        let start = Instant::now();
+        let fetched = fetch_one_packument(FetchInputs {
             primer_answers: false,
             ..self.inputs(package, false)
         })
-        .await
+        .await;
+        self.waited += start.elapsed();
+        self.fetched += 1;
+        if let Ok((_, _, FetchSource::Network, _)) = fetched {
+            self.live.insert(package.clone());
+        }
+        fetched
+    }
+
+    /// Have the registry answer for `package`, for which the bundled primer did.
+    pub(super) async fn replace_primer(
+        &mut self,
+        package: &RegistryPackage,
+        cache: &mut FxHashMap<RegistryPackage, Packument>,
+    ) -> Result<(), Error> {
+        self.primer_seeded.remove(package);
+        let (package, packument, ..) = self.fetch_again(package).await?;
+        cache.insert(package, packument);
+        Ok(())
     }
 
     /// Fetch an exact optional dependency without retaining every historical
@@ -273,11 +301,6 @@ impl FetchScheduler {
 
     pub(super) fn note_primer_seeded(&mut self, package: RegistryPackage, seed: PrimerSeed) {
         self.primer_seeded.insert(package, seed);
-    }
-
-    /// Returns true if `package` was marked as primer-seeded, removing it.
-    pub(super) fn take_primer_seeded(&mut self, package: &RegistryPackage) -> bool {
-        self.primer_seeded.remove(package).is_some()
     }
 
     /// Non-consuming peek: is `package` currently flagged as primer-seeded?

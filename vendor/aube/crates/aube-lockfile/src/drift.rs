@@ -116,7 +116,7 @@ impl LockfileGraph {
     }
 
     /// The importer `package` is a link to, when it is one.
-    pub(crate) fn linked_importer(&self, package: &crate::LockedPackage) -> Option<&str> {
+    pub fn linked_importer(&self, package: &crate::LockedPackage) -> Option<&str> {
         match &package.local_source {
             Some(link @ LocalSource::Link(_)) => {
                 let path = aube_util::path::normalize_dep_path(&link.path_posix());
@@ -462,19 +462,26 @@ impl LockfileGraph {
         }
     }
 
+    /// The importers that are no longer one of `projects`, nor a directory a `file:`
+    /// dependency links to.
+    pub(crate) fn gone_projects(
+        &self,
+        projects: &[(String, aube_manifest::PackageJson)],
+    ) -> BTreeSet<String> {
+        let current: BTreeSet<&str> = projects.iter().map(|(path, _)| path.as_str()).collect();
+        let links = self.file_link_importers();
+        let kept = |path: &str| current.contains(path) || links.contains(path);
+        let importers = self.importers.keys().filter(|path| !kept(path));
+        importers.cloned().collect()
+    }
+
     /// Drop each importer that is no longer one of `projects`, nor a directory a
     /// `file:` dependency links to, with the packages only it reached. Returns
     /// whether there was one. pnpm compares the projects it has and installs
     /// nothing for the rest, while a plain install rewrites the lockfile without
     /// them.
     pub fn retain_projects(&mut self, projects: &[(String, aube_manifest::PackageJson)]) -> bool {
-        let current: BTreeSet<&str> = projects.iter().map(|(path, _)| path.as_str()).collect();
-        let gone: Vec<String> = {
-            let links = self.file_link_importers();
-            let kept = |path: &str| current.contains(path) || links.contains(path);
-            let importers = self.importers.keys().filter(|path| !kept(path));
-            importers.cloned().collect()
-        };
+        let gone = self.gone_projects(projects);
         for path in &gone {
             self.importers.remove(path);
             self.skipped_optional_dependencies.remove(path);
