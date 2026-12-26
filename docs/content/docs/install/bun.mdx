@@ -15,9 +15,9 @@ When Bun is the incumbent — a `packageManager: "bun@…"` field or an existing
     { feature: <><code>optionalDependencies</code></>, status: 'yes' },
     { feature: <><code>peerDependencies</code> / <code>peerDependenciesMeta</code></>, status: 'yes' },
     { feature: <code>trustedDependencies</code>, status: 'yes' },
-    { feature: <code>overrides</code>, status: 'yes' },
-    { feature: <code>resolutions</code>, status: 'yes' },
-    { feature: <code>patchedDependencies</code>, status: 'yes' },
+    { feature: <code>overrides</code>, status: 'yes', note: 'Includes Bun 1.4 scoped rules (parent>child, nested objects, name@range).' },
+    { feature: <code>resolutions</code>, status: 'yes', note: 'Used only when overrides is absent, as in Bun.' },
+    { feature: <code>patchedDependencies</code>, status: 'yes', note: 'A patch that matches no package is a warning, as in Bun.' },
     { feature: <><code>packageManager</code> / <code>engines</code></>, status: 'yes' },
     // ── Workspaces ────────────────────────────────────────────────────
     { feature: <code>workspaces</code>, status: 'yes' },
@@ -54,6 +54,8 @@ $ diff bun.lock bun.lock.orig    # ✓ byte-identical (no output)
 $ ls pnpm-lock.yaml              # ✓ no foreign lockfile written
 ls: pnpm-lock.yaml: No such file or directory
 ```
+
+Version 3 lockfiles, which Bun 1.4 writes for scoped overrides, are read and written too.
 
 The binary `bun.lockb` from before Bun 1.2 is not read. A project with only a `bun.lockb` fails up front:
 

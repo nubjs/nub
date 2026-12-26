@@ -1866,6 +1866,106 @@ fn test_parse_berry_patch_protocol() {
     assert_eq!(graph.importers["."][0].dep_path, "is-number@7.0.0");
 }
 
+/// `patch:` has the resolution of the package that Yarn patched within it, which says
+/// what that package is and where it comes from.
+#[test]
+fn a_berry_patch_is_of_the_package_its_resolution_has_within() {
+    let git = "https://git.example.com/foo.git";
+    let commit = "0123456789012345678901234567890123456789";
+    let cloned =
+        format!("patch:foo@https%3A//git.example.com/foo.git%23commit={commit}#~/fix.patch");
+    // The range in package.json, the resolution, and the workspace that declares it.
+    for (range, resolution, declared_in, name, source, patch) in [
+        // Yarn takes the archive's path from the root, and the patch's from the workspace.
+        (
+            "patch:foo@file%3A./foo.tgz#./fix.patch",
+            "patch:foo@file%3A./foo.tgz%23./foo.tgz%3A%3Ahash=1a2b3c&locator=root%2540workspace%253A.#./fix.patch",
+            "a%40workspace%3Apackages%2Fa",
+            "foo",
+            "file:./foo.tgz".to_string(),
+            "./packages/a/fix.patch",
+        ),
+        // As Yarn 3 has it.
+        (
+            "patch:foo@file%3A./foo.tgz#./fix.patch",
+            "patch:foo@file%3A./foo.tgz%3A%3Alocator=root%2540workspace%253A.#./fix.patch",
+            "root%40workspace%3A.",
+            "foo",
+            "file:./foo.tgz".to_string(),
+            "./fix.patch",
+        ),
+        (
+            "patch:foo@https%3A//example.com/foo.tgz#~/fix.patch",
+            "patch:foo@https%3A//example.com/foo.tgz#~/fix.patch",
+            "",
+            "foo",
+            "https://example.com/foo.tgz".to_string(),
+            "fix.patch",
+        ),
+        (
+            cloned.as_str(),
+            cloned.as_str(),
+            "",
+            "foo",
+            format!("{git}#{commit}"),
+            "fix.patch",
+        ),
+        // Patched twice.
+        (
+            "patch:foo@patch%3Afoo@https%253A//example.com/foo.tgz%23~/one.patch#~/fix.patch",
+            "patch:foo@patch%3Afoo@https%253A//example.com/foo.tgz%23~/one.patch%3A%3Aversion=1.0.0&hash=1a2b3c#~/fix.patch",
+            "",
+            "foo",
+            "https://example.com/foo.tgz".to_string(),
+            "fix.patch",
+        ),
+        // An alias has the name of the package within.
+        (
+            "patch:foo@npm%3Abar@1.0.0#~/fix.patch",
+            "patch:bar@npm%3A1.0.0#~/fix.patch",
+            "",
+            "bar",
+            String::new(),
+            "fix.patch",
+        ),
+        (
+            "patch:foo@npm%3A1.0.0#~/fix.patch",
+            "patch:foo@npm%3A1.0.0#~/fix.patch",
+            "",
+            "foo",
+            String::new(),
+            "fix.patch",
+        ),
+    ] {
+        let (header, locator) = match declared_in {
+            "" => (range.to_string(), String::new()),
+            _ => (
+                format!("{range}::locator={declared_in}"),
+                format!("&locator={declared_in}"),
+            ),
+        };
+        let content = format!(
+            "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"foo@{header}\":\n  version: 1.0.0\n  resolution: \"foo@{resolution}::version=1.0.0&hash=4d5e6f{locator}\"\n  languageName: node\n  linkType: hard\n"
+        );
+        let is_the_registrys = name == "foo" && source.is_empty();
+        assert_eq!(
+            names_patched_source(&content),
+            !is_the_registrys,
+            "{resolution}"
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        let manifest = make_manifest(&[("foo", range)], &[]);
+        let graph = parse(file.path(), &manifest).unwrap();
+        let pkg = &graph.packages[&graph.importers["."][0].dep_path];
+        let read = pkg.local_source.as_ref().map(LocalSource::specifier);
+        let read = (pkg.registry_name(), read.unwrap_or_default());
+        assert_eq!(read, (name, source), "{resolution}");
+        let patches = BTreeMap::from([(format!("{name}@1.0.0"), patch.to_string())]);
+        assert_eq!(graph.patched_dependencies, patches, "{resolution}");
+    }
+}
+
 /// Berry's builtin-compat patch protocol carries a `<qualifier>!` prefix
 /// before `builtin<...>` (e.g. `optional!builtin<compat/resolve>`) — the
 /// form yarn emits for resolve/typescript via eslint-plugin-import &c.
