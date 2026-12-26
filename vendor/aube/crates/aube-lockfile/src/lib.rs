@@ -1489,6 +1489,18 @@ impl LockedPackage {
         })
     }
 
+    /// Whether `bun.lock` gets a place for what the edge `name` leads to: what the package's
+    /// entry can list, less what the tarball ships. That is what its manifest names, a peer
+    /// that only `peerDependenciesMeta` has included, and [`Self::repaired_peers`]. A graph
+    /// from pnpm's or Yarn's lockfile also has the dependencies that the compatibility
+    /// database adds there (`got@9`'s `@types/keyv`), which no manifest names.
+    pub(crate) fn has_place_in_bun_lock(&self, name: &str) -> bool {
+        !self.ships(name)
+            && (self.manifest_links(name)
+                || self.manifest_peer_dependencies_meta().contains_key(name)
+                || self.repaired_peers().any(|(peer, _)| peer == name))
+    }
+
     /// Whether the package's manifest declares `name` a peer.
     pub fn declares_peer(&self, name: &str) -> bool {
         match self.manifest_peers.as_deref() {

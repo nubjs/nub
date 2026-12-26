@@ -4748,6 +4748,104 @@ fn listed_peers(lock: &str, name: &str) -> Vec<String> {
     peers.cloned().collect()
 }
 
+/// `got@9.6.0` with the types that the compatibility database adds to it.
+fn got_and_its_types() -> [Package; 4] {
+    let package = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').name;",
+        ..Default::default()
+    };
+    [
+        package("got@9.6.0"),
+        package("@types/keyv@3.1.4"),
+        package("@types/responselike@1.0.3"),
+        package("@types/responselike@2.0.0"),
+    ]
+}
+
+/// Yarn 2 and later give a package whose scripts run `node-gyp` a dependency on its latest
+/// version, and lock that like the package's own. No other package manager adds one. If the
+/// tag has moved on since, `npm ci` refuses the lockfile.
+#[test]
+fn a_switch_from_yarn_4_leaves_out_what_only_yarn_adds() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        runs: true,
+        ..package(spec)
+    };
+    let own = [
+        package("native@1.0.0"),
+        Package {
+            dependencies: &["node-gyp@latest"],
+            source: "module.exports = require('node-gyp/package.json').version;",
+            ..package("asks@1.0.0")
+        },
+        package("node-gyp@13.1.0"),
+        package("node-gyp@13.2.0"),
+        manager("npm@11.21.3"),
+        manager("bun@1.3.14"),
+        manager("pnpm@11.29.1"),
+    ];
+    let registry = Registry::start(&[&got_and_its_types()[..], &own[..]].concat());
+    for (to, lockfile) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("bun@1.3.14", "bun.lock"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+        ("nub", "nub.lock"),
+    ] {
+        for asks in [false, true] {
+            let mut direct = vec!["got@9.6.0", "native@1.0.0"];
+            direct.extend(asks.then_some("asks@1.0.0"));
+            let added = [
+                "@types/keyv@3.1.4",
+                "@types/responselike@1.0.3",
+                "node-gyp@13.1.0",
+            ];
+            let specs = [&direct[..], &added].concat();
+            let mut lock = registry.lockfile(LockfileKind::YarnBerry, &direct, &specs);
+            for (published, written) in [
+                ("\"@types/keyv@npm:3.1.4\":", "\"@types/keyv@npm:^3.1.1\":"),
+                (
+                    "\"@types/responselike@npm:1.0.3\":",
+                    "\"@types/responselike@npm:^1.0.0\":",
+                ),
+                ("\"node-gyp@npm:13.1.0\":", "\"node-gyp@npm:latest\":"),
+                (
+                    "  resolution: \"native@npm:1.0.0\"\n",
+                    "  resolution: \"native@npm:1.0.0\"\n  dependencies:\n    node-gyp: \"npm:latest\"\n",
+                ),
+            ] {
+                assert!(lock.contains(published), "{lock}");
+                lock = lock.replace(published, written);
+            }
+            let project = registry.project();
+            project.depend_on("yarn@4.12.0", json!(ranges(&direct)));
+            project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+            project.write("yarn.lock", &lock);
+            project.nub(&["pm", "use", to]);
+
+            let written = project.read(lockfile);
+            assert_eq!(written.contains("node-gyp"), asks, "{to}:\n{written}");
+            let is_yaml = lockfile != "package-lock.json" && lockfile != "bun.lock";
+            let has_types = written.contains("@types/keyv");
+            assert_eq!(has_types, is_yaml, "{to}:\n{written}");
+            let native = match is_yaml {
+                true => written.contains("\n  native@1.0.0: {}\n"),
+                false => !package_lines(&written, "native").contains("node-gyp"),
+            };
+            assert!(native, "{to}:\n{written}");
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(project.load("got"), "got", "{to}");
+            if asks {
+                assert_eq!(project.load("asks"), "13.1.0", "{to}:\n{written}");
+            }
+        }
+    }
+}
+
 /// The spec a test registry package is published under, by name.
 fn registry_spec(name: &str) -> &'static str {
     match name {

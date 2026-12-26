@@ -192,8 +192,8 @@ impl Walk<'_> {
 
     /// The dependencies of `pkg` in Bun's order: section by section, by name.
     fn dependencies<'p>(&self, own_key: &str, pkg: &'p LockedPackage) -> Vec<Dependency<'p>> {
-        // The copy its tarball ships meets a bundled dependency.
-        let edges = pkg.dependencies.iter().filter(|(name, _)| !pkg.ships(name));
+        let edges = pkg.dependencies.iter();
+        let edges = edges.filter(|(name, _)| pkg.has_place_in_bun_lock(name));
         let mut dependencies: Vec<_> = edges
             .filter_map(|(name, tail)| {
                 let section = (self.project_section)(own_key, name).unwrap_or_else(|| {
