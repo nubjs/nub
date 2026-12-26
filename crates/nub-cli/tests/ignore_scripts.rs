@@ -208,6 +208,7 @@ fn every_verb_that_runs_install_time_scripts_obeys_the_setting() {
             &["ci"],
             &["add", "file:./extra"],
             &["update"],
+            &["dedupe"],
             &["remove", "extra"],
             &["pack"],
             &["version", "patch", "--no-git-tag-version"],
@@ -226,6 +227,35 @@ fn every_verb_that_runs_install_time_scripts_obeys_the_setting() {
             "rebuild with .npmrc {config:?}"
         );
         assert_eq!(app.run(&["run", "preversion"], &[]).0, ["preversion"]);
+    }
+}
+
+/// To pnpm a dedupe is an install of every project, also when nothing changes. npm's only
+/// builds dependencies.
+#[test]
+fn a_dedupe_runs_the_projects_own_hooks_where_pnpm_would() {
+    for (package_manager, expected) in [
+        (None, &["preinstall", "postinstall"][..]),
+        (Some("pnpm@10.34.10"), &["preinstall", "postinstall"]),
+        (Some("pnpm@12.30.1"), &["preinstall", "postinstall"]),
+        (Some("npm@11.0.0"), &[]),
+    ] {
+        let app = Project::new("dedupe", package_manager, &[]);
+        app.run(&["install"], &[]);
+        let own_hooks = |args: &[&str]| {
+            let (mut ran, text) = app.run(args, &[]);
+            ran.retain(|script| script != "build");
+            (
+                ran,
+                format!("nub {args:?} with {package_manager:?}\n{text}"),
+            )
+        };
+        for args in [&["dedupe", "--check"][..], &["dedupe", "--ignore-scripts"]] {
+            let (ran, text) = own_hooks(args);
+            assert_eq!(ran, NONE, "{text}");
+        }
+        let (ran, text) = own_hooks(&["dedupe"]);
+        assert_eq!(ran, expected, "{text}");
     }
 }
 

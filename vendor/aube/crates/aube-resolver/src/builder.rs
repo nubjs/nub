@@ -1,7 +1,7 @@
 use crate::{
-    DependencyPolicy, InjectedProjects, LinkedManifestReader, MinimumReleaseAge, Picks,
-    ReadPackageHook, ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked,
-    locked_commits, override_rule,
+    DependencyPolicy, InjectedProjects, LinkedManifestReader, LockedReads, MinimumReleaseAge,
+    Picks, ReadPackageHook, ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures,
+    Unlocked, locked_commits, override_rule,
 };
 use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
@@ -57,13 +57,15 @@ impl Resolver {
             highest_locked_version: false,
             archives_by_version: false,
             locked_tags: false,
-            missing_integrity_read: false,
+            locked_reads: LockedReads::None,
             peers_unlocked: false,
             preferred_versions: BTreeMap::new(),
             registries_in_keys: false,
+            recorded_lockfile: None,
             kept_versions: BTreeMap::new(),
             manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
+            version_weights: aube_util::engine_context().install_weights(),
             locked_commits: Default::default(),
             npm_links: false,
             linked_paths: false,
@@ -138,13 +140,15 @@ impl Resolver {
                 highest_locked_version: false,
                 archives_by_version: false,
                 locked_tags: false,
-                missing_integrity_read: false,
+                locked_reads: LockedReads::None,
                 peers_unlocked: false,
                 preferred_versions: BTreeMap::new(),
                 registries_in_keys: false,
+                recorded_lockfile: None,
                 kept_versions: BTreeMap::new(),
                 manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
+                version_weights: aube_util::engine_context().install_weights(),
                 locked_commits: Default::default(),
                 npm_links: false,
                 linked_paths: false,
@@ -532,39 +536,51 @@ impl Resolver {
         self
     }
 
-    /// Read the metadata of a locked registry package that records no
-    /// integrity, instead of reusing its entry, so the lockfile gets one. The
-    /// package keeps its version.
-    pub fn with_missing_integrity_read(mut self, value: bool) -> Self {
-        self.missing_integrity_read = value;
+    /// Read some locked packages from the registry instead of reusing their entries.
+    pub fn with_locked_reads(mut self, value: LockedReads) -> Self {
+        self.locked_reads = value;
         self
     }
 
-    /// Pick, for a range, the highest of `graph`'s versions that satisfies it,
-    /// as pnpm's and Yarn's dedupe prefer the versions their lockfile holds.
-    /// Unlike an existing lockfile, the graph is reused for nothing else: each
-    /// package comes from its packument, with the dependencies it declares.
+    /// Prefer the versions of `graph` for a range, as a dedupe does those of the
+    /// lockfile. Unlike an existing lockfile, the graph is reused for nothing else:
+    /// each package comes from its packument, with the dependencies it declares.
     pub fn with_preferred_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
         self.registries_in_keys |= graph.registries_in_keys;
         add_registry_versions(&mut self.preferred_versions, graph, &self.client);
         self
     }
 
+    /// Leave optional peers at the versions that `lockfile` has for them, where the weights of
+    /// [`Self::with_version_weights`] do so, in a resolve that reuses nothing else of it. One
+    /// with an existing lockfile does so anyway.
+    pub fn with_recorded_peers(mut self, lockfile: Arc<aube_lockfile::LockfileGraph>) -> Self {
+        self.recorded_lockfile = Some(lockfile);
+        self
+    }
+
     /// Let the highest preferred version within a range outrank a version this
     /// resolve already settled the name on, as Yarn's dedupe moves each range
     /// to the highest version its lockfile holds. Without this a range dedupes
-    /// onto a settled version that satisfies it, as pnpm's does onto a version
-    /// a project manifest names.
+    /// onto a settled version that satisfies it.
     pub fn with_highest_preferred_version(mut self, value: bool) -> Self {
         self.highest_preferred_version = value;
         self
     }
 
-    /// Weigh what every importer's manifest specifies, as pnpm seeds its preferred
-    /// versions from all project manifests before it resolves anything. A range then
-    /// dedupes onto a version another manifest names whichever importer the resolve
-    /// reaches first, so a root `^1.0.0` locked to 1.1.1 moves onto a member's exact
-    /// `1.0.0` just as a member's range moves onto the root's.
+    /// Give each range the version that pnpm would, by what `weights` prefers. `None`
+    /// puts it onto any version of the tree that it admits, as npm, Yarn and Bun do. The
+    /// versions of [`Self::with_preferred_versions`] weigh as locked ones.
+    pub fn with_version_weights(mut self, weights: Option<aube_util::VersionWeights>) -> Self {
+        self.version_weights = weights;
+        self
+    }
+
+    /// Weigh what every importer's manifest specifies above the versions of
+    /// [`Self::with_preferred_versions`]. A range then dedupes onto a version another
+    /// manifest names whichever importer the resolve reaches first, so a root `^1.0.0`
+    /// locked to 1.1.1 moves onto a member's exact `1.0.0` just as a member's range moves
+    /// onto the root's. Without effect beside [`Self::with_version_weights`].
     pub fn with_manifest_preferences<'m>(
         mut self,
         manifests: impl IntoIterator<Item = &'m aube_manifest::PackageJson>,
@@ -592,7 +608,7 @@ impl Resolver {
         self
     }
 
-    /// The versions to prefer for `task`, weighed as pnpm's resolver does: each
+    /// The versions to prefer for `task` where no [`aube_util::VersionWeights`] are set: each
     /// manifest specifier other than its range itself adds a million to every version
     /// it admits, a version the lockfile holds adds one, and the heaviest comes first,
     /// the higher on a tie. Without manifest preferences those are the versions the

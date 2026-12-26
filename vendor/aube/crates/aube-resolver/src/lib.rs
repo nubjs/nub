@@ -60,7 +60,7 @@ pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directo
 pub use package_ext::{is_deprecation_allowed, unapplied_extension};
 pub use peer_context::{
     AutoInstalledPeers, DatabasePeers, PeerContextOptions, UnmetPeer, apply_peer_contexts,
-    detect_unmet_peers, hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
+    detect_unmet_peers, hoist_auto_installed_peers, lends_own_paths, peer_pass_for_import,
     remove_auto_installed_peers, repair_lockfile_peers, resolve_lockfile_peers,
 };
 pub use platform::{OptionalFilter, SupportedArchitectures, is_supported};
@@ -80,7 +80,7 @@ pub use trust::{
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
-    AgeLimit, DependencyPolicy, ExtensionReach, InjectedProjects, MinimumReleaseAge,
+    AgeLimit, DependencyPolicy, ExtensionReach, InjectedProjects, LockedReads, MinimumReleaseAge,
     PackageExtension, Pick, Picks, ReadPackageHook, ResolutionMode, ResolvedPackage,
     UndatedVersions,
 };
@@ -115,7 +115,7 @@ use local_source::{dep_path_for, should_block_exotic_subdep};
 #[cfg(test)]
 use package_ext::{apply_package_extensions, package_selector_matches};
 #[cfg(test)]
-use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix};
+use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix, hoist_missing_peers};
 #[cfg(test)]
 use semver_util::{strip_alias_prefix, version_satisfies};
 #[cfg(test)]
@@ -249,20 +249,23 @@ pub struct Resolver {
     archives_by_version: bool,
     /// See [`Resolver::with_locked_tags`].
     locked_tags: bool,
-    /// See [`Resolver::with_missing_integrity_read`].
-    missing_integrity_read: bool,
+    locked_reads: LockedReads,
     /// See [`Resolver::with_peers_unlocked`].
     peers_unlocked: bool,
     /// See [`Resolver::with_preferred_versions`].
     preferred_versions: BTreeMap<String, Vec<String>>,
     /// Whether a lockfile that only its versions are read from has registries in its keys.
     registries_in_keys: bool,
+    /// See [`Resolver::with_recorded_peers`].
+    recorded_lockfile: Option<Arc<aube_lockfile::LockfileGraph>>,
     /// See [`Resolver::with_kept_versions`].
     kept_versions: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_manifest_preferences`].
     manifest_specifiers: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_highest_preferred_version`].
     highest_preferred_version: bool,
+    /// See [`Resolver::with_version_weights`].
+    version_weights: Option<aube_util::VersionWeights>,
     /// See [`Resolver::with_locked_commits`].
     locked_commits: locked_commits::LockedCommits,
     /// See [`Resolver::with_npm_links`].
@@ -379,6 +382,9 @@ pub struct Resolver {
 pub(crate) struct ResolveTask {
     pub(crate) name: String,
     pub(crate) range: String,
+    /// The range that the version in `range` stands in for, which counts again where the
+    /// release age or the trust policy refuses that version.
+    declared: Option<String>,
     dep_type: DepType,
     is_root: bool,
     /// The parent dep_path, for wiring up transitive dep references
@@ -441,6 +447,9 @@ pub(crate) struct ResolveTask {
     pub(crate) override_decided: bool,
     /// A peer that nothing provides, which `autoInstallPeers` installs.
     auto_peer: bool,
+    /// `range` is the version that the lockfile has for this dependency of a package that
+    /// stays.
+    is_locked: bool,
     /// The one of the project's `namedRegistries` that is asked, by its name in keys.
     registry: Option<Arc<NamedRegistry>>,
     /// The specifier names that registry, so no member stands in. A plain one can lead to
@@ -507,6 +516,12 @@ impl ResolveTask {
     fn look_up(&mut self, package: &aube_lockfile::LockedPackage) {
         self.range = package.version.clone();
         self.real_name = Some(package.registry_name().to_string());
+        self.declared = None;
+    }
+
+    fn stand_in(&mut self, version: String) {
+        let declared = std::mem::replace(&mut self.range, version);
+        self.declared.get_or_insert(declared);
     }
 
     fn lockfile_specifier(&self) -> Option<String> {
@@ -525,6 +540,7 @@ impl ResolveTask {
         Self {
             name,
             range,
+            declared: None,
             dep_type,
             is_root: true,
             parent: None,
@@ -537,6 +553,7 @@ impl ResolveTask {
             range_from_override: false,
             override_decided: false,
             auto_peer: false,
+            is_locked: false,
             registry: None,
             names_registry: false,
         }
@@ -557,6 +574,7 @@ impl ResolveTask {
         Self {
             name,
             range,
+            declared: None,
             dep_type,
             is_root: false,
             parent: Some(parent),
@@ -569,6 +587,7 @@ impl ResolveTask {
             range_from_override: false,
             override_decided: false,
             auto_peer: false,
+            is_locked: false,
             registry: None,
             names_registry: false,
         }
@@ -589,3 +608,6 @@ mod optional_peer_tests;
 
 #[cfg(test)]
 mod root_path_tests;
+
+#[cfg(test)]
+mod version_choice_tests;

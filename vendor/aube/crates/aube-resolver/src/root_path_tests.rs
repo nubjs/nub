@@ -1,7 +1,8 @@
 //! What a project gets for a peer that only the workspace's root has, from a path. The
 //! expectations are what pnpm 10.34, 11.29 and 12.30 install.
 
-use super::optional_peer_tests::{manifest, pkg, required_peer, resolver};
+use super::optional_peer_tests::{manifest, pkg, required_peer};
+use super::version_choice_tests::resolver_of;
 use super::*;
 use crate::tests::make_packument;
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
@@ -29,7 +30,12 @@ impl Workspace {
     fn resolver(&self, rule: RootPathPeers) -> Resolver {
         let versions = ["1.0.0", "1.1.0", "1.2.0", "2.0.0"];
         let wants = |name: &str| (name.to_string(), required_peer(name, "dual", "^1.0.0"));
-        resolver([
+        let pnpm = match rule {
+            Copy => "11.17.0",
+            Version => "11.29.1",
+            FolderVersion => "12.30.1",
+        };
+        let registry = [
             (
                 "dual".to_string(),
                 make_packument("dual", &versions, "2.0.0"),
@@ -37,9 +43,10 @@ impl Workspace {
             wants("wants"),
             pkg("opt", "1.0.0", &[("dual", "^1.0.0")], &[]),
             pkg("deep", "1.0.0", &[], &[("wants", "1.0.0")]),
-        ])
-        .with_project_root(self.0.path().to_path_buf())
-        .with_root_path_peers(rule)
+        ];
+        resolver_of(pnpm, false, registry)
+            .with_project_root(self.0.path().to_path_buf())
+            .with_root_path_peers(rule)
     }
 }
 
@@ -119,7 +126,11 @@ async fn a_project_gets_the_version_of_what_the_root_has_from_a_path() {
 
         // The next resolve keeps it, and corrects what an earlier Nub wrote.
         let copy = lock(workspace.resolver(Copy), &projects, None).await;
-        for locked in [&graph, &copy.expect(&case)] {
+        let copy = copy.expect(&case);
+        assert!(!lends_own_paths(&graph, rule), "{case}");
+        let is_wrong = peers(&copy, "packages/two") != [want];
+        assert_eq!(lends_own_paths(&copy, rule), is_wrong, "{case}");
+        for locked in [&graph, &copy] {
             let graph = lock(resolver(), &projects, Some(locked)).await;
             assert_eq!(
                 peers(&graph.expect(&case), "packages/two"),
@@ -131,17 +142,21 @@ async fn a_project_gets_the_version_of_what_the_root_has_from_a_path() {
 }
 
 /// What another project has from the registry doesn't stand in for the folder's version,
-/// unless only that is in the peer's range.
+/// unless only that is in the peer's range, nor for the folder.
 #[tokio::test]
-async fn the_version_counts_beside_a_newer_one_of_another_project() {
-    for (version, want) in [("1.1.0", "1.1.0"), ("2.0.0", "1.2.0")] {
+async fn the_folder_counts_beside_what_another_project_has() {
+    for (version, others, rule, want) in [
+        ("1.1.0", "1.2.0", FolderVersion, "1.1.0"),
+        ("2.0.0", "1.2.0", FolderVersion, "1.2.0"),
+        ("1.1.0", "1.1.0", Copy, "file:prov"),
+    ] {
         let workspace = Workspace::with(Some(version));
         let projects = [
             (".", &[("dual", "file:./prov")][..]),
-            ("packages/one", &[("dual", "1.2.0")]),
+            ("packages/one", &[("dual", others)]),
             ("packages/two", &[("wants", "1.0.0")]),
         ];
-        let graph = lock(workspace.resolver(FolderVersion), &projects, None).await;
+        let graph = lock(workspace.resolver(rule), &projects, None).await;
         assert_eq!(peers(&graph.unwrap(), "packages/two"), [want], "{version}");
     }
 }
@@ -160,6 +175,7 @@ async fn a_path_provides_the_peer_in_the_project_that_declares_it() {
     ];
     let graph = lock(workspace.resolver(FolderVersion), &projects, None).await;
     let graph = graph.unwrap();
+    assert!(!lends_own_paths(&graph, FolderVersion));
     assert_eq!(peers(&graph, "."), ["file:prov"]);
     assert_eq!(peers(&graph, "packages/one"), ["file:packages/one/prov"]);
     assert_eq!(peers(&graph, "packages/two"), ["1.1.0"]);
@@ -168,6 +184,11 @@ async fn a_path_provides_the_peer_in_the_project_that_declares_it() {
         .keys()
         .filter(|key| key.starts_with("wants@"));
     assert_eq!(copies.count(), 3, "{:?}", graph.packages.keys());
+
+    let shared = [projects[0], projects[2]];
+    let graph = lock(workspace.resolver(Copy), &shared, None).await.unwrap();
+    assert_eq!(peers(&graph, "packages/two"), ["file:prov"]);
+    assert!(lends_own_paths(&graph, FolderVersion));
 
     let graph = lock(workspace.resolver(FolderVersion), &projects[1..3], None).await;
     assert_eq!(peers(&graph.unwrap(), "packages/two"), ["1.2.0"]);
@@ -184,10 +205,17 @@ async fn an_optional_peer_that_a_project_has_from_a_path_is_linked_and_not_locke
         ("packages/one", &[("dual", "1.0.0")]),
         ("packages/two", &[("opt", "1.0.0")]),
     ];
+    let same = [
+        projects[0],
+        ("packages/one", &[("dual", "1.1.0")]),
+        projects[2],
+    ];
     for (projects, rule, want, linked) in [
         (&projects[..], Copy, "file:prov", "file:prov"),
-        // What another project has from the registry provides it.
-        (&projects, FolderVersion, "1.0.0", "1.0.0"),
+        (&same, Copy, "1.1.0", "1.1.0"),
+        // What another project has from the registry provides it in the root's version only.
+        (&projects, FolderVersion, "none", "file:prov"),
+        (&same, FolderVersion, "1.1.0", "1.1.0"),
         (
             &[projects[0], projects[2]],
             FolderVersion,
@@ -335,5 +363,7 @@ fn the_version_of_an_archive_counts_in_range_and_for_pnpm_11() {
         };
         let own = crate::peer_context::OwnPath::of(&archive, |_| false).unwrap();
         assert_eq!(own.version_for("^1.0.0", rule), want, "{version} {rule:?}");
+        // An optional peer takes a higher version of another project all the same.
+        assert_eq!(own.range(), None, "{version} {rule:?}");
     }
 }

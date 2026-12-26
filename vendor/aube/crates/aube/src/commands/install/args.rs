@@ -281,6 +281,7 @@ impl InstallArgs {
             pnpmfile: self.pnpmfile,
             global_pnpmfile: self.global_pnpmfile,
             picks: Default::default(),
+            picks_anew: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: self.dry_run,
@@ -387,6 +388,10 @@ pub struct InstallOptions {
     /// What `add` picked for each direct dependency it saved. The range it saved may
     /// admit others.
     pub picks: aube_resolver::Picks,
+    /// Set by an `add` that has a version from somewhere else than the range it was given: a
+    /// tag, no range at all, or no registry. pnpm then resolves even where the lockfile has
+    /// what the project asks for now.
+    pub picks_anew: bool,
     /// Set by a command that already ran `preResolution` itself and is
     /// now chaining an install to materialize what it resolved — today
     /// only `aube update`. pnpm fires the hook once per install
@@ -499,7 +504,7 @@ pub struct InstallOptions {
     /// which also skips dep scripts. `with_mode()` defaults to `true`
     /// (chained-call constructor). The exceptions are argumentless
     /// `aube install` (`InstallArgs::into_options`), argumentless
-    /// `aube update`, `aube ci` / `aube deploy` (literal struct
+    /// `aube update`, `aube dedupe`, `aube ci` / `aube deploy` (literal struct
     /// constructions), and the nested git-prepare install — that one's
     /// "root" IS the git dep itself and running its `prepare` is the
     /// whole point.
@@ -604,6 +609,7 @@ impl InstallOptions {
             pnpmfile: None,
             global_pnpmfile: None,
             picks: Default::default(),
+            picks_anew: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,
@@ -623,11 +629,9 @@ impl InstallOptions {
             source_scripts: None,
             build_policy_override: None,
             workspace_filter: aube_workspace::selector::EffectiveFilter::default(),
-            // pnpm parity: every chained-call site (add / remove / update
-            // / dedupe / dlx / patch / ensure_installed / git prepare)
-            // skips root lifecycle hooks. Argumentless `aube install` is
-            // the only construction path that runs them and it goes
-            // through `InstallArgs::into_options`, not here.
+            // Off for a command that installs for its own purpose, such as
+            // dlx or patch. One that pnpm runs the projects' hooks for turns
+            // them on, and says for which projects.
             skip_root_lifecycle: true,
             // Chained callers opt in individually. pnpm runs this hook for
             // add/update, but not for unrelated internal installs.

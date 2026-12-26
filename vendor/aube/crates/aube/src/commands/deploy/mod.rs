@@ -343,6 +343,7 @@ pub async fn run(
             // A fresh install into the deploy target, not a stage
             // chained after one — it runs the hook itself.
             picks: Default::default(),
+            picks_anew: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,

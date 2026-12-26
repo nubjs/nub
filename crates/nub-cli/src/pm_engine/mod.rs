@@ -3149,24 +3149,10 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
     let pnpm_12_or_newer =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major >= 12);
-    // Only a declared pnpm 9/10 pin selects the older pnpm rules, so an unpinned
-    // project keeps the current ones.
-    let peer_hoisting = match &surface {
-        ConfigSurface::NonPnpmCompat { role: "npm", .. } => PeerHoisting::Npm,
-        ConfigSurface::NonPnpmCompat { role: "bun", .. } => PeerHoisting::Bun,
-        ConfigSurface::NonPnpmCompat { .. } => PeerHoisting::Placed,
-        _ if pnpm_10_or_older => PeerHoisting::Pnpm10,
-        ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => PeerHoisting::Pnpm11,
-    };
     let nameless_members = match &surface {
         ConfigSurface::NonPnpmCompat { role: "npm", .. } => NamelessMembers::NamedByFolder,
         ConfigSurface::NonPnpmCompat { role: "bun", .. } => NamelessMembers::LeftOut,
         _ => NamelessMembers::Kept,
-    };
-    let checkout_settings = match &surface {
-        ConfigSurface::NonPnpmCompat { role: "npm", .. } => CheckoutSettings::Set,
-        _ if pnpm_10_or_older => CheckoutSettings::SetAndRegistry,
-        _ => CheckoutSettings::None,
     };
     let pnpm_version = read_branded_pnpm_config
         .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
@@ -3174,6 +3160,21 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     let pnpm_predates = |release| {
         let version = pnpm_version.as_deref();
         version.is_some_and(|version| predates(version, release))
+    };
+    // Only a declared pnpm selects older rules, so an unpinned project keeps the
+    // current ones.
+    let peer_hoisting = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => PeerHoisting::Npm,
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => PeerHoisting::Bun,
+        ConfigSurface::NonPnpmCompat { .. } => PeerHoisting::Placed,
+        _ if pnpm_10_or_older => PeerHoisting::Pnpm10,
+        _ if pnpm_predates((11, 18, 0)) => PeerHoisting::EarlyPnpm11,
+        ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => PeerHoisting::Pnpm11,
+    };
+    let checkout_settings = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => CheckoutSettings::Set,
+        _ if pnpm_10_or_older => CheckoutSettings::SetAndRegistry,
+        _ => CheckoutSettings::None,
     };
     let frozen_accepts_local_drift = pnpm_10_or_older || pnpm_predates((11, 28, 7));
     // pnpm 11.19.0 stopped recording a declared empty `bundledDependencies`.
@@ -3296,6 +3297,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
+        c.weighs_versions = matches!(&surface, ConfigSurface::PnpmOrFresh);
         c.checkout_settings = checkout_settings;
         c.takes_deprecated_latest = takes_deprecated_latest;
         c.tag_stand_in = tag_stand_in;

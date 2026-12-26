@@ -6,7 +6,7 @@ pub(crate) mod vulnerable;
 use crate::asked::can_stand_for;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::manifest_rewrite::rewrite_projects;
-use crate::peer_context::ProjectCopies;
+use crate::peer_context::{PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers};
 use crate::semver_util::version_satisfies;
 use crate::{Error, FxHashMap, PeerContextOptions, Resolver, catalog, hoist_auto_installed_peers};
 use aube_lockfile::{
@@ -14,9 +14,9 @@ use aube_lockfile::{
     without_peers,
 };
 use aube_manifest::PackageJson;
-use aube_util::PeerHoisting;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
 use aube_util::pkg::MemberPick;
+use aube_util::{CandidatePeers, PeerHoisting};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -45,6 +45,15 @@ impl Resolver {
             auto_install_peers: self.auto_install_peers,
             optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
             parent_replaces_dependency: false,
+            candidate_peers: match self.peer_hoisting {
+                PeerHoisting::Pnpm11 | PeerHoisting::EarlyPnpm11 => {
+                    aube_util::engine_context().candidate_peers()
+                }
+                PeerHoisting::Pnpm10 => CandidatePeers::Unchecked,
+                PeerHoisting::Npm | PeerHoisting::Bun | PeerHoisting::Placed => {
+                    CandidatePeers::Needed
+                }
+            },
         }
     }
 
@@ -387,6 +396,7 @@ impl Resolver {
         catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
         importer_member_links: &ImporterMemberLinks,
         copies: Option<&ProjectCopies<'_>>,
+        picked_peers: &PickedPeers,
         registries_in_keys: bool,
         existing: Option<&LockfileGraph>,
     ) -> Result<LockfileGraph, Error> {
@@ -491,10 +501,18 @@ impl Resolver {
         // Over the whole workspace even with a lockfile per project: a peer is
         // installed for the first project that misses it, and the rest take it
         // from the graph.
-        let (hoisted, auto_installed_peers) = if self.auto_install_peers {
-            hoist_auto_installed_peers(canonical, &peer_options)
+        let recorded = self.recorded_peers(existing);
+        let recorded = recorded.as_ref();
+        let mut auto_installed_peers = hoist_picked_peers(&mut canonical, picked_peers);
+        let hoisted = if self.auto_install_peers {
+            let (hoisted, installed) = hoist_auto_installed_peers(canonical, &peer_options);
+            for (project, peers) in installed {
+                let of_project = auto_installed_peers.entry(project).or_default();
+                of_project.extend(peers);
+            }
+            hoisted
         } else {
-            (canonical, crate::AutoInstalledPeers::new())
+            canonical
         };
 
         // Third pass: compute peer-context suffixes for every reachable
@@ -511,7 +529,13 @@ impl Resolver {
             );
             // Gated as pnpm gates it (`hoistPeers`): either setting asks for it.
             let mut hoisted = if self.auto_install_peers || self.dedupe_peer_dependents {
-                crate::hoist_missing_peers(graph, &mut auto_installed_peers, &peer_options)
+                hoist_missing_peers(
+                    graph,
+                    &mut auto_installed_peers,
+                    &own_peers,
+                    recorded,
+                    &peer_options,
+                )
             } else {
                 graph
             };
@@ -519,6 +543,7 @@ impl Resolver {
             let mut contextualized = crate::peer_context::apply_hoisted_peer_contexts(
                 hoisted,
                 &auto_installed_peers,
+                recorded,
                 &peer_options,
                 copies,
             );

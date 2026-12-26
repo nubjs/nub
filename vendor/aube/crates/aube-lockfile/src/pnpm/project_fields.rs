@@ -102,6 +102,15 @@ impl LockfileGraph {
             .retain(|importer, fields| importers.contains_key(importer) && !fields.is_empty());
     }
 
+    /// Record what the `package.json` of a project says that a pnpm lockfile didn't have.
+    pub(crate) fn record_fields_of(&mut self, importer: &str, manifest: &PackageJson) {
+        let fields = fields_of(manifest, LockfileKind::Pnpm);
+        if !fields.is_empty() {
+            self.workspace_extra_fields
+                .insert(importer.to_string(), fields);
+        }
+    }
+
     /// Why the lockfile no longer says what the `package.json` of its projects do.
     ///
     /// Earlier versions wrote none of these fields, so a `frozen` install goes on

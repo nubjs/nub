@@ -13,7 +13,7 @@ use aube_lockfile::{DirectDep, LocalSource};
 use aube_util::RootPathPeers;
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{is_file_spec, is_link_spec, is_path_spec, is_workspace_spec};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn names_a_path(specifier: &str) -> bool {
     is_file_spec(specifier)
@@ -49,6 +49,12 @@ impl OwnPath {
             !self.is_archive || rule == RootPathPeers::Version && version_satisfies(version, range);
         (is_valid && counts).then_some(version)
     }
+
+    /// The range that the root asks for in the eyes of the other projects, which only a
+    /// folder stands for.
+    pub fn range(&self) -> Option<&str> {
+        self.version_for("*", RootPathPeers::FolderVersion)
+    }
 }
 
 /// [`OwnPath::of`] for a package that provides no peer in another project.
@@ -61,7 +67,11 @@ fn own_path(rule: RootPathPeers, graph: &LockfileGraph, pkg: &LockedPackage) -> 
 }
 
 /// [`own_path`] for a dependency of the root.
-fn own_path_of(rule: RootPathPeers, graph: &LockfileGraph, dep: &DirectDep) -> Option<OwnPath> {
+pub(super) fn own_path_of(
+    rule: RootPathPeers,
+    graph: &LockfileGraph,
+    dep: &DirectDep,
+) -> Option<OwnPath> {
     if dep.specifier.as_deref().is_some_and(is_workspace_spec) {
         return None;
     }
@@ -106,6 +116,51 @@ pub(super) fn unlink_own_paths(rule: RootPathPeers, graph: &mut LockfileGraph) {
             pkg.optional_dependencies.remove(&name);
         }
     }
+}
+
+/// Whether a package has a peer from a path that only other projects than its own have.
+/// Those releases of pnpm that refuse such a lockfile
+/// ([`aube_util::engine_context::EngineContext::checks_locked_subdependencies`]) had
+/// another version lock it.
+pub fn lends_own_paths(graph: &LockfileGraph, rule: RootPathPeers) -> bool {
+    let mut lent: BTreeMap<&str, Vec<(&str, String)>> = BTreeMap::new();
+    for (key, pkg) in &graph.packages {
+        for (name, tail) in &pkg.dependencies {
+            if !pkg.peer_dependencies.contains_key(name) || pkg.is_own_dependency(name) {
+                continue;
+            }
+            let Some(target) = graph.edge_target(name, tail) else {
+                continue;
+            };
+            let provider = graph.packages.get(&target);
+            if provider.is_some_and(|provider| !is_shared(rule, graph, provider)) {
+                lent.entry(key).or_default().push((name, target));
+            }
+        }
+    }
+    !lent.is_empty()
+        && graph.importers.values().any(|project| {
+            let mut open: Vec<String> = project.iter().map(|dep| dep.dep_path.clone()).collect();
+            let mut reached: BTreeSet<String> = BTreeSet::new();
+            while let Some(key) = open.pop() {
+                let Some(pkg) = graph.packages.get(&key) else {
+                    continue;
+                };
+                let lent = lent
+                    .get(key.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if !reached.insert(key) {
+                    continue;
+                }
+                let edges = pkg.dependencies.iter();
+                let edges = edges.filter(|(name, _)| !lent.iter().any(|(peer, _)| peer == name));
+                open.extend(edges.filter_map(|(name, tail)| graph.edge_target(name, tail)));
+            }
+            lent.iter().any(|(key, peers)| {
+                reached.contains(*key) && peers.iter().any(|(_, path)| !reached.contains(path))
+            })
+        })
 }
 
 /// The names that the root has from a path of its own.

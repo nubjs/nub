@@ -45,11 +45,12 @@ pub use identity::{
 // Convenience re-exports for the runtime embedder seam (the per-invocation
 // counterpart to `Embedder`).
 pub use engine_context::{
-    AddConvention, Allow, AllowedSources, BundledPackageExtensions, CheckoutSettings,
-    CliSupportedArchitectures, EngineContext, ExtensionDialect, ManifestExtensions,
-    NamelessMembers, OverridesHome, PNPM_MANIFEST_SETTINGS, PeerHoisting, PendingNode, PnpmRelease,
-    PnpmYamlWriter, RootPathPeers, ScriptShell, TagStandIn, WorkspaceMembership, WorkspaceNpmrc,
-    engine_context, pnpm_yaml_since, set_engine_context, update_engine_context,
+    AddConvention, Allow, AllowedSources, BundledPackageExtensions, CandidatePeers,
+    CheckoutSettings, CliSupportedArchitectures, EngineContext, ExtensionDialect,
+    ManifestExtensions, NamelessMembers, OverridesHome, PNPM_MANIFEST_SETTINGS, PeerHoisting,
+    PendingNode, PnpmRelease, PnpmYamlWriter, RootPathPeers, ScriptShell, TagStandIn,
+    WorkspaceMembership, WorkspaceNpmrc, engine_context, pnpm_yaml_since, set_engine_context,
+    update_engine_context,
 };
 pub use named_registry::{NamedRegistries, NamedRegistry};
 pub mod name_match;
@@ -63,8 +64,13 @@ pub mod snapshot;
 pub mod terminal;
 pub mod tree_lock;
 pub mod url;
+mod version_weights;
 
 pub use network::NetworkMode;
+pub use version_weights::{
+    ChosenVersions, FreesOverridden, KeepsPeers, KeptProviders, LockedPeers, LockedProviders,
+    LockfileEdits, PeersFrom, RaisesLocked, VersionWeights, WholeSubtrees,
+};
 
 use serde::{Deserialize, Deserializer};
 
