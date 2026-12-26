@@ -882,6 +882,8 @@ fn run_prune(typed: &str, args: &[String]) -> Result<i32> {
             dev: outdated.dep_selection.dev_only(),
             no_optional: outdated.dep_selection.skip_optional(),
             ignore_scripts: verb.ignore_scripts,
+            offline: verb.cache.offline,
+            prefer_offline: verb.cache.prefer_offline,
             stays_in_project: true,
             filter,
             output: globals.output,

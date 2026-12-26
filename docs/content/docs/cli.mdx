@@ -461,6 +461,8 @@ nub prune [options]
 | `-P`, `--prod`, `--production` | Also remove `devDependencies`. |
 | `--ignore-scripts` | Skip lifecycle scripts if changes have to be installed first. |
 | `--no-optional` | Also remove `optionalDependencies`. |
+| `--offline` | Use only cached packages, and fail if one is missing. |
+| `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
 
 Also takes the [workspace](#workspace-options) and [output](#output-options) options.

@@ -310,6 +310,9 @@ pub enum WorkspaceMembership {
     /// Those, and the ones that a project of the workspace lists in turn: Yarn 2 and
     /// later.
     ListedInTurn,
+    /// None, not even the root: pnpm's `--ignore-workspace`. The workspace's safeguards
+    /// still apply, as they do to a project that it doesn't list.
+    NoProject,
 }
 
 /// An embedder's list of `packageExtensions`, `selector -> body` with npm's and

@@ -25,26 +25,25 @@
 //! raw `pnpm-workspace.yaml` map, captured environment variables, and
 //! parsed CLI flags.
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use crate::meta;
 
-/// Process-wide CLI overrides registered from generic `--config.<key>`
-/// flags. Walked by every `*_from_cli` helper *after* the per-callsite
-/// `cli` slice, so command-specific flags keep first-match priority and
-/// the generic form acts as a fallback that still wins over env / file
-/// sources.
-static GLOBAL_CLI_OVERRIDES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+/// Process-wide CLI overrides: generic `--config.<key>` flags, and the flags
+/// that several commands spell a setting with. Walked by every `*_from_cli`
+/// helper *after* the per-callsite `cli` slice, so command-specific flags keep
+/// first-match priority and these act as a fallback that still wins over env /
+/// file sources.
+static GLOBAL_CLI_OVERRIDES: RwLock<Vec<(&'static str, &'static str)>> = RwLock::new(Vec::new());
 
-/// Register the parsed `--config.<key>[=<value>]` pairs once per
-/// process. Idempotent — second calls are silently ignored, matching
-/// the other `set_global_*` helpers in the binary crate.
-pub fn set_global_cli_overrides(overrides: Vec<(String, String)>) {
-    let _ = GLOBAL_CLI_OVERRIDES.set(overrides);
-}
-
-fn global_cli_overrides() -> &'static [(String, String)] {
-    GLOBAL_CLI_OVERRIDES.get().map(Vec::as_slice).unwrap_or(&[])
+/// Add settings that the command line names. A later one wins over an earlier
+/// one of the same setting. They stay for the life of the process.
+pub fn add_global_cli_overrides(overrides: impl IntoIterator<Item = (String, String)>) {
+    let overrides = overrides.into_iter();
+    let overrides = overrides.map(|(key, value)| (&*key.leak(), &*value.leak()));
+    let all = GLOBAL_CLI_OVERRIDES.write();
+    all.unwrap_or_else(PoisonError::into_inner)
+        .extend(overrides);
 }
 
 /// Bundle of source inputs consumed by the per-setting typed
@@ -749,7 +748,7 @@ fn cli_key_matches(key: &str, meta: &meta::SettingMeta) -> bool {
 /// an internal acronym, so the imperfection is invisible in practice; if
 /// one is ever added, the synthesized npmrc alias and this matcher have
 /// to evolve together.
-fn to_kebab_case(s: &str) -> String {
+pub fn to_kebab_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     let mut prev_lower = false;
     for c in s.chars() {
@@ -792,12 +791,11 @@ fn cli_raw_for<'a>(
             return Some(raw.as_str());
         }
     }
-    for (key, raw) in global_cli_overrides().iter().rev() {
-        if cli_key_matches(key, meta) && accept(raw.as_str()) {
-            return Some(raw.as_str());
-        }
-    }
-    None
+    let global = GLOBAL_CLI_OVERRIDES.read();
+    let global = global.unwrap_or_else(PoisonError::into_inner);
+    let mut global = global.iter().rev();
+    let found = global.find(|(key, raw)| cli_key_matches(key, meta) && accept(raw));
+    found.map(|(_, raw)| *raw)
 }
 
 /// Resolve a `bool` setting from a parsed CLI flag bag. The bag

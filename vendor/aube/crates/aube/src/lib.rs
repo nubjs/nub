@@ -816,7 +816,7 @@ fn inner_main() -> miette::Result<i32> {
     // a clean argv, and the parsed pairs feed every `ResolveCtx::cli`
     // through the process-global slot in `aube_settings`.
     let config_overrides = extract_config_overrides(&mut argv);
-    aube_settings::set_global_cli_overrides(config_overrides);
+    aube_settings::add_global_cli_overrides(config_overrides);
     // Shell activation prepends aube's shim dir so `node` / `pnpm` /
     // `yarn` resolve to this binary. Once aube is running, scrub that
     // directory before any runtime probe or child spawn can recursively

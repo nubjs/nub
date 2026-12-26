@@ -426,7 +426,7 @@ age_gate_flags!(ResolveAgeFlags, age: [], locked: [hide]);
 age_gate_flags!(HiddenAgeGateFlags, age: [hide], locked: [hide]);
 
 impl AgeGateFlags {
-    /// The `(setting, value)` pairs for [`aube_settings::set_global_cli_overrides`].
+    /// The `(setting, value)` pairs for [`aube_settings::add_global_cli_overrides`].
     /// Keys are the canonical setting names — `cli_key_matches` compares in
     /// kebab-case, so these reach `minimumReleaseAge` / `minimumReleaseAgeExclude`
     /// without needing a `sources.cli` alias declared in `settings.toml`.
@@ -460,14 +460,8 @@ impl AgeGateFlags {
     /// `managedPolicy = "max"`, applied by the generated accessor's finalizer
     /// after this bag is consulted, so a CLI flag can raise the floor but never
     /// lower one an administrator set.
-    ///
-    /// The bag is a `OnceLock`, so skip the call when nothing was passed rather
-    /// than latching an empty vec.
     fn publish(&self) {
-        let overrides = self.cli_overrides();
-        if !overrides.is_empty() {
-            aube_settings::set_global_cli_overrides(overrides);
-        }
+        aube_settings::add_global_cli_overrides(self.cli_overrides());
     }
 }
 

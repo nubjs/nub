@@ -71,6 +71,19 @@ A project that installs by itself mostly loses the workspace's settings with it:
 
 With nothing applied, the project's private dependencies are looked up on the user's default registry.
 
+## Projects that ignore their workspace
+
+pnpm's `--ignore-workspace` makes the project it runs in, the root included, one that the workspace doesn't list.
+
+Measured on 2026-12-25 with pnpm 10.34.10, 11.29.1, and 12.30.1, which agree unless a line says otherwise.
+
+- The lockfile and `node_modules` go into the project's folder. Its siblings and the root stay as they are.
+- No `pnpm-workspace.yaml` is read, not even one in the project itself. Overrides, catalogs, and build approvals in it don't count.
+- A `workspace:` dependency can't be resolved.
+- `run -r` runs the script in that project alone.
+- At the root, a frozen install leaves the lockfile as it is. Where one resolves, pnpm 10, 11, and 12.0 keep the other projects in the lockfile, and 12.30.1 takes them out. The next install of the workspace adds them again.
+- It's an option of the command line. As a setting, `ignoreWorkspace` does nothing.
+
 ## What Nub does
 
 Nub installs the project that the declared package manager would, by its release where that matters.
@@ -78,6 +91,7 @@ Nub installs the project that the declared package manager would, by its release
 - From `tools/x/src`, Nub installs `tools/x` for pnpm 11.27.1 and later too. That is the `node_modules` the code there loads from.
 - The workspace's registries, credentials, release age, trust policy, script settings, and build approvals still apply to an unlisted project. Leaving the member list doesn't lift them, and a private name never goes to the public registry because of it. `linkWorkspacePackages` in the workspace's `bunfig.toml` doesn't apply, because it only says how the workspace's projects depend on each other.
 - A `pnpm-workspace.yaml` in the project doesn't lift them either, unless it lists projects of its own. pnpm saves build approvals and catalogs in that file. What it sets ranks above the workspace's settings.
+- With `--ignore-workspace`, any project is one that the workspace doesn't list. So the workspace's safeguards still apply, as do those in the project's own `pnpm-workspace.yaml`, but no other setting in these files.
 - A Yarn 4 project is refused, as Yarn does.
 - In a Yarn 4 project, an install covers the projects that a project lists. It starts from the outermost workspace, or from the nearest one with a `yarn.lock`. `nub pm use` refuses a switch to a package manager that would leave them out.
 - An entry in a Yarn 4 lockfile for a workspace that nothing lists counts for nothing, so a frozen install refuses the lockfile if something depends on it.
@@ -92,3 +106,4 @@ Every revision to this document, with the date and what changed.
 - 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a `pnpm-workspace.yaml` in the unlisted project does to the workspace's settings.
 - 2026-12-24 — Added the workspaces that a project lists itself.
+- 2026-12-25 — Added projects that ignore their workspace.

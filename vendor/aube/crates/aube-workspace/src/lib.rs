@@ -68,6 +68,9 @@ impl WorkspaceDiscoveryOptions {
 /// pruning, workspace-yaml-only validation) need this stronger
 /// signal.
 pub fn is_workspace_project_root(project_dir: &Path) -> bool {
+    if aube_util::engine_context().workspace_membership == WorkspaceMembership::NoProject {
+        return false;
+    }
     if aube_manifest::workspace::workspace_yaml_names()
         .iter()
         .any(|name| project_dir.join(name).is_file())

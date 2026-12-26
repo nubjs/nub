@@ -11,6 +11,7 @@ use nub_core::node::spawn::Reach;
 
 use crate::leading::{OwnOption, command_table};
 use crate::pm_engine::output::Reporter;
+use crate::setting_options;
 use crate::switches::option_width;
 
 /// Stable, branded error codes for nub-cli's own (non-engine) failure paths.
@@ -1915,7 +1916,8 @@ pub(crate) fn install_to_add_args(rest: &[String]) -> Option<Vec<String>> {
             }
             // A bare token in operand position is a package spec.
             route_to_add |= !arg.starts_with('-');
-            i += option_width(&flags, arg).unwrap_or(1);
+            let known = option_width(&flags, arg).or_else(|| setting_options::span(&body[i..]));
+            i += known.unwrap_or(1);
         }
     }
     if !route_to_add {
@@ -2361,6 +2363,21 @@ fn run_nub() -> Result<i32> {
             || std::path::Path::new(first).extension().is_some();
 
         if is_node_passthrough {
+            if let Some(at) = script_without_run(&rest) {
+                // Nub's own options are off `rest`, all of them ahead of the name.
+                let (ahead, behind) = raw_args.split_at(raw_args.len() - rest.len() + at);
+                let line = [ahead, &["run".to_string()], &behind[..1]].concat();
+                let line = nub_core::workspace::shell_escape::splice_args(
+                    "nub",
+                    &line,
+                    false,
+                    std::ffi::OsStr::new(""),
+                );
+                bail!(
+                    "nub: \"{}\" is not a nub command — did you mean `{line}`?",
+                    behind[0]
+                );
+            }
             run_file_with_compat(&rest, compat)
         } else {
             // No magic auto-run (deliberate divergence from pnpm/bun, which run
@@ -2684,6 +2701,20 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
     }
 
     let forwards = FORWARDING_SUBCOMMANDS.contains(&subcommand.as_str());
+
+    // What is left names a setting. The commands above have tables of their own, and take it
+    // off the line by those.
+    let rest = if matches!(subcommand.as_str(), "watch" | "init" | "upgrade" | "help") {
+        rest
+    } else {
+        match crate::switches::take_settings(Cli::command(), rest, FORWARDING_SUBCOMMANDS) {
+            Ok(rest) => rest,
+            Err(message) => {
+                eprintln!("{}", crate::switches::usage_error(&message));
+                return Ok(2);
+            }
+        }
+    };
 
     let (prefix, suffix) = if forwards {
         split_subcommand_argv(rest)
@@ -4871,6 +4902,28 @@ fn run_file(args: &[String]) -> Result<i32> {
     run_file_with_compat(args, false)
 }
 
+/// Where `args` names a script of the project or its workspace without `run`, behind options
+/// (see [`crate::leading::script_place`]).
+fn script_without_run(args: &[String]) -> Option<usize> {
+    let place = crate::leading::script_place(args)?;
+    let name = &args[place.at];
+    let has_it = |manifest: &serde_json::Value| {
+        nub_core::workspace::scripts::resolve_script(manifest, name).is_some()
+    };
+    let dir = env::current_dir().ok()?.join(place.dir);
+    let project = nub_core::workspace::detect::detect_project(&dir)?;
+    if has_it(&project.manifest) {
+        return Some(place.at);
+    }
+    crate::pm_engine::engine_brand_preflight();
+    let members = aube_workspace::find_workspace_packages(project.workspace_root.as_deref()?);
+    let mut members = members.ok()?.into_iter();
+    let has_it = |dir: PathBuf| {
+        nub_core::package_json::load(dir.join("package.json")).is_ok_and(|it| has_it(&it))
+    };
+    members.any(has_it).then_some(place.at)
+}
+
 fn run_file_with_compat(args: &[String], compat_mode: bool) -> Result<i32> {
     let cwd = env::current_dir()?;
     // A plain file run (`nub <file>`, the `node`-hijack descendant) — not a bin
@@ -5394,10 +5447,13 @@ fn run_workspace_target(
     let project =
         nub_core::workspace::detect::detect_project(&cwd).ok_or_else(|| no_manifest_error(&cwd))?;
     let project = &project;
+    // The project is the only one then, and its own root.
+    let is_alone = crate::pm_engine::ignores_workspace();
     let ws_root = project
         .workspace_root
         .as_deref()
-        .or(if ws.workspace_root {
+        .filter(|_| !is_alone)
+        .or(if ws.workspace_root || is_alone {
             Some(project.root.as_path())
         } else {
             None
@@ -5420,6 +5476,7 @@ fn run_workspace_target(
     if project.workspace_root.is_none()
         && member_dirs.iter().all(|dir| dir == ws_root)
         && !ws.include_workspace_root
+        && !is_alone
     {
         bail!("no workspace packages found under {}", ws_root.display());
     }

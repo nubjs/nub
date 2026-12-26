@@ -216,6 +216,12 @@ fn resolve_policy(project: &Project) -> Policy {
     use crate::pm_engine::unsupported_config::{npmrc_scalar_value, pnpm_yaml_setting};
     use crate::project_config::{ConfigKey, ConfigSourceKind};
 
+    // pnpm's `--config.verify-deps-before-run`.
+    if let Some(policy) = aube_settings::values::string_from_cli("verifyDepsBeforeRun", &[])
+        .and_then(|value| parse_policy(&value))
+    {
+        return policy;
+    }
     if let Some(config) = crate::project_config::effective_config()
         && let Some(source) = config.sources.get(&ConfigKey::VerifyDeps)
         && source.kind != ConfigSourceKind::Defaults

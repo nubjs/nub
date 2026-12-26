@@ -34,6 +34,7 @@ mod pm_engine;
 mod prefix;
 mod project_config;
 mod self_shim;
+mod setting_options;
 mod shim_renewal;
 mod switches;
 mod verify_deps;

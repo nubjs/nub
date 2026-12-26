@@ -30,6 +30,6 @@ pub use meta::{
     unsupported_for_key,
 };
 pub use values::{
-    ResolveCtx, embedder_defaults, parse_bool, resolved, set_embedder_defaults,
-    set_global_cli_overrides, workspace_yaml_suppressed, workspace_yaml_value,
+    ResolveCtx, add_global_cli_overrides, embedder_defaults, parse_bool, resolved,
+    set_embedder_defaults, workspace_yaml_suppressed, workspace_yaml_value,
 };
