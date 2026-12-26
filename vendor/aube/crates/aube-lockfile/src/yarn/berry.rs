@@ -149,7 +149,8 @@ pub(super) fn parse_berry_str(
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     let workspaces = manifest.workspaces.as_ref();
     let patterns = workspaces.map(|it| it.patterns().to_vec());
-    for member_dir in super::discover_workspace_members(project_dir, patterns) {
+    let matching = aube_workspace::packages_matching_in_turn;
+    for member_dir in super::discover_workspace_members(project_dir, patterns, matching) {
         let member_pj_path = project_dir.join(&member_dir).join("package.json");
         let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
             continue;
@@ -283,7 +284,14 @@ pub(super) fn parse_berry_str(
                 // Every workspace block's `version` is `0.0.0-use.local`;
                 // the member's own manifest has the one its importers and
                 // the sibling fallback below key on.
-                let version = member_versions.get(res_name).unwrap_or(&version);
+                //
+                // One that is no longer a member stands for nothing, so what
+                // depends on it is missing from the lockfile, as for Yarn.
+                let version = match member_versions.get(res_name) {
+                    Some(version) => version,
+                    None if res_body == "." => &version,
+                    None => continue,
+                };
                 let dep_path = format!("{res_name}@{version}");
                 for spec in &specs {
                     spec_to_dep_path.insert(spec.clone(), dep_path.clone());

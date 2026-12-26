@@ -257,9 +257,11 @@ pub enum WorkspaceMembership {
     EveryProject,
     /// Those that the nearest workspace above them lists: pnpm since, Bun, Yarn 1.
     ListedByNearest,
-    /// Those that any workspace above them lists, past nearer ones that don't: npm,
-    /// Yarn 2.
+    /// Those that any workspace above them lists, past nearer ones that don't: npm.
     ListedByAny,
+    /// Those, and the ones that a project of the workspace lists in turn: Yarn 2 and
+    /// later.
+    ListedInTurn,
 }
 
 /// An embedder's list of `packageExtensions`, `selector -> body` with npm's and

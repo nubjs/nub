@@ -365,6 +365,9 @@ impl Alignment {
         named: &mut ByRegistryName,
     ) -> Result<Self> {
         let plan = plan_alignment(root, target, berry)?;
+        if !berry {
+            refuse_projects_listed_in_turn(root, target)?;
+        }
         let mut alignment = Self {
             plan,
             projects: Vec::new(),
@@ -711,6 +714,29 @@ fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Res
              lockfile, and this project depends on one (`{pkg}`). Depend on a \
              published version of it before `nub pm use {target}`, or pick another \
              manager: nub pm use pnpm | nub."
+        );
+    }
+    Ok(())
+}
+
+/// Reject a switch that would leave projects of the workspace at `root` out: only Yarn 2
+/// and later take those that [a project of it lists](aube_workspace::packages_matching_in_turn).
+fn refuse_projects_listed_in_turn(root: &Path, target: &str) -> Result<()> {
+    let listed = aube_workspace::find_workspace_packages(root).map_err(carry)?;
+    let patterns = aube_manifest::workspace::workspace_patterns(root).map_err(carry)?;
+    let kept = aube_workspace::packages_matching(root, &patterns, Default::default());
+    let kept = kept.map_err(carry)?;
+    let lost: Vec<_> = listed
+        .iter()
+        .filter(|dir| !kept.contains(dir))
+        .map(|dir| shown(root, dir))
+        .collect();
+    if !lost.is_empty() {
+        bail!(
+            "only Yarn 2+ reads `workspaces` in a workspace's own package.json, so {target} would \
+             leave these projects out: {}. List them in the root's package.json before \
+             `nub pm use {target}`.",
+            lost.join(", ")
         );
     }
     Ok(())

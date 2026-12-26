@@ -2770,12 +2770,13 @@ fn npmrc_home_rule(surface: &ConfigSurface) -> NpmrcHome {
 /// projects. Read from single directories: [`nub_core::pm::resolve`] asks
 /// [`install_root`] where to look for a declaration.
 fn workspace_rule(surface: &ConfigSurface, cwd: &Path) -> WorkspaceRule {
-    use WorkspaceMembership::{EveryProject, ListedByAny, ListedByNearest};
+    use WorkspaceMembership::{EveryProject, ListedByAny, ListedByNearest, ListedInTurn};
     let is_yarn_1 = matches!(surface, ConfigSurface::NonPnpmCompat { role: "yarn", dir }
         if yarn_surface_is_classic(dir));
     let membership = match surface {
         ConfigSurface::NonPnpmCompat { role: "bun", .. } => ListedByNearest,
         _ if is_yarn_1 => ListedByNearest,
+        ConfigSurface::NonPnpmCompat { role: "yarn", .. } => ListedInTurn,
         ConfigSurface::NonPnpmCompat { .. } | ConfigSurface::NubIdentity(_) => ListedByAny,
         ConfigSurface::PnpmOrFresh => {
             let version = cwd

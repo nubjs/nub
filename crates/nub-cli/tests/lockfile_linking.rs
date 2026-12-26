@@ -21537,6 +21537,102 @@ fn an_unlisted_project_has_an_install_of_its_own() {
     assert_eq!(x.load("leaf"), "x");
 }
 
+/// Yarn 2 and later take a workspace that another one lists as a part of it, with the
+/// projects it lists itself. The others know the root's list alone, so no switch to one
+/// leaves a project out.
+#[test]
+fn a_yarn_4_workspace_holds_the_projects_its_projects_list() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'leaf'",
+            ..Package::default()
+        },
+        Package {
+            spec: "x@1.0.0",
+            source: "module.exports = 'published'",
+            ..Package::default()
+        },
+    ]);
+    let root = registry.project();
+    let block = |header: &str, resolution: &str, dependencies: &str| {
+        format!(
+            "\n\"{header}\":\n  version: 0.0.0-use.local\n  resolution: \"{resolution}\"\n\
+             {dependencies}  languageName: unknown\n  linkType: soft\n"
+        )
+    };
+    let [a, b, x] = [
+        "a@workspace:packages/a",
+        "b@workspace:packages/b",
+        "x@workspace:packages/a/inner/x",
+    ];
+    let lockfile = [
+        "__metadata:\n  version: 8\n  cacheKey: 10c0\n".to_string(),
+        block(a, a, ""),
+        block(b, b, "  dependencies:\n    x: \"npm:1.0.0\"\n"),
+        "\n\"leaf@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"leaf@npm:1.0.0\"\n  \
+         languageName: node\n  linkType: hard\n"
+            .to_string(),
+        block("root@workspace:.", "root@workspace:.", ""),
+        block(
+            &format!("x@npm:1.0.0, {x}"),
+            x,
+            "  dependencies:\n    leaf: \"npm:1.0.0\"\n",
+        ),
+    ];
+    let manifest = r#"{"name": "root", "private": true, "packageManager": "yarn@4.12.0", "workspaces": ["packages/*"]}"#;
+    for (file, text) in [
+        ("package.json", manifest),
+        ("yarn.lock", &lockfile.concat()),
+        (".yarnrc.yml", "nodeLinker: node-modules\n"),
+        (
+            "packages/a/package.json",
+            r#"{"name": "a", "version": "1.0.0", "workspaces": ["inner/*"]}"#,
+        ),
+        (
+            "packages/b/package.json",
+            r#"{"name": "b", "version": "1.0.0", "dependencies": {"x": "1.0.0"}}"#,
+        ),
+        (
+            "packages/a/inner/x/package.json",
+            r#"{"name": "x", "version": "1.0.0", "scripts": {"hi": "echo hi from x"}, "dependencies": {"leaf": "1.0.0"}}"#,
+        ),
+        (
+            "packages/a/inner/x/index.js",
+            "module.exports = 'the project, with ' + require('leaf')",
+        ),
+    ] {
+        root.write(file, text);
+    }
+
+    for from in [root.member("a"), root.member("a/inner/x")] {
+        from.nub(&["ci"]);
+        assert_eq!(root.member("b").load("x"), "the project, with leaf");
+        std::fs::remove_dir_all(root.dir.join("node_modules")).unwrap();
+        std::fs::remove_dir_all(root.dir.join("packages/b/node_modules")).unwrap();
+    }
+    root.nub(&["install"]);
+    assert_eq!(root.member("b").load("x"), "the project, with leaf");
+    let ran = root.nub(&["-r", "run", "hi"]);
+    assert!(ran.contains("hi from x"), "{ran}");
+
+    for target in ["npm@11.0.0", "nub"] {
+        let refused = one_line(&root.nub_fails(&["pm", "use", target]));
+        let lost = "would leave these projects out: packages/a/inner/x.";
+        assert!(refused.contains(lost), "{target}: {refused}");
+        assert_eq!(root.read("package.json"), manifest);
+    }
+
+    // The lockfile's entry for one that isn't listed any more counts for nothing.
+    root.write(
+        "packages/a/package.json",
+        r#"{"name": "a", "version": "1.0.0"}"#,
+    );
+    let refused = root.nub_fails(&["ci"]);
+    let missing = "x@1.0.0 is not satisfied by yarn.lock";
+    assert!(refused.contains(missing), "{refused}");
+}
+
 /// What may be installed and what may run its scripts holds below a workspace, in a
 /// project it doesn't list too. Neither a new lockfile nor the package manager's own
 /// rule lifts it.

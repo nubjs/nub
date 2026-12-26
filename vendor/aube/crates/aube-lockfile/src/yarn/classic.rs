@@ -259,7 +259,8 @@ pub(super) fn parse_classic_str(
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     let workspaces = manifest.workspaces.as_ref();
     let patterns = workspaces.map(|it| aube_workspace::yarn_1_patterns(it.patterns()));
-    for member_dir in super::discover_workspace_members(project_dir, patterns) {
+    let matching = aube_workspace::packages_matching;
+    for member_dir in super::discover_workspace_members(project_dir, patterns, matching) {
         let member_pj_path = project_dir.join(&member_dir).join("package.json");
         let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
             continue;
