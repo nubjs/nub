@@ -4043,6 +4043,19 @@ impl<'a> ResolveDriver<'a> {
         links.then(found)
     }
 
+    /// Whether a project links what the workspace has under `name`. One that this resolve
+    /// leaves alone does as the lockfile says.
+    fn is_linked(&self, name: &str) -> bool {
+        let mut links = self.importer_member_links.values();
+        let locked = self.existing.into_iter().flat_map(|it| &it.importers);
+        let mut kept = locked
+            .filter(|(importer, _)| !self.importers.contains_key(*importer))
+            .flat_map(|(_, rows)| rows);
+        let is_link = |spec: &str| spec.starts_with("workspace:");
+        links.any(|of_project| of_project.contains_key(name))
+            || kept.any(|row| row.name == name && row.specifier.as_deref().is_some_and(is_link))
+    }
+
     /// The member to weigh against the registry's package, by one of pnpm's
     /// [`MemberPick`]s: it links unless the registry has a newer version for the
     /// task. pnpm goes by the package an alias names, and weighs any version of
@@ -6300,11 +6313,11 @@ impl<'a> ResolveDriver<'a> {
         self.highest_of_tree(task, |_| true)
     }
 
-    /// The same, but for what only the lockfile has.
-    fn highest_brought(&self, task: &ResolveTask) -> Option<String> {
+    /// The same, but for what only the lockfile has, and for the `late` ones.
+    fn highest_brought(&self, task: &ResolveTask, late: &BTreeSet<String>) -> Option<String> {
         let from_lockfile = self.lockfile_only_versions.get(&task.name);
         self.highest_of_tree(task, |keyed| {
-            !from_lockfile.is_some_and(|versions| versions.contains(keyed))
+            !late.contains(keyed) && !from_lockfile.is_some_and(|it| it.contains(keyed))
         })
     }
 

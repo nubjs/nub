@@ -71,6 +71,9 @@ pub struct VersionWeights {
     pub peers_from: PeersFrom,
     /// What a version that only the lockfile still has is to an optional peer.
     pub locked_peers: LockedPeers,
+    /// Whether pnpm looks once more for what a package asks for that is hoisted for an optional
+    /// peer, by the range of that package alone. pnpm 12 minds those of the others as well.
+    pub hoisted_ask_alone: bool,
     /// The missing peers that this is about where `auto-install-peers` is off.
     pub peers_without_install: PeersWithoutInstall,
     /// Whether a version that weighs the most gives way to a higher one of the project's
@@ -209,7 +212,7 @@ pub enum LockedPeers {
     Equal,
     /// Only where no version of the tree is in range.
     Last,
-    /// Never.
+    /// Never, unless a project of the workspace has that version and another one links it.
     Dropped,
 }
 
@@ -328,6 +331,7 @@ impl EngineContext {
                 _ => PeersFrom::SameSpecifier,
             },
             locked_peers: self.locked_peers(),
+            hoisted_ask_alone: !is_12 && self.pnpm_reaches((9, 7, 0)),
             peers_without_install: match is_12 {
                 true if self.pnpm_reaches((12, 21, 0)) => PeersWithoutInstall::Optional,
                 true => PeersWithoutInstall::All,

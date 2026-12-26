@@ -1,7 +1,7 @@
 //! Which version a range takes in a pnpm project, with the weights of each release.
 //! Every expectation is what `pnpm install` and `pnpm dedupe` of that release write.
 
-use super::optional_peer_tests::{copies, manifest, pkg, required_peer, resolver};
+use super::optional_peer_tests::{as_pnpm_locks, copies, manifest, pkg, required_peer, resolver};
 use super::*;
 use crate::tests::make_packument;
 use aube_lockfile::LockfileGraph;
@@ -1050,14 +1050,7 @@ pub(super) async fn try_resolve(
         }
         manifests.push((path.to_string(), project));
     }
-    // pnpm's lockfile keeps no declarations beside a package's edges.
-    let locked = locked.cloned().map(|mut graph| {
-        for pkg in graph.packages.values_mut() {
-            pkg.declared_dependencies.clear();
-            pkg.declared_dependencies_known = false;
-        }
-        graph
-    });
+    let locked = locked.cloned().map(as_pnpm_locks);
     resolver
         .resolve_workspace(
             &manifests,
@@ -1626,6 +1619,46 @@ async fn an_optional_peer_takes_what_only_the_lockfile_has_where_pnpm_does() {
     }
 }
 
+/// To pnpm, the version of a project that another one links is one of the tree's. A registry
+/// copy of the same version then stays, though only the lockfile has it.
+#[tokio::test]
+async fn an_optional_peer_stays_at_the_version_that_a_linked_project_has() {
+    let resolve = async |pnpm: &str, own: &[&str], locked: Option<&LockfileGraph>| {
+        let project = |name: &str, version: &str, deps: &[(&str, &str)]| PackageJson {
+            name: Some(name.into()),
+            version: Some(version.into()),
+            ..manifest(deps)
+        };
+        let own: Vec<_> = own.iter().map(|it| it.rsplit_once('@').unwrap()).collect();
+        let user = project("user", "1.0.0", &[("util", "workspace:*")]);
+        let manifests = [
+            (".".to_string(), manifest(&own)),
+            ("user".to_string(), user),
+            ("util".to_string(), project("util", "1.1.0", &[])),
+        ];
+        let members = aube_workspace::Members::new(&manifests, ".");
+        let mut resolver = resolver_of(pnpm, false, registry())
+            .with_plain_ranges(aube_util::pkg::PlainRanges::Registry);
+        let locked = locked.cloned().map(as_pnpm_locks);
+        let graph = resolver.resolve_workspace(&manifests, locked.as_ref(), &members);
+        let graph = graph.await.unwrap();
+        let hosts = graph.packages.values().find(|pkg| pkg.name == "hosts");
+        let util = hosts.unwrap().dependencies.get("util").cloned();
+        (graph, util.unwrap_or_else(|| "-".to_string()))
+    };
+    // A release that keeps the peer when `util` leaves the project.
+    let (locked, _) = resolve("12.24.0", &["hosts@1.0.0", "util@1.1.0"], None).await;
+    let (locked, kept) = resolve("12.24.0", &["hosts@1.0.0"], Some(&locked)).await;
+    assert_eq!(kept, "1.1.0");
+    for pnpm in [
+        "10.34.10", "11.0.0", "11.29.1", "12.0.0", "12.24.0", "12.30.1",
+    ] {
+        let own = ["hosts@1.0.0", "other@1.0.0"];
+        let (_, util) = resolve(pnpm, &own, Some(&locked)).await;
+        assert_eq!(util, "1.1.0", "{pnpm}");
+    }
+}
+
 /// What an alias provides for a peer is another package, and its version says nothing about
 /// the one that the peer names.
 #[tokio::test]
@@ -1759,6 +1792,38 @@ async fn a_required_peer_goes_on_with_what_it_had_where_pnpm_does() {
                 let case = format!("{name}, {way:?} beside {other:?}, depends: {depends}");
                 assert_eq!(got.join(" "), *expected, "{case}, {REQUIRED_RELEASES:?}");
             }
+        }
+    }
+}
+
+/// `prints` depends on the old `util`, and comes only with a peer that `tests` misses.
+#[tokio::test]
+async fn a_required_peer_takes_no_version_that_another_missing_peer_brings() {
+    for pnpm in RELEASES {
+        let registry = || {
+            let peer_of =
+                |name: &str, peer| (name.to_string(), required_peer(name, peer, ">=1.0.0"));
+            [
+                peer_of("needs", "util"),
+                peer_of("tests", "prints"),
+                pkg("prints", "1.0.0", &[], &[("util", "1.0.0")]),
+                pkg("added", "1.0.0", &[], &[]),
+                (
+                    "util".to_string(),
+                    make_packument("util", &["1.0.0", "1.1.0"], "1.1.0"),
+                ),
+            ]
+        };
+        let mut deps = vec![("needs", "1.0.0"), ("tests", "1.0.0")];
+        let mut graph = None;
+        for round in ["fresh", "relocked"] {
+            let resolver = resolver_of(pnpm, false, registry());
+            let resolved = resolve(resolver, &[("a", deps.clone())], graph.as_ref()).await;
+            let got = minor_at(&resolved, "a", &["needs", "util"]);
+            assert_eq!(got, "1", "{round}, for {pnpm}");
+            assert_eq!(minor_at(&resolved, "a", &["tests", "prints", "util"]), "0");
+            graph = Some(resolved);
+            deps.push(("added", "1.0.0"));
         }
     }
 }

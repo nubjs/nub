@@ -77,9 +77,15 @@ A peer no parent provides is hoisted to the importer from the versions the graph
 2. `addResolvedPeerProviders`: the provider of a peer that a package bound from a parent becomes a provider for the rest of the importer. When the optional step below hoists another version of the same name, this one stays.
 3. One round of `getHoistableOptionalPeers` from `hoistPeers.ts`, again the highest version that satisfies every range. A candidate is passed over when the importer provides one of its own peers at a version outside the range (`peersAcceptProvidedVersions`), from 11.28.1 and 12.8 on. Up to 12.14 a peer doesn't count there while a dependency of the candidate's own stands in for it.
 
-A peer gets its version in the round that first misses it. What a package needs that is hoisted then is missing only from the next round on, so its ranges have no say in a version that is there already. Nub keeps a peer that the lockfile has, so [[vendor/aube/crates/aube-resolver/src/peer_context.rs#hoist_missing_peers]] remembers what the importer would have got for it.
+A peer gets its version in the round that first misses it. What a package needs that is hoisted then is missing only from the next round on, so its ranges have no say in a version that is there already. After an optional peer is hoisted, pnpm 9.7 to 11 ask in the next round only for what that package and the ones below it miss, in their ranges alone. pnpm 12 adds those ranges to the ones it had, and pnpm 9 before 9.7 hoists optional peers once. Nub keeps a peer that the lockfile has, so [[vendor/aube/crates/aube-resolver/src/peer_context.rs#hoist_missing_peers]] remembers what the importer would have got for it.
+
+What is hoisted is installed in the project, so it finds its own peers there and nothing that the package asking for it depends on. `vite` depends on `postcss` and has an optional peer `sugarss`, which peers on `postcss`. The `sugarss` that a project gets for `vite` takes the project's `postcss`. Nub has it below `vite`, and passes over the `postcss` of `vite` there if that is out of range for `sugarss`.
+
+Every project also sees what the workspace root got for the root's own packages (`getRootPkgsByName` in `resolvePeers.ts`). Nub hoists that into the root where a package in another project has no provider otherwise.
 
 A package behind an alias is no candidate in steps 1 and 3, since it is another one than the peer names. In step 2 it is one, because a package bound it under that name. [[package-aliases]] has the rest.
+
+Step 2 takes a provider in any range. Nub leaves out one that is out of range for the package that bound it, as a package elsewhere in the project would then get a version that doesn't fit either.
 
 The workspace root comes first for a required peer. A member whose package requires one gets the version the root itself depends on, in range or not (`workspaceRootDeps` in pnpm 10, `pickHoistedPeerSpec` in 11), unless the root's range admits another that the member [[pnpm-version-choice#Required peers that nothing provides|has reasons for]]. Step 1 looks at the graph only when the root has none. The root's version is hoisted into the member like any other, so an optional peer of the same name there binds it too.
 
@@ -187,7 +193,7 @@ Nub reuses one copy of a package for every importer, so keeping its peers would 
 | The same in every copy, and in range | Keeps it, unless an importer now depends on a version out of range, or the workspace root on one that is hoisted first, which it then binds. A recorded version that the root's range admits stays beside the root's own. In a pnpm project it also gives way to another version of the tree where [[pnpm-version-choice#Required peers that nothing provides]] says so. Under pnpm 9 and 10, a required peer whose range is one version is then looked for as in a package that isn't locked, so a project without its own still gets that version |
 | Differs between copies, or out of range, and the lockfile holds a version in range | Binds it from the path. The highest such version is there to hoist, under later releases of pnpm only when the tree has none in range. A version taken this way for one peer doesn't count as in the tree for the next, so the order of the members doesn't matter |
 | Out of range, and the lockfile holds nothing in range | Keeps a required peer. Binds an optional one from the path |
-| For a peer named only in `peerDependenciesMeta`, under pnpm 9 and 10 | Binds it from the path, since those majors never hoist one |
+| For a peer named only in `peerDependenciesMeta`, under pnpm 9 and 10 | Binds it from the path, where it also finds what the project got for another package's peer. Those majors never hoist one for this package |
 
 Keeping what every copy agrees on matters because the two tools do not always bind alike from nothing. pnpm 10 binds a missing required peer to the highest version in the graph, even one out of range, where Nub installs one in range. Binding everything again would then move peers and add packages on an unrelated edit.
 
@@ -399,3 +405,4 @@ Revision history.
 - 2026-12-25 — Added what a tag in an update stands for.
 - 2026-12-25 — Added when npm changes the project's own peer range.
 - 2026-12-26 — Added that a repaired package which was installed as a peer finds what the project has, whichever other projects depend on it.
+- 2026-12-26 — Added what a hoisted peer brings about: which ranges count in the next round, where it finds its own peers, and that every project sees what the root got.

@@ -146,6 +146,8 @@ An optional peer that nothing on its path provides takes a version from elsewher
 
 So after `x` leaves a project, a package with the optional peer `x` keeps it in the lockfile under most releases, and drops it under the last group.
 
+The version of a workspace project counts as one of the tree's in every release while another project links it. A repository that develops `x` 1.0.0 itself keeps the registry's `x` 1.0.0 for a tool it uses.
+
 With `auto-install-peers` off, pnpm 9 to 11 drop it. pnpm 12 goes by the table there as well, and up to 12.20 also for a required peer.
 
 Where the recorded version is still in the tree and a package brings a higher one, the peer stays from 11.5.2 on. A `pnpm dedupe` moves it up in every pnpm 11, and leaves it in 12. Older releases move it in an install, too. The next two sections have the reasons.
@@ -217,7 +219,7 @@ Once both 1.1.0 and 1.2.0 are there, a second package that misses the peer makes
 Up to pnpm 11, optional peers narrow a required one. If some packages of a project need a peer and others have it as an optional one, the version has to be in the range of them all. With `>=1.0.0` needed and `^1.0.0` optional, that is the highest 1.x even where 2.0.0 is out. pnpm 12 goes by the packages that need the peer.
 
 - Each project does it with what its own packages miss, so the next one can have 2.0.0.
-- It takes the packages together that miss the peer in the same round. One that only comes with another missing peer is too late.
+- It takes the packages together that miss the peer in the same round. One that only comes with another missing peer is too late. So is a version of the peer: `recharts` needs `react-is`, and `@testing-library/dom`, itself a missing peer, brings an old one. That isn't there yet when `recharts` gets its own.
 - Since 11.14 a version of the tree or the lockfile counts only if it is in the range of them all. Before that the narrower range is for a new version, and one that is there for those that need it wins. pnpm 10 then gives every project the highest one in the lockfile at the next change.
 - Where the ranges leave nothing in common, the packages that need the peer decide since 11.28. Older releases install nothing.
 
@@ -234,7 +236,7 @@ The peers of a package that is only there as an optional peer are settled after 
 - A resolve has one copy of each package for the whole workspace until its peers are bound. `RecordedPeers` therefore reads from the lockfile what each project had, and `LockedPlaces` which packages pnpm 12 takes whole.
 - The peer pass follows the lockfile from each project down, so it knows what every package had in its place. pnpm 11.8 to 11.29 lose that place for a provider without dependencies when they hoist the same version again, and move the peer then. Nub leaves it.
 - The resolver picks the required peers that the workspace root asks for too (`pick_root_peers`), since the peer pass knows no reasons. The pass then finds each at its project, as if that depended on it. The same goes for every other required peer: each project that misses it gets a pick of its own, or it would take another project's. An override for the name alone leaves nothing to pick.
-- pnpm's rounds are distances here: how many missing peers lie on the way from the project to the package. So a lockfile needs no replay. For pnpm 12, one project is finished after the other (`finish_projects`). Before that, all projects are looked at in the same state, round by round (`open_project_peers`).
+- pnpm's rounds are distances here: how many missing peers lie on the way from the project to the package. So a lockfile needs no replay. For pnpm 12, one project is finished after the other (`finish_projects`). Before that, all projects are looked at in the same state, round by round (`open_project_peers`). A version that only comes with a missing peer of the same round or a later one is left out of the choice (`come_later`).
 - What the resolver has settled is listed by the name it is installed under. The versions of a package under other names come from the list that the weights use for the same question (`aliased_versions`).
 - Where the ranges have nothing in common, or no version that is published, Nub goes by the packages that need the peer in every release. pnpm 10 and 11 stop with an error in the second case.
 - In a pnpm project, `LockfileGraph::edited` proposes the lockfile with the change written into it, and an install goes on with it if it passes the check of a frozen install. A change that it doesn't know, such as a setting, leads to a resolve.
@@ -252,3 +254,4 @@ Revision history.
 - 2026-12-25 — Corrected what pnpm 12 does without `auto-install-peers`, where all releases but the first ones were said to drop the peer.
 - 2026-12-25 — Added what the recorded version of a catalog's entry counts for.
 - 2026-12-25 — Nub no longer embeds registry metadata, so cached metadata is the only kind that can lack a version.
+- 2026-12-26 — Added that a version which another missing peer brings comes too late, and that a linked project's version counts as one of the tree's.
