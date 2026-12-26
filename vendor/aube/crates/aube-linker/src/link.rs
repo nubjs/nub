@@ -1475,7 +1475,11 @@ impl Linker {
             classify_entry_state(&local_aube_entry, &global_entry)
         };
 
-        if matches!(state, EntryState::Fresh) {
+        // An install that trusts its links has no index here. With one, the shared copy
+        // goes through the same check below as if there were no link to it.
+        if matches!(state, EntryState::Fresh)
+            && (project_local || !package_indices.contains_key(dep_path))
+        {
             if project_local {
                 self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
             } else {
@@ -1531,6 +1535,9 @@ impl Linker {
             &mut local_stats,
             nested_link_targets,
         )?;
+        if matches!(state, EntryState::Fresh) {
+            return Ok(local_stats);
+        }
 
         // Only pay the removal syscalls when there is
         // something to remove. `Stale` covers more than a
