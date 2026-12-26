@@ -1,6 +1,4 @@
-use super::{
-    jsonc::strip_jsonc, parse, raw::is_integrity_hash, records_peers, source::split_ident, write,
-};
+use super::{jsonc::strip_jsonc, parse, raw::is_integrity_hash, source::split_ident, write};
 use crate::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1444,14 +1442,13 @@ fn test_write_workspace_entry_carries_version_bin_and_optional_peers() {
 "#;
     assert!(raw.contains(optional_peers), "{raw}");
 
-    // `bin` must render inline — bun's own output puts it on one
-    // line (`"bin": { "drifti": "./dist/cli/bin.mjs" }`). A
-    // multi-line render here would produce the exact diff the
-    // writer is trying to avoid.
-    assert!(
-        raw.contains(r#""bin": { "drifti": "./dist/cli/bin.mjs" },"#),
-        "bin rendered multi-line or unexpected shape:\n{raw}"
-    );
+    // So is each command, which is in one line only under `packages`.
+    let bin = r#"
+      "bin": {
+        "drifti": "./dist/cli/bin.mjs",
+      },
+"#;
+    assert!(raw.contains(bin), "{raw}");
 
     // The root's entry has everything but its version and commands.
     let root = &v["workspaces"][""];
@@ -3204,7 +3201,13 @@ fn a_projects_peers_are_written_from_its_package_json() {
         (".".to_string(), manifest),
         ("packages/app".to_string(), app),
     ];
-    assert!(!records_peers(&graph, &manifests));
+    let changed = |graph: &LockfileGraph| -> Vec<_> {
+        let changed = super::write::changed_fields(graph, &manifests);
+        let fields = changed.iter().map(|it| (it.importer.to_string(), it.field));
+        fields.collect()
+    };
+    let peers = [("packages/app".to_string(), "peerDependencies")];
+    assert_eq!(changed(&graph)[..1], peers);
     // What a graph read from a pnpm lockfile has stays there.
     let app_fields = graph
         .workspace_extra_fields
@@ -3213,7 +3216,7 @@ fn a_projects_peers_are_written_from_its_package_json() {
     app_fields.insert("publishDirectory".to_string(), "dist".into());
     write(&lock_path, &graph, &manifests[0].1).unwrap();
     let graph = parse(&lock_path).unwrap();
-    assert!(records_peers(&graph, &manifests));
+    assert_eq!(changed(&graph), []);
     let written = &graph.workspace_extra_fields["packages/app"];
     let expected = serde_json::json!({
         "name": "app",

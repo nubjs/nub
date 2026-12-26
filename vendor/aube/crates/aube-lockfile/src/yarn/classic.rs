@@ -79,6 +79,12 @@ pub(super) fn parse_classic_str(
             .map(|spec| classic_local_source(spec, &name, resolved))
             .find(|source| *source != ClassicSource::Registry)
             .unwrap_or(ClassicSource::Registry);
+        // Yarn fetches what `resolved` names, whatever the range is.
+        if classic_src == ClassicSource::Registry
+            && let Some(archive) = resolved.and_then(|it| it.strip_prefix("file:"))
+        {
+            classic_src = ClassicSource::Local(file_protocol_source(archive));
+        }
         // A dependency that a `resolutions` entry sends to a local folder can be
         // recorded under its own pattern alone, with no `resolved`: the folder is in
         // the resolution. A link always is, with an empty `uid`, whatever the
@@ -1039,13 +1045,17 @@ struct Request {
 /// `resolutions`: the target of each, whatever the dependents ask for. The root's
 /// `manifest` may hold an unsaved edit. For a member that can't be read the lockfile's
 /// specifier stands in, which can be an override's.
+///
+/// The second value has the target of a rule by the key of the package it names, for one
+/// that isn't the registry's.
 fn project_requests(
     graph: &LockfileGraph,
     canonical: &BTreeMap<String, &LockedPackage>,
     manifest: &aube_manifest::PackageJson,
     root: &Path,
-) -> VecDeque<Request> {
+) -> (VecDeque<Request>, BTreeMap<String, String>) {
     let mut requests = VecDeque::new();
+    let mut targets = BTreeMap::new();
     let mut direct = Vec::new();
     for (importer, deps) in &graph.importers {
         let member = (importer != ".")
@@ -1095,6 +1105,10 @@ fn project_requests(
         let pick = named.filter(answers).max_by_key(newest);
         let pick = pick.or_else(|| canonical.iter().filter(answers).max_by_key(newest));
         if let Some((key, _)) = pick {
+            if LocalSource::parse(rule.target, root).is_some() {
+                let target = targets.entry(key.clone());
+                target.or_insert_with(|| rule.target.to_string());
+            }
             requests.push_back(Request {
                 asker: None,
                 key: key.clone(),
@@ -1103,7 +1117,7 @@ fn project_requests(
             });
         }
     }
-    requests
+    (requests, targets)
 }
 
 /// The keys of the packages that the dependencies each of `rules` decides are locked to.
@@ -1286,7 +1300,7 @@ pub(crate) fn render_classic(
     // stands. Another package's entry then asks for the version it got, which yarn
     // follows. A project's manifest can't, so it gets the first one's, as in
     // `yarn import`, and what only its own needs is not looked up.
-    let mut requests = project_requests(graph, &canonical, manifest, root);
+    let (mut requests, targets) = project_requests(graph, &canonical, manifest, root);
     let mut answered: BTreeMap<String, String> = BTreeMap::new();
     let mut overruled: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut entries: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();
@@ -1325,7 +1339,9 @@ pub(crate) fn render_classic(
             }
             continue;
         }
-        let resolved = classic_resolved(path, pkg, &range)?;
+        // A range that a rule answers shares the entry of the rule's own pattern.
+        let target = (targets.get(&key)).filter(|_| LocalSource::parse(&range, root).is_none());
+        let resolved = classic_resolved(path, pkg, target.unwrap_or(&range))?;
         answered.insert(pattern.clone(), key.clone());
         if walked.insert(key.clone()) {
             let edges = classic_edges(pkg, &canonical, root).into_iter();

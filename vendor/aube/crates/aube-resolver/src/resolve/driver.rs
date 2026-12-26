@@ -21,6 +21,7 @@ use super::fetch::{FetchKey, FetchScheduler, FetchSource, PackumentNeed, TrustHi
 use super::seed::{kept_optional_peers, seed_direct_deps};
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::allowed_sources::SourceNotAllowedDetails;
+use crate::asked::can_stand_for;
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
@@ -4962,6 +4963,14 @@ impl<'a> ResolveDriver<'a> {
             return Some(ReusedEdge::declared(declared));
         }
         if self.given_by_root(name, declared).is_some() {
+            return Some(ReusedEdge::declared(declared));
+        }
+        // npm's lockfile records no overrides, so one that is gone shows in a package that
+        // the declared range can't have picked.
+        let held = || self.existing?.dependency(locked_pkg, name);
+        if self.resolver.peer_hoisting == PeerHoisting::Npm
+            && held().is_some_and(|held| !can_stand_for(held, declared, None))
+        {
             return Some(ReusedEdge::declared(declared));
         }
         let was_overridden = self

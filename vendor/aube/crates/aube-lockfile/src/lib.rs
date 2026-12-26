@@ -12,6 +12,7 @@ mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
 mod projects;
+mod recorded_projects;
 mod registries;
 mod source;
 pub mod yarn;
@@ -21,7 +22,7 @@ pub use detect::{
     declared_version_for, existing_lockfiles, family as lockfile_family,
     resolve_project_lockfile_kind,
 };
-pub use drift::DriftStatus;
+pub use drift::{DriftStatus, effective_overrides, may_admit};
 pub use io::{
     Error, LockfileKind, ParseOptions, RequiredElsewhere, aube_lock_filename, build_canonical_map,
     detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
@@ -36,6 +37,7 @@ pub use override_blocks::{
     Projects, linked_directories, project_blocks, project_ident, without_peers,
 };
 pub use projects::{ProjectFold, locked_key};
+pub use recorded_projects::EditedLockfile;
 pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registry_in_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
@@ -142,14 +144,12 @@ pub struct LockfileGraph {
     /// (which is *not* drift). Without it, every `--frozen-lockfile`
     /// install on a platform that skipped a fixture would hard-fail.
     pub skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
-    /// The dependencies each importer's lockfile entry declares, keyed by
-    /// importer path, then by section and name, to the specifier, for a
-    /// format that records them apart from `importers`. npm's lockfile
-    /// records every declaration an importer's `package.json` makes, as npm
-    /// reads it, while `importers` keeps one row per name, the one installed,
-    /// so a change to a declaration another section replaces shows only
-    /// here. Only the npm reader fills it.
-    pub recorded_declarations: BTreeMap<String, BTreeMap<(DepType, String), String>>,
+    /// What npm's lockfile copies from the `package.json` of each importer, by the
+    /// importer's path: its name, version, license, commands, and every
+    /// declaration it makes. `importers` keeps one row per name, the one
+    /// installed, so a change to a declaration another section replaces shows
+    /// only here, like one to any other field. Only the npm reader fills it.
+    pub recorded_projects: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     /// npm's tree, by install path (`node_modules/a`,
     /// `packages/a/node_modules/b/node_modules/c`): which package or link
     /// each `node_modules` entry holds. `packages` keeps one entry per
@@ -2553,7 +2553,7 @@ impl LockfileGraph {
             // per-package publish timestamps carry through unchanged.
             times: self.times.clone(),
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
-            recorded_declarations: self.recorded_declarations.clone(),
+            recorded_projects: self.recorded_projects.clone(),
             npm_tree: self.npm_tree.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
@@ -2652,8 +2652,8 @@ impl LockfileGraph {
             times: self.times.clone(),
             skipped_optional_dependencies,
             // The deployed project's manifest is rewritten, and its rows are
-            // filtered, so the source importer's declarations describe neither.
-            recorded_declarations: BTreeMap::new(),
+            // filtered, so what is recorded of the source importer describes neither.
+            recorded_projects: BTreeMap::new(),
             // The deployed project is linked on its own, so the workspace's
             // tree does not describe it.
             npm_tree: BTreeMap::new(),
@@ -2722,7 +2722,7 @@ impl LockfileGraph {
         rename(&mut self.skipped_optional_dependencies, from, to);
         rename(&mut self.workspace_extra_fields, from, to);
         rename(&mut self.required_peers, from, to);
-        rename(&mut self.recorded_declarations, from, to);
+        rename(&mut self.recorded_projects, from, to);
         rename(&mut self.importers, from, to)
     }
 

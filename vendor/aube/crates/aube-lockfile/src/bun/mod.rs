@@ -45,5 +45,5 @@ mod tests;
 
 pub(crate) use read::parse_str;
 pub use read::{parse, parse_for_projects, written_since_1_4};
-pub(crate) use write::{keep_github_entries, render};
-pub use write::{records_peers, write};
+pub use write::write;
+pub(crate) use write::{changed_fields, keep_github_entries, render, with_fields};

@@ -1785,6 +1785,9 @@ pub(super) fn workspace_members(
         let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
             .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
+        let Some(pkg_manifest) = super::named_member(&pkg_dir, pkg_manifest) else {
+            continue;
+        };
         if let Some(name) = pkg_manifest.name {
             let version = pkg_manifest.version.unwrap_or_else(|| "0.0.0".to_string());
             versions.insert(name.clone(), version);

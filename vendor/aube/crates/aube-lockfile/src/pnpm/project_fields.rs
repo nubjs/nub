@@ -106,7 +106,7 @@ impl LockfileGraph {
     ///
     /// Earlier versions wrote none of these fields, so a `frozen` install goes on
     /// installing a lockfile that has none.
-    pub fn check_project_fields_drift(
+    pub(crate) fn check_project_fields_drift(
         &self,
         manifests: &[(String, PackageJson)],
         kind: LockfileKind,

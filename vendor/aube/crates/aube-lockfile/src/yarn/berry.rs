@@ -4,6 +4,7 @@ use crate::{
     RemoteTarballSource,
 };
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -1139,7 +1140,7 @@ pub(super) fn yarn_resolution(
         if rule_name != name || rule_range.is_some_and(|r| bare(&r) != bare(range)) {
             return None;
         }
-        Some(reference.clone())
+        Some(local_range(reference).into_owned())
     })
 }
 
@@ -1150,13 +1151,19 @@ fn selects(selector: &str, name: &str, version: &str) -> bool {
     })
 }
 
-/// The descriptor yarn binds a range to: a bare path (`./child`) is a
-/// `file:` one, as yarn's file resolver reads it.
+/// The descriptor yarn binds a range to.
 fn local_descriptor(name: &str, range: &str) -> String {
-    if range.starts_with("./") || range.starts_with("../") || range.starts_with('/') {
-        format!("{name}@file:{range}")
-    } else {
-        format!("{name}@{range}")
+    format!("{name}@{}", local_range(range))
+}
+
+/// `range`, or the `file:` one that a bare path (`./child`) is for yarn's file resolver.
+fn local_range(range: &str) -> Cow<'_, str> {
+    let on_drive =
+        matches!(range.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    let starts = ["./", "../", "/"];
+    match on_drive || starts.iter().any(|it| range.starts_with(it)) {
+        true => format!("file:{range}").into(),
+        false => range.into(),
     }
 }
 

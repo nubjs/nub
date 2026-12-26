@@ -109,6 +109,50 @@ In a project that declares such a pnpm, [[vendor/aube/crates/aube-resolver/src/l
 - An override may bring in an archive or a repository. pnpm refuses that in a resolve as well.
 - In a project with a pnpmfile, any folder passes. pnpm runs the hook again to see whether it asks for that one.
 
+## What a plain install updates
+
+A lockfile also copies facts from each project's `package.json` that change nothing about the install, and a plain install brings them up to date. Which ones it has depends on the package manager.
+
+| Changed in a project | npm | Bun | pnpm |
+| --- | --- | --- | --- |
+| A project without dependencies added or moved | updates | updates | updates |
+| `name` | updates | updates a member's | leaves |
+| `version`, `bin`, `directories.bin` | updates | updates a member's (1.3 leaves) | leaves |
+| `license`, `funding`, `deprecated`, `engines`, `os`, `cpu`, `libc` | updates | leaves | leaves |
+| `workspaces`, `bundleDependencies`, `acceptDependencies` | updates | leaves | leaves |
+| The first `preinstall`, `install`, or `postinstall` script | updates | leaves | leaves |
+| `dependenciesMeta`, `publishConfig.directory` | leaves | leaves | updates |
+| A description, an author, or any other script | leaves | leaves | leaves |
+
+For all but the first two rows, npm and Bun accept the old lockfile in a frozen install. They refuse it for a project that was added, moved, or renamed.
+
+npm copies a version as it is. Bun writes one only if it is complete, so `1.0` is left out and `v1.2.3` becomes `1.2.3`.
+
+pnpm 12 doesn't notice a new project that declares only peer dependencies.
+
+### A project without a name
+
+npm names the project after its folder. Bun leaves it out of the install. pnpm installs it like any other.
+
+- **npm** links `packages/three` as `three`, and `packages/@acme/ui` as `@acme/ui` (`@npmcli/name-from-folder`). The entry in the lockfile has no `name`.
+- **Bun 1.5** installs neither the project nor its dependencies, and warns if it declares any. Bun 1.3 stops with an error. Both leave a project out whose name is empty.
+
+Nub does the same in an npm project, and follows Bun 1.5 in a Bun project ([[vendor/aube/crates/aube-util/src/engine_context.rs#NamelessMembers]]).
+
+### Overrides in an npm project
+
+`package-lock.json` doesn't record overrides. So a new one shows only in a locked package that isn't what is asked for now.
+
+npm compares each dependency that a project declares, and those of every package that the root leads to (`Edge.satisfiedBy` in Arborist):
+
+- With an override that applies, the locked version has to satisfy its value. For a key with a range, such as `tool@1.1.0`, a version outside that range stays too if the declared range allows it.
+- Without one, it has to satisfy the declared range.
+- A path in an override starts at the root, and npm compares where it leads (`linkValid` and `tarballValid` in `dep-valid.js`). So `file:/home/me/app/stubs/ms` is the `stubs/ms` of the lockfile, also through a symbolic link to the project.
+
+npm replaces a package that doesn't fit, and `npm ci` refuses the lockfile. It doesn't go through a link, so an override for a package below a workspace project takes effect only in a new lockfile.
+
+Nub compares those as well in a plain install ([[vendor/aube/crates/aube-resolver/src/asked.rs#unasked_dependency]]), and `npm ci` accepts the result. Without an override, a copy with a version outside its declared range stays if another copy of the same package has the right one, because npm leaves that too.
+
 ## How Nub checks
 
 Nub applies the rule of the package manager a project uses, at the major it declares, and compares text first since that settles most installs.
@@ -122,7 +166,20 @@ Nub applies the rule of the package manager a project uses, at the major it decl
 - **A copy that a package ships in its tarball** stays as it was published, so no format compares it with an override. npm and Bun mark the copy's entry, and only a marked one counts: a tarball can lack a package that its manifest lists, and beside the copy Bun can list, unmarked, a package that is installed for both. pnpm records the listed names alone, so there those count. [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockedPackage#ships]] answers for all three. npm installs nothing for a listed package that the tarball lacks. It leaves the dependency as it is, so the package loads the copy that something else brings, and that copy stays when `--omit=dev` leaves out what brings it. Nub installs and rewrites such a lockfile the same way.
 - **A Git package** is told by its commit. `package-lock.json` can have a hash beside one, of what npm packed itself, and npm skips the check there. pnpm writes none, and ignores one it finds. So Nub keeps a hash there only if an archive has it ([[vendor/aube/crates/aube-lockfile/src/source.rs#GitSource#is_hashed]]): Bun's, beside the first digits of a commit, and its own for a directory in a repository.
 
-A plain install keeps comparing text for every format, because npm and Bun rewrite the recorded ranges there as well. npm records a name in every section that declares it, though it installs only one of them, and `npm install` rewrites all of those, so for npm [[vendor/aube/crates/aube-lockfile/src/drift.rs#LockfileGraph#check_declarations_drift]] compares each one. After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
+A plain install keeps comparing the text of the ranges for every format, because npm and Bun rewrite the recorded ones there as well. It also compares [everything else the lockfile copies](#what-a-plain-install-updates) from a project:
+
+- [[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#unlisted_project]] finds a project the lockfile doesn't have, whatever that one declares.
+- [[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#check_projects_drift]] compares the rest. Each format has one function that says what it copies from a `package.json`. The writer writes that and the check compares with it, so a lockfile Nub has just written is never out of date.
+- [[vendor/aube/crates/aube-util/src/hash.rs#manifest_install_shape_digest]] decides whether an edited `package.json` needs an install at all. It covers every field some format copies, and a test keeps it that way.
+
+How a change is written depends on whether an installed package can depend on it:
+
+- **A field that installs nothing**, such as `license` or `bin`, is changed in the lockfile's own text, and the rest of the file stays as it is ([[vendor/aube/crates/aube-lockfile/src/recorded_projects.rs#LockfileGraph#with_projects_now]]). So is a new `version` that every range on the project still treats the same. The root's `version` and `name` count only for a `workspace:` range, since no other links the root.
+- **Everything else** takes a normal resolve that keeps the locked versions. It needs no network: only a package that isn't locked is looked up.
+
+A resolve isn't used for the first group because it also places packages anew, and it can stop at a package that an install takes from the lockfile, such as a Git repository below a dependency.
+
+After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
 
 npm looks for a required peer beside the package that needs it and above, but not in that package's own `node_modules`. `npm ci` refuses most lockfiles that have one there. So a plain install of an npm project takes such a lockfile as out of date and gives the peer another place, with the versions that are locked. A peer that fits nowhere else stays, as `npm install --force` leaves it, and the lockfile counts as up to date. [[vendor/aube/crates/aube-lockfile/src/lib.rs#LockfileGraph]] lists these peers as `nested_peers`.
 
@@ -132,12 +189,15 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
-- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-22 — Initial publication.
+- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added what becomes of a listed package that the tarball lacks.
+- 2026-12-24 — Added what a plain install updates, projects without a name, and how an npm project's overrides are compared.
 - 2026-12-24 — Added the required peers that `package-lock.json` has below the package that needs them.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
+- 2026-12-25 — Added how a path in an npm project's override is compared.
+- 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.

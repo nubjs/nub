@@ -339,6 +339,21 @@ impl LocalSource {
         }
     }
 
+    /// The source that `spec` names in the folder `declared_from`, with the path that a
+    /// lockfile of the project at `project_root` has for it. [`Self::parse`] keeps the path as
+    /// it is spelled, and that one compares with nothing in a lockfile.
+    pub fn declared(spec: &str, declared_from: &Path, project_root: &Path) -> Option<Self> {
+        let source = Self::parse(spec, declared_from)?;
+        Some(source.rebase(declared_from, project_root))
+    }
+
+    /// Whether this one, from a lockfile, has the path of `asked`, which is from
+    /// [`Self::declared`]. Nub up to 0.11.8 recorded an absolute path as it was written.
+    pub fn has_path_of(&self, asked: &Self, project_root: &Path) -> bool {
+        let here = self.rebase(project_root, project_root);
+        here.path().is_some() && asked.path().is_some() && here.pnpm_path() == asked.pnpm_path()
+    }
+
     /// Internal FS-safe dep_path used as the key in
     /// `LockfileGraph.packages` and as the `.aube/` subdir name.
     ///

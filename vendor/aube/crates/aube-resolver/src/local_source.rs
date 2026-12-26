@@ -299,10 +299,13 @@ pub fn is_non_registry_specifier(s: &str) -> bool {
 /// so git compares by repository and commit. A branch or tag has no commit to compare,
 /// and the commit the lockfile pinned is what reuse is there to keep.
 pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> bool {
-    let Some(declared) = LocalSource::parse(declared, Path::new("")) else {
-        return false;
-    };
-    match (git_source(held), git_source(&declared)) {
+    let declared = LocalSource::parse(declared, Path::new(""));
+    declared.is_some_and(|declared| is_declared_source(held, &declared))
+}
+
+/// [`source_matches_declaration`] for one that is read.
+pub(crate) fn is_declared_source(held: &LocalSource, declared: &LocalSource) -> bool {
+    match (git_source(held), git_source(declared)) {
         (Some(held), Some(declared)) => {
             let names_a_commit = |git_ref: &&str| {
                 git_ref.len() >= 7 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())

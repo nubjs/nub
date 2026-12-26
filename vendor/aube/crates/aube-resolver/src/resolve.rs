@@ -428,7 +428,7 @@ impl Resolver {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: resolved_times,
             skipped_optional_dependencies,
-            recorded_declarations: BTreeMap::new(),
+            recorded_projects: BTreeMap::new(),
             npm_tree: BTreeMap::new(),
             catalogs: resolved_catalogs,
             // Resolver output is format-agnostic; the bun writer layer

@@ -34,8 +34,10 @@ pub(crate) use layout::{
 pub(crate) use read::parse_str;
 pub use read::{parse, parse_for_projects, unlinked_members};
 pub(crate) use source::local_git_source_from_resolved;
-pub(crate) use write::render;
-pub use write::{misplaced_peer, tree, write};
+#[cfg(test)]
+pub(crate) use write::project_fields;
+pub(crate) use write::{changed_fields, render, with_fields};
+pub use write::{folder_name, misplaced_peer, tree, write};
 
 #[cfg(test)]
 mod tests;

@@ -149,6 +149,19 @@ pub enum CheckoutSettings {
     SetAndRegistry,
 }
 
+/// What becomes of a workspace member whose `package.json` has no name, or an empty one
+/// (measured on npm 11 and 12, pnpm 10 to 12, and Bun 1.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NamelessMembers {
+    /// It is installed and no sibling can name it: pnpm, which goes by a project's path.
+    #[default]
+    Kept,
+    /// It goes by the name of its folder: npm.
+    NamedByFolder,
+    /// It is no member, and gets none of its dependencies: Bun.
+    LeftOut,
+}
+
 /// Which project `.npmrc` files a command inside a workspace reads. Every
 /// package manager reads the workspace root's `.npmrc`, whichever member a
 /// command targets; they disagree on whether the `.npmrc` of the package the
@@ -336,6 +349,9 @@ pub struct EngineContext {
     /// Whether that member is linked where the registry has a newer version in
     /// the range, unless the project sets `preferWorkspacePackages`.
     pub member_pick: MemberPick,
+
+    /// What becomes of a workspace member without a name.
+    pub nameless_members: NamelessMembers,
 
     /// Whether an install checks the versions its lockfile holds against a
     /// `minimumReleaseAge` that the project or the user set, as pnpm 11 and 12
@@ -884,6 +900,7 @@ impl Default for EngineContext {
             pnpm_settings: PnpmSettings::ManifestFirst,
             plain_ranges: PlainRanges::Members,
             member_pick: MemberPick::Member,
+            nameless_members: NamelessMembers::Kept,
             checks_locked_versions: false,
             ci_freezes_preferred_lockfile: false,
             vendor_variables_mean_ci: false,

@@ -376,8 +376,7 @@ fn path_moved(
     if !spec.starts_with("file:") {
         return false;
     }
-    let declared = LocalSource::parse(spec, directory)
-        .map(|declared| declared.rebase(directory, project_root));
+    let declared = LocalSource::declared(spec, directory, project_root);
     match (
         declared.as_ref().and_then(LocalSource::path),
         child.and_then(LocalSource::path),

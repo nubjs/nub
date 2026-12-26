@@ -361,6 +361,35 @@ fn guard_rewrites_when_only_the_pnpmfile_checksum_changes() {
     );
 }
 
+/// `package-lock.json` has every range a project declares. A second section with the same
+/// name installs nothing, so the graph is the one on disk.
+#[test]
+fn guard_rewrites_when_only_what_a_project_declares_changes() {
+    aube_util::set_embedder(&NO_CHURN_TOOL);
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = |peers: &str| {
+        let text = format!(
+            r#"{{"name":"t","dependencies":{{"ms":"^2.1.3"}},"peerDependencies":{peers}}}"#
+        );
+        std::fs::write(dir.path().join("package.json"), &text).unwrap();
+        serde_json::from_str::<PackageJson>(&text).unwrap()
+    };
+    let graph = graph_with(vec![pkg("ms", "2.1.3", "sha512-AAA==")]);
+    let write = |manifest: &PackageJson| {
+        write_lockfile_as(dir.path(), &graph, manifest, LockfileKind::Npm).unwrap()
+    };
+    let path = write(&project("{}"));
+    let first = std::fs::read_to_string(&path).unwrap();
+    assert!(!first.contains("peerDependencies"), "{first}");
+    write(&project(r#"{"ms":"2"}"#));
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        written.contains("\"peerDependencies\": {\n        \"ms\": \"2\"\n      }"),
+        "the project's new range must reach the lockfile:\n{written}"
+    );
+}
+
 /// A required peer that `package-lock.json` has below its package goes elsewhere on a write,
 /// though the graph is the same. One without another place stays, and so does the file.
 #[test]
