@@ -66,6 +66,19 @@ struct Package {
     evidence: &'static [&'static str],
     /// Its `package.json` starts with a byte order mark.
     marked: bool,
+    /// The registry has its archive at another address than the usual one.
+    moved: bool,
+}
+
+impl Package {
+    /// Where its archive is, below the registry.
+    fn archive(&self) -> String {
+        let (name, version) = split(self.spec);
+        match self.moved {
+            true => format!("download/{name}/{version}"),
+            false => archive_path(name, version),
+        }
+    }
 }
 
 /// `text` as Windows PowerShell and some Windows editors write it.
@@ -85,6 +98,11 @@ const NPM_LOCKFILES: [&str; 2] = ["package-lock.json", "npm-shrinkwrap.json"];
 fn split(spec: &str) -> (&str, &str) {
     let at = spec.find("@npm:").or_else(|| spec.rfind('@')).unwrap();
     (&spec[..at], &spec[at + 1..])
+}
+
+/// An address as Yarn 2 and later escape one in their lockfile.
+fn escaped(url: &str) -> String {
+    url.replace(':', "%3A").replace('/', "%2F")
 }
 
 fn ranges(specs: &[&str]) -> Map<String, Value> {
@@ -221,7 +239,7 @@ impl Registry {
                 "sha512-{}",
                 base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&tarball))
             );
-            let path = archive_path(name, version);
+            let path = pkg.archive();
             manifest["hasInstallScript"] = (pkg.builds || !pkg.postinstall.is_empty()).into();
             manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
             if pkg.deprecated {
@@ -326,10 +344,7 @@ impl Registry {
     /// manager writes it, for a project with the `direct` dependencies.
     fn lockfile(&self, kind: LockfileKind, direct: &[&str], specs: &[&str]) -> String {
         let locked = self.packages.iter().filter(|p| specs.contains(&p.spec));
-        let tarball = |spec: &str| {
-            let (name, version) = split(spec);
-            format!("{}{}", self.url, archive_path(name, version))
-        };
+        let tarball = |pkg: &Package| format!("{}{}", self.url, pkg.archive());
         let section = |title: &str, specs: &[&str], range: &dyn Fn(&str) -> String| {
             let lines: String = specs
                 .iter()
@@ -347,7 +362,7 @@ impl Registry {
                         let (spec, version) = (pkg.spec, split(pkg.spec).1);
                         format!(
                             "\n{spec}:\n  version \"{version}\"\n  resolved \"{}\"\n  integrity {}\n{}",
-                            tarball(spec),
+                            tarball(pkg),
                             self.integrity[spec],
                             section("dependencies", pkg.dependencies, &|v| format!(" \"{v}\"")),
                         )
@@ -366,7 +381,11 @@ impl Registry {
                             .map(|peer| format!("    {peer}:\n      optional: true\n"))
                             .collect();
                         format!(
-                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n{}{}{}{}  languageName: node\n  linkType: hard\n",
+                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}{}\"\n{}{}{}{}  languageName: node\n  linkType: hard\n",
+                            match pkg.moved {
+                                true => format!("::__archiveUrl={}", escaped(&tarball(pkg))),
+                                false => String::new(),
+                            },
                             section("dependencies", pkg.dependencies, &npm),
                             section("peerDependencies", pkg.peers, &|v| format!(": \"{v}\"")),
                             match pkg.meta_peers {
@@ -397,7 +416,7 @@ impl Registry {
                         format!("node_modules/{name}"),
                         json!({
                             "version": version,
-                            "resolved": tarball(pkg.spec),
+                            "resolved": tarball(pkg),
                             "integrity": self.integrity[pkg.spec],
                             "dependencies": ranges(pkg.dependencies),
                             "peerDependencies": ranges(pkg.peers),
@@ -1871,6 +1890,85 @@ fn a_converted_berry_lockfile_records_every_integrity() {
     for spec in specs {
         let entry = format!("resolution: {{integrity: {}}}", registry.integrity[spec]);
         assert!(lock.contains(&entry), "no {entry} in\n{lock}");
+    }
+}
+
+/// Yarn 2 and later lock where an archive is if it isn't at the registry's usual address.
+/// It is the registry that an install asks for it then, also where the lockfile was made
+/// with another one. A lockfile that this one is converted to gets the address.
+#[test]
+fn a_yarn_lockfile_tells_which_archive_is_not_at_the_usual_address() {
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "usual@1.0.0",
+            dependencies: &["moved@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "moved@1.0.0",
+            moved: true,
+            ..Default::default()
+        },
+        manager("npm@11.21.3"),
+        manager("pnpm@11.5.0"),
+        manager("bun@1.5.0"),
+    ]);
+    let specs = ["usual@1.0.0", "moved@1.0.0"];
+    let lock = registry.lockfile(LockfileKind::YarnBerry, &specs[..1], &specs);
+    let own = escaped(&registry.url);
+    let project = |home: &str, lock: &str| {
+        let project = registry.project_at_home(home);
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": "yarn@4.12.0",
+            "dependencies": ranges(&specs[..1]),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write("yarn.lock", lock);
+        project
+    };
+    for (home, from) in [
+        ("own", &*own),
+        ("mirror", "https%3A%2F%2Fmirror.example%2F"),
+    ] {
+        registry.asked();
+        let project = project(home, &lock.replace(&own, from));
+        project.nub(&["install", "--frozen-lockfile"]);
+        for spec in specs {
+            assert!(project.entry(spec).exists(), "{from}: {spec}");
+        }
+        let asked = registry.asked();
+        assert_eq!(
+            asked,
+            [
+                "/download/moved/1.0.0",
+                "/moved",
+                "/usual/-/usual-1.0.0.tgz"
+            ],
+            "{from}"
+        );
+    }
+
+    let address = format!("{}download/moved/1.0.0", registry.url);
+    for (to, file) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("pnpm@11.5.0", "pnpm-lock.yaml"),
+        ("bun@1.5.0", "bun.lock"),
+        ("nub", "nub.lock"),
+    ] {
+        let project = project(file, &lock);
+        project.nub(&["pm", "use", to]);
+        let converted = project.read(file);
+        assert!(converted.contains(&address), "{to}:\n{converted}");
+        project.nub(&["install", "--frozen-lockfile"]);
+        let asked = registry.asked();
+        let archive = "/download/moved/1.0.0".to_string();
+        assert!(asked.contains(&archive), "{to}: {asked:?}");
     }
 }
 

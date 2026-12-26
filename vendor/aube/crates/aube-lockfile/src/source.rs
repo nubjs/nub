@@ -643,7 +643,7 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
 }
 
 /// `user@host:path` as the `ssh://user@host/path` it is short for, on any host.
-fn scp_as_ssh_url(address: &str) -> Option<String> {
+pub(crate) fn scp_as_ssh_url(address: &str) -> Option<String> {
     let (login, path) = address.split_once(':')?;
     login.contains('@').then(|| format!("ssh://{login}/{path}"))
 }
@@ -1238,6 +1238,27 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// The inverse of [`percent_decode`], as JavaScript's `querystring.escape`.
+pub(crate) fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => out.push(byte.into()),
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => out.push(byte.into()),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Whether the archive of `name` at `version` is somewhere else than where every
+/// registry has one by default, below its own address.
+pub fn registry_tarball_url_is_not_derivable(name: &str, version: &str, url: &str) -> bool {
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    !path.ends_with(&format!("/-/{basename}-{version}.tgz"))
 }
 
 /// `source` narrowed to the directory `spec` declares inside the repository.

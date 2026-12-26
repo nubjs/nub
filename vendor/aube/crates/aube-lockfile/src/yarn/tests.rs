@@ -970,10 +970,7 @@ fn berry_writer_keeps_a_direct_alias_descriptor_beside_the_real_one() {
 fn berry_reads_root_file_and_alias_dependencies_beside_each_other() {
     // Yarn 4.9.2's own lockfile: the `file:` block header carries
     // `::locator=…`, which the manifest range does not.
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(
-        tmp.path(),
-        r#"__metadata:
+    let yarn_4 = r#"__metadata:
   version: 8
   cacheKey: 10c0
 
@@ -997,9 +994,8 @@ fn berry_reads_root_file_and_alias_dependencies_beside_each_other() {
   resolution: "is-odd@file:./local.tgz#./local.tgz::hash=c88871&locator=al%40workspace%3A."
   languageName: node
   linkType: hard
-"#,
-    )
-    .unwrap();
+"#;
+    let yarn_3 = yarn_4.replace("#./local.tgz::hash=c88871&", "::");
     let manifest = make_manifest(
         &[
             ("choice", "npm:is-odd@1.0.0"),
@@ -1007,26 +1003,30 @@ fn berry_reads_root_file_and_alias_dependencies_beside_each_other() {
         ],
         &[],
     );
-    let graph = parse(tmp.path(), &manifest).unwrap();
-    let local = |name: &str| {
-        let dep = graph.importers["."]
+    for lockfile in [yarn_4, &yarn_3] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), lockfile).unwrap();
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        let local = |name: &str| {
+            let dep = graph.importers["."]
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("{name} must be a root dependency"));
+            graph.packages[&dep.dep_path].local_source.clone()
+        };
+        assert_eq!(local("choice"), None);
+        assert_eq!(
+            local("is-odd"),
+            Some(LocalSource::Tarball(PathBuf::from("./local.tgz")))
+        );
+        // The direct alias gets its own alias-keyed package to install under.
+        let choice = graph.importers["."]
             .iter()
-            .find(|d| d.name == name)
-            .unwrap_or_else(|| panic!("{name} must be a root dependency"));
-        graph.packages[&dep.dep_path].local_source.clone()
-    };
-    assert_eq!(local("choice"), None);
-    assert_eq!(
-        local("is-odd"),
-        Some(LocalSource::Tarball(PathBuf::from("./local.tgz")))
-    );
-    // The direct alias gets its own alias-keyed package to install under.
-    let choice = graph.importers["."]
-        .iter()
-        .find(|d| d.name == "choice")
-        .unwrap();
-    assert_eq!(choice.dep_path, "choice@1.0.0");
-    assert_eq!(graph.packages["choice@1.0.0"].registry_name(), "is-odd");
+            .find(|d| d.name == "choice")
+            .unwrap();
+        assert_eq!(choice.dep_path, "choice@1.0.0");
+        assert_eq!(graph.packages["choice@1.0.0"].registry_name(), "is-odd");
+    }
 }
 
 #[test]
@@ -3187,6 +3187,12 @@ fn test_parse_berry_http_and_git_protocols() {
   languageName: node
   linkType: hard
 
+"scp-pkg@git@git.example.com:acme/scp.git#main":
+  version: 2.0.0
+  resolution: "scp-pkg@git@git.example.com:acme/scp.git#commit=abcdef0123456789abcdef0123456789abcdef01"
+  languageName: node
+  linkType: hard
+
 "ui-pkg@https://github.com/user/mono.git#abcdef0123456789abcdef0123456789abcdef01&path=packages/ui%26examples":
   version: 4.0.0
   resolution: "ui-pkg@https://github.com/user/mono.git#abcdef0123456789abcdef0123456789abcdef01&path=packages/ui%26examples"
@@ -3206,13 +3212,14 @@ fn test_parse_berry_http_and_git_protocols() {
   linkType: hard
 "#;
     std::fs::write(tmp.path(), content).unwrap();
-    let manifest = make_manifest(&[], &[]);
+    let scp = ("scp-pkg", "git@git.example.com:acme/scp.git#main");
+    let manifest = make_manifest(&[scp], &[]);
     let graph = parse(tmp.path(), &manifest).unwrap();
 
     // Every package should be present — none silently
     // skipped as "unrecognized protocol". The `.values()` scan
     // below asserts the `LocalSource` shape for each.
-    assert_eq!(graph.packages.len(), 6);
+    assert_eq!(graph.packages.len(), 7);
     let by_name: BTreeMap<&str, &LockedPackage> = graph
         .packages
         .values()
@@ -3237,6 +3244,16 @@ fn test_parse_berry_http_and_git_protocols() {
     // `git+ssh:` prefix → git source.
     let ssh = by_name["ssh-git-pkg"];
     assert!(matches!(&ssh.local_source, Some(LocalSource::Git(_))));
+
+    // SSH's short form has a colon too, but no protocol before it.
+    let Some(LocalSource::Git(git)) = &by_name["scp-pkg"].local_source else {
+        panic!("expected git LocalSource");
+    };
+    assert_eq!(git.url, "ssh://git@git.example.com/acme/scp.git");
+    assert_eq!(git.resolved, "abcdef0123456789abcdef0123456789abcdef01");
+    let root = &graph.importers["."];
+    assert_eq!(root[0].name, "scp-pkg");
+    assert_eq!(graph.packages[&root[0].dep_path].name, "scp-pkg");
 
     // A subpath Nub's writer recorded after the commit is read back,
     // through either dispatch arm, and so is Yarn's own `cwd=`.
@@ -3472,6 +3489,66 @@ fn test_write_berry_output_matches_yarn4_layout() {
         bar_at < foo_at && foo_at < root_at,
         "blocks must be sorted by header"
     );
+}
+
+/// `__archiveUrl` is where a registry has an archive that isn't at the usual address. The
+/// writer keeps it, and takes one from a lockfile that has the address of each archive.
+#[test]
+fn berry_keeps_the_unusual_address_of_an_archive() {
+    let odd = "@acme/odd@npm:1.0.0::__archiveUrl=https%3A%2F%2Fnpm.example.com%2Fdownload%2F%40acme%2Fodd%2F1.0.0";
+    let fixed = "fixed@patch:fixed@npm%3A1.0.0%3A%3A__archiveUrl=https%253A%252F%252Fnpm.example.com%252Ffixed#./fixed.patch::version=1.0.0&hash=abc123";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("yarn.lock");
+    let block = |range: &str, resolution: &str| {
+        format!(
+            "\n\"{range}\":\n  version: 1.0.0\n  resolution: \"{resolution}\"\n  languageName: node\n  linkType: hard\n"
+        )
+    };
+    let header = "__metadata:\n  version: 8\n  cacheKey: 10c0\n";
+    let blocks = [block("@acme/odd@npm:^1.0.0", odd), block(fixed, fixed)].concat();
+    std::fs::write(&path, format!("{header}{blocks}")).unwrap();
+    let manifest = make_manifest(
+        &[
+            ("@acme/odd", "^1.0.0"),
+            ("fixed", fixed.strip_prefix("fixed@").unwrap()),
+        ],
+        &[],
+    );
+    let mut graph = parse(&path, &manifest).unwrap();
+    let address = |graph: &LockfileGraph, key: &str| graph.packages[key].yarn_archive_url.clone();
+    let recorded = "https://npm.example.com/download/@acme/odd/1.0.0";
+    assert_eq!(
+        address(&graph, "@acme/odd@1.0.0").as_deref(),
+        Some(recorded)
+    );
+    let patched = address(&graph, "fixed@1.0.0");
+    assert_eq!(patched.as_deref(), Some("https://npm.example.com/fixed"));
+
+    let resolution = |graph: &LockfileGraph| {
+        write_berry(&path, graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let mut lines = written.lines();
+        let line = lines.find(|line| line.starts_with("  resolution: \"@acme/odd@"));
+        line.expect(&written).to_string()
+    };
+    assert_eq!(resolution(&graph), format!("  resolution: \"{odd}\""));
+
+    for (url, kept) in [
+        (recorded, true),
+        ("https://npm.example.com/@acme/odd/-/odd-1.0.0.tgz", false),
+        ("https://npm.example.com/@acme%2fodd/-/odd-1.0.0.tgz", false),
+    ] {
+        let pkg = graph.packages.get_mut("@acme/odd@1.0.0").unwrap();
+        pkg.yarn_archive_url = None;
+        pkg.tarball_url = Some(url.to_string());
+        let plain = "@acme/odd@npm:1.0.0";
+        let expected = if kept { odd } else { plain };
+        assert_eq!(
+            resolution(&graph),
+            format!("  resolution: \"{expected}\""),
+            "{url}"
+        );
+    }
 }
 
 #[test]

@@ -2030,7 +2030,8 @@ async fn fill_declared_ranges(
 }
 
 /// The integrity of every registry package without one. pnpm can't read an
-/// entry that has none.
+/// entry that has none. With it comes the address of an archive that is not
+/// where a registry has it by default.
 async fn fill_integrity_from_registry(
     graph: &mut LockfileGraph,
     client: &aube_registry::client::RegistryClient,
@@ -2045,6 +2046,12 @@ async fn fill_integrity_from_registry(
         .map(|(key, _)| key.clone())
         .collect();
     for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
+        let (name, version) = (pkg.registry_name(), &pkg.version);
+        if let (Some(dist), Some(_)) = (&meta.dist, &pkg.yarn_archive_url)
+            && aube_lockfile::registry_tarball_url_is_not_derivable(name, version, &dist.tarball)
+        {
+            pkg.tarball_url = Some(dist.tarball.clone());
+        }
         // A custom archive URL isn't necessarily what the registry serves.
         if let Some(dist) = &meta.dist
             && pkg
