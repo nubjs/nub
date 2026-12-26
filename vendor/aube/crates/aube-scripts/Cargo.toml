@@ -21,6 +21,7 @@ aube-lockfile = { workspace = true }
 aube-manifest = { workspace = true }
 aube-util = { workspace = true }
 nub-given-files = { workspace = true }
+nub-output = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }

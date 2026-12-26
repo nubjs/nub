@@ -268,9 +268,9 @@ impl CiState {
                     // the CI log shows the aube banner. Only printed
                     // once per install — `shown` flips true here.
                     if !state.shown.swap(true, Ordering::Relaxed) {
-                        let _ = writeln!(std::io::stderr(), "{}", Self::render_header());
+                        let _ = writeln!(nub_output::stderr(), "{}", Self::render_header());
                     }
-                    let _ = writeln!(std::io::stderr(), "{line}");
+                    let _ = writeln!(nub_output::stderr(), "{line}");
                 }
             });
         // On spawn failure (e.g. EAGAIN under thread/PID exhaustion) leave the
@@ -368,7 +368,7 @@ impl CiState {
             if *last != final_bar {
                 *last = final_bar.clone();
                 drop(last);
-                let _ = writeln!(std::io::stderr(), "{final_bar}");
+                let _ = writeln!(nub_output::stderr(), "{final_bar}");
             }
         }
         // Final stats line: elapsed time plus the full resolve / reuse /
@@ -399,7 +399,7 @@ impl CiState {
             }
         }
         summary.push_str(&format!(" in {}", style::edim(format_duration(elapsed))));
-        let _ = writeln!(std::io::stderr(), "{summary}");
+        let _ = writeln!(nub_output::stderr(), "{summary}");
     }
 }
 

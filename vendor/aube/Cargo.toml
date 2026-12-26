@@ -220,6 +220,7 @@ aube-util = { path = "crates/aube-util", version = "2" }
 nub-host-guard = { path = "../../crates/nub-host-guard" }
 nub-given-files = { path = "../../crates/nub-given-files" }
 nub-home = { path = "../../crates/nub-home" }
+nub-output = { path = "../../crates/nub-output" }
 nub-package-json = { path = "../../crates/nub-package-json" }
 
 [profile.dev]

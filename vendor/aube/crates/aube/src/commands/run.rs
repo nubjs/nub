@@ -449,7 +449,7 @@ pub(crate) fn print_script_completions(dir: Option<&Path>) {
         out.push_str(&completion_line(&name, &cmd));
         out.push('\n');
     }
-    let _ = std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes());
+    let _ = std::io::Write::write_all(&mut nub_output::stdout(), out.as_bytes());
 }
 
 pub(crate) fn script_completion_candidates(dir: Option<&Path>) -> Vec<(String, String)> {

@@ -21,7 +21,7 @@ pub(super) fn print_already_up_to_date() {
         style::ebold("Already up to date"),
     );
     let line = crate::progress::aube_prefix_line(&msg);
-    let _ = writeln!(std::io::stderr(), "{line}");
+    let _ = writeln!(nub_output::stderr(), "{line}");
 }
 
 /// `resolved` is what `graph` was made from.

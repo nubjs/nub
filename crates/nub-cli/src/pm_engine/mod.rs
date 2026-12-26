@@ -4563,7 +4563,7 @@ pub(crate) fn with_fd_captured<T>(fd: libc::c_int, f: impl FnOnce() -> T) -> (T,
         // Rust's stdout is buffered; push pending bytes to whichever target
         // fd 1 currently points at. stderr is unbuffered.
         if fd == 1 {
-            let _ = std::io::stdout().flush();
+            let _ = nub_output::stdout().flush();
         }
     };
 
@@ -4694,9 +4694,9 @@ pub(crate) fn with_fd_captured<T>(fd: i32, f: impl FnOnce() -> T) -> (T, String)
 
     let flush = |fd: libc::c_int| {
         if fd == 1 {
-            let _ = std::io::stdout().flush();
+            let _ = nub_output::stdout().flush();
         } else if fd == 2 {
-            let _ = std::io::stderr().flush();
+            let _ = nub_output::stderr().flush();
         }
     };
     let std_handle_id = match fd {

@@ -1568,7 +1568,7 @@ pub fn write_line_to_real_stderr(line: &str) {
     let Ok(owned) = borrowed.try_clone_to_owned() else {
         return;
     };
-    let mut file = std::fs::File::from(owned);
+    let mut file = nub_output::Waiting(std::fs::File::from(owned));
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line);
     buf.push('\n');
@@ -1577,7 +1577,7 @@ pub fn write_line_to_real_stderr(line: &str) {
 
 #[cfg(not(unix))]
 pub fn write_line_to_real_stderr(line: &str) {
-    eprintln!("{line}");
+    nub_output::eprintln!("{line}");
 }
 
 /// Spawn `cmd`, wait for it, and on Windows attach the shell to a

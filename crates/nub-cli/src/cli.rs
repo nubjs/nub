@@ -6789,14 +6789,14 @@ fn flush_aggregated(lines: &mut Vec<String>, is_stderr: bool) {
     }
     let _guard = AGGREGATE_FLUSH_LOCK.lock();
     if is_stderr {
-        let stderr = std::io::stderr();
+        let stderr = nub_output::stderr();
         let mut se = stderr.lock();
         for line in lines.iter() {
             let _ = writeln!(se, "{line}");
         }
         let _ = se.flush();
     } else {
-        let stdout = std::io::stdout();
+        let stdout = nub_output::stdout();
         let mut so = stdout.lock();
         for line in lines.iter() {
             let _ = writeln!(so, "{line}");
@@ -7196,13 +7196,13 @@ fn spawn_script_prefixed(
         // One contiguous block per package: stdout then stderr, all under the
         // flush lock so concurrent workers never tear each other's output.
         let _guard = AGGREGATE_FLUSH_LOCK.lock();
-        let stdout = std::io::stdout();
+        let stdout = nub_output::stdout();
         let mut so = stdout.lock();
         for line in &out_lines {
             let _ = writeln!(so, "{line}");
         }
         let _ = so.flush();
-        let stderr = std::io::stderr();
+        let stderr = nub_output::stderr();
         let mut se = stderr.lock();
         for line in &err_lines {
             let _ = writeln!(se, "{line}");
@@ -10112,7 +10112,7 @@ fn run_node(args: &[String]) -> Result<i32> {
             let node = discover_node_for_status(&cwd)?;
             println!("{}", node.path);
             use std::io::Write as _;
-            std::io::stdout().flush().ok();
+            nub_output::stdout().flush().ok();
             eprintln!("» resolved from {}", resolution_source(&cwd, &node));
             Ok(0)
         }
@@ -10360,7 +10360,7 @@ fn run_pm(args: &[String]) -> Result<i32> {
                 let exe = nub_core::node::spawn::current_nub_binary()
                     .unwrap_or_else(|_| PathBuf::from("nub"));
                 println!("{}", display_path(&exe));
-                std::io::stdout().flush().ok();
+                nub_output::stdout().flush().ok();
                 // Name the field the nub identity actually resolved from — the
                 // virgin/bare-`use` path pins via `devEngines.packageManager`
                 // (no exact `packageManager`), only `use nub@<exact>` writes the
@@ -10387,7 +10387,7 @@ fn run_pm(args: &[String]) -> Result<i32> {
                     let (_, version) =
                         resolve::declared_pm_raw(&cwd).unwrap_or_else(|| (id.name.clone(), None));
                     println!("{}", id.name);
-                    std::io::stdout().flush().ok();
+                    nub_output::stdout().flush().ok();
                     let pin = match &version {
                         Some(v) => format!("{}@{v}", id.name),
                         None => id.name.clone(),
@@ -10420,7 +10420,7 @@ fn run_pm(args: &[String]) -> Result<i32> {
                 }
             };
             println!("{}", path.display());
-            std::io::stdout().flush().ok();
+            nub_output::stdout().flush().ok();
             eprintln!("» {provenance}");
             Ok(0)
         }

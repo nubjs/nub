@@ -214,6 +214,7 @@ dependencies = [
  "miette",
  "node-semver",
  "nub-given-files",
+ "nub-output",
  "pathdiff",
  "pluralizer",
  "rayon",
@@ -420,6 +421,7 @@ dependencies = [
  "libc",
  "miette",
  "nub-given-files",
+ "nub-output",
  "regex",
  "seccompiler",
  "serde",
@@ -491,6 +493,7 @@ dependencies = [
  "node-semver",
  "nub-home",
  "nub-host-guard",
+ "nub-output",
  "nub-package-json",
  "reflink-copy",
  "reqwest",
@@ -2744,6 +2747,7 @@ dependencies = [
  "nub-core",
  "nub-data-formats",
  "nub-json-guard",
+ "nub-output",
  "nub-phantom-core",
  "nub-phantom-scan",
  "nub-tsconfig",
@@ -2803,6 +2807,7 @@ dependencies = [
  "nub-given-files",
  "nub-home",
  "nub-host-guard",
+ "nub-output",
  "nub-package-json",
  "num_cpus",
  "regex",
@@ -2859,6 +2864,13 @@ name = "nub-json-guard"
 version = "0.1.0"
 
 [[package]]
+name = "nub-output"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nub-package-json"
 version = "0.1.0"
 dependencies = [
@@ -2894,6 +2906,7 @@ version = "0.1.0"
 dependencies = [
  "jsonc-parser",
  "nub-json-guard",
+ "nub-output",
  "serde_json",
  "tempfile",
 ]

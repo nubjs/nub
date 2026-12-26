@@ -870,3 +870,47 @@ fn run_script_finds_bin_created_mid_run() {
         "the mid-run-created tool must run and print its output\n{combined}"
     );
 }
+
+/// Node switches the pipe it inherits to non-blocking, for every process that shares it. A
+/// write that finds no room then fails instead of waiting.
+#[cfg(unix)]
+#[test]
+fn output_waits_for_a_reader_that_falls_behind() {
+    use std::io::{Read, Write};
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let root = script_workspace("slow-reader");
+    for (args, to_stderr) in [
+        (&["run"][..], false),
+        (&["run", "missing"], true),
+        (&["-r", "--workspace-concurrency=1", "run", "build"], false),
+    ] {
+        let (stdout, stderr, code) = run_nub(&root, args);
+        let expected = if to_stderr { stderr } else { stdout };
+        assert!(!expected.is_empty(), "{args:?} prints nothing there");
+
+        let (mut full, mut reader) = UnixStream::pair().unwrap();
+        full.set_nonblocking(true).unwrap();
+        let mut before = 0;
+        while let Ok(written) = full.write(&[b'.'; 1024]) {
+            before += written;
+        }
+        let mut nub = scratch::nub();
+        nub.args(args).current_dir(&root);
+        let output = OwnedFd::from(full);
+        if to_stderr {
+            nub.stdout(std::process::Stdio::null()).stderr(output);
+        } else {
+            nub.stdout(output).stderr(std::process::Stdio::null());
+        }
+        let mut child = nub.spawn().unwrap();
+        // Holds the writing end too.
+        drop(nub);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).unwrap();
+        let printed = String::from_utf8_lossy(&read[before..]);
+        assert_eq!(printed, expected, "{args:?}");
+        assert_eq!(child.wait().unwrap().code(), Some(code), "{args:?}");
+    }
+}
