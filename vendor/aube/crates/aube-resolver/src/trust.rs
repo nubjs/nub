@@ -17,12 +17,11 @@
 //! pnpm.
 
 use crate::UndatedVersions;
-use crate::platform::edges;
 use crate::semver_util::{PublishTimes, tag_stand_in};
-use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, resolve_dep_edge};
+use aube_lockfile::{LocalSource, LockedPackage};
 use aube_registry::{Attestations, NpmUser, Packument, VersionMetadata, VersionTrustMetadata};
 use aube_util::path_glob::{Dots, PathGlob};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -203,7 +202,7 @@ impl TrustDowngradeDetails {
     }
 
     /// Says that `optional`, which needs the refused one, is left out.
-    fn warn_left_out_above(&self, optional: &str) {
+    pub(crate) fn warn_left_out_above(&self, optional: &str) {
         self.warn(format_args!(
             "installing without {optional}, an optional dependency that needs it"
         ));
@@ -230,85 +229,7 @@ pub(crate) fn is_local(package: &LockedPackage) -> bool {
     source.and_then(LocalSource::path).is_some()
 }
 
-/// Leaves out each optional dependency that needs a package in `refused_below`, and what came
-/// only with it, as pnpm 12.9 and later do. A key there is a package that depends on a version
-/// the policy refuses. Since 12.30 it still stops at what a project or a local package declares.
-pub(crate) fn leave_out_what_needs_refused(
-    graph: &mut LockfileGraph,
-    mut refused_below: BTreeMap<String, TrustDowngradeDetails>,
-) -> Result<(), TrustDowngradeDetails> {
-    graph.retain_reached();
-    let packages = &graph.packages;
-    let target =
-        |name: &str, tail: &str| resolve_dep_edge(name, tail, |k| packages.contains_key(k));
-    loop {
-        let mut above = Vec::new();
-        for (key, package) in packages {
-            let mut required = edges(package).filter(|(_, _, optional)| !optional);
-            let cause =
-                required.find_map(|(name, tail, _)| refused_below.get(&target(name, tail)?));
-            if let Some(cause) = cause.filter(|_| !refused_below.contains_key(key)) {
-                above.push((key.clone(), cause.clone()));
-            }
-        }
-        if above.is_empty() {
-            break;
-        }
-        refused_below.extend(above);
-    }
-    let lacks_own = aube_util::engine_context().lacks_refused_optional(true);
-    let mut named = BTreeSet::new();
-    let mut warn = |key: &str, cause: &TrustDowngradeDetails| {
-        if named.insert(key.to_string()) {
-            cause.warn_left_out_above(&packages[key].spec_key());
-        }
-    };
-    for (importer, deps) in &mut graph.importers {
-        let (gone, kept): (Vec<_>, _) = std::mem::take(deps)
-            .into_iter()
-            .partition(|dep| refused_below.contains_key(&dep.dep_path));
-        *deps = kept;
-        for dep in gone {
-            let cause = &refused_below[&dep.dep_path];
-            if dep.dep_type != DepType::Optional || !lacks_own {
-                return Err(cause.clone());
-            }
-            warn(&dep.dep_path, cause);
-            let skipped = &mut graph.skipped_optional_dependencies;
-            let skipped = skipped.entry(importer.clone()).or_default();
-            skipped.extend(dep.specifier.map(|specifier| (dep.name, specifier)));
-        }
-    }
-    let mut left_out = Vec::new();
-    for (key, package) in packages {
-        if refused_below.contains_key(key) {
-            continue;
-        }
-        for (name, tail, _) in edges(package) {
-            let Some(child) = target(name, tail) else {
-                continue;
-            };
-            let Some(cause) = refused_below.get(&child) else {
-                continue;
-            };
-            if is_local(package) && !lacks_own {
-                return Err(cause.clone());
-            }
-            warn(&child, cause);
-            left_out.push((key.clone(), name.clone()));
-        }
-    }
-    for (key, name) in left_out {
-        if let Some(package) = graph.packages.get_mut(&key) {
-            package.optional_dependencies.remove(&name);
-            package.dependencies.remove(&name);
-        }
-    }
-    graph.retain_reached();
-    Ok(())
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MissingTimeDetails {
     pub name: String,
     pub version: String,

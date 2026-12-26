@@ -667,6 +667,58 @@ pub fn unasked_dependency(
     })
 }
 
+/// An optional dependency that npm's lockfile has no package for.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MissingOptional {
+    /// The key of the package that declares it.
+    pub package: String,
+    pub name: String,
+    pub range: String,
+    /// Whether the root leads to that package, and not only a link. `npm ci` looks at no other.
+    pub is_below_root: bool,
+}
+
+/// What `graph`, read from npm's lockfile, lacks of the optional dependencies of its packages.
+///
+/// npm leaves out what the registry doesn't have. It also leaves out what a project's
+/// `node_modules` lacks if it writes the lockfile from that, which is every package for
+/// another platform (npm/cli#4828). The file doesn't tell which of the two it was.
+pub fn missing_optionals(graph: &LockfileGraph) -> Vec<MissingOptional> {
+    let at_root = |name: &String| graph.npm_tree.contains_key(&format!("node_modules/{name}"));
+    let finds_all = |it: &LockedPackage| it.declared_optional.iter().all(at_root);
+    if graph.npm_tree.is_empty() || graph.packages.values().all(finds_all) {
+        return Vec::new();
+    }
+    let overrides = Overrides {
+        rules: &[],
+        selection: OverrideSelection::NPM,
+        root: Path::new(""),
+    };
+    let places = overrides.places(graph, &BTreeMap::new(), &BTreeMap::new());
+    let mut missing: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    for (at, place) in &places.places {
+        for name in &place.package.declared_optional {
+            let is_there = places.tree.has(at, name)
+                || place.package.lists_as_bundled(name)
+                || places.tree.is_shipped_to(at, name);
+            if !is_there {
+                *missing.entry((place.key, name)).or_default() |= place.is_below_root;
+            }
+        }
+    }
+    let missing = missing
+        .into_iter()
+        .filter_map(|((key, name), is_below_root)| {
+            Some(MissingOptional {
+                package: key.to_string(),
+                name: name.to_string(),
+                range: graph.packages[key].declared_dependencies.get(name)?.clone(),
+                is_below_root,
+            })
+        });
+    missing.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,6 +851,80 @@ mod tests {
             entries.insert(place.join("/"), entry);
         }
         json!({ "lockfileVersion": 3, "packages": entries }).to_string()
+    }
+
+    #[test]
+    fn a_missing_optional_dependency_is_found_at_each_place() {
+        let missing = |packages: serde_json::Value| {
+            let lock = json!({ "lockfileVersion": 3, "packages": packages }).to_string();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package-lock.json"), lock).unwrap();
+            let graph = aube_lockfile::parse_lockfile(dir.path(), &Default::default()).unwrap();
+            let missing = missing_optionals(&graph).into_iter();
+            let named = missing.map(|it| (it.package, it.name, it.range, it.is_below_root));
+            named.collect::<Vec<_>>()
+        };
+        let root = json!({ "dependencies": { "a": "1.0.0", "tool": "1.0.0" } });
+        let a = json!({ "version": "1.0.0", "dependencies": { "tool": "2.0.0" } });
+        let tool = |version: &str| {
+            let optional = json!({ "bin": "^1.0.0" });
+            json!({ "version": version, "optionalDependencies": optional })
+        };
+        let bin = json!({ "version": "1.0.0", "optional": true });
+        let of = |version: &str, is_below_root| {
+            let named = ("bin".to_string(), "^1.0.0".to_string());
+            (format!("tool@{version}"), named.0, named.1, is_below_root)
+        };
+        let two = |more: &str, entry: &serde_json::Value| {
+            json!({
+                "": root, "node_modules/a": a, "node_modules/tool": tool("1.0.0"),
+                "node_modules/a/node_modules/tool": tool("2.0.0"), more: entry,
+            })
+        };
+        let within = |tool: &str| format!("{tool}/node_modules/bin");
+        assert_eq!(missing(two("node_modules/bin", &bin)), []);
+        let own = within("node_modules/tool");
+        assert_eq!(missing(two(&own, &bin)), [of("2.0.0", true)]);
+        let own = within("node_modules/a/node_modules/tool");
+        assert_eq!(missing(two(&own, &bin)), [of("1.0.0", true)]);
+
+        // A workspace package leads to it, or takes its place.
+        let workspace = |more: &str, entry: serde_json::Value| {
+            json!({
+                "": { "workspaces": ["one"] },
+                "one": { "version": "1.0.0", "dependencies": { "tool": "1.0.0" } },
+                "node_modules/one": { "resolved": "one", "link": true },
+                "node_modules/tool": tool("1.0.0"),
+                more: entry,
+            })
+        };
+        assert_eq!(missing(workspace("other", json!({}))), [of("1.0.0", false)]);
+        let link = json!({ "resolved": "one", "link": true });
+        assert_eq!(missing(workspace("node_modules/bin", link)), []);
+
+        // What the archive of `tool` has is there, listed or not.
+        let bundles = |field: &str, names: serde_json::Value, more: serde_json::Value| {
+            let mut tool = tool("1.0.0");
+            tool[field] = names;
+            json!({ "": { "dependencies": { "tool": "1.0.0" } }, "node_modules/tool": tool,
+                "node_modules/tool/node_modules/bin": more })
+        };
+        let shipped = json!({ "version": "1.0.0", "inBundle": true, "optional": true });
+        let listed = bundles("bundleDependencies", json!(["bin"]), shipped.clone());
+        assert_eq!(missing(listed.clone()), []);
+        let mut unlisted = listed;
+        let packages = unlisted.as_object_mut().unwrap();
+        packages.shift_remove("node_modules/tool/node_modules/bin");
+        assert_eq!(missing(unlisted), []);
+        let holder = json!({ "version": "1.0.0", "bundleDependencies": ["bin"],
+            "dependencies": { "bin": "^1.0.0", "tool": "1.0.0" } });
+        let beside = json!({
+            "": { "dependencies": { "holder": "1.0.0" } },
+            "node_modules/holder": holder,
+            "node_modules/holder/node_modules/bin": shipped,
+            "node_modules/holder/node_modules/tool": tool("1.0.0"),
+        });
+        assert_eq!(missing(beside), []);
     }
 
     #[test]

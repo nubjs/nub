@@ -1738,6 +1738,7 @@ fn apply_config_scope_as(
         c.overrides_home = overrides_home;
         c.database_extends_first = matches!(role, Role::Pnpm | Role::Yarn);
         c.manifest_extensions = extensions;
+        c.npm_ci_adds_optionals = role == Role::Npm && pins_npm_since(root, NPM_11_6_2);
         c.root_path_peers = match role {
             Role::Pnpm => c.pnpm_root_path_peers(),
             _ => Default::default(),
@@ -2118,6 +2119,18 @@ fn bun_scopes_overrides(dir: &Path) -> bool {
 /// npm 12 and later, which patch packages and read `packageExtensions`.
 const NPM_12: &str = ">=12.0.0-0";
 
+/// npm 11.6.2 and later, which look for optional packages that the lockfile lacks.
+const NPM_11_6_2: &str = ">=11.6.2-0";
+
+/// Whether the project at `dir` declares an npm of the range `since`, whichever release of
+/// that it is. An older one can be in use where it declares none.
+fn pins_npm_since(dir: &Path, since: &str) -> bool {
+    let since = aube_semver::Range::parse(since).expect("a valid range");
+    nub_core::pm::resolve::declared_pm_version(dir, "npm")
+        .and_then(|version| aube_semver::Range::parse(&version))
+        .is_some_and(|declared| since.covers(&declared))
+}
+
 fn is_npm_12(version: &str) -> bool {
     aube_semver::satisfies(version, NPM_12)
 }
@@ -2126,11 +2139,7 @@ fn is_npm_12(version: &str) -> bool {
 /// them. npm 12 stopped taking anything from git or a URL. A range that an older npm is
 /// in keeps the older rule.
 fn npm_source_defaults(dir: &Path) -> AllowedSources {
-    let from_12 = aube_semver::Range::parse(NPM_12).expect("a valid range");
-    let is_12 = nub_core::pm::resolve::declared_pm_version(dir, "npm")
-        .and_then(|version| aube_semver::Range::parse(&version))
-        .is_some_and(|declared| from_12.covers(&declared));
-    if is_12 {
+    if pins_npm_since(dir, NPM_12) {
         AllowedSources {
             git: Allow::None,
             remote: Allow::None,

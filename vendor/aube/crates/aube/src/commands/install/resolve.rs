@@ -167,6 +167,7 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub network_mode: aube_registry::NetworkMode,
     pub minimum_release_age_override: Option<u64>,
     pub members: &'a aube_workspace::Members,
+    pub missing_optionals: &'a MissingOptionals<'a>,
     pub write_lockfile: bool,
     pub rewrite_lockfile: bool,
     /// See [`aube_resolver::Resolver::with_peers_unlocked`].
@@ -238,6 +239,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
         config: &config,
         catalogs: workspace_catalogs,
         is_workspace_project,
+        missing_optionals: input.missing_optionals,
     };
     let revalidates = revalidate_release_policy && mode != FrozenMode::Frozen;
     let usable = match lockfile_pre_parse {
@@ -557,6 +559,7 @@ pub(super) struct SelectLockfileInput<'a> {
     /// See [`LocalDriftProject::read_manifest`].
     pub read_manifest: &'a (dyn Fn(&Path) -> Option<aube_manifest::PackageJson> + Sync),
     pub recorded_settings: &'a aube_lockfile::LockfileSettings,
+    pub missing_optionals: &'a MissingOptionals<'a>,
 }
 
 /// See [`SelectLockfileInput::install_selection`].
@@ -1719,6 +1722,7 @@ struct Compared<'a> {
     config: &'a LockfileConfig<'a>,
     catalogs: &'a crate::commands::CatalogMap,
     is_workspace_project: bool,
+    missing_optionals: &'a MissingOptionals<'a>,
 }
 
 /// The lockfile, borrowed as it is or with an edit of the rows for what the projects changed,
@@ -1785,6 +1789,7 @@ async fn lockfile_verdict(
         config,
         catalogs,
         is_workspace_project,
+        missing_optionals,
     } = *compared;
     let stale = |status: DriftStatus| match status {
         DriftStatus::Stale { reason } => Some(reason),
@@ -1843,6 +1848,10 @@ async fn lockfile_verdict(
         )?),
         local => local,
     };
+    let reason = match reason {
+        None => missing_optionals.first_to_add(graph, kind).await,
+        reason => reason,
+    };
     Ok(match reason {
         Some(reason) => Verdict::Stale(reason),
         None => Verdict::Current(edited),
@@ -1884,6 +1893,7 @@ pub(super) async fn select_lockfile_result(
         strict_no_lockfile,
         read_manifest,
         recorded_settings,
+        missing_optionals,
     } = input;
     let local_project = LocalDriftProject {
         cwd,
@@ -1984,6 +1994,7 @@ pub(super) async fn select_lockfile_result(
                         config: &config,
                         catalogs: workspace_catalogs,
                         is_workspace_project,
+                        missing_optionals,
                     };
                     let usable =
                         usable_lockfile(graph, *kind, &compared, mode, reuse, read_package).await?;
@@ -2039,6 +2050,126 @@ pub(crate) fn lacks_what_projects_ask(
             || graph.check_project_links(projects, &overrides, checks) != DriftStatus::Fresh
             || unasked_npm_dependency(graph, kind, projects, ws_config).is_some(),
     )
+}
+
+/// Asks the registry for the optional packages that npm's lockfile lacks
+/// ([`aube_resolver::missing_optionals`]), such as the binary of a tool for another platform.
+///
+/// Only the registry tells one that is missing from one that can't be had. So this resolves
+/// as an install does that may write the lockfile, but only if the lockfile lacks something.
+/// The install works without such a package, so it asks once, doesn't wait for long, and
+/// takes the lockfile as it is if there is no answer.
+pub(super) struct MissingOptionals<'a> {
+    pub manifests: &'a [(String, aube_manifest::PackageJson)],
+    pub members: &'a aube_workspace::Members,
+    pub network_mode: aube_registry::NetworkMode,
+    /// A resolver that doesn't ask twice.
+    pub resolver_for: &'a (dyn Fn(LockfileKind) -> miette::Result<aube_resolver::Resolver> + Sync),
+    /// Whether the lockfile lacks something that the registry gave no answer for, so that the
+    /// next install has to ask again.
+    pub is_unanswered: std::sync::atomic::AtomicBool,
+}
+
+impl MissingOptionals<'_> {
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// What the lockfile lacks, with the package that the registry has.
+    async fn to_add(
+        &self,
+        graph: &LockfileGraph,
+        kind: LockfileKind,
+    ) -> Vec<(aube_resolver::MissingOptional, aube_lockfile::LockedPackage)> {
+        let missing = aube_resolver::missing_optionals(graph);
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let ask_again = || (self.is_unanswered).store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.network_mode == aube_registry::NetworkMode::Offline {
+            ask_again();
+            return Vec::new();
+        }
+        let resolve = async {
+            let mut resolver = (self.resolver_for)(kind)?
+                .with_unfetched_optionals(aube_resolver::UnfetchedOptionals::Ignored);
+            let resolved = resolver.resolve_workspace(self.manifests, Some(graph), self.members);
+            resolved.await.map_err(miette::Report::new)
+        };
+        let resolved = tokio::time::timeout(Self::TIMEOUT, resolve).await;
+        let resolved = match resolved.unwrap_or_else(|_| Err(miette!("no answer in time"))) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                tracing::debug!("not known what the lockfile lacks: {error}");
+                ask_again();
+                return Vec::new();
+            }
+        };
+        if resolved.is_unfinished {
+            ask_again();
+        }
+        let added = |it: &aube_resolver::MissingOptional| {
+            let is_same = |key: &str| aube_lockfile::without_peers(key) == it.package;
+            let mut same = resolved.packages.iter().filter(|(key, _)| is_same(key));
+            same.find_map(|(_, package)| {
+                let target = resolved.edge_target(&it.name, package.dependencies.get(&it.name)?)?;
+                resolved.packages.get(&target).cloned()
+            })
+        };
+        let found = missing.into_iter().filter_map(|it| {
+            let added = added(&it)?;
+            Some((it, added))
+        });
+        found.collect()
+    }
+
+    /// Why a plain install resolves again, if the registry has something that is missing.
+    async fn first_to_add(&self, graph: &LockfileGraph, kind: LockfileKind) -> Option<String> {
+        let (missing, added) = self.to_add(graph, kind).await.into_iter().next()?;
+        let (added, package) = (added.spec_key(), missing.package);
+        Some(format!("no entry for {added}, which {package} depends on"))
+    }
+
+    /// Refuse the lockfile of a frozen install that lacks a package which `npm ci` looks for.
+    /// Warn where the project's npm doesn't look. Returns whether it lacks any, so that a
+    /// plain install looks for them again.
+    pub(super) async fn check_frozen(&self, lockfile: &SelectedLockfile) -> miette::Result<bool> {
+        let SelectedLockfile { graph, kind, .. } = lockfile;
+        let mut found = self.to_add(graph, *kind).await;
+        let looks_for = |it: &aube_resolver::MissingOptional| {
+            it.is_below_root && aube_util::engine_context().npm_ci_adds_optionals
+        };
+        // One for this platform first, since that is what the tool goes without here.
+        let here = aube_resolver::platform::SupportedArchitectures::default();
+        found.sort_by_key(|(it, added)| {
+            let (os, cpu, libc) = (&added.os, &added.cpu, &added.libc);
+            let runs_here = aube_resolver::platform::is_supported(os, cpu, libc, &here);
+            (!looks_for(it), !runs_here)
+        });
+        let Some((first, added)) = found.first() else {
+            return Ok(!aube_resolver::missing_optionals(graph).is_empty());
+        };
+        let (lockfile, added, package) = (kind.filename(), added.spec_key(), &first.package);
+        let lacks = match found.len() {
+            1 => {
+                format!("{lockfile} has no entry for {added}, an optional dependency of {package}")
+            }
+            count => format!(
+                "{lockfile} has no entries for {count} optional packages, such as {added}, a \
+                 dependency of {package}"
+            ),
+        };
+        let install = aube_util::cmd("install");
+        if looks_for(first) {
+            return Err(miette!(
+                code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+                "{lacks}\nhelp: run `{install}` and commit the lockfile"
+            ));
+        }
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_OPTIONAL_NOT_IN_LOCKFILE,
+            "{lacks}. Run `{install}` and commit the lockfile"
+        );
+        Ok(true)
+    }
 }
 
 /// Set the manifest fields a yarn v1 lockfile doesn't record: `os`/`cpu`/`libc`
@@ -2274,6 +2405,7 @@ pub async fn fill_missing_entries(
             .collect::<Vec<_>>()
             .join(", ");
         let resolved = resolver()?
+            .with_unfetched_optionals(aube_resolver::UnfetchedOptionals::Ignored)
             .resolve(&fill, Some(&*graph))
             .await
             .map_err(miette::Report::new)
@@ -2389,10 +2521,11 @@ pub async fn backfill_imported_graph(
         graph.required_edges_without_entry(false, |_, _| true)
     };
     // The project's lockfile can still be the old one, so the target says how to resolve.
-    fill_missing_entries(graph, kind, holes, &manifest, || {
+    let resolver = || {
         crate::commands::build_resolver(project_dir, &manifest, Default::default(), None, target)
-    })
-    .await?;
+    };
+    fill_missing_entries(graph, kind, holes, &manifest, resolver).await?;
+    fill_missing_optionals(graph, kind, &manifest, resolver).await;
     aube_resolver::refuse_locked_git_workspace_names(graph, project_dir)?;
     let projects = read_projects(project_dir);
     resolver_for(project_dir, target)?.record_sections(graph, target, &projects);
@@ -2424,6 +2557,48 @@ pub async fn backfill_imported_graph(
         crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     }
     Ok(())
+}
+
+/// Add the optional packages that npm's lockfile lacks to one that is converted: no other
+/// lockfile tells later that something is missing. It stays as it is if they can't be had.
+async fn fill_missing_optionals(
+    graph: &mut LockfileGraph,
+    kind: LockfileKind,
+    manifest: &aube_manifest::PackageJson,
+    resolver: impl Fn() -> miette::Result<aube_resolver::Resolver>,
+) {
+    let missing = aube_resolver::missing_optionals(graph);
+    if missing.is_empty() {
+        return;
+    }
+    let mut filled = graph.clone();
+    let mut holes = Vec::new();
+    for missing in missing {
+        let (key, name, range) = (missing.package, missing.name, missing.range);
+        let package = filled.packages.get_mut(&key);
+        let Some(package) = package.filter(|it| !it.dependencies.contains_key(&name)) else {
+            continue;
+        };
+        // `blockExoticSubdeps` leaves such a one out, and here it would pass for the project's.
+        if aube_resolver::is_non_registry_specifier(&range) {
+            continue;
+        }
+        for edges in [
+            &mut package.dependencies,
+            &mut package.optional_dependencies,
+        ] {
+            edges.insert(name.clone(), range.clone());
+        }
+        holes.push((key, name, range));
+    }
+    match fill_missing_entries(&mut filled, kind, holes, manifest, resolver).await {
+        Ok(_) => *graph = filled,
+        Err(error) => tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_OPTIONAL_NOT_IN_LOCKFILE,
+            "{} lacks optional packages that are not added now: {error}",
+            kind.filename()
+        ),
+    }
 }
 
 /// Drop the dependency on `node-gyp@latest` that Yarn 2 and later give a package whose

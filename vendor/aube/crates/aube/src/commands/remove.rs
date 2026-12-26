@@ -302,10 +302,16 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     // the removed entry (and anything that depended on it) drops out —
     // matching `add`'s post-mutation contract. `with_mode()` already
     // skips the root lifecycle hooks (chained-call contract).
-    let mode = if used_lockfile_prune {
-        install::FrozenMode::Frozen
-    } else {
-        super::chained_frozen_mode(install::FrozenMode::Fix)
+    //
+    // After a prune it is frozen, unless npm's lockfile lacks optional
+    // packages. Then it adds those that the registry has, as npm does.
+    let is_complete = graph
+        .as_ref()
+        .is_some_and(|graph| aube_resolver::missing_optionals(graph).is_empty());
+    let mode = match used_lockfile_prune {
+        true if is_complete => install::FrozenMode::Frozen,
+        true => install::FrozenMode::Prefer,
+        false => super::chained_frozen_mode(install::FrozenMode::Fix),
     };
     let mut opts = install::InstallOptions::with_mode(mode);
     opts.set_ignore_scripts(args.ignore_scripts);
@@ -321,6 +327,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         let store = super::open_store(&cwd)?;
         let whole = install::per_project_lockfile_root(&cwd).is_none();
         let fully_cached = whole
+            && is_complete
             && graph.packages.values().all(|pkg| {
                 pkg.local_source.as_ref().map_or_else(
                     || {

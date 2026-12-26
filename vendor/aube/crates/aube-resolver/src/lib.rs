@@ -31,10 +31,11 @@ mod resolve;
 mod semver_util;
 mod trust;
 mod types;
+mod unfetched;
 mod workspace_spec;
 
 pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse_new_source};
-pub use asked::{AtNpmCi, Unasked, unasked_dependency};
+pub use asked::{AtNpmCi, MissingOptional, Unasked, missing_optionals, unasked_dependency};
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails,
@@ -84,6 +85,7 @@ pub use types::{
     PackageExtension, Pick, Picks, ReadPackageHook, ResolutionMode, ResolvedPackage,
     UndatedVersions,
 };
+pub use unfetched::{AddedLater, Unfetched, UnfetchedOptionals, leave_out_unfetched};
 
 pub const YARN_EXEC_WRAPPER: &str = r#"
 const env = JSON.parse(process.env.AUBE_YARN_EXEC_ENV);
@@ -244,7 +246,7 @@ pub struct Resolver {
     preferred_versions: BTreeMap<String, Vec<String>>,
     /// Whether a lockfile that only its versions are read from has registries in its keys.
     registries_in_keys: bool,
-    /// See [`Resolver::with_recorded_peers`].
+    /// See [`Resolver::with_recorded_lockfile`].
     recorded_lockfile: Option<Arc<aube_lockfile::LockfileGraph>>,
     /// See [`Resolver::with_kept_versions`].
     kept_versions: BTreeMap<String, Vec<String>>,
@@ -340,6 +342,7 @@ pub struct Resolver {
     /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so each
     /// finds its peers in that alone, and one that locked other versions keeps them.
     lockfile_per_project: bool,
+    unfetched_optionals: UnfetchedOptionals,
     /// pnpm's `registry-supports-time-field`. When true, the resolver
     /// trusts the abbreviated (corgi) packument to carry the `time:`
     /// map and keeps using the cheap `fetch_packument_cached` path

@@ -916,6 +916,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         bun_file: _,
         times: _,
         skipped_optional_dependencies: _,
+        is_unfinished: _,
         bun_config_version: _,
         bun_lockfile_version: _,
         extra_fields: _,

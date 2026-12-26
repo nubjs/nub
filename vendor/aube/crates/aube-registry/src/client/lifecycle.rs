@@ -126,6 +126,12 @@ impl RegistryClient {
         self
     }
 
+    /// Ask once and no more, for an answer that the caller can do without.
+    pub fn without_retries(mut self) -> Self {
+        self.fetch_policy.retries = 0;
+        self
+    }
+
     /// Fire-and-forget HEAD request against each registry that `packages`
     /// come from, to warm the TLS + TCP + HTTP/2 handshake before the
     /// resolver starts requesting packuments. Saves one round-trip on cold

@@ -901,6 +901,11 @@ pub struct EngineContext {
     /// out: both tools record what they do to a package.
     pub manifest_extensions: Option<ManifestExtensions>,
 
+    /// Whether the `npm ci` of the project adds the optional packages that the lockfile
+    /// lacks, and so refuses that lockfile. npm 11.6.2 began that. `false` (default) where
+    /// the project declares no npm, since an older one can be what it uses.
+    pub npm_ci_adds_optionals: bool,
+
     /// Bundled ecosystem `packageExtensions` defaults an embedder supplies,
     /// applied as the LOWEST-precedence layer on top of the user/project
     /// extensions and the vendored catalogs. Additive only — `apply_package_extensions` uses
@@ -1125,6 +1130,7 @@ impl Default for EngineContext {
             embedder_package_extensions: None,
             database_extends_first: false,
             manifest_extensions: None,
+            npm_ci_adds_optionals: false,
             bundled_package_extensions: None,
             enforce_package_extensions_checksum: false,
             default_script_shell: None,
@@ -1213,9 +1219,25 @@ impl EngineContext {
     }
 
     /// Whether the project's pnpm also installs without an optional dependency that only
-    /// requires what the trust policy refuses, as it does since 12.9.
-    pub fn lacks_what_needs_refused(&self) -> bool {
+    /// requires what the trust policy refuses or the registry doesn't give, as it does since
+    /// 12.9.
+    pub fn lacks_what_needs_missing(&self) -> bool {
         self.pnpm_reaches((12, 9, 0))
+    }
+
+    /// Whether the project's pnpm stops where the request for an optional dependency fails.
+    /// Since 11.11 it does if the lockfile has a version of it (`is_locked`), and since 12.30
+    /// also if a project or a local package declares it (`is_own`), because a frozen install
+    /// refuses a lockfile without that.
+    pub fn stops_without_optional(&self, is_own: bool, is_locked: bool) -> bool {
+        is_locked && self.pnpm_has_change((11, 0), (0, 0))
+            || is_own && self.read_branded_pnpm_config && self.pnpm_reaches((12, 30, 0))
+    }
+
+    /// Whether a resolve of the project's pnpm goes on where the archive of an optional
+    /// package can't be fetched, as it does since 12.0. A frozen install always does.
+    pub fn resolves_without_archives(&self) -> bool {
+        self.pnpm_reaches((12, 0, 0))
     }
 
     /// Whether the project's pnpm has a change that a release of 11 and one of 12 brought,
@@ -1422,9 +1444,37 @@ mod tests {
             let answer = (
                 context.lacks_refused_optional(false),
                 context.lacks_refused_optional(true),
-                context.lacks_what_needs_refused(),
+                context.lacks_what_needs_missing(),
             );
             assert_eq!(answer, (of_package, own, above), "{declared:?}");
+        }
+    }
+
+    #[test]
+    fn an_optional_dependency_that_cannot_be_fetched_stops_the_pnpm_releases_that_it_does() {
+        for (declared, reads_pnpm_config, own, locked, archive) in [
+            (None, true, true, true, false),
+            // A project of Nub's own.
+            (None, false, false, true, false),
+            (Some("10.34.10"), true, false, false, true),
+            (Some("11.10.0"), true, false, false, true),
+            (Some("11.11.0"), true, false, true, true),
+            (Some("12.0.0"), true, false, true, false),
+            (Some("12.29.0"), true, false, true, false),
+            (Some("12.30.0"), true, true, true, false),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                read_branded_pnpm_config: reads_pnpm_config,
+                ..EngineContext::default()
+            };
+            let answer = (
+                context.stops_without_optional(true, false),
+                context.stops_without_optional(false, true),
+                !context.resolves_without_archives(),
+            );
+            assert_eq!(answer, (own, locked, archive), "{declared:?}");
+            assert!(!context.stops_without_optional(false, false));
         }
     }
 

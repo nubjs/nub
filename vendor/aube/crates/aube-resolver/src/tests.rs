@@ -6688,6 +6688,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         ignored_optional_dependencies: BTreeSet::new(),
         times: BTreeMap::new(),
         skipped_optional_dependencies: BTreeMap::new(),
+        is_unfinished: false,
         recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
         npm_header: Default::default(),
@@ -6776,6 +6777,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         ignored_optional_dependencies: BTreeSet::new(),
         times: BTreeMap::new(),
         skipped_optional_dependencies: BTreeMap::new(),
+        is_unfinished: false,
         recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
         npm_header: Default::default(),
@@ -11512,10 +11514,10 @@ async fn required_dep_propagates_registry_error() {
         .await
         .expect_err("required dep 404 must propagate");
     match err {
-        Error::Registry(name, _) => {
+        Error::Unpublished(name, _) => {
             assert_eq!(name, "missing-required");
         }
-        other => panic!("expected Error::Registry, got {other:?}"),
+        other => panic!("expected Error::Unpublished, got {other:?}"),
     }
 
     server.abort();
@@ -12122,7 +12124,7 @@ async fn a_failed_request_for_a_version_is_not_reported_as_a_missing_version() {
         "a skip is for a known miss"
     );
     let (graph, _) = resolve_over_old_metadata(Online, None, &[], &["foo"]).await;
-    assert!(matches!(graph, Err(Error::Registry(..))), "{graph:?}");
+    assert!(matches!(graph, Err(Error::Unpublished(..))), "{graph:?}");
 }
 
 // npm gives the root a link to each workspace member, which no declaration of

@@ -934,9 +934,10 @@ pub(crate) fn render(
             .filter(|(name, _)| !pkg.optional_dependencies.contains_key(*name))
             .filter_map(|(name, value)| listed_range(pkg, &canonical, &exact_ranges, name, value))
             .collect();
-        // A bundled dependency is met by the copy the tarball ships, which
-        // no edge reaches; npm lists it in the section that declares it.
-        for name in &pkg.bundled_dependencies {
+        // No edge reaches a bundled dependency, which the tarball ships, or
+        // an optional one whose request failed. npm lists both in the section
+        // that declares them.
+        for name in (pkg.bundled_dependencies.iter()).chain(&pkg.unfetched_optional) {
             if let Some(range) = pkg.declared_dependencies.get(name)
                 && !optional_deps.contains_key(name.as_str())
             {

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Context attached to a `GitWorkspaceName` error.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GitWorkspaceDetails {
     /// Without a login.
     pub spec: String,

@@ -1336,6 +1336,15 @@ impl Error {
         }
     }
 
+    /// True when the registry answered that it doesn't have what it was asked for.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Error::NotFound(_) | Error::VersionNotFound(..) => true,
+            Error::Http(e) => e.status().is_some_and(|status| status == 404),
+            _ => false,
+        }
+    }
+
     /// True when the error represents an upstream backpressure
     /// signal worth feeding into [`aube_util::adaptive::AdaptiveLimit::record_throttle`].
     /// HTTP 429 / 502 / 503 / 504 and request timeouts qualify.

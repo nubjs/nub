@@ -459,6 +459,7 @@ impl Resolver {
             package_extensions_checksum: None,
             pnpmfile_checksum: None,
             registries_in_keys,
+            is_unfinished: false,
         };
         // Before the peers bind, so that the tree is what the lockfile can say.
         if !canonical.names_registries() {

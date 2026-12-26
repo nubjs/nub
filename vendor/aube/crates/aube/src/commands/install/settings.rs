@@ -1618,6 +1618,9 @@ pub(crate) fn configure_resolver(
         .with_npm_links(links_file_directories(target_lockfile_kind))
         .with_linked_paths(links_bare_directories(target_lockfile_kind))
         .with_full_metadata(target_lockfile_kind.is_some_and(LockfileKind::is_npm))
+        .with_unfetched_optionals(aube_resolver::UnfetchedOptionals::Reported(
+            target_lockfile_kind,
+        ))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),
