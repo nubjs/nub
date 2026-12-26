@@ -1,5 +1,6 @@
 //! A dependency on the address of an archive that is on the registry. pnpm locks the
-//! version of the package there, and every other package manager the address.
+//! version of the package there, and every other package manager the address. And what a
+//! package is from, where a lockfile names it in another way than the next one does.
 
 use crate::{LocalSource, LockfileGraph, RemoteTarballSource};
 use aube_util::url::registry_tarball_package;
@@ -75,14 +76,38 @@ impl LockfileGraph {
                 integrity: pkg.integrity.clone().unwrap_or_default(),
                 git_hosted: false,
             });
-            let peers = key.find('(').map_or("", |at| &key[at..]);
-            let locked = format!("{}{peers}", source.dep_path(&pkg.name));
+            let locked = key_from(&source, &pkg.name, &key);
             pkg.local_source = Some(source);
             pkg.tarball_url = None;
             renames.insert(key, locked);
         }
         self.rename_packages(renames);
     }
+
+    /// Lock each package that has a key in `sources` from there.
+    pub fn lock_from(&mut self, sources: impl IntoIterator<Item = (String, LocalSource)>) {
+        let mut renames = BTreeMap::new();
+        for (key, source) in sources {
+            let Some(pkg) = self.packages.get_mut(&key) else {
+                continue;
+            };
+            pkg.integrity = match &source {
+                LocalSource::RemoteTarball(archive) => Some(archive.integrity.clone()),
+                LocalSource::Git(git) => git.integrity.clone(),
+                _ => None,
+            };
+            let locked = key_from(&source, &pkg.name, &key);
+            pkg.local_source = Some(source);
+            renames.insert(key, locked);
+        }
+        self.rename_packages(renames);
+    }
+}
+
+/// The key of the package `name` from `source`, with the peers that `key` has.
+fn key_from(source: &LocalSource, name: &str, key: &str) -> String {
+    let peers = key.find('(').map_or("", |at| &key[at..]);
+    format!("{}{peers}", source.dep_path(name))
 }
 
 #[cfg(test)]

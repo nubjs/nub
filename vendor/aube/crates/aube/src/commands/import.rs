@@ -70,7 +70,7 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
         }
     };
 
-    super::install::refuse_to_convert(&cwd, &graph, kind)?;
+    super::install::prepare_to_convert(&cwd, &mut graph, kind)?;
     let target = aube_lockfile::LockfileKind::Aube;
     super::install::backfill_imported_graph(&mut graph, kind, target, &cwd, false).await?;
 

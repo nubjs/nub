@@ -1,16 +1,66 @@
 //! What a lockfile converted from another package manager's records of the project's
-//! dependencies and overrides.
+//! dependencies and overrides, and of a package from git or an archive.
 
-use crate::Resolver;
-use crate::local_source::{is_declared_source, is_non_registry_specifier};
+use crate::local_source::{
+    is_declared_source, is_non_registry_specifier, resolve_git_source, resolve_remote_tarball,
+};
+use crate::locked_commits::HeldCommit;
+use crate::resolve::attach_integrity_to_git_source;
 use crate::semver_util::version_satisfies;
+use crate::{Error, LocalManifest, Resolver};
 use aube_lockfile::{
-    DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind, SectionPrecedence,
+    DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph, LockfileKind,
+    SectionPrecedence,
 };
 use aube_manifest::PackageJson;
+use aube_registry::client::RegistryClient;
 use aube_util::overrides::{Declared, OverrideRule, OverrideSelection, Section, Segment, compile};
 use aube_workspace::Members;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Where a resolve has `package` from, which a lockfile has locked to a commit or the address
+/// of an archive, and its manifest. It is the same commit or archive, by the hash if the
+/// lockfile has one of it. `None` for a package from elsewhere.
+///
+/// `with_hash` is for a lockfile that needs the hash of a commit's archive too. Without it,
+/// the archive that Bun installed is enough.
+pub async fn read_locked_source(
+    package: &LockedPackage,
+    with_hash: bool,
+    shallow_hosts: &[String],
+    client: &RegistryClient,
+) -> Result<Option<(LocalSource, LocalManifest)>, Error> {
+    let name = &package.name;
+    let bun_integrity = package.bun_archive_integrity().map(str::to_string);
+    let git = match &package.local_source {
+        Some(LocalSource::Git(git)) => GitSource {
+            // Any other hash there is of something else.
+            integrity: git
+                .integrity
+                .clone()
+                .filter(|_| git.is_hashed() && bun_integrity.is_none()),
+            ..git.clone()
+        },
+        Some(LocalSource::RemoteTarball(archive)) => match archive.as_hosted_git_source() {
+            Some(git) => git,
+            None => {
+                let read = resolve_remote_tarball(name, archive, client).await;
+                return read.map(Some);
+            }
+        },
+        _ => return Ok(None),
+    };
+    let held = HeldCommit {
+        id: git.resolved.clone(),
+        bun_integrity,
+        in_bun_lock: !with_hash,
+    };
+    let shallow = aube_store::git_host_in_list(&git.url, shallow_hosts);
+    let read = resolve_git_source(name, &git, Some(&held), shallow, client, |_| None);
+    let (mut source, manifest, integrity) = read.await?;
+    attach_integrity_to_git_source(&mut source, integrity.as_deref());
+    Ok(Some((source, manifest)))
+}
 
 /// A dependency in a lockfile: who asks for it, with what range, and what it got.
 struct Edge<'a> {

@@ -6548,7 +6548,7 @@ fn merge_fetch_result(
     trust_histories.entry(package).or_default().extend(history);
 }
 
-fn attach_integrity_to_git_source(local: &mut LocalSource, integrity: Option<&str>) {
+pub(crate) fn attach_integrity_to_git_source(local: &mut LocalSource, integrity: Option<&str>) {
     if let LocalSource::Git(git) = local
         && git.integrity.is_none()
     {

@@ -80,7 +80,7 @@ pub(crate) use lifecycle::{
 };
 use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
 pub use resolve::{
-    adapt_projects, backfill_imported_graph, members_to_link, record_overrides, refuse_to_convert,
+    adapt_projects, backfill_imported_graph, members_to_link, prepare_to_convert, record_overrides,
 };
 pub(crate) use sweep::linked_entries;
 pub use workspace::{

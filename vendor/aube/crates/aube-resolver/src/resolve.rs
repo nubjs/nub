@@ -3,6 +3,7 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
+pub(crate) use driver::attach_integrity_to_git_source;
 pub use driver::set_manifest_fields;
 
 use crate::asked::Overrides;

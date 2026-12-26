@@ -953,7 +953,7 @@ pub(crate) async fn resolve_git_source(
 /// Fetch a remote tarball URL, compute its sha512 integrity, and read
 /// the enclosed `package.json`. Returns a fully-populated
 /// `LocalSource::RemoteTarball` alongside the manifest the resolver's
-/// local-dep branch acts on.
+/// local-dep branch acts on. A hash that is known already is checked.
 pub(crate) async fn resolve_remote_tarball(
     name: &str,
     tarball: &aube_lockfile::RemoteTarballSource,
@@ -970,7 +970,12 @@ pub(crate) async fn resolve_remote_tarball(
         })?;
     let name_owned = name.to_string();
     let url = aube_util::url::redact_url(&tarball.url);
+    let pinned = Some(tarball.integrity.clone()).filter(|pinned| !pinned.is_empty());
     let (integrity, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+        if let Some(pinned) = pinned {
+            aube_store::verify_integrity(&bytes, &pinned)
+                .map_err(|e| Error::Registry(name_owned.clone(), format!("{url}: {e}")))?;
+        }
         let integrity = aube_store::sha512_integrity(&bytes);
 
         // Walk the tarball once to pull out the top-level
