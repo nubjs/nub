@@ -324,10 +324,13 @@ impl AdaptiveLimit {
     /**
      * Persist the current observed limit back to the given store.
      * Call at the end of a phase or process so the next invocation
-     * starts where this one converged.
+     * starts where this one converged. A fixed limit hasn't observed
+     * anything, so it leaves what is there.
      */
     pub fn persist(&self, state: &PersistentState, key: &str) {
-        state.save_observed(key, self.current_limit());
+        if self.cold.bounds.0 < self.cold.bounds.1 {
+            state.save_observed(key, self.current_limit());
+        }
     }
 
     pub async fn acquire(self: &Arc<Self>) -> AdaptivePermit {

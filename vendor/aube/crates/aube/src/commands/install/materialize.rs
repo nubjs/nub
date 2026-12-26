@@ -295,6 +295,41 @@ pub(super) async fn combine_install_pipeline_errors(
     mat_err.wrap_err(format!("install aborted: {fetch_err}"))
 }
 
+/// What [`link_limit`] remembers its limits under from one install to the next.
+const PREWARM_LIMIT: &str = "linker_prewarm:default";
+const PER_PROJECT_LIMIT: &str = "linker_per_project:default";
+
+/// How many packages are linked at once while others are still on their way.
+///
+/// `link-concurrency` is that number. Without it, Windows keeps to the linker's
+/// default, because there more workers hold up each other and the files that the
+/// download writes. Elsewhere the limit starts at the default and goes up with
+/// each linked package.
+///
+/// It never goes down because packages take longer. How long one takes says
+/// little here: the time also depends on its files and on the virus scanner.
+fn link_limit(
+    link_concurrency: Option<usize>,
+    key: &str,
+) -> std::sync::Arc<aube_util::adaptive::AdaptiveLimit> {
+    use aube_util::adaptive::AdaptiveLimit;
+
+    let default = aube_linker::default_linker_parallelism();
+    let limit = match link_concurrency.or(cfg!(windows).then_some(default)) {
+        Some(fixed) => AdaptiveLimit::new(fixed, fixed, fixed),
+        None => {
+            // 64 bounds the files that are open at once.
+            let (start, min, max) = (default.clamp(16, 48), 8, 64);
+            match aube_util::adaptive::global_persistent_state() {
+                Some(state) => AdaptiveLimit::from_persistent(&state, key, start, min, max),
+                None => AdaptiveLimit::new(start, min, max),
+            }
+        }
+    };
+    limit.disable_cusum_shrink();
+    limit
+}
+
 // Consumes (canonical_key, index) from rx as tarballs land in the CAS,
 // reflinks each into the global virtual store. Returns aggregate
 // LinkStats plus computed graph hashes so the caller's link phase
@@ -396,39 +431,8 @@ pub(super) async fn run_gvs_prewarm_materializer(
     }
     let linker = std::sync::Arc::new(linker);
 
-    /*
-     * Adaptive linker parallelism. The signal is the same as the
-     * network limiter for ceiling/throttle behavior, but with
-     * CUSUM-driven shrink disabled. Per-package
-     * `ensure_in_virtual_store` wall on storage-bound workloads
-     * has high intrinsic variance (Defender scans, NTFS
-     * cold-cache, COW reflink fall-through to copy) that has no
-     * upstream queue to relieve — treating rising RTT as
-     * backpressure was observed to collapse the limit from seed
-     * 16 down to 12 on Windows, queueing 1195 packages behind a
-     * 12-permit cap (mean 2456ms permit_wait).
-     *
-     * `record_throttle` shrink remains active for real IO errors.
-     * `link_concurrency` setting is a *seed* (when set); default
-     * seed clamps `default_linker_parallelism()` into [16, 48].
-     * Floor 8 prevents pathological collapse under throttle
-     * cascades; ceiling 64 caps concurrent open file descriptors.
-     */
-    let permit_seed = link_concurrency.unwrap_or_else(aube_linker::default_linker_parallelism);
-    let linker_persistent = aube_util::adaptive::global_persistent_state();
-    let sem = match linker_persistent.as_ref() {
-        Some(state) => aube_util::adaptive::AdaptiveLimit::from_persistent(
-            state,
-            "linker_prewarm:default",
-            permit_seed.clamp(16, 48),
-            8,
-            64,
-        ),
-        None => aube_util::adaptive::AdaptiveLimit::new(permit_seed.clamp(16, 48), 8, 64),
-    };
-    sem.disable_cusum_shrink();
-    let linker_sem_for_persist = std::sync::Arc::clone(&sem);
-    let linker_persistent_for_save = linker_persistent.clone();
+    let sem = link_limit(link_concurrency, PREWARM_LIMIT);
+    let limit = std::sync::Arc::clone(&sem);
     let mut in_flight: Vec<tokio::task::JoinHandle<miette::Result<aube_linker::LinkStats>>> =
         Vec::new();
     let mut rx = materialize_rx;
@@ -516,8 +520,8 @@ pub(super) async fn run_gvs_prewarm_materializer(
         total.packages_cached += s.packages_cached;
         total.files_linked += s.files_linked;
     }
-    if let Some(state) = linker_persistent_for_save.as_ref() {
-        linker_sem_for_persist.persist(state, "linker_prewarm:default");
+    if let Some(state) = aube_util::adaptive::global_persistent_state() {
+        limit.persist(&state, PREWARM_LIMIT);
     }
     Ok((total, Some(graph_hashes_arc)))
 }
@@ -571,33 +575,8 @@ async fn run_aube_dir_materializer(
     });
 
     let linker = std::sync::Arc::new(linker);
-    /*
-     * Adaptive per-project materialize parallelism. Same gradient
-     * controller as the prewarm path, with CUSUM-driven shrink
-     * disabled for the same reason: per-package `ensure_in_aube_dir`
-     * wall is filesystem-bound (Defender, NTFS cold-cache, COW
-     * fall-through) and rising RTT here is intrinsic noise rather
-     * than upstream backpressure. `record_throttle` shrink remains
-     * active for real IO errors. Floor 8 prevents pathological
-     * collapse under throttle cascades; persisted under
-     * `linker_per_project:default` so the next process resumes
-     * the converged operating point.
-     */
-    let permit_seed = link_concurrency.unwrap_or_else(aube_linker::default_linker_parallelism);
-    let perproj_persistent = aube_util::adaptive::global_persistent_state();
-    let sem = match perproj_persistent.as_ref() {
-        Some(state) => aube_util::adaptive::AdaptiveLimit::from_persistent(
-            state,
-            "linker_per_project:default",
-            permit_seed.clamp(16, 48),
-            8,
-            64,
-        ),
-        None => aube_util::adaptive::AdaptiveLimit::new(permit_seed.clamp(16, 48), 8, 64),
-    };
-    sem.disable_cusum_shrink();
-    let perproj_sem_for_persist = std::sync::Arc::clone(&sem);
-    let perproj_persistent_for_save = perproj_persistent.clone();
+    let sem = link_limit(link_concurrency, PER_PROJECT_LIMIT);
+    let limit = std::sync::Arc::clone(&sem);
     // JoinSet aborts in-flight tasks if we early-return on error,
     // so a failed materialize doesn't leave orphan tasks racing
     // disk writes against the install driver's cleanup.
@@ -670,10 +649,25 @@ async fn run_aube_dir_materializer(
         total.packages_cached += s.packages_cached;
         total.files_linked += s.files_linked;
     }
-    if let Some(state) = perproj_persistent_for_save.as_ref() {
-        perproj_sem_for_persist.persist(state, "linker_per_project:default");
+    if let Some(state) = aube_util::adaptive::global_persistent_state() {
+        limit.persist(&state, PER_PROJECT_LIMIT);
     }
     Ok((total, None))
+}
+
+#[cfg(test)]
+mod link_limit_tests {
+    use super::link_limit;
+
+    /// It used to be raised to 16 and to grow from there up to 64.
+    #[tokio::test]
+    async fn link_concurrency_is_the_limit() {
+        let limit = link_limit(Some(3), "test:link_concurrency");
+        for _ in 0..200 {
+            limit.acquire().await.record_success();
+        }
+        assert_eq!(limit.current_limit(), 3);
+    }
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ thread_local! {
     static B3_HASHER: RefCell<blake3::Hasher> = RefCell::new(blake3::Hasher::new());
 }
 
-/// Per-shard mutex array used by the Linux/macOS CAS fast path to serialize
+/// Per-shard mutex array used by the CAS fast path to serialize
 /// concurrent writers within a single process. Indexed by the first
 /// byte of the file's BLAKE3 hash (matching the on-disk 2-char shard
 /// layout), so two threads writing the same hash always collide; threads
@@ -16,9 +16,6 @@ thread_local! {
 /// rather than per-`Store` because there is at most one active store
 /// per install, and a static avoids carrying 256 mutexes in every cheap
 /// `Store::clone()` along the fetch pipeline.
-///
-/// Windows keeps the tempfile + persist_noclobber path.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 static FAST_PATH_SHARD_LOCKS: [std::sync::Mutex<()>; 256] =
     [const { std::sync::Mutex::new(()) }; 256];
 
@@ -229,7 +226,7 @@ impl Store {
                     }
                 }
 
-                // Linux/macOS fast path: direct O_CREAT|O_EXCL at the final
+                // Fast path: direct O_CREAT|O_EXCL at the final
                 // content-addressed path, no tempfile dance. Caller (the
                 // install command) flips `fast_path` on only after
                 // acquiring an exclusive store-level lock against other
@@ -246,11 +243,12 @@ impl Store {
                 // tempfile+chmod+persist (~64µs/file vs ~145µs/file in
                 // isolation). Linux also uses it while the install owns
                 // the exclusive store lock; contended installs retain the
-                // atomic O_TMPFILE path. Windows keeps named tempfiles.
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                // atomic O_TMPFILE path. On NTFS the tempfile and its rename
+                // are two more changes to the folder, and a large install
+                // already spends most of its time waiting for NTFS to write
+                // its folders and file table out.
                 if this.fast_path.load(Ordering::Acquire) {
                     use std::io::Write;
-                    use std::os::unix::fs::OpenOptionsExt;
 
                     let shard_idx = path
                         .parent()
@@ -282,25 +280,25 @@ impl Store {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
 
-                        // `OpenOptionsExt::mode(0o644)` is masked by the
-                        // process umask, so a non-default umask (e.g.
-                        // 0o077) would give CAS files 0o600. The
-                        // tempfile path uses `fchmod`, which ignores
-                        // umask. Match it with an explicit
-                        // `set_permissions` so the same store can't end
-                        // up with mixed-mode files depending on which
-                        // path wrote each entry.
-                        use std::os::unix::fs::PermissionsExt;
-                        let force_mode = std::fs::Permissions::from_mode(0o644);
-                        let open_result = std::fs::OpenOptions::new()
-                            .mode(0o644)
-                            .create_new(true)
-                            .write(true)
-                            .open(path);
-                        match open_result {
+                        let mut options = std::fs::OpenOptions::new();
+                        options.create_new(true).write(true);
+                        #[cfg(unix)]
+                        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+                        match options.open(path) {
                             Ok(mut f) => {
-                                f.set_permissions(force_mode)
-                                    .map_err(|e| Error::Io(path.to_path_buf(), e))?;
+                                // `OpenOptionsExt::mode(0o644)` is masked by the
+                                // process umask, so a non-default umask (e.g.
+                                // 0o077) would give CAS files 0o600. The
+                                // tempfile path uses `fchmod`, which ignores
+                                // umask. Match it with an explicit
+                                // `set_permissions` so the same store can't end
+                                // up with mixed-mode files depending on which
+                                // path wrote each entry.
+                                #[cfg(unix)]
+                                f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
+                                    0o644,
+                                ))
+                                .map_err(|e| Error::Io(path.to_path_buf(), e))?;
                                 f.write_all(bytes)
                                     .map_err(|e| Error::Io(path.to_path_buf(), e))?;
                                 return Ok(CasWriteOutcome::Created);
@@ -329,7 +327,6 @@ impl Store {
                 // orders and clobbered each other's recovery. The
                 // fast-path branch above re-enables it under an
                 // exclusive store lock.
-                let _ = this; // suppress unused warning on non-Unix targets
                 return match stage_cas_file(path, bytes)?.persist_noclobber(path) {
                     Ok(_) => Ok(CasWriteOutcome::Created),
                     Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -384,6 +381,8 @@ impl Store {
     /// another process is filling right now, and the two look the same. One
     /// rename is right for both: a live writer carries on into an inode nobody
     /// can reach by name, and its import still ends with every byte at `path`.
+    /// `std::fs::rename` does so on NTFS too, where `persist` refuses a file
+    /// that is open.
     ///
     /// Never unlink the entry first, and never wait for its writer. Unlinking
     /// can remove a complete file another process published since the length
@@ -395,13 +394,19 @@ impl Store {
         path: &Path,
         len: u64,
     ) -> Result<CasWriteOutcome, Error> {
-        match staged.persist(path) {
-            Ok(_) => Ok(CasWriteOutcome::Created),
-            // Windows refuses to rename over a file someone has open, which is
-            // harmless once that someone has published the complete entry.
-            Err(_) if cas_file_matches_len(path, len) => Ok(CasWriteOutcome::AlreadyExisted),
-            Err(e) => Err(Error::Io(path.to_path_buf(), e.error)),
+        let io_err = |e| Error::Io(path.to_path_buf(), e);
+        // Takes off the mark by which Windows keeps a tempfile off the disk.
+        let (_, staged) = staged.keep().map_err(|e| io_err(e.error))?;
+        let Err(e) = aube_util::fs_atomic::rename_with_retry(&staged, path) else {
+            return Ok(CasWriteOutcome::Created);
+        };
+        let _ = std::fs::remove_file(&staged);
+        // A file system without that rename refuses one someone has open, which
+        // is harmless once that someone has published the complete entry.
+        if cas_file_matches_len(path, len) {
+            return Ok(CasWriteOutcome::AlreadyExisted);
         }
+        Err(io_err(e))
     }
 
     /// Publish a tempfile that was written and BLAKE3-hashed while its tar
