@@ -691,10 +691,15 @@ impl ResolveDriver<'_> {
                 let mut edge = edge_to(holder, range, false, &row.dep_path);
                 // `add x` saves `^1.4.0` for the version it picks, but takes any other too. And
                 // `add x@1.4.0` saves the same, but takes no other.
-                if let Some(Pick::Version { asked, .. }) = self.pick(importer, name, declared)
+                let asked = match self.pick(importer, name, declared) {
+                    Some(Pick::Version { asked, .. }) => Some(asked.clone()),
+                    Some(Pick::Tagged) => Some(edge.version.clone()),
+                    Some(Pick::NewestCommit) | None => None,
+                };
+                if asked.is_some()
                     && !declared.is_some_and(|declared| self.is_overridden_row(row, declared))
                 {
-                    edge.range = Some(asked.clone());
+                    edge.range = asked;
                 }
                 edges.push(edge);
                 edges.len() - 1
@@ -726,12 +731,16 @@ impl ResolveDriver<'_> {
                     self.range_in_package(package, name, declared)
                 });
                 let holder = Holder::Package(package.dep_path.clone());
-                edges.push(edge_to(
-                    holder,
-                    range,
-                    peer.is_some(),
-                    &dep_path_for(name, tail),
-                ));
+                let key = dep_path_for(name, tail);
+                let mut edge = edge_to(holder, range, peer.is_some(), &key);
+                if let Some(asked) = self.resolver.picks.packages.get(name)
+                    && !edge.is_peer
+                {
+                    let is_tag = kind_of(asked) == Some(Kind::Tag);
+                    let range = if is_tag { &edge.version } else { asked };
+                    edge.range = Some(range.clone());
+                }
+                edges.push(edge);
                 edge_of.insert(id, edges.len() - 1);
                 Some(edges.len() - 1)
             });
