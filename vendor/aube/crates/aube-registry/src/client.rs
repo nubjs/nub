@@ -32,7 +32,7 @@ pub use endpoints::PackageSearchResult;
 pub(crate) use http::probe_client_builder;
 use http::*;
 pub use npm_verbs::{Owner, TokenInfo};
-use parse::{parse_full_response, parse_full_response_seed};
+use parse::{parse_exact_version, parse_full_response};
 pub use publish_time::{PublishTime, PublishedVersions};
 
 /// Accept header for packument requests. `vnd.npm.install-v1+json` is the

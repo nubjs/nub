@@ -862,10 +862,7 @@ async fn run_scoped(
     let token = lock.token();
     let start = move || {
         let control = opts.control.clone();
-        // Box the large install state machine before stacking task-local scopes.
-        // Keeping it inline overflowed a Tokio worker stack in the parallel-install
-        // regression test once runtime and script-settings scopes were added.
-        let install = Box::pin(run_inner(opts, cwd, nested));
+        let install = boxed_inner(opts, cwd, nested);
         control::scope(
             control,
             crate::runtime::scope(aube_scripts::scope(token, crate::dep_chain::scope(install))),
@@ -876,6 +873,18 @@ async fn run_scoped(
     } else {
         start().await
     }
+}
+
+/// The install, on the heap and compiled in this crate only.
+///
+/// An async function is compiled in every crate that polls it, so without this the binary
+/// has the whole installer twice. Inline, the future overflowed a Tokio worker's stack.
+fn boxed_inner(
+    opts: InstallOptions,
+    cwd: std::path::PathBuf,
+    nested: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = miette::Result<()>> + Send>> {
+    Box::pin(run_inner(opts, cwd, nested))
 }
 
 async fn run_inner(
