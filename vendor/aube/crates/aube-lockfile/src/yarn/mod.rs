@@ -52,9 +52,10 @@ mod berry;
 mod classic;
 
 use crate::{Error, LockfileGraph};
+use aube_workspace::WorkspaceDiscoveryOptions;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) use berry::render_berry;
 pub use berry::{extended_project, write_berry};
@@ -129,17 +130,22 @@ pub fn is_berry_path(path: &Path) -> bool {
         .any(|(i, w)| w == needle && (i == 0 || buf[i - 1] == b'\n'))
 }
 
+/// What finds a workspace's members in a directory by their patterns.
+type Matching =
+    fn(&Path, &[String], WorkspaceDiscoveryOptions) -> Result<Vec<PathBuf>, aube_workspace::Error>;
+
 /// The importer keys of the workspace's members on disk. `patterns` are yarn's, of
-/// `package.json`; without them another package manager's list counts, since `import`
-/// reads a lockfile the project has left behind. Neither format records which projects
-/// depend on what: classic holds no member at all, and Berry merges a member's
-/// `dependencies` and `devDependencies`.
+/// `package.json`, and `matching` is what that yarn finds by them; without them another
+/// package manager's list counts, since `import` reads a lockfile the project has left
+/// behind. Neither format records which projects depend on what: classic holds no member
+/// at all, and Berry merges a member's `dependencies` and `devDependencies`.
 pub(super) fn discover_workspace_members(
     project_dir: &Path,
     patterns: Option<Vec<String>>,
+    matching: Matching,
 ) -> Vec<String> {
     let found = match patterns {
-        Some(yarn) => aube_workspace::packages_matching(project_dir, &yarn, Default::default()),
+        Some(yarn) => matching(project_dir, &yarn, Default::default()),
         None => aube_workspace::find_workspace_packages(project_dir),
     };
     let found = found.unwrap_or_default();
