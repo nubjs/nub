@@ -360,3 +360,38 @@ fn guard_rewrites_when_only_the_pnpmfile_checksum_changes() {
         "the edited hook's checksum must reach the lockfile:\n{written}"
     );
 }
+
+/// A required peer that `package-lock.json` has below its package goes elsewhere on a write,
+/// though the graph is the same. One without another place stays, and so does the file.
+#[test]
+fn guard_rewrites_a_peer_below_its_package_only_if_it_has_another_place() {
+    use serde_json::json;
+    aube_util::set_embedder(&NO_CHURN_TOOL);
+
+    for (above, stays) in [("1.1.0", false), ("2.0.0", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = json!({ "name": "t", "version": "1.0.0",
+            "dependencies": { "base": above, "words": "1.0.0" } });
+        std::fs::write(dir.path().join("package.json"), root.to_string()).unwrap();
+        let lockfile = json!({ "name": "t", "lockfileVersion": 3, "packages": {
+            "": root,
+            "node_modules/base": { "version": above },
+            "node_modules/words": { "version": "1.0.0",
+                "peerDependencies": { "base": "^1.0.0" } },
+            "node_modules/words/node_modules/base": { "version": "1.0.0" },
+        } });
+        let path = dir.path().join("package-lock.json");
+        let older = lockfile.to_string();
+        std::fs::write(&path, &older).unwrap();
+        let manifest = PackageJson::from_path(&dir.path().join("package.json")).unwrap();
+        let mut graph = aube_lockfile::parse_lockfile(dir.path(), &manifest).unwrap();
+        // A resolve lists none.
+        assert_eq!(std::mem::take(&mut graph.nested_peers).len(), 1);
+
+        write_lockfile_as(dir.path(), &graph, &manifest, LockfileKind::Npm).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(written == older, stays, "{above}: {written}");
+        let below = "node_modules/words/node_modules/base";
+        assert_eq!(written.contains(below), stays, "{above}: {written}");
+    }
+}

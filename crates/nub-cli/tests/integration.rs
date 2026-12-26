@@ -1420,6 +1420,166 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
     );
 }
 
+/// What `app.mjs` prints under Node, and what it prints compiled with each package in
+/// `unbundled` left out of the bundle. The installed tree is gone by the second run.
+#[cfg(feature = "compile")]
+fn uncompiled_and_compiled(files: &[(&str, &str)], unbundled: &[&str]) -> (String, String) {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    for (name, body) in files {
+        let path = work.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    let node = scratch::command("node")
+        .arg("app.mjs")
+        .current_dir(&work)
+        .output()
+        .expect("spawn node");
+    assert!(
+        node.status.success(),
+        "the fixture must run under Node: {}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let artifact = work.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let compiled = scratch::nub()
+        .args(["compile", "--smol", "--target", &runtime.node_target])
+        .args(unbundled.iter().flat_map(|name| ["--unbundled", name]))
+        .arg("--out")
+        .arg(&artifact)
+        .arg("app.mjs")
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("cache"))
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    std::fs::remove_dir_all(work.join("node_modules")).unwrap();
+    let mut run = scratch::command(&artifact);
+    run.current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("run-cache"));
+    let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+    let _ = std::fs::remove_dir_all(&work);
+    let printed = |output: &std::process::Output| {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr)
+    };
+    (printed(&node), printed(&ran))
+}
+
+/// An ES module package left out of the bundle imports its CommonJS dependencies from
+/// chunks, and finds the names, values and default there that it finds under Node.
+///
+/// Each name comes from a different place Node looks: an assignment, a re-export of a
+/// file, a re-export of another package. `hidden` is one it cannot see. The `exports`
+/// map sends `require` to a file an import must not get.
+#[cfg(feature = "compile")]
+#[test]
+fn an_unbundled_es_module_imports_the_names_node_finds_in_commonjs() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import { seen } from \"host\";\nconsole.log(JSON.stringify(await seen()));\n",
+            ),
+            (
+                "node_modules/host/package.json",
+                r#"{"name":"host","version":"1.0.0","type":"module","main":"index.js","dependencies":{"common":"*","babel":"*","later":"*"}}"#,
+            ),
+            (
+                "node_modules/host/index.js",
+                r#"import whole, { own, near, far } from "common";
+import * as all from "common";
+import babel from "babel";
+export const seen = async () => {
+  const later = await import("later");
+  return [Object.keys(all), whole === all.default, whole.hidden, own, near, far, babel, Object.keys(later), later.default()];
+};
+"#,
+            ),
+            (
+                "node_modules/common/package.json",
+                r#"{"name":"common","version":"1.0.0","exports":{"import":"./index.js","require":"./other.js"},"dependencies":{"leaf":"*"}}"#,
+            ),
+            (
+                "node_modules/common/index.js",
+                r#"const __exportStar = (from, to) => { for (const key in from) to[key] = from[key]; };
+exports.own = "own";
+exports[["hid", "den"].join("")] = "hidden";
+__exportStar(require("./near"), exports);
+__exportStar(require("leaf"), exports);
+"#,
+            ),
+            ("node_modules/common/near.js", "exports.near = \"near\";\n"),
+            (
+                "node_modules/common/other.js",
+                "exports.other = \"other\";\n",
+            ),
+            (
+                "node_modules/leaf/package.json",
+                r#"{"name":"leaf","version":"1.0.0"}"#,
+            ),
+            ("node_modules/leaf/index.js", "exports.far = \"far\";\n"),
+            (
+                "node_modules/babel/package.json",
+                r#"{"name":"babel","version":"1.0.0"}"#,
+            ),
+            (
+                "node_modules/babel/index.js",
+                "Object.defineProperty(exports, \"__esModule\", { value: true });\nexports.default = \"inner\";\n",
+            ),
+            (
+                "node_modules/later/package.json",
+                r#"{"name":"later","version":"1.0.0"}"#,
+            ),
+            (
+                "node_modules/later/index.js",
+                "module.exports = () => \"called\";\nmodule.exports.named = 1;\n",
+            ),
+        ],
+        &["host"],
+    );
+    assert_eq!(compiled, node);
+}
+
+/// `--unbundled p` covers `p/bin/run`: that file runs as itself, where a bundled module
+/// has no `module.id`, and a package only it imports ships with it.
+#[cfg(feature = "compile")]
+#[test]
+fn an_unbundled_flag_covers_the_subpaths_of_its_package() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import run from \"p/bin/run\";\nconsole.log(run);\n",
+            ),
+            (
+                "node_modules/p/package.json",
+                r#"{"name":"p","version":"1.0.0","dependencies":{"options":"*"}}"#,
+            ),
+            ("node_modules/p/index.js", ""),
+            (
+                "node_modules/p/bin/run",
+                "#!/usr/bin/env node\nmodule.exports = [module.id === __filename, require(\"options\")];\n",
+            ),
+            (
+                "node_modules/options/package.json",
+                r#"{"name":"options","version":"1.0.0"}"#,
+            ),
+            (
+                "node_modules/options/index.js",
+                "module.exports = \"options\";\n",
+            ),
+        ],
+        &["p"],
+    );
+    assert_eq!(compiled, node);
+}
+
 /// The files of one installed package. A dependency spelled `peer:<name>` goes in
 /// `peerDependencies`, and an empty body returns the package's name and version.
 #[cfg(all(feature = "compile", unix))]
@@ -2051,6 +2211,38 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
                 "host-c",
             ],
             Ok("a ab c"),
+        ),
+        // `shared` has no `exports`, so `host` can name a file its `main` never loads.
+        // That one reads the package's own directory, where a chunk would not be.
+        (
+            "a deep import that reads its own package",
+            [
+                pkg(
+                    "node_modules/host",
+                    "1.0.0",
+                    &["shared"],
+                    "module.exports = () => require(\"shared/extras/reader\")();\n",
+                ),
+                pkg("node_modules/shared", "1.0.0", &[], "module.exports = 0;\n"),
+                vec![
+                    (
+                        "node_modules/shared/extras/reader.js".to_string(),
+                        "const { join } = require(\"node:path\");\n\
+                         module.exports = () =>\n\
+                         \x20 require(\"node:fs\").readFileSync(join(__dirname, \"table.dat\"), \"utf8\");\n"
+                            .to_string(),
+                    ),
+                    (
+                        "node_modules/shared/extras/table.dat".to_string(),
+                        "from the table".to_string(),
+                    ),
+                ],
+            ]
+            .concat(),
+            vec![],
+            "import host from \"host\";\nconsole.log(host());\n",
+            &["--unbundled", "host"],
+            Ok("from the table"),
         ),
         // Same versions, different peers, under an isolated install: a bundled caller's
         // transport lands on the directory an unbundled `foo` already holds. Every name
@@ -3461,6 +3653,7 @@ function identity() {
     execArgv: process.execArgv,
     bootstrap,
     bootstrapCount: process.execArgv.filter((arg) => arg === bootstrap).length,
+    gc: typeof globalThis.gc,
   };
 }
 
@@ -3566,6 +3759,22 @@ async function main() {
   const selfLine = self.stdout.split(/\r?\n/).find((line) => line.startsWith("SELF:"));
   if (selfLine === undefined) throw new Error(`self-spawn emitted no identity: ${self.stdout}`);
 
+  // Arguments that may be the program's own start the program, `-p` and all; its own path
+  // after Node flags starts it with them.
+  const again = (...args) => {
+    const child = spawnSync(process.execPath, args, {
+      env: { ...process.env, COMPILE_SELF_CHILD: "1" },
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    const line = child.stdout.split(/\r?\n/).find((text) => text.startsWith("SELF:"));
+    if (line === undefined) throw new Error(`${args}: status=${child.status} ${child.stderr}`);
+    const { execPath, argv, gc } = JSON.parse(line.slice("SELF:".length));
+    return { execPath, args: argv.slice(2), gc };
+  };
+  const selfPort = again("-p", "3000");
+  const selfFlags = again("--expose-gc", process.argv[1], "-p", "3000");
+
   const noArgs = await forkProbe(() => fork(forkChildPath), "no-args");
   const argsInput = ["args-shape"];
   const argsSnapshot = JSON.stringify(argsInput);
@@ -3622,6 +3831,8 @@ async function main() {
       redirectedBuiltin: redirectedModule.redirected === true,
     },
     self: JSON.parse(selfLine.slice("SELF:".length)),
+    selfPort,
+    selfFlags,
     forks: {
       noArgs,
       args,
@@ -3779,6 +3990,17 @@ if (process.env.COMPILE_SELF_CHILD === "1") {
         );
         let args = compiled_json_string_array(&identity["execArgv"]);
         assert_eq!(args, root_args, "{context} must retain honest Node flags");
+    }
+
+    for (name, gc) in [("selfPort", "undefined"), ("selfFlags", "function")] {
+        let child = &result[name];
+        assert_compile_path_eq(
+            child["execPath"].as_str().unwrap_or_default(),
+            &expected_artifact_path,
+            &format!("{name} must be the program"),
+        );
+        assert_eq!(child["args"], serde_json::json!(["-p", "3000"]), "{name}");
+        assert_eq!(child["gc"], gc, "{name}");
     }
 
     let forks = &result["forks"];

@@ -1,6 +1,8 @@
-use crate::semver_util::{normalize_range, version_satisfies};
+use crate::peer_context::{highest_version, peer_candidates};
+use crate::semver_util::{normalize_range, satisfies_peer, version_satisfies};
 use crate::{FxHashMap, PackageExtension};
-use aube_lockfile::LockfileGraph;
+use aube_lockfile::{LockedPackage, LockfileGraph};
+use aube_util::PeerHoisting;
 use std::collections::BTreeMap;
 
 pub(crate) fn apply_package_extensions(
@@ -56,6 +58,95 @@ pub(crate) fn apply_package_extensions_to_deps(
     }
 }
 
+/// Give a package read from a lockfile the peers a resolve gives it: those
+/// [`apply_package_extensions`] adds, and a `*` for each peer named only in
+/// `peerDependenciesMeta`. Both an install from a lockfile and a resolve that
+/// reuses its entries go through here. npm, bun and yarn record what the
+/// manifest declares, so the peers read are kept as the manifest's when this
+/// changes them; a lockfile that already records the repairs (pnpm's) gains
+/// nothing. Only peers: they bind to what the graph holds
+/// ([`bind_repaired_peers`]), where an added dependency would need resolving.
+pub(crate) fn repair_locked_peers<'e>(
+    pkg: &mut LockedPackage,
+    extensions: impl IntoIterator<Item = &'e PackageExtension>,
+) {
+    let recorded = aube_lockfile::ManifestPeers {
+        peer_dependencies: pkg.peer_dependencies.clone(),
+        peer_dependencies_meta: pkg.peer_dependencies_meta.clone(),
+    };
+    // A non-registry package takes no extension but `dependencies`, as on the
+    // resolve path.
+    if pkg.local_source.is_none() {
+        for extension in extensions {
+            if !package_selector_matches(&extension.selector, pkg.registry_name(), &pkg.version) {
+                continue;
+            }
+            extend_missing(&mut pkg.peer_dependencies, &extension.peer_dependencies);
+            for (name, meta) in &extension.peer_dependencies_meta {
+                pkg.peer_dependencies_meta.entry(name.clone()).or_insert(
+                    aube_lockfile::PeerDepMeta {
+                        optional: meta.optional,
+                    },
+                );
+            }
+        }
+    }
+    for name in pkg.peer_dependencies_meta.keys() {
+        if !pkg.peer_dependencies.contains_key(name) {
+            pkg.peer_dependencies.insert(name.clone(), "*".to_string());
+            pkg.meta_only_peers.insert(name.clone());
+        }
+    }
+    if pkg.manifest_peers.is_none() {
+        pkg.manifest_peers =
+            recorded.unless_same(&pkg.peer_dependencies, &pkg.peer_dependencies_meta);
+    }
+}
+
+/// Bind each package's [`LockedPackage::repaired_peers`] to the newest copy
+/// in `graph` its range admits, as the npm reader binds a declared peer to
+/// the copy npm placed for it. A lockfile records the copy a resolve
+/// auto-installed for the repair but no edge to it, so without one the
+/// install's filter drops the copy unless an importer depends on the
+/// consumer directly. The peer pass still prefers an ancestor's copy.
+pub(crate) fn bind_repaired_peers(graph: &mut LockfileGraph, hoisting: PeerHoisting) {
+    let candidates = peer_candidates(graph.packages.values(), hoisting);
+    let edges: Vec<(String, String, String)> = graph
+        .packages
+        .iter()
+        .flat_map(|(key, pkg)| {
+            let candidates = &candidates;
+            pkg.repaired_peers()
+                .filter(|(peer, _)| !pkg.dependencies.contains_key(*peer))
+                .filter_map(move |(peer, range)| {
+                    let found = candidates.get(peer.as_str())?.iter().copied();
+                    let copy = highest_version(found, |copy| satisfies_peer(&copy.version, range))?;
+                    let tail = copy.dep_path.strip_prefix(&format!("{peer}@"))?;
+                    Some((key.clone(), peer.clone(), tail.to_string()))
+                })
+        })
+        .collect();
+    for (key, peer, tail) in edges {
+        if let Some(pkg) = graph.packages.get_mut(&key) {
+            pkg.dependencies.insert(peer, tail);
+        }
+    }
+}
+
+/// `extensions` by the package name each selects, each name's in the order
+/// given, so that matching a whole graph tries only those that name a package.
+pub(crate) fn extensions_by_name<'e>(
+    extensions: impl IntoIterator<Item = &'e PackageExtension>,
+) -> FxHashMap<&'e str, Vec<&'e PackageExtension>> {
+    let mut by_name: FxHashMap<&str, Vec<&PackageExtension>> = FxHashMap::default();
+    for extension in extensions {
+        let selector = extension.selector.trim();
+        let name = split_package_selector(selector).map_or(selector, |(name, _)| name);
+        by_name.entry(name).or_default().push(extension);
+    }
+    by_name
+}
+
 /// The `database_peers` each package in `graph` takes, by key: `peer -> range`.
 ///
 /// A peer the package's manifest or a curated catalog already declares stays a
@@ -66,12 +157,7 @@ pub(crate) fn database_peers_by_package(
     graph: &LockfileGraph,
     extensions: &[PackageExtension],
 ) -> BTreeMap<String, BTreeMap<String, String>> {
-    let mut by_name: FxHashMap<&str, Vec<&PackageExtension>> = FxHashMap::default();
-    for extension in extensions.iter().filter(|e| !e.database_peers.is_empty()) {
-        let selector = extension.selector.trim();
-        let name = split_package_selector(selector).map_or(selector, |(name, _)| name);
-        by_name.entry(name).or_default().push(extension);
-    }
+    let by_name = extensions_by_name(extensions.iter().filter(|e| !e.database_peers.is_empty()));
     let mut result = BTreeMap::new();
     if by_name.is_empty() {
         return result;
@@ -92,7 +178,7 @@ pub(crate) fn database_peers_by_package(
                 if *peer != pkg.name
                     && !pkg.dependencies.contains_key(peer)
                     && !pkg.peer_dependencies.contains_key(peer)
-                    && !pkg.bundled_dependencies.contains(peer)
+                    && !pkg.lists_as_bundled(peer)
                 {
                     peers.entry(peer.clone()).or_insert_with(|| range.clone());
                 }
@@ -159,6 +245,11 @@ where
 
 pub(crate) fn package_selector_matches(selector: &str, name: &str, version: &str) -> bool {
     let selector = selector.trim();
+    // Each package is matched against every extension, nearly all of which
+    // name another, so those cost no more than the comparison.
+    if !selector.starts_with(name) {
+        return false;
+    }
     if selector == name {
         return true;
     }

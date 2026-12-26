@@ -46,8 +46,21 @@ fn ref_deprecated_string(v: &Value) -> Option<String> {
     }
 }
 
-fn ref_license_string(v: &Value) -> Option<String> {
-    match v {
+/// npm's `metaFieldFromPkg` for `license`: an object with a truthy `type`
+/// records that `type`; anything else is recorded like any field.
+fn ref_license_record(v: &Value) -> Option<Value> {
+    if let Some(kind) = v.get("type").filter(|_| v.is_object())
+        && let Some(kind) = ref_npm_record(kind, "type")
+    {
+        return Some(kind);
+    }
+    ref_npm_record(v, "license")
+}
+
+/// The one license a report names: a string record, or a list's first
+/// string or `{type}` entry.
+fn ref_license_summary(v: &Value) -> Option<String> {
+    let named = |v: &Value| match v {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Object(m) => m
             .get("type")
@@ -55,47 +68,53 @@ fn ref_license_string(v: &Value) -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(String::from),
         _ => None,
+    };
+    match ref_license_record(v)? {
+        Value::Array(items) => items.iter().find_map(named),
+        other => named(&other),
     }
 }
 
-fn ref_funding_url(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        Value::Object(m) => m
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(String::from),
-        Value::Array(arr) => arr.iter().find_map(|v| match v {
-            Value::String(s) if !s.is_empty() => Some(s.clone()),
-            Value::Object(m) => m
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from),
-            _ => None,
-        }),
-        _ => None,
-    }
-}
-
-fn ref_bin_map(v: &Value) -> BTreeMap<String, String> {
-    match v {
-        Value::Null => BTreeMap::new(),
-        Value::String(s) if s.is_empty() => BTreeMap::new(),
-        Value::String(s) => {
-            let mut m = BTreeMap::new();
-            m.insert(String::new(), s.clone());
-            m
+/// npm's `metaFieldFromPkg`: a field is recorded unless it is falsy in
+/// JS or an object or array with no keys. `funding` is first normalized
+/// by `@npmcli/package-json`, which turns a string into `{url}`.
+fn ref_npm_record(v: &Value, field: &str) -> Option<Value> {
+    let v = match v {
+        Value::String(s) if field == "funding" && !s.is_empty() => {
+            serde_json::json!({ "url": s })
         }
-        Value::Object(m) => m
-            .iter()
-            .filter_map(|(k, v)| match v {
-                Value::String(s) => Some((k.clone(), s.clone())),
-                _ => None,
-            })
-            .collect(),
-        _ => BTreeMap::new(),
+        other => other.clone(),
+    };
+    let truthy = match &v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    };
+    truthy.then_some(v)
+}
+
+/// `bin` as the packument declares it: a non-empty string, or an
+/// object's string-valued commands in their order. A lone `""` command
+/// is how older cache entries stored a string.
+fn ref_bin(v: &Value) -> Option<Value> {
+    match v {
+        Value::String(s) if !s.is_empty() => Some(v.clone()),
+        Value::Object(m) => {
+            let commands: serde_json::Map<String, Value> = m
+                .iter()
+                .filter(|(_, path)| path.is_string())
+                .map(|(name, path)| (name.clone(), path.clone()))
+                .collect();
+            match commands.len() {
+                0 => None,
+                1 if commands.contains_key("") => commands.get("").cloned(),
+                _ => Some(Value::Object(commands)),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -263,21 +282,54 @@ proptest! {
     }
 
     #[test]
-    fn license_matches_reference(v in arb_json()) {
+    fn license_is_recorded_as_npm_records_it(v in arb_json()) {
         let parsed = parse_version_with("license", &v);
-        prop_assert_eq!(parsed.license, ref_license_string(&v));
+        prop_assert_eq!(parsed.license.declared().cloned(), ref_license_record(&v));
+        prop_assert_eq!(parsed.license.summary().map(String::from), ref_license_summary(&v));
     }
 
     #[test]
-    fn funding_url_matches_reference(v in arb_json()) {
+    fn platform_is_recorded_as_npm_records_it(v in arb_json()) {
+        for key in ["os", "cpu", "libc"] {
+            let parsed = parse_version_with(key, &v);
+            let platform = match key {
+                "os" => &parsed.os,
+                "cpu" => &parsed.cpu,
+                _ => &parsed.libc,
+            };
+            prop_assert_eq!(
+                platform.declared().map(std::borrow::Cow::into_owned),
+                ref_npm_record(&v, key)
+            );
+        }
+    }
+
+    /// Every key only npm's lockfile reads is parsed, each as npm records
+    /// it.
+    #[test]
+    fn npm_only_keys_are_recorded_as_npm_records_them(v in arb_json()) {
+        for key in aube_registry::NpmOnly::KEYS {
+            let parsed = parse_version_with(key, &v);
+            prop_assert_eq!(parsed.npm_only.get(key).cloned(), ref_npm_record(&v, key));
+        }
+    }
+
+    #[test]
+    fn funding_is_recorded_as_npm_records_it(v in arb_json()) {
         let parsed = parse_version_with("funding", &v);
-        prop_assert_eq!(parsed.funding_url, ref_funding_url(&v));
+        prop_assert_eq!(parsed.funding.declared().cloned(), ref_npm_record(&v, "funding"));
     }
 
     #[test]
-    fn bin_matches_reference(v in arb_json()) {
+    fn engines_are_recorded_as_npm_records_them(v in arb_json()) {
+        let parsed = parse_version_with("engines", &v);
+        prop_assert_eq!(parsed.engines.declared().cloned(), ref_npm_record(&v, "engines"));
+    }
+
+    #[test]
+    fn bin_is_recorded_as_declared(v in arb_json()) {
         let parsed = parse_version_with("bin", &v);
-        prop_assert_eq!(parsed.bin, ref_bin_map(&v));
+        prop_assert_eq!(parsed.bin.declared(), ref_bin(&v));
     }
 
     #[test]

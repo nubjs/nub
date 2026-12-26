@@ -1,5 +1,6 @@
 use crate::{
-    GitSource, LocalSource, LockedPackage, PeerDepMeta, RemoteTarballSource, ResolutionSettings,
+    BundledDeclaration, GitSource, LocalSource, LockedPackage, PeerDepMeta, RemoteTarballSource,
+    ResolutionSettings,
 };
 use aube_manifest::BundledDependencies;
 use aube_util::overrides::OverrideMap;
@@ -366,18 +367,19 @@ pub(super) struct RawCatalogEntry {
 pub(super) struct RawPackageInfo {
     pub(super) resolution: Option<Resolution>,
     // Legacy packages (e.g. cordova plugins) carry a nested `cordovaDependencies`
-    // map under `engines`, which pnpm preserves verbatim; keep string-valued
-    // engine entries and drop the nested non-string ones (engine-check-irrelevant).
-    #[serde(default, deserialize_with = "aube_manifest::engines_tolerant")]
-    pub(super) engines: BTreeMap<String, String>,
+    // map under `engines`, which pnpm preserves verbatim; the writer writes the
+    // string-valued entries ([`aube_manifest::Engines::iter`]).
+    #[serde(default)]
+    pub(super) engines: aube_manifest::Engines,
     pub(super) peer_dependencies: Option<BTreeMap<String, String>>,
     pub(super) peer_dependencies_meta: Option<BTreeMap<String, RawPeerDepMeta>>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub(super) os: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub(super) cpu: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub(super) libc: Vec<String>,
+    /// As pnpm copies them from the package: `os: darwin` stays a string.
+    #[serde(default)]
+    pub(super) os: aube_manifest::Platform,
+    #[serde(default)]
+    pub(super) cpu: aube_manifest::Platform,
+    #[serde(default)]
+    pub(super) libc: aube_manifest::Platform,
     #[serde(default)]
     pub(super) has_bin: bool,
     /// Registry deprecation message pnpm records on a `packages:` entry
@@ -386,6 +388,10 @@ pub(super) struct RawPackageInfo {
     /// `LockedPackage::extra_meta["deprecated"]`.
     #[serde(default)]
     pub(super) deprecated: Option<String>,
+    /// pnpm records the declared `bundledDependencies` here: the names, or
+    /// `true`. Nub recorded the names on the snapshot before.
+    #[serde(default)]
+    pub(super) bundled_dependencies: Option<BundledDependencies>,
     /// Paired writer field. See `WritablePackageInfo::alias_of`. `None`
     /// for ordinary (non-aliased) packages.
     #[serde(default)]
@@ -397,8 +403,6 @@ pub(super) struct RawPackageInfo {
     /// entries, where the version lives in the dep-path key itself.
     #[serde(default)]
     pub(super) version: Option<String>,
-    #[serde(default)]
-    pub(super) bundled_dependencies: Option<BundledDependencies>,
 }
 
 impl RawPackageInfo {
@@ -407,9 +411,10 @@ impl RawPackageInfo {
     /// git / tarball / `file:` packages and snapshot-keyed ones are built in
     /// two places, and both start from this.
     pub(super) fn recorded(info: Option<&Self>, snapshot: Option<&RawSnapshot>) -> LockedPackage {
+        let declared = info.and_then(|info| info.bundled_dependencies.as_ref());
         // Lockfiles written before Nub put the list where pnpm does have it
         // on the snapshot.
-        let bundled_dependencies = match info.and_then(|i| i.bundled_dependencies.as_ref()) {
+        let bundled_dependencies = match declared {
             Some(BundledDependencies::List(names)) => names.clone(),
             _ => snapshot
                 .and_then(|snapshot| snapshot.bundled_dependencies.clone())
@@ -417,6 +422,7 @@ impl RawPackageInfo {
         };
         let mut recorded = LockedPackage {
             bundled_dependencies,
+            bundled_dependencies_declared: BundledDeclaration::of(declared),
             optional: snapshot.and_then(|s| s.optional).unwrap_or(false),
             transitive_peer_dependencies: snapshot
                 .and_then(|s| s.transitive_peer_dependencies.clone())
@@ -436,9 +442,9 @@ impl RawPackageInfo {
                 (name.clone(), PeerDepMeta { optional })
             })
             .collect();
-        recorded.os = info.os.iter().cloned().collect();
-        recorded.cpu = info.cpu.iter().cloned().collect();
-        recorded.libc = info.libc.iter().cloned().collect();
+        recorded.os = info.os.clone();
+        recorded.cpu = info.cpu.clone();
+        recorded.libc = info.libc.clone();
         recorded.engines = info.engines.clone();
         // pnpm's lockfile only stores `hasBin: true/false` (no paths);
         // reconstruct an opaque single-entry map on parse so

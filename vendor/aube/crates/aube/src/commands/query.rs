@@ -307,11 +307,11 @@ impl Pseudo {
             Self::Optional => entry.direct_types.contains(&QueryDepType::Optional),
             Self::Peer => entry.peer,
             Self::Transitive => entry.transitive,
-            Self::Scripts => has_install_script(entry.pkg),
+            Self::Scripts => entry.pkg.has_install_script,
             Self::Bin => !entry.pkg.bin.is_empty(),
             Self::Deprecated => entry.pkg.extra_meta.contains_key("deprecated"),
             Self::Type(kind) => source_kind(entry.pkg) == kind.as_str(),
-            Self::License(license) => entry.pkg.license.as_deref() == Some(license.as_str()),
+            Self::License(license) => entry.pkg.license.summary() == Some(license.as_str()),
         }
     }
 }
@@ -500,20 +500,13 @@ fn attr_matches(entry: &QueryEntry<'_>, key: &str, value: Option<&str>) -> bool 
         "license" => entry
             .pkg
             .license
-            .as_deref()
+            .summary()
             .is_some_and(|l| value.is_none_or(|v| l == v)),
         "source" | "type" => value.is_none_or(|v| source_kind(entry.pkg) == v),
         "bin" => !entry.pkg.bin.is_empty() && value.is_none(),
         "deprecated" => entry.pkg.extra_meta.contains_key("deprecated") && value.is_none(),
         _ => false,
     }
-}
-
-fn has_install_script(pkg: &LockedPackage) -> bool {
-    pkg.extra_meta
-        .get("hasInstallScript")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
 }
 
 fn source_kind(pkg: &LockedPackage) -> &'static str {
@@ -537,7 +530,7 @@ fn flags(entry: &QueryEntry<'_>) -> Vec<&'static str> {
     if entry.transitive {
         out.push("transitive");
     }
-    if has_install_script(entry.pkg) {
+    if entry.pkg.has_install_script {
         out.push("scripts");
     }
     if !entry.pkg.bin.is_empty() {
@@ -602,7 +595,7 @@ fn print_json(matches: &[&QueryEntry<'_>]) -> miette::Result<()> {
             dep_path: &entry.dep_path,
             source: source_kind(entry.pkg),
             flags: flags(entry),
-            license: entry.pkg.license.as_deref(),
+            license: entry.pkg.license.summary(),
         })
         .collect();
     println!(
@@ -642,10 +635,7 @@ mod tests {
             .bin
             .insert("react-bin".to_string(), "bin.js".to_string());
         let mut esbuild = pkg("esbuild", "0.25.0", &[]);
-        esbuild.extra_meta.insert(
-            "hasInstallScript".to_string(),
-            serde_json::Value::Bool(true),
-        );
+        esbuild.has_install_script = true;
 
         let mut packages = BTreeMap::new();
         packages.insert("app@1.0.0".to_string(), app);

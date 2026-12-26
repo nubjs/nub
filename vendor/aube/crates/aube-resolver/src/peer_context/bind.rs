@@ -195,6 +195,7 @@ pub(super) struct Binding<'g> {
     escaping: Vec<u64>,
     words: usize,
     importer_paths: Vec<&'g str>,
+    /// The graph's, then one of its own for each package [`Self::place_alone`] placed.
     importers: Vec<Importer<'g>>,
     root: Option<ImporterId>,
     hoisting: PeerHoisting,
@@ -365,8 +366,43 @@ impl<'g> Binding<'g> {
             copies: Vec::new(),
             by_identity: FxHashMap::default(),
         };
-        binding.place_all();
+        binding.place_from(0);
         binding
+    }
+
+    /// Place each of the `packages` once more, on its own: it finds a peer in the root and
+    /// nowhere else, and none of the graph's importers gets it.
+    pub fn place_alone<'k>(&mut self, packages: impl IntoIterator<Item = &'k str>) {
+        let first = self.importers.len();
+        for key in packages {
+            let Ok(package) = self.packages.binary_search_by_key(&key, |pkg| pkg.key) else {
+                continue;
+            };
+            let name = self.packages[package].locked.name.as_str();
+            let entry = Entry {
+                name,
+                tail: self.packages[package].key,
+                package: Some(package),
+                peer: self
+                    .peer_names
+                    .binary_search(&name)
+                    .ok()
+                    .map(|id| id as Peer),
+                depended_on: true,
+            };
+            let first_place = self.places.len();
+            self.places.push(Place {
+                frame: Frame::Importer(self.importers.len()),
+                entry: 0,
+                state: State::Empty,
+            });
+            self.importer_paths.push("");
+            self.importers.push(Importer {
+                entries: vec![entry],
+                first_place,
+            });
+        }
+        self.place_from(first);
     }
 
     /// The peers that a package or anything below it can take from above the
@@ -382,12 +418,12 @@ impl<'g> Binding<'g> {
         })
     }
 
-    /// Place everything the importers reach, a dependency's whole subtree before
-    /// the next dependency.
-    fn place_all(&mut self) {
+    /// Place everything the importers from the `first` on reach, a dependency's whole
+    /// subtree before the next dependency.
+    fn place_from(&mut self, first: ImporterId) {
         let mut expanded: FxHashSet<CopyId> = FxHashSet::default();
         let mut stack: Vec<PlaceId> = Vec::new();
-        for importer in 0..self.importers.len() {
+        for importer in first..self.importers.len() {
             let first = self.importers[importer].first_place;
             stack.extend((first..first + self.importers[importer].entries.len()).rev());
             while let Some(place) = stack.pop() {

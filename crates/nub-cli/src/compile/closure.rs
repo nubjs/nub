@@ -31,14 +31,18 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use oxc_span::SourceType;
 use rolldown::plugin::__inner::SharedPluginable;
 use rolldown::plugin::{
-    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-    HookResolveIdReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+    HookBuildStartArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn,
+    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
+    SharedLoadPluginContext,
 };
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
 use rolldown_common::{
@@ -61,6 +65,15 @@ use super::native_layout::IslandFile;
 pub struct Uses {
     pub required: bool,
     pub imported: bool,
+}
+
+/// How the chunks are written, from the build's own flags.
+#[derive(Default, Clone, Copy)]
+pub struct Shape {
+    pub minify: bool,
+    pub keep_names: bool,
+    /// The oldest Node the artifact runs on.
+    pub target_node: Option<(u64, u64, u64)>,
 }
 
 /// One specifier an ejected package names across the eject boundary, in one
@@ -105,15 +118,24 @@ pub struct Bundled {
     pub imports: Vec<VerbatimImport>,
 }
 
-/// The bare specifiers `root` names in its own source.
+/// The bare specifiers `root` names in its own source, `reached` being the subpaths of
+/// it that something outside imports.
 ///
 /// `None` is the refusal: either the walk was truncated, or the package computes
 /// a specifier somewhere. Both mean the set cannot be trusted to be complete, and
 /// an incomplete set is what turns a clean build into a runtime `Cannot find
 /// module` — so the caller ships that whole closure verbatim instead.
-pub fn boundary_specifiers(root: &Path) -> Option<BTreeMap<String, Uses>> {
+pub fn boundary_specifiers(
+    root: &Path,
+    reached: &BTreeSet<String>,
+) -> Option<BTreeMap<String, Uses>> {
     let mut found = BTreeMap::new();
-    for file in super::unbundlable::loadable_code(root)? {
+    let mut files = BTreeSet::from_iter(super::unbundlable::loadable_code(root)?);
+    files.extend(super::unbundlable::code_behind(root, "")?);
+    for subpath in reached {
+        files.extend(super::unbundlable::code_behind(root, subpath)?);
+    }
+    for file in files {
         let text = std::fs::read_to_string(root.join(&file)).ok()?;
         scan(&text, &mut found)?;
     }
@@ -149,13 +171,21 @@ pub fn package_of(specifier: &str) -> &str {
 /// - Anything else that is not JavaScript — a stylesheet, a font — has no
 ///   JavaScript form at all and gives up the closure either way.
 pub fn answerable(specifier: &str, uses: Uses) -> bool {
-    let subpath = specifier[package_of(specifier).len()..].trim_start_matches('/');
+    is_code(specifier) || (extension(specifier) == Some("json") && !uses.imported)
+}
+
+/// Whether a specifier is spelled as something Node runs as JavaScript, rather than
+/// as a data file.
+pub fn is_code(specifier: &str) -> bool {
+    matches!(extension(specifier), None | Some("js" | "cjs" | "mjs"))
+}
+
+/// The extension a specifier's subpath ends in. A dot in the package's own name is
+/// not one.
+fn extension(specifier: &str) -> Option<&str> {
+    let subpath = &specifier[package_of(specifier).len()..];
     let file = subpath.rsplit_once('/').map_or(subpath, |(_, file)| file);
-    match file.rsplit_once('.') {
-        None | Some((_, "js" | "cjs" | "mjs")) => true,
-        Some((_, "json")) => !uses.imported,
-        Some(_) => false,
-    }
+    file.rsplit_once('.').map(|(_, extension)| extension)
 }
 
 /// Where the chunk for one entry lands inside a package placed at `at`.
@@ -225,17 +255,12 @@ pub fn export_entry(at: &str, entry: &Entry) -> (String, &'static str, String) {
 /// `external` is the plugin that gives the main bundle's `--external` imports their
 /// ids. A chunk can inline modules from several packages, and sits apart from all of
 /// them when it is shared, so only the import itself can say which module made it.
-pub fn bundle(
-    plan: &Plan,
-    external: Option<&SharedPluginable>,
-    minify: bool,
-    keep_names: bool,
-) -> Result<Bundled> {
+pub fn bundle(plan: &Plan, external: Option<&SharedPluginable>, shape: Shape) -> Result<Bundled> {
     let mut bundled = Bundled::default();
     for esm in [false, true] {
         let entries: Vec<&Entry> = plan.entries.iter().filter(|e| e.esm == esm).collect();
         if !entries.is_empty() {
-            let built = build(&entries, &plan.verbatim, external, esm, minify, keep_names)?;
+            let built = build(&entries, &plan.verbatim, external, esm, shape)?;
             bundled.files.extend(built.files);
             bundled.imports.extend(built.imports);
         }
@@ -243,13 +268,19 @@ pub fn bundle(
     Ok(bundled)
 }
 
+fn failed(error: &rolldown_error::BatchedBuildDiagnostic) -> anyhow::Error {
+    anyhow!(
+        "bundling the dependencies of an unbundled package failed:\n{}",
+        super::bundle::render_diagnostics(error)
+    )
+}
+
 fn build(
     plan: &[&Entry],
     verbatim: &BTreeSet<PathBuf>,
     external: Option<&SharedPluginable>,
     esm: bool,
-    minify: bool,
-    keep_names: bool,
+    shape: Shape,
 ) -> Result<Bundled> {
     let verbatim = verbatim.clone();
     let synthetic: BTreeSet<String> = plan
@@ -268,7 +299,11 @@ fn build(
                 )
             })
             .collect(),
+        module_exports: shape.target_node.is_some_and(|(major, ..)| major >= 23),
+        commonjs: OnceLock::new(),
+        failure: Mutex::default(),
     });
+    let scan = Arc::clone(&entries);
     let options = BundlerOptions {
         input: Some(
             plan.iter()
@@ -305,8 +340,8 @@ fn build(
             )
             .into(),
         ),
-        minify: Some(RawMinifyOptions::Bool(minify)),
-        keep_names: Some(keep_names),
+        minify: Some(RawMinifyOptions::Bool(shape.minify)),
+        keep_names: Some(shape.keep_names),
         // Unminified, each module would be headed by a `//#region` comment naming it
         // relative to this process, through the store on this machine. Nothing reads
         // them in a chunk that ships third-party code.
@@ -343,7 +378,10 @@ fn build(
     let plugins: Vec<SharedPluginable> = external
         .cloned()
         .into_iter()
-        .chain([entries as SharedPluginable])
+        .chain([
+            entries as SharedPluginable,
+            Arc::new(super::names::ReservedNames) as SharedPluginable,
+        ])
         .collect();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -354,13 +392,24 @@ fn build(
             .with_options(options)
             .with_plugins(plugins)
             .build()
-            .map_err(|e| anyhow!("closure bundler init: {e:?}"))?;
-        bundler
-            .generate()
-            .await
-            .map_err(|e| anyhow!("bundling the eject closure failed: {e:?}"))
+            .map_err(|e| failed(&e))?;
+        bundler.generate().await.map_err(|e| {
+            let own = scan.failure.lock().ok().and_then(|mut slot| slot.take());
+            own.unwrap_or_else(|| failed(&e))
+        })
     })?;
     reject_unresolved_entries(plan, &output.warnings)?;
+    super::bundle::reject_invalid_chunks(output.assets.iter().filter_map(|asset| {
+        let Output::Chunk(chunk) = asset else {
+            return None;
+        };
+        let source_type = if esm {
+            SourceType::mjs()
+        } else {
+            SourceType::cjs()
+        };
+        Some((chunk.filename.as_str(), chunk.code.as_bytes(), source_type))
+    }))?;
     let recorded = imports
         .lock()
         .map_err(|_| anyhow!("the closure import collector was poisoned"))?;
@@ -437,11 +486,89 @@ fn reject_unresolved_entries(plan: &[&Entry], warnings: &[BuildDiagnostic]) -> R
     )
 }
 
-/// Supplies each entry: a one-line CommonJS module whose whole body is the
-/// specifier being replaced, loaded from inside the package that wrote it.
+/// Supplies each entry: a module that hands on what the specifier it replaces
+/// exports, loaded from inside the package that wrote it.
 #[derive(Debug)]
 struct Entries {
     sources: BTreeMap<String, (String, bool)>,
+    /// Whether the target gives an import of CommonJS a `"module.exports"` name.
+    module_exports: bool,
+    /// Each imported entry that reaches CommonJS, with that file and the names
+    /// Node's import of it finds.
+    commonjs: OnceLock<BTreeMap<String, (String, Vec<String>)>>,
+    /// Why the scan failed. The bundler flattens a plugin's error into text of its own.
+    failure: Mutex<Option<anyhow::Error>>,
+}
+
+/// The module that answers an import of the CommonJS at `file` as Node does:
+/// `module.exports` as the default, and each name read from it once.
+///
+/// `export *` cannot do this. A bundler knows a CommonJS module's names only when
+/// it runs, and an importer in another file needs them written in the chunk. By
+/// path rather than by specifier, so that the `require` cannot take the other
+/// branch of the package's `exports` map.
+fn commonjs_wrapper(file: &str, names: &[String], module_exports: bool) -> String {
+    let mut code = format!(
+        "const m = require({});\nexport default m;\n\
+         const read = (k) => {{ try {{ return Object.hasOwn(m, k) ? m[k] : undefined; }} catch {{}} }};\n",
+        serde_json::Value::from(file)
+    );
+    if module_exports {
+        code.push_str("export { m as \"module.exports\" };\n");
+    }
+    let names = names
+        .iter()
+        .filter(|name| !matches!(name.as_str(), "default" | "module.exports"));
+    for (index, name) in names.enumerate() {
+        let name = serde_json::Value::from(name.as_str());
+        code.push_str(&format!(
+            "const e{index} = read({name});\nexport {{ e{index} as {name} }};\n"
+        ));
+    }
+    code
+}
+
+/// The names Node's import of each CommonJS file finds, and `None` for one its scanner
+/// reads as an ES module.
+///
+/// The scanner is the one the runtime uses, so it takes a Node to run, and any will do:
+/// the answer is in the files. A build that cannot scan fails, because a missing name
+/// stops the package that imports it from loading.
+fn commonjs_names(files: &[&str]) -> Result<Vec<Option<Vec<String>>>> {
+    use nub_core::node::discovery;
+    debug_assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "fetching a Node blocks, and tokio panics when that happens on one of its threads"
+    );
+    let cwd = std::env::current_dir().context("resolving the current directory")?;
+    let node = discovery::discover_shell_node()
+        .or_else(|_| discovery::discover_or_provision_node(&cwd))
+        .context("finding a Node to read the exports of a CommonJS dependency with")?;
+    let dir = tempfile::tempdir().context("staging the CommonJS export scanner")?;
+    let script = dir.path().join("closure-names.cjs");
+    std::fs::write(&script, include_str!("closure_names.cjs"))?;
+    std::fs::write(
+        dir.path().join("cjs-lexer.cjs"),
+        super::bundle::compile_runtime_file("cjs-lexer.cjs")?,
+    )?;
+    let mut input = tempfile::tempfile().context("staging the CommonJS file list")?;
+    serde_json::to_writer(&mut input, files)?;
+    input.seek(SeekFrom::Start(0))?;
+    let output = std::process::Command::new(&node.path)
+        .arg(&script)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_REPL_EXTERNAL_MODULE")
+        .stdin(Stdio::from(input))
+        .output()
+        .with_context(|| format!("reading CommonJS exports with {}", node.path))?;
+    if !output.status.success() {
+        bail!(
+            "{} could not read CommonJS exports: {}",
+            node.path,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("reading the CommonJS export names")
 }
 
 impl Plugin for Entries {
@@ -450,7 +577,51 @@ impl Plugin for Entries {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load
+        HookUsage::BuildStart | HookUsage::ResolveId | HookUsage::Load
+    }
+
+    /// One scan for the whole build, over the CommonJS files the bundler itself resolves
+    /// to. ES modules are left out here and not by the scanner, so that a build with
+    /// nothing to scan needs no Node.
+    async fn build_start(
+        &self,
+        ctx: &PluginContext,
+        _args: &HookBuildStartArgs<'_>,
+    ) -> HookNoopReturn {
+        let mut found: Vec<(&String, String)> = Vec::new();
+        for (id, (specifier, esm)) in &self.sources {
+            // An unresolved one is reported by `reject_unresolved_entries`.
+            if *esm
+                && let Ok(resolved) = ctx.resolve(specifier, Some(id), None).await?
+                && !resolved.external.is_external()
+                && super::bundle::is_commonjs_file(&resolved.id)
+            {
+                found.push((id, resolved.id.to_string()));
+            }
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        let files: Vec<&str> = found.iter().map(|(_, file)| file.as_str()).collect();
+        // A thread the bundler's runtime doesn't own: this may fetch a Node, which blocks.
+        let names = std::thread::scope(|scope| scope.spawn(|| commonjs_names(&files)).join())
+            .unwrap_or_else(|_| Err(anyhow!("the CommonJS export scanner panicked")));
+        let names = match names {
+            Ok(names) => names,
+            Err(error) => {
+                if let Ok(mut slot) = self.failure.lock() {
+                    *slot = Some(error);
+                }
+                bail!("the CommonJS exports could not be read");
+            }
+        };
+        let commonjs = found
+            .iter()
+            .zip(names)
+            .filter_map(|((id, file), names)| Some(((*id).clone(), (file.clone(), names?))))
+            .collect();
+        let _ = self.commonjs.set(commonjs);
+        Ok(())
     }
 
     fn resolve_id(
@@ -475,13 +646,17 @@ impl Plugin for Entries {
         _ctx: SharedLoadPluginContext,
         args: &HookLoadArgs<'_>,
     ) -> impl std::future::Future<Output = HookLoadReturn> + Send {
-        // `export *` carries the named exports; the default comes off the
+        // `export *` carries an ES module's named exports; the default comes off the
         // NAMESPACE rather than through `export { default } from`, which is a hard
         // build error against a module that has none — `restructure`, `@noble/*`
         // and `@swc/helpers` are all named-only and all failed that way.
         // `module.exports =` is the CommonJS equivalent. Each entry is written in
         // the format its own chunk is emitted in, so nothing is interoped back.
+        let commonjs = self.commonjs.get().and_then(|found| found.get(args.id));
         let source = self.sources.get(args.id).map(|(specifier, esm)| {
+            if let Some((file, names)) = commonjs {
+                return commonjs_wrapper(file, names, self.module_exports);
+            }
             let specifier = serde_json::Value::from(specifier.as_str());
             if *esm {
                 format!(
@@ -1126,6 +1301,37 @@ mod tests {
         )
     }
 
+    /// Every other file needs no scan, and a build without one needs no Node.
+    #[test]
+    fn only_a_file_an_import_finds_commonjs_in_is_scanned() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("esm")).unwrap();
+        let scanned = |name: &str, source: &str| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, source).unwrap();
+            super::super::bundle::is_commonjs_file(file.to_str().unwrap())
+        };
+        scanned("package.json", "{}");
+        scanned("esm/package.json", r#"{ "type": "module" }"#);
+        for (name, source) in [
+            ("a.js", "exports.a = 1;"),
+            ("a", "#!/usr/bin/env node\nexports.a = 1;"),
+            ("esm/a.cjs", "exports.a = 1;"),
+            ("broken.js", "exports.a = 1; with ("),
+        ] {
+            assert!(scanned(name, source), "{name}");
+        }
+        for (name, source) in [
+            ("a.mjs", "let a;"),
+            ("b.js", "export const a = 1;"),
+            ("esm/a.js", "let a;"),
+            ("a.json", "{}"),
+            ("a.node", ""),
+        ] {
+            assert!(!scanned(name, source), "{name}");
+        }
+    }
+
     /// Rolldown would head each module with its path from this process, which runs
     /// through the store on the building machine.
     #[test]
@@ -1148,7 +1354,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let bundled = bundle(&plan, None, false, false).expect("bundle the closure");
+        let bundled = bundle(&plan, None, Shape::default()).expect("bundle the closure");
         let chunks: String = bundled
             .files
             .iter()
@@ -1156,6 +1362,68 @@ mod tests {
             .collect();
         assert!(chunks.contains("from x"), "the chunk is missing: {chunks}");
         assert!(!chunks.contains("#region"), "{chunks}");
+    }
+
+    /// These chunks hold wrapped CommonJS too, so they need [`super::super::names`] as
+    /// much as the program's do. The gate in [`build`] is what fails here without it.
+    #[test]
+    fn a_chunk_keeps_a_package_whose_names_look_generated() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("node_modules");
+        std::fs::create_dir_all(tree.join("x")).unwrap();
+        for (name, source) in [
+            (
+                "package.json",
+                r#"{ "name": "x", "version": "1.0.0", "main": "index.js" }"#,
+            ),
+            // `dup.js` runs last, so its wrapper takes the name `require_dup`.
+            (
+                "index.js",
+                "module.exports = [require('./names.js'), require('./dup.js')];",
+            ),
+            (
+                "names.js",
+                "const require_dup = { v: 1 }; const require_dup$1 = { v: 2 }; module.exports = [require_dup, require_dup$1];",
+            ),
+            ("dup.js", "exports.name = 'dup';"),
+        ] {
+            std::fs::write(tree.join("x").join(name), source).unwrap();
+        }
+        for esm in [false, true] {
+            let plan = Plan {
+                entries: vec![Entry {
+                    importer: tree.join("y/importer.js"),
+                    specifier: "x".to_string(),
+                    chunk: chunk_path("node_modules/x", 0, esm),
+                    esm,
+                }],
+                ..Default::default()
+            };
+            bundle(&plan, None, Shape::default()).unwrap_or_else(|e| panic!("esm {esm}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_dependency_that_does_not_parse_is_named_with_its_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("node_modules");
+        std::fs::create_dir_all(tree.join("x")).unwrap();
+        std::fs::write(tree.join("x/index.js"), "exports.a = 1;\nexports.b = ;\n").unwrap();
+        let plan = Plan {
+            entries: vec![Entry {
+                importer: tree.join("y/importer.js"),
+                specifier: "x".to_string(),
+                chunk: chunk_path("node_modules/x", 0, false),
+                esm: false,
+            }],
+            ..Default::default()
+        };
+        let Err(error) = bundle(&plan, None, Shape::default()) else {
+            panic!("a dependency that does not parse was bundled");
+        };
+        let error = error.to_string();
+        assert!(error.contains("x/index.js:2:13"), "{error}");
+        assert!(!error.contains("Diagnostic"), "{error}");
     }
 
     /// The shapes pdfkit really uses, plus the ones that must not add to the set.

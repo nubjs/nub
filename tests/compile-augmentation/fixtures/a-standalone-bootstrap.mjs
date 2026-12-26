@@ -23,7 +23,7 @@ if (record !== undefined) {
       : null;
   const wellFormed =
     Object.isFrozen(record) &&
-    Reflect.ownKeys(record).length === 5 &&
+    Reflect.ownKeys(record).length === 6 &&
     typeof record["create" + "Require"] === "function" &&
     typeof record.getBuiltin === "function" &&
     record.needsChildProcess === false &&

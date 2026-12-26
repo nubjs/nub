@@ -28,6 +28,8 @@ tokio = { workspace = true }
 reqwest = { workspace = true }
 webpki-root-certs = { workspace = true }
 thiserror = { workspace = true }
+# Already in the tree through `idna`, for NFD in `collate`.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [features]
 # No TLS backend by default so embedders control when reqwest/rustls is

@@ -253,7 +253,7 @@ pub(super) fn collect_installed_metadata<'a>(
                 } else {
                     recorded_license.or_else(|| read_license(&path))
                 }
-                .or_else(|| pkg.license.clone()),
+                .or_else(|| pkg.license.summary().map(str::to_owned)),
                 path,
             },
         );
@@ -282,7 +282,7 @@ pub(super) fn collect_installed_licenses<'a>(
             fallback_paths.push(dep_path);
             continue;
         }
-        .or_else(|| pkg.license.clone());
+        .or_else(|| pkg.license.summary().map(str::to_owned));
         metadata.insert(
             dep_path.to_string(),
             InstalledPackageMetadata {

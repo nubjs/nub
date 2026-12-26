@@ -14,22 +14,28 @@
 //!
 //! v1 lockfiles (npm 5-6, uses nested `dependencies` tree) are rejected.
 
+mod bundle;
+mod install_tree;
 mod layout;
+mod place;
 mod raw;
 mod read;
 mod source;
 mod write;
 
-use layout::{LinkedFolders, build_linked_hoist_tree, earlier_copy, is_folder};
+pub use bundle::read_bundle;
+pub(crate) use install_tree::reached;
+pub use install_tree::{InstallSlot, install_tree};
+use layout::is_folder;
 pub(crate) use layout::{
     build_hoist_tree, canonical_child, canonical_key_from_dep_path, check_edges, dep_path_tail,
-    dep_value_as_version, segments_to_install_path,
+    dep_value_as_version,
 };
 pub(crate) use read::parse_str;
 pub use read::{parse, parse_for_projects, unlinked_members};
 pub(crate) use source::local_git_source_from_resolved;
 pub(crate) use write::render;
-pub use write::write;
+pub use write::{misplaced_peer, tree, write};
 
 #[cfg(test)]
 mod tests;
