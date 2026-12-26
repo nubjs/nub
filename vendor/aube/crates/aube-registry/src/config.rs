@@ -18,8 +18,8 @@ pub use fetch::FetchPolicy;
 pub use load::{
     SplitNpmrcEntries, beneath_own_npmrc, env_config_entries, is_pnpm11_npmrc_readable_key,
     load_global_config_yaml, load_npmrc_entries, load_npmrc_entries_split,
-    load_project_npmrc_entries, load_user_npmrc_entries, load_user_npmrc_settings, user_npmrc_path,
-    workspace_yaml_entries, workspace_yaml_registries, yaml_registries,
+    load_project_npmrc_entries, load_user_npmrc_entries, load_user_npmrc_settings, npmrc_home,
+    user_npmrc_path, workspace_yaml_entries, workspace_yaml_registries, yaml_registries,
 };
 pub use replace_host::ReplaceRegistryHost;
 pub use types::{AuthConfig, NpmConfig, TlsConfig};

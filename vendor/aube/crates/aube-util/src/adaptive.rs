@@ -1003,20 +1003,15 @@ pub fn default_persistent_state_path() -> Option<PathBuf> {
             .filter(|s| !s.is_empty())
             .map(|p| PathBuf::from(p).join(ns).join("adaptive-state.json"))
     } else if cfg!(target_os = "macos") {
-        std::env::var("HOME").ok().map(|h| {
-            PathBuf::from(h)
-                .join("Library")
+        crate::home::shell_home().map(|home| {
+            home.join("Library")
                 .join("Caches")
                 .join(ns)
                 .join("adaptive-state.json")
         })
     } else {
-        std::env::var("HOME").ok().map(|h| {
-            PathBuf::from(h)
-                .join(".cache")
-                .join(ns)
-                .join("adaptive-state.json")
-        })
+        crate::home::shell_home()
+            .map(|home| home.join(".cache").join(ns).join("adaptive-state.json"))
     }
 }
 

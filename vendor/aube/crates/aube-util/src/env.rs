@@ -327,17 +327,6 @@ pub fn utf8_vars() -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn home_dir() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("HOME") {
-        return Some(h.into());
-    }
-    #[cfg(windows)]
-    if let Some(h) = std::env::var_os("USERPROFILE") {
-        return Some(h.into());
-    }
-    None
-}
-
 fn non_empty_path_var(key: &str) -> Option<PathBuf> {
     std::env::var(key)
         .ok()
@@ -400,7 +389,7 @@ impl PnpmConfigRoots {
         Self {
             config_home: non_empty_path_var("PNPM_CONFIG_HOME").filter(|_| reads_config_home),
             xdg_config_home: xdg_config_home(),
-            home: home_dir(),
+            home: crate::home::user_home(),
             local_app_data: local_app_data(),
         }
     }

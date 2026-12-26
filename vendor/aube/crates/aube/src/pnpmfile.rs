@@ -220,7 +220,7 @@ impl Pnpmfiles {
                 .map(Path::to_path_buf)
                 .or_else(|| global.map(PathBuf::from)),
             configured,
-            aube_util::env::home_dir().as_deref(),
+            aube_util::home::user_home().as_deref(),
         )
     }
 

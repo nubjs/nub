@@ -10,6 +10,8 @@ pub mod diag;
 pub mod diag_kernel;
 pub mod engine_context;
 pub mod env;
+/// Where a home folder is, one name per question; shared with nub-core.
+pub use nub_home as home;
 /// The host guard every persistent-environment write and third-party download
 /// in the engine passes through; shared with nub-core so both enforce one rule.
 pub use nub_host_guard as host_guard;

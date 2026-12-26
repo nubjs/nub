@@ -71,8 +71,7 @@ fn print_entry_line(indent: &str, entry: &IgnoredEntry) {
 }
 
 fn run_global() -> miette::Result<()> {
-    let layout = super::global::GlobalLayout::resolve()?;
-    let mut installs = super::global::scan_packages(&layout.pkg_dir);
+    let mut installs = super::global::scan_packages(&super::global::pkg_dir()?);
     installs.sort_by(|a, b| a.install_dir.cmp(&b.install_dir));
 
     let mut printed = false;

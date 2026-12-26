@@ -538,6 +538,9 @@ pub struct EngineContext {
     /// keep the project trust tier.
     pub workspace_npmrc: WorkspaceNpmrc,
 
+    /// Whose rule finds the user's `.npmrc`, where a login is read from and saved to.
+    pub npmrc_home: crate::home::NpmrcHome,
+
     /// Which projects below a workspace root are the workspace's.
     pub workspace_membership: WorkspaceMembership,
 
@@ -908,6 +911,7 @@ impl Default for EngineContext {
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
+            npmrc_home: crate::home::NpmrcHome::Npm,
             workspace_membership: WorkspaceMembership::EveryProject,
             pnpm_yaml_marks_workspaces: false,
             invocation_dir: None,

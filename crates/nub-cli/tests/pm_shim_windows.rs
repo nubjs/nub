@@ -6,9 +6,9 @@
 //! fidelity through it. These run on the windows-latest CI leg; they are the
 //! only place this cfg-gated code executes at all.
 //!
-//! Hermetic like the Unix suite, with one Windows twist: `dirs_next::home_dir()`
-//! reads the Known Folder API, NOT an env var, so a child's HOME/USERPROFILE
-//! override cannot redirect `~/.nub/shims` or shell profiles. Nothing here may
+//! Hermetic like the Unix suite, with one Windows twist: the shims go below
+//! `home::account_home()`, which reads the Known Folder API, NOT an env var, so a
+//! child's HOME/USERPROFILE override cannot redirect them. Nothing here may
 //! therefore invoke `nub pm shim`/`unshim` end-to-end (they would write the
 //! runner's real profile) — the shim DIR machinery is exercised against an
 //! explicit temp dir via `install_shims_into`, and the dispatch tests only

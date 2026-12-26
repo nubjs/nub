@@ -89,6 +89,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
 use aube_manifest::workspace::WorkspaceRule;
+use aube_util::home::NpmrcHome;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{
@@ -2065,6 +2066,7 @@ pub(crate) fn register_incumbent_probe() {
         enclosing_workspace: |dir| {
             workspace_rule(&resolve_config_surface(dir), dir).enclosing_workspace(dir)
         },
+        npmrc_home,
         user_npmrc: || {
             ensure_engine_config_policy();
             aube_registry::config::user_npmrc_path()
@@ -2622,6 +2624,26 @@ pub(crate) fn install_root(cwd: &Path) -> Option<PathBuf> {
     workspace_rule(&resolve_config_surface(cwd), cwd).find_install_root(cwd)
 }
 
+/// The folder of the user's `.npmrc` for a command run from `cwd`, read from the files
+/// alone. The engine has it as `aube_registry::config::npmrc_home`.
+pub(crate) fn npmrc_home(cwd: &Path) -> Option<PathBuf> {
+    NpmrcHome::dir_by(|| {
+        let root = install_root(cwd);
+        npmrc_home_rule(&resolve_config_surface(root.as_deref().unwrap_or(cwd)))
+    })
+}
+
+/// Whose rule finds the user's `.npmrc` for a project of `surface`.
+fn npmrc_home_rule(surface: &ConfigSurface) -> NpmrcHome {
+    match surface {
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => NpmrcHome::Bun,
+        ConfigSurface::NonPnpmCompat { role: "yarn", .. } | ConfigSurface::PnpmOrFresh => {
+            NpmrcHome::Node
+        }
+        _ => NpmrcHome::Npm,
+    }
+}
+
 /// Which folders below a workspace the package manager of `surface` counts as its
 /// projects. Read from single directories: [`nub_core::pm::resolve`] asks
 /// [`install_root`] where to look for a declaration.
@@ -3101,6 +3123,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
             .as_deref()
             .and_then(|cwd| nub_core::pm::resolve::declared_pm_version(cwd, "bun"))
             .is_some_and(|version| predates_bun_1_4(&version));
+    let npmrc_home = npmrc_home_rule(&surface);
     let read_manifest_root_config = matches!(surface, ConfigSurface::NubIdentity(_));
     let pnpmfile_default_enabled = matches!(surface, ConfigSurface::PnpmOrFresh);
     // Honor Bun's `BUN_CONFIG_REGISTRY` / `BUN_CONFIG_TOKEN` only under a Bun
@@ -3155,6 +3178,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.override_selections = override_selections;
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
+        c.npmrc_home = npmrc_home;
         c.workspace_membership = rule.membership;
         c.pnpm_yaml_marks_workspaces = rule.pnpm_yaml;
         c.invocation_dir = cwd.clone();
@@ -3646,7 +3670,7 @@ fn effective_yarn_node_linker(root: &Path, cwd: &Path, berry_default_pnp: bool) 
         return Some(value.trim().to_ascii_lowercase());
     }
 
-    let mut value = dirs_next::home_dir()
+    let mut value = nub_core::home::user_home()
         .as_deref()
         .and_then(yarnrc_node_linker);
     for dir in yarnrc_walk_dirs(root, cwd) {
@@ -4008,7 +4032,7 @@ pub(crate) fn nub_data_dir() -> Option<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
-        dirs_next::home_dir(),
+        nub_core::home::account_home(),
         cfg!(windows),
     )
 }

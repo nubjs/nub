@@ -127,7 +127,7 @@ pub(crate) fn user_aube_config_path() -> miette::Result<Option<PathBuf>> {
     if let Some(dir) = aube_util::env::xdg_config_home() {
         return Ok(Some(dir.join(ns).join("config.toml")));
     }
-    let home = aube_util::env::home_dir().ok_or_else(|| {
+    let home = aube_util::home::shell_home().ok_or_else(|| {
         miette!(
             "could not locate home directory. set HOME or USERPROFILE to point at {} config",
             aube_util::prog()

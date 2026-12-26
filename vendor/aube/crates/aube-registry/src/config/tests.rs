@@ -2212,7 +2212,7 @@ fn a_project_npmrc_cannot_name_a_client_certificate_in_the_home_directory() {
          //registry.example.com/:keyfile=~/client.key\n",
     )
     .unwrap();
-    let home = load::home_dir().unwrap();
+    let home = load::npmrc_home().unwrap();
     let in_home = |name: &str| home.join(name).display().to_string();
     let in_project = |name: &str| dir.path().join(name).display().to_string();
     let values = |entries: Vec<(String, String)>| {

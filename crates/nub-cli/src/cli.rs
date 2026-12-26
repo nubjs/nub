@@ -11381,7 +11381,7 @@ fn run_pm_shim_install(args: &[String]) -> Result<i32> {
     // with its PATH block, or the profile ends up carrying two blocks and the
     // stale dir — still holding the pre-upgrade binary — keeps shadowing
     // npm/pnpm/yarn from earlier in PATH.
-    let migrated = dirs_next::home_dir()
+    let migrated = nub_core::home::account_home()
         .map(|home| shim::migrate_legacy_shim_dir(&home, shim::SHIMS_LEAF_PUBLIC))
         .transpose()?
         .flatten();
@@ -11603,7 +11603,7 @@ fn run_node_shim_install(args: &[String]) -> Result<i32> {
 
     // Same migration as the PM shims: clear the pre-move `~/.nub/node-shim` and
     // its PATH block, or a stale `node` keeps shadowing from earlier in PATH.
-    let migrated = dirs_next::home_dir()
+    let migrated = nub_core::home::account_home()
         .map(|home| nub_core::pm::shim::migrate_legacy_shim_dir(&home, shim::NODE_SHIM_LEAF_PUBLIC))
         .transpose()?
         .flatten();
