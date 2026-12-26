@@ -715,8 +715,8 @@ impl PackageJson {
     /// is unchanged. Returns a map keyed by the raw
     /// pattern string (e.g. `"esbuild"`, `"@swc/core@1.3.0"`) with `bool`
     /// values preserved as `bool` and any other shape captured verbatim so the
-    /// caller can warn about it. The tool's own namespace/root surface wins
-    /// over compatible namespaces on key conflict.
+    /// caller can warn about it. Entries for one package, from two fields or in
+    /// two spellings, are one by [`add_build_answer`].
     ///
     /// The key is held in `extra` rather than as a named field because
     /// it's nested under a `pnpm`/`aube` object.
@@ -725,7 +725,7 @@ impl PackageJson {
         for ns in self.build_policy_objects() {
             if let Some(map) = ns.get("allowBuilds").and_then(|v| v.as_object()) {
                 for (k, v) in map {
-                    out.insert(k.clone(), AllowBuildRaw::from_json(v));
+                    add_build_answer(&mut out, k.clone(), AllowBuildRaw::from_json(v));
                 }
             }
         }
@@ -736,7 +736,8 @@ impl PackageJson {
                 .and_then(|v| v.as_object())
         {
             for (k, v) in map {
-                out.insert(npm_bare_name(k).to_string(), AllowBuildRaw::from_json(v));
+                let name = npm_bare_name(k).to_string();
+                add_build_answer(&mut out, name, AllowBuildRaw::from_json(v));
             }
         }
         out
@@ -1436,6 +1437,23 @@ impl AllowBuildRaw {
             serde_json::Value::String(s) => Self::Other(s.clone()),
             other => Self::Other(other.to_string()),
         }
+    }
+}
+
+/// Adds what one entry says about the builds of `key`. A denial wins over any other entry
+/// for it, whatever their order, and one that's no answer yet over an approval.
+pub fn add_build_answer(
+    builds: &mut BTreeMap<String, AllowBuildRaw>,
+    key: String,
+    answer: AllowBuildRaw,
+) {
+    let Some(held) = builds.get_mut(&key) else {
+        builds.insert(key, answer);
+        return;
+    };
+    match (&*held, &answer) {
+        (AllowBuildRaw::Bool(true), _) | (_, AllowBuildRaw::Bool(false)) => *held = answer,
+        _ => {}
     }
 }
 

@@ -97,7 +97,7 @@ How pnpm and Nub read the package names in each list that takes them.
 
 Most lists go through one matcher in pnpm: `*` stands for any run of characters, `/` included, `?` for one character from pnpm 11 and for itself before, and everything else for itself. A list of `!name` entries alone takes every other name, and a mixed list is read in order. Hoist patterns, filters, `list`, `why`, `outdated`, `update`, `peerDependencyRules.ignoreMissing` and `allowAny`, and `ignoredOptionalDependencies` use it, in pnpm and in Nub, through [[vendor/aube/crates/aube-util/src/name_match.rs#NameMatcher]].
 
-Build approvals take a name as written. `allowBuilds: { "esb*": true }` approves no package in pnpm 10.34, 11.29 and 12.30, and neither does `esb*` in the `allowScripts` of npm 12.2 or the `trustedDependencies` of Bun 1.5. npm 12 reads `esbuild@*` as `esbuild`. An entry that denies keeps its `*` in Nub, in every field, so `"@babel/*": false` still skips a scope when every other build is allowed.
+Build approvals take a name as written. `allowBuilds: { "esb*": true }` approves no package in pnpm 10.34, 11.29 and 12.30, and neither does `esb*` in the `allowScripts` of npm 12.2 or the `trustedDependencies` of Bun 1.5. npm 12 reads `esbuild@*` as `esbuild`, and a `false` for either wins over a `true` for the other ([[vendor/aube/crates/aube-manifest/src/lib.rs#add_build_answer]]). An entry that denies keeps its `*` in Nub, in every field, so `"@babel/*": false` still skips a scope when every other build is allowed.
 
 `minimumReleaseAgeExclude` and `trustPolicyExclude` share code of their own in pnpm, which matches each entry by itself and takes exact versions only. Nub reads the first another way, measured with pnpm 10.34, 11.29 and 12.30:
 

@@ -379,10 +379,7 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
     for manifest in manifests {
         refused.extend(manifest.pnpm_ignored_built_dependencies());
         for (pattern, allow) in manifest.pnpm_allow_builds() {
-            merged
-                .entry(pattern)
-                .and_modify(|existing| merge_allow_build(existing, allow.clone()))
-                .or_insert(allow);
+            aube_manifest::add_build_answer(&mut merged, pattern, allow);
         }
         only_built.extend(manifest.pnpm_only_built_dependencies());
         only_built.extend(manifest.trusted_dependencies());
@@ -393,11 +390,8 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
         // applies for every incumbent.
         never_built.extend(manifest.dependencies_meta_built(false));
     }
-    for (k, v) in workspace.allow_builds_raw() {
-        merged
-            .entry(k)
-            .and_modify(|existing| merge_allow_build(existing, v.clone()))
-            .or_insert(v);
+    for (pattern, allow) in workspace.allow_builds_raw() {
+        aube_manifest::add_build_answer(&mut merged, pattern, allow);
     }
     only_built.extend(workspace.only_built_dependencies.iter().cloned());
     never_built.extend(workspace.never_built_dependencies.iter().cloned());
@@ -408,19 +402,6 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
         dangerously_allow_all_builds,
     );
     (policy.refusing(refused), warnings)
-}
-
-fn merge_allow_build(
-    existing: &mut aube_manifest::AllowBuildRaw,
-    next: aube_manifest::AllowBuildRaw,
-) {
-    use aube_manifest::AllowBuildRaw;
-    match (&*existing, next) {
-        (AllowBuildRaw::Bool(false), _) | (_, AllowBuildRaw::Bool(true)) => {}
-        (_, AllowBuildRaw::Bool(false)) => *existing = AllowBuildRaw::Bool(false),
-        (AllowBuildRaw::Bool(true), other) => *existing = other,
-        (AllowBuildRaw::Other(_), AllowBuildRaw::Other(_)) => {}
-    }
 }
 
 #[derive(Debug, Clone)]
