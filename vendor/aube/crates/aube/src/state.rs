@@ -3155,6 +3155,9 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     if aube_util::engine_context().legacy_peer_deps {
         hasher.update(b"legacy_peer_deps=true\0");
     }
+    if aube_util::engine_context().npm_copies_folders {
+        hasher.update(b"npm_copies_folders=true\0");
+    }
     // enable_global_virtual_store is Option<bool>. Debug format keeps
     // None/Some(true)/Some(false) distinct which matters because Some(false)
     // is user opt out while None is "follow default".

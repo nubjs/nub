@@ -1202,6 +1202,9 @@ fn local_package_drift(
     {
         return stale;
     }
+    if npm && let stale @ DriftStatus::Stale { .. } = graph.check_npm_folders(project.projects()) {
+        return stale;
+    }
     if !compares_local_manifests(kind) || frozen.is_some() && frozen_accepts_local_drift(kind) {
         return DriftStatus::Fresh;
     }
@@ -1352,10 +1355,10 @@ fn link_checks(
 }
 
 /// Whether `--frozen-lockfile` installs a lockfile whose local packages'
-/// manifests have drifted, as Bun does, and pnpm before 11.28.7.
+/// manifests have drifted, as Bun and npm do, and pnpm before 11.28.7.
 fn frozen_accepts_local_drift(kind: LockfileKind) -> bool {
     match kind {
-        LockfileKind::Bun => true,
+        LockfileKind::Bun | LockfileKind::Npm | LockfileKind::NpmShrinkwrap => true,
         LockfileKind::Pnpm => aube_util::engine_context().frozen_accepts_local_drift,
         _ => false,
     }

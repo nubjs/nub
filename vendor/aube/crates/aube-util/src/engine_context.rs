@@ -536,6 +536,12 @@ pub struct EngineContext {
     /// checked. A package finds whatever npm's tree has under the peer's name, in any
     /// version, which the isolated layout links (`aube_lockfile::npm::link_peers`).
     pub legacy_peer_deps: bool,
+
+    /// Whether the project turned on npm's `install-links`, which copies a `file:` folder and
+    /// installs what it depends on as for any package. npm still links some of them
+    /// (`aube_lockfile::npm::links_folder`).
+    pub npm_copies_folders: bool,
+
     /// Whether a path that the workspace's root depends on counts for the other
     /// projects. An embedder mirroring pnpm sets [`Self::pnpm_root_path_peers`].
     pub root_path_peers: RootPathPeers,
@@ -1065,6 +1071,7 @@ impl Default for EngineContext {
             npmrc_lossy_env: false,
             peer_hoisting: PeerHoisting::Pnpm11,
             legacy_peer_deps: false,
+            npm_copies_folders: false,
             root_path_peers: RootPathPeers::Copy,
             weighs_versions: false,
             takes_deprecated_latest: false,

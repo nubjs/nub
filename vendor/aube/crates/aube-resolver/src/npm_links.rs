@@ -3,8 +3,10 @@
 //! as it does a workspace member's. Its lockfile records both: a `link: true` entry, and the
 //! directory's sections under its path. The npm reader turns that into a `link:` package plus an
 //! importer at the path; this finds the same directories before a resolve, so the resolver
-//! builds the same graph from the manifests.
+//! builds the same graph from the manifests. Under `install-links` npm copies most of them, and
+//! the resolver takes those as it does in any other project.
 
+use aube_lockfile::npm::links_folder;
 use aube_lockfile::{LocalSource, SectionPrecedence};
 use aube_manifest::PackageJson;
 use aube_workspace::Members;
@@ -65,6 +67,9 @@ pub fn npm_linked_directories(
             let Some(path) = linked_directory_path(&local, &importer_root, project_root) else {
                 continue;
             };
+            if !known.contains(path.as_str()) && !links_folder(spec, &path) {
+                continue;
+            }
             let Some(target) = read(&project_root.join(&path).join("package.json")) else {
                 continue;
             };

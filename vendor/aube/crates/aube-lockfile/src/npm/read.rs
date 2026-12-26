@@ -1122,6 +1122,15 @@ pub(super) fn inside_project(path: &str) -> bool {
     !path.starts_with("../") && path != ".." && !Path::new(path).is_absolute()
 }
 
+/// Whether npm links the folder at `path`, from the project root, that `spec` asks for, and
+/// doesn't copy it. Under `install-links` it links only what lies inside the project, and
+/// only for a specifier that starts with a dot (`#nodeFromSpec` in arborist). A workspace's
+/// projects are linked whatever this says.
+pub fn links_folder(spec: &str, path: &str) -> bool {
+    !aube_util::engine_context().npm_copies_folders
+        || (spec.starts_with("file:./") || spec.starts_with("file:../")) && inside_project(path)
+}
+
 /// An importer's required peers that no dependency section already
 /// declares, as (name, range) — the ones npm 7+ auto-installs into an
 /// ancestor `node_modules/` and that aube's own resolver seeds onto the

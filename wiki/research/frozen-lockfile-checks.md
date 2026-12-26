@@ -290,6 +290,26 @@ Measured with Bun 1.3.14, 1.4.3, 1.4.4, and 1.5.0, by changing the folder of a l
 
 Nub goes by the project's Bun ([[vendor/aube/crates/aube-util/src/engine_context.rs#EngineContext]], `bun_compares_folders`). It compares `dependencies`, `optionalDependencies`, and `peerDependencies`. A changed name or version leaves the row alone in Bun, too.
 
+### A `file:` folder in an npm project
+
+npm links a folder, and with `install-links=true` it copies most of them. A copy is locked like any other package and is installed with its dependencies.
+
+Measured with npm 11.21.3 and 12.2.3, which agree:
+
+| Asked for | With `install-links=true` |
+| --- | --- |
+| `file:../lib`, outside the project | copied |
+| `file:lib` or `./lib`, inside the project | copied |
+| `file:./lib`, inside the project, and `file:../lib` if that leads into it | linked |
+| Any folder that a copied folder depends on | copied |
+| A project of the workspace, by a range or by its path | linked |
+
+- **The entry of a copy** is the one at its place in `node_modules`, with `"resolved": "file:../lib"`, the folder's dependencies, and no `integrity`. A link has two entries: one with `"link": true`, and one for the folder itself.
+- **When the setting changes,** `npm ci` refuses the lockfile, and an install rewrites it.
+- **When the folder changes,** its entry stays as it is, in `npm ci`, a plain install, and an update of that package.
+
+[[vendor/aube/crates/aube-lockfile/src/npm/read.rs#links_folder]] has the rule, and [[vendor/aube/crates/aube-lockfile/src/drift.rs#LockfileGraph#check_npm_folders]] compares it with the lockfile. Nub differs for a folder that changed: a frozen install takes the lockfile as it is, but a plain one updates the entry and the copy.
+
 ### Overrides in an npm project
 
 `package-lock.json` doesn't record overrides. So a new one shows only in a locked package that isn't what is asked for now.
@@ -420,19 +440,19 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
-- 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
+- 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added which manifests a project rewrites.
 - 2026-12-23 — Added the `packageExtensions` of npm 12 and Bun 1.4.4.
-- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
-- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what a plain install updates, projects without a name, and how an npm project's overrides are compared.
 - 2026-12-24 — Added which changes to a workspace's projects are refused, and which wrong copies `npm ci` accepts.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
 - 2026-12-24 — Added the document that pins pnpm.
+- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
+- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
 - 2026-12-24 — Added a registry package in the place of a workspace's project.
 - 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
@@ -453,6 +473,7 @@ Revision history.
 - 2026-12-24 — **REVERSAL:** `npm ci` does look at the packages below the root, and refuses a lockfile in which one lacks an override. The page said that it looks only at what the projects declare. That holds below a link. Added which wrong copies `npm ci` takes, what npm does where nested overrides meet, and how many projects need a record for each copy.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
+- 2026-12-25 — Added the `file:` folders that npm copies under `install-links`.
 - 2026-12-25 — Added what a switch does with a patch that matches no locked package.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.

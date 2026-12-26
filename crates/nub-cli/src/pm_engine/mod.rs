@@ -1645,6 +1645,7 @@ fn apply_detached_config_scope() {
         c.database_extends_first = false;
         c.manifest_extensions = None;
         c.legacy_peer_deps = false;
+        c.npm_copies_folders = false;
         c.pnpm_only_settings = &[];
         c.root_path_peers = Default::default();
     });
@@ -1685,6 +1686,7 @@ pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
         // An npm project's `min-release-age` says nothing to pnpm.
         c.npm_release_age = false;
         c.legacy_peer_deps = false;
+        c.npm_copies_folders = false;
         c.pnpm_only_settings = &[];
     });
     apply_config_scope_as(config_scope::Role::Pnpm, root, ConfigScopeNoise::Silent)
@@ -3446,16 +3448,23 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         Some(cwd) if read_branded_pnpm_config => aube::commands::discover_named_registries(cwd),
         _ => Default::default(),
     };
-    let legacy_peer_deps = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. })
-        && (root.as_deref().or(cwd.as_deref()))
-            .and_then(|dir| aube_registry::config::npm_setting(dir, "legacy-peer-deps"))
-            .is_some_and(|value| !aube_registry::config::npm_reads_as_off(&value));
+    let is_npm = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
+    let of_npm = root.as_deref().or(cwd.as_deref()).filter(|_| is_npm);
+    let is_on = |setting| of_npm.is_some_and(|dir| npm_setting_is_on(dir, setting));
+    let (legacy_peer_deps, copies_folders) = (is_on("legacy-peer-deps"), is_on("install-links"));
     aube_util::update_engine_context(|c| {
         c.named_registries = named_registries;
         c.legacy_peer_deps = legacy_peer_deps;
+        c.npm_copies_folders = copies_folders;
     });
     CONFIG_POLICY_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     surface
+}
+
+/// Whether npm's `setting`, which is off by default, is on in the project at `dir`.
+fn npm_setting_is_on(dir: &Path, setting: &str) -> bool {
+    let value = aube_registry::config::npm_setting(dir, setting);
+    value.is_some_and(|value| !aube_registry::config::npm_reads_as_off(&value))
 }
 
 /// The one-line warnings for a project's config another tool owns: a stray

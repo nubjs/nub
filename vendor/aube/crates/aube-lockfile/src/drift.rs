@@ -195,6 +195,38 @@ impl LockfileGraph {
         DriftStatus::Fresh
     }
 
+    /// Whether npm's lockfile has each folder that a project depends on as npm would install
+    /// it now. A link and a copy are locked differently, and `install-links` picks.
+    pub fn check_npm_folders(&self, projects: Projects<'_>) -> DriftStatus {
+        let is_project = |path: &str| projects.manifests.iter().any(|(dir, _)| dir == path);
+        let rows = self.importers.values().flatten();
+        let reason = rows.into_iter().find_map(|row| {
+            let spec = row.specifier.as_deref()?;
+            let source = self.packages.get(&row.dep_path)?.local_source.as_ref()?;
+            let is_link = match source {
+                LocalSource::Link(_) => true,
+                LocalSource::Directory(_) => false,
+                _ => return None,
+            };
+            let path = source.pnpm_path();
+            if !(spec.starts_with("file:") || is_path_spec(spec)) {
+                return None;
+            }
+            let links = is_project(&path) || crate::npm::links_folder(spec, &path);
+            let name = &row.name;
+            match (is_link, links) {
+                (true, false) => Some(format!(
+                    "{name}: the lockfile links {path}, and npm's install-links copies it"
+                )),
+                (false, true) => Some(format!(
+                    "{name}: the lockfile has a copy of {path}, and npm links it"
+                )),
+                _ => None,
+            }
+        });
+        reason.map_or(DriftStatus::Fresh, |reason| DriftStatus::Stale { reason })
+    }
+
     /// Compare this lockfile's root importer against a single manifest.
     ///
     /// Mirrors pnpm's `prefer-frozen-lockfile` check: a lockfile is "fresh" iff

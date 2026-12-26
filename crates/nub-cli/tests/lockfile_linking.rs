@@ -16335,6 +16335,122 @@ fn an_npm_root_that_its_workspace_lists_links_itself() {
     }
 }
 
+/// A copy has an entry like any other package's and finds what it depends on. npm links a
+/// folder all the same if it's in the project and the specifier starts with a dot.
+#[test]
+fn npms_install_links_copies_a_folder() {
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let leaf = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        leaf("leaf@1.0.0", "module.exports = 'leaf 1';"),
+        leaf("leaf@2.0.0", "module.exports = 'leaf 2';"),
+        manager("bun@1.3.14"),
+        manager("npm@11.21.3"),
+    ]);
+    let around = registry.project();
+    let app = Project {
+        dir: around.dir.join("app"),
+        home: around.home.clone(),
+    };
+    let npmrc = around.read(".npmrc");
+    let copies = format!("{npmrc}install-links=true\n");
+    app.write(".npmrc", &copies);
+    let folders = [
+        ("outside", "../outside"),
+        ("inside", "inside"),
+        ("dotted", "./dotted"),
+    ];
+    let mut asks = serde_json::Map::from_iter([("leaf".to_string(), json!("2.0.0"))]);
+    for (name, path) in folders {
+        let manifest =
+            json!({ "name": name, "version": "1.0.0", "dependencies": { "leaf": "^1.0.0" } });
+        app.write(&format!("{path}/package.json"), &manifest.to_string());
+        app.write(
+            &format!("{path}/index.js"),
+            "module.exports = require('leaf');",
+        );
+        asks.insert(name.to_string(), json!(format!("file:{path}")));
+    }
+    app.depend_on("npm@11.21.3", Value::Object(asks));
+    let locked = || {
+        let lock: Value = serde_json::from_str(&app.read("package-lock.json")).unwrap();
+        folders.map(|(name, _)| {
+            let entry = &lock["packages"][format!("node_modules/{name}")];
+            let kind = if entry["link"] == true {
+                "link"
+            } else {
+                "copy"
+            };
+            format!("{kind} {}", entry["resolved"].as_str().unwrap())
+        })
+    };
+
+    app.nub(&["install"]);
+    let copied = ["copy file:../outside", "copy file:inside", "link dotted"];
+    assert_eq!(locked(), copied);
+    app.nub(&["ci"]);
+    for (name, path) in folders {
+        assert_eq!(app.load(name), "leaf 1", "{name}");
+        app.write(&format!("{path}/index.js"), "module.exports = 'changed';");
+    }
+    let loads = folders.map(|(name, _)| app.load(name));
+    assert_eq!(loads, ["leaf 1", "leaf 1", "changed"]);
+    // `npm ci` doesn't look at the manifest of a folder that it copies, not even if it has to
+    // compare the project's.
+    let edit = |path: &str, from: &str, to: &str| {
+        let manifest = app.read(path);
+        app.write(path, &manifest.replace(from, to));
+        manifest
+    };
+    let changed = ["../outside/package.json", "inside/package.json"];
+    let before = changed.map(|path| (path, edit(path, "^1.0.0", "^3.0.0")));
+    app.nub(&["ci"]);
+    edit("package.json", "\"2.0.0\"", "\"^2.0.0\"");
+    app.nub(&["ci"]);
+    for (path, manifest) in before {
+        app.write(path, &manifest);
+    }
+
+    // An install follows a change of the setting, and npm refuses the lockfile of the other.
+    let linked = ["link ../outside", "link inside", "link dotted"];
+    for (npmrc, wanted) in [(&npmrc, linked), (&copies, copied)] {
+        app.nub_outside_ci(&["install"]);
+        let before = app.read("package-lock.json");
+        app.write(".npmrc", npmrc);
+        app.nub_outside_ci(&["install"]);
+        assert_eq!(locked(), wanted);
+        let lockfile = app.read("package-lock.json");
+        app.write("package-lock.json", &before);
+        let refusal = app.nub_fails(&["ci"]);
+        assert!(refusal.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{refusal}");
+        app.write("package-lock.json", &lockfile);
+        app.nub(&["ci"]);
+    }
+    app.write(".npmrc", &npmrc);
+    app.nub_outside_ci(&["install"]);
+    assert_eq!(locked(), linked);
+    let mut install = app.command(&["install"]);
+    install.envs([("CI", "false"), ("npm_config_install_links", "true")]);
+    let out = install.output().expect("spawn nub");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(locked(), copied);
+    app.write(".npmrc", &copies);
+
+    // The lockfile that a switch writes goes by the setting too.
+    app.nub(&["pm", "use", "bun@1.3.14"]);
+    app.nub(&["pm", "use", "npm@11.21.3"]);
+    assert_eq!(locked(), copied);
+    app.nub(&["ci"]);
+}
+
 /// npm puts a folder or an archive that the root depends on at the top of `node_modules`,
 /// where whatever else asks for the name finds it. The registry can have somebody else's
 /// package of that name. Bun gives a package that one all the same.
