@@ -7307,6 +7307,62 @@ fn an_update_adds_the_entry_another_projects_package_lacks() {
     assert_eq!([tool(&root), tool(&app)], ["1.1.0", "1.0.0"], "{lock}");
 }
 
+/// npm's update forgets a member whose folder was deleted, and what only that needed, also
+/// where the lockfile lacks an entry for something below it.
+#[test]
+fn an_update_forgets_a_deleted_member_of_an_npm_workspace() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["child@1.0.0"],
+            ..package("parent@1.0.0")
+        },
+        package("child@1.0.0"),
+        package("tool@1.0.0"),
+        package("tool@1.1.0"),
+    ]);
+    for lacks in ["nothing", "child"] {
+        let root = registry.project();
+        let manifest = |tool: &str| {
+            let manifest = json!({
+                "name": "root", "version": "1.0.0", "private": true,
+                "packageManager": "npm@11.21.3", "workspaces": ["app", "gone"],
+                "dependencies": { "tool": tool },
+            });
+            root.write("package.json", &manifest.to_string());
+        };
+        manifest("1.0.0");
+        for (name, dependency) in [("app", "tool"), ("gone", "parent")] {
+            let member = json!({ "name": name, "version": "1.0.0",
+                "dependencies": { dependency: "1.0.0" } });
+            root.write(&format!("{name}/package.json"), &member.to_string());
+        }
+        root.nub(&["install", "--lockfile-only"]);
+        let mut lock: Value = serde_json::from_str(&root.read("package-lock.json")).unwrap();
+        let packages = lock["packages"].as_object_mut().unwrap();
+        packages.retain(|path, _| !path.ends_with(&format!("node_modules/{lacks}")));
+        packages[""]["dependencies"]["tool"] = "^1.0.0".into();
+        root.write("package-lock.json", &lock.to_string());
+        manifest("^1.0.0");
+        std::fs::remove_dir_all(root.dir.join("gone")).unwrap();
+
+        root.nub_outside_ci(&["update", "tool"]);
+        let lock: Value = serde_json::from_str(&root.read("package-lock.json")).unwrap();
+        let paths: Vec<&String> = lock["packages"].as_object().unwrap().keys().collect();
+        let wanted = [
+            "",
+            "app",
+            "app/node_modules/tool",
+            "node_modules/app",
+            "node_modules/tool",
+        ];
+        assert_eq!(paths, wanted, "without {lacks}");
+    }
+}
+
 /// A lockfile that can't be written ends every command that writes one with the same code,
 /// help and exit status.
 #[test]
