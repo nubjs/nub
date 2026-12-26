@@ -1,6 +1,6 @@
 //! What a clean install (`ci`) replaces.
 
-use super::gvs::{KeepPaths, remove_entry_except, remove_packages};
+use super::gvs::{KeepPaths, is_linked, remove_entry_except, remove_packages};
 use super::link::OTHER_RECORDS;
 use crate::commands::clean::is_managed_modules_entry;
 use crate::diagnostic::IntoDiagnostic;
@@ -118,9 +118,11 @@ impl OldTree {
             "Removing existing node_modules...",
         );
         // First, or a process killed halfway leaves state that describes what is gone.
-        crate::state::invalidate_state(cwd)
-            .into_diagnostic()
-            .wrap_err("failed to remove the install state")?;
+        if !is_linked(cwd, &crate::state::state_dir(cwd)) {
+            crate::state::invalidate_state(cwd)
+                .into_diagnostic()
+                .wrap_err("failed to remove the install state")?;
+        }
         let keep = KeepPaths::of(&keep());
         if self.holds(aube_dir) {
             remove_packages(cwd, aube_dir, &keep)?;
@@ -202,8 +204,11 @@ mod tests {
 
         std::fs::remove_dir_all(at("app/node_modules")).unwrap();
         aube_linker::create_dir_link(&at("elsewhere"), &at("app/node_modules")).unwrap();
+        let state = crate::state::state_dir(&app);
+        std::fs::create_dir_all(&state).unwrap();
         clean("node_modules", None, &[]);
         assert!(at("app/node_modules").symlink_metadata().is_err());
         assert!(at("elsewhere/.store/lib@1.0.0").exists());
+        assert!(at("elsewhere").join(state.file_name().unwrap()).exists());
     }
 }
