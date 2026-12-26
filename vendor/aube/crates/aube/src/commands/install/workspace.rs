@@ -12,6 +12,9 @@ pub(super) struct WorkspaceInstallPlan {
     pub manifests: Vec<(String, aube_manifest::PackageJson)>,
     /// What each member's `package.json` held when read, by importer path.
     pub manifest_reads: BTreeMap<String, crate::state::ManifestRead>,
+    /// The importer paths of the members the project's package manager leaves out
+    /// ([`aube_util::NamelessMembers::LeftOut`]).
+    pub left_out: Vec<String>,
     pub ws_package_versions: HashMap<String, String>,
     pub ws_dirs: BTreeMap<String, PathBuf>,
     pub lifecycle_manifests: Vec<(String, aube_manifest::PackageJson)>,
@@ -23,7 +26,7 @@ pub(super) fn discover_workspace_plan(
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     workspace_filter: &aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<WorkspaceInstallPlan> {
-    let workspace_packages = aube_workspace::find_workspace_packages(cwd)
+    let mut workspace_packages = aube_workspace::find_workspace_packages(cwd)
         .map_err(miette::Report::new)
         .wrap_err("failed to discover workspace packages")?;
     let recursive_install = aube_settings::resolved::recursive_install(settings_ctx);
@@ -43,6 +46,7 @@ pub(super) fn discover_workspace_plan(
     let mut manifest_reads = BTreeMap::new();
     let mut ws_package_versions = HashMap::new();
     let mut ws_dirs = BTreeMap::new();
+    let mut left_out = Vec::new();
 
     // Include the root package itself as a workspace target so
     // sub-packages can use `workspace:*` to depend on it. The
@@ -60,8 +64,9 @@ pub(super) fn discover_workspace_plan(
             "Workspace: {} packages for {project_name}",
             workspace_packages.len()
         );
+        let mut left_out_dirs = Vec::new();
         for pkg_dir in &workspace_packages {
-            let (pkg_manifest, read) =
+            let (mut pkg_manifest, read) =
                 crate::commands::read_manifest(&pkg_dir.join("package.json"))
                     .map_err(miette::Report::new)
                     .wrap_err_with(|| {
@@ -76,6 +81,28 @@ pub(super) fn discover_workspace_plan(
                 .to_string_lossy()
                 .replace('\\', "/");
 
+            // `pnpm-workspace.yaml: packages: ["."]` expands to the
+            // root itself; skip the empty relative path because `"."`
+            // is already seeded above.
+            if !rel_path.is_empty() {
+                manifest_reads.insert(rel_path.clone(), read);
+                let declares = !super::resolve::declares_nothing(&pkg_manifest);
+                match crate::commands::named_member(pkg_dir, pkg_manifest) {
+                    Some(named) => pkg_manifest = named,
+                    None => {
+                        if declares {
+                            tracing::warn!(
+                                code =
+                                    aube_codes::warnings::WARN_AUBE_WORKSPACE_PACKAGE_MISSING_NAME,
+                                "{rel_path}/package.json has no \"name\", so nothing is installed for it"
+                            );
+                        }
+                        left_out_dirs.push(pkg_dir.clone());
+                        left_out.push(rel_path);
+                        continue;
+                    }
+                }
+            }
             if let Some(ref name) = pkg_manifest.name {
                 // pnpm accepts workspace members without versions. Use
                 // "0.0.0" so workspace protocol and bare `*` links can
@@ -87,14 +114,11 @@ pub(super) fn discover_workspace_plan(
                 tracing::debug!("  {name}@{version} ({rel_path})");
             }
 
-            // `pnpm-workspace.yaml: packages: ["."]` expands to the
-            // root itself; skip the empty relative path because `"."`
-            // is already seeded above.
             if !rel_path.is_empty() {
-                manifest_reads.insert(rel_path.clone(), read);
                 manifests.push((rel_path, pkg_manifest));
             }
         }
+        workspace_packages.retain(|dir| !left_out_dirs.contains(dir));
     }
 
     let lifecycle_manifests = if has_workspace && link_all_workspace_importers {
@@ -117,6 +141,7 @@ pub(super) fn discover_workspace_plan(
         link_all_workspace_importers,
         manifests,
         manifest_reads,
+        left_out,
         ws_package_versions,
         ws_dirs,
         lifecycle_manifests,

@@ -2,9 +2,9 @@
 //! overrides.
 
 use crate::Resolver;
-use crate::local_source::{is_non_registry_specifier, source_matches_declaration};
+use crate::local_source::{is_declared_source, is_non_registry_specifier};
 use crate::semver_util::version_satisfies;
-use aube_lockfile::{LockedPackage, LockfileGraph, LockfileKind, SectionPrecedence};
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, LockfileKind, SectionPrecedence};
 use aube_manifest::PackageJson;
 use aube_util::overrides::{OverrideRule, OverrideSelection, Segment, compile};
 use std::collections::BTreeMap;
@@ -54,8 +54,11 @@ impl Resolver {
         }
         let value = &self.with_path_protocol(value.to_string());
         if is_non_registry_specifier(value) {
-            let held = locked.local_source.as_ref();
-            return held.is_some_and(|held| source_matches_declaration(held, value));
+            let root = &self.project_root;
+            let asked = LocalSource::declared(value, root, root);
+            let both = locked.local_source.as_ref().zip(asked);
+            return both
+                .is_some_and(|(held, asked)| is_declared_source(&held.rebase(root, root), &asked));
         }
         graph.may_be_pick(locked, value)
     }

@@ -61,7 +61,8 @@ pub fn parse_for_projects(
                 .collect();
         }
     }
-    relink_file_dependencies(&mut raw, projects.iter().chain(linked));
+    let root = path.parent().unwrap_or(Path::new(""));
+    relink_file_dependencies(&mut raw, projects.iter().chain(linked), root);
     let members = projects.iter().map(|(importer, _)| importer.as_str());
     build_graph(path, &content, raw, manifest, Some(&members.collect()))
 }
@@ -73,6 +74,7 @@ pub fn parse_for_projects(
 fn relink_file_dependencies<'a>(
     raw: &mut RawNpmLockfile,
     projects: impl Iterator<Item = &'a (String, aube_manifest::PackageJson)>,
+    root: &Path,
 ) {
     let mut relinked: Vec<(String, String)> = Vec::new();
     for (importer, project) in projects {
@@ -83,12 +85,13 @@ fn relink_file_dependencies<'a>(
             .chain(&project.dev_dependencies)
             .chain(&project.optional_dependencies)
         {
-            let path = aube_util::pkg::is_path_spec(spec).then_some(spec.as_str());
-            let Some(target) = spec.strip_prefix("file:").or(path) else {
+            if !spec.starts_with("file:") && !aube_util::pkg::is_path_spec(spec) {
+                continue;
+            }
+            let Some(target) = LocalSource::declared(spec, &root.join(importer), root) else {
                 continue;
             };
-            let target = Path::new(dir).join(target);
-            let target = aube_util::path::normalize_dep_path(&target.to_string_lossy());
+            let target = target.pnpm_path();
             if let Some(link) = crate::npm::layout::resolve_nested(dir, name, &raw.packages)
                 && raw.packages.contains_key(&target)
                 && raw
@@ -154,9 +157,6 @@ fn build_graph(
     manifest: &aube_manifest::PackageJson,
     members: Option<&BTreeSet<&str>>,
 ) -> Result<LockfileGraph, Error> {
-    // A legacy lockfile records no declarations: the root entry lifted from it is the
-    // manifest itself.
-    let lifted = raw.lockfile_version.unwrap_or(1) < 2;
     let member_patterns = member_patterns(&raw, manifest);
     let is_member = |target: &str| match members {
         Some(members) => members.contains(target),
@@ -779,10 +779,9 @@ fn build_graph(
     direct.extend(workspace_links);
 
     graph.importers.insert(".".to_string(), direct);
-    if !lifted && raw.packages.contains_key("") {
-        graph
-            .recorded_declarations
-            .insert(".".to_string(), recorded_declarations(&root));
+    if let Some(entry) = root.as_recorded {
+        let recorded = super::write::recorded_fields("", entry);
+        graph.recorded_projects.insert(".".to_string(), recorded);
     }
 
     // Importers: npm records a linked directory twice. `node_modules/<name>`
@@ -856,10 +855,9 @@ fn build_graph(
             }
         }
         graph.importers.insert(target.clone(), direct);
-        if !lifted {
-            graph
-                .recorded_declarations
-                .insert(target.clone(), recorded_declarations(package_entry));
+        if let Some(entry) = package_entry.as_recorded.clone() {
+            let recorded = super::write::recorded_fields(target, entry);
+            graph.recorded_projects.insert(target.clone(), recorded);
         }
     }
     Ok(graph)
@@ -894,7 +892,7 @@ fn member_patterns(raw: &RawNpmLockfile, manifest: &aube_manifest::PackageJson) 
 fn directory_name<'a>(path: &'a str, entry: Option<&'a RawNpmPackage>) -> &'a str {
     entry
         .and_then(|entry| entry.name.as_deref())
-        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+        .unwrap_or_else(|| super::folder_name(path))
 }
 
 /// Turn the entries of [`LockfileGraph::unlinked_members`] into the links npm has
@@ -994,23 +992,6 @@ fn nested_peers(raw: &RawNpmLockfile) -> BTreeSet<String> {
     let entries = raw.packages.iter().filter(|(_, entry)| !entry.in_bundle);
     let nested = entries.filter(|(path, _)| is_nested(path));
     nested.map(|(path, _)| path.clone()).collect()
-}
-
-/// The dependencies `entry` declares, by section: npm writes each one an
-/// importer's `package.json` declares, as npm reads it.
-fn recorded_declarations(entry: &RawNpmPackage) -> BTreeMap<(DepType, String), String> {
-    [
-        (DepType::Production, &entry.dependencies),
-        (DepType::Dev, &entry.dev_dependencies),
-        (DepType::Optional, &entry.optional_dependencies),
-    ]
-    .into_iter()
-    .flat_map(|(section, declared)| {
-        declared
-            .iter()
-            .map(move |(name, spec)| ((section, name.clone()), spec.clone()))
-    })
-    .collect()
 }
 
 /// The link targets of the `file:` dependencies the project declares, in the

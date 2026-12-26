@@ -447,7 +447,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_WORKSPACE_PACKAGE_MISSING_NAME,
         category: category::UPDATE_PRERELEASE,
-        description: "A discovered workspace package had no `name` field, so update skipped local workspace version registration for it.",
+        description: "A workspace package has no `name`: `update` can't match a dependency to it, and in a Bun project nothing is installed for it.",
         exit_code: None,
     },
     // Audit / npmrc

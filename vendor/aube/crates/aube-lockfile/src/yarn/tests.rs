@@ -1428,6 +1428,8 @@ fn berry_yarn_resolution_takes_the_first_rule_that_applies_to_the_declarer() {
         ("leaf", "file:./replacement"),
         ("@s/parent/@s/dep", "2.0.0"),
         ("lodash@^4.0.0", "4.17.21"),
+        ("bare", "./replacement"),
+        ("drive", "C:/replacement"),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1469,6 +1471,10 @@ fn berry_yarn_resolution_takes_the_first_rule_that_applies_to_the_declarer() {
         Some("4.17.21")
     );
     assert_eq!(get(None, "lodash", "^3.0.0"), None);
+    // Yarn locks a bare path under `file:`.
+    for (name, path) in [("bare", "./replacement"), ("drive", "C:/replacement")] {
+        assert_eq!(get(None, name, "^1.0.0"), Some(format!("file:{path}")));
+    }
     // An explicit `npm:` range is compared whole, comparators and all.
     let rules = vec![(
         "rroot/leaf@>=1.0.0 <2.0.0".to_string(),
@@ -5543,6 +5549,24 @@ fn a_classic_resolution_to_a_local_folder_links_the_folder() {
         "no registry @s/plat to fetch: {:?}",
         graph.packages.keys().collect::<Vec<_>>()
     );
+}
+
+/// Yarn 1 fetches what an entry is resolved to, whatever range it answers. Nub up to 0.11.8
+/// wrote no other pattern for an archive that `resolutions` name.
+#[test]
+fn a_classic_entry_has_the_archive_that_it_is_resolved_to() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content =
+        "# yarn lockfile v1\n\nfoo@^1.0.0:\n  version \"0.0.0\"\n  resolved \"file:x.tgz\"\n";
+    std::fs::write(tmp.path(), content).unwrap();
+    let mut manifest = make_manifest(&[("foo", "^1.0.0")], &[]);
+    let rules = serde_json::json!({ "foo": "file:x.tgz" });
+    manifest.extra.insert("resolutions".into(), rules);
+    let graph = parse(tmp.path(), &manifest).unwrap();
+    let sources: Vec<_> = (graph.packages.values())
+        .map(|it| it.local_source.clone())
+        .collect();
+    assert_eq!(sources, [Some(LocalSource::Tarball("x.tgz".into()))]);
 }
 
 /// What `.yarnrc.yml` and the workspace patterns say about a Yarn 4 lockfile, which

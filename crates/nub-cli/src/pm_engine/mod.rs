@@ -93,8 +93,8 @@ use aube_util::home::NpmrcHome;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{
-    AddConvention, Allow, AllowedSources, CheckoutSettings, PeerHoisting, PnpmSettings, TagStandIn,
-    WorkspaceMembership,
+    AddConvention, Allow, AllowedSources, CheckoutSettings, NamelessMembers, PeerHoisting,
+    PnpmSettings, TagStandIn, WorkspaceMembership,
 };
 
 /// Serializes tests that touch the process-global engine state — the
@@ -3015,6 +3015,11 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         _ if pnpm_10_or_older => PeerHoisting::Pnpm10,
         ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => PeerHoisting::Pnpm11,
     };
+    let nameless_members = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => NamelessMembers::NamedByFolder,
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => NamelessMembers::LeftOut,
+        _ => NamelessMembers::Kept,
+    };
     let checkout_settings = match &surface {
         ConfigSurface::NonPnpmCompat { role: "npm", .. } => CheckoutSettings::Set,
         _ if pnpm_10_or_older => CheckoutSettings::SetAndRegistry,
@@ -3144,6 +3149,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.pnpm_settings = pnpm_settings;
         c.plain_ranges = plain_ranges;
         c.member_pick = member_pick;
+        c.nameless_members = nameless_members;
         c.checks_locked_versions = pnpm_v11_incumbent;
         c.ci_freezes_preferred_lockfile = pnpm_v11_incumbent;
         c.vendor_variables_mean_ci = read_branded_pnpm_config;

@@ -480,7 +480,7 @@ impl LockfileGraph {
             self.skipped_optional_dependencies.remove(path);
             self.runtimes.remove(path);
             self.workspace_extra_fields.remove(path);
-            self.recorded_declarations.remove(path);
+            self.recorded_projects.remove(path);
         }
         if !gone.is_empty() {
             self.retain_reached();
@@ -1363,95 +1363,6 @@ impl LockfileGraph {
 
         DriftStatus::Fresh
     }
-
-    /// Compare the declarations each importer's `package.json` makes with the
-    /// ones its entry records ([`Self::recorded_declarations`]).
-    ///
-    /// [`Self::check_drift`] sees only the declaration a name is installed
-    /// from. A change to one that another section replaces installs nothing
-    /// else, and neither does an entry that holds an override's value or lacks
-    /// the replaced declaration, as older versions wrote one: `npm ci` takes
-    /// such a lockfile and `npm install` rewrites it. So this is for an install
-    /// that may write the lockfile, and for the write itself, which would leave
-    /// the entry as it is if it went by the graph alone.
-    pub fn check_declarations_drift(&self, projects: Projects<'_>) -> DriftStatus {
-        let listed: BTreeMap<&str, &aube_manifest::PackageJson> = projects
-            .manifests
-            .iter()
-            .map(|(path, manifest)| (path.as_str(), manifest))
-            .collect();
-        for (importer, recorded) in &self.recorded_declarations {
-            let read;
-            let manifest = match listed.get(importer.as_str()) {
-                Some(manifest) => *manifest,
-                None => {
-                    let path = projects.root.join(importer).join("package.json");
-                    let Some(manifest) = (projects.read)(&path) else {
-                        return DriftStatus::Stale {
-                            reason: format!("{importer}/package.json can no longer be read"),
-                        };
-                    };
-                    read = manifest;
-                    &read
-                }
-            };
-            if let Some(reason) = recorded_declarations_drift(manifest, recorded) {
-                let label = if importer == "." {
-                    String::new()
-                } else {
-                    format!("{importer}: ")
-                };
-                return DriftStatus::Stale {
-                    reason: format!("{label}{reason}"),
-                };
-            }
-        }
-        DriftStatus::Fresh
-    }
-}
-
-/// How `manifest`'s declarations, as npm reads them, differ from the ones its
-/// importer's lockfile entry `recorded`: every section that declares a name.
-fn recorded_declarations_drift(
-    manifest: &aube_manifest::PackageJson,
-    recorded: &BTreeMap<(DepType, String), String>,
-) -> Option<String> {
-    let declared: BTreeMap<(DepType, String), &String> = manifest
-        .dependencies
-        .iter()
-        .filter(|(name, _)| crate::npm_reads_dependency(manifest, name))
-        .map(|(name, spec)| (DepType::Production, name, spec))
-        .chain(
-            manifest
-                .dev_dependencies
-                .iter()
-                .map(|(name, spec)| (DepType::Dev, name, spec)),
-        )
-        .chain(
-            manifest
-                .optional_dependencies
-                .iter()
-                .map(|(name, spec)| (DepType::Optional, name, spec)),
-        )
-        .map(|(section, name, spec)| ((section, name.clone()), spec))
-        .collect();
-    let label = |key: &(DepType, String)| format!("{}.{}", dep_type_label(key.0), key.1);
-    for (key, locked) in recorded {
-        match declared.get(key) {
-            None => return Some(format!("manifest removed {}", label(key))),
-            Some(spec) if *spec != locked => {
-                return Some(format!(
-                    "{}: manifest says {spec}, lockfile says {locked}",
-                    label(key)
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    declared
-        .iter()
-        .find(|(key, _)| !recorded.contains_key(*key))
-        .map(|(key, spec)| format!("manifest adds {}@{spec}", label(key)))
 }
 
 fn retained_peer_spec_is_compatible(peer_range: &str, locked_spec: &str) -> bool {
@@ -1702,7 +1613,7 @@ fn url_of_dependency<'a>(
 
 /// Whether `range` could have picked `version`. A range no release is in takes a
 /// prerelease, and what is no range at all could have picked anything.
-fn may_admit(range: &str, version: &str) -> bool {
+pub fn may_admit(range: &str, version: &str) -> bool {
     let release = version.split(['-', '+']).next().unwrap_or(version);
     aube_semver::parse_range(range).map_or(true, |range| {
         range.satisfies_str(version) || range.satisfies_str(release)
@@ -1713,7 +1624,7 @@ fn may_admit(range: &str, version: &str) -> bool {
 /// `pnpm-workspace.yaml` on top, whose entries win on key conflict as in
 /// pnpm v10, where the workspace yaml is the canonical home for overrides.
 /// `$name` comes before `catalog:`, because the range it stands for can be one.
-pub(crate) fn effective_overrides(
+pub fn effective_overrides(
     manifest: &aube_manifest::PackageJson,
     workspace_overrides: &OverrideMap,
     workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
@@ -1901,7 +1812,7 @@ mod drift_tests {
     use crate::{CatalogEntry, LockedPackage, LockfileSettings};
     use aube_manifest::PackageJson;
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn make_manifest(deps: &[(&str, &str)]) -> PackageJson {
         let mut m = PackageJson {
@@ -3940,7 +3851,19 @@ mod drift_tests {
         // rewrites its lockfile when one changes, and `npm ci` goes by
         // `devDependencies`, the one it installs from.
         use DepType::{Dev, Production};
+        let declaring = |declared: &[(DepType, &str)]| {
+            let mut manifest = make_manifest(&[]);
+            for (section, spec) in declared {
+                let into = match section {
+                    Dev => &mut manifest.dev_dependencies,
+                    _ => &mut manifest.dependencies,
+                };
+                into.insert("foo".into(), spec.to_string());
+            }
+            manifest
+        };
         let check = |recorded: &[(DepType, &str)], declared: &[(DepType, &str)]| {
+            let entry = crate::npm::project_fields(".", &declaring(recorded));
             let graph = LockfileGraph {
                 importers: [(
                     ".".to_string(),
@@ -3952,24 +3875,10 @@ mod drift_tests {
                     }],
                 )]
                 .into(),
-                recorded_declarations: [(
-                    ".".to_string(),
-                    recorded
-                        .iter()
-                        .map(|(section, spec)| ((*section, "foo".to_string()), spec.to_string()))
-                        .collect(),
-                )]
-                .into(),
+                recorded_projects: [(".".to_string(), entry)].into(),
                 ..Default::default()
             };
-            let mut manifest = make_manifest(&[]);
-            for (section, spec) in declared {
-                let into = match section {
-                    Dev => &mut manifest.dev_dependencies,
-                    _ => &mut manifest.dependencies,
-                };
-                into.insert("foo".into(), spec.to_string());
-            }
+            let manifest = declaring(declared);
             let manifests = [(".".to_string(), manifest)];
             let projects = Projects::unlinked(&manifests);
             let installed = graph.check_drift_workspace_for_kind(
@@ -3981,7 +3890,7 @@ mod drift_tests {
                 LockfileKind::Npm,
             );
             assert_eq!(installed, DriftStatus::Fresh, "{recorded:?}, {declared:?}");
-            graph.check_declarations_drift(projects)
+            graph.check_projects_drift(LockfileKind::Npm, projects, false)
         };
         let both = [(Production, "^1"), (Dev, "^2")];
         assert_eq!(check(&both[..], &both[..]), DriftStatus::Fresh);
@@ -3995,6 +3904,155 @@ mod drift_tests {
                 "recorded {recorded:?}, declared {declared:?}"
             );
         }
+    }
+
+    /// Whatever a lockfile copies from a `package.json`, a change to it is noticed twice:
+    /// by the comparison with the lockfile, which is up to date after a write, and
+    /// before that by the digest that lets an install end early.
+    #[test]
+    fn a_change_to_any_field_a_lockfile_copies_from_a_project_is_noticed() {
+        use serde_json::{Value, json};
+        let full = json!({
+            "name": "@acme/app",
+            "version": "1.2.3",
+            "license": { "type": "MIT" },
+            "engines": ["node >= 20"],
+            "os": "linux",
+            "cpu": ["x64"],
+            "libc": "glibc",
+            "funding": "https://example.com/fund",
+            "deprecated": "use another one",
+            "bin": "cli.js",
+            "scripts": { "install": "node install.js" },
+            "workspaces": ["packages/*"],
+            "dependencies": { "a": "1.0.0" },
+            "devDependencies": { "b": "1.0.0" },
+            "optionalDependencies": { "c": "1.0.0" },
+            "peerDependencies": { "d": "1.0.0", "e": "1.0.0" },
+            "peerDependenciesMeta": { "d": {}, "e": { "optional": true } },
+            "bundleDependencies": true,
+            "acceptDependencies": { "a": "2.0.0" },
+        });
+        let mut folder = full.clone();
+        folder.as_object_mut().unwrap().remove("bin");
+        folder["directories"] = json!({ "bin": "bin" });
+        let bun = [
+            "name",
+            "version",
+            "bin",
+            "peerDependencies",
+            "peerDependenciesMeta",
+        ];
+        let bun_folder = ["directories"];
+        let all: Vec<&str> = full
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for (kind, importer, package, copied) in [
+            (LockfileKind::Npm, ".", &full, &all[..]),
+            (LockfileKind::Npm, "packages/app", &full, &all[..]),
+            (LockfileKind::Bun, ".", &full, &bun[3..]),
+            (LockfileKind::Bun, "packages/app", &full, &bun[..]),
+            (LockfileKind::Bun, "packages/app", &folder, &bun_folder[..]),
+        ] {
+            let project = tempfile::TempDir::new().unwrap();
+            let parsed = |package: &Value| -> aube_manifest::PackageJson {
+                serde_json::from_value(package.clone()).unwrap()
+            };
+            let mut packages = BTreeMap::from([(".", json!({ "name": "root" }))]);
+            packages.insert(importer, package.clone());
+            for (dir, package) in &packages {
+                let dir = project.path().join(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("package.json"), package.to_string()).unwrap();
+            }
+            let importers = packages.keys().map(|dir| (dir.to_string(), Vec::new()));
+            let graph = LockfileGraph {
+                importers: importers.collect(),
+                packages: member_link(importer, "@acme/app"),
+                ..Default::default()
+            };
+            let root = parsed(&packages["."]);
+            crate::write_lockfile_as(project.path(), &graph, &root, kind).unwrap();
+            let written = crate::parse_lockfile(project.path(), &root).unwrap();
+            let check = |package: &Value| {
+                let manifests = [(importer.to_string(), parsed(package))];
+                let read = |path: &Path| aube_manifest::PackageJson::from_path(path).ok();
+                let projects = Projects {
+                    root: project.path(),
+                    manifests: &manifests,
+                    read: &read,
+                };
+                assert_eq!(written.unlisted_project(&manifests), None);
+                written.check_projects_drift(kind, projects, false)
+            };
+            assert_eq!(check(package), DriftStatus::Fresh, "{kind:?} {importer}");
+            for field in package.as_object().unwrap().keys() {
+                let mut changed = package.clone();
+                changed.as_object_mut().unwrap().remove(field);
+                let stale = check(&changed) != DriftStatus::Fresh;
+                let expected = copied.contains(&field.as_str());
+                assert!(stale || !expected, "{kind:?} {importer}: {field}");
+                let digest = aube_util::hash::manifest_install_shape_digest;
+                assert!(
+                    !stale || digest(package) != digest(&changed),
+                    "{kind:?} {importer}: {field} is not in the digest"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_npm_records_in_another_form_has_not_changed() {
+        let project = tempfile::TempDir::new().unwrap();
+        // npm lists the commands in the folder, and `lib` is a submodule nobody checked out.
+        let lock = r#"{
+  "name": "app",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "dependencies": { "lib": "file:lib" },
+      "devDependencies": {},
+      "bin": { "tool": "commands/tool" }
+    },
+    "lib": { "version": "1.0.0", "license": "MIT" },
+    "node_modules/lib": { "resolved": "lib", "link": true }
+  }
+}"#;
+        std::fs::write(project.path().join("package-lock.json"), lock).unwrap();
+        let root: aube_manifest::PackageJson = serde_json::from_value(serde_json::json!({
+            "name": "app",
+            "version": "",
+            "dependencies": { "lib": "file:lib" },
+            "devDependencies": {},
+            "directories": { "bin": "commands" },
+        }))
+        .unwrap();
+        let graph = crate::parse_lockfile(project.path(), &root).unwrap();
+        assert!(graph.recorded_projects.contains_key("lib"));
+        let manifests = [(".".to_string(), root)];
+        let projects = Projects::unlinked(&manifests);
+        let found = graph.check_projects_drift(LockfileKind::Npm, projects, false);
+        assert_eq!(found, DriftStatus::Fresh);
+    }
+
+    /// The link a lockfile has for the workspace's member `name` at `dir`.
+    fn member_link(dir: &str, name: &str) -> BTreeMap<String, LockedPackage> {
+        let link = LocalSource::Link(dir.into());
+        let dep_path = link.dep_path(name);
+        let package = LockedPackage {
+            name: name.to_string(),
+            version: "1.2.3".to_string(),
+            dep_path: dep_path.clone(),
+            local_source: Some(link),
+            ..Default::default()
+        };
+        let package = (dir != ".").then_some((dep_path, package));
+        package.into_iter().collect()
     }
 
     #[test]

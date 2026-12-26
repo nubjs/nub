@@ -1,4 +1,5 @@
 mod allowed_sources;
+mod asked;
 mod builder;
 mod catalog;
 mod conversion;
@@ -31,6 +32,7 @@ mod types;
 mod workspace_spec;
 
 pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse_new_source};
+pub use asked::unasked_dependency;
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,

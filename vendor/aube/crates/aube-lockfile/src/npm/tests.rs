@@ -6536,14 +6536,15 @@ fn test_a_member_s_link_to_another_member_is_its_own_edge() {
             [(link.to_string(), Dev, Some("packages/b".to_string()))],
             "{fixture}"
         );
-        let recorded: BTreeMap<(DepType, String), String> = recorded
-            .iter()
-            .map(|(section, name, spec)| ((*section, name.to_string()), spec.to_string()))
-            .collect();
-        assert_eq!(
-            graph.recorded_declarations["packages/a"], recorded,
-            "{fixture}"
-        );
+        let entry = &graph.recorded_projects["packages/a"];
+        for (section, field) in [(Production, "dependencies"), (Dev, "devDependencies")] {
+            let declared = recorded.iter().filter(|(of, ..)| *of == section);
+            let declared: serde_json::Map<_, _> = declared
+                .map(|(_, name, spec)| (name.to_string(), serde_json::json!(spec)))
+                .collect();
+            let recorded = entry.get(field).and_then(|it| it.as_object());
+            assert_eq!(recorded.cloned().unwrap_or_default(), declared, "{fixture}");
+        }
         if rewrite {
             assert_writes_native_npm(&path, &manifest);
         }
@@ -7827,6 +7828,42 @@ proptest::proptest! {
             .map(|dep| dep.name.as_str())
             .collect();
         proptest::prop_assert_eq!(rows, ["is-number"], "{}", spec);
+    }
+}
+
+/// npm links the folder that a project's manifest names, wherever its lockfile has the
+/// link going, and the manifest can have the whole path.
+#[test]
+fn a_link_leads_to_the_folder_that_the_manifest_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let content = r#"{
+  "name": "root",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "root" },
+    "libs/lib": { "version": "1.0.0" },
+    "node_modules/lib": { "resolved": "../lib", "link": true }
+  }
+}"#;
+    std::fs::write(&path, content).unwrap();
+    let whole = tmp.path().join("libs").join("lib").display().to_string();
+    let declared = [
+        "./libs/lib",
+        "file:libs/lib",
+        &whole,
+        &format!("file:{whole}"),
+    ];
+    for spec in declared.map(String::from) {
+        let manifest = aube_manifest::PackageJson {
+            dependencies: [("lib".to_string(), spec.clone())].into(),
+            ..Default::default()
+        };
+        let projects = [(".".to_string(), manifest.clone())];
+        let graph = parse_for_projects(&path, &manifest, &projects, &[]).unwrap();
+        let lib = &graph.packages[&graph.importers["."][0].dep_path];
+        let link = LocalSource::Link("libs/lib".into());
+        assert_eq!(lib.local_source, Some(link), "{spec}");
     }
 }
 

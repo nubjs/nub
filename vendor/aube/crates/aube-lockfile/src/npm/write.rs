@@ -1,3 +1,4 @@
+use crate::recorded_projects::ChangedField;
 use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -61,18 +62,22 @@ fn npm_key_order(a: &str, b: &str) -> std::cmp::Ordering {
 /// object, each group in [`npm_key_order`].
 struct NpmJson<'v>(&'v serde_json::Value);
 
+/// The order of two keys of an object in [`NpmJson`].
+fn in_npm_order(
+    (a, a_value): (&String, &serde_json::Value),
+    (b, b_value): (&String, &serde_json::Value),
+) -> std::cmp::Ordering {
+    let objects_last = a_value.is_object().cmp(&b_value.is_object());
+    objects_last.then_with(|| npm_key_order(a, b))
+}
+
 impl Serialize for NpmJson<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(NpmJson)),
             serde_json::Value::Object(map) => {
                 let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_by(|(a, a_value), (b, b_value)| {
-                    a_value
-                        .is_object()
-                        .cmp(&b_value.is_object())
-                        .then_with(|| npm_key_order(a, b))
-                });
+                entries.sort_by(|a, b| in_npm_order(*a, *b));
                 serializer.collect_map(
                     entries
                         .into_iter()
@@ -505,6 +510,147 @@ fn manifest_metadata(manifest: &aube_manifest::PackageJson) -> WriteNpmPackage<'
     PkgMeta::manifest(manifest).into()
 }
 
+/// npm's entry for the project in `dir`, `""` for the root. All of it comes from the
+/// project's `package.json`.
+fn project_entry<'a>(dir: &str, manifest: &'a aube_manifest::PackageJson) -> WriteNpmPackage<'a> {
+    let (dependencies, dev_dependencies, optional_dependencies) = declared_sections(manifest);
+    let text = |field: &'a Option<String>| field.as_deref().filter(|text| !text.is_empty());
+    WriteNpmPackage {
+        name: text(&manifest.name).filter(|name| dir.is_empty() || *name != folder_name(dir)),
+        version: text(&manifest.version),
+        dependencies,
+        dev_dependencies,
+        optional_dependencies,
+        ..manifest_metadata(manifest)
+    }
+}
+
+/// The name npm gives a package in the folder `dir` that has none of its own
+/// (`@npmcli/name-from-folder`), a scope's folder included. It leaves that name out of a
+/// project's entry.
+pub fn folder_name(dir: &str) -> &str {
+    let (parent, base) = dir.rsplit_once('/').unwrap_or(("", dir));
+    let scope = parent.rsplit('/').next().unwrap_or(parent);
+    let scoped = scope.starts_with('@').then_some(scope.len() + 1);
+    &dir[dir.len() - base.len() - scoped.unwrap_or(0)..]
+}
+
+/// The keys [`project_entry`] fills. Any other says where npm put the project and what
+/// reaches it, or is one a later npm added, which Nub would drop and npm put back.
+const PROJECT_KEYS: [&str; 19] = [
+    "name",
+    "version",
+    "workspaces",
+    "acceptDependencies",
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "bundleDependencies",
+    "bin",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "license",
+    "funding",
+    "deprecated",
+    "hasInstallScript",
+];
+
+/// What the `entry` of the project in `dir` says of its `package.json`. A name the entry
+/// leaves out is the folder's; npm writes it all the same where a new lockfile links
+/// the folder under another one. An empty `devDependencies`, which npm copies, is none.
+pub(super) fn recorded_fields(
+    dir: &str,
+    mut entry: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let is_empty = |value: &serde_json::Value| value.as_object().is_some_and(|it| it.is_empty());
+    entry.retain(|key, value| PROJECT_KEYS.contains(&key.as_str()) && !is_empty(value));
+    if !dir.is_empty() {
+        entry
+            .entry("name")
+            .or_insert_with(|| folder_name(dir).into());
+    }
+    entry
+}
+
+/// What npm's lockfile records of the project at `importer` with this `package.json`, as
+/// [`LockfileGraph::recorded_projects`] has it.
+pub(crate) fn project_fields(
+    importer: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> serde_json::Map<String, serde_json::Value> {
+    let dir = if importer == "." { "" } else { importer };
+    match serde_json::to_value(project_entry(dir, manifest)) {
+        Ok(serde_json::Value::Object(entry)) => recorded_fields(dir, entry),
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// The fields of `package.json` that no longer say what npm's lockfile has `recorded` of
+/// the project at `importer`.
+pub(crate) fn changed_fields<'a>(
+    importer: &'a str,
+    manifest: &aube_manifest::PackageJson,
+    recorded: &'a serde_json::Map<String, serde_json::Value>,
+) -> Vec<ChangedField<'a>> {
+    let now = project_fields(importer, manifest);
+    // npm lists the commands in the folder `directories.bin` names, and Nub writes none.
+    let folder = || manifest.extra.get("directories")?.get("bin");
+    let lists_a_folder = !now.contains_key("bin") && folder().is_some();
+    let compared = PROJECT_KEYS
+        .into_iter()
+        .filter(|key| !(*key == "bin" && lists_a_folder));
+    let changed = compared.filter(|key| now.get(*key) != recorded.get(*key));
+    changed
+        .map(|field| ChangedField {
+            importer,
+            field,
+            recorded: recorded.get(field),
+            now: now.get(field).cloned(),
+        })
+        .collect()
+}
+
+/// `text`, npm's lockfile at `path`, with the `changed` fields as they are now. The rest
+/// of the file stays, an older `lockfileVersion` included. It is indented as npm does it.
+pub(crate) fn with_fields(path: &Path, text: &str, changed: &[ChangedField<'_>]) -> Option<String> {
+    type Object = serde_json::Map<String, serde_json::Value>;
+    let set = |object: &mut Object, change: &ChangedField<'_>| {
+        match &change.now {
+            Some(value) => object.insert(change.field.to_string(), value.clone()),
+            None => object.remove(change.field),
+        };
+        let mut entries: Vec<_> = std::mem::take(object).into_iter().collect();
+        entries.sort_by(|(a, a_value), (b, b_value)| in_npm_order((a, a_value), (b, b_value)));
+        object.extend(entries);
+    };
+    let mut lock: Object = serde_json::from_str(text).ok()?;
+    for change in changed {
+        let root = change.importer == ".";
+        if root && matches!(change.field, "name" | "version") {
+            set(&mut lock, change);
+        }
+        let dir = if root { "" } else { change.importer };
+        let entry = lock.get_mut("packages")?.get_mut(dir)?;
+        set(entry.as_object_mut()?, change);
+    }
+    aube_manifest::serialize_json_with_style(&lock, &json_style(path)).ok()
+}
+
+/// As npm formats the lockfile at `path`: indented as the project's `package.json` is, with
+/// its line ending, whatever the lockfile it replaces had, and a last newline.
+fn json_style(path: &Path) -> aube_manifest::JsonStyle {
+    aube_util::package_json::read(path.with_file_name("package.json"))
+        .map(|manifest| aube_manifest::JsonStyle {
+            trailing_newline: true,
+            ..aube_manifest::detect_json_style(&manifest)
+        })
+        .unwrap_or_default()
+}
+
 /// npm's entry for a package it finds inside a bundling package's tarball,
 /// whose `package.json` sits in the directory `folder` names: what it copies
 /// from any `package.json` it reads from disk ([`manifest_metadata`]), the
@@ -643,18 +789,7 @@ pub(crate) fn render(
 
     // Root importer entry — mirrors the manifest's dep fields, plus what npm
     // copies across from the project's own `package.json`.
-    let (dependencies, dev_dependencies, optional_dependencies) = declared_sections(manifest);
-    packages.insert(
-        root_key.to_string(),
-        WriteNpmPackage {
-            name: manifest.name.as_deref(),
-            version: manifest.version.as_deref(),
-            dependencies,
-            dev_dependencies,
-            optional_dependencies,
-            ..manifest_metadata(manifest)
-        },
-    );
+    packages.insert(root_key.to_string(), project_entry(root_key, manifest));
 
     // npm records a link as a pair, the link and an entry under the path of the
     // directory it points at:
@@ -688,32 +823,15 @@ pub(crate) fn render(
     }
 
     for (importer_path, importer_roots) in graph.importers.iter().filter(|(path, _)| *path != ".") {
-        let linked = workspace_package_for_importer(graph, importer_path);
-        let disk_manifest = member_manifests.get(importer_path.as_str());
-        let Some(member_name) = importer_name(graph, &member_manifests, importer_path) else {
-            // No identity anywhere (no link package, no/anonymous
-            // manifest on disk) — can't emit a coherent member entry.
-            continue;
-        };
-        // Its own file says what the project is. The link in the graph stands in for one
-        // that can't be read: bun.lock has a path for a version there, and no peers.
-        let own = disk_manifest.filter(|own| own.name.is_some() || own.version.is_some());
-        let member_version = match own {
-            Some(own) => own.version.as_deref(),
-            None => linked.and_then(|link| link.recorded_version()),
-        };
-        let peer_dependencies = match (own, linked) {
-            (Some(own), _) => borrow_map(&own.peer_dependencies),
-            (None, Some(link)) => borrow_map(&link.peer_dependencies),
-            (None, None) => BTreeMap::new(),
-        };
-
-        // As its `package.json` declares them, like every directory entry;
-        // from the graph only where that cannot be read.
-        let (dependencies, dev_dependencies, optional_dependencies) = match disk_manifest {
-            Some(manifest) => declared_sections(manifest),
-            None => {
-                let (mut dependencies, dev, optional) =
+        let manifest = member_manifests.get(importer_path.as_str());
+        let entry = match (
+            manifest,
+            workspace_package_for_importer(graph, importer_path),
+        ) {
+            (Some(manifest), _) => project_entry(importer_path, manifest),
+            // Its file can't be read, so the graph has to do.
+            (None, Some(link)) => {
+                let (mut dependencies, dev_dependencies, optional_dependencies) =
                     dep_sections_from_direct_deps(importer_roots);
                 // The member's synthesized peer is listed under
                 // `peerDependencies` only, as npm writes it.
@@ -722,39 +840,21 @@ pub(crate) fn render(
                         .iter()
                         .any(|dep| dep.name == *name && synthesized_peer(importer_path, dep))
                 });
-                (dependencies, dev, optional)
+                WriteNpmPackage {
+                    dependencies,
+                    dev_dependencies,
+                    optional_dependencies,
+                    peer_dependencies: borrow_map(&link.peer_dependencies),
+                    ..linked_entry(importer_path, link)
+                }
             }
+            (None, None) => continue,
         };
-        // npm names a member entry only when the package name differs from
-        // the directory's basename (`packages/browsers` → `@puppeteer/browsers`
-        // carries one, `packages/puppeteer` does not), measured on real
-        // lockfiles; always writing it churns every plainly named member.
-        let dir_name = importer_path.rsplit('/').next().unwrap_or(importer_path);
+        // A `file:` directory's entry is a member's, flagged by what reaches it.
         let entry = if file_links.contains(importer_path.as_str()) {
-            // A `file:` directory's entry is npm's for a linked directory,
-            // copied from its `package.json` and flagged by what reaches it.
-            WriteNpmPackage {
-                dependencies,
-                dev_dependencies,
-                optional_dependencies,
-                ..links.entry(
-                    importer_path,
-                    member_name,
-                    member_version,
-                    disk_manifest,
-                    flags_at(importer_path),
-                )
-            }
+            links.flagged(importer_path, manifest, entry, flags_at(importer_path))
         } else {
-            WriteNpmPackage {
-                name: (member_name != dir_name).then_some(member_name),
-                version: member_version,
-                dependencies,
-                dev_dependencies,
-                optional_dependencies,
-                peer_dependencies,
-                ..disk_manifest.map(manifest_metadata).unwrap_or_default()
-            }
+            entry
         };
         packages.insert(importer_path.clone(), entry);
     }
@@ -911,15 +1011,7 @@ pub(crate) fn render(
         packages,
     };
 
-    // As npm formats it: indented as the project's `package.json` is, with its
-    // line ending, whatever the lockfile it replaces had, and a last newline.
-    let style = aube_util::package_json::read(project_dir.join("package.json"))
-        .map(|manifest| aube_manifest::JsonStyle {
-            trailing_newline: true,
-            ..aube_manifest::detect_json_style(&manifest)
-        })
-        .unwrap_or_default();
-    aube_manifest::serialize_json_with_style(&doc, &style)
+    aube_manifest::serialize_json_with_style(&doc, &json_style(path))
         .map_err(|e| Error::parse(path, e.to_string()))
 }
 
@@ -1376,66 +1468,63 @@ impl LinkEntries {
         flags: Option<super::place::Flags>,
     ) -> WriteNpmPackage<'a> {
         let manifest = self.manifests.get(dir);
-        let version = match manifest {
-            Some(manifest) => manifest.version.as_deref(),
-            None => pkg.recorded_version(),
-        };
-        let mut entry = self.entry(dir, &pkg.name, version, manifest, flags);
-        if let Some(manifest) = manifest {
-            (
-                entry.dependencies,
-                entry.dev_dependencies,
-                entry.optional_dependencies,
-            ) = declared_sections(manifest);
-        }
-        entry
+        let entry = manifest.map_or_else(
+            || linked_entry(dir, pkg),
+            |manifest| project_entry(dir, manifest),
+        );
+        self.flagged(dir, manifest, entry, flags)
     }
 
-    fn entry<'a>(
+    /// The `entry` of the linked directory `path` with npm's flags. Building a lockfile
+    /// from nothing, npm also names a directory that a link gives another name than its
+    /// own, and drops that on its next write.
+    fn flagged<'a>(
         &'a self,
         path: &str,
-        name: &'a str,
-        version: Option<&'a str>,
         manifest: Option<&'a aube_manifest::PackageJson>,
+        entry: WriteNpmPackage<'a>,
         flags: Option<super::place::Flags>,
     ) -> WriteNpmPackage<'a> {
-        let name = manifest.and_then(|m| m.name.as_deref()).unwrap_or(name);
-        let dir_name = path.rsplit('/').next().unwrap_or(path);
-        // npm names the entry when the package goes by another name than its
-        // directory. Building a lockfile from nothing, it also does when a link
-        // to the directory uses another name, and drops that on its next write.
-        let renamed = name != dir_name
-            || self.fresh
-                && self
-                    .aliases
-                    .get(path)
-                    .is_some_and(|aliases| aliases.iter().any(|alias| alias != name));
+        let aliases = self.aliases.get(path).filter(|_| self.fresh);
+        let own = manifest.and_then(|manifest| manifest.name.as_deref());
+        let renamed = |own: &&str| aliases.is_some_and(|it| it.iter().any(|alias| alias != own));
         let flags = flags.unwrap_or(super::place::Flags::NONE);
         WriteNpmPackage {
-            name: renamed.then_some(name),
-            version,
+            name: entry.name.or(own.filter(renamed)),
             dev: flags.dev,
             optional: flags.optional,
             dev_optional: flags.dev_optional,
-            ..manifest.map(manifest_metadata).unwrap_or_default()
+            ..entry
         }
     }
 }
 
-/// The name an importer other than the root goes by: its `package.json`'s,
-/// else a link package's at its path. A member some project also links under
-/// an alias has a link package of each name, so a link alone cannot tell.
+/// The entry of the directory `path` where its `package.json` can't be read, from the
+/// link to it.
+fn linked_entry<'a>(path: &str, link: &'a LockedPackage) -> WriteNpmPackage<'a> {
+    WriteNpmPackage {
+        name: Some(link.name.as_str()).filter(|name| *name != folder_name(path)),
+        version: link.recorded_version(),
+        ..Default::default()
+    }
+}
+
+/// The name an importer other than the root goes by: its `package.json`'s, else
+/// its folder's, and where the file can't be read a link package's at its path. A
+/// member some project also links under an alias has a link package of each name, so
+/// a link alone cannot tell.
 fn importer_name<'a>(
     graph: &'a LockfileGraph,
     member_manifests: &'a BTreeMap<&str, aube_manifest::PackageJson>,
-    importer_path: &str,
+    importer_path: &'a str,
 ) -> Option<&'a str> {
-    member_manifests
-        .get(importer_path)
-        .and_then(|manifest| manifest.name.as_deref())
-        .or_else(|| {
-            workspace_package_for_importer(graph, importer_path).map(|pkg| pkg.name.as_str())
-        })
+    match member_manifests.get(importer_path) {
+        Some(manifest) => {
+            let own = manifest.name.as_deref().filter(|name| !name.is_empty());
+            Some(own.unwrap_or(folder_name(importer_path)))
+        }
+        None => workspace_package_for_importer(graph, importer_path).map(|pkg| pkg.name.as_str()),
+    }
 }
 
 fn workspace_package_for_importer<'a>(

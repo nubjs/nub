@@ -116,16 +116,23 @@ fn bun_project_trusts(
 }
 
 /// Record in a lockfile that is up to date otherwise what its package manager takes
-/// from `package.json` on every install: the pinned pnpm, or what a Bun project
-/// trusts.
+/// from `package.json` on every install: the fields it copies (`edited`), the pinned
+/// pnpm, or what a Bun project trusts.
 async fn sync_with_manifests(
     lockfile_dir: &std::path::Path,
     kind: aube_lockfile::LockfileKind,
     graph: &aube_lockfile::LockfileGraph,
     manifests: &[(String, aube_manifest::PackageJson)],
     manifest: &aube_manifest::PackageJson,
+    edited: Option<&aube_lockfile::EditedLockfile>,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<()> {
+    if let Some(edited) = edited {
+        edited
+            .write()
+            .map_err(miette::Report::new)
+            .wrap_err("failed to write lockfile")?;
+    }
     if kind == aube_lockfile::LockfileKind::Pnpm {
         sync_package_manager_pin(lockfile_dir, network_mode).await;
     } else if bun_project_trusts(kind, graph, manifests) {
@@ -1078,6 +1085,7 @@ async fn run_inner(
     let manifests = workspace_plan.manifests;
     let mut manifest_reads = workspace_plan.manifest_reads;
     manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
+    let left_out = workspace_plan.left_out;
     let ws_package_versions = workspace_plan.ws_package_versions;
     let ws_dirs = workspace_plan.ws_dirs;
     let lifecycle_manifests = workspace_plan.lifecycle_manifests;
@@ -1716,8 +1724,10 @@ async fn run_inner(
         read_manifest: &read_for_drift,
         recorded_settings: &settings::recorded_settings(&settings_ctx),
     })?;
+    let mut edited = None;
     if let Ok(selected) = &mut lockfile_result {
         complete_commits(&build_policy, &mut selected.graph);
+        edited = selected.edited.take();
     }
     if mode == FrozenMode::Frozen
         && let Ok(selected) = &lockfile_result
@@ -3765,6 +3775,7 @@ async fn run_inner(
             &graph,
             &manifests,
             &manifest,
+            edited.as_ref(),
             opts.network_mode,
         )
         .await?;
@@ -3786,6 +3797,7 @@ async fn run_inner(
         ws_dirs: &ws_dirs,
         manifests: &manifests,
         manifest_reads: &manifest_reads,
+        left_out: &left_out,
         manifest: &manifest,
         lifecycle_manifests: &lifecycle_manifests,
         project_hook_importers: &project_hook_importers,
