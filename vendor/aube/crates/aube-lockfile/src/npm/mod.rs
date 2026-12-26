@@ -17,6 +17,7 @@
 mod bundle;
 mod install_tree;
 mod layout;
+mod linked_peers;
 mod place;
 mod raw;
 mod read;
@@ -31,8 +32,9 @@ pub(crate) use layout::{
     build_hoist_tree, canonical_child, canonical_key_from_dep_path, check_edges, dep_path_tail,
     dep_value_as_version,
 };
+pub use linked_peers::link_peers;
 pub(crate) use read::parse_str;
-pub use read::{parse, parse_for_projects, records_extensions, unlinked_members};
+pub use read::{marks_peers, parse, parse_for_projects, records_extensions, unlinked_members};
 pub(crate) use source::local_git_source_from_resolved;
 #[cfg(test)]
 pub(crate) use write::project_fields;

@@ -513,6 +513,9 @@ pub struct InstallLayoutState {
     /// be missing. The next install links them once a build has made one.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unbuilt_links: BTreeSet<PathBuf>,
+    /// npm's `legacy-peer-deps` was on, so that the lockfile may lack peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_peer_deps: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -2256,6 +2259,14 @@ pub fn read_state_advisory_vetting_owed(project_dir: &Path) -> bool {
         .is_some_and(|state| state.advisory_vetting_owed)
 }
 
+/// See [`InstallLayoutState::legacy_peer_deps`]. False with no state: a clone's lockfile
+/// doesn't say which setting it was made with.
+pub fn read_state_legacy_peer_deps(project_dir: &Path) -> bool {
+    read_or_migrate_fresh_state(&state_dir(project_dir))
+        .and_then(|state| state.layout)
+        .is_some_and(|layout| layout.legacy_peer_deps)
+}
+
 /// Remove the install state directory. Missing state is not an error.
 ///
 /// What says the tree is current goes first: a removal cut short may not leave
@@ -2938,6 +2949,7 @@ impl InstallLayoutState {
             packages,
             gvs_nested_links,
             unbuilt_links: crate::commands::install::unbuilt_links(project_dir, layout.graph),
+            legacy_peer_deps: aube_util::engine_context().legacy_peer_deps,
         })
     }
 }
@@ -3135,6 +3147,11 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // or off makes a warm tree stale while every default project keeps its hash.
     if aube_settings::resolved::deploy_all_files(&ctx) {
         hasher.update(b"deploy_all_files=true\0");
+    }
+    // The same goes for npm's `legacy-peer-deps`, which also comes from the environment
+    // and from npm's global file.
+    if aube_util::engine_context().legacy_peer_deps {
+        hasher.update(b"legacy_peer_deps=true\0");
     }
     // enable_global_virtual_store is Option<bool>. Debug format keeps
     // None/Some(true)/Some(false) distinct which matters because Some(false)
@@ -3844,6 +3861,7 @@ mod tests {
                 )]),
                 gvs_nested_links: None,
                 unbuilt_links: BTreeSet::new(),
+                legacy_peer_deps: false,
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
@@ -3906,6 +3924,7 @@ mod tests {
             )]),
             gvs_nested_links: None,
             unbuilt_links: BTreeSet::new(),
+            legacy_peer_deps: false,
         };
 
         assert_eq!(verify_install_layout(&project_dir, Some(&state)), None);
@@ -4094,6 +4113,7 @@ mod tests {
             packages: BTreeMap::new(),
             gvs_nested_links: None,
             unbuilt_links: BTreeSet::new(),
+            legacy_peer_deps: false,
         };
 
         assert_eq!(
@@ -4124,6 +4144,7 @@ mod tests {
                 "../../child@1.0.0/node_modules/child".to_string(),
             )])),
             unbuilt_links: BTreeSet::new(),
+            legacy_peer_deps: false,
         };
         assert!(gvs_nested_links_are_current(&project_dir, &state));
 
@@ -4530,6 +4551,7 @@ mod tests {
                 packages: BTreeMap::new(),
                 gvs_nested_links: None,
                 unbuilt_links: BTreeSet::new(),
+                legacy_peer_deps: false,
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),

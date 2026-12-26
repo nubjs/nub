@@ -239,6 +239,22 @@ Bun 1.4.0 and 1.5.0 agree on all of this. Bun 1.1.45 and 1.2.23 give a peer the 
 
 `bun_peer_range` on [[vendor/aube/crates/aube-manifest/src/lib.rs#PackageJson]] is the rule. The resolver asks it for the peers of projects and packages, and [[vendor/aube/crates/aube-workspace/src/graph.rs#ProjectGraph]] for the order that projects run in, so that a project's edge leads where its link does. A `bun.lock` has no row for an optional peer, so its reader links one that leads to a project.
 
+### npm's `legacy-peer-deps`
+
+With this setting npm builds no peer edges at all, for a package or a project. It installs no peer, reports no conflict, and places every package as if nothing declared one.
+
+A package then loads what its place in npm's tree leads to, in any version. That can be a copy an unrelated package brought. Where `plugin` peers on `host` 1, npm 11 and 12 agree on all of these:
+
+| The project has | npm's tree holds | `plugin` loads |
+| --- | --- | --- |
+| `plugin` | No `host` | None |
+| `plugin` and `host` 2 | `host` 2 at the root | 2 |
+| `plugin`, and a package that depends on `host` 2 | The same | 2 |
+
+So under [[vendor/aube/crates/aube-util/src/engine_context.rs#EngineContext]]'s `legacy_peer_deps` a graph has no peer edges, whether an install resolved it or read it from `package-lock.json`. npm's placement and the lockfile follow from that. The isolated layout gets its links in the last step before linking: [[vendor/aube/crates/aube-lockfile/src/npm/linked_peers.rs#link_peers]] looks each peer up from the places the package has in npm's tree. npm's own `install-strategy=linked` does the same under this setting. When two places of one version find different copies, each gets an entry of its own.
+
+npm marks an entry with `peer: true` when only a peer leads to it, and writes no such mark under the setting. A lockfile with one was therefore made without the setting, and an install that has it on resolves again. In the other direction the file says nothing, so the install state records whether the last install had the setting on.
+
 ## A project's own peers
 
 What a project itself has in `peerDependencies`, and in no other section, is installed by some package managers and not by others.
@@ -305,5 +321,6 @@ Revision history.
 - 2026-12-23 — Added where a peer that only a `bun.lock` leads to can come from, and where Bun looks for an archive.
 - 2026-12-23 — Added which of its own peers a project gets from each package manager, and that a conversion adds them.
 - 2026-12-24 — Added what a peer on the name of a project takes in a Bun workspace.
+- 2026-12-24 — Added npm's `legacy-peer-deps`.
 - 2026-12-24 — Added what `linkWorkspacePackages = false` does to a `bun.lock` that has the link.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.

@@ -798,6 +798,17 @@ pub fn peer_pass_for_import(
     )
 }
 
+/// Give the packages of a graph read from npm's, Yarn's or Bun's lockfile the peers a
+/// resolve gives them. Such a lockfile records each package as its manifest declares it,
+/// so the peers `extensions` add on a resolve are added again here.
+pub fn repair_lockfile_peers(graph: &mut LockfileGraph, extensions: &[PackageExtension]) {
+    let by_name = crate::package_ext::extensions_by_name(extensions);
+    for pkg in graph.packages.values_mut() {
+        let extensions = by_name.get(pkg.registry_name()).into_iter().flatten();
+        crate::package_ext::repair_locked_peers(pkg, extensions.copied());
+    }
+}
+
 /// Resolve the peers of a graph read from a lockfile that records no peer
 /// contexts, the way a fresh resolve does on its way out. `filter` drops what
 /// isn't wanted: after the hoist, because bun keeps a peer nothing else depends
@@ -807,8 +818,7 @@ pub fn peer_pass_for_import(
 /// With `lockfile_per_project` each project is alone in it: a package finds a peer
 /// among those of its project, never in another one.
 ///
-/// Such a lockfile records each package as its manifest declares it, so the
-/// peers `extensions` add on a resolve are added again here.
+/// Its packages get their peers back first ([`repair_lockfile_peers`]).
 pub fn resolve_lockfile_peers(
     mut graph: LockfileGraph,
     project_dir: &std::path::Path,
@@ -817,11 +827,7 @@ pub fn resolve_lockfile_peers(
     extensions: &[PackageExtension],
     mut filter: impl FnMut(&mut LockfileGraph),
 ) -> LockfileGraph {
-    let by_name = crate::package_ext::extensions_by_name(extensions);
-    for pkg in graph.packages.values_mut() {
-        let extensions = by_name.get(pkg.registry_name()).into_iter().flatten();
-        crate::package_ext::repair_locked_peers(pkg, extensions.copied());
-    }
+    repair_lockfile_peers(&mut graph, extensions);
     let options = &PeerContextOptions {
         hoisting: PeerHoisting::Placed,
         ..*options

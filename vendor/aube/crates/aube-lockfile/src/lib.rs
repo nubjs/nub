@@ -59,6 +59,7 @@ use aube_util::overrides::OverrideMap;
 use aube_util::pkg::PlainRanges;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 /// A package's `os`, `cpu` or `libc`: the string entries a platform check
 /// reads, and the declared value npm's lockfile copies.
@@ -2069,6 +2070,14 @@ impl LockfileGraph {
     /// Get a package by its dep_path key.
     pub fn get_package(&self, dep_path: &str) -> Option<&LockedPackage> {
         self.packages.get(dep_path)
+    }
+
+    /// Whether the graph has the package a lockfile keeps under `locked`, or one of the
+    /// entries it was split into ([`locked_key`]).
+    pub fn holds(&self, locked: &str) -> bool {
+        let from = (Bound::Included(locked), Bound::Unbounded);
+        let next = self.packages.range::<str, _>(from).next();
+        next.is_some_and(|(key, _)| locked_key(key) == locked)
     }
 
     /// The key of the package that `parent.dependencies[name] == value` leads

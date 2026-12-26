@@ -81,8 +81,11 @@ impl LockfileGraph {
             let dependencies =
                 crate::declared_dependencies(manifest, ignored, precedence, |_| false)
                     .map(|dep| (dep.name, dep.range, Some(dep.section)));
-            let peers = manifest
-                .non_optional_peer_dependencies()
+            // npm's `legacy-peer-deps` installs none.
+            let peers = (self.settings.auto_install_peers)
+                .then(|| manifest.non_optional_peer_dependencies())
+                .into_iter()
+                .flatten()
                 .filter(|(name, _)| {
                     !manifest.dependencies.contains_key(*name)
                         && !manifest.dev_dependencies.contains_key(*name)

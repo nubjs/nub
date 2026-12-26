@@ -716,14 +716,16 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         // When the early pass already produced the leaf map for
         // `graph_for_link`, reuse it here as long as it covers every
         // dep_path in the writeback `graph`. Any miss falls back to a
-        // fresh compute over `graph`.
+        // fresh compute over `graph`. Under npm's `legacy-peer-deps` only
+        // the linked graph has the links to peers, so it always holds.
         let (package_content_hashes, package_subtree_hashes, graph_lthash) = if scoped {
             (BTreeMap::new(), BTreeMap::new(), String::new())
         } else {
             let package_content_hashes = current_leaf_hashes
                 .filter(|leaf| {
-                    leaf.len() == graph.packages.len()
-                        && graph.packages.keys().all(|k| leaf.contains_key(k))
+                    aube_util::engine_context().legacy_peer_deps
+                        || leaf.len() == graph.packages.len()
+                            && graph.packages.keys().all(|k| leaf.contains_key(k))
                 })
                 .unwrap_or_else(|| delta::compute_package_hashes(graph, &patch_hashes, cwd));
             let package_subtree_hashes = current_subtree_hashes.unwrap_or_else(|| {
@@ -931,7 +933,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             virtual_store_dir_max_length,
             std::time::Duration::from_secs(modules_cache_max_age_minutes.saturating_mul(60)),
             || {
-                let projects = graph.importers.keys().filter(|_| scoped);
+                // `graph` doesn't name the entries that `npm::link_peers` splits a version into.
+                let split = aube_util::engine_context().legacy_peer_deps;
+                let projects = graph.importers.keys().filter(|_| scoped || split);
                 let links = projects.flat_map(|importer| {
                     let dir = importer_project_dir(cwd, importer).join(modules_dir_name);
                     packages_in(&dir).into_iter().map(|(_, link)| link)
@@ -992,7 +996,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // `--reporter=append-only` skip the progress object but still get the
     // dependency summary; silent and ndjson stay machine-clean.
     if !install_is_noop && should_print_human_install_summary() {
-        print_direct_dependency_summary(cwd, graph_for_link, manifests, direct_dep_info);
+        print_direct_dependency_summary(cwd, graph_for_link, graph, manifests, direct_dep_info);
     }
     // The embedder's report slot. Placed here so a host's own end-of-install
     // block lands above the success line rather than after it. Inert with no

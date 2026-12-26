@@ -57,6 +57,7 @@ impl Resolver {
             highest_locked_version: false,
             archives_by_version: false,
             missing_integrity_read: false,
+            peers_unlocked: false,
             preferred_versions: BTreeMap::new(),
             registries_in_keys: false,
             kept_versions: BTreeMap::new(),
@@ -135,6 +136,7 @@ impl Resolver {
                 highest_locked_version: false,
                 archives_by_version: false,
                 missing_integrity_read: false,
+                peers_unlocked: false,
                 preferred_versions: BTreeMap::new(),
                 registries_in_keys: false,
                 kept_versions: BTreeMap::new(),
@@ -502,6 +504,13 @@ impl Resolver {
     /// its archive there, so the lockfile has them under that version, as pnpm's does.
     pub fn with_archives_by_version(mut self, value: bool) -> Self {
         self.archives_by_version = value;
+        self
+    }
+
+    /// Whether each locked package gets its peers as a fresh one does, for a lockfile that
+    /// npm made with `legacy-peer-deps` once the setting is off.
+    pub fn with_peers_unlocked(mut self, value: bool) -> Self {
+        self.peers_unlocked = value;
         self
     }
 

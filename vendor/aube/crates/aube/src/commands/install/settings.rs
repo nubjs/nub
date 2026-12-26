@@ -109,8 +109,11 @@ fn map_resolution_mode(
 /// Takes the context by reference instead of re-reading the files
 /// so the caller can share one read of `pnpm-workspace.yaml` across
 /// this resolve, the drift check, and the build-policy load.
+///
+/// npm's `legacy-peer-deps` turns it off, whatever else asks for it.
 pub(super) fn resolve_auto_install_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::auto_install_peers(ctx)
+    !aube_util::engine_context().legacy_peer_deps
+        && aube_settings::resolved::auto_install_peers(ctx)
 }
 
 /// Resolve `excludeLinksFromLockfile` from `.npmrc` / workspace yaml.
@@ -481,8 +484,10 @@ pub(crate) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCt
 /// Resolve `strictPeerDependencies` from `.npmrc` / workspace yaml.
 /// When true, any peer the resolver couldn't satisfy (missing or
 /// out-of-range) fails the install instead of only printing a warning.
+/// Under npm's `legacy-peer-deps` there is none to satisfy.
 pub(super) fn resolve_strict_peer_dependencies(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::strict_peer_dependencies(ctx)
+    !aube_util::engine_context().legacy_peer_deps
+        && aube_settings::resolved::strict_peer_dependencies(ctx)
 }
 
 /// Resolved `peersSuffixMaxLength` — cap on lockfile peer-ID suffix byte

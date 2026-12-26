@@ -1317,6 +1317,29 @@ pub fn npmrc_home() -> Option<PathBuf> {
     aube_util::engine_context().npmrc_home.dir()
 }
 
+/// Whether npm has `legacy-peer-deps` on for the project at `project_dir`: from the
+/// environment, or else from the files as [`load_npmrc_entries`] orders them.
+pub fn npm_legacy_peer_deps(project_dir: &Path) -> bool {
+    legacy_peer_deps_in(
+        &aube_util::env::utf8_vars(),
+        &load_npmrc_entries(project_dir),
+    )
+}
+
+/// npm keeps a value that isn't a boolean as text, and any text counts as on: `0`, `no`
+/// and a `${VAR}`, whatever it holds. An empty variable is passed over.
+pub(super) fn legacy_peer_deps_in(env: &[(String, String)], files: &[(String, String)]) -> bool {
+    let names_it = |variable: &str| {
+        let variable = variable.to_ascii_lowercase().replace('_', "-");
+        variable == "npm-config-legacy-peer-deps"
+    };
+    let from_env = env
+        .iter()
+        .rfind(|(name, value)| names_it(name) && !value.is_empty());
+    let set = from_env.or_else(|| files.iter().rfind(|(key, _)| key == "legacy-peer-deps"));
+    set.is_some_and(|(_, value)| !matches!(value.trim(), "false" | "null" | "undefined"))
+}
+
 /// The user-level `.npmrc` the engine reads: a `*_CONFIG_USERCONFIG` override,
 /// else the one in [`npmrc_home`]. For an embedder that reads the user rc itself (Nub's
 /// package-manager download) and must agree with the engine on which file it is.

@@ -475,6 +475,12 @@ pub struct EngineContext {
     /// package manager names it here.
     pub peer_hoisting: PeerHoisting,
 
+    /// Whether the project turned on npm's `legacy-peer-deps`. As far as a resolve and
+    /// npm's lockfile go, no package and no project has peers then: none is installed or
+    /// checked. A package finds whatever npm's tree has under the peer's name, in any
+    /// version, which the isolated layout links (`aube_lockfile::npm::link_peers`).
+    pub legacy_peer_deps: bool,
+
     /// Whether a range takes a `latest` it admits although that release is
     /// deprecated and it admits another that isn't, as in pnpm before 11.28.0 and
     /// Bun before 1.4.4. npm and later releases of both pass such a `latest` over.
@@ -983,6 +989,7 @@ impl Default for EngineContext {
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
             peer_hoisting: PeerHoisting::Pnpm11,
+            legacy_peer_deps: false,
             takes_deprecated_latest: false,
             tag_stand_in: TagStandIn::Pnpm,
             records_ssh_git_remote: true,

@@ -494,7 +494,15 @@ impl Resolver {
             crate::peer_context::restore_own_peers(&mut contextualized, &own_peers);
             contextualized
         };
-        let mut contextualized = if self.lockfile_per_project {
+        let mut contextualized = if aube_util::engine_context().legacy_peer_deps {
+            // Nothing to bind. What the passes below also do is leave out a package
+            // nothing reaches, and lead a project to a member rather than to the
+            // registry's copy of the same version.
+            let mut graph = hoisted;
+            member_links = link_workspace_members(&mut graph, importer_member_links);
+            graph.retain_reached();
+            graph
+        } else if self.lockfile_per_project {
             hoisted.map_projects(bind_peers)
         } else {
             bind_peers(hoisted)
