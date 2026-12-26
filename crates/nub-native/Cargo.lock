@@ -598,6 +598,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nub-output"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "nub-package-json"
 version = "0.1.0"
 dependencies = [
@@ -622,6 +629,7 @@ version = "0.1.0"
 dependencies = [
  "jsonc-parser",
  "nub-json-guard",
+ "nub-output",
  "serde_json",
 ]
 

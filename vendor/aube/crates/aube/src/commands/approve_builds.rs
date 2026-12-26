@@ -450,7 +450,7 @@ fn print_suspicion_summary(ignored: &[IgnoredEntry]) {
     if flagged.is_empty() {
         return;
     }
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = nub_output::stderr().lock();
     let _ = writeln!(
         stderr,
         "⚠ {} package(s) have lifecycle scripts that matched dangerous-shape heuristics:",

@@ -1047,6 +1047,7 @@ dependencies = [
  "nub-given-files",
  "nub-home",
  "nub-host-guard",
+ "nub-output",
  "nub-package-json",
  "num_cpus",
  "regex",
@@ -1095,6 +1096,13 @@ dependencies = [
  "nub-core",
  "sha2 0.10.9",
  "zstd",
+]
+
+[[package]]
+name = "nub-output"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

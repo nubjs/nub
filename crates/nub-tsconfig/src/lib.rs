@@ -767,7 +767,7 @@ fn report_diagnostics(config_path: &str, diags: &[String], report: Report) {
     drop(seen);
     if report == Report::Now {
         for diag in diags {
-            eprintln!("Nub: {diag}");
+            nub_output::eprintln!("Nub: {diag}");
         }
     }
 }

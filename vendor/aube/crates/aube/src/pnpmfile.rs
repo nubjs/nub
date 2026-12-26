@@ -24,6 +24,7 @@
 //! per-process overhead.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -589,16 +590,13 @@ fn spawn_stderr_forwarder(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
-        let mut stdout = tokio::io::stdout();
-        let mut stderr_w = tokio::io::stderr();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(rest) = line.strip_prefix(HOOK_STDOUT_SENTINEL) {
-                forward_hook_stdout(rest, &mut stdout, &mut stderr_w).await;
+                forward_hook_stdout(rest);
             } else if let Some(rest) = line.strip_prefix(HOOK_LOG_SENTINEL) {
-                forward_hook_log(rest, &prefix, &from, &mut stdout, &mut stderr_w).await;
+                forward_hook_log(rest, &prefix, &from);
             } else {
-                let _ = stderr_w.write_all(line.as_bytes()).await;
-                let _ = stderr_w.write_all(b"\n").await;
+                let _ = writeln!(nub_output::stderr(), "{line}");
             }
         }
     })
@@ -615,19 +613,15 @@ struct HookLogRecord {
 /// written through unchanged — this is a passthrough of the user's own
 /// output, not a log record we get to reformat. A payload we cannot
 /// decode falls back to stderr rather than being dropped.
-async fn forward_hook_stdout(
-    payload: &str,
-    stdout: &mut tokio::io::Stdout,
-    stderr_w: &mut tokio::io::Stderr,
-) {
+fn forward_hook_stdout(payload: &str) {
     match serde_json::from_str::<String>(payload) {
         Ok(text) => {
-            let _ = stdout.write_all(text.as_bytes()).await;
-            let _ = stdout.flush().await;
+            let mut stdout = nub_output::stdout().lock();
+            let _ = stdout.write_all(text.as_bytes());
+            let _ = stdout.flush();
         }
         Err(_) => {
-            let _ = stderr_w.write_all(payload.as_bytes()).await;
-            let _ = stderr_w.write_all(b"\n").await;
+            let _ = writeln!(nub_output::stderr(), "{payload}");
         }
     }
 }
@@ -641,19 +635,11 @@ struct PnpmHookLog<'a> {
     message: &'a str,
 }
 
-async fn forward_hook_log(
-    payload: &str,
-    prefix: &Path,
-    from: &Path,
-    stdout: &mut tokio::io::Stdout,
-    stderr_w: &mut tokio::io::Stderr,
-) {
+fn forward_hook_log(payload: &str, prefix: &Path, from: &Path) {
     let Ok(rec) = serde_json::from_str::<HookLogRecord>(payload) else {
         // Malformed sentinel record. Pass the original line through so
         // the user sees something rather than swallowing it silently.
-        let _ = stderr_w.write_all(HOOK_LOG_SENTINEL.as_bytes()).await;
-        let _ = stderr_w.write_all(payload.as_bytes()).await;
-        let _ = stderr_w.write_all(b"\n").await;
+        let _ = writeln!(nub_output::stderr(), "{HOOK_LOG_SENTINEL}{payload}");
         return;
     };
     if ndjson_reporter() {
@@ -665,13 +651,10 @@ async fn forward_hook_log(
             message: &rec.message,
         };
         if let Ok(s) = serde_json::to_string(&out) {
-            let _ = stdout.write_all(s.as_bytes()).await;
-            let _ = stdout.write_all(b"\n").await;
-            let _ = stdout.flush().await;
+            let _ = writeln!(nub_output::stdout(), "{s}");
         }
     } else {
-        let line = format!("[pnpmfile] {}\n", rec.message);
-        let _ = stderr_w.write_all(line.as_bytes()).await;
+        let _ = writeln!(nub_output::stderr(), "[pnpmfile] {}", rec.message);
     }
 }
 

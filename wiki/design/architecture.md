@@ -141,6 +141,14 @@ Whatever reads that pipe would then wait until the program ends, and a daemon th
 
 On every Unix a new process has all of Nub's open files until it runs its program. Linux runs no file that some process has open for writing and says "Text file busy". A script that is just starting can hold a package's file that way after Nub has written and closed it. So [[crates/nub-given-files/src/lib.rs#start]] lets a program start only once the one before it runs. Linux says that a program runs a moment before it closes the files that came with it, so a file that is still busy gets another try, for up to half a second. Scripts, Git, and the probes of Node all start through it.
 
+### An output that several programs share
+
+What Nub prints waits until the reader has room, even when another program has switched the shared output to non-blocking. Node does that to every pipe it gets, and it then holds for all programs that write to the same one.
+
+A write that finds no room fails there instead of waiting. Rust's `println!` panics on that, and text whose errors are ignored is lost. So Nub prints through [[crates/nub-output/src/lib.rs#Waiting]], which asks the system when there is room again and goes on from there. The macros of that crate replace the standard four in every crate that prints. `scripts/output-writes.test.mts` fails if something writes past it.
+
+Giving each script a pipe of its own would cover less. The program that switched the output can also be the one that started Nub, or another one in the same pipeline. It would also change the order in which a script's two outputs arrive.
+
 ## Nub from npm on Windows
 
 npm's command files start Node, which starts Nub. The npm launcher spares cmd that step with an `.exe` of the same name, which cmd prefers.

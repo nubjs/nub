@@ -43,7 +43,7 @@ pub async fn run(args: CatFileArgs) -> miette::Result<()> {
         .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
 
     // Write raw bytes — no line conversion, no trailing newline.
-    std::io::stdout()
+    nub_output::stdout()
         .write_all(&bytes)
         .into_diagnostic()
         .map_err(|e| miette!("failed to write to stdout: {e}"))?;

@@ -264,6 +264,7 @@ dependencies = [
  "mimalloc",
  "node-semver",
  "nub-given-files",
+ "nub-output",
  "pathdiff",
  "pluralizer",
  "predicates",
@@ -516,6 +517,7 @@ dependencies = [
  "libc",
  "miette",
  "nub-given-files",
+ "nub-output",
  "regex",
  "seccompiler",
  "serde",
@@ -591,6 +593,7 @@ dependencies = [
  "node-semver",
  "nub-home",
  "nub-host-guard",
+ "nub-output",
  "nub-package-json",
  "reflink-copy",
  "reqwest",
@@ -2849,6 +2852,13 @@ dependencies = [
 [[package]]
 name = "nub-host-guard"
 version = "0.1.0"
+
+[[package]]
+name = "nub-output"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "nub-package-json"

@@ -12,6 +12,11 @@
 //! lives in `src/main.rs` so embedders keep control of their own
 //! allocator.
 
+// `println!` and its siblings wait for a slow reader. Unit tests keep std's, whose text the
+// harness captures.
+#[cfg_attr(not(test), macro_use)]
+extern crate nub_output;
+
 mod argv;
 pub mod cli_args;
 pub mod command_effects;

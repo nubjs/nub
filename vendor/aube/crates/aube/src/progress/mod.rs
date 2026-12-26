@@ -1186,7 +1186,7 @@ impl InstallProgress {
             // emitted intermediate progress lines above this.
             let msg = format!("{} {}", style::egreen("✓").bold(), style::ebold(&body));
             let line = aube_prefix_line(&msg);
-            let _ = writeln!(std::io::stderr(), "{line}");
+            let _ = writeln!(nub_output::stderr(), "{line}");
             return;
         }
         if linked == 0 {
@@ -1214,7 +1214,7 @@ impl InstallProgress {
             style::edim(format_duration(elapsed)),
         );
         let line = aube_prefix_line(&msg);
-        let _ = writeln!(std::io::stderr(), "{line}");
+        let _ = writeln!(nub_output::stderr(), "{line}");
     }
 }
 
@@ -1701,7 +1701,7 @@ pub fn safe_eprintln(msg: &str) {
         clx::progress::pause();
     }
     let _: () = clx::progress::with_terminal_lock(|| {
-        let mut stderr = std::io::stderr().lock();
+        let mut stderr = nub_output::stderr().lock();
         let _ = writeln!(stderr, "{msg}");
         let _ = stderr.flush();
     });
@@ -1773,7 +1773,7 @@ impl Drop for PausingWriterGuard {
         // our bytes. `with_terminal_lock` returns `()` here; the
         // explicit annotation silences its `#[must_use]`.
         let _: () = clx::progress::with_terminal_lock(|| {
-            let mut stderr = std::io::stderr().lock();
+            let mut stderr = nub_output::stderr().lock();
             let _ = stderr.write_all(sanitized.as_bytes());
             let _ = stderr.flush();
         });

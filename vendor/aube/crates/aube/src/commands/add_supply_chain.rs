@@ -1278,7 +1278,7 @@ async fn confirm_similar_package(
 }
 
 fn prompt_similar_package(name: &str, suggestion: &PackageNameSuggestion) -> miette::Result<bool> {
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = nub_output::stderr().lock();
     writeln!(stderr, "  ⚠ {name} resembles a popular package:").ok();
     writeln!(
         stderr,
@@ -1408,7 +1408,7 @@ async fn confirm_low_download(
 }
 
 fn prompt_continue(name: &str, weekly: u64, threshold: u64) -> miette::Result<bool> {
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = nub_output::stderr().lock();
     writeln!(stderr, "  ⚠ {name} looks suspicious:").ok();
     writeln!(
         stderr,
@@ -1463,7 +1463,7 @@ async fn confirm_new_package(
 }
 
 fn prompt_new_package(name: &str, created: &str, minimum_age_minutes: u64) -> miette::Result<bool> {
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = nub_output::stderr().lock();
     writeln!(stderr, "  ⚠ {name} is a newly registered package name:").ok();
     writeln!(stderr, "    • first published {created}").ok();
     writeln!(stderr, "    • minimum age: {minimum_age_minutes} minutes").ok();

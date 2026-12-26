@@ -1,3 +1,8 @@
+// `println!` and its siblings wait for a slow reader. Unit tests keep std's, whose text the
+// harness captures.
+#[cfg_attr(not(test), macro_use)]
+extern crate nub_output;
+
 pub mod adaptive;
 pub mod age_gate;
 pub mod agent_sandbox;
