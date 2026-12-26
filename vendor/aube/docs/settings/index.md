@@ -1034,7 +1034,7 @@ workspace packages too. When true (the default), the ones they match
 get a symlink in the root's `node_modules/`, so a package can load
 them without a dependency on them. When false, they don't.
 
-An importer always gets a symlink to every workspace package it
+With either value, an importer can load every workspace package it
 depends on.
 
 ### `hoistingLimits` {#setting-hoistinglimits}
