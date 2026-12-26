@@ -13,7 +13,7 @@ inputs:
     description: "Directory holding package.json and the lockfile. Default: the checkout root."
     default: "."
   args:
-    description: "Flags for npm ci, as npm spells them: --omit=dev, --include=optional, --no-optional, --ignore-scripts, --loglevel <level>. A flag the engine does not honor fails the action; nothing falls back to npm."
+    description: "Flags for npm ci, as npm spells them: --omit=dev, --include=optional, --no-optional, --ignore-scripts, --loglevel <level>. A flag the engine does not honor makes Nub hand the install to npm, and the action fails after that."
     default: ""
   cache:
     description: "Cache Nub's store across runs, keyed on the lockfile. Set false to disable."
