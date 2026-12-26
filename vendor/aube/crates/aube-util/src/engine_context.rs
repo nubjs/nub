@@ -555,6 +555,11 @@ pub struct EngineContext {
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
 
+    /// Whether a plain install compares a `file:` folder with its row in `bun.lock`, as
+    /// Bun does from 1.4.4 on. Before, the row stayed as it was first recorded; an
+    /// embedder mirroring such a release sets it `false`.
+    pub bun_compares_folders: bool,
+
     /// Whether `pnpm-lock.yaml` records a package's `engines` as pnpm 9 to
     /// 11 do: every entry of the declared value but a `*` one, so a legacy
     /// array is recorded by index (`{'0': node >= 0.8}`), a string by
@@ -1025,6 +1030,7 @@ impl Default for EngineContext {
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,
             frozen_accepts_local_drift: false,
+            bun_compares_folders: true,
             pnpm_engines_verbatim: false,
             pnpm_records_empty_bundled_dependencies: false,
             pnpm_puts_dependencies_first: false,

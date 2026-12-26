@@ -753,10 +753,10 @@ fn lockfile_write_is_noop(
 
 /// Whether two graphs read from `kind` lockfiles, the one on disk and the one that
 /// would replace it, say the same. Both hold what a resolved graph leaves out: what
-/// the `package.json` files of a workspace's own projects say of them. The root's name
-/// alone is no reason to write: Bun leaves the old one in `bun.lock` as well. Another
-/// `lockfileVersion` is one: the flat rows Nub used to write for overrides with a parent or
-/// a range read as the same rules here, and Bun refuses them.
+/// the `package.json` files of a workspace's own projects and of `file:` folders say of
+/// them. The root's name alone is no reason to write: Bun leaves the old one in `bun.lock`
+/// as well. Another `lockfileVersion` is one: the flat rows Nub used to write for overrides
+/// with a parent or a range read as the same rules here, and Bun refuses them.
 fn records_the_same(existing: &LockfileGraph, kind: LockfileKind, new: &LockfileGraph) -> bool {
     fn project_fields(graph: &LockfileGraph) -> impl Iterator<Item = impl PartialEq> {
         let projects = graph.workspace_extra_fields.iter();
@@ -770,11 +770,22 @@ fn records_the_same(existing: &LockfileGraph, kind: LockfileKind, new: &Lockfile
             .filter(|pkg| matches!(pkg.local_source, Some(LocalSource::Link(_))))
             .map(|pkg| &pkg.peer_dependencies)
     }
+    fn folders(graph: &LockfileGraph) -> impl Iterator<Item = impl PartialEq> {
+        let packages = graph.packages.iter();
+        packages
+            .filter(|(_, pkg)| matches!(pkg.local_source, Some(LocalSource::Directory(_))))
+            .map(|(key, pkg)| {
+                let declared = (&pkg.declared_dependencies, &pkg.declared_optional);
+                let peers = (&pkg.peer_dependencies, &pkg.peer_dependencies_meta);
+                (key, declared, peers)
+            })
+    }
     lockfile_write_is_noop(existing, kind, new)
         && existing.bun_lockfile_version == new.bun_lockfile_version
         && existing.recorded_projects == new.recorded_projects
         && project_fields(existing).eq(project_fields(new))
         && project_peers(existing).eq(project_peers(new))
+        && folders(existing).eq(folders(new))
 }
 
 /// Whether `existing`, as read from the lockfile a write replaces, records of every

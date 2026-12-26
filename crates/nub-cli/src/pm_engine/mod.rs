@@ -3170,13 +3170,15 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     let frozen_accepts_local_drift = pnpm_10_or_older || pnpm_predates((11, 28, 7));
     // pnpm 11.19.0 stopped recording a declared empty `bundledDependencies`.
     let records_empty_bundled_dependencies = pnpm_10_or_older || pnpm_predates((11, 19, 0));
-    let takes_deprecated_latest = match &surface {
+    let bun_predates_1_4_4 = match &surface {
         ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
             nub_core::pm::resolve::declared_pm_version(dir, "bun")
                 .is_some_and(|version| predates(&version, (1, 4, 4)))
         }
-        _ => pnpm_10_or_older || pnpm_predates((11, 28, 0)),
+        _ => false,
     };
+    let takes_deprecated_latest =
+        bun_predates_1_4_4 || pnpm_10_or_older || pnpm_predates((11, 28, 0));
     // Nub limits the age by default, so by pnpm's rule a project that set nothing
     // would get a prerelease of a major that came out today.
     let tag_stand_in = match &surface {
@@ -3300,6 +3302,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.
         c.frozen_accepts_local_drift = frozen_accepts_local_drift;
+        c.bun_compares_folders = !bun_predates_1_4_4;
         // pnpm 12 records only the string ranges of a package's `engines`;
         // only a declared pnpm 9 to 11 pin selects the verbatim record.
         c.pnpm_engines_verbatim =
