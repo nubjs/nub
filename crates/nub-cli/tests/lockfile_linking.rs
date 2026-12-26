@@ -6551,6 +6551,245 @@ fn installs_that_need_the_same_build_run_it_once() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "start end ");
 }
 
+/// `lib` has the peer `host`, which depends on `deep`. Its script writes down what it finds,
+/// and `lib` exports what it finds now beside that.
+fn lib_that_is_built_with_its_peer() -> Registry {
+    let package = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    Registry::start(&[
+        package("deep@1.0.0", &[], "module.exports = 'deep 1.0.0';"),
+        package("deep@1.1.0", &[], "module.exports = 'deep 1.1.0';"),
+        package(
+            "host@1.0.0",
+            &["deep@^1.0.0"],
+            "module.exports = 'host 1.0.0, ' + require('deep');",
+        ),
+        package(
+            "host@2.0.0",
+            &["deep@^1.0.0"],
+            "module.exports = 'host 2.0.0, ' + require('deep');",
+        ),
+        Package {
+            peers: &["host@*"],
+            postinstall: "const fs = require('fs');\n\
+                          const built = require('host') + (process.env.ROUND ?? '');\n\
+                          fs.writeFileSync('built.js', `module.exports = '${built}';`);\n\
+                          fs.appendFileSync(process.env.BUILDS, `${built}\\n`);\n",
+            ..package(
+                "lib@1.0.0",
+                &[],
+                "module.exports = `${require('host')} | ${require('./built')}`;",
+            )
+        },
+        package(
+            "a@1.0.0",
+            &["host@1.0.0", "lib@1.0.0"],
+            "module.exports = require('lib');",
+        ),
+        package(
+            "b@1.0.0",
+            &["host@2.0.0", "lib@1.0.0"],
+            "module.exports = require('lib');",
+        ),
+    ])
+}
+
+/// A script can load what its package depends on, so a build is right only where the package
+/// finds the same, all the way down. That goes for two copies in npm's tree as for two projects.
+#[test]
+fn a_build_is_used_only_where_the_package_finds_what_it_was_built_with() {
+    let expected = [
+        &[("b", "host 2.0.0, deep 1.0.0")][..],
+        &[("b", "host 2.0.0, deep 1.1.0")],
+        &[
+            ("a", "host 1.0.0, deep 1.0.0"),
+            ("b", "host 2.0.0, deep 1.0.0"),
+        ],
+    ];
+    let places = [
+        "b@1.0.0 deep@1.0.0 host@2.0.0 lib@1.0.0",
+        "b@1.0.0 deep@1.1.0 host@2.0.0 lib@1.0.0",
+        "a@1.0.0 b@1.0.0 b/host@2.0.0 b/lib@1.0.0 deep@1.0.0 host@1.0.0 lib@1.0.0",
+    ];
+    for (layout, ci, npmrc) in [
+        ("shared store", "false", ""),
+        ("isolated", "true", ""),
+        ("hoisted", "true", "node-linker=hoisted\n"),
+    ] {
+        let registry = lib_that_is_built_with_its_peer();
+        let projects = expected.map(|loads| {
+            let direct = loads.iter().map(|(name, _)| (*name, "1.0.0"));
+            json!({
+                "dependencies": direct.collect::<BTreeMap<_, _>>(),
+                "allowScripts": { "lib": true },
+            })
+        });
+        let mut places = places.iter();
+        let projects = projects.map(|root| {
+            let project = registry.npm_project(&root, &[], places.next().unwrap());
+            project.write(".npmrc", &format!("{}{npmrc}", project.read(".npmrc")));
+            project
+        });
+        let log = registry.root.join("builds.log");
+        let nub = |args: &[&str], round: &str| {
+            for project in &projects {
+                let mut command = project.command(args);
+                command.env("CI", ci).env("BUILDS", &log);
+                let out = command.env("ROUND", round).output().unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{layout}: nub {args:?}:\n{stderr}");
+            }
+            let builds = std::fs::read_to_string(&log).unwrap();
+            builds.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        let check = |round: &str, after: &str| {
+            for (project, loads) in projects.iter().zip(expected) {
+                for (name, host) in loads {
+                    let expected = format!("{host} | {host}{round}");
+                    assert_eq!(project.load(name), expected, "{layout}, {after}");
+                }
+            }
+        };
+        // Leaves the builds in the cache alone.
+        let remove_packages = || {
+            let libs = projects.iter().zip(expected).flat_map(|(project, loads)| {
+                let lib =
+                    |(name, _): &(&str, _)| found_from(&found_from(&project.dir, name), "lib");
+                loads.iter().map(lib).collect::<Vec<_>>()
+            });
+            let root = std::fs::canonicalize(&registry.root).unwrap();
+            let entries: BTreeSet<PathBuf> = libs
+                .filter(|lib| lib.starts_with(root.join("home")))
+                .map(|lib| lib.ancestors().nth(2).unwrap().to_path_buf())
+                .collect();
+            let shares = if ci == "false" { 3 } else { 0 };
+            assert_eq!(entries.len(), shares, "{layout}: {entries:?}");
+            for entry in entries {
+                std::fs::remove_dir_all(entry).unwrap();
+            }
+            for project in &projects {
+                std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            }
+        };
+
+        let again = ["install", "--frozen-lockfile"];
+        let builds = nub(&["install"], "");
+        check("", "the first install");
+        let mut each: Vec<&str> = expected.iter().copied().flatten().map(|it| it.1).collect();
+        each.sort_unstable();
+        each.dedup();
+        let mut ran = builds.clone();
+        ran.sort_unstable();
+        assert_eq!(ran, each, "{layout}: one build for each `host` and `deep`");
+        remove_packages();
+        assert_eq!(nub(&again, ""), builds, "{layout}: from the cache");
+        check("", "an install from the cache");
+
+        // A rebuild replaces the build that an install takes.
+        let builds = nub(&["rebuild"], ", again");
+        check(", again", "a rebuild");
+        remove_packages();
+        assert_eq!(nub(&again, ""), builds, "{layout}: from the cache");
+        check(", again", "an install after a rebuild");
+    }
+}
+
+/// An install can link a package to what no lockfile has
+/// ([`a_link_from_the_compatibility_database_is_in_the_tree_and_in_no_lockfile`]), and
+/// `rebuild` goes by the lockfile. What it builds is still what the next install takes, also
+/// where the last one ended with a script that failed.
+#[test]
+fn an_install_takes_what_a_rebuild_made_of_a_package_with_a_link_of_its_own() {
+    let prefix = "loglevel-plugin-prefix";
+    let specs = [
+        "loglevel-plugin-prefix@0.8.4",
+        "loglevel@1.9.2",
+        "other@1.0.0",
+    ];
+    for (manager, fails) in [("pnpm@10.34.10", "0"), ("npm@11.21.3", "1")] {
+        let registry = Registry::start(&[
+            Package {
+                spec: specs[0],
+                source: "module.exports = require('./built');",
+                postinstall: "const round = require('loglevel') + process.env.ROUND;\n\
+                          require('fs').writeFileSync('built.js', `module.exports = '${round}';`);\n",
+                ..Default::default()
+            },
+            Package {
+                spec: specs[1],
+                source: "module.exports = 'built in round ';",
+                ..Default::default()
+            },
+            Package {
+                spec: specs[2],
+                postinstall: "process.exit(process.env.ROUND === process.env.FAILS ? 1 : 0);\n",
+                ..Default::default()
+            },
+        ]);
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": manager,
+            "dependencies": ranges(&specs),
+        });
+        let approved = [prefix, "other"];
+        if manager.starts_with("npm") {
+            manifest["allowScripts"] = approved.map(|name| (name, true)).into_iter().collect();
+        } else {
+            manifest["pnpm"] = json!({ "onlyBuiltDependencies": approved });
+        }
+        project.write("package.json", &manifest.to_string());
+        let nub = |args: &[&str], round: &str| {
+            let mut command = project.command(args);
+            command.env("CI", "true").env("FAILS", fails);
+            let out = command.env("ROUND", round).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), round != fails, "{args:?}:\n{stderr}");
+        };
+        nub(&["install", "--no-frozen-lockfile"], "1");
+        assert_eq!(loglevel_beside(&project, prefix).as_deref(), Some("1.9.2"));
+        nub(&["rebuild"], "2");
+        assert_eq!(project.load(prefix), "built in round 2", "{manager}");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        nub(&["ci"], "3");
+        assert_eq!(project.load(prefix), "built in round 2", "{manager}");
+    }
+}
+
+/// An install of a part of the tree leaves each package where it is, and links it to what it
+/// finds now.
+#[test]
+fn an_install_of_a_part_builds_again_what_it_links_elsewhere() {
+    let registry = lib_that_is_built_with_its_peer();
+    let root = json!({
+        "dependencies": { "host": "*", "lib": "1.0.0" }, "allowScripts": { "lib": true },
+    });
+    let [project, next] = ["1.0.0", "2.0.0"]
+        .map(|host| registry.npm_project(&root, &[], &format!("deep@1.0.0 host@{host} lib@1.0.0")));
+    let log = registry.root.join("builds.log");
+    for (lockfile, args, host) in [
+        (&project, &["install"][..], "host 1.0.0, deep 1.0.0"),
+        (&next, &["install", "--prod"], "host 2.0.0, deep 1.0.0"),
+        (&next, &["install", "--prod"], "host 2.0.0, deep 1.0.0"),
+    ] {
+        project.write("package-lock.json", &lockfile.read("package-lock.json"));
+        let mut command = project.command(args);
+        let out = command.env("CI", "true").env("BUILDS", &log).output();
+        let out = out.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(project.load("lib"), format!("{host} | {host}"), "{args:?}");
+    }
+    let builds = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(builds.lines().count(), 2, "one for each `host`: {builds}");
+}
+
 /// Install scripts that download a file skip the download when the file exists,
 /// so one that a failed build left half written would stay, for every project.
 #[test]

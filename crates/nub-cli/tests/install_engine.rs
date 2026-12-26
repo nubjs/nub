@@ -1650,7 +1650,17 @@ fs.copyFileSync(`${root}/builds`, "addon");
     let [cached] = cached.as_slice() else {
         panic!("the build is cached: {cached:?}");
     };
+    // The marker beside the package has the hash of what it held before the build, which
+    // was the name of the build.
+    let package = std::fs::canonicalize(builds.join("node_modules/dep")).unwrap();
+    let mut beside = paths_in(package.parent().unwrap()).into_iter().map(read);
+    let marker = beside.find(|text| text.starts_with("v2\n"));
+    let marker = marker.expect("a marker beside the package");
+    let content = marker.lines().nth(2).unwrap();
     for engine in paths_in(cached) {
+        for build in paths_in(&engine) {
+            std::fs::rename(build, engine.join(content)).unwrap();
+        }
         let before = without_number(engine.file_name().unwrap().to_str().unwrap());
         assert!(before.ends_with(if cfg!(unix) { "-bash" } else { "-sh" }));
         std::fs::rename(&engine, cached.join(before)).unwrap();

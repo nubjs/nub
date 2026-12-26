@@ -394,7 +394,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         if let Some(pkg) = graph_for_link.packages.get(dep_path)
             && let Some(package_dir) = placements_ref.and_then(|p| p.package_dir(dep_path))
         {
-            forget_unbuilt(package_dir, &pkg.name)?;
+            forget_unbuilt(package_dir, &pkg.name);
         }
     }
 
@@ -419,6 +419,19 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         )
     };
 
+    let hashing = super::GraphHashing {
+        project_dir: cwd,
+        build_policy,
+        default_trust_enabled: aube_settings::resolved::default_trust(settings_ctx),
+        node_version,
+        patch_hashes: &patch_hashes,
+    };
+    let mut build_keys = super::BuildKeys::new(
+        graph_for_link,
+        &hashing,
+        default_trust_floor,
+        source_scripts,
+    );
     // Recorded once the tree is linked and before any script can fail,
     // so a failed hook never leaves the previous install's groups behind.
     if !virtual_store_only {
@@ -428,15 +441,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_linked_importers(cwd, &graph_for_link.importers.keys().cloned().collect())
             .into_diagnostic()
             .wrap_err("failed to record the linked importers")?;
-        let default_trust = aube_settings::resolved::default_trust(settings_ctx);
-        let mut build_keys = super::BuildKeys::new(
-            graph_for_link,
-            build_policy,
-            default_trust,
-            default_trust_floor,
-            node_version,
-            source_scripts,
-        );
         let earlier = state::read_build_keys(cwd);
         // `rebuild` goes by the install before it, not by this relink. One by an
         // older version recorded no trust, so none is assumed.
@@ -495,6 +499,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             aube_dir,
             graph_for_link,
             build_policy,
+            &build_keys.hashes,
             default_trust_floor,
             virtual_store_dir_max_length,
             cfg!(windows) && shared_store,

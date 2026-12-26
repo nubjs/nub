@@ -8,6 +8,7 @@ use crate::sweep::{
 use crate::{Error, LinkStats, LinkStrategy, Linker, sys};
 use aube_lockfile::{LockedPackage, LockfileGraph, shared_local_dep_path};
 use aube_store::{PackageIndex, StoredFile};
+use sha2::Digest as _;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,13 @@ fn child_dep_path(graph: &LockfileGraph, name: &str, value: &str) -> String {
         .edge_target(name, value)
         .or_else(|| shared_local_dep_path(name, value))
         .unwrap_or_else(|| format!("{name}@{value}"))
+}
+
+/// The file beside a package that says its build has ended. It goes when the entry goes.
+/// The name has the embedder's in it, as somebody finds it in their `node_modules`.
+pub fn build_marker_path(package_dir: &Path, name: &str) -> PathBuf {
+    let name = hex::encode(sha2::Sha256::digest(name));
+    package_dir.with_file_name(format!(".{}-side-effects-cache-{name}", aube_util::prog()))
 }
 
 /// Where a package in the virtual store finds its dependency `name`, given the
@@ -501,6 +509,7 @@ impl Linker {
             graph,
             pkg,
             nested_link_targets,
+            || {},
         )
     }
 
@@ -509,6 +518,9 @@ impl Linker {
     /// what its dependencies resolved to, so a compatibility database edge moves
     /// or drops a link while the key stays. In the shared store that changes the
     /// entry's hash instead, so only this layout needs the dropped links removed.
+    ///
+    /// A build was made with what the links led to, so the package is built again where
+    /// one leads elsewhere now, as under pnpm.
     pub(crate) fn reconcile_aube_dir_entry(
         &self,
         aube_dir: &Path,
@@ -518,6 +530,10 @@ impl Linker {
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
     ) -> Result<(), Error> {
         let entry = self.aube_dir_entry_name(dep_path);
+        let modules = aube_dir.join(&entry).join("node_modules");
+        let forget_build = || {
+            let _ = std::fs::remove_file(build_marker_path(&modules.join(&pkg.name), &pkg.name));
+        };
         self.reconcile_dep_links(
             aube_dir,
             &entry,
@@ -525,18 +541,15 @@ impl Linker {
             graph,
             pkg,
             nested_link_targets,
+            forget_build,
         )?;
         let mut keep: HashSet<&str> = pkg.dependencies.keys().map(String::as_str).collect();
         keep.insert(&pkg.name);
-        sweep_stale_top_level_entries(
-            &aube_dir.join(entry).join("node_modules"),
-            &keep,
-            None,
-            &crate::Unlisted::Sweep,
-        );
+        sweep_stale_top_level_entries(&modules, &keep, None, &crate::Unlisted::Sweep);
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_dep_links(
         &self,
         root: &Path,
@@ -545,6 +558,7 @@ impl Linker {
         graph: &LockfileGraph,
         pkg: &LockedPackage,
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
+        before_change: impl Fn(),
     ) -> Result<(), Error> {
         let pkg_nm_parent = root.join(entry).join("node_modules");
         for (dep_name, dep_version) in &pkg.dependencies {
@@ -584,6 +598,7 @@ impl Linker {
             if dir_link_is_current(&symlink_path, &target) {
                 continue;
             }
+            before_change();
             if let Some(parent) = symlink_path.parent() {
                 mkdirp(parent)?;
             }

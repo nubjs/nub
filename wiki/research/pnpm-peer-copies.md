@@ -334,10 +334,10 @@ Revision history.
 - 2026-12-22 — Added what happens to a name that is a package's own dependency and its peer.
 - 2026-12-22 — Added injected projects, and links to the directory a project is published from.
 - 2026-12-22 — Added the optional peers that only a `bun.lock` leads to.
-- 2026-12-23 — Added that pnpm never links an injected project that is published from another directory.
 - 2026-12-22 — Added the split of a package that only passes a peer on, and the order of naming and merging.
 - 2026-12-22 — Added when a package's own dependency provides its peer, when a required peer counts as missing, and copies on a peer cycle.
 - 2026-12-22 — Added the commands of a published directory that is built after it was linked.
+- 2026-12-23 — Added that pnpm never links an injected project that is published from another directory.
 - 2026-12-23 — Added when an injected copy is filled again.
 - 2026-12-23 — Added what stands for a key that two different copies share.
 - 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.
@@ -352,13 +352,14 @@ Revision history.
 - 2026-12-23 — Added a provider that is a project of the workspace, and a package that is reached another way than in the lockfile.
 - 2026-12-23 — Added where a peer that only a `bun.lock` leads to can come from, and where Bun looks for an archive.
 - 2026-12-23 — Added which of its own peers a project gets from each package manager, and that a conversion adds them.
+- 2026-12-23 — Added the releases that check a hoisted version's own peers. The page had every pnpm 11 count the lockfile's versions second.
 - 2026-12-24 — Added what a peer on the name of a project takes in a Bun workspace.
 - 2026-12-24 — Added npm's `legacy-peer-deps`.
 - 2026-12-24 — Added what a project gets for a peer that the workspace's root has from a path.
 - 2026-12-24 — Added what `linkWorkspacePackages = false` does to a `bun.lock` that has the link.
 - 2026-12-24 — Added what a switch does with the directory that a project is published from.
-- 2026-12-23 — Added the releases that check a hoisted version's own peers. The page had every pnpm 11 count the lockfile's versions second.
 - 2026-12-24 — Added that a peer gets its version in the round that first misses it.
 - 2026-12-24 — Added what `package-lock.json` and `bun.lock` list for a peer that a repair requires.
 - 2026-12-25 — Added that a version installed for a peer of the root isn't one that the root asks for.
 - 2026-12-25 — Added that Bun links a project for what an installed package depends on.
+- 2026-12-25 — Added what happens to a copy that only an optional peer leads to.
