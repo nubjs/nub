@@ -1,5 +1,5 @@
-use super::manifest::collect_workspace_versions;
 use super::spec::parse_pkg_spec;
+use crate::commands::member_versions::MemberVersions;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -97,7 +97,7 @@ fn registry_bound_inputs_for_supply_chain(
         exact_advisory_pairs: Vec::with_capacity(packages.len()),
         download_names: Vec::with_capacity(packages.len()),
     };
-    let workspace_versions = collect_workspace_versions(cwd);
+    let members = MemberVersions::of(cwd);
     // Scope→registry overrides + the default registry tell us which
     // names route through public npmjs. Anything else (a swapped-out
     // default registry, an `@myorg:registry=https://internal/`
@@ -124,7 +124,7 @@ fn registry_bound_inputs_for_supply_chain(
         // A bare `aube add my-pkg` against a local workspace sibling
         // resolves locally — no public registry round-trip happens,
         // so the OSV / downloads probes have nothing to say.
-        if workspace_versions.contains_key(&spec.name) {
+        if members.has(&spec.name) {
             continue;
         }
         if !npm_config.is_public_npmjs(&spec.name) {

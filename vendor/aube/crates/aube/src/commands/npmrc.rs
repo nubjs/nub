@@ -159,6 +159,7 @@ impl NpmrcEdit {
         aube_util::fs_atomic::atomic_write(&write_path, self.render().as_bytes())
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", write_path.display()))?;
+        aube_registry::config::reread_npmrc();
         // .npmrc commonly holds _authToken values. Default umask
         // leaves the file at 0644 after the rename, readable by every
         // other user on a shared host. Force 0600 so only the owner

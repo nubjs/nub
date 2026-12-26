@@ -199,7 +199,7 @@ pub(crate) fn run_verb(
 // Deliberately absent: `--workspace-root` (aube chdirs to the workspace
 // root pre-dispatch; the helper is crate-private, and half-honoring the
 // flag as filter-only would silently run against the wrong directory —
-// the verb-level `-w/--workspace` on `add`/`remove` covers the use case),
+// the verb-level `-w/--workspace-root` on `add`/`remove` covers the use case),
 // and diagnostic flags (`--diag*`, …).
 // (Plain `//` comments: a rustdoc comment on a usage `Args` struct becomes
 // the augmented command's `--help` about-text, clobbering the verb's own.)

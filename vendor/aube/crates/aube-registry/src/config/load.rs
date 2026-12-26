@@ -1,6 +1,8 @@
 use aube_util::env::PnpmConfigRoots;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use super::apply::inherited_npmrc_value;
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
@@ -470,11 +472,11 @@ pub fn beneath_own_npmrc(
 /// Concatenating `user` and `project` (in that order) yields the same
 /// list as [`load_npmrc_entries`].
 pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
-    use std::sync::{Mutex, OnceLock};
     type CacheMap = std::collections::HashMap<NpmrcCacheKey, SplitNpmrcEntries>;
     static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let key = npmrc_cache_key(project_dir);
+    assert_unchanged(&key);
     if let Ok(map) = cache.lock()
         && let Some(hit) = map.get(&key)
     {
@@ -633,11 +635,11 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     // (main startup, `with_settings_ctx`, install::run) invoke this
     // repeatedly with the same path. Same pattern as
     // `aube_lockfile::aube_lock_filename`.
-    use std::sync::{Mutex, OnceLock};
     type CacheMap = std::collections::HashMap<NpmrcCacheKey, Vec<(String, String)>>;
     static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let key = npmrc_cache_key(project_dir);
+    assert_unchanged(&key);
     if let Ok(map) = cache.lock()
         && let Some(hit) = map.get(&key)
     {
@@ -692,6 +694,37 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     entries
 }
 
+/// How often settings were to be read again.
+static REREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Read settings again from here on. A process reads a folder's once, so a command that
+/// changes an `.npmrc` and goes on calls this.
+pub fn reread_npmrc() {
+    REREADS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Stop a debug build where a folder's `.npmrc` has changed since its settings were read.
+/// What it says now wouldn't count, and no message would say so.
+fn assert_unchanged(key: &NpmrcCacheKey) {
+    type Read = BTreeMap<(PathBuf, usize), Option<Vec<u8>>>;
+    static READ: Mutex<Read> = Mutex::new(BTreeMap::new());
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let file = key.project_dir.join(".npmrc");
+    let now = std::fs::read(&file).ok();
+    let is_same = {
+        let mut read = READ.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first = read.entry((file.clone(), key.rereads));
+        *first.or_insert_with(|| now.clone()) == now
+    };
+    let file = file.display();
+    assert!(
+        is_same,
+        "{file} changed after its settings were read: write it first, or call `reread_npmrc`"
+    );
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct NpmrcCacheKey {
     project_dir: PathBuf,
@@ -710,6 +743,7 @@ struct NpmrcCacheKey {
     bun_env_entries: Vec<(String, String)>,
     pnpm_auth_ini: Option<PathBuf>,
     npmrc_home: Option<PathBuf>,
+    rereads: usize,
 }
 
 fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
@@ -741,6 +775,7 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         bun_env_entries,
         pnpm_auth_ini: pnpm_auth_ini(&PnpmConfigRoots::from_env()),
         npmrc_home: ctx.npmrc_home.dir(),
+        rereads: REREADS.load(Ordering::Relaxed),
     }
 }
 

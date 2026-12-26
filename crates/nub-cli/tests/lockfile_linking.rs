@@ -2060,31 +2060,62 @@ fn add_treats_a_dependency_the_project_has_as_its_package_manager_does() {
     assert_eq!(child["name"], "other");
 }
 
-/// npm takes a workspace member for a name alone or a range that it meets. A tag or
-/// a version is the registry's, also where the range saved for it admits the member.
+/// Outside pnpm, `add` takes a workspace member for a name alone or a range that it meets,
+/// and asks no registry about it. A tag or another range is the registry's, also where the
+/// range that npm saves for it admits the member.
 #[test]
-fn npm_adds_a_workspace_member_for_a_name_or_a_range() {
+fn add_takes_a_workspace_member_for_a_name_or_a_range() {
     let packages = ["child@1.0.0", "child@1.1.0", "child@2.0.0"];
     let registry = Registry::start(&packages.map(|spec| Package {
         spec,
         ..Default::default()
     }));
-    for (name, member, add, saved, installed) in [
-        ("child", "1.0.5", "child", "^1.0.5", "1.0.5"),
-        ("child", "1.0.5", "child@^1.0.0", "^1.0.5", "1.0.5"),
-        ("child", "1.0.5", "child@1.0.0", "^1.0.0", "1.0.0"),
-        ("child", "1.0.5", "child@^2.0.0", "^2.0.0", "2.0.0"),
-        ("child", "2.5.0", "child@latest", "^2.0.0", "2.0.0"),
-        ("unpublished", "1.0.5", "unpublished", "^1.0.5", "1.0.5"),
-        ("child", "", "child", "*", "undefined"),
+    let [npm, bun, nub] = ["npm@11.20.0", "bun@1.5.0", "nub@1.0.0"];
+    let beta = "3.0.0-beta.1";
+    let on = "";
+    let off = "link-workspace-packages=false\n";
+    let off_in_bun = "[install]\nlinkWorkspacePackages = false\n";
+    for (manager, setting, member, add, saved, installed) in [
+        (npm, on, "1.0.5", "child", "^1.0.5", "1.0.5"),
+        (npm, on, "1.0.5", "child@^1.0.0", "^1.0.5", "1.0.5"),
+        (npm, on, "1.0.5", "child@1.0.0", "^1.0.0", "1.0.0"),
+        (npm, on, "1.0.5", "child@^2.0.0", "^2.0.0", "2.0.0"),
+        (npm, on, "2.5.0", "child@latest", "^2.0.0", "2.0.0"),
+        (npm, on, "1.0.5", "unpublished", "^1.0.5", "1.0.5"),
+        (npm, on, "", "child", "*", "undefined"),
+        ("bun@1.3.14", on, "1.0.5", "child", "workspace:*", "1.0.5"),
+        (bun, on, "1.0.5", "child", "workspace:*", "1.0.5"),
+        (bun, on, "1.0.5", "child@^1.0.0", "workspace:*", "1.0.5"),
+        (bun, on, "1.0.5", "child@1.0.0", "1.0.0", "1.0.0"),
+        (bun, on, "1.0.5", "child@latest", "^2.0.0", "2.0.0"),
+        (bun, on, "1.0.5", "unpublished", "workspace:*", "1.0.5"),
+        (bun, on, "", "child", "workspace:*", "undefined"),
+        (bun, off_in_bun, "1.0.5", "child@^1.0.0", "^1.0.0", "1.1.0"),
+        (nub, on, "1.0.5", "child", "workspace:^", "1.0.5"),
+        (nub, on, "1.0.5", "child@^1.0.0", "workspace:^", "1.0.5"),
+        (nub, on, "1.0.5", "child@~1.0.0", "workspace:~", "1.0.5"),
+        (nub, on, "1.0.5", "child@1.0.5", "workspace:*", "1.0.5"),
+        (nub, on, "1.0.5", "child@1.0.0", "1.0.0", "1.0.0"),
+        (nub, on, "1.0.5", "child@latest", "^2.0.0", "2.0.0"),
+        (nub, on, "1.0.5", "unpublished", "workspace:^", "1.0.5"),
+        (nub, on, "", "child", "workspace:^", "undefined"),
+        (nub, on, beta, "child@*", "workspace:^", beta),
+        (nub, off, "1.0.5", "child", "^2.0.0", "2.0.0"),
     ] {
-        let case = format!("{name} {member}, add {add}");
+        let case = format!("{manager}, {setting:?}, {member:?}, add {add}");
+        let name = add.split('@').next().unwrap();
         let project = registry.project();
+        let _ = std::fs::remove_dir_all(&project.home);
         let manifest = json!({
-            "name": "root", "private": true, "packageManager": "npm@11.20.0",
+            "name": "root", "private": true, "packageManager": manager,
             "workspaces": ["packages/*"],
         });
         project.write("package.json", &manifest.to_string());
+        if manager == bun {
+            project.write("bunfig.toml", setting);
+        } else {
+            project.write(".npmrc", &(project.read(".npmrc") + setting));
+        }
         for (dir, manifest) in [
             ("app", json!({ "name": "app", "version": "1.0.0" })),
             (
@@ -2101,9 +2132,17 @@ fn npm_adds_a_workspace_member_for_a_name_or_a_range() {
                 &manifest.to_string(),
             );
         }
-        project.nub(&["add", add, "--filter", "app"]);
-        let manifest = std::fs::read(project.dir.join("packages/app/package.json")).unwrap();
-        let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+        registry.asked();
+        let out = project.run(&["add", add, "--filter", "app"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: {said}");
+        let asked = registry.asked().contains(&format!("/{name}"));
+        let from_registry = packages.contains(&format!("{name}@{installed}").as_str());
+        assert_eq!(asked, from_registry, "{case}");
+        let named = said.contains("workspace:") || said.contains(", from the workspace)");
+        assert_eq!(named, !from_registry, "{case}: {said}");
+        let manifest: Value =
+            serde_json::from_str(&project.read("packages/app/package.json")).unwrap();
         assert_eq!(manifest["dependencies"][name], saved, "{case}");
         for frozen in [false, true] {
             if frozen {
@@ -21474,14 +21513,18 @@ fn a_bunfig_can_keep_a_range_from_linking_a_member() {
     project.nub(&["install"]);
     assert_eq!(project.load("./packages/app"), "registry");
 
-    for (links, gets) in [("", "member"), ("true", "member"), ("false", "registry")] {
+    for (links, saved, gets) in [
+        ("", "workspace:*", "member"),
+        ("true", "workspace:*", "member"),
+        ("false", "^1.2.3", "registry"),
+    ] {
         let project = workspace(bun, json!({ "name": "app" }));
         if !links.is_empty() {
             project.write("bunfig.toml", &bunfig(links));
         }
         project.member("app").nub(&["add", "ui"]);
         let app: Value = serde_json::from_str(&project.member("app").read("package.json")).unwrap();
-        assert_eq!(app["dependencies"]["ui"], "^1.2.3", "{links:?}");
+        assert_eq!(app["dependencies"]["ui"], saved, "{links:?}");
         assert_eq!(project.load("./packages/app"), gets, "added, {links:?}");
     }
 
@@ -21514,6 +21557,189 @@ fn a_bunfig_can_keep_a_range_from_linking_a_member() {
         project.nub(&["install"]);
         let loaded = project.load("./packages/app");
         assert_eq!(loaded, gets, "{bun}, .npmrc {npmrc:?}, {global:?}, {own:?}");
+    }
+}
+
+/// The project of that name is linked whatever its version, and saved as pnpm saves it, or in
+/// a way that npm can read.
+#[test]
+fn the_workspace_option_takes_packages_from_the_workspace_alone() {
+    let from_registry = |spec| Package {
+        spec,
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    };
+    let tool = |spec| Package {
+        dependencies: &["ui@1.0.0", "util@^1.0.0"],
+        ..from_registry(spec)
+    };
+    let registry = Registry::start(&[
+        from_registry("ui@1.0.0"),
+        from_registry("ui@1.1.0"),
+        from_registry("ui@2.0.0"),
+        from_registry("util@1.0.0"),
+        tool("tool@1.0.0"),
+        tool("tool@1.1.0"),
+    ]);
+    let workspace = |manager: &str, dependencies: Value| {
+        let project = ui_workspace(&registry, manager, "catalog: { ui: ~1.0.0 }", "1.2.3");
+        let app = json!({ "name": "app", "dependencies": dependencies });
+        project.write("packages/app/package.json", &app.to_string());
+        project
+    };
+    let saved = |project: &Project| -> Value {
+        let app = project.read("packages/app/package.json");
+        serde_json::from_str::<Value>(&app).unwrap()["dependencies"].clone()
+    };
+    let nub = concat!("nub@", env!("CARGO_PKG_VERSION"));
+    let (pnpm_11, pnpm_12) = ("pnpm@11.29.1", "pnpm@12.30.1");
+    let (npm, bun) = ("npm@11.21.3", "bun@1.5.0");
+
+    // No registry hears of the name.
+    let add = &["add", "ui", "--workspace"][..];
+    for (manager, args, expected) in [
+        (pnpm_11, add, "workspace:*"),
+        (pnpm_12, add, "workspace:*"),
+        (nub, add, "workspace:*"),
+        (bun, add, "workspace:*"),
+        (npm, add, "^1.2.3"),
+        (pnpm_12, &["add", "ui@~2.0.0", "--workspace"], "workspace:~"),
+        (npm, &["add", "ui@^2.0.0", "--workspace"], "^1.2.3"),
+        (pnpm_12, &["add", "ui@workspace:^1.0.0"], "workspace:^"),
+    ] {
+        let project = workspace(manager, json!({}));
+        registry.asked();
+        project.member("app").nub_outside_ci(args);
+        let at = format!("{manager}, {args:?}");
+        assert_eq!(saved(&project), json!({ "ui": expected }), "{at}");
+        assert!(!registry.asked().contains(&"/ui".to_string()), "{at}");
+        assert_eq!(project.load("./packages/app"), "member", "{at}");
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("./packages/app"), "member", "{at}, frozen");
+    }
+
+    // What the project declares gives the operator. With no name, pnpm 11 updates as usual,
+    // and pnpm 12 only if the project has nothing from the workspace.
+    let with_locked_tool = |manager: &str, mut dependencies: Value| {
+        dependencies["tool"] = json!("1.0.0");
+        let project = workspace(manager, dependencies);
+        project.nub_outside_ci(&["install"]);
+        let app = project.read("packages/app/package.json");
+        let app = app.replace(r#""tool":"1.0.0""#, r#""tool":"^1.0.0""#);
+        project.write("packages/app/package.json", &app);
+        project.nub_outside_ci(&["install"]);
+        project
+    };
+    let (named, all) = (
+        &["update", "ui", "--workspace"][..],
+        &["update", "--workspace"][..],
+    );
+    for (manager, args, before, after, gets) in [
+        (pnpm_11, add, "^2.0.0", "workspace:^", "member"),
+        (pnpm_12, add, "catalog:", "workspace:^", "member"),
+        (pnpm_11, named, "^2.0.0", "workspace:^", "member"),
+        (pnpm_12, named, "~2.0.0", "workspace:~", "member"),
+        (
+            pnpm_12,
+            &["update", "ui@^1.0.0", "--workspace"],
+            "2.0.0",
+            "workspace:*",
+            "member",
+        ),
+        (
+            pnpm_11,
+            &["update", "ui@workspace:~", "--workspace"],
+            "^2.0.0",
+            "workspace:^",
+            "member",
+        ),
+        (
+            pnpm_12,
+            &["update", "u*", "--workspace"],
+            "^2.0.0",
+            "workspace:^",
+            "member",
+        ),
+        (npm, named, "~2.0.0", "~1.2.3", "member"),
+        (bun, named, "^2.0.0", "workspace:^", "member"),
+        (pnpm_11, all, "^2.0.0", "^2.0.0", "registry"),
+        (pnpm_12, all, "^2.0.0", "workspace:^", "member"),
+        (pnpm_12, all, "catalog:", "workspace:^", "member"),
+        (nub, all, "^2.0.0", "workspace:^", "member"),
+        (npm, all, "^2.0.0", "^1.2.3", "member"),
+    ] {
+        let project = with_locked_tool(manager, json!({ "ui": before }));
+        let at = format!("{manager}, {args:?} over {before}");
+        assert_eq!(project.load("./packages/app"), "registry", "{at}, before");
+        project.member("app").nub_outside_ci(args);
+        assert_eq!(
+            saved(&project),
+            json!({ "ui": after, "tool": if gets == "member" { "^1.0.0" } else { "^1.1.0" } }),
+            "{at}"
+        );
+        assert_eq!(project.load("./packages/app"), gets, "{at}");
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("./packages/app"), gets, "{at}, frozen");
+    }
+    let project = with_locked_tool(pnpm_12, json!({}));
+    // What only a package depends on stays as it is.
+    let locked = project.read("pnpm-lock.yaml");
+    let app = project.member("app");
+    app.nub_outside_ci(&["update", "ui@^1.0.0", "--workspace"]);
+    assert_eq!(project.read("pnpm-lock.yaml"), locked);
+    app.nub_outside_ci(all);
+    assert_eq!(saved(&project), json!({ "tool": "^1.1.0" }));
+
+    let project = workspace(pnpm_12, json!({ "tool": "1.0.0" }));
+    project.nub_outside_ci(&["install"]);
+    registry.asked();
+    let before = project.read("packages/app/package.json");
+    for args in [
+        &["add", "nowhere", "--workspace"][..],
+        &["add", "tool", "--workspace"],
+        &["add", "own@npm:ui", "--workspace"],
+        &["add", "../ui", "--workspace"],
+        &["update", "tool", "--workspace"],
+        &["update", "*", "--workspace"],
+    ] {
+        let error = project.member("app").nub_fails(args);
+        assert!(
+            error.contains("ERR_NUB_WORKSPACE_PKG_NOT_FOUND"),
+            "{args:?}: {error}"
+        );
+        assert!(error.contains("--workspace-root"), "{args:?}: {error}");
+    }
+    for args in [
+        ["add", "ui", "--workspace", "--global"],
+        ["update", "ui", "--workspace", "--latest"],
+        ["update", "ui", "--workspace", "--no-save"],
+    ] {
+        project.member("app").nub_fails(&args);
+    }
+    assert_eq!(project.read("packages/app/package.json"), before);
+    assert_eq!(registry.asked(), Vec::<String>::new());
+
+    let alone = registry.project();
+    alone.write("package.json", r#"{"dependencies":{"ui":"1.0.0"}}"#);
+    for args in [
+        ["add", "ui", "--workspace"],
+        ["update", "ui", "--workspace"],
+    ] {
+        let error = alone.nub_fails(&args);
+        assert!(error.contains("inside a workspace"), "{args:?}: {error}");
+    }
+
+    // The root is the target of `--workspace-root`, and of the name it had for `remove`.
+    for option in ["--workspace-root", "-w", "--workspace"] {
+        let project = workspace(pnpm_12, json!({}));
+        project
+            .member("app")
+            .nub_outside_ci(&["add", "-w", "tool@1.0.0"]);
+        assert!(project.read("package.json").contains("tool"), "{option}");
+        project
+            .member("app")
+            .nub_outside_ci(&["remove", "tool", option]);
+        assert!(!project.read("package.json").contains("tool"), "{option}");
     }
 }
 

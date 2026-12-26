@@ -245,6 +245,7 @@ async fn run_global_inner(
         global_pnpmfile,
         ignore_pnpmfile,
         workspace: false,
+        workspace_root: false,
         save_catalog: false,
         save_catalog_name: None,
         // Forward `--allow-build=<pkg>` flags from the outer invocation:

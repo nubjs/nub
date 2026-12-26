@@ -326,7 +326,8 @@ nub add [options] [package]...  # alias: a
 | `--save-types` | Also save the matching `@types/*` package to `devDependencies`. |
 | `--save-workspace-protocol` | Save a workspace package as `workspace:`. |
 | `--tilde` | Same as `--save-prefix=~`. |
-| `-w`, `--workspace` | Add to the workspace root package. |
+| `--workspace` | Add only packages of the workspace. |
+| `-w`, `--workspace-root` | Add to the workspace root package. |
 | `-W`, `--ignore-workspace-root-check` | Allow adding dependencies directly to the workspace root. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
@@ -350,7 +351,7 @@ nub remove [options] [package]...  # aliases: rm, uninstall, un, uni
 | `-g`, `--global` | Remove globally installed packages. |
 | `--ignore-scripts` | Skip the project's lifecycle scripts. |
 | `--lockfile-only` | Update `package.json` and the lockfile, and leave `node_modules` alone. |
-| `-w`, `--workspace` | Remove from the workspace root package. |
+| `-w`, `--workspace-root` | Remove from the workspace root package. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
@@ -375,7 +376,7 @@ nub update [options] [package]...  # alias: up
 | `-i`, `--interactive` | Choose which packages to update from a list. |
 | `-L`, `--latest` | Update to the newest release, past the `package.json` range. |
 | `-P`, `--prod`, `--production` | Skip `devDependencies`. |
-| `-w`, `--workspace` | Update the workspace root package. |
+| `-w`, `--workspace-root` | Update the workspace root package. |
 | `--depth <depth>` | Levels of the dependency tree to update. Defaults to all of them. |
 | `--global-pnpmfile <path>` | Use this pnpmfile before the project's. |
 | `--ignore-pnpmfile` | Use no pnpmfile. |
@@ -384,6 +385,7 @@ nub update [options] [package]...  # alias: up
 | `--no-optional` | Skip `optionalDependencies`. |
 | `--no-save` | Update the lockfile and leave `package.json` alone. |
 | `--pnpmfile <path>` | Use this pnpmfile instead of the project's. |
+| `--workspace` | Take the packages from the workspace. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
