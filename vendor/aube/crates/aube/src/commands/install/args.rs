@@ -272,6 +272,7 @@ impl InstallArgs {
             global_pnpmfile: self.global_pnpmfile,
             picks: Default::default(),
             picks_anew: false,
+            stays_in_project: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: self.dry_run,
@@ -382,6 +383,10 @@ pub struct InstallOptions {
     /// tag, no range at all, or no registry. pnpm then resolves even where the lockfile has
     /// what the project asks for now.
     pub picks_anew: bool,
+    /// Set by a `prune`. If the packages are in the project, as after `nub ci`, they stay
+    /// there, unless a setting says otherwise. In the store that projects share, everything
+    /// would be linked anew.
+    pub stays_in_project: bool,
     /// Set by a command that already ran `preResolution` itself and is
     /// now chaining an install to materialize what it resolved — today
     /// only `aube update`. pnpm fires the hook once per install
@@ -613,6 +618,7 @@ impl InstallOptions {
             global_pnpmfile: None,
             picks: Default::default(),
             picks_anew: false,
+            stays_in_project: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,

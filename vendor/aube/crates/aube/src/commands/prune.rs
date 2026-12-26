@@ -8,8 +8,10 @@
 //! - `--filter` trims the selected workspace projects alone. A package leaves
 //!   the store only when no other project depends on it.
 //!
-//! **Does not modify the lockfile.** Removes files from `node_modules/`, and
-//! under `catalogPrune` the workspace yaml's unused catalog entries.
+//! [`run`] goes by the lockfile and doesn't change it. It removes files from
+//! `node_modules/`, and under `catalogPrune` the workspace yaml's unused catalog
+//! entries. So an install has to come before it where the projects have changed since
+//! the last one, and [`outdated`] says which. pnpm's and npm's `prune` are installs.
 //!
 //! The heavy lifting is done by `LockfileGraph::filter_deps`, which runs the
 //! BFS across all workspace importers and returns a reachable-set
@@ -17,9 +19,12 @@
 //! anything outside that set.
 
 use crate::diagnostic::IntoDiagnostic;
-use aube_lockfile::LockedPackage;
+use crate::state::{Change, LastInstall};
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, miette};
+use aube_lockfile::{DirectDep, DriftStatus, LockedPackage};
+use aube_util::overrides::Section::{Dev, Optional, Peer, Prod};
+use aube_workspace::selector::EffectiveFilter;
+use miette::Context;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -33,39 +38,206 @@ pub struct PruneArgs {
     #[usage(long, long = "production", short = 'P')]
     pub prod: bool,
 
+    /// Skip lifecycle scripts if changes have to be installed first.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_scripts: Option<bool>,
+
     /// Also remove `optionalDependencies`.
     #[usage(long)]
     pub no_optional: bool,
+
+    /// An install has just run, so its report has said already what's gone.
+    #[usage(skip)]
+    pub installed: bool,
 }
 
-pub async fn run(
-    args: PruneArgs,
-    filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+/// The directory with the install, and the importer paths of the projects that `filter`
+/// picks, `None` for every project.
+fn scope(filter: &EffectiveFilter) -> miette::Result<(PathBuf, Option<BTreeSet<String>>)> {
     if filter.is_empty() {
         // In a project of a shared lockfile, every project, as pnpm does.
         let project_dir = crate::dirs::project_or_workspace_root()?;
-        return prune(&super::lockfile_project_dir(&project_dir), &args, None);
+        return Ok((super::lockfile_project_dir(&project_dir), None));
     }
     let cwd = crate::dirs::cwd()?;
     // `-r` alone names every project, which the root's lockfile holds.
     if filter.recursive {
         let root = crate::dirs::find_workspace_root(&cwd);
-        return prune(
-            &root.map_or_else(crate::dirs::project_root, Ok)?,
-            &args,
-            None,
-        );
+        return Ok((root.map_or_else(crate::dirs::project_root, Ok)?, None));
     }
-    let (root, matched) = super::select_workspace_packages(&cwd, &filter, "prune")?;
-    if matched.is_empty() {
-        return super::no_projects_matched(&root, &filter, super::NoMatchReport::Scope);
-    }
+    let (root, matched) = super::select_workspace_packages(&cwd, filter, "prune")?;
     let selected = matched
         .iter()
         .map(|pkg| super::workspace_importer_path(&root, &pkg.dir))
-        .collect::<miette::Result<BTreeSet<_>>>()?;
-    prune(&root, &args, Some(&selected))
+        .collect::<miette::Result<_>>()?;
+    Ok((root, Some(selected)))
+}
+
+/// The install that has to come before a [`run`].
+pub struct Outdated {
+    /// What has changed since the last one.
+    pub reason: String,
+    /// Without what the last one left out and what `prune` takes out.
+    pub dep_selection: super::install::DepSelection,
+    /// Filters for the projects to install, if the last one had some.
+    pub projects: Option<Vec<String>>,
+}
+
+/// Whether the projects have changed since the last install.
+pub fn outdated(args: &PruneArgs, filter: &EffectiveFilter) -> miette::Result<Option<Outdated>> {
+    let (cwd, selected) = scope(filter)?;
+    if selected.as_ref().is_some_and(BTreeSet::is_empty) {
+        return Ok(None);
+    }
+    let mut reason = change_since_install(&cwd)?;
+    let mut projects = None;
+    if let Some(last) = LastInstall::read(&cwd)
+        && let Some(selection) = &last.selection
+    {
+        let (linked, are_all) = linked_projects(&cwd, &last, selection)?;
+        // The links of the projects it left out are from an earlier install, and nothing says
+        // whether they are what the lockfile has by now.
+        let is_pruned = |it: &&String| selected.as_ref().is_none_or(|all| all.contains(*it));
+        let left_out = linked.difference(selection).find(is_pruned);
+        reason = reason.or(left_out.map(|it| format!("the last install left out {it}")));
+        if filter.is_empty() && !are_all {
+            projects = Some(linked.iter().map(|it| format!("./{it}")).collect());
+        }
+    }
+    let Some(reason) = reason else {
+        return Ok(None);
+    };
+    let last = crate::state::read_dep_selection(&cwd);
+    Ok(Some(Outdated {
+        reason,
+        dep_selection: super::install::DepSelection::from_flags(
+            args.prod || last.prod_only(),
+            last.dev_only(),
+            args.no_optional || last.skip_optional(),
+        ),
+        projects,
+    }))
+}
+
+/// The projects that the `last` install linked, the ones with packages from an earlier one,
+/// and new ones, and whether that's every project.
+fn linked_projects(
+    cwd: &Path,
+    last: &LastInstall,
+    selection: &BTreeSet<String>,
+) -> miette::Result<(BTreeSet<String>, bool)> {
+    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(cwd);
+    let members = aube_workspace::find_workspace_packages(cwd)
+        .map_err(miette::Report::new)
+        .wrap_err("failed to discover workspace packages")?;
+    let (mut linked, mut are_all) = (selection.clone(), true);
+    for dir in members {
+        let importer = super::workspace_importer_path(cwd, &dir)?;
+        let is_empty = || super::install::packages_in(&dir.join(&modules_dir_name)).is_empty();
+        if last.left_out(&importer) && is_empty() {
+            are_all = false;
+        } else {
+            linked.insert(importer);
+        }
+    }
+    Ok((linked, are_all))
+}
+
+/// What has changed since the last install in what the projects ask for.
+fn change_since_install(cwd: &Path) -> miette::Result<Option<String>> {
+    let manifest = super::load_manifest_or_default(cwd)?;
+    let edit = match crate::state::changed_since_install(cwd) {
+        Some(Change::Tree(reason)) => return Ok(Some(reason)),
+        Some(Change::Lockfile(reason)) if !is_installed(cwd, &manifest) => {
+            return Ok(Some(reason));
+        }
+        Some(Change::Lockfile(reason) | Change::Manifest(reason)) => Some(reason),
+        None => None,
+    };
+    // The record of an install has no catalogs and overrides of the workspace's own file. But
+    // an install always leaves the lockfile with the same ones.
+    if crate::state::last_linked_importers(cwd).is_none() {
+        return Ok(None);
+    }
+    let workspace = aube_manifest::WorkspaceConfig::load(cwd)
+        .map_err(miette::Report::new)
+        .wrap_err("failed to load workspace config")?;
+    let catalogs = super::load_workspace_catalogs(cwd)?;
+    // An image often gets its projects in two steps, with the install in between. What the
+    // second one brings is in the lockfile, and there may be no network any more. The install
+    // can also have written a lockfile without them, in place of the one that is back now.
+    if edit.is_some() {
+        let lacks = super::install::lockfile_lacks_an_edit(cwd, &manifest, &workspace, &catalogs)?;
+        return Ok(edit.filter(|_| lacks));
+    }
+    let Some(kind) = aube_lockfile::detect_existing_lockfile_kind(cwd) else {
+        return Ok(None);
+    };
+    let Ok(graph) = super::install::parse_installed_graph(cwd, &manifest, true) else {
+        return Ok(None);
+    };
+    let drift = match graph.check_catalogs_drift(&catalogs) {
+        DriftStatus::Fresh => graph.check_resolution_metadata_drift(
+            &manifest,
+            &workspace.overrides,
+            &workspace.ignored_optional_dependencies,
+            &catalogs,
+            kind,
+        ),
+        stale => stale,
+    };
+    Ok(match drift {
+        DriftStatus::Stale { reason } => Some(reason),
+        DriftStatus::Fresh => None,
+    })
+}
+
+/// Whether the last install has everything that the lockfile has by now for the projects it
+/// linked.
+fn is_installed(cwd: &Path, manifest: &aube_manifest::PackageJson) -> bool {
+    let Some(last) = LastInstall::read(cwd) else {
+        return false;
+    };
+    let parse =
+        |text: &String| aube_lockfile::parse_earlier_lockfile(cwd, manifest, text.clone()).ok();
+    let Some(installed) = last.lockfile.as_ref().and_then(parse) else {
+        return false;
+    };
+    let Ok(locked) = aube_lockfile::parse_lockfile(cwd, manifest) else {
+        return false;
+    };
+    // npm's root also has a link to every project, and so to those that aren't installed.
+    let declares = |name: &str| {
+        manifest
+            .first_with(name, [Prod, Dev, Optional, Peer])
+            .is_some()
+    };
+    let locked = locked.filter_importers(|importer, dep| {
+        last.linked(importer) && (importer != "." || declares(&dep.name))
+    });
+    let mut packages = locked.packages.iter();
+    locked.importers.iter().all(|(importer, deps)| {
+        let had = |dep: &DirectDep| {
+            installed.importers.get(importer).is_some_and(|deps| {
+                deps.iter().any(|it| {
+                    (&it.name, &it.dep_path, it.dep_type)
+                        == (&dep.name, &dep.dep_path, dep.dep_type)
+                })
+            })
+        };
+        deps.iter().all(had)
+    }) && packages.all(|(key, package)| {
+        let installed = installed.packages.get(key);
+        installed.is_some_and(|it| it.dependencies == package.dependencies)
+    })
+}
+
+pub async fn run(args: PruneArgs, filter: EffectiveFilter) -> miette::Result<()> {
+    let (root, selected) = scope(&filter)?;
+    if selected.as_ref().is_some_and(BTreeSet::is_empty) {
+        return super::no_projects_matched(&root, &filter, super::NoMatchReport::Scope);
+    }
+    prune(&root, &args, selected.as_ref())
 }
 
 /// Prune the install at `cwd`: every project in it, or the ones whose importer
@@ -75,14 +247,6 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     let _lock = super::take_project_lock(cwd)?;
 
     let manifest = super::load_manifest_or_default(cwd)?;
-
-    if crate::state::installed_links_outdated(cwd) {
-        return Err(miette!(
-            "node_modules was linked by an older version\nhelp: run `{}` before `{}`",
-            aube_util::cmd("install"),
-            aube_util::cmd("prune")
-        ));
-    }
 
     let mut graph = super::install::parse_installed_graph(cwd, &manifest, true)
         .map_err(miette::Report::new)
@@ -206,10 +370,16 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     if aube_dir.is_dir() {
         // Where each project has a lockfile, what a package's entry is called depends on
         // them all, and a project that wasn't installed since another one's changed still
-        // has the entries it had.
-        if super::install::per_project_lockfile_root(cwd).is_some() {
+        // has the entries it had. So does one that isn't selected, whatever the lockfile
+        // has for it by now.
+        let per_project = super::install::per_project_lockfile_root(cwd).is_some();
+        if per_project || selected.is_some() {
             let links = allowed_top_level.iter().flat_map(|(importer, allowed)| {
-                let stays = |name: &String| !is_selected(importer) || allowed.contains(name);
+                let stays = move |name: &String| match is_selected(importer) {
+                    true => per_project && allowed.contains(name),
+                    // Every install links the root, which has what the others hoist.
+                    false => per_project || importer != ".",
+                };
                 let links = super::install::packages_in(&modules_dir_of(importer));
                 links
                     .into_iter()
@@ -306,10 +476,12 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
 
     // Summary
     if stats.is_empty() {
-        eprintln!("Nothing to prune");
+        if !args.installed {
+            eprintln!("Nothing to prune");
+        }
     } else {
         eprintln!(
-            "Pruned {} entr{}: {} top-level, {} from .aube, {} dangling .bin",
+            "Pruned {} entr{}: {} top-level, {} from the virtual store, {} dangling .bin",
             stats.total(),
             if stats.total() == 1 { "y" } else { "ies" },
             stats.top_level,

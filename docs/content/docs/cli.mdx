@@ -450,7 +450,7 @@ Also takes the [network](#network-options) and [output](#output-options) options
 
 ### `nub prune`
 
-Remove packages from `node_modules` that the lockfile doesn't list.
+Remove packages from `node_modules` that the project doesn't need. If it has changed since the last install, this installs first.
 
 ```bash
 nub prune [options]
@@ -459,6 +459,7 @@ nub prune [options]
 | Option | Description |
 | --- | --- |
 | `-P`, `--prod`, `--production` | Also remove `devDependencies`. |
+| `--ignore-scripts` | Skip lifecycle scripts if changes have to be installed first. |
 | `--no-optional` | Also remove `optionalDependencies`. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
 

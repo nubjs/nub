@@ -3340,27 +3340,18 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             }
             files
         };
-        let states = revised();
-        assert!(
-            !states.is_empty(),
-            "{kind:?}: the state must record the revision"
-        );
-        for (path, text) in states {
-            std::fs::write(path, text).unwrap();
-        }
-        assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
-
-        let (stderr, code) = run(&["prune"]);
-        assert_eq!(
-            code != 0,
-            relinks,
-            "{kind:?} prune of the older tree: {stderr}"
-        );
-        assert!(
-            dir.join("node_modules/.store/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json")
-                .exists(),
-            "{kind:?}: prune must not remove react-dom: {stderr}"
-        );
+        let make_older = || {
+            let states = revised();
+            assert!(
+                !states.is_empty(),
+                "{kind:?}: the state must record the revision"
+            );
+            for (path, text) in states {
+                std::fs::write(path, text).unwrap();
+            }
+            assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
+        };
+        make_older();
         // Only an install that linked writes the state.
         let (stderr, code) = run(&install);
         assert_eq!(
@@ -3392,10 +3383,20 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             );
         };
         settled("the relink");
+        if relinks {
+            make_older();
+        }
         let (stderr, code) = run(&["prune"]);
+        assert_eq!(code, 0, "{kind:?} prune of the older tree: {stderr}");
         assert_eq!(
-            code, 0,
-            "{kind:?} prune of the relinked tree failed: {stderr}"
+            stderr.contains("by an older version"),
+            relinks,
+            "{kind:?} prune of the older tree: {stderr}"
+        );
+        assert!(
+            dir.join("node_modules/.store/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json")
+                .exists(),
+            "{kind:?}: prune must not remove react-dom: {stderr}"
         );
         settled("a prune");
     }
