@@ -883,7 +883,8 @@ impl<'a> ResolveDriver<'a> {
             || !is_newer(plain_version(locked), plain_version(version))
     }
 
-    /// Peer → the versions that the lockfile has for it in the projects as they are now.
+    /// Peer → the versions of its package that the lockfile has for it in the projects as they
+    /// are now.
     fn recorded_versions(&self) -> BTreeMap<String, BTreeSet<String>> {
         let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let Some(recorded) = self.resolver.recorded_peers(self.existing) else {
@@ -895,8 +896,10 @@ impl<'a> ResolveDriver<'a> {
             let of_project = recorded.of_project(project, deps);
             for (peer, of_project) in (of_project.iter()).filter(|(it, _)| !self.is_freed(it, true))
             {
+                let of_project = of_project.iter();
+                let of_package = of_project.filter(|version| !recorded.is_aliased(peer, version));
                 let of_peer = versions.entry(peer.to_string()).or_default();
-                of_peer.extend(of_project.iter().map(|version| version.to_string()));
+                of_peer.extend(of_package.map(|version| version.to_string()));
             }
         }
         versions
