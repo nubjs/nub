@@ -4,6 +4,7 @@ mod fetch;
 mod load;
 mod npmrc;
 mod replace_host;
+mod saved_logins;
 mod token;
 mod types;
 mod url;
@@ -24,6 +25,7 @@ pub use load::{
     yaml_registries,
 };
 pub use replace_host::ReplaceRegistryHost;
+pub use saved_logins::{LoginRegistries, check_saved_logins, login_registries};
 pub use types::{AuthConfig, NpmConfig, TlsConfig};
 pub use url::{normalize_registry_url_pub, registry_uri_key_pub};
 

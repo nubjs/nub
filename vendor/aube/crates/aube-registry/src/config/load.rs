@@ -8,6 +8,7 @@ use super::apply::inherited_npmrc_value;
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
 use super::npmrc::{parse_npmrc, parse_npmrc_untrusted};
 use super::replace_host::ReplaceRegistryHost;
+use super::saved_logins::{LoginRegistries, SavedLogins};
 use super::types::{NpmConfig, NpmrcSource};
 use super::yarnrc;
 use aube_settings::Heir;
@@ -183,8 +184,9 @@ impl NpmConfig {
         let mut tagged = merge_yarnrc_tagged_entries(tagged, home.as_deref(), project_dir);
         // In pnpm both yamls beat every `.npmrc`. Only the user's own one expands
         // `${VAR}`: the other is committed, as a project's `.npmrc` is.
-        let global_yaml = yaml_entries(&load_global_config_yaml()).into_iter();
-        tagged.extend(global_yaml.map(|(k, v)| (NpmrcSource::PnpmConfigYaml, k, v)));
+        let global_yaml = load_global_config_yaml();
+        let users = |(key, value)| (NpmrcSource::PnpmConfigYaml, key, value);
+        tagged.extend(yaml_entries(&global_yaml).into_iter().map(users));
         let workspace_yaml = workspace_yaml_entries(project_dir).into_iter();
         tagged.extend(workspace_yaml.map(|(k, v)| (NpmrcSource::WorkspaceYaml, k, v)));
         if aube_util::engine_context().read_yarn_config {
@@ -212,6 +214,15 @@ impl NpmConfig {
                     .map(|(k, v)| (NpmrcSource::Env, k, v)),
             );
         }
+        let of_file = SavedLogins::from_yaml(&global_yaml).unwrap_or_default();
+        let of_env = SavedLogins::from_env(env).unwrap_or_default();
+        let set = (tagged.iter()).map(|(_, key, url)| (key.as_str(), url.as_str()));
+        let registries = LoginRegistries::new(&of_file, &of_env, set);
+        let envs = |(key, value)| (NpmrcSource::Env, key, value);
+        tagged.splice(0..0, registries.beneath.into_iter().map(users));
+        tagged.extend(registries.above.into_iter().map(envs));
+        tagged.extend(of_file.tokens.into_iter().map(users));
+        tagged.extend(of_env.tokens.into_iter().map(envs));
         tagged
     }
 

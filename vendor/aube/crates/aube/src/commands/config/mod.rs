@@ -456,8 +456,8 @@ fn search_text_matches(haystack: &str, term: &str) -> bool {
 /// `undefined` (#654). npm and pnpm both surface env-set values.
 pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
     let files = crate::commands::FileSources::load(cwd);
-    let mut out = Vec::new();
-    out.extend(aube_settings::embedder_defaults().iter().cloned());
+    let mut out = aube_settings::embedder_defaults().to_vec();
+    let defaults = out.len();
     out.extend(aube_settings::values::unbracket_npmrc_lists(
         files.user_npmrc,
     ));
@@ -474,6 +474,10 @@ pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
             .into_iter()
             .filter(|(key, _)| key == "registry" || key.ends_with(":registry")),
     );
+    let yaml = &files.global_config_yaml;
+    let logins = aube_registry::config::login_registries(yaml, &out[defaults..]);
+    out.splice(defaults..defaults, logins.beneath);
+    out.extend(logins.above);
     Ok(out)
 }
 
@@ -537,7 +541,12 @@ pub(super) fn read_user_entries(cwd: &Path) -> miette::Result<Vec<(String, Strin
         aube_registry::config::load_user_npmrc_entries(cwd),
     ));
     out.extend(aube_config::load_user_entries());
-    out.extend(read_global_yaml(&crate::commands::load_global_config_yaml()));
+    let yaml = crate::commands::load_global_config_yaml();
+    out.extend(read_global_yaml(&yaml));
+    out.splice(
+        0..0,
+        aube_registry::config::login_registries(&yaml, &out).beneath,
+    );
     Ok(out)
 }
 

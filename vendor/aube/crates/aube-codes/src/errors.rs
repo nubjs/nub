@@ -55,6 +55,7 @@ pub const ERR_AUBE_FORBIDDEN: &str = "ERR_AUBE_FORBIDDEN";
 pub const ERR_AUBE_METADATA_DECODE: &str = "ERR_AUBE_METADATA_DECODE";
 pub const ERR_AUBE_OFFLINE: &str = "ERR_AUBE_OFFLINE";
 pub const ERR_AUBE_INVALID_PACKAGE_NAME: &str = "ERR_AUBE_INVALID_PACKAGE_NAME";
+pub const ERR_AUBE_INVALID_AUTH_SETTING: &str = "ERR_AUBE_INVALID_AUTH_SETTING";
 pub const ERR_AUBE_REGISTRY_WRITE_REJECTED: &str = "ERR_AUBE_REGISTRY_WRITE_REJECTED";
 pub const ERR_AUBE_MALICIOUS_PACKAGE: &str = "ERR_AUBE_MALICIOUS_PACKAGE";
 pub const ERR_AUBE_SIMILAR_PACKAGE_NAME: &str = "ERR_AUBE_SIMILAR_PACKAGE_NAME";
@@ -474,6 +475,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::REGISTRY_NETWORK,
         description: "A name doesn't match npm's grammar — rejected before any I/O so a hostile manifest can't turn a package name into an arbitrary filesystem path.",
         exit_code: Some(44),
+    },
+    CodeMeta {
+        name: ERR_AUBE_INVALID_AUTH_SETTING,
+        category: category::REGISTRY_NETWORK,
+        description: "A login in pnpm's `_auth` doesn't have the form that pnpm reads.",
+        exit_code: None,
     },
     CodeMeta {
         name: ERR_AUBE_REGISTRY_WRITE_REJECTED,
