@@ -270,25 +270,42 @@ pub(crate) fn offline_mirror_fatal(role: Role, root: &Path) -> Option<anyhow::Er
     ))
 }
 
+/// A setting that the project's own package manager applies and nub doesn't have.
+/// ([`IgnoredField`] is for a field that the package manager ignores as well.)
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MissingSetting {
+    pub(crate) field: &'static str,
+    /// What nub does without it, and what the user can do.
+    pub(crate) note: &'static str,
+}
+
+/// The settings to name on every install, because a project that has one relies
+/// on it: skipping a check it asked for must not look like having passed it.
+pub(crate) fn missing_settings(role: Role, root: &Path) -> Vec<MissingSetting> {
+    match role {
+        Role::Yarn if yarnrc_top_level_bool_str(root, "enableHardenedMode") == Some(true) => {
+            vec![MissingSetting {
+                field: "enableHardenedMode",
+                note: "Nub checks every tarball's checksum, but doesn't compare the lockfile \
+                       with the registry",
+            }]
+        }
+        Role::Bun if bunfig_security_scanner(root).is_some() => vec![MissingSetting {
+            field: "install.security.scanner",
+            note: "Nub doesn't run Bun's security scanner. Run `bun pm scan` to check `bun.lock`",
+        }],
+        _ => Vec::new(),
+    }
+}
+
 /// What the active PM's config sets that nub reads and doesn't apply. Branded
 /// layout fields (npm's `install-strategy`) are disclosed in the install header
 /// instead. Yarn's `supportedArchitectures` is not here — the engine honors it via
 /// the arch-filter resolver — and neither is `checksumBehavior`: aube verifies
 /// every tarball's SHA-512 by default (`verifyStoreIntegrity=true`), satisfying
-/// the `throw` posture.
+/// the `throw` posture. `enableHardenedMode` is in [`missing_settings`].
 pub(crate) fn scan_unsupported_config(role: Role, root: &Path) -> Vec<IgnoredField> {
     let mut out = Vec::new();
-    // enableHardenedMode (yarn): aube verifies tarball SHA-512 by default, so
-    // the integrity core is covered, but Berry's extra registry-range
-    // re-verification is not — surface it as ignored.
-    if role == Role::Yarn && yarnrc_top_level_bool_str(root, "enableHardenedMode") == Some(true) {
-        out.push(IgnoredField {
-            field: "enableHardenedMode".into(),
-            fix: "nub verifies every tarball's checksum by default; the extra \
-                  registry-range re-verification is not applied"
-                .to_string(),
-        });
-    }
     // Brand-symmetry consistency warn: a `pnpm.overrides` block present under a
     // role that isn't pnpm is dropped silently by the scope filter. Surface it.
     if role != Role::Pnpm && manifest_has_pnpm_overrides(root) {
@@ -433,6 +450,17 @@ fn bunfig_install_bool(root: &Path, key: &str) -> Option<bool> {
         }
     }
     value
+}
+
+/// The project's `[install.security] scanner`. Bun runs none that only
+/// `~/.bunfig.toml` names (measured on 1.5.0).
+fn bunfig_security_scanner(root: &Path) -> Option<String> {
+    let parsed = read_config_text(&root.join("bunfig.toml"))?
+        .parse::<toml::Table>()
+        .ok()?;
+    let scanner = parsed.get("install")?.get("security")?.get("scanner")?;
+    let scanner = scanner.as_str()?;
+    (!scanner.is_empty()).then(|| scanner.to_string())
 }
 
 /// bunfig files in low-to-high precedence: global `~/.bunfig.toml` then the
@@ -715,11 +743,32 @@ mod tests {
     }
 
     #[test]
-    fn scan_names_hardened_mode() {
-        let d = tmp();
-        fs::write(d.path().join(".yarnrc.yml"), "enableHardenedMode: true\n").unwrap();
-        let ignored = scan_unsupported_config(Role::Yarn, d.path());
-        assert!(ignored.iter().any(|f| f.field == "enableHardenedMode"));
+    fn a_check_the_project_asked_for_is_named_and_the_install_goes_on() {
+        let named = |role, file: &str, text: &str| {
+            let d = tmp();
+            fs::write(d.path().join(file), text).unwrap();
+            let missing = missing_settings(role, d.path());
+            missing.iter().map(|m| m.field).collect::<Vec<_>>()
+        };
+        let hardened = "enableHardenedMode: true\n";
+        assert_eq!(
+            named(Role::Yarn, ".yarnrc.yml", hardened),
+            ["enableHardenedMode"]
+        );
+
+        let scanner = "[install.security]\nscanner = \"acme-scanner\"\n";
+        let inline = "[install]\nsecurity = { scanner = \"acme-scanner\" }\n";
+        for text in [scanner, inline] {
+            assert_eq!(
+                named(Role::Bun, "bunfig.toml", text),
+                ["install.security.scanner"]
+            );
+        }
+        // No scanner is named, and another package manager doesn't read the file.
+        let empty = "[install.security]\nscanner = \"\"\n";
+        assert!(named(Role::Bun, "bunfig.toml", empty).is_empty());
+        assert!(named(Role::Bun, "bunfig.toml", "[install]\nexact = true\n").is_empty());
+        assert!(named(Role::Npm, "bunfig.toml", scanner).is_empty());
     }
 
     #[test]
