@@ -137,13 +137,14 @@ const TTY_COUNT_DIGITS: usize = 4;
 /// narrow terminal — a truncated name is enough to read the motion.
 const TTY_PKG_MAX_CHARS: usize = 32;
 
-/// Trim `reused` so `reused + downloaded <= total`. No-op when the
-/// counters already fit. Called from `set_total` after a downward
-/// rebase (post-`filter_graph`) so streamed-then-pruned credits don't
-/// leave the numerator above the new denominator.
-fn clamp_reused_to(reused: &AtomicUsize, downloaded: &AtomicUsize, total: usize) {
-    let dl = downloaded.load(Ordering::Relaxed);
-    let cap = total.saturating_sub(dl);
+/// Set `slot` to a new `total`, never less than `reused + downloaded`. What was downloaded
+/// counts, also if the install left it out once it had read what it is. What was only
+/// `reused` is trimmed.
+fn rebase(slot: &AtomicUsize, reused: &AtomicUsize, downloaded: &AtomicUsize, total: usize) {
+    let downloaded = downloaded.load(Ordering::Relaxed);
+    let total = total.max(downloaded);
+    slot.store(total, Ordering::Relaxed);
+    let cap = total - downloaded;
     // `fetch_update` is renamed to `try_update` in Rust 1.99, but that method
     // is only stable since 1.95 and our MSRV is 1.93 — switch once the MSRV
     // clears 1.95. The deprecation is nightly-only for now; allow it so a
@@ -614,39 +615,25 @@ impl InstallProgress {
 
     /// Set the total (`resolved`) package count. Safe to call repeatedly.
     ///
-    /// When this lowers the denominator (e.g. `filter_graph` just
-    /// pruned platform-mismatched optionals after the streaming fetch
-    /// already credited some of them), trim the `reused` numerator down
-    /// so `reused + downloaded <= total`. Without this the final
-    /// summary reports `reused N > resolved M` and the CI heartbeat
-    /// trips `WARN_AUBE_PROGRESS_OVERFLOW` on a purely cosmetic
-    /// inconsistency. Reused is the one trimmed (not downloaded)
-    /// because registry tarballs are deferred at stream-time, so only
-    /// the local-source / cached path can overshoot; downloaded
-    /// reflects real network work and stays untouched.
+    /// It can go down: `filter_graph` prunes optional packages for another platform after
+    /// the streaming fetch has credited some of them, and a lockfile without package
+    /// metadata has some downloaded to read what they are. See [`rebase`].
     pub fn set_total(&self, total: usize) {
         match &self.mode {
             Mode::Tty {
-                total: t,
+                total: slot,
                 reused,
                 downloaded,
                 ..
             } => {
-                t.store(total, Ordering::Relaxed);
-                clamp_reused_to(reused, downloaded, total);
-                // Refresh *after* clamping so the bar/count label
-                // pick up the corrected numerator on the same tick
-                // the denominator drops.
+                rebase(slot, reused, downloaded, total);
                 self.refresh_tty_bar();
             }
-            Mode::Ci(s) => {
-                s.resolved.store(total, Ordering::Relaxed);
-                clamp_reused_to(&s.reused, &s.downloaded, total);
-            }
+            Mode::Ci(s) => rebase(&s.resolved, &s.reused, &s.downloaded, total),
             Mode::Events(s) => {
-                s.resolved.store(total, Ordering::Relaxed);
-                s.total.store(total, Ordering::Relaxed);
-                clamp_reused_to(&s.reused, &s.downloaded, total);
+                rebase(&s.resolved, &s.reused, &s.downloaded, total);
+                s.total
+                    .store(s.resolved.load(Ordering::Relaxed), Ordering::Relaxed);
                 s.report_progress();
             }
         }
@@ -1997,51 +1984,21 @@ mod tests {
         out
     }
 
+    /// A total set after the counts have moved holds all that was downloaded, and as much of
+    /// what was reused as fits.
     #[test]
-    fn clamp_reused_trims_overshoot_after_downward_rebase() {
-        // Streamed-then-pruned scenario: resolver bumped reused for
-        // local sources that filter_graph later GC'd as unreachable
-        // through dropped optional edges. set_total(graph.packages.len())
-        // then has to trim the numerator so it doesn't exceed the new
-        // denominator.
-        let reused = AtomicUsize::new(229);
-        let downloaded = AtomicUsize::new(0);
-        clamp_reused_to(&reused, &downloaded, 226);
-        assert_eq!(reused.load(Ordering::Relaxed), 226);
-        assert_eq!(downloaded.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn clamp_reused_preserves_downloaded() {
-        // Trim reused (cosmetic over-credit from streaming) but never
-        // touch downloaded — that count reflects real network work and
-        // registry tarballs are deferred at stream-time, so it can't
-        // overshoot on its own.
-        let reused = AtomicUsize::new(50);
-        let downloaded = AtomicUsize::new(80);
-        clamp_reused_to(&reused, &downloaded, 100);
-        assert_eq!(reused.load(Ordering::Relaxed), 20);
-        assert_eq!(downloaded.load(Ordering::Relaxed), 80);
-    }
-
-    #[test]
-    fn clamp_reused_is_noop_when_within_cap() {
-        let reused = AtomicUsize::new(40);
-        let downloaded = AtomicUsize::new(30);
-        clamp_reused_to(&reused, &downloaded, 100);
-        assert_eq!(reused.load(Ordering::Relaxed), 40);
-        assert_eq!(downloaded.load(Ordering::Relaxed), 30);
-    }
-
-    #[test]
-    fn clamp_reused_floors_at_zero_when_downloaded_exceeds_total() {
-        // Defensive: if downloaded somehow exceeds total (shouldn't
-        // happen in practice — deferral prevents it), still cap reused
-        // at zero rather than wrapping.
-        let reused = AtomicUsize::new(5);
-        let downloaded = AtomicUsize::new(110);
-        clamp_reused_to(&reused, &downloaded, 100);
-        assert_eq!(reused.load(Ordering::Relaxed), 0);
-        assert_eq!(downloaded.load(Ordering::Relaxed), 110);
+    fn a_lower_total_trims_what_was_reused_but_not_what_was_downloaded() {
+        for (total, reused, downloaded, expected) in [
+            (100, 40, 30, (100, 40)),
+            (226, 229, 0, (226, 226)),
+            (100, 50, 80, (100, 20)),
+            (100, 5, 110, (110, 0)),
+        ] {
+            let slot = AtomicUsize::new(1000);
+            let counted = [reused, downloaded].map(AtomicUsize::new);
+            rebase(&slot, &counted[0], &counted[1], total);
+            let after = [&slot, &counted[0], &counted[1]].map(|it| it.load(Ordering::Relaxed));
+            assert_eq!(after, [expected.0, expected.1, downloaded], "total {total}");
+        }
     }
 }

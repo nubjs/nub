@@ -5,7 +5,7 @@ use super::{
     PACKUMENT_ACCEPT, PACKUMENT_FULL_ACCEPT, RegistryClient, force_full_packument,
     parse_full_response,
 };
-use crate::{Error, NetworkMode, Packument, RegistryPackage};
+use crate::{Error, NetworkMode, Packument, RegistryPackage, VersionMetadata};
 use std::path::{Path, PathBuf};
 
 /// `serde_json::from_value` sibling of `parse_full_response`'s error
@@ -945,6 +945,64 @@ impl RegistryClient {
         };
         self.fetch_packument_cached_with_entry(package, cache_path, cached)
             .await
+    }
+
+    /// [`Self::fetch_packument_cached`], with what npm's abbreviated packument leaves out of
+    /// the versions that `wants_all` picks: their `libc`, their `license`, and more
+    /// ([`VersionMetadata::complete`]). Each comes from its own document, a few KB where a
+    /// full packument can be many MB, and stays in the cache.
+    pub async fn fetch_packument_completed(
+        &self,
+        package: &RegistryPackage,
+        cache_dir: &Path,
+        wants_all: impl Fn(&VersionMetadata) -> bool,
+    ) -> Result<Packument, Error> {
+        let mut packument = self.fetch_packument_cached(package, cache_dir).await?;
+        let mut is_changed = false;
+        for (version, meta) in &mut packument.versions {
+            if !wants_all(meta) {
+                continue;
+            }
+            match self.fetch_manifest(package, version).await {
+                Ok(own) => {
+                    meta.complete(own);
+                    is_changed = true;
+                }
+                Err(e) => tracing::debug!("no manifest of {}: {e}", package.at(version)),
+            }
+        }
+        let registry_url = self.registry_url_for(package);
+        let path = packument_cache_path(cache_dir, package.name(), &registry_url);
+        let Some((path, cached)) = path
+            .filter(|_| is_changed)
+            .and_then(|path| read_cached_packument(&path).map(|cached| (path, cached)))
+        else {
+            return Ok(packument);
+        };
+        let completed = CachedPackument {
+            packument,
+            ..cached
+        };
+        if let Err(e) = write_cached_packument(&path, &completed) {
+            tracing::debug!("failed to complete {}: {e}", path.display());
+        }
+        Ok(completed.packument)
+    }
+
+    /// What the registry has of one version alone, or in its full packument if it has no such
+    /// documents.
+    async fn fetch_manifest(
+        &self,
+        package: &RegistryPackage,
+        version: &str,
+    ) -> Result<VersionMetadata, Error> {
+        match self.fetch_single_version_metadata(package, version).await {
+            Err(e) if e.may_lack_version_documents() => {
+                let exact = self.fetch_exact_version_packument(package, version).await?;
+                Ok(exact.metadata)
+            }
+            own => own,
+        }
     }
 
     pub(super) async fn fetch_packument_cached_with_entry(

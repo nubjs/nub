@@ -2036,6 +2036,7 @@ async fn run_inner(
                     &packument_cache_dir,
                     &store,
                     &cwd,
+                    &optional_filter.supported,
                 )
                 .await;
                 if opts.network_mode == aube_registry::NetworkMode::Offline {
