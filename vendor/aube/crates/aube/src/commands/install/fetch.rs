@@ -1644,9 +1644,7 @@ where
                 let send_t0 = aube_util::diag::enabled().then(std::time::Instant::now);
                 tx.send((dep_path.clone(), index.clone()))
                     .await
-                    .map_err(|_| {
-                        miette!("materializer task exited before fetch_packages finished")
-                    })?;
+                    .map_err(|_| super::materialize::MaterializerExited)?;
                 if let Some(t0) = send_t0 {
                     let elapsed = t0.elapsed();
                     if elapsed.as_millis() >= 1 {

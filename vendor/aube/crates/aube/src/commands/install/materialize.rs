@@ -275,17 +275,28 @@ pub(super) fn spawn_gvs_prewarm(
     (tx, handle)
 }
 
-/// When the fetch task fails the surfaced error is often just
-/// "materializer task exited before fetch finished" — a symptom of the
-/// materializer dying first (its `rx` was dropped, fetch's `tx.send`
-/// returned Err). Await the materializer (don't abort) so its real
-/// error joins the chain. The returned report shows both errors:
-///
-/// * top message = how the pipeline aborted (the fetch error)
-/// * source chain = why the materializer task failed (root cause)
-///
-/// If the materializer succeeded the fetch error was the real one and
-/// is returned unchanged.
+fn not_linked(pkg: &aube_lockfile::LockedPackage, error: aube_linker::Error) -> miette::Report {
+    miette::Report::new(error).wrap_err(format!("failed to link {}", pkg.spec_key()))
+}
+
+/// What the fetch fails with when nobody takes its packages any more: the materializer has
+/// failed, and says why itself.
+#[derive(Debug)]
+pub(super) struct MaterializerExited;
+
+impl std::fmt::Display for MaterializerExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("materializer task exited before fetch finished")
+    }
+}
+
+impl std::error::Error for MaterializerExited {}
+
+impl miette::Diagnostic for MaterializerExited {}
+
+/// The error of an install whose fetch has failed. Await the materializer (don't abort), since
+/// it can have failed first. Then its error is the one to show, under the fetch's own if there
+/// is one.
 pub(super) async fn combine_install_pipeline_errors(
     materialize_handle: MaterializeJoinHandle,
     fetch_err: miette::Report,
@@ -298,6 +309,9 @@ pub(super) async fn combine_install_pipeline_errors(
             .unwrap_err()
             .wrap_err("materializer task panicked"),
     };
+    if fetch_err.is::<MaterializerExited>() {
+        return mat_err;
+    }
     mat_err.wrap_err(format!("install aborted: {fetch_err}"))
 }
 
@@ -490,7 +504,6 @@ pub(super) async fn run_gvs_prewarm_materializer(
                         || format!(r#"{{"dep_path":{}}}"#, aube_util::diag::jstr(&dep_path)),
                     );
                 }
-                let dep_path_for_err = dep_path.clone();
                 let outcome = tokio::task::spawn_blocking(move || -> miette::Result<_> {
                     let _diag_blk = aube_util::diag::Span::new(
                         aube_util::diag::Category::Materialize,
@@ -506,7 +519,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
                             &mut stats,
                             nested_link_targets.as_deref(),
                         )
-                        .map_err(|e| miette!("prewarm GVS for {dep_path_for_err}: {e}"))?;
+                        .map_err(|e| not_linked(&pkg, e))?;
                     Ok(stats)
                 })
                 .await
@@ -623,7 +636,6 @@ async fn run_aube_dir_materializer(
             let graph = graph.clone();
             in_flight.spawn(async move {
                 let permit = sem.acquire().await;
-                let dep_path_for_err = dep_path.clone();
                 let outcome = tokio::task::spawn_blocking(move || -> miette::Result<_> {
                     let mut stats = aube_linker::LinkStats::default();
                     linker
@@ -636,7 +648,7 @@ async fn run_aube_dir_materializer(
                             &mut stats,
                             nested_link_targets.as_deref(),
                         )
-                        .map_err(|e| miette!("materialize {dep_path_for_err}: {e}"))?;
+                        .map_err(|e| not_linked(&pkg, e))?;
                     Ok(stats)
                 })
                 .await
@@ -700,7 +712,7 @@ mod link_limit_tests {
 
 #[cfg(test)]
 mod combine_pipeline_errors_tests {
-    use super::combine_install_pipeline_errors;
+    use super::{MaterializerExited, combine_install_pipeline_errors};
     use miette::miette;
 
     fn fmt_chain(report: &miette::Report) -> String {
@@ -732,7 +744,19 @@ mod combine_pipeline_errors_tests {
     }
 
     #[tokio::test]
-    async fn nests_both_errors_when_materializer_failed() {
+    async fn the_materializers_error_shows_without_the_fetchs_symptom() {
+        for (fetch_err, expected) in [
+            (MaterializerExited.into(), "permission denied"),
+            (
+                miette!("network down"),
+                "install aborted: network down :: permission denied",
+            ),
+        ] {
+            check(fetch_err, expected).await;
+        }
+    }
+
+    async fn check(fetch_err: miette::Report, expected: &str) {
         let handle = tokio::spawn(async {
             Err::<
                 (
@@ -740,21 +764,9 @@ mod combine_pipeline_errors_tests {
                     Option<std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>>,
                 ),
                 _,
-            >(miette!("materialize foo@1.0: permission denied"))
+            >(miette!("permission denied"))
         });
-        // The fetch task surfaces the channel-closed symptom.
-        let fetch_err = miette!("materializer task exited before fetch finished");
         let combined = combine_install_pipeline_errors(handle, fetch_err).await;
-        let chain = fmt_chain(&combined);
-        // Both errors visible: fetch's symptom on top, materializer's
-        // root cause in the chain below.
-        assert!(
-            chain.contains("materializer task exited before fetch finished"),
-            "fetch err missing from chain: {chain}"
-        );
-        assert!(
-            chain.contains("permission denied"),
-            "materializer err missing from chain: {chain}"
-        );
+        assert_eq!(fmt_chain(&combined), expected);
     }
 }

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use aube_lockfile::LockedPackage;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum Error {
@@ -6,6 +7,15 @@ pub enum Error {
     Io(PathBuf, std::io::Error),
     #[error("file error: {0}")]
     Xx(String),
+    #[error("failed to replace the old copy of `{package}` at {}: {error}", path.display())]
+    #[diagnostic(code(ERR_AUBE_LINK_FAILED))]
+    NotReplaced {
+        package: String,
+        path: PathBuf,
+        error: std::io::Error,
+        #[help]
+        help: Option<String>,
+    },
     #[error("failed to link {0} -> {1}: {2}")]
     #[diagnostic(code(ERR_AUBE_LINK_FAILED))]
     Link(PathBuf, PathBuf, String),
@@ -43,4 +53,29 @@ pub enum Error {
         store_path: PathBuf,
         rel_path: String,
     },
+}
+
+impl Error {
+    pub(crate) fn not_replaced(
+        package: &LockedPackage,
+        path: &Path,
+        error: std::io::Error,
+    ) -> Self {
+        Self::NotReplaced {
+            package: package.spec_key(),
+            path: path.to_path_buf(),
+            help: still_open_help(&error),
+            error,
+        }
+    }
+}
+
+/// What helps where a package can't be moved or deleted because a program uses it. Only
+/// Windows refuses that.
+pub fn still_open_help(error: &std::io::Error) -> Option<String> {
+    aube_util::fs_atomic::is_windows_file_lock(error).then(|| {
+        "A program still has this folder or a file in it open, such as a dev server, an editor, \
+         or a terminal. Close it and run the install again."
+            .to_string()
+    })
 }

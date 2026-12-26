@@ -156,8 +156,8 @@ async fn sync_with_manifests(
 
 pub(crate) use layout::{configured_lockfile_dir, shares_lockfile};
 use materialize::{
-    GvsPrewarmInputs, MaterializeSender, VirtualStorePlanInputs, combine_install_pipeline_errors,
-    plan_virtual_store, spawn_gvs_prewarm,
+    GvsPrewarmInputs, MaterializeSender, MaterializerExited, VirtualStorePlanInputs,
+    combine_install_pipeline_errors, plan_virtual_store, spawn_gvs_prewarm,
 };
 pub(crate) use settings::allowed_sources;
 pub(crate) use settings::check_resolved_peers;
@@ -3228,11 +3228,11 @@ async fn run_inner(
                     fetching.insert(task.id(), key);
                 }
 
-                let exited = || miette!("materializer task exited before fetch finished");
-                let (materialize_tx, mut unfetched) = materializer.await.map_err(|_| exited())?;
+                let (materialize_tx, mut unfetched) =
+                    materializer.await.map_err(|_| MaterializerExited)?;
                 for (dep_path, index) in &indices {
                     let sent = materialize_tx.send((dep_path.clone(), index.clone()));
-                    sent.await.map_err(|_| exited())?;
+                    sent.await.map_err(|_| MaterializerExited)?;
                 }
 
                 // Collect all fetch results via JoinSet. Drop on
@@ -3249,7 +3249,7 @@ async fn run_inner(
                         }
                     };
                     let sent = materialize_tx.send((dep_path.clone(), index.clone()));
-                    sent.await.map_err(|_| exited())?;
+                    sent.await.map_err(|_| MaterializerExited)?;
                     if let Some(integrity) = computed_integrity {
                         computed_integrities
                             .insert(strip_peer_context_suffix(&dep_path).to_owned(), integrity);

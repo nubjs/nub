@@ -1,4 +1,5 @@
 use crate::Error;
+use aube_lockfile::LockedPackage;
 pub(crate) use aube_store::STAGING_PREFIX;
 use aube_store::copy_stays;
 use std::collections::HashSet;
@@ -215,6 +216,15 @@ pub(crate) fn try_remove_entry(path: &Path) {
 /// [`try_remove_entry`] for an entry of a virtual store, whose name says that it's whole.
 pub(crate) fn try_remove_store_entry(path: &Path) {
     let _ = with_transient_retry_bounded(4, || aube_store::remove_entry(path));
+}
+
+/// Free the name at `path` in a virtual store for a new copy of `pkg`, or for a link to one.
+/// What can't go would be taken for the new one, or is in its way.
+pub(crate) fn clear_store_entry(path: &Path, pkg: &LockedPackage) -> Result<(), Error> {
+    match with_transient_retry_bounded(4, || aube_store::remove_entry(path)) {
+        Err(e) if path.symlink_metadata().is_ok() => Err(Error::not_replaced(pkg, path, e)),
+        _ => Ok(()),
+    }
 }
 
 /// Recursive directory creation, retried through Windows' transient

@@ -32,7 +32,7 @@ pub use disk_materialize::{
     DiskMaterializePlan, PackageNameMatcher, expand_disk_materialize, package_name_matches,
     set_disk_materialize_expand_hook,
 };
-pub use error::Error;
+pub use error::{Error, still_open_help};
 pub use hoisted::{HoistedPlacements, ReusableHoisted};
 pub use link::build_nested_link_targets;
 pub use materialize::{build_marker_path, dep_link_path, validate_package_link_name};
