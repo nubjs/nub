@@ -484,23 +484,7 @@ jobs:
       # the staged runtime/ into the binary; the binary extracts it on first run. The
       # feature (not the profile) is what triggers the include_bytes! blob arm + the
       # find_preload extraction path, so this exercises the same code a release build does.
-      # Static MSVC CRT, matching what release.yml ships — this leg is where a link
-      # failure surfaces on a PR instead of during a release. Rust links the CRT
-      # dynamically by default, which puts VCRUNTIME140.dll and VCRUNTIME140_1.dll in
-      # nub.exe's import table; on a clean Windows Server 2022 the process then dies at
-      # 0xC0000135 with EMPTY stderr, because the loader fails it before any code runs.
-      #
-      # Set per-STEP rather than per-job deliberately: the addon built above is a cdylib
-      # loaded into the user's node.exe and MUST keep the dynamic CRT, or it gets a
-      # private heap and any allocation crossing that boundary becomes corruption.
-      # `+crt-static` is STICKY — a later `-crt-static` does not undo it, in either
-      # order and with no warning — so the flag must never reach a build that has to
-      # stay dynamic. That is also why this is an env var here and not a root
-      # `.cargo/config.toml`: cargo CONCATENATES rustflags down the directory tree, so a
-      # root config would reach crates/nub-native with no way to opt back out.
       - name: Build release nub.exe (--features embed-runtime,compile)
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p nub-cli --release --features embed-runtime,compile
       # `nub compile` injects this real release launcher into the artifact. Build
       # it in its own workspace, as release.yml does; it is intentionally not a
@@ -508,34 +492,20 @@ jobs:
       - name: Build release nub-launcher template
         shell: bash
         run: (cd crates/nub-launcher && cargo build --locked --release)
-      # The alias stub the release zip ships as bin/nubx.exe and bin/nubr.exe. Its
-      # own workspace with its own static-CRT config, like the launcher.
+      # The alias stub the release zip ships as bin/nubx.exe and bin/nubr.exe, a
+      # workspace of its own like the launcher.
       - name: Build release nub-alias stub
         shell: bash
         run: (cd crates/nub-alias && cargo build --locked --release)
-      # GATE: neither shipped Windows binary may depend on the VC++ redistributable.
-      #
-      # This runner already HAS the redistributable, so every functional test above
-      # passes whether or not the static CRT survived — deleting
-      # crates/nub-launcher/.cargo/config.toml or the RUSTFLAGS above would go
-      # unnoticed here and fail only on a user's clean machine, silently, at
-      # 0xC0000135 with nothing on stderr. Nothing else in CI can see that, so the
-      # linkage contract is asserted directly against the artifact.
-      #
-      # It walks the PE import directory rather than searching the file for the string
-      # `VCRUNTIME140.dll`, which is the shortcut that looks equivalent and is not: a DLL
-      # name is ordinary ASCII, so any copy anywhere matches. Measured on Microsoft's own
-      # node.exe, a whole-file search reports five VC++ DLLs it does not import. The
-      # script also refuses a file whose import table it could not read, so the gate
-      # cannot pass by finding nothing.
-      - name: Verify no VC++ redistributable dependency
+      # The check release.yml makes on the packages it is about to publish. This runner has
+      # the Visual C++ redistributable, so no test here notices a file that needs it.
+      # `runtime` is what nub.exe carries inside, the addon included.
+      - name: Check that no file needs the Visual C++ redistributable
         shell: bash
         run: |
-          set -euo pipefail
-          for f in target/release/nub.exe crates/nub-launcher/target/release/nub-launcher.exe crates/nub-alias/target/release/nub-alias.exe; do
-            test -f "$f" || { echo "::error::$f not found — this gate must not be skipped silently"; exit 1; }
-            node scripts/pe-imports.mjs --check "$f" > /dev/null
-          done
+          node scripts/pe-imports.mts target/release/nub.exe runtime \
+            crates/nub-launcher/target/release/nub-launcher.exe \
+            crates/nub-alias/target/release/nub-alias.exe
       # The alias stub as the release zip lays it out: bin/nubx.exe and bin/nubr.exe
       # beside nub.exe, each running nub with its own file stem as the verb. The
       # two outputs are distinct from plain `nub`'s — `nubx --help` is the exec
