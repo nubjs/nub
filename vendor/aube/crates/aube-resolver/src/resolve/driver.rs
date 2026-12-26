@@ -34,7 +34,7 @@ use super::fetch::{FetchKey, FetchScheduler, FetchSource, PackumentNeed, TrustHi
 use super::seed::{kept_optional_peers, seed_direct_deps};
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::allowed_sources::SourceNotAllowedDetails;
-use crate::asked::{self, can_stand_for};
+use crate::asked::{self, Overrides, can_stand_for};
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::drop_unresolved;
 use crate::local_source::{
@@ -779,7 +779,7 @@ impl<'a> ResolveDriver<'a> {
             .existing
             .filter(|it| !it.npm_tree.is_empty())
             .map(|existing| {
-                let overrides = self.resolver.overrides_in_effect();
+                let overrides = self.overrides_in_effect();
                 let (projects, blocks) = (&self.importer_idents, &self.importer_blocks);
                 overrides.places(existing, projects, blocks).judged_finds()
             });
@@ -3343,11 +3343,8 @@ impl<'a> ResolveDriver<'a> {
         let Some(value) = self.enter_override(peer, above).0 else {
             return Some(declared.to_string());
         };
-        let value = self
-            .expand_catalog(name, value)
-            .unwrap_or_else(|| value.to_string());
-        let range = if gives_peer_range(&value) {
-            value.as_str()
+        let range = if gives_peer_range(value) {
+            value
         } else {
             declared
         };
@@ -5657,7 +5654,7 @@ impl<'a> ResolveDriver<'a> {
             range,
             is_peer: false,
         };
-        let overrides = self.resolver.overrides_in_effect();
+        let overrides = self.overrides_in_effect();
         overrides.wanted(declared, held, above).0.is_none()
     }
 
@@ -5740,11 +5737,20 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
-    /// The value the override that applies to `declared` gives it, and the nested
-    /// ones in force below; see [`override_rule::OverrideSelection::enter`].
+    /// The value the override that applies to `declared` gives it, a catalog's range in place
+    /// of a reference to it, and the nested ones in force below; see
+    /// [`override_rule::OverrideSelection::enter`].
     fn enter_override(&self, declared: Declared<'_>, above: Above<'_>) -> (Option<&str>, Blocks) {
         let selection = self.resolver.override_selection;
-        selection.enter(&self.resolver.override_rules, declared, above)
+        selection.enter(&self.recorded_override_rules, declared, above)
+    }
+
+    fn overrides_in_effect(&self) -> Overrides<'_> {
+        Overrides {
+            rules: &self.recorded_override_rules,
+            selection: self.resolver.override_selection,
+            root: &self.resolver.project_root,
+        }
     }
 
     /// The manifest that `package` published at `version`, as a fresh resolve rewrites it.
