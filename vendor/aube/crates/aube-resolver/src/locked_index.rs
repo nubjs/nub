@@ -78,6 +78,11 @@ impl<'a> LockedIndex<'a> {
             .unwrap_or(&[])
     }
 
+    /// Every locked package called `name`.
+    pub fn named(&self, name: &str) -> impl Iterator<Item = &'a LockedPackage> {
+        self.bucket(name).iter().copied()
+    }
+
     /// Every variant of `pkg` the lockfile holds, itself included: the same
     /// version bound to different peers.
     pub fn variants(&self, pkg: &LockedPackage) -> impl Iterator<Item = &'a LockedPackage> {

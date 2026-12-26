@@ -2420,9 +2420,14 @@ impl LockfileGraph {
         self.filter_deps(|_| true)
     }
 
+    /// The keys of the packages in [`Self::reached`].
+    pub fn reached_keys(&self) -> std::collections::HashSet<String> {
+        self.reached_by_rows(&self.importers)
+    }
+
     /// Drop every package no importer reaches, in place.
     pub fn retain_reached(&mut self) {
-        let reached = self.reached_by_rows(&self.importers);
+        let reached = self.reached_keys();
         self.packages
             .retain(|dep_path, _| reached.contains(dep_path));
     }

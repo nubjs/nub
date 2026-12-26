@@ -638,6 +638,7 @@ pub(crate) fn resolve_dependency_policy(
     policy.trust_check = resolve_trust_check(ctx);
     policy.block_exotic_subdeps = aube_settings::resolved::block_exotic_subdeps(ctx);
     policy.allowed_sources = allowed_sources(ctx)?;
+    policy.block_locked_exotic_subdeps = policy.block_exotic_subdeps && blocks_locked_subdeps(ctx);
 
     Ok(policy)
 }
@@ -677,6 +678,22 @@ pub(crate) fn allowed_sources(
             unset.directory,
         )?,
     })
+}
+
+/// Whether the project's pnpm refuses a package from a repository or an archive below another
+/// one although the lockfile has it there. pnpm 11.29 and 12.23 do that in an install too, and
+/// pnpm 10, where `blockExoticSubdeps` is off by default, in every resolve once it is on.
+fn blocks_locked_subdeps(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    let engine = aube_util::engine_context();
+    let set_by_somebody = aube_settings::ResolveCtx {
+        embedder_defaults: &[("blockExoticSubdeps".to_string(), "false".to_string())],
+        ..*ctx
+    };
+    engine.read_branded_pnpm_config
+        && match engine.checks_locked_versions {
+            true => engine.checks_locked_subdependencies(),
+            false => aube_settings::resolved::block_exotic_subdeps(&set_by_somebody),
+        }
 }
 
 /// `trustPolicy` with the settings beside it, `None` for `off`.

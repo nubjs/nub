@@ -22854,6 +22854,168 @@ fn a_removal_repairs_a_lockfile_that_lacks_what_the_project_asks_for() {
     }
 }
 
+/// A git repository or an archive that the lockfile has below a package is installed by
+/// every install, so a command that changes something else keeps it, as pnpm 10 and 12.22
+/// do. What asks for it anew is refused. pnpm 11.29 and 12.23 refuse it in any case.
+#[test]
+fn a_locked_git_or_archive_dependency_stays_where_it_is() {
+    let from = Registry::start(&["old@1.0.0", "new@1.0.0"].map(|spec| Package {
+        spec,
+        dependencies: &["leaf@^1.0.0"],
+        source: "module.exports = 'its own';",
+        ..Default::default()
+    }));
+    let archive =
+        |name: &str| &*format!("{name}@{}{}", from.url, archive_path(name, "1.0.0")).leak();
+    let repository = &*format!("old@{}", git_repo_of(&from, "old@1.0.0")).leak();
+    let package = |spec, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('old');",
+        ..Default::default()
+    };
+    let of_archive = &*vec![archive("old")].leak();
+    let of_both = &*vec![archive("old"), archive("new")].leak();
+    let registry = Registry::start(&[
+        package("fetches@1.0.0", of_archive),
+        package("fetches@1.1.0", of_archive),
+        package("fetches@2.0.0", of_both),
+        package("clones@1.0.0", &*vec![repository].leak()),
+        Package {
+            optional: of_archive,
+            ..package("may-fetch@1.0.0", &[])
+        },
+        package("above@1.0.0", &["fetches@1.0.0"]),
+        package("leaf@1.0.0", &[]),
+        package("other@1.0.0", &[]),
+        package("gone@1.0.0", &[]),
+    ]);
+    let names = ["fetches", "clones", "may-fetch"];
+    let locked = json!({ "fetches": "1.0.0", "clones": "1.0.0", "may-fetch": "1.0.0" });
+    let mut root = json!({ "dependencies": locked });
+    root["dependencies"]["gone"] = "1.0.0".into();
+    let depends = |on: &str| json!({ "dependencies": { on: "1.0.0" } });
+    let (all_stay, all_refused) = ("", "blockExoticSubdeps: true\n");
+    for (manager, setting, file, stays) in [
+        ("npm@11.21.3", all_stay, "package-lock.json", true),
+        ("bun@1.5.0", all_stay, "bun.lock", true),
+        ("nub@0.12.0", all_stay, "nub.lock", true),
+        ("pnpm@10.34.4", all_stay, "pnpm-lock.yaml", true),
+        ("pnpm@10.34.4", all_refused, "pnpm-lock.yaml", false),
+        ("pnpm@11.28.12", all_stay, "pnpm-lock.yaml", true),
+        ("pnpm@11.29.1", all_stay, "pnpm-lock.yaml", false),
+        ("pnpm@12.22.0", all_stay, "pnpm-lock.yaml", true),
+        ("pnpm@12.30.1", all_stay, "pnpm-lock.yaml", false),
+    ] {
+        let project = registry.workspace(manager, &root, &[("one", json!({}))]);
+        let manifest = project.read("package.json");
+        let is_pnpm = manager.starts_with("pnpm");
+        let yaml = is_pnpm.then(|| project.read("pnpm-workspace.yaml"));
+        let npmrc = project.read(".npmrc");
+        let set = |line: &str| match &yaml {
+            Some(yaml) => project.write("pnpm-workspace.yaml", &format!("{yaml}{line}")),
+            None => {
+                let line = line.replace("blockExoticSubdeps: ", "block-exotic-subdeps=");
+                project.write(".npmrc", &format!("{npmrc}{line}"));
+            }
+        };
+        set("blockExoticSubdeps: false\n");
+        project.nub(&["install"]);
+        let lockfile = project.read(file);
+        set(setting);
+        let (one, new) = (project.member("one"), "packages/new/package.json");
+        let run = |at: &Project, args: &[&str], is_new: &Value, lockfile: &str| {
+            project.write("package.json", &manifest);
+            project.write(file, lockfile);
+            let member = json!({ "name": "one", "version": "1.0.0" }).to_string();
+            one.write("package.json", &member);
+            let _ = std::fs::remove_dir_all(project.dir.join("packages/new"));
+            let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+            if let Some(fields) = is_new.as_object() {
+                let mut member = json!({ "name": "new", "version": "1.0.0" });
+                member.as_object_mut().unwrap().extend(fields.clone());
+                project.write(new, &member.to_string());
+            }
+            from.asked();
+            let out = at.command(args).env("CI", "false").output().unwrap();
+            let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
+            (out.status.success(), stderr)
+        };
+        // Every line of the lockfile that has one of them.
+        let sources = |lockfile: &str| -> Vec<String> {
+            let is_theirs = |line: &&str| line.contains(&from.url) || line.contains("git+file:");
+            let lines = lockfile.lines().filter(is_theirs);
+            lines.map(|line| line.trim().to_string()).collect()
+        };
+        for (at, args, is_new) in [
+            (&project, &["add", "-W", "other@1.0.0"][..], json!(null)),
+            (&one, &["add", "other@1.0.0"], json!(null)),
+            (&one, &["add", "fetches@1.0.0"], json!(null)),
+            (&project, &["install"], depends("other")),
+            (&project, &["install"], depends("clones")),
+        ] {
+            let case = format!("{manager}, {setting:?}, {args:?} with {is_new}");
+            let resolves = [args, &["--lockfile-only"]].concat();
+            for args in [resolves.as_slice(), args] {
+                let (passes, stderr) = run(at, args, &is_new, &lockfile);
+                assert_eq!(passes, stays, "{case}: {stderr}");
+                if !stays {
+                    assert!(stderr.contains("blockExoticSubdeps"), "{case}: {stderr}");
+                    continue;
+                }
+                let now = project.read(file);
+                assert_eq!(sources(&now), sources(&lockfile), "{case}\n{now}");
+                if args == resolves {
+                    assert_eq!(from.asked(), [""; 0], "{case}");
+                }
+            }
+            for name in names.iter().filter(|_| stays) {
+                assert_eq!(project.load(name), "its own", "{case}, {name}");
+            }
+        }
+        for (at, args, is_new) in [
+            (&project, &["add", "-W", "fetches@1.1.0"][..], json!(null)),
+            (&project, &["add", "-W", "fetches@2.0.0"], json!(null)),
+            (&project, &["update", "clones"], json!(null)),
+            (&project, &["update", "fetches"], json!(null)),
+            (&project, &["update", "old"], json!(null)),
+            (
+                &project,
+                &["install"],
+                json!({ "dependencies": { "fetches": "1.1.0" } }),
+            ),
+        ] {
+            let (passes, stderr) = run(at, args, &is_new, &lockfile);
+            let case = format!("{manager}, {setting:?}, {args:?} with {is_new}: {stderr}");
+            assert!(!passes && stderr.contains("blockExoticSubdeps"), "{case}");
+        }
+        if stays {
+            for (args, is_new) in [
+                (&["remove", "gone"][..], json!(null)),
+                (&["install"], depends("above")),
+            ] {
+                let (passes, stderr) = run(&project, args, &is_new, &lockfile);
+                assert!(passes, "{manager}, {args:?} with {is_new}: {stderr}");
+                assert_eq!(sources(&project.read(file)), sources(&lockfile));
+            }
+            // An update below the archive reads its `package.json` again, and it has to be
+            // the locked archive.
+            let (old, new) = (&from.integrity["old@1.0.0"], &from.integrity["new@1.0.0"]);
+            for (locked, passes) in [
+                (lockfile.clone(), true),
+                (lockfile.replace(old, new), false),
+            ] {
+                let (updated, stderr) = run(&project, &["update", "leaf"], &json!(null), &locked);
+                assert_eq!(updated, passes, "{manager}: {stderr}");
+                assert!(
+                    passes || stderr.contains("blockExoticSubdeps"),
+                    "{manager}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
 /// `allow-git` holds what the lockfile has as well, unlike `blockExoticSubdeps`.
 #[test]
 fn npm_12_has_the_last_word_on_a_locked_git_dependency() {
