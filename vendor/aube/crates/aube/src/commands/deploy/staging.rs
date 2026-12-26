@@ -76,7 +76,7 @@ pub(super) fn stage_one(
         .iter()
         .map(|patch| {
             PathBuf::from(format!(".{}-deploy-patches", aube_util::embedder().name))
-                .join(format!("{}.patch", patch.content_hash()))
+                .join(format!("{}.patch", patch.to_linker().fingerprint()))
         })
         .collect();
 
@@ -149,7 +149,7 @@ fn stage_patches(patches: &[&ResolvedPatch], target: &Path) -> miette::Result<()
     for patch in patches {
         let key = &patch.key;
         let rel = PathBuf::from(format!(".{}-deploy-patches", aube_util::embedder().name))
-            .join(format!("{}.patch", patch.content_hash()));
+            .join(format!("{}.patch", patch.to_linker().fingerprint()));
         let dst = target.join(&rel);
         if dst.exists() {
             let existing = std::fs::read_to_string(&dst)

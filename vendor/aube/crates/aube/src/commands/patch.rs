@@ -182,7 +182,10 @@ pub async fn run(args: PatchArgs) -> Result<()> {
             if let Some(patch) = &declared
                 && !args.ignore_existing
             {
-                aube_linker::apply_multi_file_patch(&user_dir, &patch.content).map_err(|e| {
+                let applied = patch
+                    .to_linker()
+                    .apply(&user_dir, &format!("{name}@{version}"));
+                applied.map_err(|e| {
                     miette!(
                         code = aube_codes::errors::ERR_AUBE_PATCH_FAILED,
                         "failed to apply {} to the edit copy of {name}@{version}: {e}",

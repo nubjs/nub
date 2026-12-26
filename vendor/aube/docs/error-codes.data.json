@@ -981,6 +981,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_PATCH_NOT_APPLIED",
+      "category": "Settings / config validation",
+      "description": "A patch doesn't fit its package, which was installed all the same. That's so in projects of pnpm 9 and 10 whose `patchedDependencies` key names no version, and with pnpm 10's `ignorePatchFailures`.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_INVALID_SAVE_PREFIX",
       "category": "Settings / config validation",
       "description": "`save-prefix` was something other than `^`, `~`, `=`, or empty. Falling back to `^`.",

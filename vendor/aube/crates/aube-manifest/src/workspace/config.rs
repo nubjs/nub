@@ -405,6 +405,11 @@ pub struct WorkspaceConfig {
     )]
     pub allow_unused_patches: Option<bool>,
 
+    /// Whether a package is installed all the same where its patch doesn't fit. pnpm 10 has it
+    /// in both files too.
+    #[serde(default, rename = "ignorePatchFailures")]
+    pub ignore_patch_failures: Option<bool>,
+
     /// os/cpu/libc widening set. pnpm v10 moved this alongside
     /// `overrides` — users generating a cross-platform lockfile on
     /// Linux CI want to widen in the workspace yaml (where the rest
@@ -905,9 +910,10 @@ impl WorkspaceConfig {
 
 /// The settings the engine takes from either file of a pnpm project. The lists
 /// of builds that may run are left out: those count wherever they are.
-const IN_EITHER_FILE: [&str; 9] = [
+const IN_EITHER_FILE: [&str; 10] = [
     "allowUnusedPatches",
     "allowedDeprecatedVersions",
+    "ignorePatchFailures",
     "ignoredOptionalDependencies",
     "overrides",
     "packageExtensions",

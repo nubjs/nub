@@ -1173,6 +1173,15 @@ impl EngineContext {
             .is_some_and(|from| declared.intersects(&from))
     }
 
+    /// Whether a package is installed all the same where its patch doesn't fit. pnpm 9 and 10
+    /// do that for a patch whose key names no version, and from 10.7.0 on the project can set
+    /// it for each: `ignorePatchFailures`.
+    pub fn is_patch_lenient(&self, names_version: bool, ignores_failures: Option<bool>) -> bool {
+        let setting = ignores_failures.filter(|_| self.pnpm_reaches((10, 7, 0)));
+        let is_older = self.pnpm_9_checksums || !self.pnpm_reaches((11, 0, 0));
+        is_older && setting.unwrap_or(!names_version)
+    }
+
     /// Whether the build of a package from one of the `namedRegistries` is approved
     /// as `tool@work:1.0.0` and by no name alone: pnpm 12's rule. A project that
     /// declares no pnpm keeps the older one.
@@ -1384,6 +1393,40 @@ mod tests {
             let mut names = names.to_vec();
             names.retain(|name| release >= pnpm_yaml_since(name));
             assert_eq!(names.len(), read, "pnpm {release:?} reads {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_does_not_fit_stops_an_install_as_in_the_projects_pnpm() {
+        // The key names no version or one, each without `ignorePatchFailures`, with
+        // `false`, and with `true`.
+        let by_key = "yes yes yes | no no no";
+        let by_setting = "yes no yes | no no yes";
+        let never = "no no no | no no no";
+        for (declared, pnpm_9_checksums, expected) in [
+            (None, false, never),
+            (None, true, by_setting),
+            (Some("9.15.9"), true, by_key),
+            (Some("10.6.5"), false, by_key),
+            (Some("10.7.0"), false, by_setting),
+            (Some("10.34.10"), false, by_setting),
+            (Some(">=10"), false, never),
+            (Some("11.0.0"), false, never),
+            (Some("12.30.1"), false, never),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                pnpm_9_checksums,
+                ..EngineContext::default()
+            };
+            let answers = [false, true].map(|names_version| {
+                [None, Some(false), Some(true)].map(|setting| {
+                    let goes_on = context.is_patch_lenient(names_version, setting);
+                    if goes_on { "yes" } else { "no" }
+                })
+            });
+            let answers = answers.map(|it| it.join(" ")).join(" | ");
+            assert_eq!(answers, expected, "{declared:?}, {pnpm_9_checksums}");
         }
     }
 

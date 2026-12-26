@@ -54,6 +54,7 @@ pub const WARN_AUBE_OVERRIDE_MISSING_DEP: &str = "WARN_AUBE_OVERRIDE_MISSING_DEP
 pub const WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED: &str =
     "WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED";
 pub const WARN_AUBE_UNUSED_PATCH: &str = "WARN_AUBE_UNUSED_PATCH";
+pub const WARN_AUBE_PATCH_NOT_APPLIED: &str = "WARN_AUBE_PATCH_NOT_APPLIED";
 pub const WARN_AUBE_INVALID_SAVE_PREFIX: &str = "WARN_AUBE_INVALID_SAVE_PREFIX";
 pub const WARN_AUBE_CONCURRENCY_ENV_INVALID: &str = "WARN_AUBE_CONCURRENCY_ENV_INVALID";
 pub const WARN_AUBE_MANAGED_CONFIG_ENFORCED: &str = "WARN_AUBE_MANAGED_CONFIG_ENFORCED";
@@ -431,6 +432,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_UNUSED_PATCH,
         category: category::SETTINGS_CONFIG,
         description: "A declared `patchedDependencies` key matched no installed package, downgraded from an error by `allowUnusedPatches`.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_PATCH_NOT_APPLIED,
+        category: category::SETTINGS_CONFIG,
+        description: "A patch doesn't fit its package, which was installed all the same. That's so in projects of pnpm 9 and 10 whose `patchedDependencies` key names no version, and with pnpm 10's `ignorePatchFailures`.",
         exit_code: None,
     },
     CodeMeta {

@@ -51,7 +51,7 @@
 //! directory without recomputing the tree.
 
 use crate::pool::with_link_pool;
-use crate::{Error, HoistingLimits, LinkStats, Linker, apply_multi_file_patch};
+use crate::{Error, HoistingLimits, LinkStats, Linker};
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_store::PackageIndex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1145,8 +1145,9 @@ fn materialize_hoisted_node(
         }
     }
 
-    if let Some((patch_key, patch_text)) = pkg.lookup_patch(&linker.patches) {
-        apply_multi_file_patch(&pkg_dir, patch_text).map_err(|msg| Error::Patch(patch_key, msg))?;
+    if let Some((package, patch)) = pkg.lookup_patch(&linker.patches) {
+        let applied = patch.apply(&pkg_dir, &package);
+        applied.map_err(|e| Error::Patch(package, e))?;
     }
 
     // Same seam as the isolated linker: after the last step that can

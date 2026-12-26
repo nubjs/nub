@@ -235,6 +235,10 @@ pub(super) const ENGINE_UNSUPPORTED: &[(&str, &str)] = &[
         "allowUnusedPatches",
         "unreferenced patch files always error in the engine",
     ),
+    (
+        "ignorePatchFailures",
+        "a patch that doesn't fit its package always stops the install",
+    ),
     // Was migrated to a top-level `auditConfig` until nub stopped reading that
     // key. Reporting it is the whole point: the alternative is a conversion
     // that says it succeeded while the project's triaged advisories quietly

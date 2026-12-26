@@ -162,6 +162,16 @@ fn workspace_modes_refuse_importer_modules_dir_symlink_to_importer() {
     }
 }
 
+/// `text` as a patch of `foo@1.0.0`, one that has to fit.
+fn patch_of_foo(text: &str) -> crate::Patches {
+    let patch = crate::Patch {
+        text: text.to_string(),
+        file: "patches/foo.patch".to_string(),
+        is_lenient: false,
+    };
+    [("foo@1.0.0".to_string(), patch)].into()
+}
+
 fn make_graph() -> LockfileGraph {
     let mut packages = BTreeMap::new();
 
@@ -1257,10 +1267,13 @@ fn a_shared_copy_is_looked_at_once_after_the_first_start_of_the_machine() {
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let (store, indices) = setup_store_with_files(dir.path());
-        let patches = (case == "patched").then(|| ("foo@1.0.0".to_string(), FOO_PATCH.to_string()));
+        let patches = match case {
+            "patched" => patch_of_foo(FOO_PATCH),
+            _ => Default::default(),
+        };
         let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
             .with_hoist(false)
-            .with_patches(patches.into_iter().collect());
+            .with_patches(patches);
         let link = || {
             linker.link_all(&project, &make_graph(), &indices).unwrap();
             std::fs::remove_dir_all(project.join("node_modules")).unwrap();
@@ -4004,7 +4017,7 @@ fn patch_change_rewrites_project_local_entries_under_gvs() {
             linker.link_all(&project_dir, &graph, &indices).unwrap();
             std::fs::read_to_string(project_dir.join("node_modules/foo/index.js")).unwrap()
         };
-        let patched: crate::Patches = [("foo@1.0.0".to_string(), FOO_PATCH.to_string())].into();
+        let patched = patch_of_foo(FOO_PATCH);
 
         assert_eq!(link(Default::default(), "1111"), "module.exports = 'foo';");
         assert_eq!(
@@ -4053,7 +4066,7 @@ fn a_patch_reverted_after_a_failed_link_is_reverted_in_the_tree() {
         std::fs::remove_dir_all(store.trees_dir()).unwrap();
     }
     std::fs::remove_dir_all(nm.join(".aube/bar@2.0.0")).unwrap();
-    link([("foo@1.0.0".to_string(), patch.to_string())].into()).unwrap_err();
+    link(patch_of_foo(patch)).unwrap_err();
     assert_eq!(foo(), "module.exports = 'patched';");
 
     std::fs::rename(&hidden, bar).unwrap();
@@ -4073,7 +4086,7 @@ fn unversioned_applied_patches_record_is_not_trusted() {
     let (store, indices) = setup_store_with_files(dir.path());
     let graph = make_graph();
     let patch = "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'foo';\n\\ No newline at end of file\n+module.exports = 'patched';\n\\ No newline at end of file\n";
-    let patches: crate::Patches = [("foo@1.0.0".to_string(), patch.to_string())].into();
+    let patches = patch_of_foo(patch);
     let hash = crate::patches::current_patch_hashes(&patches)["foo@1.0.0"].clone();
     let nm = project_dir.join("node_modules");
     let sidecar = nm.join(crate::patches::applied_patches_sidecar_name());

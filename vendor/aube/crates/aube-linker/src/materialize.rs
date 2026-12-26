@@ -1,6 +1,5 @@
 use tracing::{debug, trace, warn};
 
-use crate::patches::apply_multi_file_patch;
 use crate::sweep::{
     EntryState, classify_entry_state, clear_store_entry, dir_link_is_current, mkdirp,
     remove_dir_all_with_retry, sweep_stale_top_level_entries, with_transient_retry,
@@ -1080,9 +1079,9 @@ impl Linker {
         // patched bytes live alongside the unpatched ones at a
         // distinct subdir (the graph hash callback is responsible for
         // making sure that's true).
-        if let Some((patch_key, patch_text)) = pkg.lookup_patch(&self.patches) {
-            apply_multi_file_patch(&pkg_nm_dir, patch_text)
-                .map_err(|msg| Error::Patch(patch_key, msg))?;
+        if let Some((package, patch)) = pkg.lookup_patch(&self.patches) {
+            let applied = patch.apply(&pkg_nm_dir, &package);
+            applied.map_err(|e| Error::Patch(package, e))?;
         }
 
         // Every file this package will ever have now exists, so this is
