@@ -316,6 +316,26 @@ pub(crate) fn scan_unsupported_config(role: Role, root: &Path) -> Vec<IgnoredFie
                 .to_string(),
         });
     }
+    // Not one in `~/.npmrc`, which is there for the user's other projects.
+    let npmrc = [root.join(".npmrc")];
+    let leaves_peers_out = |key: &&str| {
+        let value = npmrc_value_in(&npmrc, key);
+        value.is_some_and(|value| aube_settings::parse_bool(&value) == Some(false))
+    };
+    if aube_settings::is_pnpm_only("autoInstallPeers")
+        && let Some(key) = ["auto-install-peers", "autoInstallPeers"]
+            .into_iter()
+            .find(leaves_peers_out)
+    {
+        out.push(IgnoredField {
+            field: key.into(),
+            fix: match role {
+                Role::Npm => "set `legacy-peer-deps=true` to leave missing peers out",
+                _ => "remove it from .npmrc",
+            }
+            .to_string(),
+        });
+    }
     out
 }
 

@@ -643,6 +643,9 @@ fn env_alias_hit<'a>(
     meta: &meta::SettingMeta,
     env: &'a [(String, String)],
 ) -> Option<(&'static str, &'a str)> {
+    if meta::is_pnpm_only(meta.name) {
+        return None;
+    }
     for alias in meta.env_vars.iter().rev() {
         // Gate the tool-branded alias (`AUBE_<NAME>`) on the active embedder's
         // `env_prefix`: standalone aube (`Some("AUBE")`) reads it as before, an

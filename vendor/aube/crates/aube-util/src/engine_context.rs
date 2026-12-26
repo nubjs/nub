@@ -507,6 +507,10 @@ pub struct EngineContext {
     /// posture on or off.
     pub npmrc_settings_allowlist: bool,
 
+    /// pnpm's settings that no file and no variable sets in this project, by name: its
+    /// package manager has no such setting and refuses the lockfile that comes out.
+    pub pnpm_only_settings: &'static [&'static str],
+
     /// Whether a trusted `.npmrc` expands `${VAR}` as pnpm 11 does: an unset
     /// variable reads as empty, and `${VAR-default}` / `${VAR:-default}`
     /// supply a value. `false` (default) is npm's and pnpm 10's reading, where
@@ -1042,6 +1046,7 @@ impl Default for EngineContext {
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
+            pnpm_only_settings: &[],
             npmrc_lossy_env: false,
             peer_hoisting: PeerHoisting::Pnpm11,
             legacy_peer_deps: false,

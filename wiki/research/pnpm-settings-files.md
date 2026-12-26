@@ -35,6 +35,21 @@ In a project that pins a pnpm before 11, Nub takes a setting from `pnpm-workspac
 
 Measured on pnpm 9.15.9, 10.0.0, 10.4.1, 10.5.0 to 10.5.2, 10.6.0, and 10.34.9 with one setting in the yaml, for `overrides`, `ignoredOptionalDependencies`, `packageExtensions`, `patchedDependencies`, `supportedArchitectures`, `autoInstallPeers`, `linkWorkspacePackages`, and `sharedWorkspaceLockfile`. The release for `sideEffectsCache` and the two `mergeGitBranchLockfiles` settings is read from pnpm's program and not run.
 
+## pnpm's peer settings in npm and Bun projects
+
+Nub reads pnpm's settings in every project, but not `autoInstallPeers` in one of npm or Bun. Those install the peers that are missing, and refuse a lockfile without them.
+
+One line in a pnpm user's `~/.npmrc` would do that to each npm project on the machine. Measured with npm 11.21.3 and 12.2.3 and Bun 1.3.14 and 1.5.0, on the lockfile that Nub writes with each setting:
+
+| Setting | The lockfile | A frozen install of npm or Bun |
+| --- | --- | --- |
+| `autoInstallPeers: false` | Lacks a peer that nobody has, a package's or the project's own | npm and Bun 1.3 refuse it, Bun 1.5 goes on without |
+| `strictPeerDependencies: true` | The same as without. The install stops on a peer out of range | Takes it |
+| `resolvePeersFromWorkspaceRoot: false` | A second version of a peer where the workspace root's is out of range | Takes it |
+| `dedupePeerDependents: false` | The same as without | Takes it |
+
+So the last three count in every project. The first is in [[vendor/aube/crates/aube-util/src/engine_context.rs#EngineContext]] as one of `pnpm_only_settings`, which the readers of `.npmrc` and of the environment leave out. An install names a line that it leaves out if it's in the project's own `.npmrc`. npm's setting for this is `legacy-peer-deps`, and Nub follows it.
+
 ## Where `nub config set` writes
 
 `nub config set` puts a setting where an install in the same folder reads it, and `nub config delete` takes it back out. Both ask what the install asks of each file: [[vendor/aube/crates/aube-registry/src/config/load.rs#npmrc_setting_counts]] and [[vendor/aube/crates/aube-manifest/src/workspace/config.rs#yaml_setting_counts]].
@@ -123,3 +138,4 @@ Revision history.
 - 2026-12-24 — Added the settings that pnpm 10 took from the yaml later than 10.6, and what Nub reads there under a pinned release.
 - 2026-12-24 — Added where `nub config set` writes, and which settings pnpm refuses in its global file.
 - 2026-12-24 — Added where an approved or denied build is written for each pnpm.
+- 2026-12-24 — Added which of pnpm's peer settings count in npm and Bun projects.

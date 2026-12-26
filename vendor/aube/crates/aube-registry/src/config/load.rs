@@ -40,12 +40,12 @@ pub fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
 }
 
 /// Apply pnpm 11's `.npmrc` settings allowlist when the embedder profile
-/// requests it ([`aube_util::EngineContext::npmrc_settings_allowlist`]);
-/// otherwise return the entries untouched — the open key space that is
-/// standalone aube's default (pnpm ≤10 / npm semantics). Gates the
-/// settings-facing `.npmrc` readers only; the registry-client auth track walks
-/// `.npmrc` on its own path and keeps every auth key regardless, so this never
-/// affects auth resolution.
+/// requests it ([`aube_util::EngineContext::npmrc_settings_allowlist`]), and leave
+/// out [`aube_util::EngineContext::pnpm_only_settings`]; otherwise return the
+/// entries untouched — the open key space that is standalone aube's default
+/// (pnpm ≤10 / npm semantics). Gates the settings-facing `.npmrc` readers only;
+/// the registry-client auth track walks `.npmrc` on its own path and keeps every
+/// auth key regardless, so this never affects auth resolution.
 fn apply_npmrc_settings_allowlist(mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
     entries.retain(|(key, _)| npmrc_setting_counts(key));
     entries
@@ -55,6 +55,9 @@ fn apply_npmrc_settings_allowlist(mut entries: Vec<(String, String)>) -> Vec<(St
 /// `aube_manifest::workspace::yaml_setting_counts` says it of the workspace yaml. What
 /// writes a setting asks this too, so it never lands where nothing reads it.
 pub fn npmrc_setting_counts(key: &str) -> bool {
+    if aube_settings::is_pnpm_only_npmrc_key(key) {
+        return false;
+    }
     let ctx = aube_util::engine_context();
     // The allowlist drops layout keys only because pnpm 11 takes them from the
     // workspace YAML instead. An embedder that also refuses the YAML as a
@@ -696,6 +699,7 @@ struct NpmrcCacheKey {
     read_branded_pnpm_config: bool,
     read_pnpm_config_env_registry: bool,
     npmrc_settings_allowlist: bool,
+    pnpm_only_settings: &'static [&'static str],
     npmrc_lossy_env: bool,
     workspace_npmrc: aube_util::WorkspaceNpmrc,
     synthetic_npmrc_wins: bool,
@@ -726,6 +730,7 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         read_branded_pnpm_config: ctx.read_branded_pnpm_config,
         read_pnpm_config_env_registry: ctx.read_pnpm_config_env_registry,
         npmrc_settings_allowlist: ctx.npmrc_settings_allowlist,
+        pnpm_only_settings: ctx.pnpm_only_settings,
         npmrc_lossy_env: ctx.npmrc_lossy_env,
         workspace_npmrc: ctx.workspace_npmrc,
         synthetic_npmrc_wins: ctx.synthetic_npmrc_wins,

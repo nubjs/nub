@@ -387,16 +387,10 @@ impl SourceIndex {
         // Match the resolver's alias priority first, then its most-recent value
         // rule within that alias. An invalid boolean masks its env tier and lets
         // a lower tier decide; it must not be credited to a different alias.
-        for var in meta.env_vars.iter().rev() {
-            if !aube_util::env::branded_env_alias_enabled(var) {
-                continue;
-            }
-            if let Some((_, value)) = self.env.iter().rev().find(|(key, _)| key == var) {
-                if let Some(value) = readable_value(meta, value) {
-                    return Some((value, Some(Source::Env((*var).to_string()))));
-                }
-                break;
-            }
+        if let Some((var, raw)) = aube_settings::values::env_source(setting, &self.env)
+            && let Some(value) = readable_value(meta, raw)
+        {
+            return Some((value, Some(Source::Env(var.to_string()))));
         }
         if let Some((_, raw)) = self
             .project_config
