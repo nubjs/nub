@@ -55,7 +55,7 @@ npm keeps a locked package or looks its new source up, by the kind of specifier 
 | `file:` | it is that folder or archive |
 | `npm:` alias | its version satisfies the range. The name isn't compared |
 
-Where it isn't kept, `npm ci` fetches the new source, and fails if the version differs from the locked one. A folder always fails, since the lockfile has no entry for it. npm 12 fetches no address and no git repository unless `allow-remote` and `allow-git` permit it.
+Where it isn't kept, `npm ci` fetches the new source, and fails if the version differs from the locked one. A folder always fails, since the lockfile has no entry for it. npm 12 fetches neither an address nor a git repository unless a setting allows it ([[npm-allowed-sources]]).
 
 Nub refuses whatever npm would have to fetch first, because the lockfile has no checksum for what it would find. It also refuses an alias that names another package, where npm installs the one that is locked.
 

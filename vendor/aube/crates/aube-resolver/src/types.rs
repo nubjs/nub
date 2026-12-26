@@ -174,6 +174,7 @@ pub struct DependencyPolicy {
     /// `trustPolicy: no-downgrade`, or `None` for `off`.
     pub trust_check: Option<crate::trust::TrustCheck>,
     pub block_exotic_subdeps: bool,
+    pub allowed_sources: aube_util::AllowedSources,
 }
 
 impl Default for DependencyPolicy {
@@ -185,6 +186,7 @@ impl Default for DependencyPolicy {
             // that builds a `Resolver` without the settings.
             trust_check: Some(crate::trust::TrustCheck::default()),
             block_exotic_subdeps: true,
+            allowed_sources: aube_util::AllowedSources::default(),
         }
     }
 }

@@ -115,6 +115,12 @@
       "exit_code": 22
     },
     {
+      "name": "ERR_AUBE_SOURCE_NOT_ALLOWED",
+      "category": "Resolver",
+      "description": "In an npm project, `allow-git`, `allow-remote`, `allow-file`, or `allow-directory` keeps a dependency out. npm 12 sets the first two to `none`.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_TRUST_DOWNGRADE",
       "category": "Resolver",
       "description": "Picked version dropped trust evidence the prior version had (`trustPolicy=no-downgrade`).",

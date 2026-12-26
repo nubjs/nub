@@ -1,3 +1,4 @@
+use crate::git_workspace::GitWorkspaceDetails;
 use crate::locked_commits::HeldCommit;
 use crate::{Error, ResolveTask};
 use aube_lockfile::{
@@ -1015,6 +1016,26 @@ pub async fn fetch_tarball_package_json(
         .await
         .map_err(|e| failed(e.to_string()))?;
     read_tarball_package_json(&bytes).map_err(failed)
+}
+
+/// The name that the package in the repository `spec` leads to declares, for a command
+/// that needs it before the install. The install finds the checkout in the cache.
+pub async fn fetch_git_package_name(
+    spec: &str,
+    shallow_hosts: &[String],
+    client: &RegistryClient,
+) -> Result<Option<String>, Error> {
+    if let Some(details) = GitWorkspaceDetails::of(spec, "", &[]) {
+        return Err(Error::GitWorkspaceName(Box::new(details)));
+    }
+    let Some(LocalSource::Git(git)) = LocalSource::parse(spec, Path::new("")) else {
+        return Ok(None);
+    };
+    let shallow = aube_store::git_host_in_list(&git.url, shallow_hosts);
+    let shown = aube_util::url::redact_url(spec);
+    let (_, manifest, _) =
+        resolve_git_source(&shown, &git, None, shallow, client, |_| None).await?;
+    Ok(Some(manifest.name).filter(|name| !name.is_empty()))
 }
 
 async fn probe_remote_package_json(url: &str, client: &RegistryClient) -> Option<Vec<u8>> {

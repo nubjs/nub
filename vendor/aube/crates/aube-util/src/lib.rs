@@ -43,10 +43,10 @@ pub use identity::{
 // Convenience re-exports for the runtime embedder seam (the per-invocation
 // counterpart to `Embedder`).
 pub use engine_context::{
-    AddConvention, BundledPackageExtensions, CheckoutSettings, CliSupportedArchitectures,
-    EngineContext, OverridesHome, PeerHoisting, PendingNode, PnpmSettings, PnpmYamlWriter,
-    ScriptShell, TagStandIn, WorkspaceMembership, WorkspaceNpmrc, engine_context,
-    set_engine_context, update_engine_context,
+    AddConvention, Allow, AllowedSources, BundledPackageExtensions, CheckoutSettings,
+    CliSupportedArchitectures, EngineContext, OverridesHome, PeerHoisting, PendingNode,
+    PnpmSettings, PnpmYamlWriter, ScriptShell, TagStandIn, WorkspaceMembership, WorkspaceNpmrc,
+    engine_context, set_engine_context, update_engine_context,
 };
 pub use named_registry::{NamedRegistries, NamedRegistry};
 pub mod named_registry;

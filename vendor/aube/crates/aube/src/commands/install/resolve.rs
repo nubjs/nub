@@ -522,6 +522,7 @@ pub(super) struct SelectLockfileInput<'a> {
     /// and a root-only workspace install leave something out, and so does the
     /// platform.
     pub install_selection: &'a InstallSelection<'a>,
+    pub allowed_sources: aube_util::AllowedSources,
     /// Whether a frozen install needs a lockfile: it does under `--frozen-lockfile`
     /// or `ci`, and not where frozen is only the default in CI.
     pub strict_no_lockfile: bool,
@@ -1158,6 +1159,7 @@ struct FrozenProject<'a> {
     is_workspace_project: bool,
     plain_ranges: aube_util::pkg::PlainRanges,
     install_selection: &'a InstallSelection<'a>,
+    allowed_sources: aube_util::AllowedSources,
     local: LocalDriftProject<'a>,
 }
 
@@ -1184,12 +1186,17 @@ fn accept_frozen_lockfile(
     let mut behind = project.is_workspace_project
         && matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm)
         && graph.retain_projects(manifests);
-    if kind == LockfileKind::Pnpm
-        && aube_util::engine_context().frozen_skips_unresolved_optionals()
-        && graph.skip_unresolved_optionals(manifests)
-    {
-        behind = true;
-    }
+    // A lockfile for npm lacks what `allow-git` and its siblings refused when it was
+    // written, and this install would leave that out as well.
+    let was_skipped = |importer: &str, spec: &str| match kind {
+        LockfileKind::Pnpm => aube_util::engine_context().frozen_skips_unresolved_optionals(),
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+            let dir = cwd.join(importer);
+            aube_resolver::refuse_new_source(&project.allowed_sources, spec, &dir).is_err()
+        }
+        _ => false,
+    };
+    behind |= graph.skip_unresolved_optionals(manifests, was_skipped);
     // The paths a relocated lockfile records don't start here.
     if project.lockfile_importer_key == "." {
         graph.restore_excluded_links(projects, project.plain_ranges);
@@ -1365,6 +1372,7 @@ pub(super) fn select_lockfile_result(
         package_extensions,
         member_lockfiles,
         install_selection,
+        allowed_sources,
         strict_no_lockfile,
         read_manifest,
         recorded_settings,
@@ -1432,6 +1440,7 @@ pub(super) fn select_lockfile_result(
                         is_workspace_project,
                         plain_ranges: parse_options.plain_ranges,
                         install_selection,
+                        allowed_sources,
                         local: local_project,
                     };
                     accept_frozen_lockfile(graph, kind, &project, &config).map(Ok)

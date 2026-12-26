@@ -103,6 +103,38 @@ pub enum TagStandIn {
     Yarn,
 }
 
+/// Whose dependencies on one kind of source an install takes, as npm's `allow-git` and
+/// its siblings say it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Allow {
+    #[default]
+    All,
+    /// Those the project and its workspace members ask for, and no package's.
+    Root,
+    None,
+}
+
+impl Allow {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Root => "root",
+            Self::None => "none",
+        }
+    }
+}
+
+/// npm's `allow-git`, `allow-remote`, `allow-file`, and `allow-directory`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllowedSources {
+    pub git: Allow,
+    /// An archive at a URL.
+    pub remote: Allow,
+    /// An archive on this disk.
+    pub file: Allow,
+    pub directory: Allow,
+}
+
 /// Which of a project's settings go along to the install of a git dependency's
 /// checkout, which its `prepare` needs (measured on npm 10.9 to 12.2, pnpm 10.34 to
 /// 12.30 and Yarn 1.22).
@@ -713,6 +745,10 @@ pub struct EngineContext {
     /// to meet the limit, never one the lockfile has.
     pub npm_release_age: bool,
 
+    /// What npm's `allow-git` and its siblings are where nobody sets them. `None` where
+    /// they aren't read, which is every project that isn't npm's.
+    pub npm_sources: Option<AllowedSources>,
+
     /// Replacement `packageExtensions` source. `Some(map)` makes the supplied
     /// map the manifest's *sole* packageExtensions contribution —
     /// `PackageJson::package_extensions` returns it verbatim instead of
@@ -885,6 +921,7 @@ impl Default for EngineContext {
             replaces_registry_host: false,
             named_registries: NamedRegistries::default(),
             npm_release_age: false,
+            npm_sources: None,
             embedder_package_extensions: None,
             bundled_package_extensions: None,
             enforce_package_extensions_checksum: false,
