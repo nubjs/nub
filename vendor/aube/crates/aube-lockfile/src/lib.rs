@@ -32,12 +32,12 @@ pub use drift::{DriftStatus, effective_overrides, may_admit};
 pub use edit::Changes;
 pub use extensions::{AppliedExtension, npm_package_extensions_hash};
 pub use io::{
-    Error, LockfileKind, ParseOptions, RequiredElsewhere, aube_lock_filename, build_canonical_map,
-    detect_existing_lockfile_kind, lockfile_name, lockfile_to_read, parse_for_import, parse_json,
-    parse_lockfile, parse_lockfile_for_projects, parse_lockfile_with_kind,
-    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
-    records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies, write_lockfile,
-    write_lockfile_as, write_lockfile_preserving_existing,
+    Error, LockfileKind, ParseOptions, RequiredElsewhere, as_locked, aube_lock_filename,
+    build_canonical_map, detect_existing_lockfile_kind, lockfile_name, lockfile_to_read,
+    parse_for_import, parse_json, parse_lockfile, parse_lockfile_for_projects,
+    parse_lockfile_with_kind, parse_lockfile_with_kind_and_options, pnpm_lock_filename,
+    read_lockfile, records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies,
+    write_lockfile, write_lockfile_as, write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use kept::{kept_lockfile_dir, on_disk};
@@ -219,6 +219,9 @@ pub struct LockfileGraph {
     /// bare-path form) — the pnpm writer falls back to the bare-path
     /// form for those instead of inventing a hash.
     pub patched_dependency_hashes: BTreeMap<String, String>,
+    /// The files that Yarn 2+ applies on top of the one in [`Self::patched_dependencies`],
+    /// in this order. Only a `yarn.lock` has them.
+    pub stacked_patches: BTreeMap<String, Vec<String>>,
     /// Top-level `trustedDependencies:` block (bun) — a package-name
     /// allowlist for lifecycle script execution. A record of what the
     /// projects' `package.json` say, which is where Bun looks when it
@@ -2610,6 +2613,7 @@ impl LockfileGraph {
             bun_lockfile_version: self.bun_lockfile_version,
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
+            stacked_patches: self.stacked_patches.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
             // A runtime pin is its project's intent, same as overrides and
             // catalogs are the workspace's: structural filters carry them.
@@ -2715,6 +2719,7 @@ impl LockfileGraph {
             bun_lockfile_version: self.bun_lockfile_version,
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
+            stacked_patches: self.stacked_patches.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
             runtimes: runtimes.into_iter().collect(),
             extra_fields: self.extra_fields.clone(),
@@ -2726,6 +2731,25 @@ impl LockfileGraph {
                 .into_iter()
                 .collect(),
         })
+    }
+
+    /// Reject a graph with [`Self::stacked_patches`] for a package manager other than Yarn,
+    /// whose `patchedDependencies` have one file for each package.
+    pub fn check_for_stacked_patches(&self) -> Result<(), String> {
+        if self.stacked_patches.is_empty() {
+            return Ok(());
+        }
+        let packages = self.stacked_patches.iter().map(|(package, files)| {
+            let first = self.patched_dependencies.get(package).into_iter();
+            let files: Vec<&str> = first.chain(files).map(String::as_str).collect();
+            format!("\n  {package} ({})", files.join(", "))
+        });
+        Err(format!(
+            "Yarn applies more than one patch to these packages, and patchedDependencies can \
+             only have one for each:{}\nPut the changes to each package into a single patch \
+             first.",
+            packages.collect::<String>()
+        ))
     }
 
     /// The lockfile's header: everything but the projects and their packages.

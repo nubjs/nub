@@ -433,6 +433,7 @@ impl Resolver {
             // them back from the prior lockfile when round-tripping.
             patched_dependencies: BTreeMap::new(),
             patched_dependency_hashes: self.patch_hashes.clone(),
+            stacked_patches: BTreeMap::new(),
             trusted_dependencies: None,
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),

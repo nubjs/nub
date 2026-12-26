@@ -72,10 +72,12 @@ pub mod publish_family;
 mod remix_compat;
 use nub_core::resource_limits;
 pub mod store_config_family;
+mod switch_patches;
 pub mod unsupported_config;
 pub mod use_align;
 pub mod use_nub;
 pub mod vite_compat;
+mod yarn_patches;
 
 pub use install_family::{
     CiFlags, InstallFlags, WorkspaceFilterFlags, run_ci, run_dlx_for_nubx, run_install,
@@ -2103,11 +2105,18 @@ fn bun_scopes_overrides(dir: &Path) -> bool {
     !older || aube_lockfile::bun::written_since_1_4(&dir.join("bun.lock"))
 }
 
+/// npm 12 and later, which patch packages and read `packageExtensions`.
+const NPM_12: &str = ">=12.0.0-0";
+
+fn is_npm_12(version: &str) -> bool {
+    aube_semver::satisfies(version, NPM_12)
+}
+
 /// What `allow-git` and its siblings are in the npm project at `dir` that sets none of
 /// them. npm 12 stopped taking anything from git or a URL. A range that an older npm is
 /// in keeps the older rule.
 fn npm_source_defaults(dir: &Path) -> AllowedSources {
-    let from_12 = aube_semver::Range::parse(">=12.0.0-0").expect("a valid range");
+    let from_12 = aube_semver::Range::parse(NPM_12).expect("a valid range");
     let is_12 = nub_core::pm::resolve::declared_pm_version(dir, "npm")
         .and_then(|version| aube_semver::Range::parse(&version))
         .is_some_and(|declared| from_12.covers(&declared));
@@ -2136,7 +2145,7 @@ fn manifest_extensions(
     use config_scope::Role;
 
     let (dialect, since) = match role {
-        Role::Npm => (ExtensionDialect::Npm, ">=12.0.0-0"),
+        Role::Npm => (ExtensionDialect::Npm, NPM_12),
         Role::Bun => (ExtensionDialect::Bun, ">=1.4.4-0"),
         Role::Pnpm | Role::Yarn | Role::Nub => return None,
     };

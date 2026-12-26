@@ -27,6 +27,8 @@ use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use aube_util::url::is_same_registry;
 
 use super::present::carry;
+use super::switch_patches::SwitchPatches;
+use super::yarn_patches::YarnPatches;
 
 /// Nub's own lockfile name under nub identity (the two-mode model): the
 /// engine's canonical-lockfile slot under nub's own basename — `nub.lock`,
@@ -86,7 +88,7 @@ impl FilesBefore {
         }
     }
 
-    fn add(&mut self, path: PathBuf) {
+    pub(super) fn add(&mut self, path: PathBuf) {
         let content = std::fs::read(&path).ok();
         self.0.push((path, content));
     }
@@ -147,6 +149,16 @@ enum AlignPlan {
     /// acceptance is preserved exactly. Except where the target would refuse
     /// those bytes ([`adapt_renamed`]).
     Rename { from: PathBuf, remove: Vec<PathBuf> },
+}
+
+impl AlignPlan {
+    /// The lockfile that goes on as it is, if there is one that can be read.
+    fn kept_lockfile(&self, root: &Path) -> Option<LockfileGraph> {
+        let (Self::Keep { kept: path, .. } | Self::Rename { from: path, .. }) = self else {
+            return None;
+        };
+        parse_source_graph(path, source_kind(path), &read_manifest(root).ok()?).ok()
+    }
 }
 
 /// Decide the alignment for `root` → `target` (one of npm/pnpm/yarn/bun/nub).
@@ -335,6 +347,8 @@ pub(crate) struct Alignment {
     source: Option<LockfileGraph>,
     /// Where the packages come from that a pnpm lockfile has under a registry's name.
     registries: NamedRegistries,
+    /// The project's own patches.
+    patches: Option<SwitchPatches>,
     /// The project leaves npm and its `legacy-peer-deps`.
     left_out_peers: bool,
     /// npm's `package-lock=false` keeps the project without a lockfile.
@@ -359,10 +373,25 @@ impl Alignment {
         before: &mut FilesBefore,
     ) -> Result<Self> {
         let mut named = ByRegistryName::new();
-        let alignment = Self::read(root, target, berry, before, &mut named)?;
+        let mut alignment = Self::read(root, target, berry, before, &mut named)?;
         if target != "pnpm" {
             named.extend(named_by_projects(root)?);
             refuse_registry_names(target, &named)?;
+        }
+        let mut yarn = None;
+        if !berry {
+            let from_yarn = alignment.converts_from() == Some(LockfileKind::YarnBerry);
+            let locked = alignment.source.as_ref().filter(|_| from_yarn);
+            yarn = YarnPatches::plan(root, target, locked, before)?;
+        }
+        if let Some(mut patches) = SwitchPatches::find(root, yarn)? {
+            let mut kept = match alignment.source {
+                None => alignment.kept_lockfiles(root),
+                Some(_) => None,
+            };
+            let locked = alignment.source.as_mut().or(kept.as_mut());
+            patches.settle(target, locked)?;
+            alignment.patches = Some(patches);
         }
         Ok(alignment)
     }
@@ -385,6 +414,7 @@ impl Alignment {
             projects: Vec::new(),
             source: None,
             registries: context.named_registries.clone(),
+            patches: None,
             left_out_peers: context.legacy_peer_deps && target != "npm",
             package_lock_is_off: package_lock_is_off(root),
         };
@@ -461,6 +491,18 @@ impl Alignment {
         Ok(alignment)
     }
 
+    /// Every package that the lockfiles have which go on as they are, if each can be read.
+    fn kept_lockfiles(&self, root: &Path) -> Option<LockfileGraph> {
+        let mut all = self.plan.kept_lockfile(root)?;
+        for (dir, plan) in &self.projects {
+            let own = plan.kept_lockfile(dir)?;
+            all.packages.extend(own.packages);
+            let project = own.importers.into_values().flatten().collect();
+            all.importers.insert(shown(root, dir), project);
+        }
+        Some(all)
+    }
+
     /// The format being converted, if one is.
     pub(crate) fn converts_from(&self) -> Option<LockfileKind> {
         match self.plan {
@@ -482,19 +524,38 @@ impl Alignment {
         )
     }
 
+    /// Reject `target` in this `version` where it would leave a patch of the project out.
+    pub(crate) fn refuse_to_drop_patches(&self, target: &str, version: &str) -> Result<()> {
+        let patches = self.patches.as_ref();
+        patches.map_or(Ok(()), |it| it.refuse_to_drop(target, version))
+    }
+
+    /// Declare the patches as `target` reads them, and print it. This goes before what moves
+    /// the settings of `package.json` to where `target` reads them. `true` if they come from
+    /// `pnpm-workspace.yaml`, which still has them.
+    pub(crate) fn write_patches(&self, root: &Path, target: &str) -> Result<bool> {
+        let patches = self.patches.as_ref();
+        patches.map_or(Ok(false), |it| it.write(root, target))
+    }
+
     /// Carry it out, and print what happens to each file.
     pub(crate) fn apply(self, root: &Path, target: &str) -> Result<()> {
         let converts = self.converts_from().is_some();
         let records_config = self.records_config();
-        let registries = &self.registries;
-        align(root, root, target, self.plan, self.source, registries)?;
+        let adapts = Adapts {
+            root,
+            target,
+            registries: &self.registries,
+            patches: self.patches.as_ref(),
+        };
+        align(root, self.plan, self.source, &adapts)?;
         for (dir, plan) in self.projects {
             match plan {
                 // Its lockfile is part of the root's now.
                 AlignPlan::Convert { remove, .. } | AlignPlan::Keep { remove, .. } if converts => {
                     remove_files(root, &remove, "migrated")?;
                 }
-                AlignPlan::Rename { .. } => align(root, &dir, target, plan, None, registries)?,
+                AlignPlan::Rename { .. } => align(&dir, plan, None, &adapts)?,
                 // Nub reads and writes each project's in the format it has.
                 _ => {}
             }
@@ -549,22 +610,29 @@ fn note_members_to_link(root: &Path, target: &str) -> Result<()> {
     Ok(())
 }
 
-/// Carry out `plan` for the lockfiles in `dir`, a project of `root`.
+/// What a lockfile that is renamed for `target` is adapted to.
+struct Adapts<'a> {
+    root: &'a Path,
+    target: &'a str,
+    registries: &'a NamedRegistries,
+    patches: Option<&'a SwitchPatches>,
+}
+
+/// Carry out `plan` for the lockfiles in `dir`, a project of the root.
 fn align(
-    root: &Path,
     dir: &Path,
-    target: &str,
     plan: AlignPlan,
     source: Option<LockfileGraph>,
-    registries: &NamedRegistries,
+    adapts: &Adapts,
 ) -> Result<()> {
+    let Adapts { root, target, .. } = *adapts;
     let name = lockfile_name(target);
     let rename = |from: &Path, to_another_manager: bool| -> Result<()> {
         let to = dir.join(name);
         std::fs::rename(from, &to)
             .with_context(|| format!("renaming {} to {name}", from.display()))?;
         let changed = if to_another_manager {
-            adapt_renamed(root, dir, target, registries)?
+            adapt_renamed(dir, adapts)?
         } else {
             Vec::new()
         };
@@ -618,19 +686,15 @@ fn align(
     Ok(())
 }
 
-/// Write the lockfile renamed for `target` in `dir`, a project of `root`, anew where
-/// `target` would refuse its bytes, and return what is different. pnpm 11+ doesn't read
+/// Write the lockfile renamed for the target in `dir`, a project of the root, anew where
+/// the target would refuse its bytes, and return what is different. pnpm 11+ doesn't read
 /// `resolutions`, and has no nested overrides. And a `nub.lock` keys an alias by the
 /// name it is installed under, which pnpm would look up in the registry. A project of
-/// Nub's own can't name one of the `registries`, so its lockfile needs the addresses.
-/// And only pnpm goes by the directory that a project is published from, and by the
-/// pnpm that its lockfile pins.
-fn adapt_renamed(
-    root: &Path,
-    dir: &Path,
-    target: &str,
-    registries: &NamedRegistries,
-) -> Result<Vec<&'static str>> {
+/// Nub's own can't name one of the registries, so its lockfile needs the addresses.
+/// Only pnpm goes by the directory that a project is published from, and by the pnpm that
+/// its lockfile pins. And a patch that the switch leaves out can't stay in the lockfile.
+fn adapt_renamed(dir: &Path, adapts: &Adapts) -> Result<Vec<&'static str>> {
+    let Adapts { root, target, .. } = *adapts;
     let (path, kind) = (dir.join(lockfile_name(target)), target_kind(target));
     let manifest = read_manifest(dir)?;
     // A lockfile that is renamed goes on as it is, broken or not.
@@ -640,8 +704,11 @@ fn adapt_renamed(
     let mut changed = Vec::new();
     let is_named = |it: &aube_lockfile::LockedPackage| it.named_registry().is_some();
     if target == "nub" && graph.packages.values().any(is_named) {
-        graph.read_registries(registries);
+        graph.read_registries(adapts.registries);
         changed.push("addresses");
+    }
+    if (adapts.patches).is_some_and(|patches| patches.leave_unused_out_of(&mut graph)) {
+        changed.push("patches");
     }
     let recorded = (graph.overrides.clone(), graph.importers.clone());
     aube::commands::install::record_overrides(&mut graph, kind, root, dir).map_err(carry)?;
@@ -673,7 +740,7 @@ fn adapt_renamed(
     Ok(changed)
 }
 
-fn read_manifest(dir: &Path) -> Result<aube_manifest::PackageJson> {
+pub(super) fn read_manifest(dir: &Path) -> Result<aube_manifest::PackageJson> {
     aube_manifest::PackageJson::from_path(&dir.join("package.json")).map_err(carry)
 }
 

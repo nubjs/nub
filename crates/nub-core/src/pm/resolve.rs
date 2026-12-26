@@ -1087,7 +1087,7 @@ fn edit_manifest(
 }
 
 /// [`edit_manifest`] for the `package.json` in `dir` itself.
-pub(crate) fn edit_manifest_at(
+pub fn edit_manifest_at(
     dir: &Path,
     edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
 ) -> Result<PathBuf> {

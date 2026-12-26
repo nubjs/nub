@@ -10545,7 +10545,7 @@ fn run_pm(args: &[String]) -> Result<i32> {
                 &cwd,
                 !keep_dev_engines,
                 pin.pm == Pm::YarnBerry,
-                |_| Ok(()),
+                |_, _| Ok(()),
             )?;
             warn_if_yarn_path_shadows_pin(&cwd, &name);
             if pin.pm == Pm::Pnpm && range_update_uses_lockfile(&cwd, &version, keep_dev_engines) {
@@ -10719,15 +10719,15 @@ fn split_pm_arg(arg: &str) -> Result<(&str, Option<&str>)> {
 /// hash fetch + provision's own fetch — was a real cold-cache bug, fixed
 /// 2026-06-11).
 ///
-/// `check_family` sees the manager the spec resolved to before anything is
-/// fetched or written: a dist-tag (`yarn@berry`) only shows it is Berry then.
+/// `check` sees the manager and the version the spec resolved to before anything
+/// is fetched or written: a dist-tag (`yarn@berry`) only shows it is Berry then.
 fn resolve_provision_declare(
     name: &str,
     spec: &str,
     cwd: &Path,
     maintain_dev_engines: bool,
     berry: bool,
-    check_family: impl FnOnce(Option<nub_core::pm::Pm>) -> Result<()>,
+    check: impl FnOnce(Option<nub_core::pm::Pm>, &str) -> Result<()>,
 ) -> Result<(String, nub_core::pm::resolve::DeclaredPmWrite)> {
     use nub_core::pm::{Pm, provision, registry, resolve};
 
@@ -10778,7 +10778,7 @@ fn resolve_provision_declare(
                     && decl_version == spec
                     && provision::pm_version_cached(pm, spec, &store)
                 {
-                    check_family(Some(pm))?;
+                    check(Some(pm), spec)?;
                     // No `Fetching` line — nothing was fetched. Run the normal
                     // declaration/devEngines write with the on-disk hash.
                     let write = resolve::write_declared_pm(
@@ -10811,7 +10811,7 @@ fn resolve_provision_declare(
         }
         pm => pm,
     };
-    check_family(pm)?;
+    check(pm, &dist.version)?;
 
     // ONE download serves both the pin hash and the store install: fetch + verify
     // the tarball here, compute the sha512 from the verified bytes, then hand that
@@ -11034,19 +11034,20 @@ fn switch_pm(
     let settings = (name == "pnpm").then(|| SettingsBefore::read(&root));
     let settings = settings.transpose()?;
 
-    let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
-        // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
-        // for Berry so its refusals still fire before anything is written.
-        let is_berry = pm == Some(nub_core::pm::Pm::YarnBerry);
-        if !berry && is_berry {
-            alignment = Alignment::plan(&root, name, true, before)?;
-        }
-        // One that keeps its own lockfile here installs as it did.
-        if !is_berry && (workspace.is_some() || !alignment.keeps()) {
-            crate::pm_engine::use_align::refuse_unreadable_project(&root, name)?;
-        }
-        Ok(())
-    })?;
+    let (version, write) =
+        resolve_provision_declare(name, spec, cwd, true, berry, |pm, version| {
+            // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
+            // for Berry so its refusals still fire before anything is written.
+            let is_berry = pm == Some(nub_core::pm::Pm::YarnBerry);
+            if !berry && is_berry {
+                alignment = Alignment::plan(&root, name, true, before)?;
+            }
+            // One that keeps its own lockfile here installs as it did.
+            if !is_berry && (workspace.is_some() || !alignment.keeps()) {
+                crate::pm_engine::use_align::refuse_unreadable_project(&root, name)?;
+            }
+            alignment.refuse_to_drop_patches(name, version)
+        })?;
     warn_if_yarn_path_shadows_pin(cwd, name);
 
     // Step 4 — the file-by-file summary (stdout). Nothing silent.
@@ -11065,6 +11066,7 @@ fn switch_pm(
     if records_config || name == "pnpm" {
         crate::pm_engine::engine_brand_preflight();
     }
+    let patches_moved = alignment.write_patches(&root, name)?;
     if let Some(workspace) = &workspace {
         workspace.write_manifest(&root)?;
         // Yarn 2+ reads no `.npmrc`.
@@ -11105,7 +11107,7 @@ fn switch_pm(
     }
     alignment.apply(&root, name)?;
     if let Some(workspace) = workspace {
-        workspace.clear_yaml(&root, name)?;
+        workspace.clear_yaml(&root, name, patches_moved)?;
     }
 
     let catalogs_home = match name {

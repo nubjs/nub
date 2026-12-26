@@ -3476,9 +3476,12 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         hasher.update(&std::fs::read(project_dir.join(file)).unwrap_or_default());
         hasher.update(b"\x1e");
     }
-    // Those of patch-package, which the project's own `postinstall` applies.
-    let patches_dir = project_dir.join("patches");
-    if let Ok(entries) = std::fs::read_dir(&patches_dir) {
+    // Those of patch-package, which the project's own `postinstall` applies, and of Yarn,
+    // whose `patch:` ranges name them.
+    for dir in ["patches", ".yarn/patches"] {
+        let Ok(entries) = std::fs::read_dir(project_dir.join(dir)) else {
+            continue;
+        };
         let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         // Sort so hash is deterministic across filesystems that
         // return dir entries in different order (ext4 vs tmpfs vs

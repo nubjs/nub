@@ -602,7 +602,14 @@ fn format_no_match_help(d: &NoMatchDetails) -> String {
             d.range
         ));
     }
-    if d.available.is_empty() {
+    let is_the_projects =
+        d.ancestors.is_empty() || (d.original_spec.as_ref()).is_some_and(|orig| orig != &d.range);
+    if is_the_projects && d.range.starts_with("patch:") {
+        s.push_str(&format!(
+            "only Yarn 2+ reads a `patch:` range. `{}` moves it to patchedDependencies, and so does a switch to npm 12, pnpm, or Bun",
+            aube_util::cmd("pm use nub")
+        ));
+    } else if d.available.is_empty() {
         if d.total_versions == 0 {
             s.push_str("packument has no versions — check that the package exists on the configured registry");
         } else {

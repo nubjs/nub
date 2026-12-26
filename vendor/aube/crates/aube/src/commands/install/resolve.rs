@@ -2470,7 +2470,7 @@ pub async fn backfill_imported_graph(
     let projects = read_projects(project_dir);
     resolver_for(project_dir, target)?.record_sections(graph, target, &projects);
     record_overrides(graph, target, project_dir, project_dir)?;
-    crate::patches::complete_recorded_patches(project_dir, graph);
+    crate::patches::complete_recorded_patches(project_dir, graph, target);
     if !kind.records_package_metadata() {
         let store = crate::commands::open_store_for_maintenance(project_dir)?;
         let missing = fill_package_metadata_from_disk(graph, &store, project_dir);

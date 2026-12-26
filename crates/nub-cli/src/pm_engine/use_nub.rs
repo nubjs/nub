@@ -1011,9 +1011,19 @@ impl WorkspaceMove {
         Ok(())
     }
 
-    /// Take it out of `pnpm-workspace.yaml`, once nothing can fail any more.
-    pub(crate) fn clear_yaml(self, root: &Path, target: &str) -> Result<()> {
+    /// Take it out of `pnpm-workspace.yaml`, once nothing can fail any more, and the patches
+    /// if they moved.
+    pub(crate) fn clear_yaml(
+        mut self,
+        root: &Path,
+        target: &str,
+        patches_moved: bool,
+    ) -> Result<()> {
         let path = root.join("pnpm-workspace.yaml");
+        if patches_moved {
+            self.left.retain(|key| key != "patchedDependencies");
+            println!("  pnpm-workspace.yaml: patchedDependencies moved to package.json");
+        }
         if !self.moved.is_empty() {
             println!(
                 "  pnpm-workspace.yaml: {} moved to package.json#workspaces",
@@ -1238,6 +1248,7 @@ pub(crate) fn run_use_nub(
         println!("  package.json: pnpm namespace removed (unread under nub identity)");
     }
 
+    alignment.write_patches(root, "nub")?;
     add_yarnrc_catalogs_to_manifest(root, false)?;
 
     // The lockfile gets the overrides of the project it is now.
@@ -2121,7 +2132,7 @@ mod tests {
             std::fs::write(dir.path().join(file), &yaml).unwrap();
             let workspace = WorkspaceMove::plan(dir.path(), target).unwrap().unwrap();
             workspace.write_manifest(dir.path()).unwrap();
-            workspace.clear_yaml(dir.path(), target).unwrap();
+            workspace.clear_yaml(dir.path(), target, false).unwrap();
             let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
             let package: Value = serde_json::from_str(&read(manifest).unwrap()).unwrap();
             assert_eq!(package["workspaces"], after, "{target}, {yaml}");

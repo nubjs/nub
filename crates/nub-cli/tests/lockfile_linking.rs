@@ -13148,6 +13148,770 @@ fn a_switch_from_yarn_4_records_its_resolutions_and_ranges() {
     }
 }
 
+/// A Yarn 4 workspace that patches its own dependency `direct`, `deep` in `resolutions`, and
+/// in a member the package behind an alias.
+fn project_with_patches_of_yarn(registry: &Registry) -> Project {
+    let project = registry.project();
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    for name in ["direct", "deep", "real"] {
+        let file = format!(".yarn/patches/{name}.patch");
+        project.write(&file, &adds_patched_txt(name));
+    }
+    let range = |package: &str, file: &str| format!("patch:{package}@npm%3A1.0.0#{file}");
+    let direct = range("direct", "~/.yarn/patches/direct.patch");
+    let deep = range("deep", "~/.yarn/patches/deep.patch");
+    let real = range("real", "../../.yarn/patches/real.patch");
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "yarn@4.19.0",
+        "workspaces": ["packages/*"],
+        "dependencies": { "direct": direct, "parent": "1.0.0" },
+        "resolutions": { "deep@npm:^1.0.0": deep, "direct@npm:1.0.0": direct },
+    });
+    project.write("package.json", &manifest.to_string());
+    let alias = real.replacen("real@npm%3A", "renamed@npm%3Areal@", 1);
+    let member = json!({ "name": "a", "version": "1.0.0", "dependencies": { "renamed": alias } });
+    project.write("packages/a/package.json", &member.to_string());
+
+    let mut lockfile = "__metadata:\n  version: 8\n  cacheKey: 10c0\n".to_string();
+    let mut lock = |key: &str, resolution: &str, dependencies: &[(&str, &str)]| {
+        let (version, kind) = match resolution.contains("@workspace:") {
+            true => ("0.0.0-use.local", "languageName: unknown\n  linkType: soft"),
+            false => ("1.0.0", "languageName: node\n  linkType: hard"),
+        };
+        let dependencies: String = dependencies
+            .iter()
+            .map(|(name, range)| format!("    {name}: \"{range}\"\n"))
+            .collect();
+        let dependencies = match dependencies.is_empty() {
+            true => dependencies,
+            false => format!("  dependencies:\n{dependencies}"),
+        };
+        lockfile += &format!(
+            "\n\"{key}\":\n  version: {version}\n  resolution: \"{resolution}\"\n\
+             {dependencies}  {kind}\n"
+        );
+    };
+    let of_member = "locator=a%40workspace%3Apackages%2Fa";
+    lock(
+        "a@workspace:packages/a",
+        "a@workspace:packages/a",
+        &[("renamed", &alias)],
+    );
+    let roots = [("direct", &direct[..]), ("parent", "npm:1.0.0")];
+    lock("app@workspace:.", "app@workspace:.", &roots);
+    for (name, range) in [("deep", &deep), ("direct", &direct)] {
+        lock(
+            &format!("{name}@npm:1.0.0"),
+            &format!("{name}@npm:1.0.0"),
+            &[],
+        );
+        let resolution = format!("{name}@{range}::version=1.0.0&hash=1a2b3c");
+        lock(&format!("{name}@{range}"), &resolution, &[]);
+    }
+    lock(
+        "parent@npm:1.0.0",
+        "parent@npm:1.0.0",
+        &[("deep", "npm:^1.0.0")],
+    );
+    lock("renamed@npm:real@1.0.0", "real@npm:1.0.0", &[]);
+    lock(
+        &format!("renamed@{alias}::{of_member}"),
+        &format!("renamed@{real}::version=1.0.0&hash=1a2b3c&{of_member}"),
+        &[],
+    );
+    project.write("yarn.lock", &lockfile);
+    project
+}
+
+fn registry_for_patches_of_yarn() -> Registry {
+    let patchable = |spec| Package {
+        spec,
+        source: PATCHABLE,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    Registry::start(&[
+        patchable("direct@1.0.0"),
+        patchable("deep@1.0.0"),
+        patchable("real@1.0.0"),
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["deep@^1.0.0"],
+            source: "module.exports = require('deep')",
+            ..Default::default()
+        },
+        manager("bun@1.5.0"),
+        manager("npm@11.21.3"),
+        manager("npm@12.2.3"),
+        manager("pnpm@10.34.4"),
+        manager("pnpm@11.29.1"),
+        manager("yarn@1.22.22"),
+        manager("@yarnpkg/cli-dist@4.19.0"),
+    ])
+}
+
+/// Yarn 2 and later have the project's patches in its ranges, which no other package manager
+/// reads. A switch declares them where the next one does, and leaves the range from within.
+#[test]
+fn a_switch_from_yarn_takes_the_projects_patches_along() {
+    let registry = registry_for_patches_of_yarn();
+    let has_them = |project: &Project, about: &str| {
+        assert_eq!(project.load("direct"), "direct", "{about}");
+        assert_eq!(project.load("parent"), "deep", "{about}");
+        assert_eq!(project.member("a").load("renamed"), "real", "{about}");
+    };
+    let of_yarn = project_with_patches_of_yarn(&registry);
+    of_yarn.nub(&["ci"]);
+    has_them(&of_yarn, "Yarn");
+
+    for (to, lockfile, declared, real) in [
+        ("nub", "nub.lock", "package.json", "real"),
+        ("bun@1.5.0", "bun.lock", "package.json", "real"),
+        ("npm@12.2.3", "package-lock.json", "package.json", "renamed"),
+        (
+            "pnpm@10.34.4",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "real",
+        ),
+        (
+            "pnpm@11.29.1",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "real",
+        ),
+    ] {
+        let project = project_with_patches_of_yarn(&registry);
+        let told = project.nub(&["pm", "use", to]);
+        let read = |file: &str| -> Value { serde_yaml::from_str(&project.read(file)).unwrap() };
+        let (manifest, member) = (read("package.json"), read("packages/a/package.json"));
+        let patches = json!({
+            "deep@1.0.0": ".yarn/patches/deep.patch",
+            "direct@1.0.0": ".yarn/patches/direct.patch",
+            format!("{real}@1.0.0"): ".yarn/patches/real.patch",
+        });
+        assert_eq!(
+            read(declared)["patchedDependencies"],
+            patches,
+            "{to}: {told}"
+        );
+        let ranges = json!({ "direct": "1.0.0", "parent": "1.0.0" });
+        assert_eq!(manifest["dependencies"], ranges, "{to}");
+        let ranges = json!({ "renamed": "npm:real@1.0.0" });
+        assert_eq!(member["dependencies"], ranges, "{to}");
+        let written = files_of(&project.dir);
+        for (file, text) in &written {
+            assert!(
+                !text.contains("patch:"),
+                "{to}: {}:\n{text}",
+                file.display()
+            );
+        }
+
+        project.nub(&["ci"]);
+        has_them(&project, to);
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(
+            project.read(lockfile),
+            written[&project.dir.join(lockfile)],
+            "{to}"
+        );
+        has_them(&project, to);
+    }
+}
+
+/// What the next package manager has no place for stops the switch, and so does an import,
+/// which leaves `package.json` as it is.
+#[test]
+fn a_switch_that_would_lose_a_patch_of_yarn_changes_nothing() {
+    let registry = registry_for_patches_of_yarn();
+    let nothing = |_: &Project| {};
+    let (direct, missing) = ("~/.yarn/patches/direct.patch", "~/.yarn/patches/gone.patch");
+    let replace = |project: &Project, files: &[&str], from: &str, to: &str| {
+        for file in files {
+            project.write(file, &project.read(file).replace(from, to));
+        }
+    };
+    let without_file = |project: &Project| {
+        replace(project, &["package.json", "yarn.lock"], direct, missing);
+    };
+    let not_locked = |project: &Project| {
+        replace(
+            project,
+            &["package.json"],
+            direct,
+            "~/.yarn/patches/deep.patch",
+        );
+    };
+    let in_a_catalog = |project: &Project| {
+        let catalog = "catalog:\n  other: patch:other@npm%3A1.0.0#~/.yarn/patches/deep.patch\n";
+        let yarnrc = project.read(".yarnrc.yml") + catalog;
+        project.write(".yarnrc.yml", &yarnrc);
+    };
+    let without_lockfile = |project: &Project| {
+        std::fs::remove_file(project.dir.join("yarn.lock")).unwrap();
+        replace(
+            project,
+            &["package.json"],
+            "patch:deep@npm%3A1.0.0",
+            "patch:deep@npm%3A^1.0.0",
+        );
+    };
+    let switch = |to: &'static str| vec!["pm", "use", to];
+    type Change<'a> = &'a dyn Fn(&Project);
+    let cases: [(Vec<&str>, Change, &str); 6] = [
+        (
+            switch("npm@11.21.3"),
+            &nothing,
+            "npm 11.21.3 can't patch packages, and this project patches these: deep@1.0.0 \
+             direct@1.0.0 real@1.0.0 Pick another manager: nub pm use npm@12 | pnpm | bun | nub. \
+             To go on without the patches, put the version in the place of each `patch:` range \
+             in package.json first.",
+        ),
+        (
+            switch("nub"),
+            &without_file,
+            "direct@1.0.0 (.yarn/patches/gone.patch doesn't exist)",
+        ),
+        (
+            switch("bun@1.5.0"),
+            &not_locked,
+            "package.json: dependencies.direct (yarn.lock doesn't have it, run `yarn install` \
+             first)",
+        ),
+        (
+            switch("nub"),
+            &in_a_catalog,
+            ".yarnrc.yml: other in a catalog (only package.json can have a patch)",
+        ),
+        (
+            switch("nub"),
+            &without_lockfile,
+            "package.json: resolutions.deep@npm:^1.0.0 (without a yarn.lock it needs an exact \
+             version)",
+        ),
+        (
+            vec!["import"],
+            &nothing,
+            "deep@1.0.0 (.yarn/patches/deep.patch) direct@1.0.0 (.yarn/patches/direct.patch) \
+             real@1.0.0 (.yarn/patches/real.patch) Run `nub pm use pnpm` instead",
+        ),
+    ];
+    for (args, change, reason) in cases {
+        let project = project_with_patches_of_yarn(&registry);
+        change(&project);
+        let before = files_of(&project.dir);
+        let refused = one_line(&project.nub_fails(&args));
+        assert!(refused.contains(reason), "{args:?}: {refused}");
+        assert_eq!(files_of(&project.dir), before, "{args:?}: {reason}");
+    }
+
+    // Earlier versions left the ranges in `package.json`, beside a lockfile without them. An
+    // install says what to do then.
+    let project = project_with_patches_of_yarn(&registry);
+    project.nub(&["pm", "use", "nub"]);
+    let of_yarn = project_with_patches_of_yarn(&registry);
+    for file in ["package.json", "packages/a/package.json"] {
+        project.write(
+            file,
+            &of_yarn.read(file).replace("yarn@4.19.0", "nub@0.11.8"),
+        );
+    }
+    let refused = one_line(&project.nub_fails(&["install", "--no-frozen-lockfile"]));
+    let hint = "`nub pm use nub` moves it to patchedDependencies";
+    assert!(refused.contains(hint), "{refused}");
+    project.nub(&["pm", "use", "nub"]);
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.load("direct"), "direct");
+    assert_eq!(project.load("parent"), "deep");
+
+    // An import has nothing to refuse once `package.json` declares them itself.
+    for file in ["package.json", "packages/a/package.json"] {
+        of_yarn.write(file, &project.read(file));
+    }
+    of_yarn.nub(&["import"]);
+    let imported = of_yarn.read("pnpm-lock.yaml");
+    for package in ["deep", "direct", "real"] {
+        let patched = format!("{package}@1.0.0(patch_hash=");
+        assert!(imported.contains(&patched), "{package}: {imported}");
+    }
+}
+
+/// Yarn 2 and later can apply several patches to a package, each to what the one before it left:
+/// more than one file in a `patch:`, or a patch on a patched package. An install does the same.
+/// `patchedDependencies` have one file for a package, so a switch and an import stop.
+#[test]
+fn a_package_of_yarn_can_have_several_patches() {
+    let patchable = |spec| Package {
+        spec,
+        source: PATCHABLE,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[patchable("listed@1.0.0"), patchable("nested@1.0.0")]);
+    let project = registry.project();
+    let then = |before: &str, after: &str| {
+        format!("--- a/patched.txt\n+++ b/patched.txt\n@@ -1 +1 @@\n-{before}\n+{after}\n")
+    };
+    let [first, second] = [".yarn/patches/first.patch", ".yarn/patches/second.patch"];
+    project.write(first, adds_patched_txt("one").trim_end());
+    project.write(second, &then("one", "two"));
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    let listed = format!("patch:listed@npm%3A1.0.0#~/{first}&~/{second}");
+    let within = format!("patch:nested@npm%3A1.0.0#~/{first}::version=1.0.0&hash=1a2b3c");
+    let escaped = within
+        .replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('#', "%23");
+    let nested = format!("patch:nested@{escaped}#~/{second}");
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "yarn@4.19.0",
+        "resolutions": { "nested@npm:1.0.0": nested },
+        "dependencies": { "listed": listed, "nested": "1.0.0" },
+    });
+    project.write("package.json", &manifest.to_string());
+    let mut lockfile = format!(
+        "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"app@workspace:.\":\n  \
+         version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  dependencies:\n    \
+         listed: \"{listed}\"\n    nested: \"npm:1.0.0\"\n  languageName: unknown\n  linkType: soft\n"
+    );
+    for (range, resolution) in [
+        ("listed@npm:1.0.0".to_string(), ""),
+        (format!("listed@{listed}"), "::version=1.0.0&hash=4d5e6f"),
+        ("nested@npm:1.0.0".to_string(), ""),
+        (format!("nested@{within}"), ""),
+        (format!("nested@{nested}"), "::version=1.0.0&hash=7a8b9c"),
+    ] {
+        lockfile += &format!(
+            "\n\"{range}\":\n  version: 1.0.0\n  resolution: \"{range}{resolution}\"\n  \
+             languageName: node\n  linkType: hard\n"
+        );
+    }
+    project.write("yarn.lock", &lockfile);
+    project.nub(&["ci"]);
+    assert_eq!(["listed", "nested"].map(|it| project.load(it)), ["two"; 2]);
+
+    // An edit of either file reaches both packages.
+    for (first_says, last) in [("one", "three"), ("zero", "four")] {
+        project.write(first, &adds_patched_txt(first_says));
+        project.write(second, &then(first_says, last));
+        let said = project.nub_outside_ci(&["install"]);
+        let loaded = ["listed", "nested"].map(|it| project.load(it));
+        assert_eq!(loaded, [last; 2], "{said}");
+        let said = project.nub_outside_ci(&["install"]);
+        assert!(said.contains("Already up to date"), "{said}");
+    }
+
+    let before = files_of(&project.dir);
+    for args in [&["pm", "use", "nub"][..], &["import"]] {
+        let refused = one_line(&project.nub_fails(args));
+        let reason = "patchedDependencies can only have one for each: listed@1.0.0 \
+                      (.yarn/patches/first.patch, .yarn/patches/second.patch) nested@1.0.0 \
+                      (.yarn/patches/first.patch, .yarn/patches/second.patch)";
+        assert!(refused.contains(reason), "{args:?}: {refused}");
+        assert_eq!(files_of(&project.dir), before, "{args:?}");
+    }
+
+    // One that `patchedDependencies` has comes instead of all of Yarn's.
+    let mut manifest = manifest;
+    manifest["patchedDependencies"] = json!({ "listed@1.0.0": "own.patch" });
+    project.write("own.patch", &adds_patched_txt("own"));
+    project.write("package.json", &manifest.to_string());
+    project.nub_outside_ci(&["install"]);
+    let loaded = ["listed", "nested"].map(|it| project.load(it));
+    assert_eq!(loaded, ["own", "four"]);
+}
+
+/// An installed project of `manager`, which declares `patches` where that one reads them:
+/// `direct` and `real`, the latter installed as `renamed`. Each patch has the name of its
+/// package.
+fn project_with_patches(registry: &Registry, manager: &str, patches: Value) -> Project {
+    let project = registry.project();
+    let mut manifest = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "packageManager": manager,
+        "dependencies": { "direct": "1.0.0", "renamed": "npm:real@1.0.0" },
+    });
+    let patches = json!({ "patchedDependencies": patches });
+    match manager {
+        "pnpm@10.34.4" => manifest["pnpm"] = patches,
+        "pnpm@11.29.1" => project.write("pnpm-workspace.yaml", &patches.to_string()),
+        _ => manifest["patchedDependencies"] = patches["patchedDependencies"].clone(),
+    }
+    project.write("package.json", &manifest.to_string());
+    for package in ["direct", "real"] {
+        project.write(&format!("{package}.patch"), &adds_patched_txt(package));
+    }
+    project.nub(&["install"]);
+    project
+}
+
+/// One like that whose `direct` is an archive in the project, with its patch under `key`.
+fn project_with_a_patched_archive(registry: &Registry, manager: &str, key: &str) -> Project {
+    let patches = json!({ "direct@1.0.0": "direct.patch" });
+    let project = project_with_patches(registry, manager, patches);
+    let archive = registry.root.join("src/direct@1.0.0/package.tgz");
+    std::fs::copy(archive, project.dir.join("direct.tgz")).unwrap();
+    let manifest = project.read("package.json");
+    let range = manifest.replace(r#""direct":"1.0.0""#, r#""direct":"file:direct.tgz""#);
+    assert_ne!(range, manifest);
+    project.write("package.json", &range.replace("direct@1.0.0", key));
+    let mut said = project.nub_outside_ci(&["install"]);
+    if manager.starts_with("bun") {
+        said = project.nub(&["ci"]);
+    }
+    assert_eq!(project.load("direct"), "direct", "{manager}");
+    assert!(!said.contains("not used"), "{manager}: {said}");
+    project
+}
+
+/// npm before 12 and Yarn 1 have no patches, and Yarn 2 and later have them in its ranges. A
+/// switch to one stops while the project patches a package that is installed. npm 12 only
+/// patches what comes from a registry, and Bun has the address of anything else in its key.
+#[test]
+fn a_switch_that_would_lose_a_patch_changes_nothing() {
+    let registry = registry_for_patches_of_yarn();
+    let of_the_root = "patchedDependencies in package.json";
+    let refuses = |project: &Project, to: &str, reason: &str| {
+        let before = files_of(&project.dir);
+        let refused = one_line(&project.nub_fails(&["pm", "use", to]));
+        assert!(refused.contains(reason), "{to}: {refused}");
+        assert_eq!(files_of(&project.dir), before, "{to}: {reason}");
+    };
+    let of_pnpm_11 = "patchedDependencies in pnpm-workspace.yaml";
+    for (from, others, home) in [
+        ("nub@0.11.8", "npm@12 | pnpm | bun", of_the_root),
+        ("bun@1.5.0", "npm@12 | pnpm | nub", of_the_root),
+        ("npm@12.2.3", "pnpm | bun | nub", of_the_root),
+        (
+            "pnpm@10.34.4",
+            "npm@12 | bun | nub",
+            "pnpm.patchedDependencies in package.json",
+        ),
+        ("pnpm@11.29.1", "npm@12 | bun | nub", of_pnpm_11),
+    ] {
+        let patches = json!({ "direct@1.0.0": "direct.patch" });
+        let project = project_with_patches(&registry, from, patches);
+        assert_eq!(project.load("direct"), "direct", "{from}");
+        let reason = |to: &str| {
+            format!(
+                "{to}, and this project patches these: direct@1.0.0 Pick another manager: nub \
+                 pm use {others}. To go on without the patches, take them out of {home} first."
+            )
+        };
+        refuses(
+            &project,
+            "npm@11.21.3",
+            &reason("npm 11.21.3 can't patch packages"),
+        );
+        refuses(
+            &project,
+            "yarn@1.22.22",
+            &reason("yarn 1.22.22 can't patch packages"),
+        );
+
+        // One of a package that isn't installed is no reason to stop.
+        for file in ["package.json", "pnpm-workspace.yaml"] {
+            if project.dir.join(file).exists() {
+                let declared = project.read(file).replace("direct@1.0.0", "gone@1.0.0");
+                project.write(file, &declared);
+            }
+        }
+        project.nub(&["pm", "use", "npm@11.21.3"]);
+    }
+
+    // npm 11 doesn't read the field itself, so nothing gets lost.
+    let patches = json!({ "direct@1.0.0": "direct.patch" });
+    let project = project_with_patches(&registry, "npm@11.21.3", patches);
+    project.nub(&["pm", "use", "yarn@1.22.22"]);
+
+    // Without a lockfile nothing says that one patches nothing.
+    let patches = json!({ "direct@1.0.0": "direct.patch" });
+    let project = project_with_patches(&registry, "nub@0.11.8", patches);
+    std::fs::remove_file(project.dir.join("nub.lock")).unwrap();
+    let manifest = project
+        .read("package.json")
+        .replace("direct@1.0.0", "gone@1.0.0");
+    project.write("package.json", &manifest);
+    let reason = "yarn 4.19.0 doesn't read patchedDependencies, and this project patches these: \
+                  gone@1.0.0";
+    refuses(&project, "yarn@4.19.0", reason);
+
+    for (from, key, others) in [
+        ("nub@0.11.8", "direct@1.0.0", "pnpm"),
+        ("pnpm@11.29.1", "direct@1.0.0", "nub"),
+        ("bun@1.5.0", "direct@direct.tgz", "pnpm | nub"),
+    ] {
+        let project = project_with_a_patched_archive(&registry, from, key);
+        for (to, why) in [
+            (
+                "bun@1.5.0",
+                "bun 1.5.0 needs another key for packages that aren't from a registry",
+            ),
+            (
+                "npm@12.2.3",
+                "npm 12.2.3 only patches packages from a registry",
+            ),
+        ] {
+            // Another version of the same one is no switch.
+            if to == from {
+                project.nub(&["pm", "use", to]);
+                continue;
+            }
+            let reason = format!(
+                "{why}, and this project patches these from elsewhere: {key} Pick another \
+                 manager: nub pm use {others}. To go on without the patches"
+            );
+            refuses(&project, to, &reason);
+        }
+    }
+
+    // A key of Bun's says itself that the package is from elsewhere. One with the version finds
+    // nothing.
+    let project = project_with_a_patched_archive(&registry, "bun@1.5.0", "direct@direct.tgz");
+    let manifest = project.read("package.json");
+    project.write(
+        "package.json",
+        &manifest.replace("direct@direct.tgz", "direct@1.0.0"),
+    );
+    let said = one_line(&project.nub_outside_ci(&["install"]));
+    let unused = "The following patches were not used: direct@1.0.0";
+    assert!(said.contains(unused), "{said}");
+    project.nub(&["ci"]);
+    assert_eq!(project.load("direct"), "");
+    project.write("package.json", &manifest);
+    std::fs::remove_file(project.dir.join("bun.lock")).unwrap();
+    let reason = "npm 12.2.3 only patches packages from a registry, and this project patches \
+                  these from elsewhere: direct@direct.tgz";
+    refuses(&project, "npm@12.2.3", reason);
+}
+
+/// Bun and npm 12 read the patches from `package.json`, and pnpm has them elsewhere. Bun takes
+/// no range for a patched package, and has the address of one that isn't from a registry. npm
+/// finds it by the name of its folder, and the others by the one it has in the registry.
+#[test]
+fn a_switch_declares_the_patches_as_the_next_package_manager_reads_them() {
+    let registry = registry_for_patches_of_yarn();
+    let of_both = |direct: &str, real: &str| json!({ direct: "direct.patch", real: "real.patch" });
+    let (pnpm_10, pnpm_11) = ("pnpm@10.34.4", "pnpm@11.29.1");
+    let exact = of_both("direct@1.0.0", "real@1.0.0");
+    let of_npm = of_both("direct@1.0.0", "renamed@1.0.0");
+    for (from, patches, to, declared) in [
+        (pnpm_10, &exact, "bun@1.5.0", &exact),
+        (pnpm_10, &exact, "npm@12.2.3", &of_npm),
+        (pnpm_11, &exact, "npm@12.2.3", &of_npm),
+        (
+            pnpm_11,
+            &of_both("direct@^1.0.0", "real"),
+            "bun@1.5.0",
+            &exact,
+        ),
+        (
+            "nub@0.11.8",
+            &of_both("direct", "real@*"),
+            "bun@1.5.0",
+            &exact,
+        ),
+        ("bun@1.5.0", &exact, "npm@12.2.3", &of_npm),
+        ("npm@12.2.3", &of_npm, "bun@1.5.0", &exact),
+        (
+            "npm@12.2.3",
+            &of_both("direct@1.x", "renamed"),
+            "nub",
+            &of_both("direct@1.x", "real@1.0.0"),
+        ),
+        ("npm@12.2.3", &of_npm, pnpm_11, &exact),
+    ] {
+        let about = format!("{from} to {to}");
+        let project = project_with_patches(&registry, from, patches.clone());
+        let has_them = |when: &str| {
+            assert_eq!(project.load("direct"), "direct", "{about}: {when}");
+            assert_eq!(project.load("renamed"), "real", "{about}: {when}");
+        };
+        has_them("before");
+        let told = project.nub(&["pm", "use", to]);
+        let home = match to.starts_with("pnpm") {
+            true => "pnpm-workspace.yaml",
+            false => "package.json",
+        };
+        let written: Value = serde_yaml::from_str(&project.read(home)).unwrap();
+        assert_eq!(&written["patchedDependencies"], declared, "{about}: {told}");
+        let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(manifest["pnpm"], Value::Null, "{about}: {told}");
+        let has_file = project.dir.join("pnpm-workspace.yaml").exists();
+        assert_eq!(has_file, to.starts_with("pnpm"), "{about}: {told}");
+
+        let written = files_of(&project.dir);
+        project.nub(&["ci"]);
+        has_them("a frozen install");
+        project.nub_outside_ci(&["install"]);
+        has_them("an install");
+        assert_eq!(files_of(&project.dir), written, "{about}");
+    }
+
+    // `bun.lock` doesn't have the version of an archive, so its patch goes by the name alone.
+    let of_an_archive =
+        || project_with_a_patched_archive(&registry, "bun@1.5.0", "direct@direct.tgz");
+    for (to, home) in [
+        ("nub", "package.json"),
+        (pnpm_10, "pnpm-workspace.yaml"),
+        (pnpm_11, "pnpm-workspace.yaml"),
+    ] {
+        let project = of_an_archive();
+        project.nub(&["pm", "use", to]);
+        let written: Value = serde_yaml::from_str(&project.read(home)).unwrap();
+        let declared = json!({ "direct": "direct.patch" });
+        assert_eq!(written["patchedDependencies"], declared, "{to}");
+        project.nub(&["ci"]);
+        assert_eq!(project.load("direct"), "direct", "{to}: a frozen install");
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("direct"), "direct", "{to}: an install");
+    }
+
+    // A copy without the patch has the same name.
+    let project = of_an_archive();
+    let manifest = project.read("package.json");
+    let twice = manifest.replace("npm:real@1.0.0", "npm:direct@1.0.0");
+    project.write("package.json", &twice);
+    project.nub_outside_ci(&["install"]);
+    project.nub(&["ci"]);
+    let loaded = ["direct", "renamed"].map(|name| project.load(name));
+    assert_eq!(loaded, ["direct", ""]);
+    let before = files_of(&project.dir);
+    let refused = one_line(&project.nub_fails(&["pm", "use", "nub"]));
+    let reason = "nub finds a patched package by its version, which the lockfile doesn't have for \
+                  direct@direct.tgz, and its name alone would also patch these: direct@1.0.0 Take";
+    assert!(refused.contains(reason), "{refused}");
+    assert_eq!(files_of(&project.dir), before);
+
+    // One of a package that isn't installed stays behind, because npm and Nub would refuse it.
+    let note = "patchedDependencies.gone@1.0.0 patched nothing in the lockfile, so its patch is";
+    for to in ["npm@12.2.3", "nub"] {
+        let left = json!({ "direct@1.0.0": "direct.patch" });
+        let project = project_with_patches(&registry, pnpm_11, left.clone());
+        let settings = json!({
+            "allowUnusedPatches": true,
+            "patchedDependencies": { "direct@1.0.0": "direct.patch", "gone@1.0.0": "real.patch" },
+        });
+        project.write("pnpm-workspace.yaml", &settings.to_string());
+        project.nub_outside_ci(&["install"]);
+        let told = project.nub(&["pm", "use", to]);
+        assert!(told.contains(note), "{to}: {told}");
+        let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(manifest["patchedDependencies"], left, "{to}: {told}");
+        let settings = std::fs::read_to_string(project.dir.join("pnpm-workspace.yaml"));
+        let has_them = settings.is_ok_and(|it| it.contains("patchedDependencies"));
+        assert!(!has_them, "{to}: {told}");
+        project.nub(&["ci"]);
+        assert_eq!(project.load("direct"), "direct", "{to}");
+        project.nub_outside_ci(&["install"]);
+    }
+
+    // Yarn 1 doesn't get the others, so none moved.
+    let project = project_with_patches(&registry, pnpm_11, json!({}));
+    let settings = json!({
+        "allowUnusedPatches": true,
+        "patchedDependencies": { "gone@1.0.0": "real.patch" },
+    });
+    project.write("pnpm-workspace.yaml", &settings.to_string());
+    project.nub_outside_ci(&["install"]);
+    let told = project.nub(&["pm", "use", "yarn@1.22.22"]);
+    let moved = told.contains("patchedDependencies moved");
+    assert!(told.contains(note) && !moved, "{told}");
+
+    // With a lockfile per project, the one that has the package can be another project's.
+    for (from, to) in [(pnpm_11, "nub"), ("nub", pnpm_11)] {
+        let project = project_with_patches(&registry, pnpm_11, exact.clone());
+        let member = json!({ "name": "a", "dependencies": { "renamed": "npm:real@1.0.0" } });
+        project.write("packages/a/package.json", &member.to_string());
+        let manifest = project.read("package.json");
+        let alone = manifest.replace(r#","renamed":"npm:real@1.0.0""#, "");
+        assert_ne!(alone, manifest);
+        project.write("package.json", &alone);
+        let settings = json!({
+            "packages": ["packages/*"],
+            "sharedWorkspaceLockfile": false,
+            "patchedDependencies": exact,
+        });
+        project.write("pnpm-workspace.yaml", &settings.to_string());
+        project.nub_outside_ci(&["install"]);
+        if !from.starts_with("pnpm") {
+            project.nub(&["pm", "use", from]);
+        }
+        let told = project.nub(&["pm", "use", to]);
+        assert!(!told.contains("patched nothing"), "{from} to {to}: {told}");
+        project.nub(&["ci"]);
+        assert_eq!(project.load("direct"), "direct", "{from} to {to}");
+        assert_eq!(
+            project.member("a").load("renamed"),
+            "real",
+            "{from} to {to}"
+        );
+    }
+
+    // Bun leaves such a patch out of `bun.lock` with a warning.
+    for to in ["nub", pnpm_10, pnpm_11, "npm@12.2.3"] {
+        for used in [json!({ "direct@1.0.0": "direct.patch" }), json!({})] {
+            let mut patches = used.clone();
+            patches["gone@1.0.0"] = "real.patch".into();
+            let project = project_with_patches(&registry, "bun@1.5.0", patches);
+            let told = project.nub(&["pm", "use", to]);
+            assert!(told.contains(note), "{to}: {told}");
+            let home = match to.starts_with("pnpm") && used != json!({}) {
+                true => "pnpm-workspace.yaml",
+                false => "package.json",
+            };
+            let written: Value = serde_yaml::from_str(&project.read(home)).unwrap();
+            let expected = Some(&used).filter(|used| **used != json!({}));
+            assert_eq!(written.get("patchedDependencies"), expected, "{to}: {told}");
+            let written = files_of(&project.dir);
+            project.nub(&["ci"]);
+            let expected = if used == json!({}) { "" } else { "direct" };
+            assert_eq!(project.load("direct"), expected, "{to}");
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(files_of(&project.dir), written, "{to}");
+        }
+    }
+
+    // npm has a folder for each name, and so a patch for each. Bun has one for the package.
+    let project = project_with_patches(&registry, "npm@12.2.3", json!({}));
+    let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+    manifest["dependencies"]["real"] = "1.0.0".into();
+    manifest["patchedDependencies"] = json!({ "real": "real.patch", "renamed": "direct.patch" });
+    project.write("package.json", &manifest.to_string());
+    project.nub_outside_ci(&["install"]);
+    let loaded = ["real", "renamed"].map(|name| project.load(name));
+    assert_eq!(loaded, ["real", "direct"]);
+    let before = files_of(&project.dir);
+    let refused = one_line(&project.nub_fails(&["pm", "use", "bun@1.5.0"]));
+    let reason = "bun can only have one patch for real@1.0.0, and this project has real.patch and \
+                  direct.patch";
+    assert!(refused.contains(reason), "{refused}");
+    assert_eq!(files_of(&project.dir), before);
+
+    // Without a lockfile nothing says which version Bun has to look for, or which one has the
+    // address in its key.
+    let to_bun = project_with_patches(&registry, "nub@0.11.8", of_both("direct", "real@1.0.0"));
+    for (project, lockfile, to, key) in [
+        (to_bun, "nub.lock", "bun", "direct"),
+        (of_an_archive(), "bun.lock", "nub", "direct@direct.tgz"),
+    ] {
+        std::fs::remove_file(project.dir.join(lockfile)).unwrap();
+        let before = files_of(&project.dir);
+        let refused = one_line(&project.nub_fails(&["pm", "use", to]));
+        let reason = format!(
+            "{to} finds a patched package by its version, and without a lockfile nub can't tell \
+             which one these are for: {key} Run `nub install` first."
+        );
+        assert!(refused.contains(&reason), "{refused}");
+        assert_eq!(files_of(&project.dir), before, "{to}");
+    }
+}
+
 /// Yarn 2 and later put `npm:` before a range, and `yarn set resolution` writes it into
 /// `package.json`. Bun and pnpm read that by now. pnpm 10 takes what follows for the name
 /// of a package, so a switch to pnpm leaves the `npm:` out.
