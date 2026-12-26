@@ -1,0 +1,61 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "chain": "1.0.0"
+      }
+    },
+    "node_modules/adapter": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/adapter/-/adapter-1.0.0.tgz",
+      "integrity": "sha512-4x5YusWmUw6u9E+dlyrEcKVuTGQb/oUDfl5bDFP3xQJHw99y6nP52Opw55J3xcUTgOjdHjVj4jmVycNxadUaxQ==",
+      "peer": true,
+      "peerDependencies": {
+        "host": "^1.0.0"
+      }
+    },
+    "node_modules/chain": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/chain/-/chain-1.0.0.tgz",
+      "integrity": "sha512-ON+vw+NkorkBEJjWQUzX2h5D+CjWW+ICKfTgS9PhrOQfG6P/X1IYdSjiTzsK1b1w5orOD9MZu8bg0U75yRLc0w==",
+      "dependencies": {
+        "x-plugin": "1.0.0",
+        "y-plugin": "1.0.0"
+      }
+    },
+    "node_modules/chain/node_modules/host": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/host/-/host-2.0.0.tgz",
+      "integrity": "sha512-2QSmBYqjHe3i8HvIixcOjxRQ3IziS5QbQuEo5vQ5e4O7wj7kfqaoSoo9e9qW3feRT8rz8OjsrwIl/H0BvO6uNw==",
+      "peer": true
+    },
+    "node_modules/chain/node_modules/y-plugin": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/y-plugin/-/y-plugin-1.0.0.tgz",
+      "integrity": "sha512-u7hOPVd+XDn2uuZI7iz1rd0bGHEp1MpPEB2CBzjOa3F5L00jJ1lJHCevg33U5XNLqUYni4jhL5wki8FQyH/V8Q==",
+      "peerDependencies": {
+        "host": "^2.0.0"
+      }
+    },
+    "node_modules/host": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/host/-/host-1.0.0.tgz",
+      "integrity": "sha512-zCWdRbioDHdbFsZHmiuCgKWISddJnUDFHX1UF+tfW1O6GfryZGjuxU0RpA8Qrya68pvZT7n+MQFlmHzFFcjdhg==",
+      "peer": true
+    },
+    "node_modules/x-plugin": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/x-plugin/-/x-plugin-1.0.0.tgz",
+      "integrity": "sha512-B8JHIjxU74fY9UcP2SRC97eQM3569rCVmzFZi7zV8QUo59F4v1IBvfx6QzOtMGzKVB5TlrTIsfPKPmJIES+z9A==",
+      "peerDependencies": {
+        "adapter": "^1.0.0"
+      }
+    }
+  }
+}

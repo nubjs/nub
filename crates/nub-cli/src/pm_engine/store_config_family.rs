@@ -22,69 +22,29 @@
 //!   engine resolved, which is how `pm_env_matrix` pins it. Paths printed by
 //!   `cache view --json` / `cache delete` are real on-disk paths, which the
 //!   rewrite policy deliberately preserves.
-//! - `config` write routing is pnpm-VERSION-AWARE (decision 2026-06-20,
-//!   supersedes the earlier "npmrc-first" routing; **no `config.toml`, ever**).
-//!   The config home for non-layout SCALAR settings is pnpm-version-dependent —
-//!   there is no single file that round-trips on every pnpm — so the router
-//!   gates on the incumbent pnpm version (see [`config_model`] +
-//!   [`project_scalar_home`]).
-//!   npm-shared keys (`registry`, proxies, per-host auth templates,
-//!   `@scope:registry`, bare auth scalars, …) → `.npmrc` (engine writer), so
-//!   npm/yarn/pnpm of every version see the same value (unchanged). Non-shared
-//!   non-layout scalars under a pnpm-v11+ incumbent → `pnpm-workspace.yaml` (created if
-//!   absent), because v11 reads scalars SOLELY from the workspace yaml
-//!   (`isIniConfigKey` keeps only auth/network in `.npmrc`) so a `.npmrc` scalar
-//!   would no-op. Layout scalars always go to `.npmrc`: Nub does not read layout
-//!   from branded YAML, and the paired settings allowlist keeps their neutral
-//!   aliases readable under pnpm 11. Non-shared scalars under a pnpm-v10/v9 incumbent, the
-//!   UNKNOWN-pnpm-version default, and nub identity / npm / yarn / bun → the
-//!   *project* `.npmrc` (the neutral home): v10/v9 read scalars from `.npmrc`,
-//!   and the unknown default picks `.npmrc` as the safest target for the
-//!   dominant v9/v10 base (a v11-shaped yaml written into a v10 project silently
-//!   no-ops). Never a pnpm-branded file for these, never `config.toml`;
-//!   `--global`/`--local` selectors do not change that project target. READS are
-//!   version-AGNOSTIC and need no gate for non-layout settings: the resolver
-//!   reads those from both `pnpm-workspace.yaml` and `.npmrc`, while layout reads
-//!   only from `.npmrc`.
-//!   Workspace *map* settings (`allowBuilds.<pkg>`, `overrides.<pkg>`, bare
-//!   `allowBuilds`, …) are refused with a pnpm-workspace.yaml pointer at any
-//!   incumbency/version (upstream's fallback would write a
-//!   `package.json#aube.<map>` field, and `.npmrc` lines for map entries are
-//!   unread). A free-form unknown key has no workspace-yaml schema, so it goes
-//!   to `.npmrc` verbatim even under a pnpm-v11 incumbent.
-//! - **GLOBAL config reads follow identity; writes stay neutral:**
-//!     - **Reads:** the neutral user `~/.npmrc` is always eligible. Pnpm's
-//!       branded global `config.yaml` and `auth.ini` are eligible only under a
-//!       provable pnpm-v11+ incumbent, through the separate
-//!       `read_pnpm_global_config` posture. A pnpm ≤10/unknown-major, Nub, npm,
-//!       Yarn, or Bun project never imports them.
-//!     - **Writes** (`config set --global`, equivalently
-//!       `global config set`): NEVER a PM-branded
-//!       global file. In global mode there is no project → no incumbent PM → nub
-//!       can't know which PM's global file is meant, so writes go NEUTRAL:
-//!       npm-shared/auth keys → `~/.npmrc` (every tool reads it); every other
-//!       scalar → nub's neutral global home (also `~/.npmrc`). Never pnpm's
-//!       `config.yaml`/`auth.ini`, never `config.toml`. Non-secret settings
-//!       default to PROJECT scope (the incumbency split above). Protected npm
-//!       credential keys default to the user `~/.npmrc` so an unqualified set
-//!       cannot put a token in a commonly tracked project file; explicit
-//!       `--local` still selects the project `.npmrc`.
+//! - `config set` writes a setting to the file that an install in the same folder reads
+//!   it from, and `config delete` takes it out of the same ones. What decides is what the
+//!   install asks about each file, `npmrc_setting_counts` and `yaml_setting_counts`, and
+//!   no rule of its own here (see [`config_set::route`]):
+//!     - `.npmrc` in most projects, in a spelling that counts there. Under a declared pnpm
+//!       11 or later few settings do (registries, credentials, the network, the layout,
+//!       and what no pnpm has).
+//!     - `pnpm-workspace.yaml` for the rest of them, created if there is none, and for a
+//!       setting it already gives, since it outranks `.npmrc`.
+//!     - A setting with neither is refused, and so is a workspace map (`allowBuilds`),
+//!       which takes more than one value.
+//! - `--global` writes `~/.npmrc`, never a file of pnpm's (`config.yaml`, `auth.ini`), and
+//!   never a `config.toml`. Where the project around it doesn't read the setting from
+//!   there, a second line says so and names what works. Without a scope flag, credentials
+//!   go to `~/.npmrc` too, so a token doesn't land in a file that is commonly committed.
+//! - Reads take pnpm's global `config.yaml` and `auth.ini` in too, only under a declared
+//!   pnpm 11 or later (`read_pnpm_global_config`).
 //! - `config list` is the engine's, which is handed the fields of `nub.jsonc` to
 //!   list beside its own settings, in place of the ones they decide.
-//! - `config get` delegates to the engine unchanged, with one carve-out:
-//!   `config get registry` at the default merged view
-//!   substitutes the engine's effective default
-//!   (`https://registry.npmjs.org/`) when no config file sets one — the
-//!   engine only reads config files and prints `undefined` for the unset
-//!   key, where pnpm reports the default it would actually install from.
-//!   Other unset keys still print `undefined` (engine behavior; a general
-//!   fix belongs upstream — the settings metadata defaults are display
-//!   strings, several of which name engine paths nub's embedder tier
-//!   replaces, so substituting them wholesale here would lie). On non-unix
-//!   the substitution is inert (it rides the fd capture, a documented
-//!   no-op there) and `undefined` still prints. Delete follows set's scope
-//!   contract, including the protected-credential user default, so an
-//!   unqualified delete reaches the file an unqualified set populated.
+//! - `config get` is the engine's, with one carve-out: `config get registry` without a
+//!   scope prints the default registry where nothing sets one, as pnpm does. Other unset
+//!   keys print `undefined`: the defaults in the settings metadata are display strings,
+//!   and several name engine paths that nub's embedder tier replaces.
 //! - A key naming a `nub.jsonc` field (`nodeCompat`, `install.linker`,
 //!   `dlx.consent`, …) is claimed by [`try_nub_field`] before any of the
 //!   `.npmrc` routing above and handled by [`crate::config_fields`]. The two
@@ -481,92 +441,6 @@ fn config_is_global(parsed: &ConfigArgs) -> bool {
     }
 }
 
-/// Per-(package-manager, major-version) config-home registry.
-///
-/// nub's compat targets are tracked PER MAJOR VERSION of each package manager
-/// (the AGENTS.md core design position): a PM's config home can move between
-/// majors, so the WRITE target for a scalar setting is a small LOOKUP keyed by
-/// `(pm, major)` rather than a hardcoded compare. This keeps it cheap to slot in
-/// a new major (or a new PM) when one materially diverges — it is the
-/// architecture, NOT a mandate to populate every PM. Today only pnpm's config
-/// home actually moves across the majors people run (v10 vs v11), so pnpm is the
-/// only populated row; npm / yarn-classic vs yarn-berry / bun are EXTENSION
-/// POINTS (their scalar settings live in `.npmrc` for the versions nub targets,
-/// so they take the neutral default — add a row if a future major moves a home).
-///
-/// This governs ONLY the project WRITE target for a non-auth SCALAR setting.
-/// Auth/registry keys always go to `.npmrc`; map settings are refused; global
-/// writes are neutral (`~/.npmrc`); READS are version-agnostic (the resolver
-/// reads scalars from both `.npmrc` and the workspace yaml at once).
-mod config_model {
-    /// Where a non-auth scalar setting must be WRITTEN so the incumbent PM
-    /// reads it back — the home that round-trips, per PM+major.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum ScalarHome {
-        /// Project `.npmrc` (INI). The lowest-common-denominator home: read by
-        /// npm/yarn/bun and by pnpm v9/v10 (and by pnpm v11 for AUTH, though not
-        /// for scalars). nub's neutral default + the pnpm-unknown default.
-        Npmrc,
-        /// Project `pnpm-workspace.yaml` (YAML). pnpm v11+ reads scalar settings
-        /// SOLELY from here (`isIniConfigKey` reserves `.npmrc` for auth), so a
-        /// `.npmrc` scalar no-ops on v11.
-        PnpmWorkspaceYaml,
-    }
-
-    /// The scalar config home for a pnpm incumbent at `major` (`None` = pnpm
-    /// declared but version unknown).
-    ///
-    /// pnpm table (verified against pnpm source at the v9.15.9 / v10.15.1 /
-    /// v11.3.0 tags):
-    /// - **pnpm ≤ 10, and UNKNOWN version → `.npmrc`.** v9 is INI-only; v10
-    ///   reads scalars from both `.npmrc` and yaml, so `.npmrc` round-trips and
-    ///   avoids emitting a pnpm-branded file. Unknown defaults here too: the
-    ///   dominant + most-compatible target (v9/v10 read `.npmrc`; v11 still
-    ///   reads AUTH from `.npmrc`; only a v11 SCALAR is missed, which is
-    ///   recoverable, whereas a v11-shaped yaml written into a v10 project
-    ///   silently no-ops).
-    /// - **pnpm ≥ 11 → `pnpm-workspace.yaml`.** v11 reads scalars SOLELY from
-    ///   yaml; a `.npmrc` scalar no-ops.
-    pub(super) fn pnpm_scalar_home(major: Option<u64>) -> ScalarHome {
-        match major {
-            Some(m) if m >= 11 => ScalarHome::PnpmWorkspaceYaml,
-            // pnpm 9, 10, anything earlier, and unknown → .npmrc.
-            _ => ScalarHome::Npmrc,
-        }
-    }
-}
-
-/// Resolve the project's scalar config-WRITE home. Detection: the declared
-/// `packageManager` / `devEngines` pin (`declared_pm_raw`, packageManager
-/// first) gives the pnpm major. The installed-PM `--version` probe and
-/// lockfile-version signal from the agreed detection chain are intentionally
-/// NOT consulted: both only matter to move an UNKNOWN version off its default,
-/// and the pnpm-unknown default is already the dominant/most-compatible home
-/// (`.npmrc`) — so a brittle subprocess probe buys nothing. `pnpm_incumbent`
-/// (the resolved config surface) gates whether a pnpm-branded yaml may be
-/// written at all (brand boundary): when false (non-pnpm / nub identity) the
-/// home is always the neutral `.npmrc`.
-fn project_scalar_home(pnpm_incumbent: bool) -> config_model::ScalarHome {
-    if !pnpm_incumbent {
-        // Non-pnpm incumbent or nub identity: never a pnpm-branded file.
-        return config_model::ScalarHome::Npmrc;
-    }
-    // The version may only select the pnpm yaml/version-gated route when the
-    // declared name is LITERALLY "pnpm". `resolve_config_surface` maps an
-    // UNKNOWN declared tool name (e.g. `deno`, `vlt`) to `PnpmOrFresh` too
-    // (conservative — keeps the full pnpm-compat surface live), so without this
-    // name-gate a `packageManager: "deno@11.0.0"` would feed major 11 into the
-    // pnpm gate and leak a `pnpm-workspace.yaml` (brand boundary). Gating the
-    // version on `name == "pnpm"` means any non-pnpm / unknown declared name —
-    // and a genuine fresh / lockfile-only pnpm project, which has NO declaration
-    // (name `None`) — resolves to major `None` → the `.npmrc` model.
-    let major = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| nub_core::pm::resolve::declared_pm_version(&cwd, "pnpm"))
-        .and_then(|v| super::parse_major_minor(&v).0);
-    config_model::pnpm_scalar_home(major)
-}
-
 /// nub's OWN settings live in `nub.jsonc`, NOT `.npmrc` (which npm will soon
 /// ERROR on for unrecognized keys) — so a key naming a `nub.jsonc` field is
 /// intercepted BEFORE the engine's `.npmrc`/pnpm-yaml routing. Two tables claim
@@ -677,93 +551,40 @@ fn dispatch_config(parsed: ConfigArgs) -> Result<i32> {
         return Ok(code);
     }
     match &parsed.command {
-        // Write routing (module doc). GLOBAL writes (`--global`)
-        // are NEUTRAL-ONLY — nub never writes a PM-branded global file: in
-        // global mode there is no project, hence no incumbent PM, so nub can't
-        // know which PM's global file the user means. npm-shared/auth keys go
-        // to `~/.npmrc` (every tool reads it); every other scalar goes to
-        // nub's neutral global home (also `~/.npmrc` — the resolver reads each
-        // setting's `.npmrc` alias from the user file). PROJECT writes mirror
-        // pnpm v11's `getConfigFileInfo`: npm-shared → `.npmrc`; non-shared
-        // scalar → `pnpm-workspace.yaml` under a pnpm incumbent (parity) else
-        // the neutral project `.npmrc`; maps refused. The pnpm-incumbent
-        // signal is the resolved config surface (project scope only).
         Some(ConfigCommand::Set(set)) => {
             super::engine_brand_preflight();
-            if global {
-                // Global scope has no router, so it repeats the refusals it
-                // needs — the same shape as the map refusal below. A setting
-                // nub does not consume is refused in BOTH scopes; `--global`
-                // would otherwise be an open door straight to `~/.npmrc`.
-                if let Some(err) = npmrc_first::unsupported_setting_refusal(&set.key) {
-                    return Err(err);
+            let dir = std::env::current_dir()?;
+            let mut route = config_set::route(&dir, &set.key, global)?;
+            // `nub.jsonc` outranks every file for the settings it supplies. Asked after
+            // the route is chosen, so that a refusal can name the file it is about.
+            let (supplied, _native) = super::project_supplied_settings(&dir);
+            if let Some(field) = super::duplicate_home::shadowing_field(&set.key, &supplied) {
+                if !global {
+                    let home = route.file_name();
+                    return Err(super::duplicate_home::shadowed_error(&set.key, field, home));
                 }
-                // Neutral global write. npm-shared/auth keys FIRST (a key like
-                // `registry` is auth, not the `registries` map — the shared
-                // check must win before the map refusal below).
-                if npmrc_first::is_npm_shared_key(&set.key) {
-                    // Auth/registry → engine's `~/.npmrc` writer at user scope.
-                    // Fall through to the engine's user-scoped writer.
-                } else if let Some(meta) = npmrc_first::map_setting_meta(&set.key) {
-                    // A bare map setting can't be a single scalar; the neutral
-                    // home is `.npmrc`, which can't hold a map either.
-                    return Err(npmrc_first::map_setting_error_for(meta));
-                } else {
-                    return npmrc_first::set_user_npmrc(&set.key, &set.value);
-                }
-            } else {
-                // A non-shared scalar lands in `pnpm-workspace.yaml` ONLY under
-                // a pnpm-v11+ incumbent (v11 reads scalars solely from YAML); a
-                // pnpm-v10/v9 incumbent — and the unknown-version default — keep
-                // scalars in the neutral project `.npmrc` (v9/v10 read them from
-                // there, and v11 still reads auth from there). Non-pnpm and
-                // nub-identity surfaces also keep `.npmrc` (read_branded off).
-                let pnpm_incumbent = aube_util::engine_context().read_branded_pnpm_config;
-                let scalar_to_yaml = project_scalar_home(pnpm_incumbent)
-                    == config_model::ScalarHome::PnpmWorkspaceYaml;
-                let route = npmrc_first::classify_set(&set.key, scalar_to_yaml);
-                // `nub.jsonc` outranks every file home for the settings it
-                // supplies, so a write of one is read by nothing. Asked AFTER
-                // the route is chosen, for two reasons: the refusal can name the
-                // file it actually blocked — a non-shared scalar under a pnpm 11
-                // incumbent was bound for `pnpm-workspace.yaml`, not `.npmrc` —
-                // and a key the engine handles, or already refuses, never pays
-                // for the project lookup at all.
-                //
-                // The answer is a refusal rather than a different destination:
-                // the two surfaces do not share a value grammar, and moving the
-                // write would desynchronize `get` from `set`. See the
-                // duplicate_home module docs.
-                let blocked_home = match &route {
-                    npmrc_first::SetRoute::ProjectWorkspaceYaml => Some("pnpm-workspace.yaml"),
-                    npmrc_first::SetRoute::ProjectNpmrc => Some(".npmrc"),
-                    npmrc_first::SetRoute::Engine | npmrc_first::SetRoute::Refuse(_) => None,
-                };
-                if let Some(home) = blocked_home {
-                    let (supplied, _native) =
-                        super::project_supplied_settings(&std::env::current_dir()?);
-                    if let Some(field) = super::duplicate_home::shadowing_field(&set.key, &supplied)
-                    {
-                        return Err(super::duplicate_home::shadowed_error(&set.key, field, home));
-                    }
-                }
-                match route {
-                    npmrc_first::SetRoute::Engine => {} // fall through to delegate
-                    npmrc_first::SetRoute::ProjectWorkspaceYaml => {
-                        return npmrc_first::set_project_workspace_yaml(&set.key, &set.value);
-                    }
-                    npmrc_first::SetRoute::ProjectNpmrc => {
-                        return npmrc_first::set_project_npmrc(&set.key, &set.value);
-                    }
-                    npmrc_first::SetRoute::Refuse(err) => return Err(err),
+                // A project's own field over the user's setting is what a project is for.
+                let listed = crate::config_fields::listed(crate::config_fields::Scope::Global)?;
+                if listed.iter().any(|(address, _)| address == field) {
+                    route.note = Some(super::duplicate_home::shadowed_note(field));
                 }
             }
+            route.write(&dir, &set.value)?;
+            return Ok(0);
         }
         // Unset `registry` at the merged view: substitute the engine's
         // effective default for its `undefined` (module doc).
         Some(ConfigCommand::Get(get)) if get.key == "registry" && !get.local && !get.global => {
-            let json = get.json;
-            return run_config_get_registry(parsed, json);
+            super::engine_brand_preflight();
+            let dir = std::env::current_dir()?;
+            // `Err` too goes on to the engine, which reports it.
+            if let Ok(None) = aube::commands::config::effective_value(&dir, "registry") {
+                match get.json {
+                    true => println!("{}", serde_json::json!(DEFAULT_REGISTRY)),
+                    false => println!("{DEFAULT_REGISTRY}"),
+                }
+                return Ok(0);
+            }
         }
         // `explain`/`find`/`tui` never reach here: nub's own subcommand enum
         // has no variant that maps onto them, so `ConfigCli::route` refuses
@@ -795,36 +616,9 @@ fn dispatch_config(parsed: ConfigArgs) -> Result<i32> {
     }
 }
 
-/// `config get registry` with no value in any config file: the engine's
-/// lookup prints `undefined`; pnpm prints the default registry it would
-/// actually install from. Run the engine's own lookup with stdout captured
-/// and substitute only that exact outcome — any configured value passes
-/// through byte-identical. The default literal mirrors the engine's
-/// `NpmConfig` default (vendor/aube/crates/aube-registry/src/config/load.rs).
-fn run_config_get_registry(parsed: ConfigArgs, json: bool) -> Result<i32> {
-    const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
-    // Global-scope config read (see the sibling `config` dispatch): lenient.
-    let session = super::engine_session_global(None)?;
-    let (result, captured) = super::with_fd_captured(1, || {
-        session
-            .runtime
-            .block_on(aube::commands::config::run(parsed))
-    });
-    let code = match result {
-        Ok(()) => 0,
-        Err(report) => present::emit_report(&report),
-    };
-    if code == 0 && captured.trim() == "undefined" {
-        if json {
-            println!("{}", serde_json::Value::String(DEFAULT_REGISTRY.into()));
-        } else {
-            println!("{DEFAULT_REGISTRY}");
-        }
-    } else {
-        print!("{captured}");
-    }
-    Ok(code)
-}
+/// What the engine installs from with no registry set: its `NpmConfig` default
+/// (vendor/aube/crates/aube-registry/src/config/load.rs).
+const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
 
 /// The engine prints reference docs for these straight to stdout (no
 /// rewrite seam), so they stay unwired rather than risk a brand leak.
@@ -959,207 +753,278 @@ mod help_tests {
     }
 }
 
-pub(crate) use npmrc_first::npmrc_set;
+pub(crate) use config_set::{npmrc_replace, npmrc_set};
 
-/// The npmrc-first write routing for non-shared keys. See the module doc
-/// for the policy; this module owns the predicate (mirrored from the
-/// engine's `is_npm_shared_key`, which is crate-private at the pinned
-/// API), the route classification, and the project-`.npmrc` writer.
-mod npmrc_first {
+/// Where `config set` puts a setting (see the module doc for the policy), and the writer
+/// of ordinary `.npmrc` lines.
+mod config_set {
     use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result, anyhow};
+    use aube::commands::config;
+    use aube_registry::config::npmrc_setting_counts;
     use aube_settings::meta::{self, SettingMeta};
+    use aube_util::{engine_context, env::branded_env_alias_enabled};
 
-    use crate::pm_engine::present;
+    use crate::cli::Cli;
+    use crate::pm_engine::{pnpm_settings, present};
+    use crate::switches;
 
-    pub(super) enum SetRoute {
-        /// npm-shared key → the engine's own `.npmrc` writer (location
-        /// honored, stale `config.toml` shadows swept by upstream). This is
-        /// nub's `isIniConfigKey` equivalent: registry/auth/`@scope:`/`//host`
-        /// keys npm + yarn + pnpm all read from `.npmrc`.
-        Engine,
-        /// Non-layout, non-shared scalar under a pnpm-**v11+** incumbent →
-        /// `pnpm-workspace.yaml`. v11 reads scalar settings SOLELY from the
-        /// workspace yaml (`isIniConfigKey` keeps only auth/network in
-        /// `.npmrc`), so a scalar written to `.npmrc` would no-op; nub mirrors
-        /// v11 and creates the yaml so a subsequent `pnpm config get` / install
-        /// reads it back. Only fires under a provable pnpm-v11+ incumbent — a
-        /// pnpm-named file is never written for v10/v9 (they read `.npmrc`), nor
-        /// for non-pnpm / nub identity (brand boundary).
-        ProjectWorkspaceYaml,
-        /// Layout scalar under every incumbent, or another non-shared scalar
-        /// outside pnpm v11 → the project `.npmrc` (the
-        /// neutral home: every tool reads it, no pnpm-branded file emitted,
-        /// never `config.toml`). Covers pnpm v10/v9 (they read scalars from
-        /// `.npmrc`), the unknown-pnpm-version default (safest for the dominant
-        /// v9/v10 base), and nub identity / npm / yarn / bun. Matches what
-        /// `nub pm use nub` migration writes for a nub-identity project.
-        ProjectNpmrc,
-        /// Workspace map settings and scalar-nested misuses.
-        Refuse(anyhow::Error),
+    /// The settings that a global install alone reads, from the user's files whatever
+    /// project it runs in (the engine's `with_user_settings_ctx`).
+    const GLOBAL_INSTALLS: &[&str] = &["globalDir", "globalBinDir"];
+
+    enum Home {
+        Npmrc(PathBuf),
+        WorkspaceYaml,
     }
 
-    /// Classify a `config set` key. Pure (no fs) so the routing table is
-    /// unit-testable; the write itself happens in [`set_project_npmrc`] /
-    /// [`set_project_workspace_yaml`].
-    ///
-    /// `scalar_to_yaml` is true ONLY for a pnpm-**v11+** incumbent — the one
-    /// version whose config home for non-layout scalar settings is
-    /// `pnpm-workspace.yaml` (see `config_model::pnpm_scalar_home`). It decides ONLY
-    /// where a non-shared, non-layout scalar lands: `pnpm-workspace.yaml` under v11, the neutral project
-    /// `.npmrc` for pnpm v10/v9, the unknown-version default, and every
-    /// non-pnpm / nub-identity surface. npm-shared keys (`.npmrc`) and map
-    /// refusals are independent of this signal.
-    pub(super) fn classify_set(key: &str, scalar_to_yaml: bool) -> SetRoute {
-        // A setting nub's embedder profile declares it does not consume. First,
-        // and its own arm rather than a case of the `setting_for_key` match
-        // below — that lookup is embedder-FILTERED, so an unsupported setting
-        // reads as unknown and falls to the free-form `ProjectNpmrc` route,
-        // writing the key verbatim into the user's `.npmrc`. That is how
-        // `aubeNoAutoInstall` used to land there: inert, unreadable by anything,
-        // and carrying the engine's brand into a file nub wrote.
-        if let Some(err) = unsupported_setting_refusal(key) {
-            return SetRoute::Refuse(err);
-        }
-        if is_npm_shared_key(key) {
-            return SetRoute::Engine;
-        }
-        let scalar_route = if scalar_to_yaml {
-            SetRoute::ProjectWorkspaceYaml
-        } else {
-            SetRoute::ProjectNpmrc
-        };
-        match setting_for_key(key) {
-            // Bare map setting (`allowBuilds`, `overrides`, …): a single
-            // scalar can't represent it, and upstream's per-entry fallback
-            // writes `package.json#aube.<map>` — a foreign-brand manifest
-            // field nub must never produce.
-            Some(meta) if meta.type_ == "object" => SetRoute::Refuse(map_setting_error(meta.name)),
-            // A layout scalar never goes to `pnpm-workspace.yaml`, whatever the
-            // incumbent, because Nub never reads layout from that file.
-            // Routing these by the pnpm-v11 scalar home would write
-            // a key the very next install ignores — `config set` reporting
-            // success, then the install header pointing at `nub.jsonc` /
-            // `.npmrc` about the setting just written. `.npmrc` is
-            // where the paired `keep_layout` allowlist reads them back from.
-            Some(meta) if meta.layout => SetRoute::ProjectNpmrc,
-            // A known scalar with NO `.npmrc` alias cannot be read back out of
-            // the file this route writes: `write_plan` falls back to the key
-            // verbatim, so the line lands, `config set` reports success, and
-            // every reader looks somewhere else — the same silent no-op an
-            // unsupported setting used to produce. Refused rather than declared
-            // unsupported, because the surfaces these DO have (a CLI flag, the
-            // workspace yaml under a pnpm incumbent) keep working and must keep
-            // reading. Only the `.npmrc` route is decided here; the yaml route's
-            // own `.npmrc` fallback re-asks in [`set_project_npmrc`].
-            Some(meta) if !scalar_to_yaml && meta.npmrc_keys.is_empty() => {
-                SetRoute::Refuse(no_npmrc_home_error(meta))
+    /// Where a setting goes, and under which name.
+    pub(super) struct Route {
+        home: Home,
+        key: String,
+        /// That the project doesn't read it from there, and what works instead.
+        pub(super) note: Option<String>,
+    }
+
+    impl Route {
+        pub(super) fn file_name(&self) -> &'static str {
+            match self.home {
+                Home::Npmrc(_) => ".npmrc",
+                Home::WorkspaceYaml => "pnpm-workspace.yaml",
             }
-            // Known scalar (including canonical dotted names like
-            // `peerDependencyRules.allowedVersions`).
-            Some(_) => scalar_route,
-            None => {
-                if let Some((prefix, _)) = key.split_once('.')
-                    && let Some(meta) = setting_for_key(prefix)
-                {
-                    if meta.type_ == "object" {
-                        return SetRoute::Refuse(map_entry_error(meta.name, key));
-                    }
-                    return SetRoute::Refuse(scalar_nested_error(meta, key));
+        }
+
+        /// Write `value`, for a command run in `dir`, and say where it went.
+        pub(super) fn write(&self, dir: &Path, value: &str) -> Result<()> {
+            let key = &self.key;
+            let failed = |report: miette::Report| {
+                anyhow!(
+                    "nub config set {key}: {}",
+                    present::rewrite(&report.to_string())
+                )
+            };
+            let path = match &self.home {
+                Home::WorkspaceYaml => {
+                    config::set_in_workspace_yaml(dir, key, value).map_err(failed)?
                 }
-                // Free-form unknown key → project `.npmrc` verbatim. Even
-                // under a pnpm incumbent an unknown key has no workspace-yaml
-                // schema, so `.npmrc` (free-form) is the only safe home — this
-                // matches the engine's own unknown-key handling.
-                SetRoute::ProjectNpmrc
+                // npm reads these too, credentials among them, and the engine's writer
+                // closes the file to other users.
+                Home::Npmrc(path) if is_npm_shared_key(key) => {
+                    config::set_in_npmrc(path, key, value).map_err(failed)?;
+                    path.clone()
+                }
+                Home::Npmrc(path) => {
+                    if aube::commands::npmrc::user_npmrc_path().is_ok_and(|user| user == *path) {
+                        aube_util::host_guard::check_persistent_write(path, "user .npmrc")
+                            .map_err(|refusal| anyhow!("{refusal}"))?;
+                    }
+                    let names = npmrc_names(key).into_iter().map(str::to_string);
+                    let mut sweep: Vec<String> = names.collect();
+                    sweep.extend(setting_for_key(key).map(|meta| meta.name.to_string()));
+                    npmrc_set(path, &sweep, key, value)?;
+                    path.clone()
+                }
+            };
+            let shown = match config::is_protected_key(key) {
+                true => "(protected)".into(),
+                false => config::printed(key, value),
+            };
+            present::info(&format!("set {key}={shown} ({})", path.display()));
+            if let Some(note) = &self.note {
+                present::info(note);
             }
+            Ok(())
         }
     }
 
-    /// Write a non-shared scalar to `pnpm-workspace.yaml` (force-creating it),
-    /// via the engine's typed, comment-preserving workspace-yaml writer. Falls
-    /// back to the project `.npmrc` when the setting has no workspace-yaml key
-    /// (e.g. a known scalar that only exists as an `.npmrc` alias) — keeping
-    /// the value readable rather than dropping it.
-    pub(super) fn set_project_workspace_yaml(key: &str, value: &str) -> Result<i32> {
-        match aube::commands::config::set_project_scalar_to_workspace_yaml(key, value) {
-            Ok(Some(path)) => {
-                present::info(&format!("set {key}={value} ({})", path.display()));
-                Ok(0)
-            }
-            // No workspace-yaml mapping for this scalar → neutral `.npmrc`.
-            Ok(None) => set_project_npmrc(key, value),
-            Err(report) => Ok(present::emit_report(&report)),
-        }
-    }
-
-    /// Write `key=value` to the project `.npmrc`, sweeping alias spellings
-    /// so a stale `auto-install-peers=` line can't shadow a fresh
-    /// `autoInstallPeers=` write (the engine reads them last-write-wins).
-    pub(super) fn set_project_npmrc(key: &str, value: &str) -> Result<i32> {
-        if let Some(err) = no_npmrc_home_refusal(key) {
-            return Err(err);
-        }
-        let path = project_root().join(".npmrc");
-        let (sweep, write_key) = write_plan(key);
-        npmrc_set(&path, &sweep, &write_key, value)?;
-        report_set(&write_key, value, &path);
-        Ok(0)
-    }
-
-    /// Write a NON-shared scalar to the user `~/.npmrc` — nub's NEUTRAL global
-    /// config home. A global write (`config set --global`) must
-    /// never touch a PM-branded global file (pnpm's `config.yaml`/`auth.ini`):
-    /// in global mode there is no project and no incumbent PM, so nub can't
-    /// know which PM's file is meant. `~/.npmrc` is brand-neutral and the
-    /// resolver reads each setting's `.npmrc` alias from it, so the write is
-    /// read-coherent. (Auth/registry keys take the engine's own user-`.npmrc`
-    /// writer instead — see the `set` dispatch.)
-    pub(super) fn set_user_npmrc(key: &str, value: &str) -> Result<i32> {
-        if let Some(err) = no_npmrc_home_refusal(key) {
-            return Err(err);
-        }
-        let Some(home) = home_dir() else {
+    /// The file that an install run from `dir` reads `key` from: the project's, or for
+    /// `global` the user's `.npmrc`, with a note where the project doesn't read it from
+    /// there. An error if no file will do.
+    ///
+    /// The install's own predicates decide, so the two can't drift apart:
+    /// `what_config_set_writes_is_read_back` goes through all settings.
+    pub(super) fn route(dir: &Path, key: &str, global: bool) -> Result<Route> {
+        // The embedder's filter hides such a setting from `setting_for_key`, and what
+        // names no setting goes to `.npmrc` as it is.
+        if let Some(meta) = meta::unsupported_for_key(key) {
+            let advice = meta::unsupported_advice(meta.name).unwrap_or_default();
             return Err(anyhow!(
-                "nub config set --global: could not locate the home directory\n\
-                 \x20\x20set HOME (or USERPROFILE on Windows) to point at your user config"
+                "nub config set {key}: `{key}` is not a nub setting\n\x20\x20{advice}"
             ));
+        }
+        let setting = setting_for_key(key);
+        if let Some(error) = map_error(key, setting) {
+            return Err(error);
+        }
+        if !global && setting.is_some_and(|meta| GLOBAL_INSTALLS.contains(&meta.name)) {
+            return Err(anyhow!(
+                "nub config set {key}: only global installs use it, and no project's file \
+                 has a say in those\n\x20\x20nub config set --global {key} <value>"
+            ));
+        }
+        let names = npmrc_names(key);
+        let counts = names.iter().find(|name| npmrc_setting_counts(name));
+        let to = |home: Home, key: &str, note: Option<String>| Route {
+            home,
+            key: key.to_string(),
+            note,
         };
-        let path = home.join(".npmrc");
-        let (sweep, write_key) = write_plan(key);
-        npmrc_set(&path, &sweep, &write_key, value)?;
-        report_set(&write_key, value, &path);
-        Ok(0)
-    }
-
-    fn report_set(key: &str, value: &str, path: &Path) {
-        let shown = if aube::commands::config::is_protected_key(key) {
-            "(protected)"
-        } else {
-            value
+        let refuse = |ways: &[String]| {
+            let why = not_read(dir, names.first().unwrap_or(&key));
+            anyhow!("nub config set {key}: {why}{}", indented(ways))
         };
-        present::info(&format!("set {key}={shown} ({})", path.display()));
+
+        if global {
+            let user = aube::commands::npmrc::user_npmrc_path()
+                .map_err(|report| anyhow!("nub config set --global {key}: {report}"))?;
+            let read_anyway = setting.is_some_and(|meta| GLOBAL_INSTALLS.contains(&meta.name));
+            if let Some(name) = counts.or(names.first().filter(|_| read_anyway)) {
+                return Ok(to(Home::Npmrc(user), name, None));
+            }
+            let mut ways = Vec::new();
+            if route(dir, key, false).is_ok_and(|route| route.note.is_none()) {
+                ways.push(format!("for this project: nub config set {key} <value>"));
+            } else {
+                ways.extend(setting.and_then(for_one_command));
+            }
+            ways.extend(setting.and_then(for_every_project));
+            let Some(name) = names.first() else {
+                return Err(refuse(&ways));
+            };
+            let note = format!("nub: {}{}", not_read(dir, name), indented(&ways));
+            return Ok(to(Home::Npmrc(user), name, Some(note)));
+        }
+
+        let in_yaml = setting.is_some_and(counts_in_yaml);
+        if config::workspace_yaml_sets(dir, key) {
+            if in_yaml {
+                return Ok(to(Home::WorkspaceYaml, key, None));
+            }
+            return Err(anyhow!(
+                "nub config set {key}: this project's pnpm-workspace.yaml sets it, which \
+                 outranks .npmrc\n\x20\x20change it there"
+            ));
+        }
+        let project = Home::Npmrc(config::project_dir(dir).join(".npmrc"));
+        if let Some(name) = counts {
+            return Ok(to(project, name, None));
+        }
+        // A project that declares no pnpm gets no file of pnpm's, and pnpm 12 stops on a
+        // setting it doesn't know once the project pins it.
+        let declares_pnpm = engine_context().declared_pnpm.is_some();
+        if in_yaml && declares_pnpm && setting.is_some_and(|meta| !meta.not_in_pnpm) {
+            return Ok(to(Home::WorkspaceYaml, key, None));
+        }
+        match setting {
+            // Free-form, and maybe some other tool's.
+            None => Ok(to(
+                project,
+                key,
+                Some(format!("nub: {}", not_read(dir, key))),
+            )),
+            Some(meta) => Err(refuse(
+                &for_one_command(meta).into_iter().collect::<Vec<_>>(),
+            )),
+        }
     }
 
-    /// The setting metadata for `key` iff it's a bare object-typed (map)
-    /// setting — used by the global-write path to refuse a scalar set of a
-    /// map setting before routing.
-    pub(super) fn map_setting_meta(key: &str) -> Option<&'static SettingMeta> {
-        setting_for_key(key).filter(|m| m.type_ == "object")
+    /// The refusal of a setting that takes more than one value, or of an entry in one that
+    /// takes none.
+    fn map_error(key: &str, setting: Option<&SettingMeta>) -> Option<anyhow::Error> {
+        if let Some(meta) = setting {
+            let map = meta.type_ == "object" && !meta.npm_shared;
+            return map.then(|| map_setting_error(meta.name));
+        }
+        let (prefix, _) = key.split_once('.')?;
+        let meta = setting_for_key(prefix)?;
+        Some(match meta.type_ {
+            "object" => map_entry_error(meta.name, key),
+            _ => scalar_nested_error(meta, key),
+        })
     }
 
-    /// The same map-refusal error as the project path, by meta.
-    pub(super) fn map_setting_error_for(meta: &SettingMeta) -> anyhow::Error {
-        map_setting_error(meta.name)
+    /// Whether this project's `pnpm-workspace.yaml` can set `meta`, a scalar.
+    fn counts_in_yaml(meta: &SettingMeta) -> bool {
+        let counts = |key: &&str| {
+            let top_level = key.split('.').next().unwrap_or(key);
+            aube_manifest::workspace::yaml_setting_counts(top_level)
+        };
+        engine_context().read_branded_pnpm_config
+            && meta.type_ != "object"
+            && !aube_settings::workspace_yaml_suppressed(meta)
+            && meta.workspace_yaml_keys.iter().any(counts)
     }
 
-    /// `~/.npmrc` home, honoring `HOME` (Unix) / `USERPROFILE` (Windows).
-    fn home_dir() -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
+    /// Why a `.npmrc` line for `key` does nothing in the project around `dir`.
+    fn not_read(dir: &Path, key: &str) -> String {
+        if aube_settings::is_pnpm_only_npmrc_key(key) {
+            return format!("this project's package manager has no `{key}`");
+        }
+        match nub_core::pm::resolve::declared_pm_version(dir, "pnpm") {
+            Some(version) if !npmrc_setting_counts(key) => {
+                format!("this project uses pnpm {version}, which doesn't read `{key}` from .npmrc")
+            }
+            _ => format!("`{key}` can't be set in .npmrc"),
+        }
+    }
+
+    /// What sets `meta` where no file does: an option of `nub install`, or else a variable.
+    ///
+    /// The settings table lists what the engine's own command line takes, so Nub's parser
+    /// and the reader of the environment have to know a name before it is offered. A
+    /// setting's first option takes its value, and the others are switches for one value.
+    fn for_one_command(meta: &SettingMeta) -> Option<String> {
+        if aube_settings::is_pnpm_only(meta.name) {
+            let npm = meta.name == "autoInstallPeers"
+                && engine_context().peer_hoisting == aube_util::PeerHoisting::Npm;
+            return npm.then(|| "set npm's `legacy-peer-deps` instead".to_string());
+        }
+        let install = switches::replay(Cli::command(), &["install".to_string()], &[]);
+        let takes = |option: &&str| install.flags.iter().any(|it| it.longs.contains(option));
+        let option = meta.cli_flags.first().map(|it| it.trim_start_matches('-'));
+        if let Some(option) = option.filter(takes) {
+            return Some(format!("for one install: nub install --{option}=<value>"));
+        }
+        let mut vars = meta.env_vars.iter();
+        let var = vars.find(|var| branded_env_alias_enabled(var))?;
+        Some(format!("export `{var}`"))
+    }
+
+    /// What sets `meta` for the user where `~/.npmrc` doesn't: a field of `nub.jsonc`, or
+    /// pnpm for its global file, which nub reads and never writes.
+    fn for_every_project(meta: &SettingMeta) -> Option<String> {
+        let name = meta.name;
+        if name == "verifyDepsBeforeRun" {
+            let command = "nub config set --global verifyDeps <value>";
+            return Some(format!("for every project: {command}"));
+        }
+        let read = engine_context().read_pnpm_global_config;
+        (read && pnpm_settings::settable_globally(meta)).then(|| {
+            format!(
+                "for every project on pnpm 11 or later: pnpm config set --global {name} <value>"
+            )
+        })
+    }
+
+    fn indented(lines: &[String]) -> String {
+        lines
+            .iter()
+            .map(|line| format!("\n\x20\x20{line}"))
+            .collect()
+    }
+
+    /// The names that `.npmrc` has for what `key` names, `key` first if it is one: none
+    /// for a setting that can't be there, and `key` alone if it names no setting.
+    fn npmrc_names(key: &str) -> Vec<&str> {
+        let Some(meta) = setting_for_key(key) else {
+            return vec![key];
+        };
+        // `//host/:_authToken` and `@scope:registry` stand for keys that name no setting.
+        let literal = |name: &&str| !name.starts_with("//") && !name.contains(':');
+        let mut names: Vec<&str> = meta.npmrc_keys.iter().copied().filter(literal).collect();
+        names.sort_by_key(|name| *name != key);
+        names
     }
 
     /// Mirror of the engine's `is_npm_shared_key` (crate-private at the
@@ -1190,50 +1055,26 @@ mod npmrc_first {
         })
     }
 
-    /// The alias spellings to sweep and the spelling to write: the user's
-    /// own spelling when it is a real `.npmrc` alias, else the setting's
-    /// canonical `.npmrc` key, else the key verbatim (unknown keys, and
-    /// the two known settings with no `.npmrc` alias upstream).
-    fn write_plan(key: &str) -> (Vec<String>, String) {
-        let Some(meta) = setting_for_key(key) else {
-            return (vec![key.to_string()], key.to_string());
-        };
-        // Literal aliases only — `//host/:_authToken` / `@scope:registry`
-        // template entries never reach here (they are npm-shared).
-        let literals: Vec<&str> = meta
-            .npmrc_keys
-            .iter()
-            .copied()
-            .filter(|k| !k.starts_with("//") && !k.contains(':'))
-            .collect();
-        let mut sweep: Vec<String> = literals.iter().map(|s| s.to_string()).collect();
-        for extra in [meta.name, key] {
-            if !sweep.iter().any(|s| s == extra) {
-                sweep.push(extra.to_string());
-            }
-        }
-        let write_key = if literals.contains(&key) {
-            key.to_string()
-        } else {
-            literals
-                .first()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| key.to_string())
-        };
-        (sweep, write_key)
-    }
-
     /// Minimal format-preserving `.npmrc` edit: the first line defining
     /// any swept spelling is replaced in place, later duplicates drop,
     /// everything else (comments, unrelated keys, ordering) is untouched;
     /// a missing key goes after the other settings. A `[section]` and every
-    /// line after it is left alone, since no reader takes a key there. (The engine's `NpmrcEdit` is crate-private
-    /// at the pinned API.)
+    /// line after it is left alone, since no reader takes a key there.
+    /// Unlike [`config::set_in_npmrc`], it leaves the file's mode alone.
     pub(crate) fn npmrc_set(
         path: &Path,
         sweep: &[String],
         write_key: &str,
         value: &str,
+    ) -> Result<()> {
+        npmrc_replace(path, sweep, &[(write_key.to_string(), value.to_string())])
+    }
+
+    /// [`npmrc_set`] for any number of lines in place of the swept ones, none included.
+    pub(crate) fn npmrc_replace(
+        path: &Path,
+        sweep: &[String],
+        lines: &[(String, String)],
     ) -> Result<()> {
         // Only a missing file is empty, as in the engine's `NpmrcEdit::load`:
         // reading an unreadable file (UTF-16, say) as empty would replace it.
@@ -1245,13 +1086,12 @@ mod npmrc_first {
             }
         };
         let mut out: Vec<String> = Vec::new();
-        let mut written = false;
-        let assignment = format!(
-            "{}={}",
-            aube_npmrc::encode(write_key),
-            aube_npmrc::encode(value)
-        );
-        let mut in_section = false;
+        let mut written = lines.is_empty();
+        let assignments = lines.iter().map(|(key, value)| {
+            format!("{}={}", aube_npmrc::encode(key), aube_npmrc::encode(value))
+        });
+        let assignments: Vec<String> = assignments.collect();
+        let (mut in_section, mut found) = (false, false);
         for line in aube_npmrc::lines(&original) {
             in_section |= aube_npmrc::is_section_header(line);
             let defines_key = !in_section
@@ -1259,105 +1099,26 @@ mod npmrc_first {
                     let base = aube_settings::npmrc_base_key(k);
                     sweep.iter().any(|s| s == k || s == base)
                 });
+            found |= defines_key;
             if defines_key {
                 if !written {
-                    out.push(assignment.clone());
+                    out.extend(assignments.iter().cloned());
                     written = true;
                 }
             } else {
                 out.push(line.to_string());
             }
         }
+        if lines.is_empty() && !found {
+            return Ok(());
+        }
         if !written {
             let at = aube_npmrc::setting_insert_index(&out);
-            out.insert(at, assignment);
+            out.splice(at..at, assignments);
         }
         let mut text = out.join("\n");
         text.push('\n');
         std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
-    }
-
-    /// Project root for the `.npmrc` write: nearest ancestor with a
-    /// `package.json` or `pnpm-workspace.yaml`, falling back to the cwd
-    /// (approximates the engine's `project_root_or_cwd`, which is
-    /// crate-private at the pinned API).
-    fn project_root() -> PathBuf {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let mut dir = cwd.clone();
-        for _ in 0..16 {
-            if dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file() {
-                return dir;
-            }
-            if !dir.pop() {
-                break;
-            }
-        }
-        cwd
-    }
-
-    /// The refusal for a key naming a setting nub's embedder profile declares
-    /// it does not consume, `None` for every other key. Both write scopes ask
-    /// this — the project route through [`classify_set`], the global one
-    /// directly, since it has no router.
-    ///
-    /// `key` is echoed as the user spelled it; the advice is looked up by the
-    /// CANONICAL name, which is where the profile hangs it.
-    pub(super) fn unsupported_setting_refusal(key: &str) -> Option<anyhow::Error> {
-        let meta = meta::unsupported_for_key(key)?;
-        let advice = meta::unsupported_advice(meta.name).unwrap_or_default();
-        Some(anyhow!(
-            "nub config set {key}: `{key}` is not a nub setting\n\x20\x20{advice}"
-        ))
-    }
-
-    /// The refusal for a key naming a real setting that has NO `.npmrc` alias,
-    /// `None` for every other key — including an unknown one, which is free-form
-    /// and legitimately lands in `.npmrc` verbatim.
-    ///
-    /// The choke point every `.npmrc` write asks, so the yaml route's own
-    /// fallback and the global writer are covered as well as
-    /// [`classify_set`]'s direct route.
-    pub(super) fn no_npmrc_home_refusal(key: &str) -> Option<anyhow::Error> {
-        setting_for_key(key)
-            .filter(|meta| meta.npmrc_keys.is_empty())
-            .map(no_npmrc_home_error)
-    }
-
-    /// Name the surfaces that DO read the setting: its CLI flag, its
-    /// workspace-yaml key, or a non-engine env var. No scalar setting lacks an
-    /// `.npmrc` key today; the refusal is for the next one that does.
-    ///
-    /// An `AUBE_*` variable is never offered: `env_prefix: None` means nub does
-    /// not read the engine's env family, so naming one would replace a dead
-    /// write with a dead export. That leaves both of these with real advice; a
-    /// future setting sourced ONLY from `AUBE_*` would fall to the last line,
-    /// which is the honest answer rather than a wrong pointer.
-    fn no_npmrc_home_error(meta: &SettingMeta) -> anyhow::Error {
-        let mut homes: Vec<String> = Vec::new();
-        if let Some(flag) = meta.cli_flags.first() {
-            let flag = flag.trim_start_matches('-');
-            homes.push(format!("pass `--{flag} <value>` on the command line"));
-        }
-        if !meta.workspace_yaml_keys.is_empty() {
-            homes.push(format!(
-                "set `{}:` in pnpm-workspace.yaml under a pnpm project",
-                meta.workspace_yaml_keys[0]
-            ));
-        }
-        if let Some(var) = meta.env_vars.iter().find(|v| !v.starts_with("AUBE_")) {
-            homes.push(format!("export `{var}`"));
-        }
-        let advice = if homes.is_empty() {
-            "it has no config-file home at all".to_string()
-        } else {
-            homes.join(", or ")
-        };
-        anyhow!(
-            "nub config set {}: `{}` is not readable from .npmrc, so writing it there would do nothing\n\
-             \x20\x20{advice}",
-            meta.name,
-            meta.name
-        )
     }
 
     fn map_setting_error(name: &str) -> anyhow::Error {
@@ -1414,172 +1175,234 @@ mod npmrc_first {
             assert!(!is_npm_shared_key("totally-unknown-key"));
         }
 
-        #[test]
-        fn npm_shared_and_map_routing_is_independent_of_incumbency() {
-            // registry is npm-shared → engine (.npmrc), regardless of incumbent.
-            for pnpm in [true, false] {
-                assert!(matches!(classify_set("registry", pnpm), SetRoute::Engine));
-            }
+        /// The kinds of project, by what `packageManager` declares, each with the settings
+        /// that no file of the project can set, the ones that take more than one value
+        /// aside.
+        const KINDS: &[(&str, &[&str])] = &[
+            ("", NPMRC),
+            ("nub@0.11.8", NPMRC),
+            ("npm@12.2.0", NPMRC_OF_NPM_AND_BUN),
+            ("yarn@1.22.22", NPMRC),
+            ("yarn@4.9.2", NPMRC),
+            ("bun@1.5.0", NPMRC_OF_NPM_AND_BUN),
+            ("deno@2.5.0", NPMRC),
+            ("pnpm@9.15.9", NPMRC),
+            ("pnpm@10.4.1", NPMRC),
+            ("pnpm@10.12.0", NPMRC_AND_YAML),
+            ("pnpm@10.34.9", NPMRC_AND_YAML),
+            ("pnpm@11.29.1", YAML),
+            ("pnpm@12.30.1", YAML),
+        ];
+        const NPMRC: &[&str] = &[
+            "addMissingPeerTypes",
+            "autoDedupe",
+            "dedupeInjectedDeps",
+            "globalBinDir",
+            "globalDir",
+            "lockfile.includeResolutionSettings",
+        ];
+        const NPMRC_OF_NPM_AND_BUN: &[&str] = &[
+            "addMissingPeerTypes",
+            "autoDedupe",
+            "autoInstallPeers",
+            "dedupeInjectedDeps",
+            "globalBinDir",
+            "globalDir",
+            "lockfile.includeResolutionSettings",
+            "lockfileDir",
+        ];
+        const NPMRC_AND_YAML: &[&str] = &[
+            "globalBinDir",
+            "globalDir",
+            "lockfile.includeResolutionSettings",
+        ];
+        const YAML: &[&str] = &[
+            "color",
+            "globalBinDir",
+            "globalDir",
+            "loglevel",
+            "stateDir",
+            "symlink",
+        ];
 
-            // Map settings: bare and dotted forms both refuse (upstream would
-            // write package.json#aube.<map> — brand boundary), and a nested
-            // spelling of a scalar setting refuses with the direct-set hint.
-            // Refusal is independent of incumbency.
-            for pnpm in [true, false] {
-                for refused in ["allowBuilds", "allowBuilds.esbuild", "autoInstallPeers.x"] {
-                    assert!(
-                        matches!(classify_set(refused, pnpm), SetRoute::Refuse(_)),
-                        "{refused} must be refused (pnpm_incumbent={pnpm})"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn non_shared_scalar_routes_by_scalar_home() {
-            // `scalar_to_yaml = true` is the pnpm-v11+ case: a non-shared scalar
-            // lands in pnpm-workspace.yaml (v11 reads scalars solely from yaml)…
-            assert!(matches!(
-                classify_set("autoInstallPeers", true),
-                SetRoute::ProjectWorkspaceYaml
-            ));
-            assert!(matches!(
-                classify_set("auto-install-peers", true),
-                SetRoute::ProjectWorkspaceYaml
-            ));
-            // …`false` is pnpm v10/v9, the unknown-version default, and every
-            // non-pnpm / nub-identity surface: the neutral project `.npmrc` (no
-            // pnpm-branded file emitted — brand boundary; v9/v10 read `.npmrc`).
-            assert!(matches!(
-                classify_set("autoInstallPeers", false),
-                SetRoute::ProjectNpmrc
-            ));
-            assert!(matches!(
-                classify_set("auto-install-peers", false),
-                SetRoute::ProjectNpmrc
-            ));
-
-            // `some-custom-key` is unknown to the registry, so it's free-form →
-            // `.npmrc` even in the yaml-home (v11) case (no workspace-yaml
-            // schema for an arbitrary key).
-            assert!(matches!(
-                classify_set("some-custom-key", true),
-                SetRoute::ProjectNpmrc
-            ));
-            assert!(matches!(
-                classify_set("some-custom-key", false),
-                SetRoute::ProjectNpmrc
-            ));
-        }
-
-        /// A layout scalar ignores the scalar home entirely. Routing it by the
-        /// pnpm-v11 rule would write `pnpm-workspace.yaml`, which nothing reads
-        /// back for layout — `config set` would report success and the very next
-        /// install would point back at `nub.jsonc` / `.npmrc` about the key just
-        /// written. The `autoInstallPeers` pair is the control: a
-        /// non-layout scalar must still follow the scalar home.
-        #[test]
-        fn a_layout_scalar_never_routes_to_workspace_yaml() {
-            for key in [
-                "nodeLinker",
-                "node-linker",
-                "shamefully-hoist",
-                "hoist-pattern",
-                "modules-dir",
-                "virtual-store-dir",
-            ] {
-                for scalar_to_yaml in [true, false] {
-                    assert!(
-                        matches!(classify_set(key, scalar_to_yaml), SetRoute::ProjectNpmrc),
-                        "{key} is layout and must land in .npmrc (scalar_to_yaml={scalar_to_yaml})"
-                    );
-                }
-            }
-            assert!(
-                matches!(
-                    classify_set("autoInstallPeers", true),
-                    SetRoute::ProjectWorkspaceYaml
-                ),
-                "control: a non-layout scalar still follows the pnpm-v11 scalar home"
-            );
-        }
-
-        /// A real setting with NO `.npmrc` alias is refused on the `.npmrc`
-        /// route and still allowed on the yaml one.
+        /// `config set` writes to where an install in the same folder reads, or says that
+        /// this project doesn't read it from there: each setting, the project's and the
+        /// user's, in each kind of project. And `config delete` takes it back.
         ///
-        /// Both halves matter and they pull opposite ways. `write_plan` falls
-        /// back to the key verbatim, so without the refusal the line lands and
-        /// nothing reads it; but a workspace-yaml key is read back by a pnpm-v11
-        /// incumbent, so a blanket refusal would take away the one home that
-        /// works. The invariant is per-ROUTE, not per-setting. No scalar is in
-        /// the class today, so the loop guards the next one; the pnpmfile
-        /// settings left it when they gained the `.npmrc` keys pnpm 10 reads.
-        /// `autoInstallPeers` is the control: an ordinary scalar with an
-        /// `.npmrc` alias is untouched on both routes.
+        /// A kind has a process of its own, because the home folder, the current one, and
+        /// the engine's policy belong to the whole process.
         #[test]
-        fn a_setting_with_no_npmrc_alias_is_refused_on_the_npmrc_route() {
-            let homeless = meta::all()
-                .filter(|m| setting_for_key(m.name).is_some())
-                .filter(|m| m.npmrc_keys.is_empty() && m.type_ != "object" && !m.layout);
-            for meta in homeless {
-                let key = meta.name;
-                assert!(
-                    matches!(classify_set(key, false), SetRoute::Refuse(_)),
-                    "{key} has no .npmrc alias and must not be written there"
-                );
-                if !meta.workspace_yaml_keys.is_empty() {
-                    assert!(
-                        matches!(classify_set(key, true), SetRoute::ProjectWorkspaceYaml),
-                        "{key} has a workspace-yaml key a pnpm-v11 incumbent reads back"
-                    );
+        fn what_config_set_writes_is_read_back() {
+            const KIND: &str = "__NUB_TEST_KIND";
+            if let Ok(kind) = std::env::var(KIND) {
+                return set_and_delete_each_setting(&kind);
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let name = module_path!().split_once("::").unwrap().1;
+            let name = format!("{name}::what_config_set_writes_is_read_back");
+            let kept = ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR"];
+            let mut children = Vec::new();
+            for (at, (kind, _)) in KINDS.iter().enumerate() {
+                let project = temp.path().join(at.to_string()).join("project");
+                let home = temp.path().join(at.to_string()).join("home");
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::create_dir_all(&home).unwrap();
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name])
+                    .env_clear()
+                    .envs(
+                        kept.iter()
+                            .filter_map(|key| Some((key, std::env::var_os(key)?))),
+                    )
+                    .envs([("HOME", &home), ("USERPROFILE", &home)])
+                    .env(KIND, kind)
+                    .current_dir(&project)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn();
+                children.push((kind, child.unwrap()));
+            }
+            let mut failed = String::new();
+            for (kind, child) in children {
+                let output = child.wait_with_output().unwrap();
+                let output = String::from_utf8_lossy(&output.stdout);
+                if !output.contains("1 passed") {
+                    // After what `config set` and `config delete` print for each setting.
+                    let why = output.split_once("panicked at").map_or(&*output, |it| it.1);
+                    failed.push_str(&format!("`{kind}`: {why}\n"));
                 }
             }
-            for key in ["pnpmfile", "globalPnpmfile"] {
-                assert!(
-                    matches!(classify_set(key, false), SetRoute::ProjectNpmrc),
-                    "{key} has an .npmrc key pnpm 10 reads"
-                );
-                assert!(
-                    matches!(classify_set(key, true), SetRoute::ProjectWorkspaceYaml),
-                    "{key} has a workspace-yaml key pnpm 11 reads"
-                );
+            assert!(failed.is_empty(), "{failed}");
+        }
+
+        fn set_and_delete_each_setting(kind: &str) {
+            let project = |dir: PathBuf| {
+                std::fs::create_dir_all(&dir).unwrap();
+                let manifest = match kind {
+                    "" => "{}".to_string(),
+                    pin => format!(r#"{{"packageManager":"{pin}"}}"#),
+                };
+                std::fs::write(dir.join("package.json"), manifest).unwrap();
+                dir
+            };
+            let root = project(std::env::current_dir().unwrap());
+            crate::pm_engine::engine_brand_preflight();
+            let user = aube::commands::npmrc::user_npmrc_path().unwrap();
+
+            let maps = |meta: &&SettingMeta| meta.type_ == "object" && !meta.npm_shared;
+            let (mut lost, mut refused) = (Vec::new(), Vec::new());
+            for meta in meta::all().filter(|meta| !maps(meta)) {
+                let key = meta.name;
+                let before = config::effective_value(&root, key).unwrap();
+                let value = another_value(meta, before.as_deref());
+                if let Some(advice) = for_one_command(meta)
+                    && !can_be_followed(&advice, meta, &value)
+                {
+                    lost.push(format!("{key}: {advice}"));
+                }
+                for global in [false, true] {
+                    // The engine keeps what it read in a folder, so each has its own.
+                    let dir = project(root.join(format!("{key}-{global}")));
+                    let route = match route(&dir, key, global) {
+                        Ok(route) => route,
+                        Err(_) if global => {
+                            assert!(npmrc_names(key).is_empty(), "{key} fits in ~/.npmrc");
+                            continue;
+                        }
+                        Err(_) => {
+                            refused.push(key);
+                            continue;
+                        }
+                    };
+                    let what = format!("{key}={value} --global={global}");
+                    route.write(&dir, &value).unwrap();
+                    let read = config::effective_value(&dir, key).unwrap();
+                    let silent = (read.as_ref() == Some(&value)) == route.note.is_some();
+                    // Another reader takes these two, whatever the project is.
+                    if silent && !GLOBAL_INSTALLS.contains(&key) {
+                        let file = route.file_name();
+                        lost.push(format!("{what} is in {file}, read as {read:?}"));
+                    }
+                    config::delete(&dir, key, global).unwrap();
+                    for file in [&user, &dir.join(".npmrc"), &dir.join("pnpm-workspace.yaml")] {
+                        let left = std::fs::read_to_string(file).unwrap_or_default();
+                        if !left.is_empty() {
+                            lost.push(format!("{what}, deleted, is left in {file:?}: {left:?}"));
+                        }
+                    }
+                }
             }
-            for scalar_to_yaml in [true, false] {
-                assert!(
-                    no_npmrc_home_refusal("autoInstallPeers").is_none(),
-                    "control: a setting with an .npmrc alias is never refused for lacking one"
-                );
-                assert!(
-                    !matches!(
-                        classify_set("autoInstallPeers", scalar_to_yaml),
-                        SetRoute::Refuse(_)
-                    ),
-                    "control: the ordinary scalar route is untouched (scalar_to_yaml={scalar_to_yaml})"
-                );
+            assert!(lost.is_empty(), "{}", lost.join("\n"));
+            // The engine has an option for each of these, and `nub install` for the first.
+            let said = |key| for_one_command(meta::find(key).unwrap()).unwrap();
+            let option = "for one install: nub install --node-linker=<value>";
+            assert_eq!(said("nodeLinker"), option);
+            let variable = "export `npm_config_resolution_mode`";
+            assert_eq!(said("resolutionMode"), variable);
+            let (_, expected) = KINDS.iter().find(|(it, _)| *it == kind).unwrap();
+            refused.sort_unstable();
+            assert_eq!(refused, *expected, "refused for the project");
+
+            // These take more than one value, or none.
+            for key in ["allowBuilds", "allowBuilds.esbuild", "autoInstallPeers.x"] {
+                assert!(route(&root, key, false).is_err() && route(&root, key, true).is_err());
             }
-            // An UNKNOWN key names no setting, so it is free-form config and
-            // still legal in `.npmrc`. Guarding by "has no alias" rather than by
-            // "is a known setting" would have refused every custom key.
-            assert!(no_npmrc_home_refusal("some-custom-key").is_none());
+            // And this may be some other tool's, which reads all of `.npmrc`.
+            let other = route(&root, "some-custom-key", false).unwrap();
+            assert_eq!(other.file_name(), ".npmrc");
+            let pnpm_11 = kind.starts_with("pnpm@11") || kind.starts_with("pnpm@12");
+            assert_eq!(other.note.is_some(), pnpm_11);
+        }
+
+        /// Whether `advice` gives `meta` a value: Nub's parser takes the command, or the
+        /// setting is read from the variable. npm's own setting is another test's.
+        fn can_be_followed(advice: &str, meta: &SettingMeta, value: &str) -> bool {
+            if aube_settings::is_pnpm_only(meta.name) {
+                return true;
+            }
+            if let Some((_, option)) = advice.split_once("nub install ") {
+                let option = option.replace("<value>", value);
+                let words = ["install".to_string(), option];
+                let words = switches::normalize(Cli::command(), &words, &[]).unwrap();
+                let argv = std::iter::once("nub").chain(words.iter().map(String::as_str));
+                let argv: Vec<_> = argv.map(std::ffi::OsStr::new).collect();
+                return Cli::try_parse_from(&argv).is_ok();
+            }
+            let variable = advice.split('`').nth(1).unwrap().to_string();
+            aube_settings::values::env_source(meta.name, &[(variable, value.to_string())]).is_some()
+        }
+
+        /// A value for `meta` that isn't the one it has.
+        fn another_value(meta: &SettingMeta, now: Option<&str>) -> String {
+            let values: Vec<&str> = match meta.type_ {
+                "bool" => vec!["true", "false"],
+                "int" => vec!["7"],
+                "list<string>" => vec!["a,b"],
+                "object" | "url" => vec!["https://example.com/"],
+                choices if choices.starts_with('"') => {
+                    choices.split('"').skip(1).step_by(2).collect()
+                }
+                _ => vec!["/x"],
+            };
+            let other = values.iter().find(|value| now != Some(value));
+            other.unwrap().to_string()
         }
 
         #[test]
-        fn pnpm_scalar_home_table_gates_v11_yaml_from_v10_npmrc() {
-            use super::super::config_model::{ScalarHome, pnpm_scalar_home};
-            // pnpm v11+ → yaml; v10, v9, earlier, and unknown → .npmrc.
-            assert_eq!(pnpm_scalar_home(Some(11)), ScalarHome::PnpmWorkspaceYaml);
-            assert_eq!(pnpm_scalar_home(Some(12)), ScalarHome::PnpmWorkspaceYaml);
-            assert_eq!(pnpm_scalar_home(Some(10)), ScalarHome::Npmrc);
-            assert_eq!(pnpm_scalar_home(Some(9)), ScalarHome::Npmrc);
-            assert_eq!(
-                pnpm_scalar_home(None),
-                ScalarHome::Npmrc,
-                "unknown pnpm version must default to the dominant .npmrc model"
-            );
+        fn a_setting_keeps_the_spelling_it_is_given_in() {
+            assert_eq!(npmrc_names("autoInstallPeers")[0], "autoInstallPeers");
+            assert_eq!(npmrc_names("auto-install-peers")[0], "auto-install-peers");
+            assert_eq!(npmrc_names("my-team-flag"), ["my-team-flag"]);
         }
 
         #[test]
         fn npmrc_set_replaces_aliases_in_place_and_preserves_the_rest() {
+            let names = |key| {
+                npmrc_names(key)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            };
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(".npmrc");
             std::fs::write(
@@ -1588,8 +1411,13 @@ mod npmrc_first {
             )
             .unwrap();
 
-            let (sweep, write_key) = write_plan("auto-install-peers");
-            npmrc_set(&path, &sweep, &write_key, "false").unwrap();
+            npmrc_set(
+                &path,
+                &names("auto-install-peers"),
+                "auto-install-peers",
+                "false",
+            )
+            .unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(
                 text, "# keep me\nregistry=https://example.com\nauto-install-peers=false\n",
@@ -1602,8 +1430,13 @@ mod npmrc_first {
                 "public-hoist-pattern[]=a\nregistry=https://example.com\npublic-hoist-pattern[]=b\n",
             )
             .unwrap();
-            let (sweep, write_key) = write_plan("public-hoist-pattern");
-            npmrc_set(&path, &sweep, &write_key, "c").unwrap();
+            npmrc_set(
+                &path,
+                &names("public-hoist-pattern"),
+                "public-hoist-pattern",
+                "c",
+            )
+            .unwrap();
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 "public-hoist-pattern=c\nregistry=https://example.com\n"
@@ -1652,21 +1485,6 @@ mod npmrc_first {
                 std::fs::read(&path).unwrap(),
                 utf16,
                 "the existing .npmrc must be left byte-for-byte untouched"
-            );
-        }
-
-        #[test]
-        fn write_plan_prefers_the_users_alias_spelling() {
-            // The user's spelling wins when it's a real .npmrc alias…
-            let (_, key) = write_plan("autoInstallPeers");
-            assert_eq!(key, "autoInstallPeers");
-            let (_, key) = write_plan("auto-install-peers");
-            assert_eq!(key, "auto-install-peers");
-            // …and unknown keys write verbatim.
-            let (sweep, key) = write_plan("my-team-flag");
-            assert_eq!(
-                (sweep, key),
-                (vec!["my-team-flag".to_string()], "my-team-flag".to_string())
             );
         }
     }

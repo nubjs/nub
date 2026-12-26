@@ -19,10 +19,11 @@ use super::{
     DepFilter, NamedRequests, locked_package, make_client, packument_cache_dir,
     packument_full_cache_dir,
 };
+use crate::diagnostic::IntoDiagnostic;
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, DirectDep, LockfileKind, dep_type_label};
 use aube_registry::{Packument, RegistryPackage};
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use serde::Serialize;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -378,8 +379,7 @@ async fn run_filtered(
 }
 
 async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
-    let layout = super::global::GlobalLayout::resolve()?;
-    let mut packages = super::global::scan_packages(&layout.pkg_dir);
+    let mut packages = super::global::scan_packages(&super::global::pkg_dir()?);
     packages.sort_by(|a, b| a.aliases.first().cmp(&b.aliases.first()));
 
     if packages.is_empty() {
@@ -1104,7 +1104,7 @@ fn render_json(rows: &[Row]) -> miette::Result<()> {
     let mut map: Map<String, Value> = Map::new();
     for row in rows {
         let v = serde_json::to_value(row).into_diagnostic()?;
-        match map.remove(&row.name) {
+        match map.shift_remove(&row.name) {
             None => {
                 map.insert(row.name.clone(), v);
             }
@@ -1260,7 +1260,7 @@ mod colorize_tests {
         let mut map = serde_json::Map::new();
         for row in rows {
             let value = serde_json::to_value(&row).unwrap();
-            match map.remove(&row.name) {
+            match map.shift_remove(&row.name) {
                 None => {
                     map.insert(row.name, value);
                 }
@@ -1312,6 +1312,7 @@ mod age_gate_tests {
             limit: aube_resolver::AgeLimit::Minutes(1440),
             exclude: aube_resolver::PackageVersionPolicy::empty(),
             strict,
+            undated: Default::default(),
         }
     }
 

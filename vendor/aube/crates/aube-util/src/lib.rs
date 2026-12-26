@@ -3,12 +3,15 @@ pub mod age_gate;
 pub mod agent_sandbox;
 pub mod buf;
 pub mod cache;
+pub mod collate;
 pub mod collections;
 pub mod concurrency;
 pub mod diag;
 pub mod diag_kernel;
 pub mod engine_context;
 pub mod env;
+/// Where a home folder is, one name per question; shared with nub-core.
+pub use nub_home as home;
 /// The host guard every persistent-environment write and third-party download
 /// in the engine passes through; shared with nub-core so both enforce one rule.
 pub use nub_host_guard as host_guard;
@@ -42,11 +45,15 @@ pub use identity::{
 // Convenience re-exports for the runtime embedder seam (the per-invocation
 // counterpart to `Embedder`).
 pub use engine_context::{
-    AddConvention, BundledPackageExtensions, CheckoutSettings, CliSupportedArchitectures,
-    EngineContext, OverridesHome, PeerHoisting, PendingNode, PnpmSettings, ScriptShell, TagStandIn,
-    WorkspaceMembership, WorkspaceNpmrc, engine_context, set_engine_context, update_engine_context,
+    AddConvention, Allow, AllowedSources, BundledPackageExtensions, CandidatePeers,
+    CheckoutSettings, CliSupportedArchitectures, EngineContext, ExtensionDialect, LockfilePlace,
+    ManifestExtensions, NamelessMembers, OverridesHome, PNPM_MANIFEST_SETTINGS, PeerHoisting,
+    PendingNode, PnpmRelease, PnpmYamlWriter, RootPathPeers, ScriptShell, TagStandIn,
+    WorkspaceMembership, WorkspaceNpmrc, engine_context, pnpm_yaml_since, set_engine_context,
+    update_engine_context,
 };
 pub use named_registry::{NamedRegistries, NamedRegistry};
+pub mod name_match;
 pub mod named_registry;
 mod network;
 pub mod overrides;
@@ -57,8 +64,13 @@ pub mod snapshot;
 pub mod terminal;
 pub mod tree_lock;
 pub mod url;
+mod version_weights;
 
 pub use network::NetworkMode;
+pub use version_weights::{
+    ChosenVersions, FreesOverridden, KeepsPeers, KeptProviders, LockedPeers, LockedProviders,
+    LockfileEdits, PeersFrom, RaisesLocked, VersionWeights, WholeSubtrees,
+};
 
 use serde::{Deserialize, Deserializer};
 

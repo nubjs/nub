@@ -1,7 +1,7 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 use super::DepFilter;
 
@@ -106,34 +106,49 @@ pub(crate) fn dep_closure_from(
     out
 }
 
-pub(crate) type MemberManifests = (
-    Vec<(String, aube_manifest::PackageJson)>,
-    HashMap<String, String>,
-);
+/// The `manifest` of the workspace member in `dir` as the project's package manager takes
+/// it, which is about one without a name: see [`aube_util::NamelessMembers`]. `None`
+/// where that one is no member.
+pub(crate) fn named_member(
+    dir: &Path,
+    mut manifest: aube_manifest::PackageJson,
+) -> Option<aube_manifest::PackageJson> {
+    use aube_util::NamelessMembers;
+    if manifest.name.as_ref().is_some_and(|name| !name.is_empty()) {
+        return Some(manifest);
+    }
+    match aube_util::engine_context().nameless_members {
+        NamelessMembers::Kept => {}
+        NamelessMembers::NamedByFolder => {
+            let dir = dir.to_string_lossy().replace('\\', "/");
+            manifest.name = Some(aube_lockfile::npm::folder_name(&dir).to_string());
+        }
+        NamelessMembers::LeftOut => return None,
+    }
+    Some(manifest)
+}
 
 /// Each workspace member's manifest under its importer key, the `/`-separated
-/// form the lockfile records on every platform, and each member's version.
+/// form the lockfile records on every platform.
 pub(crate) fn member_manifests(
     cwd: &Path,
     workspace_packages: &[PathBuf],
-) -> miette::Result<MemberManifests> {
+) -> miette::Result<Vec<(String, aube_manifest::PackageJson)>> {
     let mut manifests = Vec::new();
-    let mut versions = HashMap::new();
     for pkg_dir in workspace_packages {
         let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
             .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
-        if let Some(name) = &pkg_manifest.name {
-            let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
-            versions.insert(name.clone(), version.to_string());
-        }
         // `packages: ["."]` names the root, which the caller has already.
         let importer = workspace_importer_path(cwd, pkg_dir)?;
-        if importer != "." {
-            manifests.push((importer, pkg_manifest));
+        if importer == "." {
+            continue;
+        }
+        if let Some(named) = named_member(pkg_dir, pkg_manifest) {
+            manifests.push((importer, named));
         }
     }
-    Ok((manifests, versions))
+    Ok(manifests)
 }
 
 /// Restore `cwd` after a filtered-workspace loop and fold any restore
@@ -246,13 +261,16 @@ pub(crate) fn write_and_log_lockfile(
     let written_path = aube_lockfile::write_lockfile_as(cwd, graph, manifest, kind)
         .map_err(miette::Report::new)
         .wrap_err("failed to write lockfile")?;
-    eprintln!(
-        "Wrote {}",
-        written_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| written_path.display().to_string())
-    );
+    // With `lockfile=false` it is a record in `node_modules`, and no news.
+    if aube_lockfile::kept_lockfile_dir(cwd).is_none() {
+        eprintln!(
+            "Wrote {}",
+            written_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| written_path.display().to_string())
+        );
+    }
     Ok(written_path)
 }
 
@@ -270,7 +288,8 @@ pub(crate) fn find_workspace_root(start: &Path) -> miette::Result<PathBuf> {
 }
 
 /// Resolve `--filter` to the matching workspace packages, returning the
-/// workspace root alongside the matches. Callers need the root to
+/// workspace root alongside the matches. Outside a workspace a project is
+/// alone, and its own root. Callers need the root to
 /// compute importer paths, resolve the lockfile, etc., and `cwd`
 /// alone isn't it in yarn / npm / bun subpackage installs where only
 /// the monorepo root carries `package.json#workspaces`.
@@ -279,17 +298,10 @@ pub(crate) fn select_workspace_packages(
     filter: &aube_workspace::selector::EffectiveFilter,
     command: &str,
 ) -> miette::Result<(PathBuf, Vec<aube_workspace::selector::SelectedPackage>)> {
-    let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let root =
+        crate::dirs::find_install_root(cwd).ok_or_else(|| crate::dirs::no_root_error(cwd))?;
     let workspace_pkgs = aube_workspace::find_workspace_packages(&root)
         .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
-    if workspace_pkgs.is_empty() {
-        return Err(miette!(
-            "{}: --filter requires a workspace root ({}, or package.json with a `workspaces` field) at or above {}",
-            aube_util::cmd(command),
-            aube_util::workspace_markers(),
-            cwd.display()
-        ));
-    }
     let matched = select_projects(&root, &workspace_pkgs, filter, command)?;
     Ok((root, matched))
 }
@@ -297,7 +309,7 @@ pub(crate) fn select_workspace_packages(
 /// Settle a `--filter` that selects no project before `command` touches
 /// anything: report it as pnpm does and return `true`, so the caller
 /// skips the command and every step after it, or fail under
-/// `--fail-if-no-match`. `false` when there is no filter, no workspace,
+/// `--fail-if-no-match`. `false` when there is no filter, no project,
 /// or a selection to act on.
 pub fn empty_selection_noop(
     cwd: &Path,
@@ -307,7 +319,7 @@ pub fn empty_selection_noop(
     if filter.is_empty() {
         return Ok(false);
     }
-    let Some(root) = crate::dirs::find_workspace_root(cwd) else {
+    let Some(root) = crate::dirs::find_install_root(cwd) else {
         return Ok(false);
     };
     // A workspace whose globs match no member yet still has the root as
@@ -399,9 +411,8 @@ pub(crate) fn hoisted_workspace_members(workspace_root: &Path) -> Vec<String> {
         .unwrap_or_default()
         .iter()
         .filter_map(|dir| {
-            aube_manifest::PackageJson::from_path(&dir.join("package.json"))
-                .ok()?
-                .name
+            let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"));
+            named_member(dir, manifest.ok()?)?.name
         })
         .filter(|name| aube_linker::hoists_workspace_member(name, shamefully_hoist, &public_hoist))
         .collect()
@@ -436,22 +447,35 @@ pub(crate) fn workspace_linking(
         (overrides, plain_ranges(ctx))
     });
     manifest.resolve_override_refs(&mut overrides);
+    let engine = aube_util::engine_context();
     Ok(aube_workspace::graph::Linking {
         catalogs: super::discover_catalogs(workspace_root)?,
         plain_ranges,
         overrides: aube_workspace::graph::Overrides {
             rules: aube_util::overrides::compile(&overrides),
-            selection: aube_util::engine_context().override_selections[0],
+            selection: engine.override_selections[0],
             root: base.to_path_buf(),
         },
+        bun_root: (engine.peer_hoisting == aube_util::PeerHoisting::Bun).then_some(manifest),
     })
+}
+
+/// `linkWorkspacePackages`, or `None` if the project's package manager decides. Bun has
+/// the setting too, and its `true` is no more than its default, which leaves the root out.
+pub(crate) fn link_workspace_packages(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<aube_settings::resolved::LinkWorkspacePackages> {
+    use aube_settings::resolved::{self, LinkWorkspacePackages};
+    let is_bun = aube_util::engine_context().peer_hoisting == aube_util::PeerHoisting::Bun;
+    resolved::link_workspace_packages_explicit(ctx)
+        .filter(|links| !is_bun || *links != LinkWorkspacePackages::True)
 }
 
 /// `linkWorkspacePackages` as an install follows it.
 pub(crate) fn plain_ranges(ctx: &aube_settings::ResolveCtx<'_>) -> aube_util::pkg::PlainRanges {
     use aube_settings::resolved::LinkWorkspacePackages as Setting;
     use aube_util::pkg::PlainRanges;
-    match aube_settings::resolved::link_workspace_packages_explicit(ctx) {
+    match link_workspace_packages(ctx) {
         Some(Setting::False) => PlainRanges::Registry,
         Some(Setting::True) => PlainRanges::Projects,
         Some(Setting::Deep) => PlainRanges::ProjectsDeep,

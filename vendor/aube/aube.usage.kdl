@@ -1256,14 +1256,6 @@ Mirrors pnpm's `--global-pnpmfile <path>`. Relative paths resolve against the pr
     }
     flag --ignore-pnpmfile help="Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this install."
     flag --ignore-scripts help="Skip lifecycle scripts (no-op; aube already skips by default)."
-    flag --lockfile-dir help="Read and write the lockfile in the given directory." {
-        long_help #"""
-Read and write the lockfile in the given directory.
-
-Instead of placing the lockfile alongside `package.json`, the project becomes an importer keyed by its relative path from the lockfile directory. Mirrors pnpm's `--lockfile-dir`.
-"""#
-        arg <PATH>
-    }
     flag --lockfile-only help="Resolve dependencies and write the lockfile, but don't link `node_modules`." conflicts=--frozen-lockfile {
         long_help #"""
 Resolve dependencies and write the lockfile, but don't link `node_modules`.

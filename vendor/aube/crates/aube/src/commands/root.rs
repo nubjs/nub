@@ -26,8 +26,7 @@ pub struct RootArgs {
 
 pub async fn run(args: RootArgs) -> miette::Result<()> {
     if args.global {
-        let layout = super::global::GlobalLayout::resolve()?;
-        println!("{}", layout.pkg_dir.display());
+        println!("{}", super::global::pkg_dir()?.display());
         return Ok(());
     }
     let cwd = crate::dirs::project_root_or_cwd()?;

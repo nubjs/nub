@@ -17,11 +17,12 @@ use crate::commands::{
     LifecycleScripts, pack, packument_cache_dir, resolve_virtual_store_dir,
     resolve_virtual_store_dir_max_length,
 };
+use crate::diagnostic::IntoDiagnostic;
 use crate::progress::InstallProgress;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_lockfile::registry_in_key;
 use aube_registry::RegistryPackage;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 
@@ -61,7 +62,8 @@ fn lost_commit_help(name: &str) -> String {
 /// is, as in npm and pnpm:
 ///
 /// 1. What an earlier call left in the cache, the resolver's or another install's.
-/// 2. For a GitHub package of a `bun.lock`, the archive that has its hash `bun_integrity`.
+/// 2. For a GitHub package of a `bun.lock`, or of a lockfile made from one, the archive
+///    that has its hash `bun_integrity`.
 /// 3. The archive that GitHub, GitLab or Bitbucket serves of a public repository. It takes
 ///    no `git` binary and no SSH key, and only the whole commit.
 /// 4. A clone, over HTTPS and then SSH where the repository is on one of those hosts, so
@@ -82,7 +84,9 @@ async fn git_checkout(
     let remotes = aube_lockfile::git_remote_urls(&git.url);
     let url = remotes[0].clone();
 
-    if let Some(cached) = aube_store::cached_checkout(&url, &resolved, git.integrity.as_deref()) {
+    // The first digits and Bun's hash name no entry. A note leads from the digits to it.
+    let pinned = git.integrity.as_deref().filter(|_| bun_integrity.is_none());
+    if let Some(cached) = aube_store::cached_checkout(&url, &resolved, pinned) {
         return Ok(cached);
     }
     if let Some(integrity) = bun_integrity
@@ -189,7 +193,7 @@ pub(super) async fn whole_commits(
         let Some(aube_lockfile::LocalSource::Git(git)) = &pkg.local_source else {
             continue;
         };
-        if git.resolved.len() >= 40
+        if !git.is_cut_short()
             || decide_package_build(policy, pkg) == aube_scripts::AllowDecision::Allow
         {
             continue;
@@ -295,6 +299,10 @@ pub(super) async fn import_local_source(
         LocalSource::Directory(rel) | LocalSource::Portal(rel) => {
             let abs = project_root.join(rel);
             if !abs.is_dir() {
+                // The project's own scripts can still build it, and fill the copy then.
+                if super::project_published_from(&abs).is_some() {
+                    return Ok(Some(Default::default()));
+                }
                 return Err(miette!(
                     "local dependency {}: {} is not a directory{chain}",
                     local.specifier(),
@@ -1195,6 +1203,7 @@ where
                     pkg.registry_name().to_string(),
                     pkg.version.clone(),
                     pkg.tarball_url.clone(),
+                    pkg.yarn_archive_url.is_some(),
                     pkg.integrity.clone(),
                 ));
             }
@@ -1218,8 +1227,7 @@ where
     // `AUBE_DISABLE_CRITICAL_PATH=1` reverts to the previous order
     // for byte-identity comparison runs.
     if aube_util::env::embedder_env("DISABLE_CRITICAL_PATH").is_none() {
-        to_fetch
-            .sort_by_key(|(_, _, registry_name, _, _, _)| !is_likely_native_build(registry_name));
+        to_fetch.sort_by_key(|(_, _, registry_name, ..)| !is_likely_native_build(registry_name));
     }
     let fetch_count = to_fetch.len();
 
@@ -1278,8 +1286,15 @@ where
             miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
         > = tokio::task::JoinSet::new();
 
-        for (dep_path, display_name, registry_name, version, tarball_url_override, integrity) in
-            to_fetch
+        for (
+            dep_path,
+            display_name,
+            registry_name,
+            version,
+            tarball_url_override,
+            unusual_address,
+            integrity,
+        ) in to_fetch
         {
             let sem = semaphore.clone();
             let store = store.clone();
@@ -1302,6 +1317,10 @@ where
                     .package(&registry_name, registry_in_key(&display_name, &dep_path))?;
                 let url = match &tarball_url_override {
                     Some(url) => client.locked_tarball_url(url).into_owned(),
+                    None if unusual_address => {
+                        registry_tarball_url(&client, &package, &version, &packument_cache_dir)
+                            .await?
+                    }
                     None => client.tarball_url(&package, &version),
                 };
                 if let Some(lockfile_url) = tarball_url_override.as_deref() {
@@ -1613,6 +1632,27 @@ where
     }
 
     Ok((indices, cached_count, fetch_count, computed_integrities))
+}
+
+/// Where the registry says that the archive of `package` at `version` is.
+async fn registry_tarball_url(
+    client: &aube_registry::client::RegistryClient,
+    package: &RegistryPackage,
+    version: &str,
+    packument_cache_dir: &std::path::Path,
+) -> miette::Result<String> {
+    let packument = client
+        .fetch_packument_cached(package, packument_cache_dir)
+        .await
+        .map_err(miette::Report::new)?;
+    let dist = packument
+        .versions
+        .get(version)
+        .and_then(|it| it.dist.as_ref());
+    Ok(dist.map_or_else(
+        || client.tarball_url(package, version),
+        |dist| client.locked_tarball_url(&dist.tarball).into_owned(),
+    ))
 }
 
 async fn verify_lockfile_tarball_url(

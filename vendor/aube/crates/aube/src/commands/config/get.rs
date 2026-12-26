@@ -3,6 +3,7 @@ use super::{
     resolve_aliases, setting_default_value, setting_for_key,
 };
 use miette::miette;
+use std::path::Path;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct GetArgs {
@@ -51,39 +52,38 @@ pub fn run(args: GetArgs) -> miette::Result<()> {
         ));
     }
 
-    let aliases = resolve_aliases(&args.key);
-    let cwd = crate::dirs::project_root_or_cwd()?;
-    let entries: Vec<(String, String)> = match args.effective_location() {
-        ListLocation::Merged => read_merged(&cwd)?,
-        ListLocation::User => read_user_entries(&cwd)?,
-        ListLocation::Project => read_project_entries(&cwd)?,
+    match value(&crate::dirs::cwd()?, &args.key, args.effective_location())? {
+        Some(value) => print(&args, &value),
+        None => println!("undefined"),
+    }
+    Ok(())
+}
+
+/// What the sources at `location` set `key` to, for the project around `dir`.
+pub(super) fn value(
+    dir: &Path,
+    key: &str,
+    location: ListLocation,
+) -> miette::Result<Option<String>> {
+    let aliases = resolve_aliases(key);
+    let project = super::project_dir(dir);
+    let entries: Vec<(String, String)> = match location {
+        ListLocation::Merged => read_merged(&project)?,
+        ListLocation::User => read_user_entries(&project)?,
+        ListLocation::Project => read_project_entries(&project)?,
     };
+    let found = find_value(&entries, &aliases);
 
     let managed_entries = super::aube_config::load_managed_entries();
-    if matches!(args.effective_location(), ListLocation::Merged)
+    if matches!(location, ListLocation::Merged)
         && !managed_entries.is_empty()
-        && let Some(meta) = setting_for_key(&args.key)
+        && let Some(meta) = setting_for_key(key)
     {
-        let local = entries
-            .iter()
-            .rev()
-            .find_map(|(k, v)| aliases.iter().any(|a| a == k).then(|| v.clone()));
-        if let Some(v) = aube_settings::values::apply_managed_raw(
-            meta.name,
-            local.or_else(|| setting_default_value(meta)),
-            &managed_entries,
-        ) {
-            print(&args, &v);
-            return Ok(());
-        }
+        let own = found.clone().or_else(|| setting_default_value(meta));
+        let managed = aube_settings::values::apply_managed_raw(meta.name, own, &managed_entries);
+        return Ok(managed.or(found));
     }
-
-    if let Some(v) = find_value(&entries, &aliases) {
-        print(&args, &v);
-        return Ok(());
-    }
-    println!("undefined");
-    Ok(())
+    Ok(found)
 }
 
 fn print(args: &GetArgs, value: &str) {

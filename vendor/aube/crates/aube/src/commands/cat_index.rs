@@ -22,7 +22,8 @@
 //! npm-published bytes — the command lists every cached integrity and
 //! asks the user to disambiguate.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CatIndexArgs {

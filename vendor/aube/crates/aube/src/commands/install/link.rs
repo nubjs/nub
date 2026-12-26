@@ -4,8 +4,9 @@ use super::sweep::invalidate_changed_aube_entries;
 use super::{InstallPhaseTimings, lifecycle::resolve_link_strategy};
 use super::{delta, gvs};
 use crate::commands::inject;
+use crate::diagnostic::IntoDiagnostic;
 use crate::state;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 
 /// Resolve the layout mode. CLI override wins, then `.npmrc` /
@@ -51,6 +52,8 @@ pub(super) struct LinkPhaseInput<'a> {
     /// exit — see `InstallOptions::register_in_store`.
     pub(super) register_in_store: bool,
     pub(super) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
+    /// The layout that the project's drive can hold, which the setting may not be.
+    pub(super) node_linker: aube_linker::NodeLinker,
     pub(super) store: &'a aube_store::Store,
     pub(super) graph_for_link: &'a aube_lockfile::LockfileGraph,
     pub(super) package_indices: &'a BTreeMap<String, aube_store::PackageIndex>,
@@ -74,8 +77,8 @@ pub(super) struct LinkPhaseInput<'a> {
     /// what every later record (registry, `.modules.yaml`, state) writes.
     pub(super) materialization: super::gvs::Materialization,
     pub(super) has_workspace: bool,
-    pub(super) dep_selection_filtered: bool,
-    pub(super) workspace_filter_empty: bool,
+    /// See [`removes_outdated_entries`].
+    pub(super) removes_outdated_entries: bool,
     pub(super) ignore_scripts: bool,
     /// Whether the `defaultTrust` floor could authorize *any* build
     /// script on this install. When true, dep lifecycle scripts may run
@@ -96,6 +99,20 @@ pub(super) struct LinkPhaseOutput {
     pub(super) patch_hashes: BTreeMap<String, String>,
     pub(super) managed_bin_links: ManagedBinLinks,
     pub(super) injected_copies: inject::Copies,
+}
+
+/// Whether the link phase removes the entries of the project's virtual store whose
+/// package changed since the last install ([`delta::changed_subtree_roots`]). An install
+/// of a part of the tree can't tell, as each hash has the package's dependencies in it.
+pub(super) fn removes_outdated_entries(
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+    node_linker: aube_linker::NodeLinker,
+    opts: &super::InstallOptions,
+) -> bool {
+    !aube_settings::resolved::virtual_store_only(settings_ctx)
+        && matches!(node_linker, aube_linker::NodeLinker::Isolated)
+        && !opts.dep_selection.is_filtered()
+        && opts.workspace_filter.is_empty()
 }
 
 /// Hoisted placements that can be left as they are rather than wiped and
@@ -203,6 +220,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         after_unfinished,
         register_in_store,
         settings_ctx,
+        node_linker,
         store,
         graph_for_link,
         package_indices,
@@ -219,8 +237,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         link_concurrency_setting,
         materialization,
         has_workspace,
-        dep_selection_filtered,
-        workspace_filter_empty,
+        removes_outdated_entries,
         ignore_scripts,
         floor_may_allow_any,
         prog_ref,
@@ -253,7 +270,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     );
     let dedupe_direct_deps = aube_settings::resolved::dedupe_direct_deps(settings_ctx);
     let virtual_store_only = aube_settings::resolved::virtual_store_only(settings_ctx);
-    let node_linker = resolve_node_linker(settings_ctx)?;
     tracing::debug!("node-linker: {:?}", node_linker);
     let prior_commands = (!virtual_store_only)
         .then(|| PriorCommands::read(cwd, modules_dir_name, aube_dir, graph_for_link));
@@ -330,11 +346,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // Linker invalidation reads `current_subtree_hashes`; the late
     // state writeback reads the leaf map. Sharing the BLAKE3 leaf
     // pass cuts a duplicate `compute_package_hashes` traversal.
-    let (current_leaf_hashes, current_subtree_hashes) = if !virtual_store_only
-        && matches!(node_linker, aube_linker::NodeLinker::Isolated)
-        && !dep_selection_filtered
-        && workspace_filter_empty
-    {
+    let (current_leaf_hashes, current_subtree_hashes) = if removes_outdated_entries {
         let (leaf, subtree) =
             delta::compute_leaf_and_subtree_hashes(graph_for_link, &patch_hashes, cwd);
         (Some(leaf), Some(subtree))
@@ -580,34 +592,21 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             .wrap_err("failed to record hoisted package placements")?;
     }
 
-    // Apply `dependenciesMeta.<name>.injected` overrides. Only runs in
-    // workspace + isolated mode: hoisted layouts don't have a
-    // `.aube/<dep_path>/` virtual store for `apply_injected` to
-    // sibling-link against, and hoisted resolution already walks the
-    // consumer's root-level tree so the peer-context guarantee
-    // injection is meant to give is already in place. Timed
-    // separately so the `phase:link` metric isn't polluted with copy
-    // work. Skipped under `virtualStoreOnly` — the workspace member
-    // trees that `apply_injected` writes into don't exist.
+    // Give the copies that projects have of one another the projects' own files.
     let mut injected_copies = inject::Copies::new();
-    if has_workspace
-        && matches!(node_linker, aube_linker::NodeLinker::Isolated)
-        && !virtual_store_only
-    {
+    if has_workspace && !virtual_store_only {
         let inject_start = std::time::Instant::now();
-        injected_copies = inject::apply_injected(
-            cwd,
-            modules_dir_name,
+        let copies = inject::ProjectCopies {
+            root_dir: cwd,
+            graph: graph_for_link,
             aube_dir,
             virtual_store_dir_max_length,
-            graph_for_link,
-            manifests,
-            ws_dirs,
-            None,
-        )?;
+            placements: stats.hoisted_placements.as_ref(),
+        };
+        injected_copies = copies.fill()?;
         if !injected_copies.is_empty() {
             tracing::debug!(
-                "phase:inject {:.1?} ({} workspace deps injected)",
+                "phase:inject {:.1?} ({} copies of workspace projects)",
                 inject_start.elapsed(),
                 injected_copies.len()
             );

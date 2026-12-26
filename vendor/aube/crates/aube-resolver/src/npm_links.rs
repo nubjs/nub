@@ -7,7 +7,8 @@
 
 use aube_lockfile::{LocalSource, SectionPrecedence};
 use aube_manifest::PackageJson;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use aube_workspace::Members;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 
 /// The `file:` directories an npm project links.
@@ -23,13 +24,13 @@ pub struct LinkedDirectories {
 
 /// The `file:` directories `importers` link, followed through each linked directory inside the
 /// project. A directory with no readable `package.json` is left out, so its dependency fails the
-/// way it always has. The root's declaration of a member's name in `workspace_members` is its
-/// link to that member, whatever the declaration says, so it is not followed. Each manifest is
+/// way it always has. The root's declaration of a member's name is its link to that member,
+/// whatever the declaration says, so it is not followed. Each manifest is
 /// read with `read`, which lets an install record what the resolve read.
 pub fn npm_linked_directories(
     project_root: &Path,
     importers: &[(String, PackageJson)],
-    workspace_members: &BTreeMap<String, String>,
+    members: &Members,
     read: &(dyn Fn(&Path) -> Option<PackageJson> + Sync),
 ) -> LinkedDirectories {
     let known: BTreeSet<&str> = importers.iter().map(|(path, _)| path.as_str()).collect();
@@ -46,14 +47,15 @@ pub fn npm_linked_directories(
         // A name declared in several sections counts once, from the section
         // npm installs it from.
         let root = importer == ".";
+        let is_member = |name: &str| root && members.at_npm_root(name).is_some();
         let specs = aube_lockfile::declared_dependencies(
             &manifest,
             &ignored,
             SectionPrecedence::Npm,
-            |name| root && workspace_members.contains_key(name),
+            is_member,
         )
-        .filter(|(name, _, _)| !(root && workspace_members.contains_key(name.as_str())))
-        .map(|(_, spec, _)| spec)
+        .filter(|dep| !is_member(dep.name))
+        .map(|dep| dep.range)
         .filter(|spec| spec.starts_with("file:") || aube_util::pkg::is_path_spec(spec));
         for spec in specs {
             let Some(local @ LocalSource::Directory(_)) = LocalSource::parse(spec, &importer_root)
@@ -66,6 +68,7 @@ pub fn npm_linked_directories(
             let Some(target) = read(&project_root.join(&path).join("package.json")) else {
                 continue;
             };
+            let target = without_bundled(target);
             if !found.links.insert(path.clone()) {
                 continue;
             }
@@ -80,6 +83,28 @@ pub fn npm_linked_directories(
         }
     }
     found
+}
+
+/// A linked directory as npm installs it: without the dependencies its
+/// `bundleDependencies` names, which come with the directory. Arborist takes
+/// those only from the root and the workspace members (`#problemEdges`).
+fn without_bundled(mut manifest: PackageJson) -> PackageJson {
+    let Some(bundled) = &manifest.bundled_dependencies else {
+        return manifest;
+    };
+    let names: BTreeSet<String> = bundled
+        .names(&manifest.dependencies)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for section in [
+        &mut manifest.dependencies,
+        &mut manifest.dev_dependencies,
+        &mut manifest.optional_dependencies,
+    ] {
+        section.retain(|name, _| !names.contains(name));
+    }
+    manifest
 }
 
 /// The path npm records for the `file:` directory `local` that the project at
@@ -133,7 +158,7 @@ mod tests {
         let found = npm_linked_directories(
             &app,
             &[(".".to_string(), root_manifest)],
-            &BTreeMap::new(),
+            &Members::default(),
             &from_disk,
         );
 
@@ -149,6 +174,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["dep", "dep/leaf"]
         );
+    }
+
+    #[test]
+    fn leaves_a_linked_directory_s_bundled_dependencies_to_it() {
+        let root = tempfile::tempdir().unwrap();
+        for (dir, json) in [
+            (
+                "dep",
+                r#"{"name":"dep","dependencies":{"alpha":"1.0.0","gamma":"1.0.0","leaf":"file:./leaf"},"bundleDependencies":["alpha","leaf"]}"#,
+            ),
+            ("dep/leaf", r#"{"name":"leaf"}"#),
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join("package.json"), json).unwrap();
+        }
+        let root_manifest = manifest(r#"{"dependencies":{"dep":"file:./dep"}}"#);
+
+        let found = npm_linked_directories(
+            root.path(),
+            &[(".".to_string(), root_manifest)],
+            &Members::default(),
+            &from_disk,
+        );
+
+        assert_eq!(found.links.iter().collect::<Vec<_>>(), ["dep"]);
+        let [(path, dep)] = found.importers.as_slice() else {
+            panic!("{:?}", found.importers);
+        };
+        assert_eq!(path, "dep");
+        assert_eq!(dep.dependencies.keys().collect::<Vec<_>>(), ["gamma"]);
     }
 
     #[test]
@@ -171,7 +226,7 @@ mod tests {
         let found = npm_linked_directories(
             root.path(),
             &[(".".to_string(), root_manifest)],
-            &BTreeMap::new(),
+            &Members::default(),
             &from_disk,
         );
 
@@ -195,15 +250,13 @@ mod tests {
             r#"{"dependencies":{"a":"file:./other"},"devDependencies":{"a":"file:./packages/a"}}"#,
         );
 
-        let found = npm_linked_directories(
-            root.path(),
-            &[
-                (".".to_string(), root_manifest),
-                ("packages/a".to_string(), manifest(r#"{"name":"a"}"#)),
-            ],
-            &BTreeMap::from([("a".to_string(), "packages/a".to_string())]),
-            &from_disk,
-        );
+        let projects = [
+            (".".to_string(), root_manifest),
+            ("packages/a".to_string(), manifest(r#"{"name":"a"}"#)),
+        ];
+
+        let members = Members::new(&projects, ".");
+        let found = npm_linked_directories(root.path(), &projects, &members, &from_disk);
 
         assert!(found.links.is_empty(), "{:?}", found.links);
         assert!(found.importers.is_empty());
@@ -221,7 +274,7 @@ mod tests {
         let found = npm_linked_directories(
             root.path(),
             &[(".".to_string(), root_manifest)],
-            &BTreeMap::new(),
+            &Members::default(),
             &from_disk,
         );
 

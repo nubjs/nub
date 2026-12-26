@@ -1,3 +1,4 @@
+use super::bundle;
 use super::jsonc::strip_jsonc;
 use super::projects;
 use super::raw::{BunEntry, RawBunLockfile, RawBunOverride, RawBunWorkspace};
@@ -31,6 +32,20 @@ pub fn written_since_1_4(path: &Path) -> bool {
         let grouped = |row: &RawBunOverride| matches!(row, RawBunOverride::Group(_));
         header.lockfile_version > 1 || header.overrides.values().any(grouped)
     })
+}
+
+/// Whether the lockfile at `path` says what the project's `packageExtensions` did, which
+/// Bun 1.4.4 began.
+pub fn records_extensions(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        package_extensions: Option<serde::de::IgnoredAny>,
+    }
+    let header = crate::read_lockfile(path).ok();
+    let header =
+        header.and_then(|content| serde_json::from_str::<Header>(&strip_jsonc(&content)).ok());
+    header.is_some_and(|header| header.package_extensions.is_some())
 }
 
 /// What the entries of the project at `path` are listed under.
@@ -201,6 +216,7 @@ fn build_graph(
         let entry = BunEntry::from_array(key, value).map_err(|e| Error::parse(path, e))?;
         entries.insert(key.clone(), entry);
     }
+    let mut bundles = bundle::take(&raw.packages, &mut entries);
     // The path of each project but the root, by what its entries are listed under.
     let workspace_scopes: BTreeMap<String, &str> = raw
         .workspaces
@@ -399,6 +415,9 @@ fn build_graph(
         // so the writer can echo the original representation back.
         let bin_map = bin_value_to_map(&name, &entry.meta.bin);
         let mut extra_meta = entry.meta.extra.clone();
+        let has_install_script = extra_meta
+            .remove("hasInstallScript")
+            .is_some_and(|v| v == serde_json::Value::Bool(true));
         if !matches!(&entry.meta.bin, serde_json::Value::Null) {
             extra_meta.insert("bin".to_string(), entry.meta.bin.clone());
         }
@@ -427,6 +446,12 @@ fn build_graph(
             .map(|n| (n.clone(), PeerDepMeta { optional: true }))
             .collect();
 
+        // Bun extends no package but a registry's.
+        let label = format!("{}@{version}", alias_of.as_deref().unwrap_or(&name));
+        let applied_extension = raw.package_extensions.get(label);
+        let applied_extension = applied_extension
+            .filter(|_| local_source.is_none())
+            .and_then(crate::AppliedExtension::from_bun);
         let version_unrecorded = local_source.is_some();
         packages.insert(
             dep_path.clone(),
@@ -450,12 +475,16 @@ fn build_graph(
                 // registry on the next resolve. Empty/default → None.
                 tarball_url: entry.registry_url.clone(),
                 bun_git_tag: entry.git_tag.clone(),
+                bun_bundled: bundles.remove(key).unwrap_or_default(),
                 // `version` is the ident's tail then (`github:owner/repo#<commit>`).
                 version_unrecorded,
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
+                declared_optional: entry.meta.optional_dependencies.keys().cloned().collect(),
                 bin: bin_map,
                 extra_meta,
+                has_install_script,
+                applied_extension: applied_extension.map(Box::new),
                 ..Default::default()
             },
         );
@@ -514,14 +543,17 @@ fn build_graph(
         // peer `csstype` under react-hot-toast) is pruned before peer
         // resolution runs. Optional peers are left to peer resolution, which
         // binds them as a fresh resolve does; binding every placed one here
-        // would bind more than pnpm or a fresh install.
+        // would bind more than pnpm or a fresh install. One that names a project is
+        // the exception, since the workspace has it whatever else is installed.
         for peer in entry.meta.peer_dependencies.keys() {
-            if resolved.contains_key(peer) || entry.meta.optional_peers.contains(peer) {
+            if resolved.contains_key(peer) {
                 continue;
             }
             if let Some(target_key) = resolve_nested_bun(key, peer, |k| key_info.contains_key(k))
                 && target_key != *key
                 && let Some((pname, target_dep_path)) = key_info.get(&target_key)
+                && (!entry.meta.optional_peers.contains(peer)
+                    || packages.get(target_dep_path).is_some_and(is_project))
             {
                 resolved.insert(
                     peer.clone(),
@@ -624,6 +656,23 @@ fn build_graph(
         for (name, spec, dep_type) in ws_raw.linked_dependencies() {
             push_dep(name, spec, dep_type, &mut direct, &mut skipped_optional)?;
         }
+        // An optional peer that names a project is linked: the workspace has it.
+        for (name, spec, is_optional) in ws_raw.peers().filter(|_| importer_path != ".") {
+            let key = resolve_project_dep(scope, name, |key| key_info.contains_key(key));
+            let target = key.and_then(|key| packages.get(&key_info.get(&key)?.1));
+            if is_optional
+                && target.is_some_and(is_project)
+                && !direct.iter().any(|dep| dep.name == name)
+            {
+                push_dep(
+                    name,
+                    spec,
+                    DepType::Production,
+                    &mut direct,
+                    &mut skipped_optional,
+                )?;
+            }
+        }
         importers.insert(importer_path.clone(), direct);
         if !ws_raw.extra.is_empty() {
             workspace_extra_fields.insert(importer_path, ws_raw.extra.clone());
@@ -645,13 +694,18 @@ fn build_graph(
         }
     }
 
+    let patches: Vec<String> = raw.patched_dependencies.keys().cloned().collect();
+    let patched_dependencies = raw.patched_dependencies.into_iter();
+    let patched_dependencies = patched_dependencies
+        .filter_map(|(selector, patch)| Some((selector, patch.as_str()?.to_string())))
+        .collect();
     let mut graph = LockfileGraph {
         importers,
         packages,
         bun_config_version: Some(raw.config_version),
         bun_lockfile_version: Some(raw.lockfile_version),
         overrides,
-        patched_dependencies: raw.patched_dependencies,
+        patched_dependencies,
         // Preserve bun's insertion order verbatim — dedupe to guard
         // against a hand-authored lockfile with repeats but never
         // reorder, so a re-emit is byte-identical to bun's own output.
@@ -673,6 +727,14 @@ fn build_graph(
         &entries,
         &key_info,
     );
+    let places = raw.packages.into_iter().filter_map(|(key, entry)| {
+        let (_, dep_path) = key_info.remove(&key)?;
+        Some((key, crate::BunPlace { dep_path, entry }))
+    });
+    graph.bun_file = crate::BunFile {
+        places: places.collect(),
+        patches,
+    };
     Ok(graph)
 }
 
@@ -737,12 +799,15 @@ fn link_lost_optional_peers(
     }
 }
 
+fn is_project(package: &LockedPackage) -> bool {
+    matches!(package.local_source, Some(LocalSource::Link(_)))
+}
+
 /// The packages no project leads to.
 fn lost_packages(graph: &LockfileGraph) -> BTreeSet<String> {
     let direct = graph.importers.values().flatten();
     let reached = graph.transitive_closure(direct.map(|dep| dep.dep_path.as_str()));
     // A project of the workspace is linked whether or not anything asks for it.
-    let is_project = |pkg: &LockedPackage| matches!(pkg.local_source, Some(LocalSource::Link(_)));
     let lost = graph.packages.iter();
     let lost = lost.filter(|(dep_path, pkg)| !reached.contains(*dep_path) && !is_project(pkg));
     lost.map(|(dep_path, _)| dep_path.clone()).collect()

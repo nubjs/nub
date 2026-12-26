@@ -29,7 +29,8 @@
 //! auto-install check.
 
 use crate::commands::{fetch_version, make_client, split_name_spec};
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;

@@ -8,6 +8,7 @@ use super::raw::{
     RawBinSpec, RawDepSpec, RawPackageInfo, RawPnpmLockfile, RawRuntimeVariant,
     local_source_from_resolution, parse_raw_lockfile,
 };
+use crate::place::{Frame, on_disk};
 use crate::source::{parse_git_fragment, parse_hosted_git_archive, subpath_fragment};
 use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
@@ -122,7 +123,10 @@ fn strip_patch_hash_markers(raw: &mut RawPnpmLockfile) {
 /// pnpm before pnpm/pnpm#12344 could leave `path:` out of the `resolution:`
 /// beside it.
 fn read_git_directories(raw: &mut RawPnpmLockfile) {
-    respell_dep_paths(raw, respell_git_directory);
+    respell_dep_paths(raw, |spelling| {
+        let names_one = spelling.contains('#');
+        names_one.then(|| respell_with_peers(spelling, &respell_git_directory))
+    });
     for (key, package) in &mut raw.packages {
         if let Some(resolution) = &mut package.resolution
             && key.contains('#')
@@ -138,51 +142,103 @@ fn read_git_directories(raw: &mut RawPnpmLockfile) {
     }
 }
 
-/// The graph's spelling of a dep path that names a directory inside a git
-/// repository, itself or among its peers.
+/// Give an archive that only its key has the address of that address. pnpm 10 and 11 leave it
+/// out of the resolution where it is the one of the package on its own registry.
+fn read_archive_addresses(raw: &mut RawPnpmLockfile) {
+    for (key, package) in &mut raw.packages {
+        if let Some(resolution) = &mut package.resolution
+            && key.contains("://")
+            && resolution.integrity.is_some()
+            && resolution.tarball.is_none()
+            && resolution.repo.is_none()
+            && let Some((_, address)) = parse_dep_path(key)
+            && address.starts_with("http")
+        {
+            resolution.tarball = Some(address);
+        }
+    }
+}
+
+/// Drop the hash beside a commit that is of no archive ([`crate::GitSource::is_hashed`]).
+fn drop_hashes_of_no_archive(raw: &mut RawPnpmLockfile) {
+    let resolutions = raw.packages.values_mut().flat_map(|p| &mut p.resolution);
+    for resolution in resolutions.filter(|r| r.commit.is_some() && r.integrity.is_some()) {
+        if let Some(LocalSource::Git(git)) = local_source_from_resolution(resolution)
+            && !git.is_hashed()
+        {
+            resolution.integrity = None;
+        }
+    }
+}
+
+/// The graph's spelling of a dep path without peers that names a directory inside a git
+/// repository.
 fn respell_git_directory(spelling: &str) -> Option<String> {
-    let (head, peers) = split_peer_suffix(spelling);
-    let respelled = || {
-        let (repository, fragment) = head.split_once('#')?;
-        let (repository, commit, subpath) = match fragment.strip_prefix("path:") {
-            // The commit can be an abbreviated one, which pnpm 10 kept as it
-            // was declared.
-            Some(subpath) => {
-                let (name, archive) = repository.split_at(repository.find("https://")?);
-                let (hosted, commit) = parse_hosted_git_archive(archive)?;
-                let repository = format!("{name}{}", hosted.https_url());
-                (Cow::Owned(repository), commit, subpath)
-            }
-            None => {
-                let (commit, subpath) = fragment.split_once("&path:")?;
-                (Cow::Borrowed(repository), commit, subpath)
-            }
-        };
-        // pnpm writes the directory as it is, so it is encoded to be parsed.
-        let subpath = subpath_fragment(subpath.trim_start_matches('/'));
-        let subpath = parse_git_fragment(&subpath).subpath?;
-        Some(format!(
-            "{repository}#{commit}&{}",
-            subpath_fragment(&subpath)
-        ))
+    let (repository, fragment) = spelling.split_once('#')?;
+    let (repository, commit, subpath) = match fragment.strip_prefix("path:") {
+        // The commit can be an abbreviated one, which pnpm 10 kept as it
+        // was declared.
+        Some(subpath) => {
+            let (name, archive) = repository.split_at(repository.find("https://")?);
+            let (hosted, commit) = parse_hosted_git_archive(archive)?;
+            let repository = format!("{name}{}", hosted.https_url());
+            (Cow::Owned(repository), commit, subpath)
+        }
+        None => {
+            let (commit, subpath) = fragment.split_once("&path:")?;
+            (Cow::Borrowed(repository), commit, subpath)
+        }
     };
-    let respelled = respelled();
-    if respelled.is_none() && !peers.contains('#') {
-        return None;
-    }
-    let mut out = respelled.unwrap_or_else(|| head.to_string());
+    // pnpm writes the directory as it is, so it is encoded to be parsed.
+    let subpath = subpath_fragment(subpath.trim_start_matches('/'));
+    let subpath = parse_git_fragment(&subpath).subpath?;
+    Some(format!(
+        "{repository}#{commit}&{}",
+        subpath_fragment(&subpath)
+    ))
+}
+
+/// `spelling` with what `respell` gives for it and for each of its peers.
+fn respell_with_peers(spelling: &str, respell: &impl Fn(&str) -> Option<String>) -> String {
+    let (head, peers) = split_peer_suffix(spelling);
+    let mut out = respell(head).unwrap_or_else(|| head.to_string());
     for peer in outer_paren_segments(peers) {
-        let peer = &peer[1..peer.len() - 1];
-        let respelled = respell_git_directory(peer);
-        out.push('(');
-        out.push_str(respelled.as_deref().unwrap_or(peer));
-        out.push(')');
+        let peer = respell_with_peers(&peer[1..peer.len() - 1], respell);
+        out.push_str(&format!("({peer})"));
     }
-    Some(out)
+    out
+}
+
+/// Give a lockfile that `lockfileDir` moved the paths of its graph, which start from the
+/// project.
+fn read_from_project(raw: &mut RawPnpmLockfile, frame: &Frame, path: &Path) -> Result<(), Error> {
+    let importers = std::mem::take(&mut raw.importers).into_iter();
+    let importers = importers.map(|(key, importer)| (frame.path(&key), key, importer));
+    let (foreign, own): (Vec<_>, Vec<_>) = importers.partition(|it| frame.is_foreign(&it.0));
+    if !foreign.is_empty() {
+        let foreign: Vec<_> = foreign.into_iter().map(|it| it.1).collect();
+        return Err(Error::OtherProjects(path.into(), foreign.join(", ")));
+    }
+    raw.importers = own.into_iter().map(|(own, _, it)| (own, it)).collect();
+    let source = |spelling: &str| frame.source(spelling);
+    respell_dep_paths(raw, |spelling| Some(respell_with_peers(spelling, &source)));
+    let packages = raw.packages.values_mut();
+    for resolution in packages.filter_map(|package| package.resolution.as_mut()) {
+        if let Some(directory) = &mut resolution.directory {
+            *directory = frame.path(directory);
+        }
+        if let Some(tarball) = &mut resolution.tarball
+            && let Some(moved) = source(tarball)
+        {
+            *tarball = moved;
+        }
+    }
+    Ok(())
 }
 
 /// Rewrite every key and dep-path value the graph is built out of for which
-/// `respell` gives another spelling.
+/// `respell` gives another spelling. A project's `link:` is none: it starts from the
+/// project itself.
 fn respell_dep_paths(raw: &mut RawPnpmLockfile, respell: impl Fn(&str) -> Option<String>) {
     // A key collision can only come from a hand-merged lockfile holding
     // both spellings of one package; first-wins keeps it deterministic.
@@ -203,7 +259,9 @@ fn respell_dep_paths(raw: &mut RawPnpmLockfile, respell: impl Fn(&str) -> Option
             &mut importer.skipped_optional_dependencies,
         ];
         for spec in specs.into_iter().flatten().flat_map(BTreeMap::values_mut) {
-            if let Some(version) = respell(&spec.version) {
+            if !spec.version.starts_with("link:")
+                && let Some(version) = respell(&spec.version)
+            {
                 spec.version = version;
             }
         }
@@ -233,6 +291,9 @@ pub(crate) fn parse_str(
     content: String,
     options: ParseOptions,
 ) -> Result<LockfileGraph, Error> {
+    let frame = Frame::reading(path);
+    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let path = &*on_disk(path);
     if !super::env::has_main_document(&content) {
         return Err(Error::NotFound(path.to_path_buf()));
     }
@@ -250,6 +311,11 @@ pub(crate) fn parse_str(
     };
     strip_patch_hash_markers(&mut raw);
     read_git_directories(&mut raw);
+    read_archive_addresses(&mut raw);
+    if let Some(frame) = &frame {
+        read_from_project(&mut raw, frame, path)?;
+    }
+    drop_hashes_of_no_archive(&mut raw);
 
     // Version guard before any structural pass: a pre-v9 lockfile is
     // valid YAML that yields zero importers, which would otherwise
@@ -900,9 +966,12 @@ pub(crate) fn parse_str(
         dependencies.extend(optional_dependencies.clone());
         let mut recorded = RawPackageInfo::recorded(pkg_info, snapshot);
         recorded.version_unrecorded = version_unrecorded;
-        if tarball_url
-            .as_deref()
-            .is_some_and(tarball_url_needs_preserve)
+        // An archive has its address in the key. Marked, it would hand the address on to the
+        // registry's package of that version when a resolve replaces it by that.
+        if local_source.is_none()
+            && tarball_url
+                .as_deref()
+                .is_some_and(tarball_url_needs_preserve)
         {
             recorded.extra_meta.insert(
                 crate::EXTRA_PRESERVE_TARBALL_URL.to_string(),
@@ -1359,6 +1428,7 @@ pub(crate) fn parse_str(
             auto_install_peers: s.auto_install_peers.unwrap_or(true),
             exclude_links_from_lockfile: s.exclude_links_from_lockfile.unwrap_or(false),
             dedupe_peers: s.dedupe_peers.unwrap_or(false),
+            add_missing_peer_types: s.add_missing_peer_types.unwrap_or(false),
             peers_suffix_max_length: s.peers_suffix_max_length.unwrap_or(1000),
             inject_workspace_packages: s.inject_workspace_packages.unwrap_or(false),
             resolution: s.resolution(),
@@ -1444,6 +1514,7 @@ pub(crate) fn parse_str(
         packages,
         registries_in_keys,
         unlinked_members: BTreeSet::new(),
+        nested_peers: BTreeSet::new(),
         settings,
         overrides: raw.overrides.unwrap_or_default(),
         package_extensions_checksum: raw.package_extensions_checksum,
@@ -1455,19 +1526,24 @@ pub(crate) fn parse_str(
             .collect(),
         times,
         skipped_optional_dependencies,
+        recorded_projects: BTreeMap::new(),
+        npm_tree: BTreeMap::new(),
+        npm_header: Default::default(),
+        kept_npm_copies: BTreeMap::new(),
+        bun_file: Default::default(),
         catalogs,
         bun_config_version: None,
         bun_lockfile_version: None,
         patched_dependencies,
         patched_dependency_hashes,
+        stacked_patches: BTreeMap::new(),
         trusted_dependencies: None,
         runtimes,
         extra_fields: BTreeMap::new(),
         workspace_extra_fields,
         required_peers: BTreeMap::new(),
     };
-    let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    super::excluded_links::restore(&mut graph, lockfile_dir, options.plain_ranges);
+    super::excluded_links::restore(&mut graph, project_dir, options.plain_ranges);
     graph.read_registries(&aube_util::engine_context().named_registries);
     Ok(graph)
 }

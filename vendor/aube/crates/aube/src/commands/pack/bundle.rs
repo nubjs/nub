@@ -5,8 +5,9 @@ use crate::commands::exportable_manifest::export_manifest;
 use crate::commands::{
     global_virtual_store_dir_with_ctx, resolve_virtual_store_dir, with_settings_ctx,
 };
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 

@@ -1,3 +1,4 @@
+use crate::git_workspace::GitWorkspaceDetails;
 use crate::locked_commits::HeldCommit;
 use crate::{Error, ResolveTask};
 use aube_lockfile::{
@@ -11,135 +12,16 @@ use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The part of a non-registry package's `package.json` the resolver
-/// acts on — the same fields the registry path reads off a packument
-/// version, so a git / tarball / directory package gets its optional
-/// deps, peers, bundled deps and platform constraints honored, and its
-/// `engines` and commands recorded, exactly like the registry copy of the
-/// same package would.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct LocalManifest {
-    pub name: Option<String>,
-    pub version: String,
-    pub dependencies: BTreeMap<String, String>,
-    pub optional_dependencies: BTreeMap<String, String>,
-    pub peer_dependencies: BTreeMap<String, String>,
-    pub peer_dependencies_meta: BTreeMap<String, aube_lockfile::PeerDepMeta>,
-    pub bundled_dependencies: Vec<String>,
-    pub os: Vec<String>,
-    pub cpu: Vec<String>,
-    pub libc: Vec<String>,
-    pub engines: BTreeMap<String, String>,
-    pub bin: BTreeMap<String, String>,
-}
+/// A non-registry package's `package.json`, as the version a registry
+/// would serve for it ([`aube_registry::VersionMetadata::from_package_json`]):
+/// a git, tarball or directory package is resolved, and its lockfile entry
+/// filled, from the same fields a registry copy of it would be.
+pub type LocalManifest = aube_registry::VersionMetadata;
 
-impl LocalManifest {
-    pub fn from_package_json(pj: aube_manifest::PackageJson) -> Self {
-        // npm accepts `"os": "linux"` as well as an array, and napi-rs
-        // writes `"libc": [null]`; keep the string entries only, the
-        // same normalization `aube_util::string_or_seq` gives packuments.
-        let platform = |key: &str| -> Vec<String> {
-            match pj.extra.get(key) {
-                Some(serde_json::Value::String(s)) => vec![s.clone()],
-                Some(serde_json::Value::Array(a)) => a
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
-            }
-        };
-        let (os, cpu, libc) = (platform("os"), platform("cpu"), platform("libc"));
-        let bin = match pj.extra.get("bin") {
-            // One path is a command named after the package, without its scope.
-            Some(serde_json::Value::String(path)) if !path.is_empty() => {
-                let name = pj.name.as_deref().and_then(|name| name.rsplit('/').next());
-                name.map(|name| (name.to_string(), path.clone()))
-                    .into_iter()
-                    .collect()
-            }
-            Some(serde_json::Value::Object(commands)) => commands
-                .iter()
-                .filter_map(|(name, path)| Some((name.clone(), path.as_str()?.to_string())))
-                .collect(),
-            _ => BTreeMap::new(),
-        };
-        let peer_dependencies_meta = pj
-            .extra
-            .get("peerDependenciesMeta")
-            .and_then(|v| v.as_object())
-            .map(|meta| {
-                meta.iter()
-                    .map(|(name, entry)| {
-                        let optional = entry
-                            .get("optional")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        (name.clone(), aube_lockfile::PeerDepMeta { optional })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let bundled_dependencies = pj
-            .bundled_dependencies
-            .as_ref()
-            .map(|b| {
-                b.names(&pj.dependencies)
-                    .into_iter()
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self {
-            name: pj.name,
-            version: pj.version.unwrap_or_else(|| "0.0.0".to_string()),
-            dependencies: pj.dependencies,
-            optional_dependencies: pj.optional_dependencies,
-            peer_dependencies: pj.peer_dependencies,
-            peer_dependencies_meta,
-            bundled_dependencies,
-            os,
-            cpu,
-            libc,
-            engines: (*pj.engines).clone(),
-            bin,
-        }
-    }
-
-    /// What the registry says of a published version's manifest.
-    pub fn from_registry(meta: &aube_registry::VersionMetadata) -> Self {
-        let bundled = meta.bundled_dependencies.as_ref();
-        let peers = meta.peer_dependencies_meta.iter();
-        Self {
-            name: Some(meta.name.clone()),
-            version: meta.version.clone(),
-            dependencies: meta.dependencies.clone(),
-            optional_dependencies: meta.optional_dependencies.clone(),
-            peer_dependencies: meta.peer_dependencies.clone(),
-            peer_dependencies_meta: peers
-                .map(|(name, peer)| {
-                    let optional = peer.optional;
-                    (name.clone(), aube_lockfile::PeerDepMeta { optional })
-                })
-                .collect(),
-            bundled_dependencies: bundled
-                .map(|bundled| bundled.names(&meta.dependencies))
-                .unwrap_or_default()
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            os: meta.os.clone(),
-            cpu: meta.cpu.clone(),
-            libc: meta.libc.clone(),
-            engines: meta.engines.clone(),
-            bin: meta.bin.clone(),
-        }
-    }
-
-    fn parse(bytes: &[u8]) -> Result<Self, String> {
-        aube_manifest::PackageJson::from_slice(bytes)
-            .map(Self::from_package_json)
-            .map_err(|e| e.to_string())
-    }
+pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<LocalManifest, String> {
+    aube_manifest::PackageJson::from_slice(bytes)
+        .map(LocalManifest::from_package_json)
+        .map_err(|e| e.to_string())
 }
 
 /// An override value as pnpm records it for a dependency of the importer at
@@ -309,7 +191,7 @@ pub fn read_local_manifest(
         }
     };
 
-    LocalManifest::parse(&content).map_err(|e| Error::Registry(local.specifier(), e))
+    parse_manifest(&content).map_err(|e| Error::Registry(local.specifier(), e))
 }
 
 pub(crate) async fn resolve_exec_manifest(
@@ -376,7 +258,7 @@ pub(crate) async fn resolve_exec_manifest(
             format!("read generated package.json for {}: {e}", local.specifier()),
         )
     })?;
-    LocalManifest::parse(content.as_bytes()).map_err(|e| Error::Registry(name.to_string(), e))
+    parse_manifest(content.as_bytes()).map_err(|e| Error::Registry(name.to_string(), e))
 }
 
 pub(crate) fn dep_path_for(name: &str, version: &str) -> String {
@@ -417,10 +299,13 @@ pub fn is_non_registry_specifier(s: &str) -> bool {
 /// so git compares by repository and commit. A branch or tag has no commit to compare,
 /// and the commit the lockfile pinned is what reuse is there to keep.
 pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> bool {
-    let Some(declared) = LocalSource::parse(declared, Path::new("")) else {
-        return false;
-    };
-    match (git_source(held), git_source(&declared)) {
+    let declared = LocalSource::parse(declared, Path::new(""));
+    declared.is_some_and(|declared| is_declared_source(held, &declared))
+}
+
+/// [`source_matches_declaration`] for one that is read.
+pub(crate) fn is_declared_source(held: &LocalSource, declared: &LocalSource) -> bool {
+    match (git_source(held), git_source(declared)) {
         (Some(held), Some(declared)) => {
             let names_a_commit = |git_ref: &&str| {
                 git_ref.len() >= 7 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
@@ -469,6 +354,29 @@ pub(crate) fn same_repository(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether the package a lockfile has from `held` is the one that comes from `now`, a git
+/// one perhaps `at_any_commit`. A git package counts by its repository and directory: npm's
+/// and Bun's lockfiles give it another source, and so another key, than a resolve does.
+pub(crate) fn is_same_source(held: &LocalSource, now: &LocalSource, at_any_commit: bool) -> bool {
+    // The key has each path in one spelling, and a URL without the archive's checksum.
+    let same_key = || held.dep_path("") == now.dep_path("");
+    same_git_package(held, now, at_any_commit).unwrap_or_else(same_key)
+}
+
+/// Whether two git sources are one package, or `None` unless they are git sources.
+pub(crate) fn same_git_package(
+    a: &LocalSource,
+    b: &LocalSource,
+    at_any_commit: bool,
+) -> Option<bool> {
+    let (a, b) = (git_source(a)?, git_source(b)?);
+    Some(
+        same_repository(&a.url, &b.url)
+            && a.subpath == b.subpath
+            && (at_any_commit || git_commits_match(&a.resolved, &b.resolved)),
+    )
+}
+
 /// Whether a lockfile edge holds a source rather than a registry version: a
 /// specifier, or the hashed tail of a local package's key (`file+<16 hex>`).
 pub(crate) fn edge_names_a_source(edge: &str) -> bool {
@@ -491,15 +399,20 @@ pub(crate) fn should_block_exotic_subdep(
             .parent
             .as_ref()
             .and_then(|parent| resolved.get(parent))
-            .is_some_and(|pkg| {
-                matches!(
-                    pkg.local_source,
-                    Some(LocalSource::Directory(_))
-                        | Some(LocalSource::Link(_))
-                        | Some(LocalSource::Portal(_))
-                        | Some(LocalSource::Exec(_))
-                )
-            })
+            .is_some_and(is_folder_or_script)
+}
+
+/// Whether `package` is on this disk, where it may depend on anything.
+pub(crate) fn is_folder_or_script(package: &LockedPackage) -> bool {
+    matches!(
+        package.local_source,
+        Some(
+            LocalSource::Directory(_)
+                | LocalSource::Link(_)
+                | LocalSource::Portal(_)
+                | LocalSource::Exec(_)
+        )
+    )
 }
 
 /// Pick the lockfile source representation for a *resolved* hosted-git
@@ -612,10 +525,7 @@ fn read_git_package_manifest(
                 root = %pkg_root.display(),
                 "git dependency has no package.json; resolving as version 0.0.0 with no dependencies",
             );
-            return Ok(LocalManifest {
-                version: "0.0.0".to_string(),
-                ..Default::default()
-            });
+            return Ok(LocalManifest::from_package_json(Default::default()));
         }
         Err(e) => {
             return Err(Error::Registry(
@@ -624,7 +534,7 @@ fn read_git_package_manifest(
             ));
         }
     };
-    LocalManifest::parse(content.as_bytes()).map_err(|e| {
+    parse_manifest(content.as_bytes()).map_err(|e| {
         Error::Registry(
             name.to_string(),
             format!("parse package.json in {location}{where_}: {e}"),
@@ -800,6 +710,7 @@ pub(crate) async fn resolve_git_source(
         Some(cached.tag.unwrap_or(cached.commit))
     });
     let bun_integrity = locked_commit.and_then(|commit| commit.bun_integrity.as_deref());
+    let in_bun_lock = locked_commit.is_some_and(|commit| commit.in_bun_lock);
     if let (None, Some(commit), Some(integrity)) = (&expanded, locked_commit, bun_integrity) {
         let locked = aube_lockfile::GitSource {
             resolved: commit.id.clone(),
@@ -853,7 +764,7 @@ pub(crate) async fn resolve_git_source(
     if codeload_url.is_some()
         && let Some(cached) =
             aube_store::cached_checkout(&url, &resolved_sha, git.integrity.as_deref())
-        && (cached.integrity.is_some() || cached.archived && bun_integrity.is_some())
+        && (cached.integrity.is_some() || cached.archived && in_bun_lock)
     {
         let integrity = cached.integrity;
         let pkg_root = match &subpath {
@@ -1068,8 +979,8 @@ pub(crate) async fn resolve_remote_tarball(
         // `package/package.json`).
         let manifest_bytes = read_tarball_package_json(&bytes)
             .map_err(|e| Error::Registry(name_owned.clone(), format!("tarball {url}: {e}")))?;
-        let manifest = LocalManifest::parse(&manifest_bytes)
-            .map_err(|e| Error::Registry(name_owned.clone(), e))?;
+        let manifest =
+            parse_manifest(&manifest_bytes).map_err(|e| Error::Registry(name_owned.clone(), e))?;
         Ok((integrity, manifest))
     })
     .await
@@ -1095,7 +1006,7 @@ pub(crate) fn cached_remote_tarball(
 ) -> Option<(LocalSource, LocalManifest)> {
     let index = store.peek_index(&locked.name, &locked.version, Some(&tarball.integrity))?;
     let content = aube_util::package_json::read(&index.get("package.json")?.store_path).ok()?;
-    let manifest = LocalManifest::parse(content.as_bytes()).ok()?;
+    let manifest = parse_manifest(content.as_bytes()).ok()?;
     Some((LocalSource::RemoteTarball(tarball.clone()), manifest))
 }
 
@@ -1113,7 +1024,7 @@ pub(crate) async fn probe_remote_tarball_manifest(
     url: &str,
     client: &RegistryClient,
 ) -> Option<LocalManifest> {
-    LocalManifest::parse(&probe_remote_package_json(url, client).await?).ok()
+    parse_manifest(&probe_remote_package_json(url, client).await?).ok()
 }
 
 /// The `package.json` of a remote tarball, for a command that needs to know what
@@ -1131,6 +1042,26 @@ pub async fn fetch_tarball_package_json(
         .await
         .map_err(|e| failed(e.to_string()))?;
     read_tarball_package_json(&bytes).map_err(failed)
+}
+
+/// The name that the package in the repository `spec` leads to declares, for a command
+/// that needs it before the install. The install finds the checkout in the cache.
+pub async fn fetch_git_package_name(
+    spec: &str,
+    shallow_hosts: &[String],
+    client: &RegistryClient,
+) -> Result<Option<String>, Error> {
+    if let Some(details) = GitWorkspaceDetails::of(spec, "", &[]) {
+        return Err(Error::GitWorkspaceName(Box::new(details)));
+    }
+    let Some(LocalSource::Git(git)) = LocalSource::parse(spec, Path::new("")) else {
+        return Ok(None);
+    };
+    let shallow = aube_store::git_host_in_list(&git.url, shallow_hosts);
+    let shown = aube_util::url::redact_url(spec);
+    let (_, manifest, _) =
+        resolve_git_source(&shown, &git, None, shallow, client, |_| None).await?;
+    Ok(Some(manifest.name).filter(|name| !name.is_empty()))
 }
 
 async fn probe_remote_package_json(url: &str, client: &RegistryClient) -> Option<Vec<u8>> {

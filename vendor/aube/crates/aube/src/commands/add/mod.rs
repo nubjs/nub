@@ -8,12 +8,13 @@ mod spec;
 mod supply_chain;
 
 use super::install;
+use crate::diagnostic::IntoDiagnostic;
 use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
 use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 
 /// Options for embedders that need npm-style `install(dir, { add })`
 /// semantics without routing through clap or process-global cwd state.
@@ -112,6 +113,7 @@ fn install_picks(
     let root = crate::dirs::find_workspace_root(project_dir);
     let root = root.as_deref().unwrap_or(project_dir);
     let importer = super::workspace_importer_path(root, project_dir)?;
+    opts.picks_anew |= picks.anew;
     let all = &mut opts.picks;
     all.projects.insert(importer, picks.project);
     for (catalog, picks) in picks.catalogs {
@@ -176,6 +178,7 @@ pub(crate) async fn add_to_project_with_overrides(
                 let manifest_options = AddManifestOptions {
                     save_dev: options.save_dev,
                     save_exact: options.save_exact.then_some(true),
+                    save_prefix: None,
                     save_optional: options.save_optional,
                     save_peer: options.save_peer,
                     save_prod: false,
@@ -448,6 +451,12 @@ pub struct AddArgs {
     /// does.
     #[usage(long, conflicts = "--save-optional")]
     pub save_peer: bool,
+    /// Save a new version with `^`, `~`, or `=` in front, or with nothing.
+    ///
+    /// Overrides the `save-prefix` setting. A range you type yourself or
+    /// already have in `package.json` keeps its own.
+    #[usage(long, value_name = "PREFIX", overrides = "--tilde")]
+    pub save_prefix: Option<String>,
     /// Also save the matching `@types/*` package to `devDependencies`.
     ///
     /// For each registry package that ships no TypeScript types, looks
@@ -468,6 +477,9 @@ pub struct AddArgs {
     /// `saveWorkspaceProtocol` value.
     #[usage(long, overrides = "--no-save-workspace-protocol")]
     pub save_workspace_protocol: bool,
+    /// Same as `--save-prefix=~`.
+    #[usage(long, overrides = "--save-prefix")]
+    pub tilde: bool,
     /// Add to the workspace root package.
     ///
     /// Applies regardless of the current working directory: walks up
@@ -496,6 +508,14 @@ pub struct AddArgs {
     pub virtual_store: crate::cli_args::VirtualStoreArgs,
 }
 
+impl AddArgs {
+    /// What `--save-prefix` or `--tilde` asks for.
+    fn prefix(&self) -> Option<String> {
+        let tilde = self.tilde.then(|| "~".to_string());
+        tilde.or_else(|| self.save_prefix.clone())
+    }
+}
+
 pub async fn run(
     args: AddArgs,
     filter: aube_workspace::selector::EffectiveFilter,
@@ -508,6 +528,7 @@ pub async fn run(
         return filtered::run(args, &filter).await;
     }
 
+    let save_prefix = args.prefix();
     let AddArgs {
         packages,
         global,
@@ -516,6 +537,8 @@ pub async fn run(
         save_prod,
         save_exact,
         no_save_exact,
+        save_prefix: _,
+        tilde: _,
         save_peer,
         save_types,
         no_save_types,
@@ -653,11 +676,9 @@ pub async fn run(
     // package and usually reflect a mistake. `-W` /
     // `--ignore-workspace-root-check` bypasses the check, and `-w` /
     // `--workspace` implies the bypass since the user explicitly
-    // targeted the root. We trip on a *declared* package-pattern list,
-    // not on the materialized glob — an empty `packages/*` directory
-    // is still a workspace root the user should opt into. Bare
-    // catalog-only yaml is not a workspace root, and a `package.json`
-    // without a `workspaces` field isn't either.
+    // targeted the root. pnpm goes by how many patterns the workspace
+    // declares, whatever they match: with a single one, `.` or
+    // `packages/*`, it adds.
     if !ignore_workspace_root_check && !workspace {
         // `WorkspaceConfig::load` already returns an empty `packages`
         // list when no yaml exists, so propagating errors here only
@@ -667,17 +688,15 @@ pub async fn run(
         let ws = aube_manifest::WorkspaceConfig::load(&cwd)
             .map_err(miette::Report::new)
             .wrap_err("failed to read workspace config")?;
-        let yaml_has_packages = !ws.packages.is_empty();
         // `package.json` read errors fall through intentionally: the
         // install pipeline below re-reads and parses the same file and
         // surfaces a richer miette diagnostic pointing at the offending
         // byte. Duplicating that error here would double-report.
-        let pkg_json_has_workspaces =
-            aube_manifest::PackageJson::from_path(&cwd.join("package.json"))
-                .ok()
-                .and_then(|m| m.workspaces)
-                .is_some_and(|w| !w.patterns().is_empty());
-        if yaml_has_packages || pkg_json_has_workspaces {
+        let pkg_json_has_several = aube_manifest::PackageJson::from_path(&cwd.join("package.json"))
+            .ok()
+            .and_then(|m| m.workspaces)
+            .is_some_and(|w| w.patterns().len() > 1);
+        if ws.packages.len() > 1 || pkg_json_has_several {
             return Err(miette!(
                 "refusing to add dependencies to the workspace root. \
                  If this is intentional, pass --ignore-workspace-root-check (-W)."
@@ -719,6 +738,7 @@ pub async fn run(
         let manifest_opts = AddManifestOptions {
             save_dev,
             save_exact,
+            save_prefix,
             save_optional,
             save_peer,
             save_prod,

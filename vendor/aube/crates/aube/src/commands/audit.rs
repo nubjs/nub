@@ -16,11 +16,12 @@
 
 use super::DepFilter;
 use super::specifier;
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
 use aube_registry::{Packument, RegistryPackage};
 use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use node_semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
@@ -895,7 +896,7 @@ async fn write_fix_lockfile_update(
         let members = aube_workspace::find_workspace_packages(cwd)
             .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
-        projects.extend(super::member_manifests(cwd, &members)?.0);
+        projects.extend(super::member_manifests(cwd, &members)?);
     }
     let mut resolved = projects.clone();
     for (importer, project) in resolved.iter_mut().filter(|_| raise_pins) {
@@ -909,16 +910,11 @@ async fn write_fix_lockfile_update(
     } else {
         super::load_manifest_or_default(&root)?
     };
-    let (project_versions, project_dirs) = super::update::workspace_members(cwd)?;
-    let mut project_paths = BTreeMap::new();
-    for (name, dir) in project_dirs {
-        project_paths.insert(name, super::workspace_importer_path(cwd, &dir)?);
-    }
+    let members = super::update::workspace_members(cwd)?;
     let workspace_catalogs = super::load_workspace_catalogs(cwd)?;
     let kind = super::lockfile_kind_for_write(cwd)?;
     let resolver = super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
         .with_project_root(cwd.to_path_buf())
-        .with_workspace_member_importers(project_paths)
         .with_vulnerable_ranges(vulnerable_ranges.clone());
     let pnpmfile_flags = crate::pnpmfile::PnpmfileFlags::default();
     let (mut resolver, hooks) = super::ResolveHooks::attach(
@@ -930,10 +926,18 @@ async fn write_fix_lockfile_update(
     )
     .await?;
     let mut new_graph = resolver
-        .resolve_workspace(&resolved, Some(graph), &project_versions)
+        .resolve_workspace(&resolved, Some(graph), &members)
         .await
         .map_err(miette::Report::new)
         .wrap_err("failed to resolve audit fixes")?;
+    super::member_links::assert_members_linked(
+        cwd,
+        kind,
+        &resolved,
+        &new_graph,
+        Some(graph),
+        &Default::default(),
+    );
     hooks
         .finish(resolver, &root, &root_manifest, &mut new_graph)
         .await?;
@@ -1520,14 +1524,18 @@ mod tests {
                     optional_dependencies: BTreeMap::new(),
                     bundled_dependencies: None,
                     dist: None,
-                    os: Vec::new(),
-                    cpu: Vec::new(),
-                    libc: Vec::new(),
-                    engines: BTreeMap::new(),
-                    license: None,
-                    funding_url: None,
-                    bin: BTreeMap::new(),
+                    os: Default::default(),
+                    cpu: Default::default(),
+                    libc: Default::default(),
+                    engines: Default::default(),
+                    license: Default::default(),
+                    funding: Default::default(),
+                    npm_only: Default::default(),
+                    bin: Default::default(),
+                    bin_dir: None,
                     has_install_script: false,
+                    has_prepare_script: false,
+                    version_missing: false,
                     deprecated: None,
                     approver: None,
                     npm_user: None,

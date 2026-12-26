@@ -35,7 +35,7 @@
 use crate::locked_key;
 use crate::{LockedPackage, LockfileGraph, dep_type_label, resolve_dep_edge};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Child-edge resolution uses [`resolve_dep_edge`] directly, in LOCKSTEP with
 // the linker's sibling-symlink keying (which resolves the same way). This is
@@ -78,10 +78,18 @@ pub fn engine_name_default(node_version: &str) -> EngineName {
     EngineName(format!("{}-node{major}", platform_name()))
 }
 
-/// [`engine_name_default`], or the platform alone when no Node version could
-/// be resolved: a package that builds still gets a path of its own.
+/// Goes up when the builds so far can't be trusted, and every dependency is built again.
+///
+/// 2: before it, a dependency's scripts could run on another Node than the one in the
+/// name they are filed under.
+pub const BUILD_REVISION: u32 = 2;
+
+/// What a build is filed under: [`engine_name_default`], or the platform alone when no
+/// Node version could be resolved, since a package that builds still gets a path of its
+/// own. [`BUILD_REVISION`] follows it.
 pub fn engine_name(node_version: Option<&str>) -> EngineName {
-    node_version.map_or_else(|| EngineName(platform_name()), engine_name_default)
+    let engine = node_version.map_or_else(platform_name, |version| engine_name_default(version).0);
+    EngineName(format!("{engine}-{BUILD_REVISION}"))
 }
 
 /// The `<os>-<arch>` prefix of [`engine_name_default`] on its own, for
@@ -213,6 +221,10 @@ pub fn compute_graph_hashes_full(
 ) -> GraphHashes {
     let mut deps_hash: FxHashMap<String, String> = FxHashMap::default();
     for cycle in dependency_cycles(graph) {
+        // Two entries of one version differ by their mark alone, so it stays where both
+        // are in the cycle (`npm::link_peers`).
+        let locked: BTreeSet<&str> = cycle.iter().map(|key| locked_key(key)).collect();
+        let marked = locked.len() < cycle.len();
         let own: BTreeMap<&str, String> = cycle
             .iter()
             .map(|dep_path| {
@@ -230,7 +242,10 @@ pub fn compute_graph_hashes_full(
                     };
                     // Only a member of this cycle has no hash yet.
                     let hash = deps_hash.get(&child).cloned();
-                    let hash = hash.unwrap_or_else(|| locked_key(&child).to_string());
+                    let hash = hash.unwrap_or_else(|| match marked {
+                        true => child.clone(),
+                        false => locked_key(&child).to_string(),
+                    });
                     deps.insert(alias, hash);
                 }
                 let hash = hash_canonical(&DepsHashInput {
@@ -250,7 +265,7 @@ pub fn compute_graph_hashes_full(
         // Every member reaches every other, so each one's hash covers them all.
         let members: BTreeMap<&str, &String> = own
             .iter()
-            .map(|(key, hash)| (locked_key(key), hash))
+            .map(|(key, hash)| (if marked { *key } else { locked_key(key) }, hash))
             .collect();
         let members = hash_canonical(&members);
         for dep_path in &cycle {
@@ -512,22 +527,8 @@ fn full_pkg_id(pkg: &LockedPackage, patch_hash: PatchHashFn<'_>, content: Option
     let content = content
         .map(|hex| format!(":content:{hex}"))
         .unwrap_or_default();
-    // Resolve the patch fingerprint with the SAME precedence as
-    // `LockedPackage::lookup_patch` — alias-qualified `name@version`
-    // first, then `registry_name()@version` — so the virtual-store hash
-    // always reflects the exact patch the apply sites write to disk. An
-    // npm-aliased entry (`name` = alias) declares its patch against the
-    // registry identity in the common case, but a patch keyed by the
-    // alias must win here too; otherwise the patched node would share a
-    // dep_path with the unpatched one. The identity string keeps
-    // `pkg.name` so the alias retains its own node.
-    let patch = patch_hash(&pkg.name, &pkg.version).or_else(|| {
-        let registry_name = pkg.registry_name();
-        (registry_name != pkg.name)
-            .then(|| patch_hash(registry_name, &pkg.version))
-            .flatten()
-    });
-    match patch {
+    // By the name that `LockedPackage::lookup_patch` goes by where the patch is applied.
+    match patch_hash(&pkg.name, &pkg.version) {
         Some(hex) => format!(
             "{}@{}:patch:{hex}{source}{content}:{integrity}",
             pkg.name, pkg.version
@@ -1204,57 +1205,20 @@ mod tests {
     }
 
     #[test]
-    fn aliased_patch_hash_resolves_by_registry_identity() {
-        // `"odd-alias": "npm:is-odd@3.0.1"` with a patch declared against
-        // the registry identity `is-odd@3.0.1`. The graph hash must fold
-        // that patch in even though the node's `name` is the alias, so
-        // the patched node lands on a distinct dep_path from an unpatched
-        // one. Mirrors what `LockedPackage::lookup_patch` does at the
-        // apply sites.
+    fn aliased_patch_hash_goes_by_the_alias() {
+        // Like `LockedPackage::lookup_patch` where the patch is applied, so that the path
+        // and the files in it have the same patch.
         let mut g = empty_graph();
         let mut pkg = mk_pkg("odd-alias", "3.0.1", Some("sha512-A"));
         pkg.alias_of = Some("is-odd".into());
         g.packages.insert("odd-alias@3.0.1".into(), pkg);
 
-        let unpatched = compute_graph_hashes_with_patches(&g, &|_| false, None, &|_, _| None);
-        let patched = compute_graph_hashes_with_patches(&g, &|_| false, None, &|name, ver| {
-            (name == "is-odd" && ver == "3.0.1").then(|| "deadbeef".to_string())
-        });
-        assert_ne!(
-            unpatched.node_hash["odd-alias@3.0.1"], patched.node_hash["odd-alias@3.0.1"],
-            "a registry-name patch must change the aliased node's graph hash"
-        );
-    }
-
-    #[test]
-    fn aliased_patch_hash_prefers_alias_key_over_registry_key() {
-        // A patch declared against the alias identity must win over one
-        // declared against the registry identity — the same precedence
-        // `LockedPackage::lookup_patch` uses (`spec_key()` first). If the
-        // graph hash resolved registry-first, the on-disk bytes (patched
-        // via the alias key) and the dep_path would disagree.
-        let mut g = empty_graph();
-        let mut pkg = mk_pkg("odd-alias", "3.0.1", Some("sha512-A"));
-        pkg.alias_of = Some("is-odd".into());
-        g.packages.insert("odd-alias@3.0.1".into(), pkg);
-
-        let alias_keyed =
-            compute_graph_hashes_with_patches(
-                &g,
-                &|_| false,
-                None,
-                &|name, ver| match (name, ver) {
-                    ("odd-alias", "3.0.1") => Some("alias-patch".to_string()),
-                    ("is-odd", "3.0.1") => Some("registry-patch".to_string()),
-                    _ => None,
-                },
-            );
-        let alias_only = compute_graph_hashes_with_patches(&g, &|_| false, None, &|name, ver| {
-            (name == "odd-alias" && ver == "3.0.1").then(|| "alias-patch".to_string())
-        });
-        assert_eq!(
-            alias_keyed.node_hash["odd-alias@3.0.1"], alias_only.node_hash["odd-alias@3.0.1"],
-            "alias-keyed patch must take precedence over the registry-keyed one"
-        );
+        let hash = |patched: &str| {
+            let patch = |name: &str, _: &str| (name == patched).then(|| "deadbeef".to_string());
+            let hashes = compute_graph_hashes_with_patches(&g, &|_| false, None, &patch);
+            hashes.node_hash["odd-alias@3.0.1"].clone()
+        };
+        assert_ne!(hash("odd-alias"), hash("none"));
+        assert_eq!(hash("is-odd"), hash("none"));
     }
 }

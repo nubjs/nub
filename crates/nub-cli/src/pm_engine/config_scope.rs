@@ -38,7 +38,7 @@ use aube_lockfile::LockfileKind;
 use aube_manifest::PackageJson;
 use aube_util::overrides::{OverrideMap, bun_selector};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Which top-level / namespaced source a dependency-override entry came from.
 /// Preserved un-merged so the per-dialect scoping policy can keep only the
@@ -232,6 +232,12 @@ fn honors_resolutions(role: Role, major: Option<u64>) -> bool {
         Role::Nub => true,
         Role::Npm => false,
     }
+}
+
+/// Whether the package manager of `role` applies the `resolutions` of its project.
+pub(crate) fn reads_resolutions(role: Role, major: Option<u64>, manifest: &PackageJson) -> bool {
+    honors_resolutions(role, major)
+        && (role != Role::Bun || bun_overrides_field(manifest) == "resolutions")
 }
 
 /// The field a new override goes in, one that [`scope_overrides`] keeps.
@@ -491,10 +497,12 @@ fn bun_rules(
 /// The manifest's effective `packageExtensions`, scoped to the active `role`,
 /// plus the top-level field to warn about when it's dropped.
 ///
-/// Top-level `packageExtensions` is a nub-identity neutral field: NO package
-/// manager reads it from `package.json` root (pnpm reads `pnpm.packageExtensions`
-/// / `pnpm-workspace.yaml`; yarn reads `.yarnrc.yml`; npm and bun have no such
-/// feature). So nub honors the top-level home ONLY under its own identity;
+/// Top-level `packageExtensions` is a nub-identity neutral field. pnpm reads
+/// `pnpm.packageExtensions` / `pnpm-workspace.yaml` instead, and yarn reads
+/// `.yarnrc.yml`. npm 12 and Bun 1.4.4 do read the top-level field, with rules of
+/// their own and a record of what they did in the lockfile, so theirs go through
+/// `EngineContext::manifest_extensions`. Here nub honors the top-level home ONLY
+/// under its own identity;
 /// under an npm/pnpm/yarn/bun compat role it applies exactly what the incumbent
 /// would — pnpm's `pnpm.packageExtensions` under pnpm, nothing from the manifest
 /// under npm/yarn/bun (yarn's own extensions ride the `.yarnrc.yml` config
@@ -510,7 +518,10 @@ pub(crate) fn scope_package_extensions(
     role: Role,
     major: Option<u64>,
     manifest: &PackageJson,
-) -> (BTreeMap<String, serde_json::Value>, Option<IgnoredField>) {
+) -> (
+    serde_json::Map<String, serde_json::Value>,
+    Option<IgnoredField>,
+) {
     let object = |v: &serde_json::Value| v.as_object().cloned();
     let top_level = manifest.extra.get("packageExtensions").and_then(object);
     let pnpm_ns = manifest
@@ -519,22 +530,15 @@ pub(crate) fn scope_package_extensions(
         .and_then(|p| p.get("packageExtensions"))
         .and_then(object);
 
-    let mut effective: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let keep = match role {
         // nub identity: the top-level home is nub's neutral surface.
-        Role::Nub => top_level.as_ref(),
+        Role::Nub => top_level.clone(),
         // pnpm compat: mirror pnpm — its branded home, never the top-level one.
-        Role::Pnpm => pnpm_ns
-            .as_ref()
-            .filter(|_| reads_pnpm_manifest_settings(major)),
-        // npm/yarn/bun: no manifest packageExtensions home to mirror.
+        Role::Pnpm => pnpm_ns.filter(|_| reads_pnpm_manifest_settings(major)),
+        // yarn has no home in the manifest, npm's and bun's don't go through here.
         Role::Npm | Role::Yarn | Role::Bun => None,
     };
-    if let Some(obj) = keep {
-        for (k, v) in obj {
-            effective.insert(k.clone(), v.clone());
-        }
-    }
+    let effective = keep.unwrap_or_default();
 
     // Warn iff a top-level block was present under a role that drops it AND the
     // drop actually changes the applied set — a portable repo mirroring the
@@ -598,6 +602,44 @@ pub(crate) fn pnpm_manifest_settings_ignored(
     })
 }
 
+/// The settings in `pnpm-workspace.yaml` that the project's pnpm takes from another file,
+/// unless that file has them.
+pub(crate) fn pnpm_yaml_settings_ignored(root: &Path, manifest: &PackageJson) -> Vec<IgnoredField> {
+    let Ok(Some(yaml)) = super::use_nub::read_workspace_yaml(root) else {
+        return Vec::new();
+    };
+    let npmrc = aube_registry::config::load_npmrc_entries_split(root).project;
+    let ignored = |key: &String| {
+        let (major, minor, patch) = super::pnpm_settings::first_in_yaml(key);
+        let newer = format!("pin pnpm {major}.{minor}.{patch} or later");
+        let fix = if aube_util::PNPM_MANIFEST_SETTINGS.contains(&key.as_str()) {
+            let given = manifest.gives_pnpm_setting(key);
+            (!given).then(|| format!("move it to `pnpm.{key}` in `package.json`, or {newer}"))?
+        } else {
+            let mut settings = aube_settings::all();
+            let meta = settings.find(|it| it.workspace_yaml_keys.contains(&key.as_str()))?;
+            let names = |line: &str| {
+                meta.npmrc_keys
+                    .contains(&aube_settings::npmrc_base_key(line))
+            };
+            if npmrc.iter().any(|(line, _)| names(line)) {
+                return None;
+            }
+            match meta.npmrc_keys.first() {
+                // Nub reads the layout from `.npmrc` under every pnpm.
+                Some(name) if meta.layout => format!("move it to `{name}` in `.npmrc`"),
+                Some(name) => format!("move it to `{name}` in `.npmrc`, or {newer}"),
+                None => newer,
+            }
+        };
+        let field = format!("pnpm-workspace.yaml#{key}").into();
+        Some(IgnoredField { field, fix })
+    };
+    let mut unread = yaml.keys().collect::<Vec<_>>();
+    unread.retain(|key| !aube_manifest::workspace::yaml_setting_counts(key));
+    unread.into_iter().filter_map(ignored).collect()
+}
+
 /// Drop the warning about a field whose every entry the project's
 /// `pnpm-workspace.yaml` repeats: ignoring it changes nothing.
 pub(crate) fn drop_fields_the_workspace_repeats(
@@ -640,8 +682,10 @@ fn package_extensions_fix(role: Role, major: Option<u64>) -> String {
         }
         Role::Pnpm => "move it to `pnpm.packageExtensions`".to_string(),
         Role::Yarn => "move it to `.yarnrc.yml` `packageExtensions`".to_string(),
-        // npm and bun have no package-extensions feature.
-        _ => "remove it, or switch the project to nub".to_string(),
+        Role::Npm => "npm 12 and later do".to_string(),
+        Role::Bun => "Bun 1.4.4 and later do".to_string(),
+        // Never dropped there.
+        Role::Nub => String::new(),
     }
 }
 
@@ -787,6 +831,11 @@ mod tests {
         let warned = (vec!["a: 1".into()], vec!["resolutions".into()]);
         assert_eq!(bun_reads(both("2"), true), warned);
         let empty = json!({"overrides": {}, "resolutions": {"a": "1"}});
+        let applies = |fields: &serde_json::Value| {
+            reads_resolutions(Role::Bun, None, &manifest(&fields.to_string()))
+        };
+        assert!(!applies(&empty));
+        assert!(applies(&json!({"resolutions": {"a": "1"}})));
         assert_eq!(bun_reads(empty, true), (vec![], vec!["resolutions".into()]));
     }
 
@@ -1001,10 +1050,10 @@ mod tests {
             r#"{"name":"t","packageExtensions":{"foo@*":{"dependencies":{"bar":"1.0.0"}}}}"#,
         );
         let (eff, ignored) = scope_package_extensions(Role::Npm, None, &m);
-        assert!(eff.is_empty(), "npm has no packageExtensions home");
+        assert!(eff.is_empty(), "npm's own don't go through here");
         let f = ignored.expect("dropped top-level warns");
         assert_eq!(f.field, "packageExtensions");
-        assert!(f.fix.contains("nub"), "npm fix suggests removing or nub");
+        assert!(f.fix.contains("npm 12"), "an older npm has none");
     }
 
     #[test]

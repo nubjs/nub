@@ -1,7 +1,8 @@
+use crate::allowed_sources::SourceNotAllowedDetails;
 use crate::git_workspace::GitWorkspaceDetails;
-use crate::semver_util::highest_stable_version;
+use crate::semver_util::{highest_stable_version, star_as_latest};
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
-use crate::{AgeGateCause, AgeLimit, ResolveTask};
+use crate::{AgeGateCause, AgeLimit, MinimumReleaseAge, ResolveTask, UndatedVersions};
 use aube_codes::errors::*;
 use aube_registry::Packument;
 
@@ -35,10 +36,15 @@ pub enum Error {
     )]
     UnknownCatalogEntry(Box<CatalogDetails>),
     #[error(
-        "blocked exotic transitive dependency {}@{} from {} (blockExoticSubdeps=true; set blockExoticSubdeps=false to allow trusted git/file/tarball subdeps)",
+        "blocked exotic transitive dependency {}@{} from {} (blockExoticSubdeps=true)",
         .0.name, .0.spec, .0.parent
     )]
     BlockedExoticSubdep(Box<ExoticSubdepDetails>),
+    #[error(
+        "{} can't be installed, because `{}` is `{}`",
+        .0.package(), .0.setting, .0.allow.as_str()
+    )]
+    SourceNotAllowed(Box<SourceNotAllowedDetails>),
     #[error(
         "`{}` asks for the package `{}` by its name in the repository's workspace, which isn't supported. Ask for its directory in the repository instead: `cwd=<directory>` in place of `workspace={}`, or `path:/<directory>` as pnpm spells it",
         .0.spec, .0.workspace, .0.workspace
@@ -65,6 +71,9 @@ pub enum Error {
         .0.importer, .0.dep_name, .0.spec, .0.target, .0.range, .0.target, .0.local_version
     )]
     WorkspaceVersionMismatch(Box<WorkspaceVersionMismatchDetails>),
+    /// npm stops at the rule too. See [`crate::RecordedExtensions`].
+    #[error("{0}")]
+    InvalidPackageExtension(String),
     /// A dependency asks a registry that the project doesn't declare.
     #[error("{0}")]
     MissingNamedRegistry(aube_registry::Error),
@@ -76,6 +85,21 @@ pub enum Error {
         range: String,
         error: Box<Error>,
     },
+    /// The error for a peer that took the version of what the workspace's root has from
+    /// a path.
+    #[error("{1}")]
+    RootPathPeer(Box<RootPathPeerDetails>, Box<Error>),
+}
+
+/// Context attached to a [`Error::RootPathPeer`].
+#[derive(Debug)]
+pub struct RootPathPeerDetails {
+    pub name: String,
+    pub version: String,
+    /// The specifier in the root.
+    pub path: String,
+    /// The package whose peer it is.
+    pub parent: String,
 }
 
 /// Context attached to a `WorkspacePkgNotFound` error.
@@ -180,8 +204,11 @@ pub struct UndatedDetails {
     pub ancestors: Vec<(String, String)>,
     /// Range-satisfying versions the packument carries no publish time for,
     /// sorted newest-first. Shown so the reader can see the range itself
-    /// matched.
+    /// matched. All others where only one of those makes the registry count as
+    /// one without times, see [`UndatedVersions::ByPackage`].
     pub undated: Vec<String>,
+    /// Whether they are refused because `minimumReleaseAgeIgnoreMissingTime` is off.
+    pub by_setting: bool,
 }
 
 #[derive(Debug)]
@@ -212,15 +239,31 @@ pub struct ExoticSubdepDetails {
 }
 
 impl Error {
+    /// Whether the limit for new versions or the trust policy refuses a version.
+    pub(crate) fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::AgeGate(_)
+                | Self::ReleaseAgeMissingTime(_)
+                | Self::TrustDowngrade(_)
+                | Self::TrustCheckMissingTime(_)
+        )
+    }
+
     /// The refusal of a version that `add` picks for the project, before any resolve.
-    pub fn age_gated(name: &str, range: &str, cause: AgeGateCause, limit: AgeLimit) -> Self {
+    pub fn age_gated(
+        name: &str,
+        range: &str,
+        cause: AgeGateCause,
+        age: &MinimumReleaseAge,
+    ) -> Self {
         let (name, range) = (name.to_string(), range.to_string());
         match cause {
             AgeGateCause::TooNew => Self::AgeGate(Box::new(AgeGateDetails {
                 registry_name: name.clone(),
                 name,
                 range,
-                limit,
+                limit: age.limit,
                 importer: String::new(),
                 ancestors: Vec::new(),
                 gated: Vec::new(),
@@ -232,6 +275,7 @@ impl Error {
                 importer: String::new(),
                 ancestors: Vec::new(),
                 undated: Vec::new(),
+                by_setting: age.undated.is_off(),
             })),
         }
     }
@@ -252,13 +296,17 @@ impl miette::Diagnostic for Error {
             Self::UnknownCatalog(_) => ERR_AUBE_UNKNOWN_CATALOG,
             Self::UnknownCatalogEntry(_) => ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
             Self::BlockedExoticSubdep(_) => ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
+            Self::SourceNotAllowed(_) => ERR_AUBE_SOURCE_NOT_ALLOWED,
             Self::GitWorkspaceName(_) => ERR_AUBE_GIT_WORKSPACE_NAME,
             Self::TrustDowngrade(_) => ERR_AUBE_TRUST_DOWNGRADE,
             Self::TrustCheckMissingTime(_) => ERR_AUBE_TRUST_MISSING_TIME,
             Self::WorkspacePkgNotFound(_) => ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
             Self::WorkspaceVersionMismatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
+            Self::InvalidPackageExtension(_) => ERR_AUBE_INVALID_PACKAGE_EXTENSION,
             Self::MissingNamedRegistry(_) => ERR_AUBE_MISSING_NAMED_REGISTRY,
-            Self::UnlinkedSibling { error, .. } => return error.code(),
+            Self::UnlinkedSibling { error, .. } | Self::RootPathPeer(_, error) => {
+                return error.code();
+            }
         }))
     }
 
@@ -273,6 +321,7 @@ impl miette::Diagnostic for Error {
             Self::UnknownCatalog(d) => Some(Box::new(format_unknown_catalog_help(d))),
             Self::UnknownCatalogEntry(d) => Some(Box::new(format_unknown_catalog_entry_help(d))),
             Self::BlockedExoticSubdep(d) => Some(Box::new(format_exotic_subdep_help(d))),
+            Self::SourceNotAllowed(d) => Some(Box::new(format_source_not_allowed_help(d))),
             Self::GitWorkspaceName(d) => Some(Box::new(format_git_workspace_name_help(d))),
             Self::TrustDowngrade(d) => Some(Box::new(format_trust_downgrade_help(d))),
             Self::TrustCheckMissingTime(d) => Some(Box::new(format_trust_missing_time_help(d))),
@@ -285,7 +334,7 @@ impl miette::Diagnostic for Error {
                 target = d.target,
                 range = d.range,
             ))),
-            Self::MissingNamedRegistry(_) => None,
+            Self::InvalidPackageExtension(_) | Self::MissingNamedRegistry(_) => None,
             Self::UnlinkedSibling { name, range, error } => {
                 let range = if range.is_empty() { "*" } else { range };
                 let mut help = format!(
@@ -298,8 +347,25 @@ impl miette::Diagnostic for Error {
                 }
                 Some(Box::new(help))
             }
+            Self::RootPathPeer(d, _) => Some(Box::new(format_root_path_peer_help(d))),
         }
     }
+}
+
+fn format_root_path_peer_help(d: &RootPathPeerDetails) -> String {
+    let RootPathPeerDetails {
+        name,
+        version,
+        path,
+        parent,
+    } = d;
+    format!(
+        "`{name}` is a peer dependency of `{parent}`. The workspace's root has it from `{path}`, \
+         and pnpm gives a path only to the project that declares it. Other projects get \
+         `{name}@{version}` from the registry. To use yours, declare `{name}` in the project \
+         that needs it too, or make it a package of the workspace and depend on it with \
+         `workspace:*` in the root."
+    )
 }
 
 fn format_workspace_pkg_not_found_help(d: &WorkspacePkgNotFoundDetails) -> String {
@@ -443,6 +509,7 @@ fn range_names_prerelease(range: &str) -> bool {
 /// Falls back to the raw input when nothing matches — callers treat a
 /// subsequent semver parse failure as "skip, best-effort".
 fn resolve_dist_tag_range(packument: &Packument, range_str: &str) -> String {
+    let range_str = star_as_latest(packument, range_str);
     if let Some(tagged) = packument.dist_tags.get(range_str) {
         tagged.clone()
     } else if range_str == "latest"
@@ -505,8 +572,13 @@ pub(crate) fn build_age_gate(
 pub(crate) fn build_release_age_missing_time(
     task: &ResolveTask,
     packument: &Packument,
+    rule: UndatedVersions,
 ) -> UndatedDetails {
-    let (_, undated) = satisfying_versions(task, packument);
+    let (_, mut undated) = satisfying_versions(task, packument);
+    if undated.is_empty() {
+        let versions = packument.versions.keys().cloned();
+        undated.extend(versions.filter(|version| !packument.time.contains_key(version)));
+    }
     UndatedDetails {
         name: task.name.clone(),
         registry_name: task.registry_name().to_string(),
@@ -514,6 +586,7 @@ pub(crate) fn build_release_age_missing_time(
         importer: task.importer.clone(),
         ancestors: task.ancestors.to_vec(),
         undated,
+        by_setting: rule.is_off(),
     }
 }
 
@@ -529,7 +602,14 @@ fn format_no_match_help(d: &NoMatchDetails) -> String {
             d.range
         ));
     }
-    if d.available.is_empty() {
+    let is_the_projects =
+        d.ancestors.is_empty() || (d.original_spec.as_ref()).is_some_and(|orig| orig != &d.range);
+    if is_the_projects && d.range.starts_with("patch:") {
+        s.push_str(&format!(
+            "only Yarn 2+ reads a `patch:` range. `{}` moves it to patchedDependencies, and so does a switch to npm 12, pnpm, or Bun",
+            aube_util::cmd("pm use nub")
+        ));
+    } else if d.available.is_empty() {
         if d.total_versions == 0 {
             s.push_str("packument has no versions — check that the package exists on the configured registry");
         } else {
@@ -620,7 +700,7 @@ fn format_undated_help(d: &UndatedDetails) -> String {
     push_chain(&mut s, &d.ancestors, &d.name);
     if !d.undated.is_empty() {
         s.push_str(&format!(
-            "undated matching versions: {}\n",
+            "undated versions: {}\n",
             d.undated
                 .iter()
                 .take(5)
@@ -633,6 +713,9 @@ fn format_undated_help(d: &UndatedDetails) -> String {
         "the minimumReleaseAge window is checked against the registry's `time` metadata, which \
          omits these versions — no window would admit them\n",
     );
+    if d.by_setting {
+        s.push_str("`minimumReleaseAgeIgnoreMissingTime` is off, which refuses them\n");
+    }
     s.push_str(
         "to proceed: unset `registry-supports-time-field` if it is on (it suppresses the \
          full-packument fetch that carries `time`), check the registry config in .npmrc, add `",
@@ -752,8 +835,34 @@ fn format_exotic_subdep_help(d: &ExoticSubdepDetails) -> String {
     push_importer(&mut s, &d.importer);
     push_chain(&mut s, &d.ancestors, &d.name);
     s.push_str(&format!(
-        "to allow: either pin `{}` in your root package.json (moves the exotic spec out of the transitive graph), or set `blockExoticSubdeps=false` in .npmrc / settings.toml to trust every transitive git/file/tarball dep",
-        d.name
+        "to install another version instead: add an override for `{}`\nto allow every such dependency: run `{} blockExoticSubdeps false`",
+        d.name,
+        aube_util::cmd("config set")
+    ));
+    s
+}
+
+fn format_source_not_allowed_help(d: &SourceNotAllowedDetails) -> String {
+    let mut s = String::new();
+    push_importer(&mut s, &d.importer);
+    push_chain(&mut s, &d.ancestors, &d.name);
+    let what = match d.setting {
+        "allow-git" => "git dependencies",
+        "allow-remote" => "dependencies on a URL",
+        "allow-file" => "dependencies on an archive",
+        _ => "dependencies on a folder",
+    };
+    if matches!(d.setting, "allow-git" | "allow-remote") && d.allow == aube_util::Allow::None {
+        s.push_str(&format!("npm 12 takes no {what} by default\n"));
+    }
+    let (whose, value) = match d.by_project {
+        true => ("this project's own ", "root"),
+        false => ("all ", "all"),
+    };
+    s.push_str(&format!(
+        "to allow {whose}{what}: run `{} {} {value}`",
+        aube_util::cmd("config set"),
+        d.setting
     ));
     s
 }

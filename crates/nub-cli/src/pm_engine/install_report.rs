@@ -62,6 +62,10 @@ pub(super) enum Source {
     /// from their own config — nothing in it asked, and the trigger is a
     /// transitive fact about something they depend on.
     IncompatiblePackage(String),
+    /// See [`FolderLinks::InProject`].
+    NoLinksToStore,
+    /// See [`FolderLinks::Nowhere`].
+    NoFolderLinks,
 }
 
 /// Whether a raw setting string is the engine's idea of true.
@@ -147,6 +151,8 @@ impl fmt::Display for Source {
                 "global virtual store auto-disabled in {} projects",
                 toolchain_display_name(name)
             ),
+            Source::NoLinksToStore => f.write_str("links to the shared store don't work"),
+            Source::NoFolderLinks => f.write_str("links don't work in this folder"),
         }
     }
 }
@@ -206,6 +212,18 @@ pub(super) struct SourceIndex {
     /// always. Reading it once at `load`, where every other tier is also
     /// snapshotted, makes the layout decision a pure function of this struct.
     ci: bool,
+    folder_links: FolderLinks,
+}
+
+/// Where the folder links of the isolated layout work. If they don't, the engine makes
+/// another layout, unless somebody chose this one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderLinks {
+    Everywhere,
+    /// Not to the shared store, which leaves a store in the project.
+    InProject,
+    /// Which leaves the flat layout.
+    Nowhere,
 }
 
 impl SourceIndex {
@@ -264,7 +282,7 @@ impl SourceIndex {
             })
         });
         let context = aube_util::engine_context();
-        Self {
+        let mut index = Self {
             cli: cli.to_vec(),
             env: aube_settings::values::capture_env(),
             workspace_yaml,
@@ -280,7 +298,51 @@ impl SourceIndex {
                 context.read_bun_config,
             ),
             ci: aube_util::env::is_ci(),
+            folder_links: FolderLinks::Everywhere,
             project_config: context.project_config_settings.clone(),
+        };
+        index.folder_links = index.find_folder_links(cwd);
+        index
+    }
+
+    /// Asks the drive only when the answer can matter: the layout is one of links, and
+    /// the last install left no package that is there by one.
+    fn find_folder_links(&self, cwd: &Path) -> FolderLinks {
+        let chosen = |setting| {
+            self.resolve(setting)
+                .filter(|(_, source)| *source != Some(Source::Default))
+        };
+        let (layout, _) = layout_row(self);
+        let shared = layout == "global-virtual-store";
+        if layout == "hoisted" || shared && chosen("enableGlobalVirtualStore").is_some() {
+            return FolderLinks::Everywhere;
+        }
+        let modules = cwd.join("node_modules");
+        let virtual_store = self
+            .resolve("virtualStoreDir")
+            .map_or_else(|| modules.clone(), |(dir, _)| cwd.join(dir));
+        let linked = std::fs::read_dir(virtual_store).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let is_package =
+                    !name.as_encoded_bytes().starts_with(b".") && name != "node_modules";
+                let by_link = || entry.file_type().is_ok_and(|it| it.is_symlink());
+                is_package && (!shared || by_link())
+            })
+        });
+        let work = |to: &Path| aube_linker::sys::probe_dir_links(&modules, to).unwrap_or(false);
+        if linked || shared && work(&aube::commands::global_virtual_store_dir(cwd)) {
+            FolderLinks::Everywhere
+        } else if work(&modules) {
+            if shared {
+                FolderLinks::InProject
+            } else {
+                FolderLinks::Everywhere
+            }
+        } else if chosen("nodeLinker").is_some() {
+            FolderLinks::Everywhere
+        } else {
+            FolderLinks::Nowhere
         }
     }
 
@@ -325,16 +387,10 @@ impl SourceIndex {
         // Match the resolver's alias priority first, then its most-recent value
         // rule within that alias. An invalid boolean masks its env tier and lets
         // a lower tier decide; it must not be credited to a different alias.
-        for var in meta.env_vars.iter().rev() {
-            if !aube_util::env::branded_env_alias_enabled(var) {
-                continue;
-            }
-            if let Some((_, value)) = self.env.iter().rev().find(|(key, _)| key == var) {
-                if let Some(value) = readable_value(meta, value) {
-                    return Some((value, Some(Source::Env((*var).to_string()))));
-                }
-                break;
-            }
+        if let Some((var, raw)) = aube_settings::values::env_source(setting, &self.env)
+            && let Some(value) = readable_value(meta, raw)
+        {
+            return Some((value, Some(Source::Env(var.to_string()))));
         }
         if let Some((_, raw)) = self
             .project_config
@@ -632,6 +688,9 @@ fn layout_row(index: &SourceIndex) -> (String, Option<Source>) {
     if linker != "isolated" {
         return (linker, linker_source);
     }
+    if index.folder_links == FolderLinks::Nowhere {
+        return ("hoisted".to_string(), Some(Source::NoFolderLinks));
+    }
     // Then the four routes to a project-local store, in the order the engine
     // settles them; the first that fires owns both the word and the note.
     if let Some((shared, source)) = index.resolve("enableGlobalVirtualStore") {
@@ -649,6 +708,9 @@ fn layout_row(index: &SourceIndex) -> (String, Option<Source>) {
     }
     match gvs_incompatible_package(index) {
         Some(name) => isolated(Some(Source::IncompatiblePackage(name))),
+        None if index.folder_links == FolderLinks::InProject => {
+            isolated(Some(Source::NoLinksToStore))
+        }
         None => ("global-virtual-store".to_string(), None),
     }
 }
@@ -936,6 +998,7 @@ pub(super) fn register(output: OutputFlags) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pm_engine::EngineGuard;
 
     fn plain(text: &str) -> String {
         console::strip_ansi_codes(text).to_string()
@@ -974,39 +1037,7 @@ mod tests {
             declared_packages: Vec::new(),
             branded_layout_ignored: false,
             ci: false,
-        }
-    }
-
-    fn engine_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::pm_engine::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    /// Holds the engine lock and restores the process-global engine context on
-    /// DROP, not by a statement at the end: the asserts in between can panic, and
-    /// a tail restore would leave every later test in this binary reading the
-    /// postures this one set. Since every holder takes the lock with
-    /// `unwrap_or_else(into_inner)`, they proceed on that corrupted state rather
-    /// than failing — one real failure would spray unrelated ones and bury which
-    /// test actually broke.
-    struct EngineGuard {
-        context: std::sync::Arc<aube_util::EngineContext>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl EngineGuard {
-        fn take() -> Self {
-            Self {
-                _lock: engine_lock(),
-                context: aube_util::engine_context(),
-            }
-        }
-    }
-
-    impl Drop for EngineGuard {
-        fn drop(&mut self) {
-            aube_util::set_engine_context(self.context.clone());
+            folder_links: FolderLinks::Everywhere,
         }
     }
 
@@ -1205,6 +1236,29 @@ mod tests {
             layout_row(&in_ci),
             ("isolated".to_string(), Some(Source::Ci))
         );
+
+        for (folder_links, ci, layout, why) in [
+            (
+                FolderLinks::Nowhere,
+                false,
+                "hoisted",
+                Source::NoFolderLinks,
+            ),
+            (FolderLinks::Nowhere, true, "hoisted", Source::NoFolderLinks),
+            (
+                FolderLinks::InProject,
+                false,
+                "isolated",
+                Source::NoLinksToStore,
+            ),
+        ] {
+            let on_drive = SourceIndex {
+                folder_links,
+                ci,
+                ..empty_index()
+            };
+            assert_eq!(layout_row(&on_drive), (layout.to_string(), Some(why)));
+        }
     }
 
     /// The tiers this module reads are raw text, and the engine's `parse_bool`
@@ -1576,7 +1630,7 @@ mod tests {
     /// notice the sort disappearing; this goes through the recording path.
     #[test]
     fn a_recorded_plan_is_ordered_regardless_of_insertion() {
-        let _guard = engine_lock();
+        let _guard = EngineGuard::take();
         struct RestorePlan(Vec<Materialized>);
         impl Drop for RestorePlan {
             fn drop(&mut self) {

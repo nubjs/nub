@@ -21,6 +21,8 @@ pub const WARN_AUBE_IGNORED_BUILD_SCRIPTS: &str = "WARN_AUBE_IGNORED_BUILD_SCRIP
 pub const WARN_AUBE_DEFAULT_TRUST_BUILDS: &str = "WARN_AUBE_DEFAULT_TRUST_BUILDS";
 #[rustfmt::skip] pub const WARN_AUBE_BUILD_NOT_ATTEMPTED: &str = "WARN_AUBE_BUILD_NOT_ATTEMPTED";
 #[rustfmt::skip] pub const WARN_AUBE_OPTIONAL_BUILD_FAILED: &str = "WARN_AUBE_OPTIONAL_BUILD_FAILED";
+pub const WARN_AUBE_EARLIER_BUILD_KEPT: &str = "WARN_AUBE_EARLIER_BUILD_KEPT";
+#[rustfmt::skip] pub const WARN_AUBE_JAIL_LIMITS_ONLY_VARIABLES: &str = "WARN_AUBE_JAIL_LIMITS_ONLY_VARIABLES";
 #[rustfmt::skip] pub const WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED: &str = "WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED";
 pub const WARN_AUBE_DEPRECATED_PACKAGE: &str = "WARN_AUBE_DEPRECATED_PACKAGE";
 pub const WARN_AUBE_DEPRECATED_PACKAGE_SUMMARY: &str = "WARN_AUBE_DEPRECATED_PACKAGE_SUMMARY";
@@ -35,6 +37,7 @@ pub const WARN_AUBE_DELTA_INVALIDATE_FAILED: &str = "WARN_AUBE_DELTA_INVALIDATE_
 pub const WARN_AUBE_GVS_INCOMPATIBLE: &str = "WARN_AUBE_GVS_INCOMPATIBLE";
 pub const WARN_AUBE_GVS_MODE_CHANGED: &str = "WARN_AUBE_GVS_MODE_CHANGED";
 pub const WARN_AUBE_GVS_CROSS_VOLUME: &str = "WARN_AUBE_GVS_CROSS_VOLUME";
+pub const WARN_AUBE_FOLDER_LINKS_UNSUPPORTED: &str = "WARN_AUBE_FOLDER_LINKS_UNSUPPORTED";
 #[rustfmt::skip] pub const WARN_AUBE_QUARANTINE_STRIP_FAILED: &str = "WARN_AUBE_QUARANTINE_STRIP_FAILED";
 pub const WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED: &str = "WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED";
 
@@ -43,6 +46,7 @@ pub const WARN_AUBE_INVALID_CONCURRENCY: &str = "WARN_AUBE_INVALID_CONCURRENCY";
 pub const WARN_AUBE_INVALID_TRUST_POLICY: &str = "WARN_AUBE_INVALID_TRUST_POLICY";
 pub const WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION: &str =
     "WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION";
+pub const WARN_AUBE_IGNORED_PACKAGE_EXTENSION: &str = "WARN_AUBE_IGNORED_PACKAGE_EXTENSION";
 pub const WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE: &str =
     "WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE";
 pub const WARN_AUBE_RELEASE_AGE_MISSING_TIME: &str = "WARN_AUBE_RELEASE_AGE_MISSING_TIME";
@@ -50,7 +54,6 @@ pub const WARN_AUBE_OVERRIDE_MISSING_DEP: &str = "WARN_AUBE_OVERRIDE_MISSING_DEP
 pub const WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED: &str =
     "WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED";
 pub const WARN_AUBE_UNUSED_PATCH: &str = "WARN_AUBE_UNUSED_PATCH";
-pub const WARN_AUBE_INVALID_PEER_PATTERN: &str = "WARN_AUBE_INVALID_PEER_PATTERN";
 pub const WARN_AUBE_INVALID_SAVE_PREFIX: &str = "WARN_AUBE_INVALID_SAVE_PREFIX";
 pub const WARN_AUBE_CONCURRENCY_ENV_INVALID: &str = "WARN_AUBE_CONCURRENCY_ENV_INVALID";
 pub const WARN_AUBE_MANAGED_CONFIG_ENFORCED: &str = "WARN_AUBE_MANAGED_CONFIG_ENFORCED";
@@ -114,6 +117,7 @@ pub const WARN_AUBE_LOCKFILE_MERGE_CONFLICT: &str = "WARN_AUBE_LOCKFILE_MERGE_CO
 pub const WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED: &str = "WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED";
 pub const WARN_AUBE_LOCKFILE_CONFLICT_MARKERS: &str = "WARN_AUBE_LOCKFILE_CONFLICT_MARKERS";
 pub const WARN_AUBE_LOCKFILE_IGNORED: &str = "WARN_AUBE_LOCKFILE_IGNORED";
+pub const WARN_AUBE_PROJECT_NOT_IN_LOCKFILE: &str = "WARN_AUBE_PROJECT_NOT_IN_LOCKFILE";
 pub const WARN_AUBE_YARN_BERRY_UNSUPPORTED: &str = "WARN_AUBE_YARN_BERRY_UNSUPPORTED";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE: &str = "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE";
 pub const WARN_AUBE_GIT_COMMIT_GONE: &str = "WARN_AUBE_GIT_COMMIT_GONE";
@@ -126,6 +130,7 @@ pub const WARN_AUBE_LOCKFILE_LEGACY_INCOMPLETE_GRAPH: &str =
     "WARN_AUBE_LOCKFILE_LEGACY_INCOMPLETE_GRAPH";
 pub const WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED: &str =
     "WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED";
+pub const WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED: &str = "WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED";
 
 // ── global installs ─────────────────────────────────────────────────
 pub const WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION: &str = "WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION";
@@ -257,6 +262,18 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: None,
     },
     CodeMeta {
+        name: WARN_AUBE_EARLIER_BUILD_KEPT,
+        category: category::INSTALL_LIFECYCLE,
+        description: "A dependency's build scripts failed where a build by an earlier version of aube exists. That version could run them on another Node than the project's, so its builds are made again once. The install keeps the earlier build and goes on, and the next one tries again. The warning goes away once the scripts have run, for example with network access.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_JAIL_LIMITS_ONLY_VARIABLES,
+        category: category::INSTALL_LIFECYCLE,
+        description: "An install with `jailBuilds` ran a dependency's script on Windows. There the jail only keeps environment variables back and gives the script a temporary home. It limits neither files nor the network, as it does on macOS and Linux. Printed once per install, and only when a script runs.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED,
         category: category::INSTALL_LIFECYCLE,
         description: "Jailed builds were requested but node-gyp could not be prepared for them (a jailed script cannot bootstrap it itself). The install continues: builds that don't use node-gyp are unaffected, and one that does will fail with node-gyp's own error.",
@@ -341,6 +358,12 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: None,
     },
     CodeMeta {
+        name: WARN_AUBE_FOLDER_LINKS_UNSUPPORTED,
+        category: category::INSTALL_LIFECYCLE,
+        description: "Links between folders don't work on this drive, so packages are installed in a layout that needs none: flat, or in the project where only the shared store is out of reach.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED,
         category: category::STORE,
         description: "A global virtual-store entry disappeared while a prune plan was being built; the preview skipped it.",
@@ -369,6 +392,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION,
         category: category::SETTINGS_CONFIG,
         description: "A bundled package-extension entry was malformed and skipped.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_IGNORED_PACKAGE_EXTENSION,
+        category: category::SETTINGS_CONFIG,
+        description: "A `packageExtensions` entry of a Bun project was malformed and skipped, as Bun does.",
         exit_code: None,
     },
     CodeMeta {
@@ -402,15 +431,9 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: None,
     },
     CodeMeta {
-        name: WARN_AUBE_INVALID_PEER_PATTERN,
-        category: category::SETTINGS_CONFIG,
-        description: "A `peerDependencyRules` pattern was unparseable and skipped.",
-        exit_code: None,
-    },
-    CodeMeta {
         name: WARN_AUBE_INVALID_SAVE_PREFIX,
         category: category::SETTINGS_CONFIG,
-        description: "`save-prefix` was something other than `^`, `~`, or empty. Falling back to `^`.",
+        description: "`save-prefix` was something other than `^`, `~`, `=`, or empty. Falling back to `^`.",
         exit_code: None,
     },
     CodeMeta {
@@ -453,7 +476,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_WORKSPACE_PACKAGE_MISSING_NAME,
         category: category::UPDATE_PRERELEASE,
-        description: "A discovered workspace package had no `name` field, so update skipped local workspace version registration for it.",
+        description: "A workspace package has no `name`: `update` can't match a dependency to it, and in a Bun project nothing is installed for it.",
         exit_code: None,
     },
     // Audit / npmrc
@@ -645,7 +668,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_TRUST_DOWNGRADE_SKIPPED,
         category: category::RESOLVER,
-        description: "`trustPolicy=no-downgrade` refused the version the range would otherwise resolve to, so an older satisfying version that keeps its trust evidence was installed instead.",
+        description: "`trustPolicy=no-downgrade` refused the version the range would otherwise resolve to, so an older satisfying version that keeps its trust evidence was installed instead. Where there is none, pnpm 12 leaves an optional dependency out.",
         exit_code: None,
     },
     // Lockfile
@@ -671,6 +694,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_LOCKFILE_IGNORED,
         category: category::LOCKFILE,
         description: "The active lockfile can't be read, and `--no-frozen-lockfile`, `--force` or `preferFrozenLockfile: false` asked for a new one, so aube resolved without it.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_PROJECT_NOT_IN_LOCKFILE,
+        category: category::LOCKFILE,
+        description: "Bun before 1.4.4 left a workspace project out of `bun.lock`, because the root project has a registry package of the same name. As in Bun, a frozen install takes the lockfile and installs nothing for that project.",
         exit_code: None,
     },
     CodeMeta {
@@ -725,6 +754,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED,
         category: category::LOCKFILE,
         description: "The project pins pnpm 11 or later (`devEngines.packageManager`, or a v12+ `packageManager` field) but the pinned pnpm could not be resolved, so `pnpm-lock.yaml` does not record it in `packageManagerDependencies`. pnpm's `--frozen-lockfile` refuses such a lockfile; the next install retries.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED,
+        category: category::LOCKFILE,
+        description: "A lockfile-only install could not fetch the packages that bundle dependencies, so the npm lockfile it wrote has no `inBundle` entries for what they bundle.",
         exit_code: None,
     },
     // Global installs

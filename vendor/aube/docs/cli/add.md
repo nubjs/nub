@@ -64,12 +64,16 @@ Add a dependency
 - **`--save-peer`** — Add as a peer dependency (written to `peerDependencies` in package.json).
 
   By convention you usually pair this with `--save-dev` so the peer is also installed for local development; that's what pnpm does.
+- **`--save-prefix <PREFIX>`** — Save a new version with `^`, `~`, or `=` in front, or with nothing.
+
+  Overrides the `save-prefix` setting. A range you type yourself or already have in `package.json` keeps its own.
 - **`--save-types`** — Also save the matching `@types/*` package to `devDependencies`.
 
   For each registry package that ships no TypeScript types, looks up its DefinitelyTyped package (`@scope/pkg` becomes `@types/scope__pkg`) and saves its newest release on the same major version. Nothing is added for a package that declares `types`, `typings` or a `types` condition on its root export, for an `@types/*` package, when the project already lists the `@types` package, or when the registry has no matching release.
 - **`--save-workspace-protocol`** — Force the manifest specifier into `workspace:` form for this invocation, overriding `saveWorkspaceProtocol` from the workspace yaml / `.npmrc` / env.
 
   Only meaningful when `linkWorkspacePackages` (or a workspace sibling already exists for the named package). With this flag the entry written to `package.json` is `workspace:^` (rolling) or `workspace:^<version>` (pinned), depending on the resolved `saveWorkspaceProtocol` value.
+- **`--tilde`** — Same as `--save-prefix=~`.
 - **`-w --workspace`** — Add the dependency to the workspace root's `package.json`.
 
   Applies regardless of the current working directory: walks up from cwd looking for `aube-workspace.yaml`, `pnpm-workspace.yaml`, or a `package.json` with a `workspaces` field and runs the add against that directory.

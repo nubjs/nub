@@ -109,6 +109,20 @@ pub struct GitSource {
 }
 
 impl GitSource {
+    /// Whether `resolved` has only the first digits of a commit. `bun.lock` keeps seven of
+    /// a GitHub one, and so does a lockfile that was made from it.
+    pub fn is_cut_short(&self) -> bool {
+        self.resolved.len() < 40
+    }
+
+    /// Whether a hash beside this commit in `pnpm-lock.yaml` or `nub.lock` is of an archive
+    /// that an install downloads. pnpm writes none there and ignores one. Nub keeps Bun's
+    /// beside the first digits of a commit, and its own for a directory in a repository. Any
+    /// other is of what npm packed itself: switches from `package-lock.json` copied it.
+    pub fn is_hashed(&self) -> bool {
+        self.subpath.is_some() || self.is_cut_short()
+    }
+
     /// Whether both are at one commit of one repository, however its address is spelled.
     /// A fork has the commits of the repository it came from.
     pub fn same_commit(&self, other: &Self) -> bool {
@@ -323,6 +337,21 @@ impl LocalSource {
             LocalSource::Exec(_) => LocalSource::Exec(path),
             LocalSource::Git(_) | LocalSource::RemoteTarball(_) => self.clone(),
         }
+    }
+
+    /// The source that `spec` names in the folder `declared_from`, with the path that a
+    /// lockfile of the project at `project_root` has for it. [`Self::parse`] keeps the path as
+    /// it is spelled, and that one compares with nothing in a lockfile.
+    pub fn declared(spec: &str, declared_from: &Path, project_root: &Path) -> Option<Self> {
+        let source = Self::parse(spec, declared_from)?;
+        Some(source.rebase(declared_from, project_root))
+    }
+
+    /// Whether this one, from a lockfile, has the path of `asked`, which is from
+    /// [`Self::declared`]. Nub up to 0.11.8 recorded an absolute path as it was written.
+    pub fn has_path_of(&self, asked: &Self, project_root: &Path) -> bool {
+        let here = self.rebase(project_root, project_root);
+        here.path().is_some() && asked.path().is_some() && here.pnpm_path() == asked.pnpm_path()
     }
 
     /// Internal FS-safe dep_path used as the key in
@@ -629,7 +658,7 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
 }
 
 /// `user@host:path` as the `ssh://user@host/path` it is short for, on any host.
-fn scp_as_ssh_url(address: &str) -> Option<String> {
+pub(crate) fn scp_as_ssh_url(address: &str) -> Option<String> {
     let (login, path) = address.split_once(':')?;
     login.contains('@').then(|| format!("ssh://{login}/{path}"))
 }
@@ -1226,6 +1255,27 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The inverse of [`percent_decode`], as JavaScript's `querystring.escape`.
+pub(crate) fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        match byte {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => out.push(byte.into()),
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => out.push(byte.into()),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Whether the archive of `name` at `version` is somewhere else than where every
+/// registry has one by default, below its own address.
+pub fn registry_tarball_url_is_not_derivable(name: &str, version: &str, url: &str) -> bool {
+    let basename = name.rsplit('/').next().unwrap_or(name);
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    !path.ends_with(&format!("/-/{basename}-{version}.tgz"))
+}
+
 /// `source` narrowed to the directory `spec` declares inside the repository.
 /// yarn.lock v1 has no field for that directory, and older Nub versions left it
 /// out of bun.lock, so the entry alone names the repository root. Both files
@@ -1439,16 +1489,6 @@ pub fn names_git_subpath(lockfile: &str) -> bool {
             .unwrap_or_default();
         let fragment = parse_git_fragment(fragment);
         fragment.subpath.is_some() || fragment.workspace.is_some()
-    })
-}
-
-/// Whether the `lockfile` text holds a git package, which is at a commit or at the
-/// first digits of one.
-pub fn names_git_commit(lockfile: &str) -> bool {
-    lockfile.match_indices('#').any(|(at, _)| {
-        let fragment = &lockfile[at + 1..];
-        let commit = fragment.strip_prefix("commit=").unwrap_or(fragment);
-        commit.bytes().take_while(u8::is_ascii_hexdigit).count() >= 7
     })
 }
 

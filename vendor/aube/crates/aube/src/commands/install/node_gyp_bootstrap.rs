@@ -35,7 +35,8 @@
 //! serializes concurrent bootstraps across processes and stays
 //! disjoint from the outer install's lock. The fast-path existence
 //! check short-circuits every subsequent invocation.
-use miette::{IntoDiagnostic, WrapErr, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{WrapErr, miette};
 use std::path::{Path, PathBuf};
 
 /// Major-version pin. Bumping the bucket invalidates the cache and

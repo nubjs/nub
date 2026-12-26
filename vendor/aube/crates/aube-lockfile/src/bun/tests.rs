@@ -1,7 +1,6 @@
-use super::{
-    jsonc::strip_jsonc, parse, raw::is_integrity_hash, records_peers, source::split_ident, write,
-};
+use super::{jsonc::strip_jsonc, parse, raw::is_integrity_hash, source::split_ident, write};
 use crate::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -940,7 +939,7 @@ fn test_write_byte_identical_bin_after_platform_filters() {
     }},
   }},
   "packages": {{
-    "esbuild": ["esbuild@0.21.0", "", {{ "os": ["darwin", "linux"], "cpu": ["arm64", "x64"], "bin": {{ "esbuild": "bin/esbuild" }} }}, "{sri}"],
+    "esbuild": ["esbuild@0.21.0", "", {{ "os": [ "linux", "darwin", ], "cpu": [ "x64", "arm64", ], "bin": {{ "esbuild": "bin/esbuild" }} }}, "{sri}"],
   }}
 }}
 "#
@@ -963,6 +962,283 @@ fn test_write_byte_identical_bin_after_platform_filters() {
         written, original,
         "per-package meta field order (os/cpu/libc then bin) drifted from bun's output"
     );
+}
+
+/// What bun 1.5.0 wrote for packages that declare each of these.
+#[test]
+fn platforms_are_recorded_as_bun_records_them() {
+    use super::platform::{CPU, OS, recorded, recorded_libc};
+    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+    for (declared, expected) in [
+        (&["darwin"][..], json!("darwin")),
+        (&["darwin", "linux"], json!(["linux", "darwin"])),
+        (&["linux", "!darwin"], json!("linux")),
+        (&["linux", "netbsd"], json!("linux")),
+        (&["netbsd"], json!("none")),
+        (&["!win32"], json!("!win32")),
+        (&["!win32", "!aix"], json!(["!aix", "!win32"])),
+        // The refused names are written unless the allowed ones are fewer.
+        (
+            &["darwin", "linux", "win32", "freebsd"],
+            json!(["!aix", "!sunos", "!android", "!openbsd"]),
+        ),
+        (
+            &["darwin", "linux", "win32", "freebsd", "openbsd"],
+            json!(["!aix", "!sunos", "!android"]),
+        ),
+        // Every platform is allowed.
+        (&[], json!(null)),
+        (&["any"], json!(null)),
+        (&["!netbsd"], json!(null)),
+        (OS, json!(null)),
+    ] {
+        let recorded = recorded(OS, &list(declared)).unwrap_or_default();
+        assert_eq!(recorded, expected, "os {declared:?}");
+    }
+    for (declared, expected) in [
+        (&["arm64", "x64"][..], json!(["x64", "arm64"])),
+        (&["!arm", "!ia32"], json!(["!arm", "!ia32"])),
+        (&["riscv64"], json!("none")),
+    ] {
+        let recorded = recorded(CPU, &list(declared)).unwrap_or_default();
+        assert_eq!(recorded, expected, "cpu {declared:?}");
+    }
+    for (declared, expected) in [
+        (&["glibc"][..], json!("glibc")),
+        (&["!musl"], json!("glibc")),
+        (&["glibc", "musl"], json!(null)),
+        (&[], json!(null)),
+    ] {
+        let recorded = recorded_libc(&list(declared)).unwrap_or_default();
+        assert_eq!(recorded, expected, "libc {declared:?}");
+    }
+}
+
+/// bun takes a package's platforms from the registry alone, and goes by what an entry
+/// says, so a required archive has none, whatever its manifest declares. An optional one
+/// does, in bun's form, or a frozen install would download those of every system.
+#[test]
+fn an_archives_platforms_are_recorded_only_if_it_is_optional() {
+    let sri = fake_sri('a');
+    let lock = |archive_meta: &str| {
+        format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "archive": "./archive.tgz",
+        "registry": "1.0.0",
+      }},
+    }},
+  }},
+  "packages": {{
+    "archive": ["archive@./archive.tgz", {archive_meta}, "{sri}"],
+
+    "registry": ["registry@1.0.0", "", {{ "os": "linux", "cpu": "x64", "libc": "glibc" }}, "{sri}"],
+  }}
+}}
+"#
+        )
+    };
+    let manifest = aube_manifest::PackageJson {
+        name: Some("root".to_string()),
+        dependencies: [("archive", "./archive.tgz"), ("registry", "1.0.0")]
+            .map(|(name, spec)| (name.to_string(), spec.to_string()))
+            .into(),
+        ..Default::default()
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), lock(r#"{ "os": ["linux"] }"#)).unwrap();
+    let mut graph = parse(file.path()).unwrap();
+    for (optional, archive_meta) in [(false, "{}"), (true, r#"{ "os": "linux" }"#)] {
+        for pkg in graph.packages.values_mut() {
+            pkg.optional = optional;
+        }
+        write(file.path(), &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(file.path()).unwrap();
+        assert_eq!(written, lock(archive_meta), "optional: {optional}");
+    }
+}
+
+/// Bun lists what a package's tarball ships below the package, and marks what its
+/// `bundleDependencies` name. It installs none of that, but would anywhere else.
+#[test]
+fn what_a_tarball_ships_stays_below_its_package() {
+    let sri = fake_sri('a');
+    let lock = |entries: &[(&str, &str)]| {
+        let entries = entries.iter().map(|(key, meta)| {
+            let (key, version) = key.split_once(' ').unwrap();
+            let name = super::source::bun_key_to_alias_name(key);
+            format!(r#"    "{key}": ["{name}@{version}", "", {meta}, "{sri}"],"#)
+        });
+        let entries: Vec<String> = entries.collect();
+        format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "bundler": "1.0.0",
+        "deep": "1.1.0",
+        "y": "2.0.0",
+        "z": "2.0.0",
+      }},
+    }},
+  }},
+  "packages": {{
+{}
+  }}
+}}
+"#,
+            entries.join("\n\n")
+        )
+    };
+    const LISTS_ALL: &str =
+        r#"{ "dependencies": { "@s/in": "^1.0.0", "deep": "^1.0.0", "z": "^1.0.0" } }"#;
+    const OF_DEEP: &str = r#"{ "dependencies": { "y": "^1.0.0", "z": "^3.0.0" } }"#;
+    const NEEDS_Y_2: &str = r#"{ "dependencies": { "y": "^2.0.0" } }"#;
+    let of_bun = [
+        ("bundler 1.0.0", LISTS_ALL),
+        ("deep 1.1.0", OF_DEEP),
+        ("y 2.0.0", "{}"),
+        ("z 2.0.0", "{}"),
+        (
+            "bundler/@s/in 1.0.0",
+            r#"{ "bundled": true, "bin": { "in": "in.js" } }"#,
+        ),
+        (
+            "bundler/deep 1.1.0",
+            r#"{ "dependencies": { "y": "^1.0.0", "z": "^3.0.0" }, "bundled": true }"#,
+        ),
+        ("bundler/y 1.0.0", "{}"),
+        ("bundler/z 1.0.0", NEEDS_Y_2),
+        ("deep/y 1.0.0", "{}"),
+        ("deep/z 3.0.0", "{}"),
+        ("bundler/deep/z 3.0.0", "{}"),
+        ("bundler/z/y 2.0.0", "{}"),
+    ];
+    let manifest = json!({
+        "name": "root",
+        "dependencies": { "bundler": "1.0.0", "deep": "1.1.0", "y": "2.0.0", "z": "2.0.0" },
+    });
+    let read = |text: &str| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        parse(file.path()).unwrap()
+    };
+    let bun_s = lock(&of_bun);
+    let mut graph = read(&bun_s);
+    assert_eq!(written(&graph, manifest.clone()), bun_s, "read and written");
+
+    let mut marked_elsewhere = of_bun;
+    marked_elsewhere[1].1 =
+        r#"{ "dependencies": { "y": "^1.0.0", "z": "^3.0.0" }, "bundled": true }"#;
+    assert_eq!(
+        written(&read(&lock(&marked_elsewhere)), manifest.clone()),
+        bun_s,
+        "with a mark that Nub once put on the project's own copy"
+    );
+
+    // As a resolve has it, which knows the names and reaches none of the packages.
+    let bundler = graph.packages.get_mut("bundler@1.0.0").unwrap();
+    for name in ["@s/in", "deep"] {
+        bundler.dependencies.remove(name).unwrap();
+        bundler.bundled_dependencies.push(name.to_string());
+    }
+    bundler.bun_bundled.clear();
+    graph.packages.remove("@s/in@1.0.0").unwrap();
+    let unrecorded = [
+        ("bundler 1.0.0", r#"{ "dependencies": { "z": "^1.0.0" } }"#),
+        ("deep 1.1.0", OF_DEEP),
+        ("y 2.0.0", "{}"),
+        ("z 2.0.0", "{}"),
+        ("bundler/z 1.0.0", NEEDS_Y_2),
+        ("deep/y 1.0.0", "{}"),
+        ("deep/z 3.0.0", "{}"),
+    ];
+    assert_eq!(
+        written(&graph, manifest.clone()),
+        lock(&unrecorded),
+        "without Bun's entries nothing names what is shipped"
+    );
+    // As npm's lockfile has it where the tarball lacks a package that is listed.
+    let mut unshipped = graph.clone();
+    let bundler = unshipped.packages.get_mut("bundler@1.0.0").unwrap();
+    bundler.dependencies.insert("y".into(), "1.0.0".into());
+    let declared = &mut bundler.declared_dependencies;
+    declared.insert("y".into(), "^1.0.0".into());
+    bundler.bundled_dependencies.push("y".into());
+    bundler.bundled_packages = Some(Vec::new());
+    let mut with_y = unrecorded.to_vec();
+    with_y[0].1 = r#"{ "dependencies": { "y": "^1.0.0", "z": "^1.0.0" } }"#;
+    with_y.insert(4, ("bundler/y 1.0.0", "{}"));
+    with_y.push(("bundler/z/y 2.0.0", "{}"));
+    assert_eq!(
+        written(&unshipped, manifest.clone()),
+        lock(&with_y),
+        "what the tarball lacks is listed and placed like any other"
+    );
+    graph.overlay_metadata_from(&read(&bun_s));
+    assert_eq!(written(&graph, manifest), bun_s, "over Bun's lockfile");
+}
+
+/// A resolve reads a local archive again, and with it the version, which `bun.lock` lacks.
+#[test]
+fn a_rewrite_keeps_what_bun_has_below_an_archive() {
+    let sri = fake_sri('a');
+    let lock = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "archive": "./archive.tgz",
+      }},
+    }},
+  }},
+  "packages": {{
+    "archive": ["archive@./archive.tgz", {{ "dependencies": {{ "y": "^1.0.0" }}, "bin": {{ "it": "it.js" }} }}, "{sri}"],
+
+    "archive/y": ["y@1.0.0", "", {{ "bundled": true }}, "{sri}"],
+  }}
+}}
+"#
+    );
+    let manifest = json!({ "name": "root", "dependencies": { "archive": "./archive.tgz" } });
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &lock).unwrap();
+    let locked = parse(file.path()).unwrap();
+
+    let rewritten = |integrity: Option<String>| {
+        let mut graph = locked.clone();
+        graph.packages.retain(|_, pkg| pkg.name == "archive");
+        let archive = graph.packages.values_mut().next().unwrap();
+        archive.version = "1.2.3".into();
+        archive.version_unrecorded = false;
+        archive.integrity = integrity;
+        archive.dependencies.clear();
+        archive.extra_meta.clear();
+        archive.bin.clear();
+        archive.bundled_dependencies = vec!["y".into()];
+        archive.bun_bundled.clear();
+        graph.overlay_metadata_from(&locked);
+        written(&graph, manifest.clone())
+    };
+    assert_eq!(rewritten(Some(sri.clone())), lock);
+    for integrity in [Some(fake_sri('b')), None] {
+        let changed = rewritten(integrity);
+        for gone in ["archive/y", "it.js"] {
+            assert!(!changed.contains(gone), "{gone}: {changed}");
+        }
+    }
 }
 
 /// `configVersion` must echo back whatever was parsed, not a
@@ -1157,22 +1433,22 @@ fn test_write_workspace_entry_carries_version_bin_and_optional_peers() {
     assert_eq!(drifti["bin"]["drifti"], "./dist/cli/bin.mjs");
     // Sorted alphabetically even though package.json lists keys
     // out of order, and the `optional: false` entry is excluded.
-    let optional_peers: Vec<&str> = drifti["optionalPeers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_str().unwrap())
-        .collect();
-    assert_eq!(optional_peers, vec!["@electric-sql/pglite", "kysely"]);
+    // bun has each name on its own line.
+    let optional_peers = r#"
+      "optionalPeers": [
+        "@electric-sql/pglite",
+        "kysely",
+      ],
+"#;
+    assert!(raw.contains(optional_peers), "{raw}");
 
-    // `bin` must render inline — bun's own output puts it on one
-    // line (`"bin": { "drifti": "./dist/cli/bin.mjs" }`). A
-    // multi-line render here would produce the exact diff the
-    // writer is trying to avoid.
-    assert!(
-        raw.contains(r#""bin": { "drifti": "./dist/cli/bin.mjs" },"#),
-        "bin rendered multi-line or unexpected shape:\n{raw}"
-    );
+    // So is each command, which is in one line only under `packages`.
+    let bin = r#"
+      "bin": {
+        "drifti": "./dist/cli/bin.mjs",
+      },
+"#;
+    assert!(raw.contains(bin), "{raw}");
 
     // The root's entry has everything but its version and commands.
     let root = &v["workspaces"][""];
@@ -1633,12 +1909,16 @@ fn test_write_places_what_projects_ask_for_as_bun_does() {
         }
         for (dep_path, dependencies) in packages {
             let (name, version) = dep_path.split_once('@').unwrap();
-            let archive = version.strip_prefix("file:");
+            let source = match version.split_once(':') {
+                Some(("dir", path)) => Some(LocalSource::Directory(path.into())),
+                Some((_, path)) => Some(LocalSource::Tarball(path.into())),
+                None => None,
+            };
             let package = LockedPackage {
                 name: name.to_string(),
-                version: archive.map_or(version, |_| "1.0.0").to_string(),
+                version: source.as_ref().map_or(version, |_| "1.0.0").to_string(),
                 dep_path: dep_path.to_string(),
-                local_source: archive.map(|path| LocalSource::Tarball(path.into())),
+                local_source: source,
                 dependencies: { dependencies.iter() }
                     .map(|(name, version)| (name.to_string(), version.to_string()))
                     .collect(),
@@ -1761,6 +2041,35 @@ fn test_write_places_what_projects_ask_for_as_bun_does() {
         archives,
         [&expected[..], &["c/foo: foo@../../two.tgz"]].concat()
     );
+
+    // A folder is below each that depends on it, but not inside itself. What it depends on
+    // is hoisted.
+    let folders = place(
+        &[
+            (
+                ".",
+                r#"{"dependencies":{"one":"file:./one"}}"#,
+                &[("one", "dir:one")],
+            ),
+            (
+                "a",
+                r#"{"name":"a","dependencies":{"one":"file:../one"}}"#,
+                &[("one", "dir:one")],
+            ),
+        ],
+        &[
+            ("leaf@1.0.0", &[]),
+            ("one@dir:one", &[("leaf", "1.0.0"), ("two", "dir:two")]),
+            ("two@dir:two", &[("one", "dir:one")]),
+        ],
+    );
+    let expected = [
+        "leaf: leaf@1.0.0",
+        "one: one@file:one",
+        "a/one: one@file:one",
+    ];
+    let below = ["one/two: two@file:two", "a/one/two: two@file:two"];
+    assert_eq!(folders, [&expected[..], &below].concat());
 }
 
 /// When a workspace directory path (e.g. `packages/app`) happens
@@ -1948,6 +2257,49 @@ fn test_parse_reads_each_local_path_from_the_base_bun_wrote_it_against() {
     assert_eq!(source("root-tar"), tar("../out/root-tar-1.0.0.tgz"));
 }
 
+/// bun 1.3 locks a folder or an archive whose manifest has no name without one.
+#[test]
+fn test_parse_names_a_nameless_package_after_the_dependency() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "root",
+      "dependencies": {
+        "@acme/folder": "file:./vendor/folder",
+        "archive": "file:./vendor/archive@1.0.0.tgz",
+        "remote": "https://example.com/remote.tgz"
+      }
+    },
+    "apps/a": {
+      "name": "a",
+      "dependencies": { "archive": "file:../../vendor/other.tgz" }
+    }
+  },
+  "packages": {
+    "@acme/folder": ["@file:vendor/folder", {}],
+    "a": ["a@workspace:apps/a"],
+    "a/archive": ["@../../vendor/other.tgz", {}],
+    "archive": ["@./vendor/archive@1.0.0.tgz", {}],
+    "remote": ["@https://example.com/remote.tgz", {}]
+  }
+}"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    let source = |importer: &str, name: &str| {
+        let mut rows = graph.importers[importer].iter();
+        let row = rows.find(|row| row.name == name).unwrap();
+        let package = &graph.packages[&row.dep_path];
+        assert_eq!(package.name, name);
+        package.local_source.as_ref().unwrap().specifier()
+    };
+    assert_eq!(source(".", "@acme/folder"), "file:vendor/folder");
+    assert_eq!(source(".", "archive"), "file:./vendor/archive@1.0.0.tgz");
+    assert_eq!(source(".", "remote"), "https://example.com/remote.tgz");
+    assert_eq!(source("apps/a", "archive"), "file:vendor/other.tgz");
+}
+
 /// bun spells an archive as the project that declares it, so two can be spelled alike.
 /// Each stays its own package, and rewriting the lockfile changes no spelling.
 #[test]
@@ -2061,6 +2413,44 @@ fn test_parse_picks_buns_archive_when_manifests_spell_one_path() {
     );
 }
 
+/// An archive can stay for a member's optional peer when no manifest names it any more.
+/// Bun 1.3 reads the path from the member then, and Bun 1.5 from the root.
+#[test]
+fn test_parse_finds_the_archive_of_a_members_optional_peer() {
+    for (path, in_root, expected) in [
+        ("./foo.tgz", false, "apps/a/foo.tgz"),
+        ("../../foo.tgz", true, "foo.tgz"),
+        ("./foo.tgz", true, "./foo.tgz"),
+    ] {
+        let project = tempfile::TempDir::new().unwrap();
+        let root = project.path();
+        for member in ["apps/0", "apps/a"] {
+            std::fs::create_dir_all(root.join(member)).unwrap();
+            std::fs::write(root.join(member).join("foo.tgz"), "").unwrap();
+        }
+        if in_root {
+            std::fs::write(root.join("foo.tgz"), "").unwrap();
+        }
+        let content = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{ "name": "root" }},
+    "apps/0": {{ "name": "0" }},
+    "apps/a": {{ "name": "a", "peerDependencies": {{ "foo": "*" }}, "optionalPeers": ["foo"] }}
+  }},
+  "packages": {{ "foo": ["foo@{path}", {{}}] }}
+}}"#
+        );
+        std::fs::write(root.join("bun.lock"), content).unwrap();
+        let graph = parse(&root.join("bun.lock")).unwrap();
+        let foo = graph.packages.values().find(|p| p.name == "foo").unwrap();
+        let expected = LocalSource::Tarball(PathBuf::from(expected));
+        assert_eq!(foo.local_source, Some(expected), "{path}, {in_root}");
+        assert_eq!(graph.importers["apps/a"][0].dep_path, foo.dep_path);
+    }
+}
+
 /// A freshly resolved local package needs bun's local form, or bun looks for
 /// it on the registry.
 #[test]
@@ -2125,7 +2515,7 @@ fn test_write_renders_a_fresh_local_package_in_buns_form() {
 
     let written = std::fs::read_to_string(&lock_path).unwrap();
     for entry in [
-        r#""out-dir": ["out-dir@file:../outside/out-dir", {}]"#,
+        r#""a/out-dir": ["out-dir@file:../outside/out-dir", {}]"#,
         r#""tar": ["tar@../../vendor/tar-1.0.0.tgz", {}]"#,
         r#""peer-tar": ["peer-tar@./peer-tar-1.0.0.tgz", {}]"#,
     ] {
@@ -2326,6 +2716,87 @@ fn test_roundtrip_top_level_metadata() {
     assert_eq!(reparsed.catalogs["default"]["react"].specifier, "^18.2.0");
 }
 
+/// Bun goes by the registry for a new entry alone, and an older one can lack what the
+/// registry says today. Its patches stay in their order as well.
+#[test]
+fn an_entry_stays_as_the_lockfile_has_it() {
+    let sri = fake_sri('a');
+    let content = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "a": "1.0.0",
+        "b": "1.0.0",
+      }},
+    }},
+  }},
+  "patchedDependencies": {{
+    "z@1.0.0": "patches/z.patch",
+    "a@1.0.0": "patches/a.patch",
+  }},
+  "packages": {{
+    "a": ["a@1.0.0", "", {{ "optionalDependencies": {{ "gone": "1.0.0" }}, "peerDependencies": {{ "p": "*" }} }}, "{sri}"],
+
+    "b": ["b@1.0.0", "", {{ "dependencies": {{ "a": "1.0.0" }} }}, "{sri}"],
+
+    "b/a": ["a@1.0.0", "", {{ "peerDependencies": {{ "p": "*" }} }}, "{sri}"],
+  }}
+}}
+"#
+    );
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &content).unwrap();
+    let mut graph = parse(file.path()).unwrap();
+    let manifest = serde_json::json!({
+        "name": "root",
+        "dependencies": { "a": "1.0.0", "b": "1.0.0" },
+        "patchedDependencies": { "a@1.0.0": "patches/a.patch", "z@1.0.0": "patches/z.patch" },
+    });
+
+    let a = graph.packages.get_mut("a@1.0.0").unwrap();
+    a.has_install_script = true;
+    a.deprecated = Some("no longer kept up".to_string());
+    a.extra_meta
+        .insert("deprecated".into(), "no longer kept up".into());
+    assert_eq!(written(&graph, manifest.clone()), content);
+
+    // Once the entry is another one, it is what the graph has, but for the deprecation.
+    let address = "https://npm.example.com/a-1.0.0.tgz";
+    type Edit<'a> = &'a dyn Fn(&mut LockedPackage);
+    let edits: [(&str, Edit); 5] = [
+        ("integrity", &|a| a.integrity = Some(fake_sri('b'))),
+        ("address", &|a| a.tarball_url = Some(address.to_string())),
+        ("optional dependency", &|a| {
+            let (name, range) = ("b".to_string(), "1.0.0".to_string());
+            for section in [&mut a.dependencies, &mut a.declared_dependencies] {
+                section.insert(name.clone(), range.clone());
+            }
+            a.optional_dependencies.insert(name, range);
+        }),
+        ("peer", &|a| {
+            a.peer_dependencies.insert("q".to_string(), "*".to_string());
+        }),
+        ("optional peer", &|a| {
+            let meta = crate::PeerDepMeta { optional: true };
+            a.peer_dependencies_meta.insert("p".to_string(), meta);
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut graph = graph.clone();
+        edit(graph.packages.get_mut("a@1.0.0").unwrap());
+        let changed = written(&graph, manifest.clone());
+        assert!(
+            changed.contains(r#""hasInstallScript": true"#),
+            "{what}: {changed}"
+        );
+        assert!(!changed.contains("no longer kept up"), "{what}: {changed}");
+    }
+}
+
 /// Writes `graph` for the root manifest `manifest` and returns the lockfile.
 fn written(graph: &LockfileGraph, manifest: serde_json::Value) -> String {
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -2429,7 +2900,9 @@ fn the_lockfile_version_follows_the_overrides() {
         };
         let manifest = serde_json::json!({ "name": "fx", "dependencies": { "dep": "1.0.0" } });
         let written = written(&graph, manifest);
-        assert!(written.contains(registry), "{written}");
+        // Bun leaves npm's registry out.
+        let named = !registry.contains("npmjs");
+        assert_eq!(written.contains(registry), named, "{written}");
         let line = written.lines().nth(1).unwrap();
         line.trim_start_matches("  \"lockfileVersion\": ")
             .to_string()
@@ -2733,8 +3206,8 @@ fn test_roundtrip_peer_and_platform_metadata() {
     "foo": ["foo@1.0.0", "", {
       "peerDependencies": { "react": "^18.0.0" },
       "optionalPeers": ["react"],
-      "os": ["darwin", "linux"],
-      "cpu": ["arm64", "x64"],
+      "os": ["linux", "darwin"],
+      "cpu": ["x64", "arm64"],
       "libc": ["glibc"]
     }, "SRI"]
   }
@@ -2754,11 +3227,11 @@ fn test_roundtrip_peer_and_platform_metadata() {
     );
     assert_eq!(
         foo.os.as_slice(),
-        &["darwin".to_string(), "linux".to_string()]
+        &["linux".to_string(), "darwin".to_string()]
     );
     assert_eq!(
         foo.cpu.as_slice(),
-        &["arm64".to_string(), "x64".to_string()]
+        &["x64".to_string(), "arm64".to_string()]
     );
     assert_eq!(foo.libc.as_slice(), &["glibc".to_string()]);
 
@@ -2852,7 +3325,13 @@ fn a_projects_peers_are_written_from_its_package_json() {
         (".".to_string(), manifest),
         ("packages/app".to_string(), app),
     ];
-    assert!(!records_peers(&graph, &manifests));
+    let changed = |graph: &LockfileGraph| -> Vec<_> {
+        let changed = super::write::changed_fields(graph, &manifests);
+        let fields = changed.iter().map(|it| (it.importer.to_string(), it.field));
+        fields.collect()
+    };
+    let peers = [("packages/app".to_string(), "peerDependencies")];
+    assert_eq!(changed(&graph)[..1], peers);
     // What a graph read from a pnpm lockfile has stays there.
     let app_fields = graph
         .workspace_extra_fields
@@ -2861,7 +3340,7 @@ fn a_projects_peers_are_written_from_its_package_json() {
     app_fields.insert("publishDirectory".to_string(), "dist".into());
     write(&lock_path, &graph, &manifests[0].1).unwrap();
     let graph = parse(&lock_path).unwrap();
-    assert!(records_peers(&graph, &manifests));
+    assert_eq!(changed(&graph), []);
     let written = &graph.workspace_extra_fields["packages/app"];
     let expected = serde_json::json!({
         "name": "app",
@@ -3716,4 +4195,397 @@ fn parse_rebuilds_peer_edges_from_placement() {
     ] {
         assert!(written.contains(entry), "{entry} in\n{written}");
     }
+}
+
+/// bun copies each package's manifest, as npm does, so an entry leaves out
+/// what the resolver added: the peer a repair gave `repaired`, and its edge to
+/// `x`. A peer named only in `peerDependenciesMeta` is listed as bun lists it,
+/// with `*`.
+#[test]
+fn test_write_records_a_package_as_its_manifest_declares_it() {
+    let node = |name: &str| LockedPackage {
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        integrity: Some(fake_sri(name.chars().next().unwrap())),
+        dep_path: format!("{name}@1.0.0"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let optional_peer = |pkg: &mut LockedPackage, peer: &str| {
+        pkg.peer_dependencies.insert(peer.into(), "*".into());
+        pkg.peer_dependencies_meta
+            .insert(peer.into(), crate::PeerDepMeta { optional: true });
+    };
+    let mut repaired = node("repaired");
+    repaired.dependencies.insert("x".into(), "1.0.0".into());
+    repaired
+        .optional_dependencies
+        .insert("x".into(), "1.0.0".into());
+    optional_peer(&mut repaired, "supports-color");
+    repaired.manifest_peers = Some(Default::default());
+    let mut meta_only = node("meta-only");
+    optional_peer(&mut meta_only, "debug");
+    meta_only.manifest_peers = Some(Box::new(crate::ManifestPeers {
+        peer_dependencies: BTreeMap::new(),
+        peer_dependencies_meta: meta_only.peer_dependencies_meta.clone(),
+    }));
+
+    let mut graph = LockfileGraph::default();
+    let names = ["repaired", "meta-only", "x"];
+    for pkg in [repaired, meta_only, node("x")] {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    graph.importers.insert(
+        ".".to_string(),
+        names
+            .map(|name| DirectDep {
+                name: name.to_string(),
+                dep_path: format!("{name}@1.0.0"),
+                dep_type: DepType::Production,
+                specifier: Some("1.0.0".to_string()),
+            })
+            .into_iter()
+            .collect(),
+    );
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        dependencies: names
+            .map(|name| (name.to_string(), "1.0.0".to_string()))
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let packages =
+        &serde_json::from_str::<serde_json::Value>(&strip_jsonc(&written)).unwrap()["packages"];
+    assert_eq!(packages["repaired"][2], serde_json::json!({}), "{written}");
+    assert_eq!(
+        packages["meta-only"][2],
+        serde_json::json!({ "peerDependencies": { "debug": "*" }, "optionalPeers": ["debug"] }),
+        "{written}"
+    );
+}
+
+/// bun leaves the tarball slot empty for a package under npm's registry, so a
+/// reader fetches it from the registry it is configured with, and keeps the URL
+/// of any other, a host that only begins with npm's name included.
+#[test]
+fn test_write_empties_the_tarball_slot_under_npms_registry() {
+    let urls = [
+        ("npm", "https://registry.npmjs.org/npm/-/npm-1.0.0.tgz", ""),
+        (
+            "custom",
+            "http://127.0.0.1:4873/custom/-/custom-1.0.0.tgz",
+            "http://127.0.0.1:4873/custom/-/custom-1.0.0.tgz",
+        ),
+        (
+            "lookalike",
+            "https://registry.npmjs.org.example.com/lookalike/-/lookalike-1.0.0.tgz",
+            "https://registry.npmjs.org.example.com/lookalike/-/lookalike-1.0.0.tgz",
+        ),
+    ];
+    let mut graph = LockfileGraph::default();
+    let mut direct = Vec::new();
+    for (name, url, _) in urls {
+        let pkg = LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Some(fake_sri('a')),
+            dep_path: format!("{name}@1.0.0"),
+            tarball_url: Some(url.to_string()),
+            ..Default::default()
+        };
+        direct.push(DirectDep {
+            name: name.to_string(),
+            dep_path: pkg.dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some("1.0.0".to_string()),
+        });
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    graph.importers.insert(".".to_string(), direct);
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        dependencies: urls
+            .iter()
+            .map(|(name, _, _)| (name.to_string(), "1.0.0".to_string()))
+            .collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let packages =
+        &serde_json::from_str::<serde_json::Value>(&strip_jsonc(&written)).unwrap()["packages"];
+    for (name, _, slot) in urls {
+        assert_eq!(packages[name][1], slot, "{written}");
+    }
+}
+
+/// A URL dependency keeps its URL in the ident, as bun writes it, under npm's
+/// registry too: a registry-shaped entry would send a reader to the registry,
+/// which need not have the package. A registry package's tarball slot is
+/// unaffected.
+#[test]
+fn test_write_keeps_a_url_dependencys_url() {
+    let npm_url = "https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz";
+    let other_url = "http://127.0.0.1:4873/files/hook-1.0.0.tgz";
+    let remote = |name: &str, alias_of: Option<&str>, url: &str| {
+        let local = LocalSource::RemoteTarball(crate::RemoteTarballSource {
+            url: url.to_string(),
+            integrity: fake_sri('b'),
+            git_hosted: false,
+        });
+        LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Some(fake_sri('b')),
+            dep_path: local.dep_path(name),
+            alias_of: alias_of.map(str::to_string),
+            local_source: Some(local),
+            ..Default::default()
+        }
+    };
+    let packages = [
+        remote("chalk", None, npm_url),
+        remote("hook", None, other_url),
+        remote("my-hook", Some("hook"), other_url),
+        LockedPackage {
+            name: "npm".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Some(fake_sri('a')),
+            dep_path: "npm@1.0.0".to_string(),
+            tarball_url: Some("https://registry.npmjs.org/npm/-/npm-1.0.0.tgz".to_string()),
+            ..Default::default()
+        },
+    ];
+    let specs = [npm_url, other_url, other_url, "1.0.0"];
+    let mut graph = LockfileGraph::default();
+    let mut direct = Vec::new();
+    for (pkg, spec) in packages.iter().zip(specs) {
+        direct.push(DirectDep {
+            name: pkg.name.clone(),
+            dep_path: pkg.dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some(spec.to_string()),
+        });
+        graph.packages.insert(pkg.dep_path.clone(), pkg.clone());
+    }
+    graph.importers.insert(".".to_string(), direct);
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        dependencies: packages
+            .iter()
+            .zip(specs)
+            .map(|(pkg, spec)| (pkg.name.clone(), spec.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let entries =
+        &serde_json::from_str::<serde_json::Value>(&strip_jsonc(&written)).unwrap()["packages"];
+    let b = fake_sri('b');
+    assert_eq!(
+        entries["chalk"],
+        serde_json::json!([format!("chalk@{npm_url}"), {}, b]),
+        "{written}"
+    );
+    assert_eq!(
+        entries["hook"],
+        serde_json::json!([format!("hook@{other_url}"), {}, b]),
+        "{written}"
+    );
+    assert_eq!(
+        entries["my-hook"],
+        serde_json::json!([format!("hook@{other_url}"), {}, b]),
+        "{written}"
+    );
+    assert_eq!(entries["npm"][1], "", "{written}");
+
+    let reread = parse(out.path()).unwrap();
+    for (name, url) in [
+        ("chalk", npm_url),
+        ("hook", other_url),
+        ("my-hook", other_url),
+    ] {
+        let pkg = reread
+            .packages
+            .values()
+            .find(|pkg| pkg.name == name)
+            .unwrap_or_else(|| panic!("{name} is not read back:\n{written}"));
+        assert!(
+            matches!(&pkg.local_source, Some(LocalSource::RemoteTarball(remote)) if remote.url == url),
+            "{name} is read back as {:?}",
+            pkg.local_source
+        );
+    }
+}
+
+/// bun flags `hasInstallScript` by its own rule, after the platform filters
+/// and before `bin`: a registry package's flag, or any install or prepare
+/// script of a package from elsewhere. A read takes it onto the typed field.
+#[test]
+fn test_write_flags_install_scripts_as_bun_does() {
+    let tarball = LocalSource::Tarball("prep-1.0.0.tgz".into());
+    let packages = [
+        LockedPackage {
+            name: "post".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Some(fake_sri('a')),
+            dep_path: "post@1.0.0".to_string(),
+            has_install_script: true,
+            bin: BTreeMap::from([("post".to_string(), "cli.js".to_string())]),
+            ..Default::default()
+        },
+        LockedPackage {
+            name: "prep".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Some(fake_sri('b')),
+            dep_path: tarball.dep_path("prep"),
+            local_source: Some(tarball),
+            has_prepare_script: true,
+            ..Default::default()
+        },
+        LockedPackage {
+            name: "plain".to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Some(fake_sri('c')),
+            dep_path: "plain@1.0.0".to_string(),
+            ..Default::default()
+        },
+    ];
+    let specs = ["1.0.0", "file:prep-1.0.0.tgz", "1.0.0"];
+    let mut graph = LockfileGraph::default();
+    let mut direct = Vec::new();
+    for (pkg, spec) in packages.iter().zip(specs) {
+        direct.push(DirectDep {
+            name: pkg.name.clone(),
+            dep_path: pkg.dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some(spec.to_string()),
+        });
+        graph.packages.insert(pkg.dep_path.clone(), pkg.clone());
+    }
+    graph.importers.insert(".".to_string(), direct);
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        dependencies: packages
+            .iter()
+            .zip(specs)
+            .map(|(pkg, spec)| (pkg.name.clone(), spec.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let entries =
+        &serde_json::from_str::<serde_json::Value>(&strip_jsonc(&written)).unwrap()["packages"];
+    let meta_keys = |name: &str, slot: usize| -> Vec<String> {
+        entries[name][slot]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} has no meta object:\n{written}"))
+            .keys()
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        meta_keys("post", 2),
+        ["hasInstallScript", "bin"],
+        "{written}"
+    );
+    assert_eq!(meta_keys("prep", 1), ["hasInstallScript"], "{written}");
+    assert!(meta_keys("plain", 2).is_empty(), "{written}");
+
+    let reread = parse(out.path()).unwrap();
+    for (name, flagged) in [("post", true), ("prep", true), ("plain", false)] {
+        let pkg = reread
+            .packages
+            .values()
+            .find(|pkg| pkg.name == name)
+            .unwrap_or_else(|| panic!("{name} is not read back:\n{written}"));
+        assert_eq!(pkg.has_install_script, flagged, "{name}: {pkg:?}");
+        assert!(
+            !pkg.extra_meta.contains_key("hasInstallScript"),
+            "{name}: {pkg:?}"
+        );
+    }
+}
+
+/// Bun links an optional peer that names a project, a workspace's own or a package's. It
+/// leaves any other to what else is installed.
+#[test]
+fn an_optional_peer_that_names_a_project_is_linked() {
+    let content = r#"{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "root",
+      "peerDependencies": { "core": "^1.0.0" },
+      "optionalPeers": ["core"],
+    },
+    "packages/a": {
+      "name": "a",
+      "peerDependencies": { "core": "^1.0.0", "ms": "*" },
+      "optionalPeers": ["core", "ms"],
+    },
+    "packages/b": {
+      "name": "b",
+      "dependencies": { "addon": "1.0.0", "ms": "2.0.0" },
+    },
+    "packages/c": {
+      "name": "c",
+      "devDependencies": { "core": "workspace:*" },
+      "peerDependencies": { "core": "^1.0.0" },
+      "optionalPeers": ["core"],
+    },
+    "packages/core": {
+      "name": "core",
+      "version": "2.0.0",
+    },
+  },
+  "packages": {
+    "a": ["a@workspace:packages/a"],
+
+    "addon": ["addon@1.0.0", "", { "peerDependencies": { "core": "^1.0.0", "ms": "*" }, "optionalPeers": ["core", "ms"] }, "SRI_A"],
+
+    "b": ["b@workspace:packages/b"],
+
+    "c": ["c@workspace:packages/c"],
+
+    "core": ["core@workspace:packages/core"],
+
+    "ms": ["ms@2.0.0", "", {}, "SRI_M"],
+  }
+}
+"#
+    .replace("SRI_A", &fake_sri('a'))
+    .replace("SRI_M", &fake_sri('m'));
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), content).unwrap();
+    let graph = parse(file.path()).unwrap();
+
+    let links = |importer: &str| {
+        let deps = graph.importers[importer].iter();
+        let names = deps.map(|dep| (dep.name.as_str(), dep.specifier.as_deref().unwrap()));
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(links("packages/a"), [("core", "^1.0.0")]);
+    assert_eq!(links("packages/c"), [("core", "workspace:*")]);
+    assert_eq!(links("."), []);
+    let addon = &graph.packages["addon@1.0.0"].dependencies;
+    assert_eq!(addon.keys().collect::<Vec<_>>(), ["core"]);
+    let core = &graph.packages[&format!("core@{}", addon["core"])];
+    assert_eq!(
+        core.local_source,
+        Some(LocalSource::Link("packages/core".into()))
+    );
 }

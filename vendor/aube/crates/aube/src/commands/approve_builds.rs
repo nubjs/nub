@@ -20,7 +20,8 @@
 //! the printed hint keeps that flow explicit instead.
 
 use super::ignored_builds::IgnoredEntry;
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::Path;

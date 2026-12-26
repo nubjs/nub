@@ -1,4 +1,5 @@
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 use super::default_trust::decide_source_build;
 use super::{FrozenMode, InstallOptions, run};

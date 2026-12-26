@@ -24,6 +24,15 @@ pub fn locked_key(key: &str) -> &str {
     key.rfind(MARK).map_or(key, |at| &key[..at])
 }
 
+/// The key of one of several entries that a single install makes of `key`, told apart by
+/// `place`.
+pub(crate) fn marked_key(key: &str, place: &str) -> String {
+    format!(
+        "{key}{MARK}{})",
+        &blake3::hash(place.as_bytes()).to_hex()[..16]
+    )
+}
+
 fn unmark(key: &mut String) {
     key.truncate(locked_key(key).len());
 }
@@ -150,6 +159,7 @@ impl ProjectFold {
         let LockfileGraph {
             importers,
             required_peers,
+            recorded_projects,
             packages,
             catalogs,
             times,
@@ -163,19 +173,33 @@ impl ProjectFold {
             ignored_optional_dependencies: _,
             patched_dependencies: _,
             patched_dependency_hashes: _,
+            stacked_patches: _,
             trusted_dependencies: _,
             registries_in_keys,
             // Of a workspace, which `project` isn't.
             unlinked_members: _,
+            nested_peers,
+            // Of one lockfile alone, see below.
+            npm_tree: _,
+            kept_npm_copies: _,
+            bun_file: _,
             // Stay in the project's lockfile, and the next write takes them from it.
             runtimes: _,
             extra_fields: _,
+            npm_header: _,
             bun_config_version: _,
             bun_lockfile_version: _,
         } = project;
+        // The tree of one lockfile has no place for another one's packages, so the
+        // linker plans one for all of them.
+        self.graph.npm_tree.clear();
+        self.graph.kept_npm_copies.clear();
+        self.graph.bun_file = Default::default();
         self.graph.registries_in_keys |= registries_in_keys;
+        self.graph.nested_peers.extend(nested_peers);
         self.graph.importers.extend(importers);
         self.graph.required_peers.extend(required_peers);
+        self.graph.recorded_projects.extend(recorded_projects);
         self.graph
             .workspace_extra_fields
             .extend(workspace_extra_fields);

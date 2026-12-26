@@ -1,5 +1,6 @@
+use crate::diagnostic::IntoDiagnostic;
 use aube_util::tree_lock::{Attempt, TreeLock};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use sha2::Digest;
 
 /// Filename prefix of the installer-owned marker the side-effects cache
@@ -86,6 +87,9 @@ impl<'a> SideEffectsCacheConfig<'a> {
 #[derive(Debug, Clone)]
 pub(super) struct BuildRecord {
     engine: String,
+    /// Kept because only the install's own tasks can ask which shell its scripts run
+    /// in. A blocking thread gets the default one.
+    shell_id: String,
     marker_path: std::path::PathBuf,
     /// Cached builds of this package for this engine. `None` when the cache is off.
     cache_dir: Option<std::path::PathBuf>,
@@ -103,8 +107,11 @@ pub(super) struct SideEffectsCacheEntry {
     record: BuildRecord,
     already_applied: bool,
     input_hash: String,
+    /// The marker of a build that is in place, but for another engine.
+    other_build: Option<SideEffectsMarker>,
 }
 
+#[derive(Debug, Clone)]
 struct SideEffectsMarker {
     engine: String,
     input_hash: String,
@@ -146,11 +153,9 @@ impl BuildRecord {
         // so it can never stand in for the engine. Reuse the virtual
         // store's own engine name rather than a second spelling of it, so
         // the two caches segregate on identical axes.
-        let engine = match config.node_version() {
-            Some(v) => aube_lockfile::graph_hash::engine_name_default(v).0,
-            None => aube_lockfile::graph_hash::platform_name(),
-        };
-        let engine = keyed_on_shell(engine, &aube_scripts::resolved_shell_id());
+        let engine = aube_lockfile::graph_hash::engine_name(config.node_version()).0;
+        let shell_id = aube_scripts::resolved_shell_id();
+        let engine = keyed_on_shell(engine, &shell_id);
         let safe_name = name.replace('/', "__");
         Ok(Self {
             marker_path: side_effects_marker_path(package_dir, name)?,
@@ -158,6 +163,7 @@ impl BuildRecord {
                 .root()
                 .map(|root| root.join(format!("{safe_name}@{version}")).join(&engine)),
             engine,
+            shell_id,
         })
     }
 
@@ -244,7 +250,11 @@ impl BuildRecord {
         // another Node ABI, so its `.node` files would fail at load time with
         // a `NODE_MODULE_VERSION` mismatch. Dropping it degrades to a restore
         // or a rebuild, never to a silent skip.
-        let marker = marker.filter(|marker| marker.engine == self.engine);
+        let (marker, other_build) = match marker {
+            Some(marker) if marker.engine != self.engine => (None, Some(marker)),
+            marker => (marker, None),
+        };
+        let other_build = other_build.filter(|marker| marker.output_hash == current_hash);
         let already_applied = marker
             .as_ref()
             .is_some_and(|marker| marker.output_hash == current_hash);
@@ -258,7 +268,57 @@ impl BuildRecord {
             record: self,
             already_applied,
             input_hash,
+            other_build,
         })
+    }
+
+    /// A build for `engine` of what `input_hash` names, in the cache or in the shared store.
+    fn build_for(
+        &self,
+        engine: &str,
+        package_dir: &std::path::Path,
+        input_hash: &str,
+    ) -> Option<std::path::PathBuf> {
+        let named = |dir: &std::path::Path, end: char| {
+            let (name, _) = dir.file_name()?.to_str()?.rsplit_once(end)?;
+            Some(name.to_owned())
+        };
+        let cached = || {
+            let package = self.cache_dir.as_ref()?.parent()?;
+            let name = named(package, '@')?;
+            // Whatever the version: a local package's is another one in the lockfile than
+            // in its `package.json`, and the hash settles which content it is.
+            directories_in(package.parent()?)
+                .into_iter()
+                .filter(|other| named(other, '@').as_ref() == Some(&name))
+                .map(|other| other.join(engine).join(input_hash))
+                .find(|build| build.is_dir())
+        };
+        if let Some(build) = cached() {
+            let _ = aube_util::fs::record_use(&build);
+            return Some(build);
+        }
+        // An entry's hash follows the last `-`.
+        let package_of =
+            |entry: &std::path::Path| named(entry, '-').filter(|package| package.contains('@'));
+        let modules = package_dir
+            .ancestors()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "node_modules"))?;
+        let entry = modules.parent()?;
+        let package = package_of(entry)?;
+        directories_in(entry.parent()?)
+            .into_iter()
+            .filter(|other| package_of(other).as_ref() == Some(&package))
+            .find_map(|other| {
+                let there =
+                    |path: &std::path::Path| Some(other.join(path.strip_prefix(entry).ok()?));
+                let marker = read_valid_side_effects_marker(&there(&self.marker_path)?)?;
+                let build = there(package_dir)?;
+                (marker.engine == engine
+                    && marker.input_hash == input_hash
+                    && hash_dir_for_side_effects_cache(&build).ok()? == marker.output_hash)
+                    .then_some(build)
+            })
     }
 
     /// Leave a marker that says a build was tried and the install went on
@@ -350,6 +410,53 @@ impl SideEffectsCacheEntry {
         self.record_built(package_dir)?;
         tracing::debug!("side-effects-cache: restored {}", path.display());
         Ok(SideEffectsCacheRestore::Restored)
+    }
+
+    /// After a build that failed: put one for `engine_before` in place, if there is one.
+    /// It doesn't count as built, so the next install tries again.
+    ///
+    /// Every build from before the number in the
+    /// [engine's name](aube_lockfile::graph_hash::engine_name) is made again. Where that
+    /// fails, say without a network, the project keeps what it had.
+    pub(super) fn keep_earlier_build(
+        &self,
+        engine_before: String,
+        package_dir: &std::path::Path,
+    ) -> miette::Result<bool> {
+        let engine_before = keyed_on_shell(engine_before, &self.record.shell_id);
+        let unbuilt = self.record.unbuilt_dir();
+        let put_in_place = |build: &std::path::Path| {
+            aube_linker::remove_published_dir(package_dir)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to clear {}", package_dir.display()))?;
+            rename_dir(build, package_dir)
+        };
+        if let Some(marker) = &self.other_build
+            && marker.engine == engine_before
+        {
+            // The scripts worked on that build, so it is what was set aside.
+            put_in_place(&unbuilt)?;
+            write_side_effects_marker(
+                &self.record.marker_path,
+                &marker.engine,
+                &marker.input_hash,
+                &marker.output_hash,
+            )?;
+            return Ok(true);
+        }
+        let build = self
+            .record
+            .build_for(&engine_before, package_dir, &self.input_hash);
+        let Some(build) = build else {
+            return Ok(false);
+        };
+        let staged = beside_marker(&self.record.marker_path, "restoring");
+        copy_dir(&build, &staged, CopyMode::Copy)?;
+        aube_linker::strip_quarantine_from_tree(&staged);
+        put_in_place(&staged)?;
+        // The copy from before the build stays, and is what the next one starts from.
+        self.record.record_failed();
+        Ok(true)
     }
 
     pub(super) fn save(
@@ -1125,6 +1232,77 @@ mod tests {
             next.save(&pkg, false).unwrap();
             assert!(entry(&root, &pkg, None).already_applied);
             assert!(pkg.join("built").exists());
+        }
+    }
+
+    /// A new number in the engine's name has every package built again. Where that fails,
+    /// the project keeps the build from before, and the next install tries again.
+    #[test]
+    fn a_failed_build_keeps_the_one_from_before_the_engines_number() {
+        for (from, kept) in [
+            ("in place", true),
+            ("the cache", true),
+            ("another entry of the shared store", true),
+            ("an entry with other content", false),
+            ("nowhere", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("cache");
+            let package = |entry: &str| {
+                let pkg = dir.path().join(entry).join("node_modules/p");
+                std::fs::create_dir_all(&pkg).unwrap();
+                std::fs::write(pkg.join("package.json"), "{\"name\":\"p\"}\n").unwrap();
+                pkg
+            };
+            let built = |pkg: &std::path::Path| std::fs::read_to_string(pkg.join("built")).ok();
+            let node = Some("24.0.0");
+            let engine_before = aube_lockfile::graph_hash::engine_name_default("24.0.0").0;
+
+            let old = package("p@1.0.0-aa");
+            if from == "an entry with other content" {
+                std::fs::write(old.join("patched"), "").unwrap();
+            }
+            let mut record_before = record(&root, &old, node);
+            record_before.engine = keyed_on_shell(engine_before.clone(), &record_before.shell_id);
+            record_before.cache_dir = Some(root.join("p@0.0.0").join(&record_before.engine));
+            let before = record_before.open(&old).unwrap();
+            before.begin_build(&old).unwrap();
+            std::fs::write(old.join("built"), "before").unwrap();
+            before.save(&old, false).unwrap();
+
+            let pkg = if from == "in place" {
+                old.clone()
+            } else {
+                package("p@1.0.0-bb")
+            };
+            if from != "the cache" {
+                std::fs::remove_dir_all(&root).unwrap();
+            }
+            if ["the cache", "nowhere"].contains(&from) {
+                std::fs::remove_dir_all(dir.path().join("p@1.0.0-aa")).unwrap();
+            }
+
+            for _ in 0..2 {
+                let next = entry(&root, &pkg, node);
+                let found = next.restore_if_available(&pkg).unwrap();
+                assert!(matches!(found, SideEffectsCacheRestore::Miss), "{from}");
+                next.begin_build(&pkg).unwrap();
+                std::fs::write(pkg.join("built"), "half").unwrap();
+                let keeps = next.keep_earlier_build(engine_before.clone(), &pkg);
+                assert_eq!(keeps.unwrap(), kept, "{from}");
+                if kept {
+                    assert_eq!(built(&pkg).as_deref(), Some("before"), "{from}");
+                }
+            }
+
+            let next = entry(&root, &pkg, node);
+            next.begin_build(&pkg).unwrap();
+            if from != "in place" {
+                assert_eq!(built(&pkg), None, "{from}: starts from the package itself");
+            }
+            std::fs::write(pkg.join("built"), "again").unwrap();
+            next.save(&pkg, false).unwrap();
+            assert!(entry(&root, &pkg, node).already_applied, "{from}");
         }
     }
 

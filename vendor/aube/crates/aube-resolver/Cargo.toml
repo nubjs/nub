@@ -17,6 +17,7 @@ aube-manifest = { workspace = true }
 aube-lockfile = { workspace = true }
 aube-store = { workspace = true }
 aube-util = { workspace = true }
+aube-workspace = { workspace = true }
 node-semver = { workspace = true }
 aube-semver = { workspace = true, features = ["node-semver"] }
 smallvec = { workspace = true }

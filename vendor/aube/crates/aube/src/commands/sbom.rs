@@ -5,8 +5,9 @@
 //! closure as either CycloneDX 1.5 JSON or SPDX 2.3 JSON. Pure read; does not
 //! modify `node_modules/` or take the project lock.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{LockedPackage, LockfileGraph};
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use std::collections::BTreeMap;
 
 use super::DepFilter;

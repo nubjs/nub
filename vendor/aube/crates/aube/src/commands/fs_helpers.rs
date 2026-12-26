@@ -1,4 +1,5 @@
-use miette::{Context, IntoDiagnostic};
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 
 /// Format the resolved `virtualStoreDir` as a display-ready prefix for
 /// `aube list --long` and `aube why --long`, ending with a path

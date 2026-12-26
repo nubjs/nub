@@ -471,11 +471,11 @@ fn walk_windows_base(path: &Path, create_missing: bool) -> std::io::Result<()> {
 }
 
 /// The signed-in user's profile directory from the shell's known-folder record
-/// (`SHGetKnownFolderPath(FOLDERID_Profile)`, which `dirs_next::home_dir` reads on
-/// Windows), never `%USERPROFILE%`, which whoever starts nub can set to anything.
+/// (`SHGetKnownFolderPath(FOLDERID_Profile)`), never `%USERPROFILE%`, which whoever
+/// starts Nub can set to anything.
 #[cfg(windows)]
 fn trusted_profile() -> Option<PathBuf> {
-    dirs_next::home_dir()
+    crate::home::account_home()
 }
 
 /// Whether `path` is `profile` or inside it, comparing Windows spellings: case,

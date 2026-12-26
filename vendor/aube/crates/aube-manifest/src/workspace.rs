@@ -34,13 +34,13 @@ pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
     config_write_target, included_files, load_both, load_key, load_raw, load_raw_by_origin,
     read_workspace_yaml, script_shell_in, workspace_yaml_existing, workspace_yaml_names,
-    workspace_yaml_target,
+    workspace_yaml_target, yaml_setting_counts,
 };
 pub use document::unenforced_settings;
 pub use edits::{
     add_overrides, edit_setting_map, edit_workspace_yaml, extend_manifest_map, extend_pnpm_setting,
     read_workspace_yaml_string_list, remove_map_entry, remove_setting_entry,
-    set_workspace_yaml_string_list, upsert_map_entry,
+    set_workspace_yaml_string_list, upsert_map_entry, workspace_yaml_submap,
 };
 pub use members::{
     MemberPattern, matches_member_patterns, member_patterns, relative_key, workspace_patterns,
@@ -94,8 +94,20 @@ impl WorkspaceRule {
     /// `packages:` list configures a single-package workspace rather than meaning
     /// "keep walking to an enclosing one". The walk is bounded by
     /// [`aube_util::path::project_ancestors`].
+    ///
+    /// Yarn 2 takes a workspace that another one lists as a part of that one, down to
+    /// what it lists itself, unless a `yarn.lock` makes it a project of its own.
     pub fn find_workspace_root(self, start: &Path) -> Option<PathBuf> {
-        self.find_root(start, |dir| self.is_root(dir))
+        let root = self.find_root(start, |dir| self.is_root(dir));
+        if self.membership != WorkspaceMembership::ListedInTurn {
+            return root;
+        }
+        let around = |root: &PathBuf| {
+            let is_part = !root.join("yarn.lock").is_file();
+            let is_root = |dir: &Path| dir != root && self.is_root(dir);
+            is_part.then(|| self.find_root(root, is_root)).flatten()
+        };
+        std::iter::successors(root, around).last()
     }
 
     /// The directory an install run from `start` acts on: the workspace's root, else the
@@ -149,18 +161,20 @@ impl WorkspaceRule {
     }
 
     fn find_root(self, start: &Path, is_root: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+        use WorkspaceMembership::{EveryProject, ListedByAny, ListedInTurn};
         let mut project: Option<&Path> = None;
         for dir in aube_util::path::project_ancestors(start) {
             if is_root(dir) {
                 // pnpm knows a workspace by its yaml alone, so there "every project" is
                 // every one below that file.
                 let by_yaml = self.yaml(dir).is_some();
-                let belongs = (by_yaml && self.membership == WorkspaceMembership::EveryProject)
+                let belongs = (by_yaml && self.membership == EveryProject)
                     || project.is_none_or(|project| self.lists_project(dir, project));
                 if belongs {
                     return Some(dir.to_path_buf());
                 }
-                if by_yaml || self.membership != WorkspaceMembership::ListedByAny {
+                let goes_on = matches!(self.membership, ListedByAny | ListedInTurn);
+                if by_yaml || !goes_on {
                     return None;
                 }
             }
@@ -271,7 +285,6 @@ fn package_json_has_workspaces(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::edits::workspace_yaml_submap;
     use super::*;
 
     /// A Yarn 1 member may set only `nohoist` in `workspaces` (cypress's
@@ -398,6 +411,11 @@ mod tests {
             };
             check(by_manifest.path(), ListedByNearest, listed_by_nearest);
             check(by_manifest.path(), ListedByAny, listed_by_any);
+            let in_turn = match start == nested {
+                true => ("", None),
+                false => listed_by_any,
+            };
+            check(by_manifest.path(), ListedInTurn, in_turn);
             // pnpm knows no workspace but a yaml's, so before it looked at the list it
             // took in what lies below that file, and nothing below another root.
             check(by_manifest.path(), EveryProject, listed_by_nearest);
@@ -410,6 +428,15 @@ mod tests {
                 check(by_yaml.path(), EveryProject, (nearest, None));
             }
         }
+
+        let nested = by_manifest.path().join(nested);
+        std::fs::write(nested.join("yarn.lock"), "").unwrap();
+        let rule = WorkspaceRule {
+            pnpm_yaml: false,
+            exclusions: true,
+            membership: ListedInTurn,
+        };
+        assert_eq!(rule.find_install_root(&nested), Some(nested));
     }
 
     /// pnpm makes a yaml in the project to save a build approval, a patch or a catalog.

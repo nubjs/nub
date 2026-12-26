@@ -13,6 +13,7 @@ description = "Shared helpers reused across aube crates (semantic hashing, async
 aube-codes = { workspace = true }
 aube-semver = { workspace = true, features = ["node-semver"] }
 node-semver = { workspace = true }
+nub-home = { workspace = true }
 nub-host-guard = { workspace = true }
 nub-package-json = { workspace = true }
 rustc-hash = { workspace = true }
@@ -28,6 +29,8 @@ tokio = { workspace = true }
 reqwest = { workspace = true }
 webpki-root-certs = { workspace = true }
 thiserror = { workspace = true }
+# Already in the tree through `idna`, for NFD in `collate`.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [features]
 # No TLS backend by default so embedders control when reqwest/rustls is

@@ -28,7 +28,8 @@
 //!   choice is gated on the `read_branded_pnpm_config` posture, so a nub-identity
 //!   or npm/yarn/bun project's stray `pnpm-workspace.yaml` is never chosen and no
 //!   file is created for a truly-fresh project (nothing re-reads its lockfile as
-//!   pnpm).
+//!   pnpm). None is created either under a pin below 10.6, which takes no such
+//!   setting from the file: pnpm before 10.5 refuses one that lists no project.
 //! - **Otherwise** (nub identity, npm/yarn/bun compat, fresh) → the project
 //!   `.npmrc`, one `minimumReleaseAgeExclude[]=` line per package — the neutral
 //!   surface nub itself reads `minimumReleaseAge*` from. Earlier releases wrote
@@ -157,8 +158,11 @@ fn resolve_target(cwd: &Path) -> WriteTarget {
     // workspace yaml yet: create one, the only surface pnpm reads the setting
     // from. Gated on the pnpm-compat posture so a nub-identity / npm / yarn /
     // bun project (or a fresh one) is never handed a pnpm-workspace.yaml.
-    if aube_util::engine_context().read_branded_pnpm_config && cwd.join("pnpm-lock.yaml").is_file()
-    {
+    let ctx = aube_util::engine_context();
+    let since = aube_util::pnpm_yaml_since(EXCLUDE_KEY);
+    let read_there = ctx.read_branded_pnpm_config && ctx.pnpm_reaches(since);
+    let lockfile = cwd.join("pnpm-lock.yaml");
+    if read_there && aube_lockfile::on_disk(&lockfile).is_file() {
         return WriteTarget::WorkspaceYaml(cwd.join("pnpm-workspace.yaml"));
     }
     WriteTarget::Npmrc
@@ -586,9 +590,7 @@ mod tests {
     fn resolve_target_creates_workspace_yaml_for_pnpm_incumbent() {
         // `workspace_yaml_existing` and the pnpm-lock signal both read the
         // process-global EngineContext posture; serialize + set it.
-        let _guard = super::super::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = super::super::EngineGuard::take();
         aube_util::update_engine_context(|c| c.read_branded_pnpm_config = true);
 
         // Existing pnpm-workspace.yaml wins.
@@ -612,13 +614,16 @@ mod tests {
             }
             WriteTarget::Npmrc => panic!("pnpm incumbent should target the workspace yaml"),
         }
+
+        // pnpm 9 takes nothing of the kind from it, and refuses one without projects.
+        let pin = aube_semver::Range::parse("9.15.9");
+        aube_util::update_engine_context(|c| c.declared_pnpm = pin);
+        assert!(matches!(resolve_target(dir2.path()), WriteTarget::Npmrc));
     }
 
     #[test]
     fn record_writes_yaml_sequence_for_pnpm_project() {
-        let _guard = super::super::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = super::super::EngineGuard::take();
         aube_util::update_engine_context(|c| c.read_branded_pnpm_config = true);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pnpm-workspace.yaml"), "packages: []\n").unwrap();

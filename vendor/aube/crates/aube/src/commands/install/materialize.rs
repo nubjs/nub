@@ -1,5 +1,7 @@
+use super::delta;
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 
 // Inputs for the GVS-prewarm materializer task. Built once before
 // fetch starts, moved into spawned task.
@@ -49,9 +51,11 @@ pub(super) enum VirtualStorePlan {
         hashes: std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>,
     },
     /// `.aube/<dep_path>` entries are per-project directories keyed by
-    /// dep_path alone, so their existence *is* the linker's freshness
-    /// test and there is no shared target to compare against.
-    PerProject,
+    /// dep_path alone. The linker takes one that exists, but the link phase
+    /// removes the `outdated` ones first ([`super::link::removes_outdated_entries`]).
+    PerProject {
+        outdated: std::sync::Arc<std::collections::HashSet<String>>,
+    },
 }
 
 impl VirtualStorePlan {
@@ -59,8 +63,8 @@ impl VirtualStorePlan {
     /// will reuse without a `PackageIndex`. Mirrors `aube-linker`'s own
     /// freshness tests: `classify_entry_state` under the global virtual
     /// store (the stored target must be the subdir this graph expects
-    /// *and* still exist) and the plain existence check the per-project
-    /// materializer uses.
+    /// *and* still exist) and, in a project's own, the check for an entry
+    /// that the link phase leaves in place.
     pub(super) fn entry_is_current(
         &self,
         entry: &std::path::Path,
@@ -83,7 +87,7 @@ impl VirtualStorePlan {
                 matches!(std::fs::read_link(entry), Ok(target) if target == expected)
                     && entry.exists()
             }
-            Self::PerProject => entry.exists(),
+            Self::PerProject { outdated } => !outdated.contains(dep_path) && entry.exists(),
         }
     }
 
@@ -92,7 +96,7 @@ impl VirtualStorePlan {
     fn hashes(&self) -> Option<&std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>> {
         match self {
             Self::Global { hashes, .. } => Some(hashes),
-            Self::PerProject => None,
+            Self::PerProject { .. } => None,
         }
     }
 }
@@ -114,6 +118,8 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     pub patch_hashes: std::collections::BTreeMap<String, String>,
     pub node_version: Option<String>,
     pub build_policy: std::sync::Arc<aube_scripts::BuildPolicy>,
+    /// See [`super::link::removes_outdated_entries`].
+    pub removes_outdated_entries: bool,
     /// See [`super::build_may_key_engine`] — the plan must key exactly as the
     /// link phase will, or link discards these hashes and recomputes.
     pub default_trust_enabled: bool,
@@ -146,6 +152,7 @@ pub(super) async fn plan_virtual_store(
         patch_hashes,
         node_version,
         build_policy,
+        removes_outdated_entries,
         default_trust_enabled,
     } = inputs;
 
@@ -158,7 +165,16 @@ pub(super) async fn plan_virtual_store(
         probe = probe.with_use_global_virtual_store(enabled);
     }
     if !probe.uses_global_virtual_store() {
-        return Ok(VirtualStorePlan::PerProject);
+        let linked = removes_outdated_entries
+            .then(|| crate::state::read_state_subtree_hashes(cwd))
+            .flatten();
+        let outdated = linked.map_or_else(Vec::new, |linked| {
+            let (_, current) = delta::compute_leaf_and_subtree_hashes(graph, &patch_hashes, cwd);
+            delta::changed_subtree_roots(&linked, &current)
+        });
+        return Ok(VirtualStorePlan::PerProject {
+            outdated: std::sync::Arc::new(outdated.into_iter().collect()),
+        });
     }
     let virtual_store = store.virtual_store_dir();
 
@@ -214,12 +230,9 @@ pub(super) async fn plan_virtual_store(
 /// current channel anyway. A static cap keeps the construction
 /// path obvious without dragging cross-run telemetry through the
 /// hot send/recv loops for marginal gain.
-pub(super) const MATERIALIZE_CHANNEL_CAPACITY: usize = 2048;
+const MATERIALIZE_CHANNEL_CAPACITY: usize = 2048;
 
-pub(super) type MaterializeChannel = (
-    tokio::sync::mpsc::Sender<(String, aube_store::PackageIndex)>,
-    tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-);
+pub(super) type MaterializeSender = tokio::sync::mpsc::Sender<(String, aube_store::PackageIndex)>;
 
 pub(super) type MaterializeJoinHandle = tokio::task::JoinHandle<
     miette::Result<(
@@ -228,32 +241,32 @@ pub(super) type MaterializeJoinHandle = tokio::task::JoinHandle<
     )>,
 >;
 
-pub(super) fn materialize_channel() -> MaterializeChannel {
-    let (tx, rx) = tokio::sync::mpsc::channel(MATERIALIZE_CHANNEL_CAPACITY);
-    aube_util::diag::register_channel("materialize", &tx, MATERIALIZE_CHANNEL_CAPACITY);
-    (tx, rx)
-}
-
-/// Spawn the GVS-prewarm consumer of `rx`, which starts once `cleared` says that
-/// the lockfile's versions have passed their check: nothing is written into the
-/// project before that. If they don't, or while a virtual-store mode reset is
-/// pending, it only drains `rx`. The prewarm would write into the old tree the
-/// reset is about to delete (through its symlinks into the shared store, in the
-/// GVS-on → off direction). The link phase materializes serially instead and
-/// computes the graph hashes itself.
+/// Spawn the GVS-prewarm, which starts once `cleared` says that the lockfile's
+/// versions have passed their check: nothing is written into the project before
+/// that. If they don't, or while a virtual-store mode reset is pending, it only
+/// drains what it is sent. The prewarm would write into the old tree the reset is
+/// about to delete (through its symlinks into the shared store, in the GVS-on →
+/// off direction). The link phase materializes serially instead and computes the
+/// graph hashes itself.
+///
+/// The sender comes from here because this needs the resolved graph. A bounded
+/// channel that is open before something reads it fills up in a large project, and
+/// the fetch then waits, and the resolver behind it, which is to give the graph.
 pub(super) fn spawn_gvs_prewarm(
     reset_pending: bool,
     cleared: impl Future<Output = bool> + Send + 'static,
     inputs: GvsPrewarmInputs,
-    mut rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-) -> MaterializeJoinHandle {
-    tokio::spawn(async move {
+) -> (MaterializeSender, MaterializeJoinHandle) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(MATERIALIZE_CHANNEL_CAPACITY);
+    aube_util::diag::register_channel("materialize", &tx, MATERIALIZE_CHANNEL_CAPACITY);
+    let handle = tokio::spawn(async move {
         if !reset_pending && cleared.await {
             return run_gvs_prewarm_materializer(inputs, rx).await;
         }
         while rx.recv().await.is_some() {}
         Ok((aube_linker::LinkStats::default(), None))
-    })
+    });
+    (tx, handle)
 }
 
 /// When the fetch task fails the surfaced error is often just

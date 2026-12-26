@@ -124,9 +124,10 @@ use anyhow::Result;
 use aube::commands::install::{
     DepSelection, FrozenMode, FrozenOverride, InstallArgs, InstallOptions,
 };
+use aube::diagnostic::IntoDiagnostic as _;
 use aube_lockfile::LockfileKind;
 use aube_workspace::selector::EffectiveFilter;
-use miette::{IntoDiagnostic as _, WrapErr as _, miette};
+use miette::{WrapErr as _, miette};
 
 use super::min_release_age::{AgeGateFlags, HiddenAgeGateFlags, ResolveAgeFlags};
 use super::platform_flags::{HiddenPlatformFlags, PlatformFlags};
@@ -685,6 +686,9 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
     }
+    if verb.lockfile_only {
+        super::note_project_lockfile_is_named();
+    }
     let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &globals.output,
@@ -728,6 +732,9 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
 
 fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(RemoveCli, typed, args);
+    if verb.lockfile_only {
+        super::note_project_lockfile_is_named();
+    }
     let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &globals.output,
@@ -762,6 +769,9 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
     // Same ordering requirement as `run_install` / `run_add`.
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
+    }
+    if verb.lockfile_only {
+        super::note_project_lockfile_is_named();
     }
     let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
@@ -1195,7 +1205,7 @@ fn run_import(typed: &str, args: &[String]) -> Result<i32> {
     super::apply_dir(globals.dir.as_deref())?;
     crate::cli::initialize_config_snapshot(false, false)?;
     super::engine_brand_preflight();
-    match import_to_pnpm_lock(verb.force) {
+    match import_to_pnpm_lock(verb.force, &globals.output) {
         Ok(summary) => {
             // import writes no progress UI; the only output is this summary,
             // suppressed under `--silent` to match `pnpm import --silent`.
@@ -1208,7 +1218,7 @@ fn run_import(typed: &str, args: &[String]) -> Result<i32> {
     }
 }
 
-fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
+fn import_to_pnpm_lock(force: bool, output: &super::output::OutputFlags) -> miette::Result<String> {
     let cwd = std::env::current_dir().into_diagnostic()?;
     let root = super::install_root(&cwd).ok_or_else(|| {
         miette!(
@@ -1220,6 +1230,7 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         .map_err(miette::Report::new)
         .wrap_err("failed to read package.json")?;
     super::scope_config_to_import(&root).map_err(|e| miette!("{e:#}"))?;
+    aube_util::update_engine_context(|c| c.lockfile_place = Some(super::moved_lockfile));
 
     // pnpm-lock.yaml is the *target*, never a source. An existing one is
     // moved aside for the parse (so detection falls through to the foreign
@@ -1231,10 +1242,14 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         .map(|dir| dir.join(aube_lockfile::pnpm_lock_filename(dir)))
         .collect();
     let shown = |target: &Path| {
-        let path = target.strip_prefix(&root).unwrap_or(target);
+        let target = aube_lockfile::on_disk(target);
+        let path = target.strip_prefix(&root).unwrap_or(&target);
         path.display().to_string()
     };
-    let taken = |target: &&PathBuf| target.exists() && !use_align::locks_nothing(target);
+    let taken = |target: &&PathBuf| {
+        let target = aube_lockfile::on_disk(target);
+        target.exists() && !use_align::locks_nothing(&target)
+    };
     if let Some(target) = targets.iter().find(taken).filter(|_| !force) {
         return Err(miette!(
             "{} already exists\nRemove it first, or pass --force to overwrite",
@@ -1264,25 +1279,37 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
     {
         return Err(miette!("{why}"));
     }
+    if kind == LockfileKind::YarnBerry {
+        aube::commands::install::refuse_yarn_patches(&root, &graph)?;
+    }
 
-    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root)
-        .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;
-
-    // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
-    // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
-    // contextualized here or nothing downstream ever restores the edges (#453).
+    aube::commands::install::refuse_to_convert(&root, &graph, kind)?;
     let per_project = destinations.len() > 1;
-    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root, per_project);
+    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root, per_project)
+        .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;
 
     let write = aube::commands::install::write_imported_lockfile;
     let written = write(&root, &graph, &destinations, LockfileKind::Pnpm)?;
+    let replace = aube::commands::imported_versions::replace_refused_versions;
+    super::min_release_age::arm();
+    let refused = super::build_runtime()
+        .map_err(|e| miette!("{e:#}"))?
+        .block_on(replace(&root, &graph, &written))?;
     replaced.discard();
-    let projects = match written {
+    super::min_release_age::persist(&root, true, output);
+    let projects = match written.len() {
         1 => String::new(),
         n => format!(" in {n} projects"),
     };
+    let refused = match refused.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\nReplaced because of minimumReleaseAge or trustPolicy: {}",
+            aube_resolver::listed(refused.into_iter(), ", ")
+        ),
+    };
     Ok(format!(
-        "Imported {} packages from {} to {}{projects}",
+        "Imported {} packages from {} to {}{projects}{refused}",
         graph.packages.len(),
         kind.filename(),
         shown(&targets[0]),
@@ -1299,6 +1326,7 @@ impl ReplacedLockfiles {
     /// `pnpm import` does.
     fn set_aside(&mut self, target: &Path) -> std::io::Result<()> {
         let env = aube_lockfile::pnpm::preserved_env_document(target);
+        let target = &*aube_lockfile::on_disk(target);
         let aside = if target.exists() {
             let mut name = target.as_os_str().to_owned();
             name.push(".import-backup");
@@ -1522,6 +1550,7 @@ pub struct InstallFlags {
     pub lockfile_only: bool,
     pub force: bool,
     pub node_linker: Option<String>,
+    pub shamefully_hoist: Option<bool>,
     pub registry: Option<String>,
     pub dir: Option<std::path::PathBuf>,
     /// Run every lifecycle script, as npm does. Not a CLI flag: set only by the
@@ -1638,6 +1667,9 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     {
         super::note_explicit_pnpmfile_choice();
     }
+    if flags.lockfile_only || flags.frozen_lockfile {
+        super::note_project_lockfile_is_named();
+    }
     let session = super::engine_session(flags.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &flags.output,
@@ -1686,6 +1718,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     args.lockfile_only = flags.lockfile_only;
     args.force = flags.force;
     args.node_linker = flags.node_linker.clone();
+    args.shamefully_hoist = flags.shamefully_hoist;
     args.network.registry = flags.registry.clone();
     args.dangerously_allow_all_builds = flags.allow_all_builds;
     // Config-requested frozen seeds the strict mode unless the CLI explicitly
@@ -1899,6 +1932,7 @@ fn offline_mirror_preflight(
 /// `strict_no_lockfile` (drift or no lockfile ⇒ hard error), root lifecycle
 /// hooks on unless `--ignore-scripts`.
 pub fn run_ci(flags: CiFlags) -> Result<i32> {
+    super::note_project_lockfile_is_named();
     // `engine_session_ci` forces a project-local virtual store (GVS off) so
     // ci's frozen node_modules is COPY-relocatable across multi-stage Docker
     // (#241); isolation/phantom-dep protection is preserved.
@@ -2045,6 +2079,10 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
         aube_lockfile::LockfileKind::Yarn
     });
     let no_ignored = std::collections::BTreeSet::new();
+    let extensions = match berry {
+        true => aube_manifest::yarn_package_extensions(dir),
+        false => Default::default(),
+    };
 
     for (importer, locked_deps) in &graph.importers {
         let manifest = if importer == "." {
@@ -2066,6 +2104,8 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
             let importer_dir = aube_util::path::normalize_lexical(&dir.join(importer_path));
             aube_manifest::PackageJson::from_path(&importer_dir.join("package.json")).ok()?
         };
+        let manifest =
+            aube_lockfile::yarn::extended_project(&manifest, &extensions).unwrap_or(manifest);
         let is_satisfied = |name: &str, dep_type: aube_lockfile::DepType| {
             locked_deps
                 .iter()
@@ -2082,15 +2122,15 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
 
         // Each name once, from the section yarn installs it from.
         let skipped = graph.skipped_optional_dependencies.get(importer);
-        if let Some((name, spec, _)) =
+        if let Some(dep) =
             aube_lockfile::declared_dependencies(&manifest, &no_ignored, precedence, |_| false)
-                .find(|(name, _, dep_type)| {
-                    !is_satisfied(name, *dep_type)
-                        && !(*dep_type == aube_lockfile::DepType::Optional
-                            && skipped.is_some_and(|deps| deps.contains_key(name.as_str())))
+                .find(|dep| {
+                    !is_satisfied(dep.name, dep.dep_type)
+                        && !(dep.dep_type == aube_lockfile::DepType::Optional
+                            && skipped.is_some_and(|deps| deps.contains_key(dep.name.as_str())))
                 })
         {
-            return Some(format_reason(name, spec));
+            return Some(format_reason(dep.name, dep.range));
         }
     }
     // Yarn 1 fills a missing entry from the registry and the install does too;
@@ -2126,7 +2166,9 @@ const PNPM_SUPPORTED_LOCKFILE_MAJOR: u64 = 9;
 /// diagnose with its own richer errors, not this narrow guard's.
 fn pnpm_lockfile_version_preflight(session: &EngineSession) -> Option<anyhow::Error> {
     let detected = session.detected.as_ref()?;
-    if detected.kind != LockfileKind::Pnpm || detected.fresh {
+    // With the lockfile off, an install doesn't read the project's.
+    let reads_it = aube_lockfile::kept_lockfile_dir(&detected.dir).is_none();
+    if detected.kind != LockfileKind::Pnpm || detected.fresh || !reads_it {
         return None;
     }
     let path = detected

@@ -128,6 +128,35 @@ fn use_nub_migrates_a_single_package_catalog_project_offline_and_idempotently() 
     );
 }
 
+/// From 10.6 on pnpm reads a setting from the yaml over `.npmrc`, so the yaml's value is
+/// the one that moves. Nub took the layout from `.npmrc`.
+#[test]
+fn use_nub_takes_the_value_that_counted() {
+    for (pnpm, age) in [("10.34.4", "1440"), ("10.4.1", "5")] {
+        let manifest =
+            format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{pnpm}"}}"#);
+        let dir = project(
+            "use-nub-both",
+            &[
+                ("package.json", &manifest),
+                ("pnpm-lock.yaml", EMPTY_LOCK),
+                (
+                    "pnpm-workspace.yaml",
+                    "minimumReleaseAge: 1440\nnodeLinker: hoisted\n",
+                ),
+                (".npmrc", "minimum-release-age=5\nnode-linker=isolated\n"),
+            ],
+        );
+        let (stdout, stderr, code) = run(&dir, &["pm", "use", "nub"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".npmrc")).unwrap(),
+            format!("minimum-release-age={age}\nnode-linker=isolated\n"),
+            "pnpm {pnpm}: {stdout}"
+        );
+    }
+}
+
 /// Only Yarn reads catalogs from `.yarnrc.yml`, so the switch moves them. A
 /// project that switched before it did has them there still: its install takes
 /// what it needs from the file and says so, and the switch run again adds what
@@ -562,7 +591,9 @@ fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
         )
     };
     let manifest = |major: u32| {
-        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+        // pnpm takes them from the yaml from 10.6 on.
+        let pnpm = if major == 10 { "10.34.9" } else { "11.0.0" };
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{pnpm}"}}"#)
     };
     let (default, a, b, g) = (hook("default"), hook("a"), hook("b"), hook("g"));
     let dir = project(

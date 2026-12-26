@@ -9,8 +9,7 @@
 # trivial and the stub stays around 200 KB.
 #
 # Its OWN workspace, excluded at the root Cargo.toml like nub-launcher, so its
-# size-first release profile and its static-CRT link flag (.cargo/config.toml)
-# reach nothing else.
+# size-first release profile reaches nothing else.
 [package]
 name = "nub-alias"
 version = "0.0.0"

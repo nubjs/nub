@@ -1,4 +1,5 @@
-use miette::{Context, IntoDiagnostic};
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 use std::path::{Path, PathBuf};
 
 /// The project files an `add` may rewrite, as they were before it started.
@@ -31,20 +32,11 @@ impl Snapshot {
     }
 
     /// [`Self::capture_project`] for the directory the install runs in, plus
-    /// the lockfiles that install writes elsewhere: a relocated `lockfile-dir`,
-    /// and every member's own under `sharedWorkspaceLockfile=false`.
+    /// every member's own lockfile under `sharedWorkspaceLockfile=false`.
     pub(super) fn capture_install_root(&mut self, root: &Path) -> miette::Result<()> {
         self.capture_project(root)?;
-        let (lockfile_dir, shared) = crate::commands::with_settings_ctx(root, |ctx| {
-            (
-                aube_settings::resolved::lockfile_dir(ctx),
-                aube_settings::resolved::shared_workspace_lockfile(ctx),
-            )
-        });
-        if let Some(dir) = lockfile_dir {
-            self.capture_lockfiles(&root.join(dir))?;
-        }
-        if !shared {
+        let shares_lockfile = crate::commands::install::shares_lockfile;
+        if !crate::commands::with_settings_ctx(root, shares_lockfile) {
             let members = aube_workspace::find_workspace_packages(root)
                 .map_err(|e| miette::miette!("failed to discover workspace packages: {e}"))?;
             for member in members {
@@ -78,7 +70,7 @@ impl Snapshot {
             .chain(fixed)
             .chain(legacy.iter().copied())
         {
-            self.capture(dir.join(name))?;
+            self.capture(aube_lockfile::on_disk(&dir.join(name)).into_owned())?;
         }
         Ok(())
     }

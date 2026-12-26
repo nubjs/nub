@@ -18,6 +18,7 @@ pub mod command_effects;
 pub mod commands;
 mod dep_chain;
 mod deprecations;
+pub mod diagnostic;
 mod dirs;
 pub mod embed;
 mod engines;
@@ -34,10 +35,11 @@ mod tool_shims;
 mod update_check;
 mod version;
 
-pub use state::unfinished_change_since;
+pub use state::{lockfile_place, unfinished_change_since};
 
+use crate::diagnostic::IntoDiagnostic;
 use argv::{extract_config_overrides, lift_per_subcommand_flags, rewrite_multicall_argv};
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use startup::{
     ColorMode, PackageManagerGuard, ci_renders_ansi, command_needs_package_manager_guard,
     compute_effective_filter, diag_config_from_flag, enforce_package_manager_guardrails,

@@ -1,3 +1,4 @@
+use crate::UndatedVersions;
 use aube_registry::Packument;
 use aube_util::TagStandIn;
 pub(crate) use aube_util::pkg::strip_alias_prefix;
@@ -34,6 +35,7 @@ pub enum AgeGateCause {
 }
 
 /// A version's standing against the cutoff that applies to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgeVerdict {
     Clears,
     TooNew,
@@ -94,17 +96,19 @@ pub fn pick_direct_version<'a>(
     let cutoff = minimum_release_age.and_then(|m| m.cutoff());
     let range = registry_alias_range(range);
     let strict = minimum_release_age.is_some_and(|m| m.strict);
+    let undated = minimum_release_age.map_or_else(UndatedVersions::default, |age| age.undated());
     let is_age_exempt = |ver: &str, parsed: Option<&node_semver::Version>| {
         minimum_release_age.is_some_and(|age| age.exempts(registry_name, ver, parsed))
     };
     pick_version(
         packument,
         range,
-        locked,
+        locked.as_slice(),
         lowest,
         cutoff.as_deref(),
         None,
         strict,
+        undated,
         is_age_exempt,
     )
 }
@@ -120,73 +124,65 @@ fn registry_alias_range(range: &str) -> &str {
     }
 }
 
-/// Does `ver` clear `effective`, the publish-age cutoff that applies to it?
-/// `None` means no wall is in effect, so everything clears.
+/// The publish times of a packument, by the rule for the ones it leaves out.
 ///
-/// A known publish time is always compared. When one is missing, the packument's
-/// `modified` timestamp is tried first as an UPPER BOUND on every version's
-/// publish time: `modified <= cutoff` proves the whole document predates the
-/// wall, so every version in it is mature. That is what keeps abbreviated
-/// (corgi) metadata usable without a full-packument fetch for the dormant
-/// majority of a dependency tree.
+/// A known time is always compared. When one is missing, the packument's `modified`
+/// timestamp is tried first as an UPPER BOUND on every version's publish time:
+/// `modified <= cutoff` proves the whole document predates the wall, so every version in
+/// it is mature. That is what keeps abbreviated (corgi) metadata usable without a
+/// full-packument fetch for the dormant majority of a dependency tree. When even that
+/// cannot settle it, the age is UNDETERMINABLE and [`UndatedVersions`] decides.
 ///
-/// When even that cannot settle it, the age is UNDETERMINABLE and `strict`
-/// decides:
-///
-/// - **`strict`** — block. A gate is only as strong as the metadata feeding it,
-///   and an unprovable age must not be a silent bypass (#581). nub pins
-///   `minimumReleaseAgeStrict` on, so this is nub's posture.
-/// - **lenient** — stay eligible, preserving upstream aube's default: lenient
-///   mode already means "fall back rather than fail", and gating it here would
-///   change standalone aube's out-of-box behavior rather than the embedder's.
-///
-/// A hole in an otherwise-populated `time` map is treated as undeterminable
-/// too — anomalous, and not evidence of maturity.
-///
-/// Shared with the vulnerability re-pick (`resolve::vulnerable`), which passes
-/// `strict` to mean "provably mature" for its first-choice tier.
-pub(crate) fn version_clears_cutoff(
-    packument: &Packument,
-    ver: &str,
-    effective: Option<&str>,
-    strict: bool,
-) -> bool {
-    matches!(
-        classify_version_age(packument, ver, effective, strict),
-        AgeVerdict::Clears
-    )
+/// A hole in an otherwise-populated `time` map is no evidence of maturity, so `modified`
+/// doesn't vouch for that version, except where the whole map counts for nothing.
+#[derive(Clone, Copy)]
+pub(crate) struct PublishTimes<'a> {
+    packument: &'a Packument,
+    /// Whether `time` counts.
+    is_dated: bool,
+    undated: UndatedVersions,
 }
 
-/// [`version_clears_cutoff`] with the rejection reason kept. Callers that only
-/// need the yes/no answer go through the predicate; [`pick_version`] uses this
-/// so the error it raises can name which of the two refusals happened.
-pub(crate) fn classify_version_age(
-    packument: &Packument,
-    ver: &str,
-    effective: Option<&str>,
-    strict: bool,
-) -> AgeVerdict {
-    let Some(c) = effective else {
-        return AgeVerdict::Clears;
-    };
-    match packument.time.get(ver) {
-        Some(t) => {
-            if t.as_str() <= c {
-                AgeVerdict::Clears
-            } else {
-                AgeVerdict::TooNew
-            }
+impl<'a> PublishTimes<'a> {
+    pub(crate) fn read(packument: &'a Packument, undated: UndatedVersions) -> Self {
+        Self {
+            packument,
+            is_dated: undated.dates(&packument.time, packument.versions.keys()),
+            undated,
         }
-        None => {
-            let has_version_times = aube_registry::dates_versions(&packument.time);
-            let modified_proves_maturity =
-                !has_version_times && packument.modified.as_deref().is_some_and(|m| m <= c);
-            if modified_proves_maturity || !strict {
-                AgeVerdict::Clears
-            } else {
-                AgeVerdict::Undeterminable
-            }
+    }
+
+    /// How `version` stands against `cutoff`. With `None` no wall is in effect, so
+    /// everything clears.
+    pub(crate) fn verdict(&self, version: &str, cutoff: Option<&str>) -> AgeVerdict {
+        let Some(cutoff) = cutoff else {
+            return AgeVerdict::Clears;
+        };
+        match self.time_of(version) {
+            Some(time) if time <= cutoff => AgeVerdict::Clears,
+            Some(_) => AgeVerdict::TooNew,
+            None if self.undated.pass() || self.modified_before(cutoff) => AgeVerdict::Clears,
+            None => AgeVerdict::Undeterminable,
         }
+    }
+
+    pub(crate) fn clear(&self, version: &str, cutoff: Option<&str>) -> bool {
+        self.verdict(version, cutoff) == AgeVerdict::Clears
+    }
+
+    /// Whether `version` clears `cutoff` only because an unknown age does.
+    pub(crate) fn pass_unknown(&self, version: &str, cutoff: &str) -> bool {
+        self.undated.pass() && self.time_of(version).is_none() && !self.modified_before(cutoff)
+    }
+
+    fn time_of(&self, version: &str) -> Option<&'a str> {
+        let time = self.packument.time.get(version)?;
+        self.is_dated.then_some(time)
+    }
+
+    fn modified_before(&self, cutoff: &str) -> bool {
+        let modified = self.packument.modified.as_deref();
+        !self.is_dated && modified.is_some_and(|modified| modified <= cutoff)
     }
 }
 
@@ -197,18 +193,19 @@ pub(crate) fn classify_version_age(
 /// versions whose registry publish time is later than the cutoff
 /// (lexicographic compare on ISO-8601 UTC strings, which sort
 /// correctly). When the packument carries no `time` entry for a version,
-/// the packument's `modified` timestamp can still prove the whole
-/// document mature; failing that the age is undeterminable, and `strict`
-/// decides whether it blocks (#581) or stays eligible. See
-/// [`version_clears_cutoff`].
+/// `undated` decides whether that blocks it (#581) or not. See
+/// [`PublishTimes`].
 ///
 /// `strict` controls fallback when the cutoff filters out every
 /// satisfying version: with `strict=true` we return `None` and the
 /// caller errors out; with `strict=false` (the pnpm default) we make a
-/// second pass that picks the *lowest* satisfying version ignoring the
-/// cutoff. The lowest-satisfying fallback is pnpm's deliberate choice
-/// — the oldest version in the range is least likely to be the freshly
-/// pushed compromise that triggered the filter in the first place.
+/// second pass that ignores the cutoff and picks a `preferred` version, or
+/// else the *lowest* satisfying one. The lowest-satisfying fallback is pnpm's
+/// deliberate choice — the oldest version in the range is least likely to be
+/// the freshly pushed compromise that triggered the filter in the first place.
+///
+/// `preferred` are the versions to take before any other, the first one in
+/// range that clears the cutoff: the locked one, as a rule.
 ///
 /// `is_age_exempt` lets the caller wave a specific version past the
 /// cutoff — used to honor `minimumReleaseAgeExclude` (bare names, name
@@ -231,16 +228,15 @@ pub(crate) fn classify_version_age(
 pub(crate) fn pick_version<'a>(
     packument: &'a Packument,
     range_str: &str,
-    locked: Option<&str>,
+    preferred: &[&str],
     pick_lowest: bool,
     cutoff: Option<&str>,
     exempt_cutoff: Option<&str>,
     strict: bool,
+    undated: UndatedVersions,
     is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
 ) -> PickResult<'a> {
-    let passes_effective_cutoff = |ver: &str, effective: Option<&str>| {
-        version_clears_cutoff(packument, ver, effective, strict)
-    };
+    let times = PublishTimes::read(packument, undated);
 
     // A version's effective cutoff: exempt versions answer to the
     // time-based wall (`exempt_cutoff`) only; everyone else answers to
@@ -251,10 +247,16 @@ pub(crate) fn pick_version<'a>(
         } else {
             cutoff
         };
-        classify_version_age(packument, ver, effective, strict)
+        times.verdict(ver, effective)
     };
     let passes_cutoff = |ver: &str, parsed: Option<&node_semver::Version>| -> bool {
-        matches!(classify_cutoff(ver, parsed), AgeVerdict::Clears)
+        classify_cutoff(ver, parsed) == AgeVerdict::Clears
+    };
+
+    let is_met = || preferred.iter().any(|it| version_satisfies(it, range_str));
+    let range_str = match pick_lowest || is_met() {
+        true => range_str,
+        false => star_as_latest(packument, range_str),
     };
 
     // Handle dist-tag references. If the requested range is a tag
@@ -315,12 +317,15 @@ pub(crate) fn pick_version<'a>(
         }
     };
 
-    // Prefer locked version if it satisfies and clears the cutoff.
-    if let Some(locked_ver) = locked
-        && let Ok(v) = node_semver::Version::parse(locked_ver)
-        && range.satisfies_node(&v)
-        && passes_cutoff(locked_ver, Some(&v))
-        && let Some(meta) = packument.versions.get(locked_ver)
+    let in_range = |version: &&'_ str| {
+        let parsed = node_semver::Version::parse(version).ok()?;
+        let meta = packument.versions.get(*version)?;
+        range.satisfies_node(&parsed).then_some((parsed, meta))
+    };
+    let mut preferred = preferred.iter().filter_map(|it| Some((*it, in_range(it)?)));
+    if let Some((_, (_, meta))) = preferred
+        .clone()
+        .find(|(version, (parsed, _))| passes_cutoff(version, Some(parsed)))
     {
         return PickResult::Found(meta);
     }
@@ -371,8 +376,7 @@ pub(crate) fn pick_version<'a>(
         // the time-based hard wall, so only versions that clear
         // `exempt_cutoff` are eligible (a no-op `None` when time-based
         // mode is off).
-        if passes_effective_cutoff(ver_str, exempt_cutoff)
-            && outranks(&v, meta, fallback_lowest.as_ref(), true)
+        if times.clear(ver_str, exempt_cutoff) && outranks(&v, meta, fallback_lowest.as_ref(), true)
         {
             fallback_lowest = Some((v.clone(), meta));
         }
@@ -397,19 +401,22 @@ pub(crate) fn pick_version<'a>(
 
     // Strict mode (or no cutoff active): give up. Distinguish age-gate
     // failures so the caller can surface a meaningful error instead of
-    // pretending the range itself was wrong.
-    if strict || cutoff.is_none() {
+    // pretending the range itself was wrong. pnpm 11 has no fallback for a
+    // package without times either.
+    let is_refused = undated.is_off() && gated_cause == Some(AgeGateCause::Undeterminable);
+    if strict || cutoff.is_none() || is_refused {
         return match gated_cause {
             Some(cause) => PickResult::AgeGated(cause),
             None => PickResult::NoMatch,
         };
     }
 
-    // Lenient fallback: pnpm's `pickPackageFromMetaUsingTime` bypasses
-    // the minimumReleaseAge gate and picks the *lowest* satisfying
-    // version (lowest non-deprecated, per `outranks`) — the candidate
-    // already cleared the time-based wall above.
-    if let Some((_, meta)) = fallback_lowest {
+    // Lenient fallback: pnpm bypasses the minimumReleaseAge gate and picks a
+    // preferred version, or else the *lowest* satisfying one (lowest
+    // non-deprecated, per `outranks`), which already cleared the time-based
+    // wall above.
+    let kept = preferred.find(|(version, _)| times.clear(version, exempt_cutoff));
+    if let Some((_, meta)) = kept.map(|(_, it)| it).or(fallback_lowest) {
         return PickResult::Found(meta);
     }
     // Nothing left: either the range was unsatisfiable, or the
@@ -515,6 +522,24 @@ pub(crate) fn outranks(
     if lowest { v < cur_v } else { v > cur_v }
 }
 
+/// `latest` for a `*` where that names a prerelease, else `range_str`. No range admits one by
+/// itself, but npm, pnpm, and Bun 1.5 give `*` whatever `latest` names. A deprecated one gives
+/// way to a release, as in [`pick_version`].
+pub(crate) fn star_as_latest<'r>(packument: &Packument, range_str: &'r str) -> &'r str {
+    let latest = packument.dist_tags.get("latest");
+    let latest = latest.and_then(|latest| packument.versions.get(latest));
+    let is_taken = |it: &aube_registry::VersionMetadata| {
+        node_semver::Version::parse(&it.version).is_ok_and(|it| !it.pre_release.is_empty())
+            && (it.deprecated.is_none()
+                || aube_util::engine_context().takes_deprecated_latest
+                || highest_stable_version(packument).is_none())
+    };
+    match normalize_range(range_str) == "*" && latest.is_some_and(is_taken) {
+        true => "latest",
+        false => range_str,
+    }
+}
+
 /// True when `range_str` is a dist-tag reference (`latest`, `next`, a
 /// custom tag) rather than a semver range — i.e. `pick_version` would
 /// resolve it through `packument.dist_tags` (or the bare-`latest`
@@ -554,7 +579,7 @@ pub(crate) fn range_resolves_via_dist_tag(packument: &Packument, range_str: &str
 /// and refetches.
 ///
 /// Conservative wherever the seed cannot prove the pick: `pick_lowest`
-/// (the floor of a range is exactly what was dropped), a locked version
+/// (the floor of a range is exactly what was dropped), a preferred version
 /// the seed does not hold, and a deprecated pick (`outranks` prefers any
 /// live version, so a dropped live one anywhere in the range beats it)
 /// refetch outright, so does anything unparseable, and the gap check is
@@ -566,9 +591,10 @@ pub(crate) fn sparse_pick_needs_refetch(
     picked_version: &str,
     range_str: &str,
     pick_lowest: bool,
-    locked: Option<&str>,
+    preferred: &[&str],
 ) -> bool {
-    if pick_lowest || locked.is_some_and(|v| !packument.versions.contains_key(v)) {
+    let mut passed_over = preferred.iter().take_while(|it| **it != picked_version);
+    if pick_lowest || passed_over.any(|it| !packument.versions.contains_key(*it)) {
         return true;
     }
     let Ok(picked) = node_semver::Version::parse(picked_version) else {
@@ -814,6 +840,12 @@ pub fn is_newer(version: &str, member: &str) -> bool {
 #[inline]
 pub(crate) fn is_semver_range(range_str: &str) -> bool {
     with_cached_range(normalize_range(range_str), |r| r.is_some())
+}
+
+/// Whether some version is in both ranges.
+pub(crate) fn ranges_intersect(a: &str, b: &str) -> bool {
+    let parse = |range| aube_semver::parse_range(normalize_range(range));
+    matches!((parse(a), parse(b)), (Ok(a), Ok(b)) if a.intersects(&b))
 }
 
 /// The range that a version is compared with for a peer declared as `declared`. Behind a

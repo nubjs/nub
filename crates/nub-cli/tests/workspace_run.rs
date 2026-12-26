@@ -143,6 +143,47 @@ fn sequential_and_parallel_schedule_a_lone_packages_own_scripts() {
     );
 }
 
+/// `--include-workspace-root` adds the root to a run across the workspace and starts
+/// none itself, as in pnpm and npm.
+#[test]
+fn include_workspace_root_counts_only_in_a_recursive_run() {
+    let root = script_workspace("include-root");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"e2e-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"scripts":{"dev":"echo DEV:root"}}"#,
+    );
+    let api = root.join("packages/api");
+    let ran = |dir: &Path, args: &[&str]| {
+        let (stdout, stderr, code) = run_nub(dir, args);
+        assert_eq!(code, 0, "{args:?}\n{stdout}{stderr}");
+        let lines = stdout.lines();
+        let mut ran: Vec<_> = lines.filter_map(|line| line.split("DEV:").nth(1)).collect();
+        ran.sort_unstable();
+        ran.join(" ")
+    };
+    let alone = ["run", "--include-workspace-root", "dev"];
+    assert_eq!(ran(&root, &alone), "root");
+    assert_eq!(ran(&api, &alone), "api");
+    let across = ["run", "-r", "--include-workspace-root", "dev"];
+    assert_eq!(ran(&api, &across), "api root web");
+
+    #[cfg(unix)]
+    {
+        for (package, name) in [(&root, "root"), (&api, "api")] {
+            let bin = package.join("node_modules/.bin/who");
+            write(&bin, "");
+            let script = format!("#!/bin/sh\necho DEV:{name}\n");
+            nub_core::test_support::write_executable(&bin, &script);
+        }
+        assert_eq!(
+            ran(&api, &["exec", "--include-workspace-root", "who"]),
+            "api"
+        );
+        let across = ["exec", "-r", "--include-workspace-root", "who"];
+        assert_eq!(ran(&api, &across), "api root root root");
+    }
+}
+
 #[test]
 fn recursive_run_discovers_object_form_workspace_packages() {
     let root = tmp_workspace("object-form");

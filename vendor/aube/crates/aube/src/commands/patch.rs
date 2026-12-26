@@ -22,8 +22,11 @@
 //! `name@version` store entry (`file:`, git, tarball) falls back to
 //! snapshotting the linked tree, and its recommit appends instead.
 
+use crate::diagnostic::IntoDiagnostic;
 use crate::patches::{ResolvedPatch, copy_dir_all};
-use miette::{Context, IntoDiagnostic, Result, miette};
+use aube_lockfile::LockedPackage;
+use aube_lockfile::patch_groups::PatchNames;
+use miette::{Context, Result, miette};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -77,12 +80,28 @@ pub async fn run(args: PatchArgs) -> Result<()> {
     }
 
     // Resolve the spec against the lockfile, as pnpm does. An npm alias
-    // is found by its registry name, the key install applies a patch
-    // under, and that is the name the patch is recorded with.
-    let locked = locked_entries(&cwd, &spec_name, &version)?;
-    let name = locked
-        .first()
-        .map_or(spec_name, |pkg| pkg.registry_name().to_string());
+    // is found by its registry name. The patch is recorded with the name
+    // that install looks it up by, which npm 12 takes from the folder.
+    let mut packages = installed_packages(&cwd)?;
+    let locked = locked_entries(&packages, &spec_name, &version);
+    let names = crate::patches::patch_names();
+    let in_its_folder = |pkg: &&LockedPackage| pkg.name == spec_name;
+    let pkg = match names {
+        PatchNames::Registry => locked.first(),
+        PatchNames::Folder => locked.iter().find(in_its_folder).or(locked.first()),
+    };
+    let pkg = pkg.cloned().unwrap_or_else(|| LockedPackage {
+        name: spec_name.clone(),
+        version: version.clone(),
+        ..Default::default()
+    });
+    if locked.is_empty() {
+        packages.insert(pkg.spec_key(), pkg.clone());
+    }
+    let name = match names {
+        PatchNames::Registry => pkg.registry_name().to_string(),
+        PatchNames::Folder => pkg.name.clone(),
+    };
     // Only a package with no store copy is snapshotted from the linked
     // tree, so only then must one be found.
     let original = match original_files_index(&cwd, &locked)? {
@@ -106,7 +125,7 @@ pub async fn run(args: PatchArgs) -> Result<()> {
     }
 
     let declared =
-        find_applied_patch(&cwd, &name, &version)?.filter(|patch| !patch.content.trim().is_empty());
+        find_applied_patch(&cwd, &packages, &pkg)?.filter(|patch| !patch.content.trim().is_empty());
     if matches!(original, Original::Linked(_)) && declared.is_some() && args.ignore_existing {
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_PATCH_FAILED,
@@ -279,24 +298,26 @@ enum Original {
     Linked(PathBuf),
 }
 
+/// The packages of the project's lockfile. None without one.
+fn installed_packages(cwd: &Path) -> Result<BTreeMap<String, LockedPackage>> {
+    let manifest = super::load_manifest_or_default(cwd)?;
+    match super::install::parse_installed_graph(cwd, &manifest, false) {
+        Ok(graph) => Ok(graph.packages),
+        Err(aube_lockfile::Error::NotFound(_)) => Ok(BTreeMap::new()),
+        Err(e) => Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+    }
+}
+
 /// The lockfile entries for `name@version`, matched on the registry
 /// name. With no such package, the name an npm alias is installed
-/// under matches instead, so `<alias>@<version>` finds it too. Empty
-/// when the project has no lockfile.
+/// under matches instead, so `<alias>@<version>` finds it too.
 fn locked_entries(
-    cwd: &Path,
+    packages: &BTreeMap<String, LockedPackage>,
     name: &str,
     version: &str,
-) -> Result<Vec<aube_lockfile::LockedPackage>> {
-    let manifest = super::load_manifest_or_default(cwd)?;
-    let graph = match super::install::parse_installed_graph(cwd, &manifest, false) {
-        Ok(graph) => graph,
-        Err(aube_lockfile::Error::NotFound(_)) => return Ok(Vec::new()),
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
-    };
-    let matching = |by_registry_name: bool| -> Vec<aube_lockfile::LockedPackage> {
-        graph
-            .packages
+) -> Vec<LockedPackage> {
+    let matching = |by_registry_name: bool| -> Vec<LockedPackage> {
+        packages
             .values()
             .filter(|pkg| {
                 let candidate = if by_registry_name {
@@ -310,11 +331,11 @@ fn locked_entries(
             .collect()
     };
     let found = matching(true);
-    Ok(if found.is_empty() {
+    if found.is_empty() {
         matching(false)
     } else {
         found
-    })
+    }
 }
 
 /// The linked directory of a package the store holds no copy of. The
@@ -324,7 +345,7 @@ fn locked_entries(
 /// `node_modules/<name>`.
 fn find_linked_dir(
     cwd: &Path,
-    locked: &[aube_lockfile::LockedPackage],
+    locked: &[LockedPackage],
     name: &str,
     version: &str,
 ) -> Result<PathBuf> {
@@ -360,9 +381,9 @@ fn installed_version(pkg_dir: &Path) -> Option<String> {
 /// store entry, and when the store no longer holds every file.
 fn original_files_index(
     cwd: &Path,
-    locked: &[aube_lockfile::LockedPackage],
+    locked: &[LockedPackage],
 ) -> Result<Option<aube_store::PackageIndex>> {
-    let candidates: Vec<&aube_lockfile::LockedPackage> = locked
+    let candidates: Vec<&LockedPackage> = locked
         .iter()
         .filter(|pkg| pkg.local_source.is_none())
         .collect();
@@ -382,33 +403,27 @@ fn original_files_index(
     }))
 }
 
-/// The declared patch that install applies to `name@version`, resolved
-/// with the same selector priority the linker uses (pnpm's
+/// The declared patch that install applies to `pkg`, one of `packages`,
+/// resolved with the same selector priority the linker uses (pnpm's
 /// `getPatchInfo`: exact > range > all). Returns `None` when no
 /// `patchedDependencies` entry covers this package.
-fn find_applied_patch(cwd: &Path, name: &str, version: &str) -> Result<Option<ResolvedPatch>> {
+fn find_applied_patch(
+    cwd: &Path,
+    packages: &BTreeMap<String, LockedPackage>,
+    pkg: &LockedPackage,
+) -> Result<Option<ResolvedPatch>> {
     let entries = crate::patches::load_declared_patch_paths(cwd)?;
     if entries.is_empty() {
         return Ok(None);
     }
     let resolved = crate::patches::resolve_declared_patches(cwd, entries)?;
-    let spec = format!("{name}@{version}");
-    // A synthetic single-package graph reuses the linker's exact
-    // resolution rules (including range/wildcard keys and conflict
-    // detection) instead of reimplementing key matching here.
-    let packages = BTreeMap::from([(
-        spec.clone(),
-        aube_lockfile::LockedPackage {
-            name: name.to_string(),
-            version: version.to_string(),
-            ..Default::default()
-        },
-    )]);
-    let by_version = aube_lockfile::patch_groups::resolve_patched_by_version(&resolved, &packages)
-        .map_err(crate::patches::map_patch_resolve_err)?;
-    Ok(by_version
-        .into_iter()
-        .find_map(|(k, v)| (k == spec).then_some(v)))
+    let names = crate::patches::patch_names();
+    let by_version =
+        aube_lockfile::patch_groups::resolve_patched_by_version(&resolved, packages, names)
+            .map_err(crate::patches::map_patch_resolve_err)?;
+    Ok(pkg
+        .lookup_patch(&by_version)
+        .map(|(_, patch)| patch.clone()))
 }
 
 fn parse_spec(input: &str) -> Result<(String, String)> {

@@ -3,21 +3,23 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
+use crate::asked::Overrides;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
+use crate::manifest_rewrite::rewrite_projects;
+use crate::peer_context::{PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers};
 use crate::semver_util::version_satisfies;
-use crate::{
-    Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, catalog,
-    hoist_auto_installed_peers,
-};
+use crate::{Error, FxHashMap, PeerContextOptions, Resolver, catalog, hoist_auto_installed_peers};
+use aube_lockfile::npm::JudgedFinds;
 use aube_lockfile::{
     DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
+    without_peers,
 };
 use aube_manifest::PackageJson;
-use aube_registry::VersionMetadata;
-use aube_util::PeerHoisting;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
 use aube_util::pkg::MemberPick;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use aube_util::{CandidatePeers, PeerHoisting};
+use aube_workspace::{Member, Members};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 impl Resolver {
@@ -34,6 +36,29 @@ impl Resolver {
         !self.auto_install_peers || (optional && !self.optional_peer_replaces_dependency())
     }
 
+    pub(crate) fn peer_options(&self) -> PeerContextOptions {
+        PeerContextOptions {
+            dedupe_peer_dependents: self.dedupe_peer_dependents,
+            dedupe_peers: self.dedupe_peers,
+            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
+            peers_suffix_max_length: self.peers_suffix_max_length,
+            hoisting: self.peer_hoisting,
+            root_path_peers: self.root_path_peers,
+            auto_install_peers: self.auto_install_peers,
+            optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
+            parent_replaces_dependency: false,
+            candidate_peers: match self.peer_hoisting {
+                PeerHoisting::Pnpm11 | PeerHoisting::EarlyPnpm11 => {
+                    aube_util::engine_context().candidate_peers()
+                }
+                PeerHoisting::Pnpm10 => CandidatePeers::Unchecked,
+                PeerHoisting::Npm | PeerHoisting::Bun | PeerHoisting::Placed => {
+                    CandidatePeers::Needed
+                }
+            },
+        }
+    }
+
     /// Resolve all dependencies from a package.json.
     ///
     /// Uses batch-parallel BFS: each "wave" drains the queue, identifies
@@ -44,45 +69,29 @@ impl Resolver {
         manifest: &PackageJson,
         existing: Option<&LockfileGraph>,
     ) -> Result<LockfileGraph, Error> {
-        self.resolve_workspace(
-            &[(".".to_string(), manifest.clone())],
-            existing,
-            &HashMap::new(),
-        )
-        .await
+        let manifests = [(".".to_string(), manifest.clone())];
+        self.resolve_workspace(&manifests, existing, &Members::default())
+            .await
     }
 
     /// Resolve all dependencies for a workspace (multiple importers).
     ///
     /// `manifests` is a list of (importer_path, PackageJson) — e.g. (".", root), ("packages/app", app).
-    /// `workspace_packages` maps package name → version. Used both for
-    /// explicit `workspace:` protocol resolution and for a bare semver range
-    /// that a member meets, where [`Self::with_plain_ranges`] links those.
+    /// `members` are the projects of the whole workspace, also where `manifests` are a part of
+    /// it, as in an update of one project. A `workspace:` range leads to those, and a bare semver
+    /// range that one meets, where [`Self::with_plain_ranges`] links it.
     pub async fn resolve_workspace(
         &mut self,
         manifests: &[(String, PackageJson)],
         existing: Option<&LockfileGraph>,
-        workspace_packages: &HashMap<String, String>,
+        members: &Members,
     ) -> Result<LockfileGraph, Error> {
-        // The `file:` directories found below are linked where they are
-        // declared, so only the caller's importers are members.
-        self.workspace_members = self
-            .workspace_member_importers
-            .iter()
-            .map(|(name, path)| (name.clone(), path.clone()))
-            .chain(
-                manifests
-                    .iter()
-                    .filter_map(|(path, manifest)| Some((manifest.name.clone()?, path.clone()))),
-            )
-            .filter(|(_, path)| path != ".")
-            .collect();
         let with_linked;
         let manifests = if self.npm_links {
             let found = crate::npm_linked_directories(
                 &self.project_root,
                 manifests,
-                &self.workspace_members,
+                members,
                 self.linked_manifest_reader(),
             );
             self.linked_directories = found.links;
@@ -95,41 +104,35 @@ impl Resolver {
         } else {
             manifests
         };
-        // Run `readPackage` over each importer's own manifest before
-        // seeding, matching pnpm — which fires the hook on workspace
-        // project manifests, not just resolved registry packages. This
-        // lets a pnpmfile rewrite an importer's own `dependencies` /
-        // `devDependencies` / `optionalDependencies` / `peerDependencies`
-        // (e.g. local `link:` wiring of monorepo packages) before the
-        // resolver walks them. The registry-package hook still runs in
-        // the BFS loop, so a dep *added* by the importer hook is itself
-        // hooked when resolved, just like pnpm.
-        let hooked_manifests = if let Some(hook) = self.read_package_hook.as_deref_mut() {
-            let mut owned = manifests.to_vec();
-            apply_read_package_to_importers(hook, &mut owned).await?;
-            Some(owned)
-        } else {
-            None
-        };
-        let manifests = hooked_manifests.as_deref().unwrap_or(manifests);
+        // A dependency that a rewrite adds here gets its own manifest rewritten in turn,
+        // when the driver reaches it.
+        let as_written = manifests;
+        let hook = self.read_package_hook.as_mut();
+        let rewritten = rewrite_projects(manifests, &self.dependency_policy, hook).await?;
+        let manifests = rewritten.as_deref().unwrap_or(manifests);
         let respelled = existing.and_then(|it| crate::named_registry::by_address(it, &self.client));
         let existing = respelled.as_ref().or(existing);
+        let others = self.projects_to_copy(manifests, members);
+        let with_others;
+        let around = if others.is_empty() {
+            as_written
+        } else {
+            with_others = [as_written, &others].concat();
+            &with_others
+        };
+        let workspace = driver::Workspace {
+            manifests: around,
+            locked: existing,
+            members,
+        };
         if let Some(locked) = existing
             && self.lockfile_per_project
             && locked.projects_disagree()
         {
-            let workspace = driver::Workspace {
-                manifests,
-                locked: existing,
-                packages: workspace_packages,
-            };
-            return self.resolve_projects_alone(locked, workspace).await;
+            return self
+                .resolve_projects_alone(manifests, locked, workspace)
+                .await;
         }
-        let workspace = driver::Workspace {
-            manifests,
-            locked: existing,
-            packages: workspace_packages,
-        };
         let mut graph = driver::ResolveDriver::new(self, manifests, existing, workspace)
             .run()
             .await?;
@@ -137,6 +140,38 @@ impl Resolver {
             graph.required_peers = aube_lockfile::required_peers(manifests);
         }
         Ok(graph)
+    }
+
+    /// The workspace projects beside `resolved`, where one of those can have a copy of
+    /// them: an update hands over only the projects it changes.
+    fn projects_to_copy(
+        &self,
+        resolved: &[(String, PackageJson)],
+        members: &Members,
+    ) -> Vec<(String, PackageJson)> {
+        let asks = |manifest: &PackageJson| {
+            let optional = manifest.optional_dependencies.values().map(String::as_str);
+            let mut specs = manifest
+                .all_dependencies()
+                .map(|(_, spec)| spec)
+                .chain(optional);
+            !manifest.dependencies_meta_injected().is_empty()
+                || specs.any(|spec| spec.starts_with("file:"))
+        };
+        let copies = self.injected_projects.is_some_and(|injected| {
+            injected.all || resolved.iter().any(|(_, manifest)| asks(manifest))
+        });
+        if !copies {
+            return Vec::new();
+        }
+        let paths = members.iter().map(|(_, member)| &member.importer);
+        paths
+            .filter(|path| resolved.iter().all(|(known, _)| known != *path))
+            .filter_map(|path| {
+                let manifest = self.project_root.join(path).join("package.json");
+                Some((path.clone(), PackageJson::from_path(&manifest).ok()?))
+            })
+            .collect()
     }
 
     /// `spec`, with `link:` or `file:` in front when it is a bare path.
@@ -152,11 +187,12 @@ impl Resolver {
     /// holds one set for a version, so it would move a project to what another one locked.
     async fn resolve_projects_alone(
         &mut self,
+        projects: &[(String, PackageJson)],
         locked: &LockfileGraph,
         workspace: driver::Workspace<'_>,
     ) -> Result<LockfileGraph, Error> {
         let mut together: Option<ProjectFold> = None;
-        for project in workspace.manifests {
+        for project in projects {
             let own = locked.project(&project.0);
             let project = std::slice::from_ref(project);
             let graph = driver::ResolveDriver::new(self, project, own.as_ref(), workspace)
@@ -180,39 +216,34 @@ impl Resolver {
     /// name that `pnpm.overrides` targets, wherever, since the override may
     /// rewrite the spec into one of the above and we can't cheaply tell
     /// ahead of time.
-    fn is_prefetchable(
-        &self,
-        name: &str,
-        range: &str,
-        workspace_packages: &HashMap<String, String>,
-    ) -> bool {
+    fn is_prefetchable(&self, name: &str, range: &str, members: &Members) -> bool {
         let workspace_hit = (self.member_pick == MemberPick::Member || self.prefer_members)
-            && self.links_plain_range(name)
-            && workspace_packages
-                .get(name)
-                .is_some_and(|ws_v| version_satisfies(ws_v, range));
+            && members.get(name).is_some_and(|member| {
+                self.links_plain_range(member) && version_satisfies(&member.version, range)
+            });
         !range.contains(':')
             && !is_non_registry_specifier(range)
             && !self.override_rules.iter().any(|it| it.target.name == name)
             && !workspace_hit
     }
 
-    /// Whether a plain range that the project `name` meets links it.
-    pub(crate) fn links_plain_range(&self, name: &str) -> bool {
-        let root = self.workspace_root_name.as_deref() == Some(name);
-        self.plain_ranges.link(root)
+    /// Whether a plain range that `member` meets links it.
+    pub(crate) fn links_plain_range(&self, member: &Member) -> bool {
+        self.plain_ranges.link(member.is_root)
     }
 
     /// Whether an override decides `name`, for which the project at `path` asks
-    /// for `spec`.
+    /// for `spec`, in the workspace of `members`.
     pub fn override_decides(
         &self,
+        members: &Members,
         path: &str,
         manifest: &PackageJson,
         name: &str,
         spec: &str,
     ) -> bool {
-        let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
+        let project = [(path.to_string(), manifest.clone())];
+        let mut blocks = self.project_blocks(&project, members);
         let blocks = blocks.remove(path).unwrap_or_default();
         self.override_of((path, manifest), &blocks, name, spec)
             .is_some()
@@ -236,6 +267,14 @@ impl Resolver {
             .pick(&self.override_rules, name, spec, range, above)
     }
 
+    pub(crate) fn overrides_in_effect(&self) -> Overrides<'_> {
+        Overrides {
+            rules: &self.override_rules,
+            selection: self.override_selection,
+            root: &self.project_root,
+        }
+    }
+
     /// What pnpm records as the specifier of a dependency of the project at
     /// `importer` that an override gave `range`.
     pub(crate) fn override_specifier(&self, range: &str, importer: &str) -> String {
@@ -257,18 +296,19 @@ impl Resolver {
     pub(crate) fn project_blocks(
         &self,
         projects: &[(String, PackageJson)],
+        members: &Members,
     ) -> BTreeMap<String, Blocks> {
         if self.override_rules.iter().all(|rule| rule.block.is_empty()) {
             return BTreeMap::new();
         }
-        let members: BTreeSet<&String> = self.workspace_members.values().collect();
+        let members: BTreeSet<&String> = members.iter().map(|(_, it)| &it.importer).collect();
         // A linked directory is no member, which a range could stand for.
         let mut manifests: Vec<_> = projects
             .iter()
             .filter(|(path, _)| !self.linked_directories.contains(path) || members.contains(path))
             .cloned()
             .collect();
-        for path in self.workspace_member_importers.values() {
+        for path in members {
             if manifests.iter().any(|(known, _)| known == path) {
                 continue;
             }
@@ -337,7 +377,11 @@ impl Resolver {
         skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
         catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
         importer_member_links: &ImporterMemberLinks,
+        copies: Option<&ProjectCopies<'_>>,
+        picked_peers: &PickedPeers,
         registries_in_keys: bool,
+        existing: Option<&LockfileGraph>,
+        judged: &JudgedFinds<'_>,
     ) -> Result<LockfileGraph, Error> {
         let registries = self.client.named_registries();
         let by_address = aube_lockfile::keys_go_by_address(registries_in_keys);
@@ -350,6 +394,7 @@ impl Resolver {
             importers,
             packages: resolved,
             unlinked_members: Default::default(),
+            nested_peers: Default::default(),
             settings: aube_lockfile::LockfileSettings {
                 auto_install_peers: self.auto_install_peers,
                 exclude_links_from_lockfile: self.exclude_links_from_lockfile,
@@ -367,6 +412,16 @@ impl Resolver {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: resolved_times,
             skipped_optional_dependencies,
+            recorded_projects: BTreeMap::new(),
+            npm_tree: BTreeMap::new(),
+            npm_header: aube_lockfile::NpmHeader {
+                package_extensions_hash: (self.dependency_policy.recorded_extensions.as_ref())
+                    .and_then(|rules| rules.hash())
+                    .map(str::to_string),
+                ..Default::default()
+            },
+            kept_npm_copies: BTreeMap::new(),
+            bun_file: Default::default(),
             catalogs: resolved_catalogs,
             // Resolver output is format-agnostic; the bun writer layer
             // defaults `configVersion` to 1 when emitting a fresh
@@ -378,6 +433,7 @@ impl Resolver {
             // them back from the prior lockfile when round-tripping.
             patched_dependencies: BTreeMap::new(),
             patched_dependency_hashes: self.patch_hashes.clone(),
+            stacked_patches: BTreeMap::new(),
             trusted_dependencies: None,
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),
@@ -395,17 +451,18 @@ impl Resolver {
         if !canonical.names_registries() {
             canonical.merge_registries();
         }
+        if let Some(existing) = existing.filter(|_| !self.lockfile_per_project) {
+            canonical.keep_tree(existing, judged, |package, name| {
+                let above = [(package.name.clone(), package.version.clone())];
+                let mut unlocked = self.unlocked.values();
+                let is_peer = !package.is_own_dependency(name);
+                !package.ships(name)
+                    && (is_peer && self.peers_unlocked
+                        || unlocked.any(|unlocked| unlocked(name, &[]) || unlocked(name, &above)))
+            });
+        }
 
-        let peer_options = PeerContextOptions {
-            dedupe_peer_dependents: self.dedupe_peer_dependents,
-            dedupe_peers: self.dedupe_peers,
-            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
-            peers_suffix_max_length: self.peers_suffix_max_length,
-            hoisting: self.peer_hoisting,
-            auto_install_peers: self.auto_install_peers,
-            optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
-            parent_replaces_dependency: false,
-        };
+        let peer_options = self.peer_options();
 
         // Second pass: temporarily hoist every auto-installed peer to its
         // importer's direct deps so the peer-context pass below resolves
@@ -421,10 +478,18 @@ impl Resolver {
         // Over the whole workspace even with a lockfile per project: a peer is
         // installed for the first project that misses it, and the rest take it
         // from the graph.
-        let (hoisted, auto_installed_peers) = if self.auto_install_peers {
-            hoist_auto_installed_peers(canonical, &peer_options)
+        let recorded = self.recorded_peers(existing);
+        let recorded = recorded.as_ref();
+        let mut auto_installed_peers = hoist_picked_peers(&mut canonical, picked_peers);
+        let hoisted = if self.auto_install_peers {
+            let (hoisted, installed) = hoist_auto_installed_peers(canonical, &peer_options);
+            for (project, peers) in installed {
+                let of_project = auto_installed_peers.entry(project).or_default();
+                of_project.extend(peers);
+            }
+            hoisted
         } else {
-            (canonical, crate::AutoInstalledPeers::new())
+            canonical
         };
 
         // Third pass: compute peer-context suffixes for every reachable
@@ -441,7 +506,13 @@ impl Resolver {
             );
             // Gated as pnpm gates it (`hoistPeers`): either setting asks for it.
             let mut hoisted = if self.auto_install_peers || self.dedupe_peer_dependents {
-                crate::hoist_missing_peers(graph, &mut auto_installed_peers, &peer_options)
+                hoist_missing_peers(
+                    graph,
+                    &mut auto_installed_peers,
+                    &own_peers,
+                    recorded,
+                    &peer_options,
+                )
             } else {
                 graph
             };
@@ -449,13 +520,23 @@ impl Resolver {
             let mut contextualized = crate::peer_context::apply_hoisted_peer_contexts(
                 hoisted,
                 &auto_installed_peers,
+                recorded,
                 &peer_options,
+                copies,
             );
             crate::remove_auto_installed_peers(&mut contextualized, &auto_installed_peers);
             crate::peer_context::restore_own_peers(&mut contextualized, &own_peers);
             contextualized
         };
-        let mut contextualized = if self.lockfile_per_project {
+        let mut contextualized = if aube_util::engine_context().legacy_peer_deps {
+            // Nothing to bind. What the passes below also do is leave out a package
+            // nothing reaches, and lead a project to a member rather than to the
+            // registry's copy of the same version.
+            let mut graph = hoisted;
+            member_links = link_workspace_members(&mut graph, importer_member_links);
+            graph.retain_reached();
+            graph
+        } else if self.lockfile_per_project {
             hoisted.map_projects(bind_peers)
         } else {
             bind_peers(hoisted)
@@ -586,10 +667,11 @@ pub(crate) fn lockfile_member_links(
 /// Undoes [`link_workspace_members`] for the importers, which the workspace
 /// linker links itself, and drops each linked member nothing else reaches.
 ///
-/// The linkers read an importer's `name@version` as the member only while no
-/// package holds that key. When a registry package does, because something else
-/// depends on the registry copy at the member's own version, the importer keeps
-/// its link, or it would load the registry copy.
+/// An importer's `name@version` is read as the member only while no package has that
+/// name and version. When a registry package does, because something else depends on
+/// the registry copy at the member's own version, the importer keeps its link, or it
+/// would load the registry copy. That goes for a copy whose key names its peers too:
+/// `package-lock.json` leaves those out.
 pub(crate) fn unlink_workspace_members(
     graph: &mut LockfileGraph,
     links: &BTreeMap<String, String>,
@@ -602,9 +684,10 @@ pub(crate) fn unlink_workspace_members(
         packages,
         ..
     } = graph;
+    let copies: BTreeSet<&str> = packages.keys().map(|key| without_peers(key)).collect();
     for dep in importers.values_mut().flatten() {
         if let Some(original) = links.get(&dep.dep_path)
-            && !packages.contains_key(original)
+            && !copies.contains(original.as_str())
         {
             dep.dep_path = original.clone();
         }
@@ -619,295 +702,5 @@ pub(crate) fn unlink_workspace_members(
         if !reached.contains(key) {
             packages.remove(key);
         }
-    }
-}
-
-/// Apply the project's `readPackage` hook to each importer manifest in
-/// place. Mirrors pnpm, which fires the hook on workspace-project
-/// manifests, not just resolved registry packages. Honored edits are the
-/// dependency maps (`dependencies`, `devDependencies`,
-/// `optionalDependencies`, `peerDependencies`, and `peerDependenciesMeta`);
-/// identity (`name`/`version`) edits are ignored — and, like the
-/// registry-package path in the BFS loop, an identity rewrite emits a
-/// `WARN_AUBE_HOOK_IDENTITY_REWRITTEN` warning so the discarded edit isn't
-/// silent.
-pub async fn apply_read_package_to_importers(
-    hook: &mut dyn ReadPackageHook,
-    manifests: &mut [(String, PackageJson)],
-) -> Result<(), Error> {
-    for (importer_path, manifest) in manifests.iter_mut() {
-        let input = importer_to_version_metadata(manifest, importer_path)?;
-        // Capture the (possibly synthesized) identity we hand the hook so an
-        // attempted rewrite can be reported rather than dropped silently.
-        let before_name = input.name.clone();
-        let before_version = input.version.clone();
-        let after = hook.read_package(input).await.map_err(|e| {
-            Error::Registry(
-                importer_label(importer_path, manifest),
-                format!("readPackage hook: {e}"),
-            )
-        })?;
-        if after.name != before_name || after.version != before_version {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_HOOK_IDENTITY_REWRITTEN,
-                "[pnpmfile] readPackage rewrote importer {}@{} identity to {}@{}; \
-                         aube ignores identity edits",
-                before_name,
-                before_version,
-                after.name,
-                after.version,
-            );
-        }
-        apply_version_metadata_to_importer(manifest, after);
-    }
-    Ok(())
-}
-
-/// Build the `readPackage` hook input for an importer manifest. The hook
-/// wire is [`VersionMetadata`] (the same shape the resolver hands the hook
-/// for registry packages), so the manifest is round-tripped through JSON.
-/// `name`/`version` are required by `VersionMetadata` yet optional on a
-/// manifest (workspace roots routinely omit both) — inject inert defaults
-/// so the conversion can't fail on a nameless root.
-fn importer_to_version_metadata(
-    manifest: &PackageJson,
-    importer_path: &str,
-) -> Result<VersionMetadata, Error> {
-    let mut value = serde_json::to_value(manifest).map_err(|e| {
-        Error::Registry(
-            importer_path.to_string(),
-            format!("readPackage hook: failed to serialize importer manifest: {e}"),
-        )
-    })?;
-    if !value.get("name").is_some_and(serde_json::Value::is_string) {
-        value["name"] = serde_json::Value::String(String::new());
-    }
-    if !value
-        .get("version")
-        .is_some_and(serde_json::Value::is_string)
-    {
-        value["version"] = serde_json::Value::String("0.0.0".to_string());
-    }
-    serde_json::from_value(value).map_err(|e| {
-        Error::Registry(
-            importer_path.to_string(),
-            format!("readPackage hook: failed to build hook input from importer manifest: {e}"),
-        )
-    })
-}
-
-/// Copy the honored dependency-map edits from the hook's returned manifest
-/// back onto the importer. Identity and registry-only fields are ignored.
-fn apply_version_metadata_to_importer(manifest: &mut PackageJson, after: VersionMetadata) {
-    manifest.dependencies = after.dependencies;
-    manifest.dev_dependencies = after.dev_dependencies;
-    manifest.optional_dependencies = after.optional_dependencies;
-    manifest.peer_dependencies = after.peer_dependencies;
-    // `peerDependenciesMeta` has no typed slot on `PackageJson`; it lives
-    // in the flattened `extra` map. Reflect hook edits there so downstream
-    // peer handling sees them, and drop the key when the hook cleared it so
-    // a removal round-trips.
-    if after.peer_dependencies_meta.is_empty() {
-        manifest.extra.remove("peerDependenciesMeta");
-    } else if let Ok(v) = serde_json::to_value(&after.peer_dependencies_meta) {
-        manifest.extra.insert("peerDependenciesMeta".to_string(), v);
-    }
-}
-
-/// Human-readable label for an importer in hook error messages: its
-/// package name when present, else the importer path (`.` for the root).
-fn importer_label(importer_path: &str, manifest: &PackageJson) -> String {
-    match manifest.name.as_deref() {
-        Some(name) if !name.is_empty() => name.to_string(),
-        _ => importer_path.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::future::Future;
-    use std::pin::Pin;
-
-    /// Minimal in-process `readPackage` hook driven by a closure, so the
-    /// importer-hook plumbing can be exercised without spawning a `node`
-    /// child (the real host).
-    struct MockHook<F>(F);
-
-    impl<F> ReadPackageHook for MockHook<F>
-    where
-        F: FnMut(VersionMetadata) -> Result<VersionMetadata, String> + Send,
-    {
-        fn read_package<'a>(
-            &'a mut self,
-            pkg: VersionMetadata,
-        ) -> Pin<Box<dyn Future<Output = Result<VersionMetadata, String>> + Send + 'a>> {
-            let out = (self.0)(pkg);
-            Box::pin(async move { out })
-        }
-    }
-
-    fn manifest(name: Option<&str>) -> PackageJson {
-        PackageJson {
-            name: name.map(str::to_string),
-            ..PackageJson::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn applies_hook_edits_to_importer_self_manifest() {
-        let mut manifests = vec![(".".to_string(), manifest(Some("root-pkg")))];
-        let mut hook = MockHook(|mut pkg: VersionMetadata| {
-            if pkg.name == "root-pkg" {
-                pkg.dependencies
-                    .insert("is-odd".to_string(), "3.0.1".to_string());
-            }
-            Ok(pkg)
-        });
-        apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap();
-        assert_eq!(
-            manifests[0]
-                .1
-                .dependencies
-                .get("is-odd")
-                .map(String::as_str),
-            Some("3.0.1")
-        );
-    }
-
-    #[tokio::test]
-    async fn applies_hook_per_importer_in_a_workspace() {
-        // Each workspace member's own manifest is hooked independently —
-        // the rewrite is keyed on the package name the hook is called with.
-        let mut manifests = vec![
-            (".".to_string(), manifest(Some("root"))),
-            ("packages/app".to_string(), manifest(Some("app"))),
-            ("packages/lib".to_string(), manifest(Some("lib"))),
-        ];
-        let mut hook = MockHook(|mut pkg: VersionMetadata| {
-            // Only `app` links a local dep; the others are untouched.
-            if pkg.name == "app" {
-                pkg.dependencies
-                    .insert("@scope/lib".to_string(), "link:../lib".to_string());
-            }
-            Ok(pkg)
-        });
-        apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap();
-        assert_eq!(
-            manifests[1]
-                .1
-                .dependencies
-                .get("@scope/lib")
-                .map(String::as_str),
-            Some("link:../lib")
-        );
-        assert!(manifests[0].1.dependencies.is_empty());
-        assert!(manifests[2].1.dependencies.is_empty());
-    }
-
-    #[tokio::test]
-    async fn nameless_root_is_still_passed_to_hook() {
-        // Workspace roots routinely omit `name`/`version`; the hook must
-        // still see (and be able to mutate) the manifest.
-        let mut manifests = vec![(".".to_string(), manifest(None))];
-        let mut hook = MockHook(|mut pkg: VersionMetadata| {
-            pkg.dependencies
-                .insert("marker".to_string(), "1.0.0".to_string());
-            Ok(pkg)
-        });
-        apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap();
-        assert!(manifests[0].1.dependencies.contains_key("marker"));
-    }
-
-    #[tokio::test]
-    async fn hook_error_surfaces_as_registry_error() {
-        let mut manifests = vec![(".".to_string(), manifest(Some("x")))];
-        let mut hook = MockHook(|_pkg: VersionMetadata| Err("boom".to_string()));
-        let err = apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap_err();
-        match err {
-            Error::Registry(name, msg) => {
-                assert_eq!(name, "x");
-                assert!(msg.contains("readPackage hook"), "got: {msg}");
-                assert!(msg.contains("boom"), "got: {msg}");
-            }
-            other => panic!("expected Registry error, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn importer_identity_rewrite_is_ignored_but_deps_apply() {
-        // A hook that rewrites the importer's identity (name/version) while
-        // also editing deps: the identity edit is discarded (and warned
-        // about, mirroring the registry path), but the dep edit still lands.
-        let mut manifests = vec![(".".to_string(), manifest(Some("orig")))];
-        let mut hook = MockHook(|mut pkg: VersionMetadata| {
-            pkg.name = format!("{}-local", pkg.name);
-            pkg.version = "9.9.9".to_string();
-            pkg.dependencies
-                .insert("is-odd".to_string(), "3.0.1".to_string());
-            Ok(pkg)
-        });
-        apply_read_package_to_importers(&mut hook, &mut manifests)
-            .await
-            .unwrap();
-        // Identity rewrite is ignored — the importer keeps its own name.
-        assert_eq!(manifests[0].1.name.as_deref(), Some("orig"));
-        // The dependency edit is still honored.
-        assert_eq!(
-            manifests[0]
-                .1
-                .dependencies
-                .get("is-odd")
-                .map(String::as_str),
-            Some("3.0.1")
-        );
-    }
-
-    #[test]
-    fn importer_to_version_metadata_injects_defaults_for_nameless_root() {
-        let vm = importer_to_version_metadata(&manifest(None), ".").unwrap();
-        assert_eq!(vm.name, "");
-        assert_eq!(vm.version, "0.0.0");
-    }
-
-    #[test]
-    fn importer_to_version_metadata_carries_all_dep_maps() {
-        let mut m = manifest(Some("p"));
-        m.dependencies.insert("a".into(), "1.0.0".into());
-        m.dev_dependencies.insert("b".into(), "^2".into());
-        m.optional_dependencies.insert("c".into(), "*".into());
-        m.peer_dependencies.insert("d".into(), ">=3".into());
-        let vm = importer_to_version_metadata(&m, ".").unwrap();
-        assert_eq!(vm.dependencies.get("a").map(String::as_str), Some("1.0.0"));
-        assert_eq!(vm.dev_dependencies.get("b").map(String::as_str), Some("^2"));
-        assert_eq!(
-            vm.optional_dependencies.get("c").map(String::as_str),
-            Some("*")
-        );
-        assert_eq!(
-            vm.peer_dependencies.get("d").map(String::as_str),
-            Some(">=3")
-        );
-    }
-
-    #[test]
-    fn apply_version_metadata_keeps_dep_edits_and_ignores_identity() {
-        let mut m = manifest(Some("orig"));
-        let mut after = importer_to_version_metadata(&m, ".").unwrap();
-        after.name = "changed".into();
-        after.version = "9.9.9".into();
-        after.dependencies.insert("x".into(), "1".into());
-        apply_version_metadata_to_importer(&mut m, after);
-        // We never copy identity back, so the importer keeps its own name.
-        assert_eq!(m.name.as_deref(), Some("orig"));
-        assert_eq!(m.dependencies.get("x").map(String::as_str), Some("1"));
     }
 }

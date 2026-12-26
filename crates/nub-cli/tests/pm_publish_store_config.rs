@@ -247,8 +247,8 @@ fn a_pnpm_project_is_packed_without_its_own_scripts_and_settings() {
     for manager in ["pnpm@10.34.4", "pnpm@11.29.1", "pnpm@12.30.1"] {
         let (mut expected, sent) = packed(manager, "");
         let fields = expected.as_object_mut().unwrap();
-        fields.remove("packageManager");
-        fields.remove("pnpm");
+        fields.shift_remove("packageManager");
+        fields.shift_remove("pnpm");
         fields["scripts"] = serde_json::json!({
             "prepublish": "node 1", "postinstall": "node -v", "build": "node 1",
         });
@@ -256,7 +256,7 @@ fn a_pnpm_project_is_packed_without_its_own_scripts_and_settings() {
     }
 
     let (mut expected, sent) = packed("pnpm@11.29.1", "skipManifestObfuscation: true\n");
-    expected.as_object_mut().unwrap().remove("pnpm");
+    expected.as_object_mut().unwrap().shift_remove("pnpm");
     assert_eq!(sent, expected, "with skipManifestObfuscation");
 
     let (expected, sent) = packed("npm@12.2.3", "");
@@ -1664,7 +1664,8 @@ fn global_pnpm_config_is_read_as_the_projects_pnpm_does() {
 /// never writes back a PM-branded global file (pnpm's `config.yaml`/`auth.ini`)
 /// nor a `config.toml`. A non-shared scalar lands in the user `~/.npmrc` (the
 /// neutral global home), regardless of the cwd's incumbent PM — even under a
-/// pnpm incumbent, where a PROJECT write would go to `pnpm-workspace.yaml`.
+/// pnpm incumbent, where a PROJECT write would go to `pnpm-workspace.yaml`. A
+/// pnpm 11 project doesn't read it from there, so the command says what works.
 #[cfg(unix)]
 #[test]
 fn global_set_writes_neutral_never_a_pm_branded_global_file() {
@@ -1674,6 +1675,13 @@ fn global_set_writes_neutral_never_a_pm_branded_global_file() {
 
     let (_, stderr, code) = ctx.run(&["config", "set", "--global", "network-concurrency", "5"]);
     assert_eq!(code, 0, "stderr: {stderr}");
+    let (_, note) = stderr.split_once('\n').unwrap();
+    let expected = "\
+nub: this project uses pnpm 11.3.0, which doesn't read `network-concurrency` from .npmrc
+  for this project: nub config set network-concurrency <value>
+  for every project on pnpm 11 or later: pnpm config set --global networkConcurrency <value>
+";
+    assert_eq!(note, expected);
 
     // Neutral home: user ~/.npmrc carries the value.
     assert!(
@@ -1714,6 +1722,39 @@ fn global_set_writes_neutral_never_a_pm_branded_global_file() {
         !pnpm_cfg.join("auth.ini").exists(),
         "global write must NEVER create pnpm's global auth.ini"
     );
+}
+
+/// In a pnpm workspace, a setting goes to the root's `pnpm-workspace.yaml` from a member
+/// too, where an install there reads it, and `delete` finds it there. Under pnpm 10 that
+/// is so where the file gives the setting already, since it outranks `.npmrc`.
+#[test]
+fn config_set_changes_the_workspace_yaml_an_install_reads() {
+    for (pin, given) in [("pnpm@11.29.1", ""), ("pnpm@10.34.9", "fetchRetries: 1\n")] {
+        let manifest = format!(r#"{{"name":"root","packageManager":"{pin}"}}"#);
+        let ctx = Ctx::new("config-member", &manifest);
+        let member = ctx.project.join("packages/a");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"a"}"#).unwrap();
+        let yaml = ctx.project.join("pnpm-workspace.yaml");
+        std::fs::write(&yaml, format!("packages:\n  - packages/*\n{given}")).unwrap();
+
+        let (_, stderr, code) = ctx.run_in(&member, &["config", "set", "fetch-retries", "5"]);
+        assert_eq!(code, 0, "{pin}: {stderr}");
+        assert_eq!(
+            read(&yaml),
+            "packages:\n  - packages/*\nfetchRetries: 5\n",
+            "{pin}"
+        );
+        for dir in [&member, &ctx.project] {
+            assert!(!dir.join(".npmrc").exists(), "{pin}: {stderr}");
+            let (value, ..) = ctx.run_in(dir, &["config", "get", "fetch-retries"]);
+            assert_eq!(value.trim(), "5", "{pin}, {}", dir.display());
+        }
+
+        let (_, stderr, code) = ctx.run_in(&member, &["config", "delete", "fetch-retries"]);
+        assert_eq!(code, 0, "{pin}: {stderr}");
+        assert_eq!(read(&yaml), "packages:\n  - packages/*\n", "{pin}");
+    }
 }
 
 /// The flag and prefix select the same user scope for the whole config family,
@@ -1802,10 +1843,6 @@ fn config_global_scope_is_consistent_across_read_list_write_and_delete() {
 /// `undefined` (pnpm parity; reviewer #7). A restricted location still
 /// reports `undefined` (that file genuinely doesn't set it), as do other
 /// unset keys (engine behavior, documented in the family module doc).
-/// Unix-only: the substitution rides the stdout fd capture, which is a
-/// documented no-op on Windows — there the engine's `undefined` passes
-/// through (same bucket as the other fd-capture Windows residuals).
-#[cfg(unix)]
 #[test]
 fn config_get_registry_resolves_the_default_when_unset() {
     let ctx = Ctx::new("get-reg", MANIFEST);

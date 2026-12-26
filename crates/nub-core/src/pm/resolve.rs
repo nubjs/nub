@@ -1077,13 +1077,21 @@ fn edit_manifest(
     edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
 ) -> Result<PathBuf> {
     let dir = pin_target_dir(cwd);
-    let path = dir.join("package.json");
-    if !path.is_file() {
+    if !dir.join("package.json").is_file() {
         bail!(
             "no package.json at {} to write packageManager into",
             dir.display()
         );
     }
+    edit_manifest_at(&dir, edit)
+}
+
+/// [`edit_manifest`] for the `package.json` in `dir` itself.
+pub fn edit_manifest_at(
+    dir: &Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<PathBuf> {
+    let path = dir.join("package.json");
 
     let content =
         crate::package_json::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -1104,7 +1112,7 @@ fn edit_manifest(
     // a private copy and leave the shared file unchanged.
     let target =
         std::fs::canonicalize(&path).with_context(|| format!("resolving {}", path.display()))?;
-    let target_dir = target.parent().unwrap_or(&dir);
+    let target_dir = target.parent().unwrap_or(dir);
     let tmp = target_dir.join(format!(".package.json.nub-{}.tmp", crate::rand_suffix()));
     std::fs::write(&tmp, &serialized).with_context(|| format!("writing {}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &target) {

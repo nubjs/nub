@@ -739,7 +739,52 @@ pub fn check_min_version(node: &ResolvedNode) -> Result<(), DiscoveryError> {
     }
 }
 
-/// Walk up from `cwd` looking for a pin file. Returns the raw pin string, parsed
+/// The project folder an install runs a dependency's scripts for, set on those scripts.
+/// From Nub's global store no parent folder leads to the project.
+pub const INSTALLED_FOR_ENV: &str = "__NUB_INSTALLED_FOR";
+
+/// The checkout of a git dependency, set on the install that prepares it. It counts as a
+/// folder in `node_modules`, which is where its files go.
+pub const GIT_CHECKOUT_ENV: &str = "__NUB_GIT_CHECKOUT";
+
+/// The folder whose pins count for a run in `cwd`, with the folders above it.
+///
+/// A dependency has no say in that: its pin files are for its own CI, and its `engines`
+/// tell what it supports. What a script of it builds is loaded by the project it is
+/// installed for, and an install files the build under the Node of that project, so the
+/// script has to run on that one. That is the folder in [`INSTALLED_FOR_ENV`], or outside
+/// an install the one around `node_modules`.
+// @lat: [[research/node-version-discovery#Node version discovery and pin-file resolution#2. Pin-file conventions matrix#Priority order when multiple are present]]
+pub fn pin_folder(cwd: &Path) -> PathBuf {
+    let folder = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|folder| folder.is_absolute())
+    };
+    pin_folder_given(cwd, folder(INSTALLED_FOR_ENV), folder(GIT_CHECKOUT_ENV))
+}
+
+fn pin_folder_given(
+    cwd: &Path,
+    installed_for: Option<PathBuf>,
+    git_checkout: Option<PathBuf>,
+) -> PathBuf {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let around_modules = cwd
+        .components()
+        .position(|component| component.as_os_str() == "node_modules")
+        .map(|depth| cwd.components().take(depth).collect());
+    if around_modules.is_none()
+        && !git_checkout.is_some_and(|checkout| real(cwd).starts_with(real(&checkout)))
+    {
+        return cwd.to_path_buf();
+    }
+    installed_for
+        .or(around_modules)
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// Walk up from [`pin_folder`] looking for a pin file. Returns the raw pin string, parsed
 /// pin, and the filename that produced it (`.node-version`, `.nvmrc`, or
 /// `.tool-versions`) for user-facing messages. Bounded by $HOME, filesystem root,
 /// and 16 ancestors.
@@ -799,64 +844,52 @@ fn walk_up_for_pin_noting(
     cwd: &Path,
     ignored: &mut Option<IgnoredPin>,
 ) -> Option<(String, VersionPin, String)> {
-    let home = dirs_next::home_dir();
-    let mut dir = cwd.to_path_buf();
+    let home = crate::home::user_home();
+    let mut dir = pin_folder(cwd);
     let max_depth = 16;
 
     for _ in 0..max_depth {
-        // A `.nvmrc`/`.node-version` shipped inside an installed dependency (under
-        // `node_modules`) is that package's own CI pin, not the consumer's. Honoring
-        // it would run e.g. a dependency's lifecycle script under the dep's pinned
-        // Node instead of the project's — and inherited NODE_OPTIONS flags computed
-        // for the project Node (e.g. `--experimental-webstorage`) then abort the
-        // older one. npm/pnpm/nvm never let a dependency's bundled pin drive the
-        // consumer. Skip pin files inside `node_modules`, but keep walking up so the
-        // project pin above it still resolves.
-        let in_node_modules = dir.components().any(|c| c.as_os_str() == "node_modules");
-        if !in_node_modules {
-            for filename in &[".node-version", ".nvmrc"] {
-                let pin_path = dir.join(filename);
-                if let Ok(content) = fs::read_to_string(&pin_path) {
-                    // Strip a leading UTF-8 BOM (str::trim does not — U+FEFF is not
-                    // whitespace) so a BOM-prefixed `.nvmrc`/`.node-version` (the
-                    // default for many Windows editors) still parses instead of
-                    // silently dropping the pin. The serde_json path
-                    // (packageManager/devEngines) handles BOMs already.
-                    let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
-                    let trimmed = pin_file_text(content);
-                    if !trimmed.is_empty() {
-                        if let Ok(pin) = trimmed.parse::<VersionPin>() {
-                            tracing::debug!(path = %pin_path.display(), pin = trimmed, "found pin file");
-                            return Some((trimmed.to_string(), pin, (*filename).to_string()));
-                        }
-                        tracing::debug!(
-                            path = %pin_path.display(),
-                            content = trimmed,
-                            "pin file found but unparseable — skipping"
-                        );
-                        // `system` is nvm's "the node on PATH", which is exactly
-                        // where an unpinned run lands, so skipping it is honoring it.
-                        if ignored.is_none() && !trimmed.eq_ignore_ascii_case("system") {
-                            // Several lines left after comments is not one spec, even
-                            // when the range grammar would read them as AND-ed bounds.
-                            let one_line = !trimmed.contains('\n');
-                            *ignored = Some(IgnoredPin {
-                                file: (*filename).to_string(),
-                                raw: trimmed.escape_debug().to_string(),
-                                range: one_line
-                                    && VersionPin::parse_allowing_ranges(trimmed).is_ok(),
-                            });
-                        }
+        for filename in &[".node-version", ".nvmrc"] {
+            let pin_path = dir.join(filename);
+            if let Ok(content) = fs::read_to_string(&pin_path) {
+                // Strip a leading UTF-8 BOM (str::trim does not — U+FEFF is not
+                // whitespace) so a BOM-prefixed `.nvmrc`/`.node-version` (the
+                // default for many Windows editors) still parses instead of
+                // silently dropping the pin. The serde_json path
+                // (packageManager/devEngines) handles BOMs already.
+                let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+                let trimmed = pin_file_text(content);
+                if !trimmed.is_empty() {
+                    if let Ok(pin) = trimmed.parse::<VersionPin>() {
+                        tracing::debug!(path = %pin_path.display(), pin = trimmed, "found pin file");
+                        return Some((trimmed.to_string(), pin, (*filename).to_string()));
+                    }
+                    tracing::debug!(
+                        path = %pin_path.display(),
+                        content = trimmed,
+                        "pin file found but unparseable — skipping"
+                    );
+                    // `system` is nvm's "the node on PATH", which is exactly
+                    // where an unpinned run lands, so skipping it is honoring it.
+                    if ignored.is_none() && !trimmed.eq_ignore_ascii_case("system") {
+                        // Several lines left after comments is not one spec, even
+                        // when the range grammar would read them as AND-ed bounds.
+                        let one_line = !trimmed.contains('\n');
+                        *ignored = Some(IgnoredPin {
+                            file: (*filename).to_string(),
+                            raw: trimmed.escape_debug().to_string(),
+                            range: one_line && VersionPin::parse_allowing_ranges(trimmed).is_ok(),
+                        });
                     }
                 }
             }
+        }
 
-            // #4: `.tool-versions` (asdf/mise), checked AFTER the Node-specific pin
-            // files above so they win in a directory that carries both.
-            if let Some((raw, pin)) = tool_versions_node_pin(&dir) {
-                tracing::debug!(dir = %dir.display(), pin = raw, "found .tool-versions node pin");
-                return Some((raw, pin, ".tool-versions".to_string()));
-            }
+        // #4: `.tool-versions` (asdf/mise), checked AFTER the Node-specific pin
+        // files above so they win in a directory that carries both.
+        if let Some((raw, pin)) = tool_versions_node_pin(&dir) {
+            tracing::debug!(dir = %dir.display(), pin = raw, "found .tool-versions node pin");
+            return Some((raw, pin, ".tool-versions".to_string()));
         }
 
         // Stop at home dir or filesystem root.
@@ -920,23 +953,39 @@ const DEV_ENGINES_RUNTIME_SOURCE: &str = "package.json#devEngines.runtime";
 const ENGINES_NODE_SOURCE: &str = "package.json#engines.node";
 
 /// The governing `package.json` for `cwd`, parsed: the WORKSPACE ROOT's manifest
-/// when one exists above `cwd`, else the nearest one. This is the one manifest
-/// both `devEngines.runtime` (#1) and `engines.node` (#5) read from.
+/// when one exists above its [`pin_folder`], else the nearest one. `engines.node` (#5) is read
+/// from it, and so is `devEngines.runtime` (#1) unless [`project_with_own_node`]
+/// has one.
 ///
 /// Workspace-root, not nearest, deliberately: a monorepo pins its Node once at
-/// the root (pnpm — the field's model implementation — reads `devEngines.runtime`
-/// at the workspace root), and the pin-file walk (`walk_up_for_pin`) already
-/// climbs past a member to a root `.node-version`. A nearest-only read here
-/// would invert the spec's precedence from a member dir — a root
-/// `devEngines.runtime` (#1) invisible while a root `.node-version` (#2) wins.
-/// Same scope rule as the PM side (`pm::resolve::root_manifest`); a member's own
-/// manifest governs only when no workspace root exists above it.
+/// the root, and the pin-file walk (`walk_up_for_pin`) already climbs past a
+/// member to a root `.node-version`. A nearest-only read here would invert the
+/// spec's precedence from a member dir — a root `devEngines.runtime` (#1)
+/// invisible while a root `.node-version` (#2) wins. A member's `engines.node`
+/// says what the package supports, which is no pin.
 fn project_manifest(cwd: &Path) -> Option<serde_json::Value> {
-    let project = crate::workspace::detect::detect_project(cwd)?;
+    let project = crate::workspace::detect::detect_project(&pin_folder(cwd))?;
     match &project.workspace_root {
         Some(ws) if *ws != project.root => crate::package_json::load(ws.join("package.json")).ok(),
         _ => Some(project.manifest),
     }
+}
+
+/// The workspace project around `cwd`, if it isn't the root and its `devEngines.runtime`
+/// asks for a Node version. That is this project's alone: pnpm installs it for the project's
+/// own scripts and gives the others the root's. A dependency's never counts: what its
+/// scripts build is loaded by the project it is installed in.
+pub(crate) fn project_with_own_node(cwd: &Path) -> Option<crate::workspace::detect::Project> {
+    let project = crate::workspace::detect::detect_project(&pin_folder(cwd))?;
+    if *project.workspace_root.as_ref()? == project.root {
+        return None;
+    }
+    let runtime = project.manifest.get("devEngines")?.get("runtime")?;
+    let entries = runtime_entries(runtime);
+    let pins = entries
+        .iter()
+        .any(|entry| entry.name == "node" && entry.version.is_some());
+    pins.then_some(project)
 }
 
 /// Read `package.json#engines.node` (precedence #5, a semver *range*) from the
@@ -982,6 +1031,15 @@ fn runtime_entry(value: &serde_json::Value) -> Option<RuntimeEntry> {
     })
 }
 
+/// The entries of a `devEngines.runtime`, an object or an array of them.
+fn runtime_entries(field: &serde_json::Value) -> Vec<RuntimeEntry> {
+    match field {
+        serde_json::Value::Array(items) => items.iter().filter_map(runtime_entry).collect(),
+        obj @ serde_json::Value::Object(_) => runtime_entry(obj).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// What `devEngines.runtime` says about this project's runtime.
 #[derive(Debug)]
 enum RuntimeOutcome {
@@ -1010,11 +1068,7 @@ enum RuntimeOutcome {
 ///   silently, `warn` collects a notice and continues, anything else
 ///   (`error`, `download`, unrecognized) refuses naming that runtime.
 fn evaluate_dev_engines_runtime(field: &serde_json::Value) -> RuntimeOutcome {
-    let entries: Vec<RuntimeEntry> = match field {
-        serde_json::Value::Array(items) => items.iter().filter_map(runtime_entry).collect(),
-        obj @ serde_json::Value::Object(_) => runtime_entry(obj).into_iter().collect(),
-        _ => Vec::new(),
-    };
+    let entries = runtime_entries(field);
 
     if let Some(node) = entries.iter().find(|e| e.name == "node") {
         return match &node.version {
@@ -1095,7 +1149,8 @@ pub struct PinChain {
 /// `devEngines.runtime` declares a non-Node runtime that refuses (its default).
 pub fn resolve_pin_chain(cwd: &Path) -> Result<PinChain, DiscoveryError> {
     let mut warnings = Vec::new();
-    let manifest = project_manifest(cwd);
+    let own = project_with_own_node(cwd).map(|project| project.manifest);
+    let manifest = own.or_else(|| project_manifest(cwd));
     if let Some(field) = manifest
         .as_ref()
         .and_then(|manifest| manifest.get("devEngines"))
@@ -1206,9 +1261,18 @@ pub fn engines_disagreement_warning(cwd: &Path, node: &ResolvedNode) -> Option<S
     let pin_source = node.pin_source.as_deref()?;
     let mut warnings = Vec::new();
 
-    // devEngines.runtime (winner, #1) vs the pin file (#2/#3) it overrode.
+    // devEngines.runtime (winner, #1) vs the pin file (#2/#3) it overrode. A project's own
+    // doesn't contradict a file above it, which is the other projects' pin.
+    let own = project_with_own_node(cwd);
+    let is_overridden = |file: &str| {
+        own.as_ref().is_none_or(|project| {
+            let mut dirs = cwd.ancestors();
+            dirs.any(|dir| dir.starts_with(&project.root) && dir.join(file).is_file())
+        })
+    };
     if pin_source == DEV_ENGINES_RUNTIME_SOURCE
         && let Some((raw, file_pin, file_source)) = walk_up_for_pin(cwd)
+        && is_overridden(&file_source)
         // An alias pin can't be compared without resolving it first.
         && !matches!(file_pin, VersionPin::Alias(_))
         && !node.version.satisfies(&file_pin)
@@ -1291,7 +1355,7 @@ pub fn shell_node_is_nub_shim() -> bool {
 }
 
 fn shell_node_is_nub_shim_in(path_var: &std::ffi::OsStr, persistent_shim: Option<&Path>) -> bool {
-    for dir in env::split_paths(path_var) {
+    for dir in crate::path_dirs(path_var) {
         if is_package_bin_dir(&dir) {
             continue;
         }
@@ -1399,7 +1463,7 @@ fn which_node_in(
     reentrant: &[PathBuf],
 ) -> Result<PathBuf, DiscoveryError> {
     let mut skipped_loop = None;
-    for dir in env::split_paths(path_var) {
+    for dir in crate::path_dirs(path_var) {
         if is_nub_shim_dir_with(&dir, persistent_shim) {
             continue;
         }
@@ -1531,12 +1595,11 @@ fn probe_identity(node_path: &Path) -> Result<Option<(NodeVersion, PathBuf)>, Di
     super::nesting::mark_probe(&mut probe, node_path);
     // NODE_OPTIONS is cleared for the reason `accepted_env_flags` gives: `-e`, unlike
     // `--version`, runs its preloads.
-    let Ok(output) = probe
+    probe
         .arg("-e")
         .arg("process.stdout.write(process.version + \"\\n\" + process.execPath)")
-        .env_remove("NODE_OPTIONS")
-        .output()
-    else {
+        .env_remove("NODE_OPTIONS");
+    let Ok(output) = nub_given_files::output(&mut probe) else {
         return Ok(None);
     };
     if !output.status.success() {
@@ -1580,9 +1643,7 @@ fn is_same_binary(a: &Path, b: &Path) -> bool {
 fn probe_version_flag(node_path: &Path) -> Result<NodeVersion, DiscoveryError> {
     let mut probe = Command::new(node_path);
     super::nesting::mark_probe(&mut probe, node_path);
-    let output = probe
-        .arg("--version")
-        .output()
+    let output = nub_given_files::output(probe.arg("--version"))
         .map_err(|e| DiscoveryError::VersionDetection(format!("{node_path:?}: {e}")))?;
 
     if !output.status.success() {
@@ -1954,7 +2015,7 @@ fn cached_node_executable_override() -> Option<ResolvedNode> {
 /// depending on where the user stood), and an absolute path is used as written.
 fn resolve_against(root: &Path, raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = dirs_next::home_dir()
+        && let Some(home) = crate::home::user_home()
     {
         return windows_exe(home.join(rest));
     }
@@ -2026,7 +2087,7 @@ pub fn cache_dir() -> Option<PathBuf> {
             }
             value
         },
-        dirs_next::home_dir(),
+        crate::home::account_home(),
         cfg!(windows),
     )?;
     resolve_like_node(&root).ok()
@@ -2090,7 +2151,7 @@ pub fn config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         windows_config_dir(
-            dirs_next::home_dir(),
+            crate::home::account_home(),
             env::var_os("APPDATA")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
@@ -2102,7 +2163,7 @@ pub fn config_dir() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        dirs_next::home_dir().map(|h| h.join(".config").join("nub"))
+        crate::home::account_home().map(|h| h.join(".config").join("nub"))
     }
 }
 
@@ -2302,12 +2363,11 @@ pub fn accepted_env_flags(
     // drop a real flag, so this is defense-in-depth, not a correctness fix.)
     let mut probe = Command::new(node_path);
     super::nesting::mark_probe(&mut probe, node_path);
-    let output = probe
+    probe
         .arg("-e")
         .arg("process.stdout.write([...process.allowedNodeEnvironmentFlags].join(\"\\n\"))")
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .ok()?;
+        .env_remove("NODE_OPTIONS");
+    let output = nub_given_files::output(&mut probe).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2352,13 +2412,8 @@ pub fn accepts_argv_flag(node_path: &Path, version: &NodeVersion, flag: &str) ->
     // run for nothing and could fail the process for reasons unrelated to `flag`.
     let mut probe = Command::new(node_path);
     super::nesting::mark_probe(&mut probe, node_path);
-    let output = probe
-        .arg(flag)
-        .arg("-e")
-        .arg("")
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .ok()?;
+    probe.arg(flag).args(["-e", ""]).env_remove("NODE_OPTIONS");
+    let output = nub_given_files::output(&mut probe).ok()?;
     // Only a genuine REJECTION is a durable verdict. `status.success()` alone would
     // conflate "Node rejected the flag" with every other reason a process exits
     // non-zero — a signal under memory pressure, a sandbox denial, a half-written
@@ -2677,7 +2732,7 @@ fn nvm_dir() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    dirs_next::home_dir()
+    crate::home::user_home()
         .map(|home| home.join(".nvm"))
         .filter(|default| default.is_dir())
 }
@@ -3203,24 +3258,47 @@ mod tests {
     }
 
     #[test]
-    fn pin_files_inside_node_modules_are_ignored() {
-        // A dependency's bundled `.nvmrc`/`.node-version` (under `node_modules`) is
-        // that package's own CI pin, not the consumer's. The walk must skip it and
-        // keep climbing to the project pin above `node_modules`. Regression: a dep's
-        // nested `.nvmrc` pinning an old Node ran the dep's lifecycle script under
-        // that Node, which aborted on the inherited `--experimental-webstorage` in
-        // NODE_OPTIONS (valid only on Node >= 22.4), failing the whole install.
+    fn a_dependency_does_not_pin_the_node_it_runs_on() {
+        // #7: a dependency's nested `.nvmrc` ran its install script under an old Node,
+        // which aborted on a flag that only the project's Node knows.
         let root = resolution_tmpdir("nm-skip");
         std::fs::write(root.join(".node-version"), "24.3.0\n").unwrap();
+        std::fs::write(root.join("package.json"), r#"{ "name": "app" }"#).unwrap();
         let dep = root.join("node_modules").join("tldjs");
         std::fs::create_dir_all(&dep).unwrap();
         std::fs::write(dep.join(".nvmrc"), "20\n").unwrap();
-        let (raw, _pin, source) = walk_up_for_pin(&dep).expect("project pin above node_modules");
-        assert_eq!(
-            source, ".node-version",
-            "the dep's nested pin must be skipped"
-        );
-        assert_eq!(raw, "24.3.0", "the project pin above node_modules must win");
+        std::fs::write(
+            dep.join("package.json"),
+            r#"{ "engines": { "node": "20.x" }, "devEngines": { "runtime": { "name": "node", "version": "20" } } }"#,
+        )
+        .unwrap();
+        let pin = |cwd: &Path| resolve_pin_chain(cwd).expect("a chain").pin;
+        let (raw, _, source) = pin(&dep).expect("the project's pin");
+        assert_eq!((raw.as_str(), source.as_str()), ("24.3.0", ".node-version"));
+
+        std::fs::remove_file(root.join(".node-version")).unwrap();
+        assert!(pin(&dep).is_none(), "{:?}", pin(&dep));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_install_says_whose_pins_count_for_a_dependency() {
+        let root = resolution_tmpdir("pin-folder");
+        let app = root.join("app");
+        let stored = root.join("store/dep@1.0.0/node_modules/dep");
+        let checkout = root.join("checkout");
+        let elsewhere = root.join("elsewhere");
+        for dir in [&app, &stored, &checkout.join("src"), &elsewhere] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let folder = |cwd: &Path| pin_folder_given(cwd, Some(app.clone()), Some(checkout.clone()));
+        assert_eq!(folder(&stored), app);
+        assert_eq!(folder(&checkout.join("src")), app);
+        assert_eq!(folder(&elsewhere), elsewhere);
+
+        let outside_an_install = |cwd: &Path| pin_folder_given(cwd, None, None);
+        assert_eq!(outside_an_install(&stored), root.join("store/dep@1.0.0"));
+        assert_eq!(outside_an_install(&checkout), checkout);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3362,6 +3440,63 @@ mod tests {
             "the root devEngines.runtime must govern a member, beating the root .node-version"
         );
         assert_eq!(raw, "22.13.0");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// pnpm installs a `devEngines.runtime` for the project that has it, so a workspace
+    /// can have one project on another Node. The root's is for those without one.
+    #[test]
+    fn a_workspace_project_runs_on_the_node_its_own_dev_engines_names() {
+        let root = resolution_tmpdir("ws-own");
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let runtime = |name: &str, version: &str| {
+            format!(r#"{{"devEngines":{{"runtime":{{"name":"{name}","version":"{version}"}}}}}}"#)
+        };
+        let source = |dir: &str| {
+            let chain = resolve_pin_chain(&root.join(dir)).unwrap();
+            let (raw, _, source) = chain.pin.expect("a pin");
+            (raw, source)
+        };
+        let dev_engines = |raw: &str| (raw.to_string(), DEV_ENGINES_RUNTIME_SOURCE.to_string());
+
+        write("package.json", r#"{"workspaces":["packages/*"]}"#);
+        write(".node-version", "20.11.0\n");
+        write("packages/own/package.json", &runtime("node", "22.13.0"));
+        write("packages/own/src/index.js", "");
+        write("packages/other/package.json", r#"{"name":"other"}"#);
+        write("packages/bun/package.json", &runtime("bun", "1.5.0"));
+        write("node_modules/dep/package.json", &runtime("node", "18.19.0"));
+        assert_eq!(source("packages/own"), dev_engines("22.13.0"));
+        assert_eq!(source("packages/own/src"), dev_engines("22.13.0"));
+        let file = ("20.11.0".to_string(), ".node-version".to_string());
+        assert_eq!(source("packages/other"), file);
+        assert_eq!(source("packages/bun"), file, "it names no Node");
+        assert_eq!(source("node_modules/dep"), file, "a dependency's");
+
+        // The root's file is the other projects' pin, one beside the field contradicts it.
+        let own = root.join("packages/own/src");
+        let node = ResolvedNode {
+            version: NodeVersion::new(22, 13, 0),
+            pin_source: Some(DEV_ENGINES_RUNTIME_SOURCE.to_string()),
+            ..ResolvedNode::fallback()
+        };
+        assert_eq!(engines_disagreement_warning(&own, &node), None);
+        write("packages/own/.nvmrc", "18.19.0\n");
+        let warning = engines_disagreement_warning(&own, &node).expect("a warning");
+        assert!(warning.contains(".nvmrc pins \"18.19.0\""), "{warning}");
+
+        write(
+            "package.json",
+            &runtime("node", "24.4.1").replacen('{', r#"{"workspaces":["packages/*"],"#, 1),
+        );
+        assert_eq!(source("packages/own"), dev_engines("22.13.0"));
+        assert_eq!(source("packages/other"), dev_engines("24.4.1"));
+        assert_eq!(source("packages/bun"), dev_engines("24.4.1"));
+        assert_eq!(source("."), dev_engines("24.4.1"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

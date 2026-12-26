@@ -50,7 +50,7 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
     // existence check matches what `write_lockfile` will produce.
     let aube_lock_name = aube_lockfile::aube_lock_filename(&cwd);
     let aube_lock = cwd.join(&aube_lock_name);
-    if aube_lock.exists() && !args.force {
+    if aube_lockfile::on_disk(&aube_lock).exists() && !args.force {
         return Err(miette!(
             "{aube_lock_name} already exists\n\
              Remove it first, or pass --force to overwrite"
@@ -70,13 +70,9 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
         }
     };
 
+    super::install::refuse_to_convert(&cwd, &graph, kind)?;
     let target = aube_lockfile::LockfileKind::Aube;
-    super::install::backfill_imported_graph(&mut graph, kind, target, &cwd).await?;
-
-    // install treats aube-lock.yaml as an already peer-resolved incumbent, so a
-    // suffix-less source (npm / bun) has to be contextualized here or the
-    // written lockfile is missing peer edges nothing downstream restores (#453).
-    let graph = aube_resolver::peer_pass_for_import(graph, kind, &cwd, false);
+    super::install::backfill_imported_graph(&mut graph, kind, target, &cwd, false).await?;
 
     let pkg_count = graph.packages.len();
     aube_lockfile::write_lockfile(&cwd, &graph, &manifest)

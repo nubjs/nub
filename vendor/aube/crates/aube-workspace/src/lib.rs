@@ -6,10 +6,12 @@
 //! dependencies.
 
 pub mod graph;
+pub mod members;
 pub mod selector;
 pub mod topo;
 
 use aube_manifest::workspace::{MemberPattern, member_patterns};
+use aube_util::WorkspaceMembership;
 use aube_util::path_glob::{Dots, Segment, globstar_spans};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 pub use aube_manifest::workspace::{
     WorkspaceConfig, matches_member_patterns, relative_key, yarn_1_patterns,
 };
+pub use members::{Member, Members};
 pub use selector::{EffectiveFilter, ProjectSelector, RootSelection, SelectOptions};
 
 /// Whether workspace globs may select packages outside the workspace root.
@@ -80,7 +83,8 @@ pub fn is_workspace_project_root(project_dir: &Path) -> bool {
 /// 1. `aube-workspace.yaml` / `pnpm-workspace.yaml` `packages:` (authoritative
 ///    when present — pnpm/aube projects keep yaml as source of truth).
 /// 2. `package.json#workspaces` (yarn/npm/bun shape — array form or the
-///    `{ packages: [...] }` object form).
+///    `{ packages: [...] }` object form), in a Yarn 2 project
+///    [of its projects too](packages_matching_in_turn).
 pub fn find_workspace_packages(project_dir: &Path) -> Result<Vec<PathBuf>, Error> {
     find_workspace_packages_with_options(project_dir, WorkspaceDiscoveryOptions::default())
 }
@@ -107,7 +111,45 @@ pub fn find_workspace_packages_with_options(
     project_dir: &Path,
     options: WorkspaceDiscoveryOptions,
 ) -> Result<Vec<PathBuf>, Error> {
-    packages_matching(project_dir, &workspace_patterns(project_dir)?, options)
+    let patterns = workspace_patterns(project_dir)?;
+    match aube_util::engine_context().workspace_membership {
+        WorkspaceMembership::ListedInTurn => {
+            packages_matching_in_turn(project_dir, &patterns, options)
+        }
+        _ => packages_matching(project_dir, &patterns, options),
+    }
+}
+
+/// [`packages_matching`], and the packages that those list in `workspaces` of their own
+/// `package.json`, as Yarn 2 and later have it.
+pub fn packages_matching_in_turn(
+    project_dir: &Path,
+    patterns: &[String],
+    options: WorkspaceDiscoveryOptions,
+) -> Result<Vec<PathBuf>, Error> {
+    let mut packages = packages_matching(project_dir, patterns, options)?;
+    let mut seen: HashSet<_> = packages.iter().cloned().collect();
+    seen.insert(project_dir.to_path_buf());
+    let mut next = 0;
+    while let Some(package) = packages.get(next).cloned() {
+        next += 1;
+        // Hardly any project has the field, and whoever loads a `package.json` that can't
+        // be read reports it.
+        let manifest = package.join("package.json");
+        let listed = aube_util::package_json::read(&manifest)
+            .ok()
+            .filter(|text| text.contains("\"workspaces\""))
+            .and_then(|text| aube_manifest::PackageJson::parse(&manifest, text).ok())
+            .and_then(|manifest| manifest.workspaces);
+        let Some(listed) = listed else { continue };
+        for dir in packages_matching(&package, listed.patterns(), options)? {
+            if seen.insert(dir.clone()) {
+                packages.push(dir);
+            }
+        }
+    }
+    packages.sort_unstable();
+    Ok(packages)
 }
 
 /// Discover the packages `patterns` name, whether or not a workspace lists them.
@@ -326,6 +368,38 @@ mod tests {
             .into_iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// What Yarn 4.9.2 lists for these files, but for the unreadable one, which it
+    /// stops at.
+    #[test]
+    fn a_project_lists_projects_in_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (project, manifest) in [
+            ("", "{}"),
+            ("packages/a", r#"{"workspaces":["inner/*","../b"]}"#),
+            ("packages/a/inner/x", r#"{"workspaces":["deep"]}"#),
+            ("packages/a/inner/x/deep", "{}"),
+            ("packages/a/other", "{}"),
+            ("packages/b", r#"{"workspaces":[".","../a","../.."]}"#),
+            ("packages/broken", r#"{"workspaces":["#),
+        ] {
+            write(&root.join(project).join("package.json"), manifest);
+        }
+        let patterns = ["packages/*".to_string()];
+        let found = packages_matching_in_turn(root, &patterns, Default::default()).unwrap();
+        let found: Vec<_> = found.iter().map(|dir| relative_key(dir, root)).collect();
+        assert_eq!(
+            found,
+            [
+                "packages/a",
+                "packages/a/inner/x",
+                "packages/a/inner/x/deep",
+                "packages/b",
+                "packages/broken",
+            ]
+        );
     }
 
     /// `matches_member_patterns` must answer exactly what the walk finds,

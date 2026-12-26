@@ -25,7 +25,8 @@ pub mod values;
 
 pub use inherit::Heir;
 pub use meta::{
-    SettingMeta, all, find, is_layout_npmrc_key, is_supported, npmrc_base_key, unsupported_advice,
+    SettingMeta, all, find, is_layout_npmrc_key, is_not_in_pnpm_npmrc_key, is_not_in_pnpm_yaml_key,
+    is_pnpm_only, is_pnpm_only_npmrc_key, is_supported, npmrc_base_key, unsupported_advice,
     unsupported_for_key,
 };
 pub use values::{

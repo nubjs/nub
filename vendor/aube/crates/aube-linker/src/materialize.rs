@@ -24,6 +24,42 @@ fn child_dep_path(graph: &LockfileGraph, name: &str, value: &str) -> String {
         .unwrap_or_else(|| format!("{name}@{value}"))
 }
 
+/// Where a package in the virtual store finds its dependency `name`, given the
+/// `node_modules` of its entry. That is the folder beside it, or for another version of
+/// the package itself, whose name that folder has, one in a `node_modules` of its own.
+pub fn dep_link_path(entry_modules: &Path, package: &str, name: &str) -> PathBuf {
+    if name == package {
+        return entry_modules.join(package).join("node_modules").join(name);
+    }
+    entry_modules.join(name)
+}
+
+/// The link to `target`, which is the dependency `name` of `pkg`: [`dep_link_path`]. A
+/// dependency of its own name gets none where that is the package again, which would have
+/// no end for whoever follows it, or where the package ships that folder.
+fn dep_link(
+    entry_modules: &Path,
+    graph: &LockfileGraph,
+    pkg: &LockedPackage,
+    name: &str,
+    target: &str,
+    nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
+) -> Option<PathBuf> {
+    let path = dep_link_path(entry_modules, &pkg.name, name);
+    if name != pkg.name {
+        return Some(path);
+    }
+    let is_another = graph.packages.get(target).is_some_and(|found| {
+        found.version != pkg.version
+            || found.registry_name() != pkg.registry_name()
+            || found.local_source != pkg.local_source
+    });
+    let is_linked =
+        is_another || nested_link_targets.is_some_and(|targets| targets.contains_key(target));
+    let is_shipped = || path.symlink_metadata().is_ok_and(|found| found.is_dir());
+    (is_linked && !is_shipped()).then_some(path)
+}
+
 enum MaterializePlacement {
     Placed,
     LostRace,
@@ -512,12 +548,19 @@ impl Linker {
     ) -> Result<(), Error> {
         let pkg_nm_parent = root.join(entry).join("node_modules");
         for (dep_name, dep_version) in &pkg.dependencies {
-            if dep_name == &pkg.name {
-                continue;
-            }
             validate_package_link_name(dep_name)?;
             let dep_dep_path = child_dep_path(graph, dep_name, dep_version);
-            let symlink_path = pkg_nm_parent.join(dep_name);
+            let link = dep_link(
+                &pkg_nm_parent,
+                graph,
+                pkg,
+                dep_name,
+                &dep_dep_path,
+                nested_link_targets,
+            );
+            let Some(symlink_path) = link else {
+                continue;
+            };
             let target = if let Some(abs_target) =
                 nested_link_targets.and_then(|targets| targets.get(&dep_dep_path))
             {
@@ -956,23 +999,25 @@ impl Linker {
         // ensured is empty), so nothing can be in the way.
         for (dep_name, dep_version) in &pkg.dependencies {
             let dep_dep_path = child_dep_path(graph, dep_name, dep_version);
-            // Skip any dep whose name matches the package being
-            // materialized, regardless of version. The symlink would
-            // land at `pkg_nm_parent.join(dep_name)` which is exactly
-            // `pkg_nm_dir` — the directory we just populated with the
-            // package's own files — and `create_dir_link` would fail
-            // EEXIST. The skip used to require version-equality too,
-            // but published packages occasionally declare a *different*
-            // version of themselves as a dep (e.g. `react_ujs@3.3.0`
-            // pins `react_ujs@^2.7.1`, an artifact of how its build
-            // script generates its package.json). Treat that as a
-            // self-reference: `require('<self>')` from inside the
-            // package resolves to its own files, matching what npm /
-            // pnpm / yarn end up with after their hoisting passes.
-            if dep_name == &pkg.name {
+            // Published packages occasionally depend on another version of
+            // themselves (`react_ujs@3.3.0` on `react_ujs@^2.7.1`), and npm,
+            // Yarn, Bun and pnpm give them that version.
+            let link = dep_link(
+                &pkg_nm_parent,
+                graph,
+                pkg,
+                dep_name,
+                &dep_dep_path,
+                nested_link_targets,
+            );
+            let Some(symlink_path) = link else {
                 continue;
+            };
+            if dep_name == &pkg.name
+                && let Some(parent) = symlink_path.parent()
+            {
+                mkdirp(parent)?;
             }
-            let symlink_path = pkg_nm_parent.join(dep_name);
             // `link:` transitive: the resolver pinned an absolute
             // on-disk target. Skip the virtual-store sibling lookup
             // (there is no `.aube/<dep>@link+...` entry for these) and

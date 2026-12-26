@@ -26,13 +26,41 @@
 //! strict superset of a plain `.values().find()`; the bucket-order
 //! identity above still holds among the non-bundled candidates.)
 
-use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph, without_peers};
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 
 use crate::FxHashMap;
 use crate::resolve::vulnerable::is_vulnerable;
 use crate::semver_util::version_satisfies;
+
+/// Whether both are one package at one version, whatever peers they have. A lockfile
+/// doesn't have the version of a folder.
+pub(crate) fn is_same_package(a: &LockedPackage, b: &LockedPackage) -> bool {
+    let is_same_folder = || {
+        let is_folder =
+            |pkg: &LockedPackage| matches!(pkg.local_source, Some(LocalSource::Directory(_)));
+        is_folder(a) && is_folder(b) && without_peers(&a.dep_path) == without_peers(&b.dep_path)
+    };
+    a.registry_name() == b.registry_name()
+        && (a.version_in_key() == b.version_in_key() || is_same_folder())
+}
+
+/// What `lockfile` has for `dep`, a dependency of `project` that is `now` in this resolve,
+/// as long as it is the same package, and with `same_specifier` asked for in the same way.
+pub(crate) fn kept_dependency<'g>(
+    lockfile: &'g LockfileGraph,
+    project: &str,
+    dep: &DirectDep,
+    now: &LockedPackage,
+    same_specifier: bool,
+) -> Option<&'g LockedPackage> {
+    let mut deps = lockfile.importers.get(project)?.iter();
+    let before = deps.find(|before| before.name == dep.name)?;
+    let is_asked = before.specifier.is_none() || before.specifier == dep.specifier;
+    let locked = lockfile.packages.get(&before.dep_path)?;
+    ((is_asked || !same_specifier) && is_same_package(locked, now)).then_some(locked)
+}
 
 /// Borrowed `name → locked packages` index over an existing lockfile
 /// graph. Buckets preserve `BTreeMap::values()` (dep_path) order, so
@@ -78,6 +106,11 @@ impl<'a> LockedIndex<'a> {
             .unwrap_or(&[])
     }
 
+    /// Every locked package called `name`.
+    pub fn named(&self, name: &str) -> impl Iterator<Item = &'a LockedPackage> {
+        self.bucket(name).iter().copied()
+    }
+
     /// Every variant of `pkg` the lockfile holds, itself included: the same
     /// version bound to different peers.
     pub fn variants(&self, pkg: &LockedPackage) -> impl Iterator<Item = &'a LockedPackage> {
@@ -85,6 +118,14 @@ impl<'a> LockedIndex<'a> {
         self.bucket(&pkg.name).iter().copied().filter(move |p| {
             p.version_in_key() == version && p.registry_name() == pkg.registry_name()
         })
+    }
+
+    /// Every entry of `package` from a registry, whatever name the lockfile has it under.
+    pub fn of_package(&self, package: &str) -> impl Iterator<Item = &'a LockedPackage> {
+        let aliased = self.aliased.get(package).into_iter().flatten().copied();
+        let named = self.bucket(package).iter().copied();
+        let named = named.filter(|pkg| pkg.alias_of.is_none());
+        (named.chain(aliased)).filter(|pkg| !pkg.in_bundle && pkg.local_source.is_none())
     }
 
     /// The package that an edge from `name` to `tail` leads to, where the lockfile has it

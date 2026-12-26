@@ -67,6 +67,13 @@
 #                   and must not be directed by another tool's branded YAML.
 #                   Default `false`; the posture defaults on, so standalone
 #                   aube resolves these from workspace YAML exactly as before.
+#   notInPnpm     = bool. Marks a setting that no pnpm release has. pnpm 11
+#                   and 12 take only registries, credentials, proxies and
+#                   certificates from `.npmrc`, a rule for pnpm's own
+#                   settings, so one marked here is still read from `.npmrc`
+#                   in their projects, and a switch to pnpm leaves it there.
+#                   A test in nub-cli's `pnpm_settings.rs` fails on a setting
+#                   that pnpm lacks and isn't marked, or that pnpm has and is.
 #
 # Key names match pnpm's canonical camelCase spelling so a future generator
 # can link directly to anchors on pnpm.io/next/settings. Settings with
@@ -150,6 +157,7 @@ examples = [
     "AUBE_DEPRECATION_WARNINGS=all aube install",
     "aube install --deprecation-warnings=summary",
 ]
+notInPnpm = true
 
 ["updateConfig.ignoreDependencies"]
 description = "Deprecated list of packages to ignore during update checks."
@@ -270,9 +278,9 @@ type = "list<string>"
 default = "undefined"
 docs = """
 Names the project's pnpmfile, or several, run in order in place of
-`<project>/.pnpmfile.mjs` / `<project>/.pnpmfile.cjs`. Relative paths resolve
-against the project root and `~/` against the home directory. A named file
-that is missing fails the command, as it does in pnpm.
+`.pnpmfile.mjs` / `.pnpmfile.cjs`. Both are looked for in the project root, or
+in `lockfileDir` when that is set. `~/` stands for the home directory. A named
+file that is missing fails the command, as it does in pnpm.
 
 `--pnpmfile <path>` takes precedence over the setting.
 """
@@ -291,9 +299,9 @@ default = "undefined"
 docs = """
 Mirrors pnpm's `globalPnpmfile`. The global hook runs first and the
 project's pnpmfiles run after it, so per-project hooks can override
-org-wide rules. Relative paths resolve against the project root and `~/`
-against the home directory. A missing file fails the command, as it does
-in pnpm.
+org-wide rules. A relative path starts from the project root, or from
+`lockfileDir` when that is set, and `~/` from the home directory. A missing
+file fails the command, as it does in pnpm.
 """
 sources.cli = ["--global-pnpmfile"]
 sources.env = []
@@ -365,6 +373,7 @@ sources.workspaceYaml = ["minimumPackageAge"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "max"
 examples = []
+notInPnpm = true
 
 [minimumReleaseAgeExclude]
 description = "Packages exempt from the `minimumReleaseAge` requirement."
@@ -391,9 +400,14 @@ description = "Accept versions from a registry that keeps no publish times."
 type = "bool"
 default = "true"
 docs = """
-Some registries don't say when a version was published. In a project on pnpm 11
-or later, the check of the lockfile against `minimumReleaseAge` and `trustPolicy`
-passes what comes from one, with a warning. Set to `false` to refuse it.
+Some registries don't say when a version was published, or not for every version.
+In a project on pnpm 11 or later, `minimumReleaseAge` and `trustPolicy` let a
+package from one pass with a warning, whether an install picks it or finds it in
+the lockfile. Set to `false` to refuse it.
+
+npm's `min-release-age` and `before` and the `minimumReleaseAge` in a
+`bunfig.toml` pass such a version too, unless this is `false`. Everywhere else a
+version without a publish time is never picked under a limit.
 """
 sources.cli = []
 sources.env = ["npm_config_minimum_release_age_ignore_missing_time", "NPM_CONFIG_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME", "AUBE_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME"]
@@ -437,6 +451,7 @@ sources.env = ["npm_config_before", "NPM_CONFIG_BEFORE"]
 sources.npmrc = ["before"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [minReleaseAge]
 description = "npm's `min-release-age`: delay installation of newly published versions (days)."
@@ -451,6 +466,7 @@ sources.env = ["npm_config_min_release_age", "NPM_CONFIG_MIN_RELEASE_AGE"]
 sources.npmrc = ["min-release-age"]
 npmShared = true
 examples = []
+notInPnpm = true
 
 [minReleaseAgeExclude]
 description = "npm's `min-release-age-exclude`: packages exempt from the release-age limit."
@@ -465,6 +481,69 @@ sources.env = ["npm_config_min_release_age_exclude", "NPM_CONFIG_MIN_RELEASE_AGE
 sources.npmrc = ["min-release-age-exclude"]
 npmShared = true
 examples = []
+notInPnpm = true
+
+[allowDirectory]
+description = "npm's `allow-directory`: whose dependencies on a folder to install (`all`, `root`, or `none`)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project. `root` takes those of the project and its
+workspace members, and no package's. A folder that the lockfile already has
+is linked either way.
+"""
+sources.cli = []
+sources.env = ["npm_config_allow_directory", "NPM_CONFIG_ALLOW_DIRECTORY"]
+sources.npmrc = ["allow-directory"]
+npmShared = true
+examples = []
+notInPnpm = true
+
+[allowFile]
+description = "npm's `allow-file`: whose dependencies on an archive on disk to install (`all`, `root`, or `none`)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project. `root` takes those of the project and its
+workspace members, and no package's.
+"""
+sources.cli = []
+sources.env = ["npm_config_allow_file", "NPM_CONFIG_ALLOW_FILE"]
+sources.npmrc = ["allow-file"]
+npmShared = true
+examples = []
+notInPnpm = true
+
+[allowGit]
+description = "npm's `allow-git`: whose git dependencies to install (`all`, `root`, or `none`)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project, where it is `none` from npm 12 on. `root` takes those
+of the project and its workspace members, and no package's.
+"""
+sources.cli = []
+sources.env = ["npm_config_allow_git", "NPM_CONFIG_ALLOW_GIT"]
+sources.npmrc = ["allow-git"]
+npmShared = true
+examples = []
+notInPnpm = true
+
+[allowRemote]
+description = "npm's `allow-remote`: whose dependencies on a URL to install (`all`, `root`, or `none`)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project, where it is `none` from npm 12 on. `root` takes those
+of the project and its workspace members, and no package's. A package that a
+registry serves from another address isn't one of them.
+"""
+sources.cli = []
+sources.env = ["npm_config_allow_remote", "NPM_CONFIG_ALLOW_REMOTE"]
+sources.npmrc = ["allow-remote"]
+npmShared = true
+examples = []
+notInPnpm = true
 
 [trustLockfile]
 description = "Install the versions in the lockfile without checking their age or trust evidence."
@@ -511,6 +590,7 @@ sources.env = ["npm_config_security_scanner", "NPM_CONFIG_SECURITY_SCANNER", "AU
 sources.npmrc = ["securityScanner"]
 sources.workspaceYaml = ["securityScanner"]
 examples = []
+notInPnpm = true
 
 [advisoryCheck]
 description = "OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs."
@@ -550,6 +630,7 @@ sources.workspaceYaml = ["advisoryCheck"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "ranked:off<on<required"
 examples = []
+notInPnpm = true
 
 [advisoryCheckOnInstall]
 description = "Local-mirror OSV `MAL-*` advisory check for plain reinstalls."
@@ -593,6 +674,7 @@ sources.workspaceYaml = ["advisoryCheckOnInstall"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "ranked:off<on<required"
 examples = []
+notInPnpm = true
 
 [advisoryBloomCheck]
 description = "Bloom-filter prefilter for OSV `MAL-*` advisories on lockfile-driven installs."
@@ -636,6 +718,7 @@ sources.workspaceYaml = ["advisoryBloomCheck"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "ranked:off<on<required"
 examples = []
+notInPnpm = true
 
 [advisoryCheckEveryInstall]
 description = "Force the live-API OSV `MAL-*` check on every install (including frozen reinstalls)."
@@ -671,6 +754,7 @@ sources.workspaceYaml = ["advisoryCheckEveryInstall"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "trueWins"
 examples = []
+notInPnpm = true
 
 [lowDownloadThreshold]
 description = "Weekly-download floor for `aube add` (typosquat prompt)."
@@ -707,6 +791,7 @@ sources.workspaceYaml = ["lowDownloadThreshold"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "max"
 examples = []
+notInPnpm = true
 
 [allowedUnpopularPackages]
 description = "Glob patterns exempted from add-time package reputation gates."
@@ -742,6 +827,7 @@ sources.workspaceYaml = ["allowedUnpopularPackages"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "managedWins"
 examples = []
+notInPnpm = true
 
 [paranoid]
 description = "Turn on the strict-security setting bundle in one switch."
@@ -767,6 +853,7 @@ sources.npmrc = ["paranoid"]
 sources.workspaceYaml = ["paranoid"]
 managedPolicy = "trueWins"
 examples = []
+notInPnpm = true
 
 [trustPolicy]
 description = "Fail install when a package's trust evidence weakens between releases."
@@ -838,6 +925,11 @@ docs = """
 When true, transitive deps referenced via `git+`, `file:`, or direct
 tarball URLs are rejected. Helps prevent supply-chain attacks via
 unexpected download sources.
+
+A git or tarball dependency that the lockfile already has for the same
+version of a package stays, until an update asks for it again. pnpm
+11.29, 12.23, and later reject it too, so it is rejected in a project
+that uses one of them, as in one that sets this for pnpm 10.
 """
 sources.cli = []
 sources.env = ["npm_config_block_exotic_subdeps", "NPM_CONFIG_BLOCK_EXOTIC_SUBDEPS", "AUBE_BLOCK_EXOTIC_SUBDEPS"]
@@ -1394,6 +1486,7 @@ sources.npmrc = ["disableGlobalVirtualStoreForPackages", "disable-global-virtual
 sources.workspaceYaml = ["disableGlobalVirtualStoreForPackages"]
 layout = true
 examples = []
+notInPnpm = true
 
 [diskMaterializePackages]
 description = "Package names disk-materialized project-local even under the global virtual store."
@@ -1427,6 +1520,7 @@ sources.npmrc = ["diskMaterializePackages", "disk-materialize-packages"]
 sources.workspaceYaml = ["diskMaterializePackages"]
 layout = true
 examples = []
+notInPnpm = true
 
 # ========================================= Store =========================================
 
@@ -1501,6 +1595,7 @@ managedPolicy = "trueWins"
 examples = [
     "echo 'strict-store-integrity=true' >> .npmrc",
 ]
+notInPnpm = true
 
 [useRunningStoreServer]
 description = "Only allow installs when the store server is running."
@@ -1518,6 +1613,7 @@ sources.cli = []
 sources.env = ["npm_config_use_running_store_server", "NPM_CONFIG_USE_RUNNING_STORE_SERVER", "AUBE_USE_RUNNING_STORE_SERVER"]
 sources.npmrc = ["use-running-store-server", "useRunningStoreServer"]
 examples = []
+notInPnpm = true
 
 [strictStorePkgContentCheck]
 description = "Validate package names and versions in the store."
@@ -1675,17 +1771,13 @@ description = "Read and generate `aube-lock.yaml`."
 type = "bool"
 default = "true"
 docs = """
-Controls whether aube reads and writes a lockfile during install. When
-false (npm's `--no-package-lock` equivalent), every `aube install` runs
-a fresh resolve, drift checks against an on-disk lockfile are skipped,
-and the writer is a no-op — useful in lockfile-free workflows and
-one-off `aube install` invocations inside isolated throwaway
-environments.
+With `lockfile=false`, aube neither reads nor writes the project's
+lockfile. It keeps the lockfile inside `node_modules` instead, so the
+installed versions stay until `aube update`, or until `node_modules` is
+removed.
 
-Setting `lockfile=false` overrides the frozen-lockfile modes: the
-install never errors on missing lockfiles and never preserves a
-format-compatible file alongside `aube-lock.yaml`. `--lockfile-only`
-combined with `lockfile=false` is rejected as a contradiction.
+`--frozen-lockfile` and `--lockfile-only` ask for the project's
+lockfile, so they are refused with this setting.
 """
 sources.cli = []
 sources.env = ["npm_config_lockfile", "NPM_CONFIG_LOCKFILE", "AUBE_LOCKFILE"]
@@ -1724,6 +1816,7 @@ sources.workspaceYaml = ["defaultLockfileFormat"]
 examples = [
   "echo 'defaultLockfileFormat=pnpm' >> .npmrc && aube install",
 ]
+notInPnpm = true
 
 ["lockfile.includeResolutionSettings"]
 description = "Record the settings that decide a resolution in the lockfile's header."
@@ -1748,22 +1841,23 @@ type = "path"
 default = "null"
 docs = """
 By default the lockfile lives at `<project_root>/aube-lock.yaml`. Set
-this to relocate it. When the resolved path differs from the project
-root, the project becomes an importer keyed by its relative path
-(e.g. `project` if the lockfile is one directory above).
+this to keep it in another directory. Every path in it then starts
+there, so the project is keyed by its relative path (e.g. `project` if
+the lockfile is one directory above).
 
-Single-project relocation only — multi-project shared lockfiles
-require a `pnpm-workspace.yaml` workspace. Pointing two unrelated
-projects at the same `lockfileDir` is rejected at install time.
+One lockfile serves one project or one workspace. A project that is
+pointed at the lockfile of another one is refused. A lockfile in
+another package manager's format stays in the project, where that
+package manager looks for it.
 
-Mirrors pnpm's `--lockfile-dir` / `lockfile-dir`. A relative path is
-resolved against the project root, not the current working directory.
+Mirrors pnpm's `lockfile-dir`. A relative path is resolved against the
+project root, not the current working directory.
 """
-sources.cli = ["lockfile-dir"]
+sources.cli = []
 sources.env = ["npm_config_lockfile_dir", "NPM_CONFIG_LOCKFILE_DIR", "AUBE_LOCKFILE_DIR"]
 sources.npmrc = ["lockfile-dir", "lockfileDir"]
 sources.workspaceYaml = ["lockfileDir"]
-examples = ["aube install --lockfile-dir .."]
+examples = []
 
 [skipManifestObfuscation]
 description = "Keep the publish scripts and `packageManager` in a published `package.json`."
@@ -1895,16 +1989,33 @@ sources.npmrc = ["gitBranchLockfile"]
 sources.workspaceYaml = ["gitBranchLockfile"]
 examples = []
 
+[mergeGitBranchLockfiles]
+description = "Merge the branch lockfiles on every install, or on none."
+type = "bool"
+default = "undefined"
+docs = """
+Complements `gitBranchLockfile`. `true` merges the branch lockfiles of the
+project's lockfile into it on every install and deletes them, whatever the
+branch. `false` merges on no branch, `mergeGitBranchLockfilesBranchPattern`
+included. Unset, the pattern decides. The `--merge-git-branch-lockfiles`
+install flag merges whatever this says.
+"""
+sources.cli = []
+sources.env = ["npm_config_merge_git_branch_lockfiles", "NPM_CONFIG_MERGE_GIT_BRANCH_LOCKFILES", "AUBE_MERGE_GIT_BRANCH_LOCKFILES"]
+sources.npmrc = ["merge-git-branch-lockfiles", "mergeGitBranchLockfiles"]
+sources.workspaceYaml = ["mergeGitBranchLockfiles"]
+examples = []
+
 [mergeGitBranchLockfilesBranchPattern]
-description = "Branch-name glob list for auto-merging branch lockfiles."
+description = "Branch-name patterns for auto-merging branch lockfiles."
 type = "list<string>"
 default = "null"
 docs = """
-Complements `gitBranchLockfile`. Accepts a list of glob patterns. When
-`aube install` runs on a branch whose name matches any pattern, aube
-discovers every `aube-lock.*.yaml` file in the project directory,
-merges their package graphs into `aube-lock.yaml`, and deletes the
-branch-specific files. Typical usage:
+Complements `gitBranchLockfile`. When `aube install` runs on a branch whose
+name matches, aube merges the branch lockfiles of the project's lockfile
+(`aube-lock.<branch>.yaml`, or `pnpm-lock.<branch>.yaml` in a pnpm project)
+into it and deletes them. An install that is otherwise up to date merges too.
+Typical usage:
 
 ```yaml
 mergeGitBranchLockfilesBranchPattern:
@@ -1913,10 +2024,10 @@ mergeGitBranchLockfilesBranchPattern:
   - "!release/legacy-*"
 ```
 
-`!`-prefixed patterns are negations — a branch that matches any
-positive pattern AND does NOT match any negative pattern triggers the
-merge. The `--merge-git-branch-lockfiles` install flag forces the
-same merge regardless of the pattern list.
+The list reads as pnpm reads it: `*` is any run of characters, `?` one
+character from pnpm 11, and a leading `!` takes names out. A list of `!`
+patterns alone matches every other branch, and a mixed list goes in order.
+`mergeGitBranchLockfiles` set to `true` or `false` decides over the list.
 
 Conflict rule: when two branch lockfiles record the same `dep_path`
 with different `version` or `integrity`, the higher semver version
@@ -2136,6 +2247,7 @@ to `0` to disable and rely on `fetchTimeout` alone.
 sources.env = ["npm_config_fetch_stall_timeout", "NPM_CONFIG_FETCH_STALL_TIMEOUT", "AUBE_FETCH_STALL_TIMEOUT"]
 sources.npmrc = ["fetch-stall-timeout", "fetchStallTimeout"]
 examples = []
+notInPnpm = true
 
 [fetchWarnTimeoutMs]
 description = "Warn if a metadata request exceeds this threshold (ms)."
@@ -2195,6 +2307,7 @@ sources.cli = []
 sources.env = ["npm_config_packument_max_bytes", "NPM_CONFIG_PACKUMENT_MAX_BYTES", "AUBE_PACKUMENT_MAX_BYTES"]
 sources.npmrc = ["packumentMaxBytes"]
 examples = []
+notInPnpm = true
 
 [tarballMaxBytes]
 description = "Hard cap on a tarball response body size in bytes (on-wire, still compressed)."
@@ -2215,6 +2328,7 @@ sources.cli = []
 sources.env = ["npm_config_tarball_max_bytes", "NPM_CONFIG_TARBALL_MAX_BYTES", "AUBE_TARBALL_MAX_BYTES"]
 sources.npmrc = ["tarballMaxBytes"]
 examples = []
+notInPnpm = true
 
 # ========================================= Peer Dependencies =========================================
 
@@ -2269,6 +2383,22 @@ sources.npmrc = ["dedupePeers"]
 sources.workspaceYaml = ["dedupePeers"]
 examples = []
 
+[addMissingPeerTypes]
+description = "Give each package an optional peer on the types of its peers."
+type = "bool"
+default = "false"
+docs = """
+When true, a package with a peer on `react` also gets an optional one on
+`@types/react`, unless it names that package itself. Its declarations
+then find the project's `@types/react`. Read in projects that use pnpm
+12, which records the setting in the lockfile's header.
+"""
+sources.cli = []
+sources.env = ["npm_config_add_missing_peer_types", "NPM_CONFIG_ADD_MISSING_PEER_TYPES", "AUBE_ADD_MISSING_PEER_TYPES"]
+sources.npmrc = []
+sources.workspaceYaml = ["addMissingPeerTypes"]
+examples = []
+
 [autoDedupe]
 description = "Keep pnpm's record of this setting in the lockfile's header."
 type = "bool"
@@ -2285,13 +2415,15 @@ sources.workspaceYaml = ["autoDedupe"]
 examples = []
 
 [dedupeInjectedDeps]
-description = "Keep pnpm's record of this setting in the lockfile's header."
+description = "Link a workspace project where a copy of it would load the same packages."
 type = "bool"
 default = "true"
 docs = """
-It decides which copies of workspace projects pnpm replaces with links.
-aube makes no copies. The value only goes into the lockfile, under
-`lockfile.includeResolutionSettings`.
+A project asks for a copy of another workspace project with
+`dependenciesMeta.<name>.injected` or `injectWorkspacePackages`. When
+true (the default), it gets a link where everything the copy depends
+on, peers included, comes out as in the project itself. Set to `false`
+to keep every copy.
 """
 sources.cli = []
 sources.env = ["npm_config_dedupe_injected_deps", "NPM_CONFIG_DEDUPE_INJECTED_DEPS", "AUBE_DEDUPE_INJECTED_DEPS"]
@@ -2300,16 +2432,19 @@ sources.workspaceYaml = ["dedupeInjectedDeps"]
 examples = []
 
 [injectWorkspacePackages]
-description = "Keep pnpm's record of this setting in the lockfile's header."
+description = "Copy workspace projects into the projects that depend on them."
 type = "bool"
 default = "false"
 docs = """
-pnpm gives a project a copy of another workspace project it depends on,
-where the two resolve their peers differently, and records the setting
-in the lockfile's header. aube always links workspace projects. It
-keeps the line when the lockfile holds no such copy, so that pnpm
-accepts the file, and otherwise drops it, so that pnpm adds its copies
-on the next install.
+A copy loads the peers of the project that depends on it. A link loads
+those of the project it leads to. This is
+`dependenciesMeta.<name>.injected` for every dependency on a workspace
+project. `dedupeInjectedDeps` still links the ones that would load the
+same packages either way.
+
+The lockfile records the setting and each copy. npm, Yarn and Bun
+lockfiles have no place for copies, so a project with one of those
+always gets links.
 """
 sources.cli = []
 sources.env = ["npm_config_inject_workspace_packages", "NPM_CONFIG_INJECT_WORKSPACE_PACKAGES", "AUBE_INJECT_WORKSPACE_PACKAGES"]
@@ -2633,12 +2768,18 @@ type = "bool"
 default = "false"
 docs = """
 When enabled, dependency lifecycle scripts that pass the active
-`allowBuilds` / `onlyBuiltDependencies` policy run with a scrubbed
-environment and temporary HOME. On macOS, aube wraps the script with a
-native Seatbelt profile. On Linux, aube applies Landlock and seccomp in
-the child before exec. Both deny network access and limit filesystem
-writes to the package directory and temporary directories.
-Root lifecycle scripts are not jailed.
+`allowBuilds` / `onlyBuiltDependencies` policy run with a temporary HOME
+and a part of the environment: what programs need from the system,
+certificates, compilers, `npm_config_*` and the like for packages that
+download something, and variables that only switch something on or off.
+Any other variable stays out unless `jailBuildPermissions` grants it. On
+macOS, aube wraps the script with a native Seatbelt profile. On Linux,
+aube applies Landlock and seccomp in the child before exec. Both deny
+network access, leave out the proxy settings with it, and limit
+filesystem writes to the package directory and temporary directories.
+On Windows, the jail limits neither files nor the network, and an
+install that runs such a script warns about it. Root lifecycle scripts
+are not jailed.
 
 This defaults to `false` today and is planned to default to `true` in
 the next major version.
@@ -2651,6 +2792,7 @@ managedPolicy = "trueWins"
 examples = [
     "jail-builds=true",
 ]
+notInPnpm = true
 
 [jailBuildExclusions]
 description = "Exclude specific dependency packages from jailed builds."
@@ -2674,6 +2816,7 @@ sources.npmrc = ["jailBuildExclusions", "jail-build-exclusions"]
 sources.workspaceYaml = ["jailBuildExclusions"]
 managedPolicy = "managedWins"
 examples = ['jailBuildExclusions: ["sharp", "@vendor/*"]']
+notInPnpm = true
 
 [jailBuildPermissions]
 description = "Grant package-specific privileges inside jailed builds."
@@ -2681,10 +2824,11 @@ type = "object"
 default = "undefined"
 docs = """
 Package-pattern map of extra privileges for approved dependency scripts
-that still run inside the build jail. Keys use the same package glob
-forms as `allowBuilds` (`sharp`, `@scope/*`, `*-native`,
-`pkg@1.2.3 || 1.2.4`). Values may grant specific environment variables,
-extra readable paths, extra writable paths, or network access.
+that still run inside the build jail. Keys are package names, exact
+versions (`sharp`, `pkg@1.2.3 || 1.2.4`), or names with `*` for any run
+of characters (`@scope/*`, `*-native`). Values may grant specific
+environment variables, extra readable paths, extra writable paths, or
+network access.
 
 `env` entries are exact variable names inherited from the parent process.
 Use this sparingly: explicit env grants can expose secrets. `write` entries
@@ -2698,6 +2842,7 @@ sources.npmrc = []
 sources.workspaceYaml = ["jailBuildPermissions"]
 readBy.workspaceYaml = { file = "aube/src/commands/install/lifecycle.rs", code = '.jail_build_permissions' }
 examples = ['jailBuildPermissions: { sharp: { env: ["SHARP_DIST_BASE_URL"], write: ["~/.cache/sharp"] } }']
+notInPnpm = true
 
 [unsafePerm]
 description = "Value of npm's `unsafe-perm` exported to scripts; aube does not switch users itself."
@@ -2776,13 +2921,15 @@ default = "undefined"
 docs = """
 Per-package review map for dependency lifecycle scripts. Read from
 `package.json`'s `pnpm.allowBuilds` field and workspace yaml's
-`allowBuilds`. Keys are package name patterns (`esbuild`, `@scope/*`,
+`allowBuilds`. Keys name a package as written (`esbuild`,
 `pkg@1.0.0 || 2.0.0`, exact non-registry sources like
 `pkg@https://example.com/pkg.tgz`); values are `true` to allow `preinstall` /
 `install` / `postinstall` scripts for that package or `false` to record
-an intentional skip. Packages not listed are skipped by default, and
-install adds unreviewed build packages to workspace `allowBuilds` as
-`false` for later review.
+an intentional skip. A `false` key may also hold `*` for any run of
+characters, so `@scope/*` skips a whole scope, while a `true` key with
+`*` approves nothing, as in pnpm. Packages not listed are skipped by
+default, and install adds unreviewed build packages to workspace
+`allowBuilds` as `false` for later review.
 """
 sources.cli = []
 sources.env = []
@@ -2836,6 +2983,7 @@ sources.cli = []
 sources.env = ["npm_config_default_trust", "NPM_CONFIG_DEFAULT_TRUST", "AUBE_DEFAULT_TRUST"]
 sources.npmrc = ["defaultTrust"]
 examples = []
+notInPnpm = true
 
 # ========================================= Node.js =========================================
 
@@ -2913,6 +3061,7 @@ sources.env = ["npm_config_runtime_installer", "NPM_CONFIG_RUNTIME_INSTALLER", "
 sources.npmrc = ["runtime-installer", "runtimeInstaller"]
 sources.workspaceYaml = ["runtimeInstaller"]
 examples = ["echo 'runtime-installer=aube' >> .npmrc"]
+notInPnpm = true
 
 [runtimeOnFail]
 description = "Override the `onFail` policy applied when the active Node.js doesn't satisfy the project's runtime requirement."
@@ -2936,10 +3085,10 @@ examples = []
 
 [savePrefix]
 description = "Version prefix used when installing a package."
-type = '"^" | "~" | ""'
+type = '"^" | "~" | "=" | ""'
 default = "\"^\""
-docs = "Resolved from `.npmrc`. `--save-exact` overrides it to an empty prefix."
-sources.cli = []
+docs = "Resolved from `.npmrc`. `--save-prefix` overrides it, and `--save-exact` makes it empty."
+sources.cli = ["--save-prefix"]
 sources.env = ["npm_config_save_prefix", "NPM_CONFIG_SAVE_PREFIX", "AUBE_SAVE_PREFIX"]
 sources.npmrc = ["save-prefix", "savePrefix"]
 sources.workspaceYaml = ["savePrefix"]
@@ -3246,6 +3395,7 @@ sources.cli = []
 sources.env = ["npm_config_update_rewrites_specifier", "NPM_CONFIG_UPDATE_REWRITES_SPECIFIER", "AUBE_UPDATE_REWRITES_SPECIFIER"]
 sources.npmrc = ["updateRewritesSpecifier"]
 examples = []
+notInPnpm = true
 
 [preferSymlinkedExecutables]
 description = "Create symlinks instead of shims for `.bin` entries."
@@ -3358,6 +3508,7 @@ sources.npmrc = ["force-metadata-primer", "forceMetadataPrimer"]
 examples = [
     "echo 'force-metadata-primer=true' >> .npmrc",
 ]
+notInPnpm = true
 
 [extendNodePath]
 description = "Set NODE_PATH in command shims."
@@ -3622,6 +3773,7 @@ examples = [
   "link-concurrency=8",
   "AUBE_LINK_CONCURRENCY=8 aube install",
 ]
+notInPnpm = true
 
 [aubeNoLock]
 description = "Disable aube's project-level advisory lock."
@@ -3652,6 +3804,7 @@ examples = [
     "AUBE_NO_LOCK=1 aube install",
     "echo 'aubeNoLock=true' >> .npmrc",
 ]
+notInPnpm = true
 
 [aubeNoAutoInstall]
 description = "Skip the auto-install staleness check in `aube run` / `aube exec`."
@@ -3684,3 +3837,4 @@ examples = [
     "AUBE_NO_AUTO_INSTALL=1 aube run dev",
     "echo 'aubeNoAutoInstall=true' >> .npmrc",
 ]
+notInPnpm = true

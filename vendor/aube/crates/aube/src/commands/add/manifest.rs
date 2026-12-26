@@ -3,12 +3,13 @@ use super::request::{Named, Project, Request, place};
 use super::spec::{ParsedPkgSpec, local_path};
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
 use crate::commands::specifier::{self, Asked};
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::RegistryPackage;
 use aube_resolver::{Pick, PickResult, TrustRules, pick_past_downgrade};
 use aube_util::AddConvention;
 use aube_util::pkg::MemberPick;
 use aube_util::pkg::catalog_name;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -17,6 +18,8 @@ pub(super) struct AddManifestOptions {
     pub(super) save_dev: bool,
     /// `None` follows the `save-exact` setting.
     pub(super) save_exact: Option<bool>,
+    /// `None` follows the `save-prefix` setting.
+    pub(super) save_prefix: Option<String>,
     pub(super) save_optional: bool,
     pub(super) save_peer: bool,
     pub(super) save_prod: bool,
@@ -43,6 +46,7 @@ impl AddManifestOptions {
         Self {
             save_dev: args.save_dev,
             save_exact: flag_pair(args.save_exact, args.no_save_exact),
+            save_prefix: args.prefix(),
             save_optional: args.save_optional,
             save_peer: args.save_peer,
             save_prod: args.save_prod,
@@ -82,6 +86,7 @@ impl AddManifestOptions {
         Self {
             save_dev: false,
             save_exact: None,
+            save_prefix: None,
             save_optional: false,
             save_peer: false,
             save_prod: false,
@@ -206,6 +211,8 @@ pub(super) struct ProjectPicks {
     pub(super) project: BTreeMap<String, Pick>,
     /// By catalog and name, for those that refer to a catalog.
     pub(super) catalogs: BTreeMap<String, BTreeMap<String, Pick>>,
+    /// See [`crate::commands::install::InstallOptions::picks_anew`].
+    pub(super) anew: bool,
 }
 
 impl ProjectPicks {
@@ -246,29 +253,35 @@ pub(super) async fn update_manifest_for_add(
         save_workspace_protocol_setting,
         lowest_direct,
         plain_ranges,
+        allowed_sources,
+        git_shallow_hosts,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         // `--save-exact` (CLI) OR a resolved `.npmrc`/env `save-exact=true`
         // both pin to the exact version (empty prefix). npm and pnpm both
         // honor the `save-exact` config knob, so reading it here is the
-        // npm/pnpm-compatible behavior, not nub-specific.
+        // npm/pnpm-compatible behavior, not nub-specific. pnpm 12.6 made
+        // `--save-prefix` go before that knob.
+        let engine = aube_util::engine_context();
+        let flag_first = opts.save_prefix.is_some()
+            && convention == AddConvention::Pnpm
+            && engine.pnpm_reaches((12, 6, 0));
         let save_exact = opts
             .save_exact
-            .unwrap_or_else(|| aube_settings::resolved::save_exact(ctx));
+            .unwrap_or_else(|| !flag_first && aube_settings::resolved::save_exact(ctx));
         let prefix = if save_exact {
             String::new()
         } else {
-            let raw = aube_settings::resolved::save_prefix(ctx);
-            // Validate: only ^, ~, or empty are valid prefixes.
-            match raw.as_str() {
-                "^" | "~" | "" => raw,
-                _ => {
-                    tracing::warn!(
-                        code = aube_codes::warnings::WARN_AUBE_INVALID_SAVE_PREFIX,
-                        "ignoring invalid save-prefix={raw:?}, falling back to ^"
-                    );
-                    "^".to_string()
-                }
+            let raw = opts.save_prefix.clone();
+            let raw = raw.unwrap_or_else(|| aube_settings::resolved::save_prefix(ctx));
+            if specifier::is_save_prefix(convention, &raw, &engine) {
+                raw
+            } else {
+                tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_INVALID_SAVE_PREFIX,
+                    "ignoring invalid save-prefix={raw:?}, falling back to ^"
+                );
+                "^".to_string()
             }
         };
         // The version this function writes into the manifest must
@@ -300,14 +313,18 @@ pub(super) async fn update_manifest_for_add(
             registry_supports_time_field,
             cache_dir,
             save_types,
-            aube_settings::resolved::link_workspace_packages(ctx),
+            crate::commands::link_workspace_packages(ctx)
+                .unwrap_or(aube_settings::resolved::LinkWorkspacePackages::False),
             aube_settings::resolved::prefer_workspace_packages(ctx),
             aube_settings::resolved::save_workspace_protocol(ctx),
             lowest_direct,
             crate::commands::plain_ranges(ctx),
+            crate::commands::install::allowed_sources(ctx),
+            aube_settings::resolved::git_shallow_hosts(ctx),
         )
     });
     let minimum_release_age = minimum_release_age?;
+    let allowed_sources = allowed_sources?;
     let save_types = opts.save_types.unwrap_or(save_types);
     let mut catalogs = opts.catalogs(cwd)?;
     let manifest_path = cwd.join("package.json");
@@ -340,7 +357,20 @@ pub(super) async fn update_manifest_for_add(
         })
         .collect::<miette::Result<Vec<_>>>()?;
     for Request { spec, .. } in &mut parsed {
-        let Some(source) = spec.local_spec.as_deref().filter(|_| spec.alias.is_none()) else {
+        if let Some(source) = spec.git_spec.as_ref().or(spec.local_spec.as_ref()) {
+            aube_resolver::refuse_new_source(&allowed_sources, source, cwd)?;
+        }
+        if spec.alias.is_some() {
+            continue;
+        }
+        if let Some(source) = &spec.git_spec {
+            // A nameless one goes by its repository's.
+            let name = aube_resolver::fetch_git_package_name(source, &git_shallow_hosts, &client);
+            if let Some(name) = name.await.map_err(miette::Report::new)? {
+                spec.name = name;
+            }
+        }
+        let Some(source) = spec.local_spec.as_deref() else {
             continue;
         };
         if aube_lockfile::LocalSource::looks_like_remote_tarball_url(source) {
@@ -475,7 +505,7 @@ pub(super) async fn update_manifest_for_add(
             .iter()
             .any(|r| needs_version(r) && (r.agreed || r.spec.has_explicit_range))
     {
-        locked_versions(cwd, &client, &opts.setting_overrides)
+        locked_versions(cwd, &client)
     } else {
         BTreeMap::new()
     };
@@ -573,7 +603,13 @@ pub(super) async fn update_manifest_for_add(
     // `--save-types` candidates: (manifest key, package, installed version).
     let mut types_candidates: Vec<(String, RegistryPackage, String)> = Vec::new();
 
-    let mut picks = ProjectPicks::default();
+    let is_range = |Request { spec, .. }: &Request| {
+        spec.has_explicit_range && aube_semver::parse_range(&spec.range).is_ok()
+    };
+    let mut picks = ProjectPicks {
+        anew: !parsed.iter().all(is_range),
+        ..Default::default()
+    };
 
     // Resolve each package and update manifest.
     for (request, orig) in parsed.iter().zip(packages.iter()) {
@@ -744,12 +780,12 @@ pub(super) async fn update_manifest_for_add(
             // failure the same way. `spec.name` is the registry's name, an alias being in
             // `spec.alias`, so it is the one to exclude.
             PickResult::AgeGated(cause) => {
-                let limit = minimum_release_age.as_ref().map(|age| age.limit);
+                let age = minimum_release_age.clone().unwrap_or_default();
                 return Err(miette::Report::new(aube_resolver::Error::age_gated(
                     &spec.name,
                     &spec.range,
                     cause,
-                    limit.unwrap_or(aube_resolver::AgeLimit::Minutes(0)),
+                    &age,
                 )));
             }
             PickResult::NoMatch => {
@@ -1090,15 +1126,10 @@ fn agreed_range(projects: &[aube_manifest::PackageJson], name: &str) -> Option<S
 fn locked_versions(
     cwd: &Path,
     client: &aube_registry::client::RegistryClient,
-    setting_overrides: &[(String, String)],
 ) -> BTreeMap<RegistryPackage, Vec<String>> {
     let dir = crate::commands::lockfile_project_dir(cwd);
     let graph = crate::commands::load_manifest_or_default(&dir).and_then(|manifest| {
-        let lockfile_dir =
-            crate::commands::with_settings_ctx_and_cli(&dir, setting_overrides, |ctx| {
-                crate::commands::install::resolve_active_lockfile_dir(&dir, &manifest, ctx)
-            })?;
-        aube_lockfile::parse_lockfile(&lockfile_dir, &manifest).map_err(miette::Report::new)
+        aube_lockfile::parse_lockfile(&dir, &manifest).map_err(miette::Report::new)
     });
     let mut versions = BTreeMap::<RegistryPackage, Vec<String>>::new();
     for locked in graph.iter().flat_map(|graph| graph.packages.values()) {
@@ -1150,9 +1181,12 @@ async fn fetch_to_pick(
     // offline add falling back to a corgi-cached packument
     // resolves only what the document's `modified` timestamp
     // proves mature, and otherwise reports the age gate instead
-    // of silently installing. Intended: an offline fallback must
-    // not be a way around the gate. But it does mean this
-    // fallback can now fail where it previously succeeded.
+    // of silently installing. Where the project's package manager
+    // takes undated versions, the pick passes here and the resolve
+    // after it, which reads the full cache alone, refuses.
+    // Intended: an offline fallback must not be a way around the
+    // gate. But it does mean this fallback can now fail where it
+    // previously succeeded.
     match primary {
         Ok(packument) => Ok(packument),
         Err(primary_err) if client.network_mode() == aube_registry::NetworkMode::Offline => {

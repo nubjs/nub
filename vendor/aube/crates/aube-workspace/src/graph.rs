@@ -31,6 +31,9 @@ pub struct Linking {
     pub catalogs: Catalogs,
     pub plain_ranges: PlainRanges,
     pub overrides: Overrides,
+    /// The root's manifest in a Bun workspace, whose projects take their peers from it:
+    /// see [`PackageJson::bun_peer_range`].
+    pub bun_root: Option<PackageJson>,
 }
 
 /// What an install replaces the spec of a dependency with. `ui: workspace:*`
@@ -71,7 +74,8 @@ pub struct ProjectGraph {
     dependencies: Vec<BTreeSet<usize>>,
 }
 
-struct Siblings<'a> {
+/// The projects of a workspace, to look up which one a dependency is linked to.
+pub struct Siblings<'a> {
     projects: &'a [(&'a Path, &'a PackageJson)],
     by_name: HashMap<&'a str, Vec<usize>>,
     by_dir: HashMap<PathBuf, usize>,
@@ -80,27 +84,13 @@ struct Siblings<'a> {
 
 impl ProjectGraph {
     pub fn new(projects: &[(&Path, &PackageJson)], linking: &Linking, sections: Sections) -> Self {
-        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (idx, (_, manifest)) in projects.iter().enumerate() {
-            if let Some(name) = &manifest.name {
-                by_name.entry(name).or_default().push(idx);
-            }
-        }
-        let siblings = Siblings {
-            projects,
-            by_name,
-            by_dir: projects
-                .iter()
-                .enumerate()
-                .map(|(idx, (dir, _))| (lexical_normalize(dir), idx))
-                .collect(),
-            linking,
-        };
+        let siblings = Siblings::new(projects, linking);
         let dependencies = projects
             .iter()
             .map(|(dir, manifest)| {
                 declared(manifest, sections)
                     .into_iter()
+                    .map(|(name, spec)| (name, siblings.peer_range(dir, manifest, name, spec)))
                     .filter_map(|(name, spec)| siblings.resolve(dir, manifest, name, spec))
                     .collect()
             })
@@ -167,9 +157,56 @@ fn declared(manifest: &PackageJson, sections: Sections) -> BTreeMap<&str, &str> 
     out
 }
 
-impl Siblings<'_> {
+impl<'a> Siblings<'a> {
+    pub fn new(projects: &'a [(&'a Path, &'a PackageJson)], linking: &'a Linking) -> Self {
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, (_, manifest)) in projects.iter().enumerate() {
+            if let Some(name) = &manifest.name {
+                by_name.entry(name).or_default().push(idx);
+            }
+        }
+        let by_dir = projects.iter().enumerate();
+        Siblings {
+            projects,
+            by_name,
+            by_dir: by_dir
+                .map(|(idx, (dir, _))| (lexical_normalize(dir), idx))
+                .collect(),
+            linking,
+        }
+    }
+
+    /// `spec`, or what stands in for it if `manifest`, in `dir`, has `name` only as a peer.
+    pub fn peer_range<'s>(
+        &'s self,
+        dir: &Path,
+        manifest: &PackageJson,
+        name: &str,
+        spec: &'s str,
+    ) -> &'s str {
+        let root = self.linking.bun_root.as_ref();
+        let root = root.filter(|_| {
+            dir != self.linking.overrides.root && manifest.direct_dependency_range(name).is_none()
+        });
+        root.and_then(|root| root.bun_peer_range(name, spec, self.is_member(name)))
+            .unwrap_or(spec)
+    }
+
+    /// Whether a project besides the root is called `name`.
+    fn is_member(&self, name: &str) -> bool {
+        let projects = self.by_name.get(name).into_iter().flatten();
+        let mut dirs = projects.map(|&idx| self.projects[idx].0);
+        dirs.any(|dir| dir != self.linking.overrides.root)
+    }
+
     /// The project a dependency that `manifest`, in `dir`, declares resolves to.
-    fn resolve(&self, dir: &Path, manifest: &PackageJson, name: &str, spec: &str) -> Option<usize> {
+    pub fn resolve(
+        &self,
+        dir: &Path,
+        manifest: &PackageJson,
+        name: &str,
+        spec: &str,
+    ) -> Option<usize> {
         let from_catalog = self.through_catalog(name, spec);
         match self.overridden(dir, manifest, name, spec, from_catalog.unwrap_or(spec)) {
             Some("-") => None,
@@ -277,7 +314,9 @@ impl Siblings<'_> {
             aube_semver::Version::parse_loose(version)
         };
         let parsed = LazyCell::new(|| aube_semver::Range::parse_loose(range));
-        let root = (!workspace && !self.linking.plain_ranges.link(true))
+        // In a Bun workspace a member comes before the root of the same name.
+        let member_first = || self.linking.bun_root.is_some() && self.is_member(name);
+        let root = (!workspace && !self.linking.plain_ranges.link(true) || member_first())
             .then_some(&self.linking.overrides.root);
         let mut met = self.by_name.get(name)?.iter().copied().filter(|&idx| {
             if root.is_some_and(|root| self.projects[idx].0 == root) {

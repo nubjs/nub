@@ -1,6 +1,4 @@
-use super::berry::{
-    PatchSelector, parse_berry_spec, patch_protocol_path, range_has_protocol, split_berry_header,
-};
+use super::berry::{parse_berry_spec, range_has_protocol, split_berry_header};
 use super::classic::{parse_npm_alias_real_name, parse_spec_name, resolved_sha1_integrity};
 use super::*;
 use crate::{DepType, LocalSource, LockedPackage};
@@ -970,10 +968,7 @@ fn berry_writer_keeps_a_direct_alias_descriptor_beside_the_real_one() {
 fn berry_reads_root_file_and_alias_dependencies_beside_each_other() {
     // Yarn 4.9.2's own lockfile: the `file:` block header carries
     // `::locator=…`, which the manifest range does not.
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(
-        tmp.path(),
-        r#"__metadata:
+    let yarn_4 = r#"__metadata:
   version: 8
   cacheKey: 10c0
 
@@ -997,9 +992,8 @@ fn berry_reads_root_file_and_alias_dependencies_beside_each_other() {
   resolution: "is-odd@file:./local.tgz#./local.tgz::hash=c88871&locator=al%40workspace%3A."
   languageName: node
   linkType: hard
-"#,
-    )
-    .unwrap();
+"#;
+    let yarn_3 = yarn_4.replace("#./local.tgz::hash=c88871&", "::");
     let manifest = make_manifest(
         &[
             ("choice", "npm:is-odd@1.0.0"),
@@ -1007,26 +1001,30 @@ fn berry_reads_root_file_and_alias_dependencies_beside_each_other() {
         ],
         &[],
     );
-    let graph = parse(tmp.path(), &manifest).unwrap();
-    let local = |name: &str| {
-        let dep = graph.importers["."]
+    for lockfile in [yarn_4, &yarn_3] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), lockfile).unwrap();
+        let graph = parse(tmp.path(), &manifest).unwrap();
+        let local = |name: &str| {
+            let dep = graph.importers["."]
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("{name} must be a root dependency"));
+            graph.packages[&dep.dep_path].local_source.clone()
+        };
+        assert_eq!(local("choice"), None);
+        assert_eq!(
+            local("is-odd"),
+            Some(LocalSource::Tarball(PathBuf::from("./local.tgz")))
+        );
+        // The direct alias gets its own alias-keyed package to install under.
+        let choice = graph.importers["."]
             .iter()
-            .find(|d| d.name == name)
-            .unwrap_or_else(|| panic!("{name} must be a root dependency"));
-        graph.packages[&dep.dep_path].local_source.clone()
-    };
-    assert_eq!(local("choice"), None);
-    assert_eq!(
-        local("is-odd"),
-        Some(LocalSource::Tarball(PathBuf::from("./local.tgz")))
-    );
-    // The direct alias gets its own alias-keyed package to install under.
-    let choice = graph.importers["."]
-        .iter()
-        .find(|d| d.name == "choice")
-        .unwrap();
-    assert_eq!(choice.dep_path, "choice@1.0.0");
-    assert_eq!(graph.packages["choice@1.0.0"].registry_name(), "is-odd");
+            .find(|d| d.name == "choice")
+            .unwrap();
+        assert_eq!(choice.dep_path, "choice@1.0.0");
+        assert_eq!(graph.packages["choice@1.0.0"].registry_name(), "is-odd");
+    }
 }
 
 #[test]
@@ -1428,6 +1426,8 @@ fn berry_yarn_resolution_takes_the_first_rule_that_applies_to_the_declarer() {
         ("leaf", "file:./replacement"),
         ("@s/parent/@s/dep", "2.0.0"),
         ("lodash@^4.0.0", "4.17.21"),
+        ("bare", "./replacement"),
+        ("drive", "C:/replacement"),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1469,6 +1469,10 @@ fn berry_yarn_resolution_takes_the_first_rule_that_applies_to_the_declarer() {
         Some("4.17.21")
     );
     assert_eq!(get(None, "lodash", "^3.0.0"), None);
+    // Yarn locks a bare path under `file:`.
+    for (name, path) in [("bare", "./replacement"), ("drive", "C:/replacement")] {
+        assert_eq!(get(None, name, "^1.0.0"), Some(format!("file:{path}")));
+    }
     // An explicit `npm:` range is compared whole, comparators and all.
     let rules = vec![(
         "rroot/leaf@>=1.0.0 <2.0.0".to_string(),
@@ -1861,9 +1865,103 @@ fn test_parse_berry_patch_protocol() {
             .patched_dependencies
             .get("is-number@7.0.0")
             .map(String::as_str),
-        Some("./.yarn/patches/is-number.patch")
+        Some(".yarn/patches/is-number.patch")
     );
     assert_eq!(graph.importers["."][0].dep_path, "is-number@7.0.0");
+}
+
+/// `patch:` has the resolution of the package that Yarn patched within it, which says
+/// what that package is and where it comes from.
+#[test]
+fn a_berry_patch_is_of_the_package_its_resolution_has_within() {
+    let git = "https://git.example.com/foo.git";
+    let commit = "0123456789012345678901234567890123456789";
+    let cloned =
+        format!("patch:foo@https%3A//git.example.com/foo.git%23commit={commit}#~/fix.patch");
+    // The range in package.json, the resolution, and the workspace that declares it.
+    for (range, resolution, declared_in, name, source, patch) in [
+        // Yarn takes the archive's path from the root, and the patch's from the workspace.
+        (
+            "patch:foo@file%3A./foo.tgz#./fix.patch",
+            "patch:foo@file%3A./foo.tgz%23./foo.tgz%3A%3Ahash=1a2b3c&locator=root%2540workspace%253A.#./fix.patch",
+            "a%40workspace%3Apackages%2Fa",
+            "foo",
+            "file:./foo.tgz".to_string(),
+            "packages/a/fix.patch",
+        ),
+        // As Yarn 3 has it.
+        (
+            "patch:foo@file%3A./foo.tgz#./fix.patch",
+            "patch:foo@file%3A./foo.tgz%3A%3Alocator=root%2540workspace%253A.#./fix.patch",
+            "root%40workspace%3A.",
+            "foo",
+            "file:./foo.tgz".to_string(),
+            "fix.patch",
+        ),
+        (
+            "patch:foo@https%3A//example.com/foo.tgz#~/fix.patch",
+            "patch:foo@https%3A//example.com/foo.tgz#~/fix.patch",
+            "",
+            "foo",
+            "https://example.com/foo.tgz".to_string(),
+            "fix.patch",
+        ),
+        (
+            cloned.as_str(),
+            cloned.as_str(),
+            "",
+            "foo",
+            format!("{git}#{commit}"),
+            "fix.patch",
+        ),
+        // Yarn puts a patch of its own on some packages, around the project's.
+        (
+            "patch:foo@patch%3Afoo@https%253A//example.com/foo.tgz%23~/fix.patch#optional!builtin<compat/foo>",
+            "patch:foo@patch%3Afoo@https%253A//example.com/foo.tgz%23~/fix.patch%3A%3Aversion=1.0.0&hash=1a2b3c#optional!builtin<compat/foo>",
+            "",
+            "foo",
+            "https://example.com/foo.tgz".to_string(),
+            "fix.patch",
+        ),
+        // An alias has the name of the package within.
+        (
+            "patch:foo@npm%3Abar@1.0.0#~/fix.patch",
+            "patch:bar@npm%3A1.0.0#~/fix.patch",
+            "",
+            "bar",
+            String::new(),
+            "fix.patch",
+        ),
+        (
+            "patch:foo@npm%3A1.0.0#~/fix.patch",
+            "patch:foo@npm%3A1.0.0#~/fix.patch",
+            "",
+            "foo",
+            String::new(),
+            "fix.patch",
+        ),
+    ] {
+        let (header, locator) = match declared_in {
+            "" => (range.to_string(), String::new()),
+            _ => (
+                format!("{range}::locator={declared_in}"),
+                format!("&locator={declared_in}"),
+            ),
+        };
+        let content = format!(
+            "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"foo@{header}\":\n  version: 1.0.0\n  resolution: \"foo@{resolution}::version=1.0.0&hash=4d5e6f{locator}\"\n  languageName: node\n  linkType: hard\n"
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        let manifest = make_manifest(&[("foo", range)], &[]);
+        let graph = parse(file.path(), &manifest).unwrap();
+        let pkg = &graph.packages[&graph.importers["."][0].dep_path];
+        let read = pkg.local_source.as_ref().map(LocalSource::specifier);
+        let read = (pkg.registry_name(), read.unwrap_or_default());
+        assert_eq!(read, (name, source), "{resolution}");
+        let patches = BTreeMap::from([(format!("{name}@1.0.0"), patch.to_string())]);
+        assert_eq!(graph.patched_dependencies, patches, "{resolution}");
+    }
 }
 
 /// Berry's builtin-compat patch protocol carries a `<qualifier>!` prefix
@@ -1979,7 +2077,7 @@ fn test_parse_berry_composed_patch_keeps_real_file() {
             .patched_dependencies
             .get("foo@1.0.0")
             .map(String::as_str),
-        Some("./.yarn/patches/foo.patch")
+        Some(".yarn/patches/foo.patch")
     );
 }
 
@@ -2008,37 +2106,55 @@ fn test_parse_berry_composed_patch_builtin_first_keeps_real_file() {
             .patched_dependencies
             .get("foo@1.0.0")
             .map(String::as_str),
-        Some("./.yarn/patches/foo.patch")
+        Some(".yarn/patches/foo.patch")
     );
 }
 
-/// A selector listing two real patch files can't be represented (aube stores
-/// one patch path per package). Rather than apply only the first and
-/// materialize a package that doesn't match the lockfile, parsing fails
-/// loudly. Yarn permits the form but its CLI never emits it.
+/// Yarn applies several files of one `patch:`, and patches a patched package, which it locks as
+/// a package of its own. Two workspaces can each have other patches, but a version has one copy.
 #[test]
-fn test_parse_berry_multiple_real_patches_errors() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let content = r#"__metadata:
-  version: 8
-  cacheKey: 10c0
-
-"foo@patch:foo@npm%3A1.0.0#./.yarn/patches/a.patch&./.yarn/patches/b.patch::version=1.0.0&hash=abc123":
-  version: 1.0.0
-  resolution: "foo@patch:foo@npm%3A1.0.0#./.yarn/patches/a.patch&./.yarn/patches/b.patch::version=1.0.0&hash=abc123"
-  checksum: 10c0/patched
-  languageName: node
-  linkType: hard
-"#;
-    std::fs::write(tmp.path(), content).unwrap();
-    let manifest = make_manifest(&[("foo", "^1.0.0")], &[]);
-    // Pin the failure to the multi-patch guard, not an unrelated parse error,
-    // so this can't pass for the wrong reason.
-    let err = parse(tmp.path(), &manifest).expect_err("multi-patch selector must fail");
-    assert!(
-        err.to_string().contains("multiple patch files"),
-        "expected the multi-patch guard to fire, got: {err}"
-    );
+fn a_package_can_have_several_berry_patches() {
+    let one =
+        "patch:foo@npm%3A1.0.0#./one.patch::version=1.0.0&hash=1a2b3c&locator=root%40workspace%3A.";
+    let two = "patch:foo@npm%3A1.0.0#./two.patch::locator=a%40workspace%3Apackages%2Fa";
+    let both = "patch:foo@npm%3A1.0.0#~/one.patch&~/packages/a/two.patch";
+    let twice = "patch:foo@patch%3Afoo@npm%253A1.0.0%23./one.patch%3A%3Aversion=1.0.0&hash=1a2b3c%26locator=root%2540workspace%253A.#~/packages/a/two.patch";
+    let read = |blocks: &[&str]| {
+        let mut content = String::from("__metadata:\n  version: 8\n  cacheKey: 10c0\n");
+        for spec in blocks {
+            content.push_str(&format!(
+                "\n\"foo@{spec}\":\n  version: 1.0.0\n  resolution: \"foo@{spec}\"\n  languageName: node\n  linkType: hard\n"
+            ));
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        parse(file.path(), &make_manifest(&[], &[])).map_err(|error| error.to_string())
+    };
+    for blocks in [
+        &[both][..],
+        &["npm:1.0.0", one, twice],
+        &[twice, one, "npm:1.0.0"],
+    ] {
+        let graph = read(blocks).unwrap();
+        assert_eq!(
+            graph.patched_dependencies,
+            [("foo@1.0.0".to_string(), "one.patch".to_string())].into(),
+            "{blocks:?}"
+        );
+        assert_eq!(
+            graph.stacked_patches,
+            [(
+                "foo@1.0.0".to_string(),
+                vec!["packages/a/two.patch".to_string()]
+            )]
+            .into(),
+            "{blocks:?}"
+        );
+    }
+    let error = read(&[one, two]).unwrap_err();
+    let expected =
+        "`foo@1.0.0` is patched in two ways, with `one.patch` and with `packages/a/two.patch`";
+    assert!(error.contains(expected), "{error}");
 }
 
 /// Yarn writes project-root-relative patch paths with a `~/` prefix
@@ -2167,29 +2283,28 @@ fn test_parse_berry_builtin_skip_is_meta_version_independent() {
     }
 }
 
-/// All-builtin multi-segment selectors (two compat shims joined with `&`) have
-/// no real file to apply, so they classify as `Skip`, never `Multiple`. The
-/// `Multiple` guard counts real paths *after* the builtin filter, so this
-/// guards against a regression that miscounts builtins toward the limit and
-/// wrongly hard-errors a perfectly normal two-builtin block.
+/// Yarn's own patches are no files, however many there are. A flag in front of the
+/// project's (`optional!`) isn't part of its path. Yarn lets a patch with one fail; here
+/// it is required.
 #[test]
-fn test_patch_protocol_all_builtin_multi_is_skip() {
-    let body = "fsevents@npm%3A2.3.2#builtin<compat/a>&optional!builtin<compat/b>::version=2.3.2&hash=df0bf1";
-    assert!(matches!(patch_protocol_path(body), PatchSelector::Skip));
-}
-
-/// Yarn's `optional` flag can prefix a *real* patch, not just a builtin. aube
-/// strips the `!`-delimited flags and keeps the path (it does not yet preserve
-/// the optionality: Yarn tolerates a failed apply, aube treats it as required;
-/// see the investigation's known limitations). Every other `!` test path is a
-/// builtin that gets filtered, so this pins the `!`-strip on a *kept* path.
-#[test]
-fn test_patch_protocol_optional_flag_on_real_patch_keeps_path() {
-    let body = "foo@npm%3A1.0.0#optional!./.yarn/patches/a.patch::version=1.0.0&hash=abc123";
-    assert!(matches!(
-        patch_protocol_path(body),
-        PatchSelector::Single { path, .. } if path == "./.yarn/patches/a.patch"
-    ));
+fn a_berry_patch_names_the_files_of_the_project() {
+    for (selector, files) in [
+        ("builtin<compat/a>&optional!builtin<compat/b>", &[][..]),
+        (
+            "optional!./.yarn/patches/a.patch",
+            &[".yarn/patches/a.patch"],
+        ),
+    ] {
+        let spec = format!("foo@patch:foo@npm%3A1.0.0#{selector}::version=1.0.0&hash=abc123");
+        let read = unpatched(&spec, ".").unwrap();
+        assert_eq!(
+            (read.source.as_str(), &read.files[..]),
+            (
+                "foo@npm:1.0.0",
+                &files.iter().map(|it| it.to_string()).collect::<Vec<_>>()[..]
+            )
+        );
+    }
 }
 
 /// One Yarn-shaped patch-selector segment (every form the grammar emits).
@@ -2207,35 +2322,28 @@ fn berry_patch_segment() -> impl Strategy<Value = String> {
 }
 
 proptest! {
-    /// The bug-class invariant: for any `&`-joined selector of Yarn-shaped
-    /// segments, a `PatchSelector::Single` path is always clean — never a
-    /// leftover `~` prefix and never a `builtin<…>` marker (the exact forms
-    /// that broke installs). Must hold across arbitrary combinations, with or
-    /// without `::`-params.
+    /// Whatever stands in a patch's `&`-joined list, a file read from it is a clean path:
+    /// no `~` in front, and no `builtin<…>`.
     #[test]
-    fn prop_patch_protocol_path_never_leaks_builtin_or_tilde(
+    fn prop_a_berry_patch_names_only_clean_paths(
         segments in prop::collection::vec(berry_patch_segment(), 1..4),
         with_params in any::<bool>(),
     ) {
         let params = if with_params { "::version=1.0.0&hash=deadbeef" } else { "" };
-        let body = format!("foo@npm%3A1.0.0#{}{params}", segments.join("&"));
-        if let PatchSelector::Single { path: p, .. } = patch_protocol_path(&body) {
-            prop_assert!(!p.is_empty(), "empty path from {body}");
-            prop_assert!(!p.starts_with('~'), "leaked ~ prefix {p:?} from {body}");
-            prop_assert!(
-                !(p.starts_with("builtin<") && p.ends_with('>')),
-                "leaked builtin marker {p:?} from {body}"
-            );
+        let spec = format!("foo@patch:foo@npm%3A1.0.0#{}{params}", segments.join("&"));
+        let files = unpatched(&spec, ".").unwrap().files;
+        let own = segments.iter().filter(|it| !it.contains("builtin<")).count();
+        prop_assert_eq!(files.len(), own, "{}", spec);
+        for file in files {
+            prop_assert!(file.starts_with(".yarn/patches/"), "{file:?} from {spec}");
         }
     }
 
-    /// Robustness: arbitrary garbage after `#` must never panic, and a
-    /// returned path is never empty.
+    /// Whatever stands behind the `#` must not panic, and a file has a name.
     #[test]
-    fn prop_patch_protocol_path_no_panic_on_arbitrary_input(selector in ".*") {
-        if let PatchSelector::Single { path, .. } = patch_protocol_path(&format!("foo#{selector}")) {
-            prop_assert!(!path.is_empty());
-        }
+    fn prop_a_berry_patch_can_have_any_text(selector in ".*") {
+        let read = unpatched(&format!("foo@patch:foo@npm%3A1.0.0#{selector}"), ".");
+        prop_assert!(read.is_some_and(|it| it.files.iter().all(|file| !file.is_empty())));
     }
 }
 
@@ -2442,7 +2550,7 @@ fn test_parse_berry_resolutions_patch_locator_resolves_and_records_patch() {
             .patched_dependencies
             .get("libphonenumber-js@1.12.38")
             .map(String::as_str),
-        Some("./.yarn/patches/libphonenumber-js+1.12.38.patch"),
+        Some(".yarn/patches/libphonenumber-js+1.12.38.patch"),
         "the patch file must be recorded so the linker applies it at materialize"
     );
 }
@@ -3056,6 +3164,45 @@ fn a_packages_dependency_on_a_workspace_is_a_link_to_it() {
     }
 }
 
+/// Yarn 1 looks for a workspace first, so an entry that was locked before one fits the
+/// range counts for nothing. `resolutions` change the range that a workspace has to fit.
+#[test]
+fn a_workspace_comes_before_the_entry_of_a_yarn_1_lockfile() {
+    let lock = "member@^1.0.0:\n  version \"1.2.0\"\n\nparent@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    member \"^1.0.0\"\n";
+    for (version, resolutions, links) in [
+        (r#","version":"1.2.0""#, "{}", true),
+        (r#","version":"1.3.0""#, "{}", true),
+        (r#","version":"2.0.0""#, "{}", false),
+        (r#","version":"1.3.0-beta.1""#, "{}", false),
+        ("", r#"{"member":"*"}"#, false),
+        (r#","version":"1.3.0""#, r#"{"member":"^1.1.0"}"#, true),
+        (r#","version":"1.3.0""#, r#"{"**/member":"1.2.0"}"#, false),
+        (r#","version":"1.3.0""#, r#"{"other":"1.2.0"}"#, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("pkgs/member");
+        std::fs::create_dir_all(&member).unwrap();
+        let json = format!(r#"{{"name":"member"{version}}}"#);
+        std::fs::write(member.join("package.json"), &json).unwrap();
+        std::fs::write(root.path().join("yarn.lock"), lock).unwrap();
+        let mut manifest = make_manifest(&[("member", "^1.0.0"), ("parent", "1.0.0")], &[]);
+        manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
+        let resolutions = (
+            "resolutions".to_string(),
+            serde_json::from_str(resolutions).unwrap(),
+        );
+        manifest.extra.extend([resolutions]);
+        let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
+        let tail = &graph.packages["parent@1.0.0"].dependencies["member"];
+        let by_root = graph.importers["."].iter().find(|it| it.name == "member");
+        for dep_path in [&by_root.unwrap().dep_path, &format!("member@{tail}")] {
+            let source = &graph.packages[dep_path].local_source;
+            let link = LocalSource::Link(PathBuf::from("pkgs/member"));
+            assert_eq!(source.as_ref(), links.then_some(&link), "{json}");
+        }
+    }
+}
+
 /// Berry's `https:` tarball protocol and `git+ssh:` / `git:`
 /// transports both survive parsing with a populated
 /// `LocalSource`, rather than falling through to the "unknown
@@ -3093,6 +3240,12 @@ fn test_parse_berry_http_and_git_protocols() {
   languageName: node
   linkType: hard
 
+"scp-pkg@git@git.example.com:acme/scp.git#main":
+  version: 2.0.0
+  resolution: "scp-pkg@git@git.example.com:acme/scp.git#commit=abcdef0123456789abcdef0123456789abcdef01"
+  languageName: node
+  linkType: hard
+
 "ui-pkg@https://github.com/user/mono.git#abcdef0123456789abcdef0123456789abcdef01&path=packages/ui%26examples":
   version: 4.0.0
   resolution: "ui-pkg@https://github.com/user/mono.git#abcdef0123456789abcdef0123456789abcdef01&path=packages/ui%26examples"
@@ -3112,13 +3265,14 @@ fn test_parse_berry_http_and_git_protocols() {
   linkType: hard
 "#;
     std::fs::write(tmp.path(), content).unwrap();
-    let manifest = make_manifest(&[], &[]);
+    let scp = ("scp-pkg", "git@git.example.com:acme/scp.git#main");
+    let manifest = make_manifest(&[scp], &[]);
     let graph = parse(tmp.path(), &manifest).unwrap();
 
     // Every package should be present — none silently
     // skipped as "unrecognized protocol". The `.values()` scan
     // below asserts the `LocalSource` shape for each.
-    assert_eq!(graph.packages.len(), 6);
+    assert_eq!(graph.packages.len(), 7);
     let by_name: BTreeMap<&str, &LockedPackage> = graph
         .packages
         .values()
@@ -3143,6 +3297,16 @@ fn test_parse_berry_http_and_git_protocols() {
     // `git+ssh:` prefix → git source.
     let ssh = by_name["ssh-git-pkg"];
     assert!(matches!(&ssh.local_source, Some(LocalSource::Git(_))));
+
+    // SSH's short form has a colon too, but no protocol before it.
+    let Some(LocalSource::Git(git)) = &by_name["scp-pkg"].local_source else {
+        panic!("expected git LocalSource");
+    };
+    assert_eq!(git.url, "ssh://git@git.example.com/acme/scp.git");
+    assert_eq!(git.resolved, "abcdef0123456789abcdef0123456789abcdef01");
+    let root = &graph.importers["."];
+    assert_eq!(root[0].name, "scp-pkg");
+    assert_eq!(graph.packages[&root[0].dep_path].name, "scp-pkg");
 
     // A subpath Nub's writer recorded after the commit is read back,
     // through either dispatch arm, and so is Yarn's own `cwd=`.
@@ -3378,6 +3542,66 @@ fn test_write_berry_output_matches_yarn4_layout() {
         bar_at < foo_at && foo_at < root_at,
         "blocks must be sorted by header"
     );
+}
+
+/// `__archiveUrl` is where a registry has an archive that isn't at the usual address. The
+/// writer keeps it, and takes one from a lockfile that has the address of each archive.
+#[test]
+fn berry_keeps_the_unusual_address_of_an_archive() {
+    let odd = "@acme/odd@npm:1.0.0::__archiveUrl=https%3A%2F%2Fnpm.example.com%2Fdownload%2F%40acme%2Fodd%2F1.0.0";
+    let fixed = "fixed@patch:fixed@npm%3A1.0.0%3A%3A__archiveUrl=https%253A%252F%252Fnpm.example.com%252Ffixed#./fixed.patch::version=1.0.0&hash=abc123";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("yarn.lock");
+    let block = |range: &str, resolution: &str| {
+        format!(
+            "\n\"{range}\":\n  version: 1.0.0\n  resolution: \"{resolution}\"\n  languageName: node\n  linkType: hard\n"
+        )
+    };
+    let header = "__metadata:\n  version: 8\n  cacheKey: 10c0\n";
+    let blocks = [block("@acme/odd@npm:^1.0.0", odd), block(fixed, fixed)].concat();
+    std::fs::write(&path, format!("{header}{blocks}")).unwrap();
+    let manifest = make_manifest(
+        &[
+            ("@acme/odd", "^1.0.0"),
+            ("fixed", fixed.strip_prefix("fixed@").unwrap()),
+        ],
+        &[],
+    );
+    let mut graph = parse(&path, &manifest).unwrap();
+    let address = |graph: &LockfileGraph, key: &str| graph.packages[key].yarn_archive_url.clone();
+    let recorded = "https://npm.example.com/download/@acme/odd/1.0.0";
+    assert_eq!(
+        address(&graph, "@acme/odd@1.0.0").as_deref(),
+        Some(recorded)
+    );
+    let patched = address(&graph, "fixed@1.0.0");
+    assert_eq!(patched.as_deref(), Some("https://npm.example.com/fixed"));
+
+    let resolution = |graph: &LockfileGraph| {
+        write_berry(&path, graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let mut lines = written.lines();
+        let line = lines.find(|line| line.starts_with("  resolution: \"@acme/odd@"));
+        line.expect(&written).to_string()
+    };
+    assert_eq!(resolution(&graph), format!("  resolution: \"{odd}\""));
+
+    for (url, kept) in [
+        (recorded, true),
+        ("https://npm.example.com/@acme/odd/-/odd-1.0.0.tgz", false),
+        ("https://npm.example.com/@acme%2fodd/-/odd-1.0.0.tgz", false),
+    ] {
+        let pkg = graph.packages.get_mut("@acme/odd@1.0.0").unwrap();
+        pkg.yarn_archive_url = None;
+        pkg.tarball_url = Some(url.to_string());
+        let plain = "@acme/odd@npm:1.0.0";
+        let expected = if kept { odd } else { plain };
+        assert_eq!(
+            resolution(&graph),
+            format!("  resolution: \"{expected}\""),
+            "{url}"
+        );
+    }
 }
 
 #[test]
@@ -4717,15 +4941,21 @@ ms@^2.1.3:
     assert_eq!(pkg_b[0].dep_path, "kleur@4.1.5");
 }
 
-/// Yarn 1 has no exclusions among its `workspaces`; Berry does. An install finds the
-/// projects by the same rule, and a frozen one refuses a lockfile with others.
+/// Yarn 1 has no exclusions among its `workspaces`; Berry does, and reads the field in
+/// the projects it finds too. An install finds the projects by the same rule, and a
+/// frozen one refuses a lockfile with others.
 #[test]
 fn a_yarn_lock_covers_the_projects_its_yarn_finds() {
     let dir = tempfile::tempdir().unwrap();
-    for project in ["a", "skip", "a/node_modules/installed"] {
-        let project = dir.path().join("packages").join(project);
+    for (project, manifest) in [
+        ("packages/a", r#"{"workspaces": ["../../tools/*"]}"#),
+        ("packages/a/node_modules/installed", "{}"),
+        ("packages/skip", "{}"),
+        ("tools/x", "{}"),
+    ] {
+        let project = dir.path().join(project);
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("package.json"), "{}").unwrap();
+        std::fs::write(project.join("package.json"), manifest).unwrap();
     }
     let manifest = serde_json::json!({"workspaces": ["packages/**", "!packages/skip"]});
     let manifest = serde_json::from_value(manifest).unwrap();
@@ -4733,7 +4963,10 @@ fn a_yarn_lock_covers_the_projects_its_yarn_finds() {
         "# yarn lockfile v1\n",
         &[".", "packages/a", "packages/skip"][..],
     );
-    let berry = ("__metadata:\n  version: 8\n", &[".", "packages/a"][..]);
+    let berry = (
+        "__metadata:\n  version: 8\n",
+        &[".", "packages/a", "tools/x"][..],
+    );
     let path = dir.path().join("yarn.lock");
     let projects_in = |manifest: &aube_manifest::PackageJson| {
         let graph = parse(&path, manifest).unwrap();
@@ -4751,6 +4984,67 @@ fn a_yarn_lock_covers_the_projects_its_yarn_finds() {
         std::fs::write(&path, lockfile).unwrap();
         let found = projects_in(&Default::default());
         assert_eq!(found, [".", "packages/a"], "{lockfile}");
+    }
+}
+
+/// Yarn holds each workspace to the ranges it is locked under in every install, and
+/// `--immutable` refuses a lockfile where one no longer fits.
+#[test]
+fn a_workspace_stands_for_the_ranges_its_version_is_in() {
+    let dir = tempfile::tempdir().unwrap();
+    // Who stands for the range at 2.0.0, and at 2.0.0-beta.1.
+    let ranges = [
+        ("npm:^1.0.0", "", ""),
+        ("npm:^2.0.0", "a root", ""),
+        ("npm:*", "a root", ""),
+        ("workspace:^1.0.0", "", ""),
+        ("workspace:^2.0.0", "a root", ""),
+        ("workspace:*", "a root", "a root"),
+        ("workspace:^", "a root", "a root"),
+        ("workspace:packages/a", "a root", "a root"),
+    ];
+    let locked = |name: &str, at: &str| {
+        let specs = ranges.map(|(range, ..)| format!("{name}@{range}"));
+        let specs = specs.join(", ");
+        format!(
+            "\"{specs}\":\n  version: 0.0.0-use.local\n  \
+             resolution: \"{name}@workspace:{at}\"\n  languageName: unknown\n  linkType: soft\n\n"
+        )
+    };
+    let lockfile = format!(
+        "__metadata:\n  version: 8\n\n{}{}",
+        locked("a", "packages/a"),
+        locked("root", ".")
+    );
+    std::fs::write(dir.path().join("yarn.lock"), lockfile).unwrap();
+    for project in ["packages/a", "packages/b"] {
+        std::fs::create_dir_all(dir.path().join(project)).unwrap();
+    }
+    // The lockfile doesn't have these.
+    let unlocked = [
+        (">=2.0.0", "a", ""),
+        ("workspace:~", "a", "a"),
+        ("link:../a", "a", "a"),
+        ("latest", "", ""),
+    ];
+    for (range, release, prerelease) in ranges.into_iter().chain(unlocked) {
+        for (version, expected) in [("2.0.0", release), ("2.0.0-beta.1", prerelease)] {
+            let declared = range.strip_prefix("npm:").unwrap_or(range);
+            let a = serde_json::json!({ "name": "a", "version": version });
+            let b = serde_json::json!({
+                "name": "b", "dependencies": { "a": declared, "root": declared },
+            });
+            std::fs::write(dir.path().join("packages/a/package.json"), a.to_string()).unwrap();
+            std::fs::write(dir.path().join("packages/b/package.json"), b.to_string()).unwrap();
+            let root = serde_json::json!({
+                "name": "root", "version": version, "workspaces": ["packages/*"],
+            });
+            let root = serde_json::from_value(root).unwrap();
+            let graph = parse(&dir.path().join("yarn.lock"), &root).unwrap();
+            let linked = graph.importers["packages/b"].iter();
+            let linked: Vec<_> = linked.map(|dep| dep.name.as_str()).collect();
+            assert_eq!(linked.join(" "), expected, "{range}, {version}");
+        }
     }
 }
 
@@ -5374,6 +5668,24 @@ fn a_classic_resolution_to_a_local_folder_links_the_folder() {
     );
 }
 
+/// Yarn 1 fetches what an entry is resolved to, whatever range it answers. Nub up to 0.11.8
+/// wrote no other pattern for an archive that `resolutions` name.
+#[test]
+fn a_classic_entry_has_the_archive_that_it_is_resolved_to() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content =
+        "# yarn lockfile v1\n\nfoo@^1.0.0:\n  version \"0.0.0\"\n  resolved \"file:x.tgz\"\n";
+    std::fs::write(tmp.path(), content).unwrap();
+    let mut manifest = make_manifest(&[("foo", "^1.0.0")], &[]);
+    let rules = serde_json::json!({ "foo": "file:x.tgz" });
+    manifest.extra.insert("resolutions".into(), rules);
+    let graph = parse(tmp.path(), &manifest).unwrap();
+    let sources: Vec<_> = (graph.packages.values())
+        .map(|it| it.local_source.clone())
+        .collect();
+    assert_eq!(sources, [Some(LocalSource::Tarball("x.tgz".into()))]);
+}
+
 /// What `.yarnrc.yml` and the workspace patterns say about a Yarn 4 lockfile, which
 /// records none of it: a catalog's range, a dependency an extension adds, a patch
 /// path written from a member, and the member a `!` pattern leaves out.
@@ -5478,7 +5790,7 @@ fn berry_reads_a_lockfile_with_the_projects_settings() {
     assert_eq!(extended, [("extra", "1.0.0")]);
     assert_eq!(
         graph.patched_dependencies["patched@1.0.0"],
-        "./packages/app/fix.patch"
+        "packages/app/fix.patch"
     );
     for (name, folder) in [
         ("beside", LocalSource::Portal("./beside".into())),

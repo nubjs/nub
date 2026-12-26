@@ -55,6 +55,12 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// In [`Blocks`], a package that is overridden and holds no object.
+    const HOLDS_NOTHING: Self = Self {
+        name: String::new(),
+        version_req: None,
+    };
+
     /// Bun's reading of `parent` or `child` in `parent>child`. A parent is matched by
     /// its installed version, so its range names no alias or `catalog:`.
     fn read_as_bun(mut self, parent: bool) -> Option<Self> {
@@ -239,6 +245,20 @@ impl Blocks {
 
     pub fn join(&self, other: &Self) -> Self {
         Self::new([&self.0[..], &other.0].concat())
+    }
+
+    /// Those of each path alone.
+    pub fn apart(&self) -> impl Iterator<Item = Self> {
+        self.each().map(|block| Self::new(vec![block.to_vec()]))
+    }
+
+    /// Without what only [`OverrideSelection::enter_as_npm`] tells apart.
+    pub fn holding(&self) -> Self {
+        let mut blocks = self.0.clone();
+        for block in &mut blocks {
+            block.retain(|holder| *holder != Segment::HOLDS_NOTHING);
+        }
+        Self::new(blocks)
     }
 
     fn each(&self) -> impl Iterator<Item = &[Segment]> {
@@ -767,15 +787,52 @@ impl OverrideSelection {
         range: &str,
         above: Above<'_>,
     ) -> (Option<&'a str>, Blocks) {
+        let (rule, below) = self.enter_rule(rules, name, spec, range, above);
+        (rule.and_then(|rule| rule.replacement.as_deref()), below)
+    }
+
+    /// [`Self::enter`], with the rule in place of what it gives.
+    pub fn enter_rule<'a>(
+        self,
+        rules: &'a [OverrideRule],
+        name: &str,
+        spec: &str,
+        range: &str,
+        above: Above<'_>,
+    ) -> (Option<&'a OverrideRule>, Blocks) {
         let declared = if self.catalog_ranges { range } else { spec };
-        let (rule, below) = self.decide(rules, name, above, |rule| self.claims(rule, declared));
+        let claims = |rule: &OverrideRule| self.claims(rule, declared);
+        let below = |rule: &OverrideRule| rule.block_below(rules);
+        let (rule, below) = self.decide(rules, name, above, claims, below);
         let directory = crate::pkg::is_link_spec(spec)
             || crate::pkg::is_file_spec(spec)
             || crate::pkg::is_workspace_spec(spec);
-        let value = rule
-            .filter(|rule| !directory || !rule.raw_key.is_empty())
-            .and_then(|rule| rule.replacement.as_deref());
-        (value, below)
+        let rule = rule.filter(|rule| !directory || !rule.raw_key.is_empty());
+        (rule, below)
+    }
+
+    /// The blocks below a dependency as npm tells them apart, for [`Blocks::apart`]. To npm, a
+    /// package that is overridden is one even if it holds nothing. Where different ones meet
+    /// at a package, npm goes by what is around them all.
+    pub fn enter_as_npm(
+        self,
+        rules: &[OverrideRule],
+        name: &str,
+        range: &str,
+        above: Above<'_>,
+    ) -> Blocks {
+        if rules.iter().all(|rule| rule.block.is_empty()) {
+            return Blocks::NONE;
+        }
+        let claims = |rule: &OverrideRule| self.claims(rule, range);
+        let below = |rule: &OverrideRule| {
+            let mut below = rule.block_below(rules);
+            if below == rule.block {
+                below.push(Segment::HOLDS_NOTHING);
+            }
+            below
+        };
+        self.decide(rules, name, above, claims, below).1
     }
 
     /// The blocks in force below a package of which a lockfile holds only the
@@ -836,13 +893,17 @@ impl OverrideSelection {
         name: &str,
         above: Above<'_>,
         claims: impl Fn(&OverrideRule) -> bool,
+        block_below: impl Fn(&OverrideRule) -> Vec<Segment>,
     ) -> (Option<&'a OverrideRule>, Blocks) {
+        if rules.iter().all(|rule| rule.target.name != name) {
+            return (None, above.blocks.clone());
+        }
         let frames = ancestor_frames(above.parents);
         let mut decided: Vec<&OverrideRule> = Vec::new();
         let mut below = Vec::new();
         for block in above.blocks.each() {
             let rule = self.deciding(rules, name, &frames, block, &claims);
-            below.push(rule.map_or_else(|| block.to_vec(), |rule| rule.block_below(rules)));
+            below.push(rule.map_or_else(|| block.to_vec(), &block_below));
             decided.extend(rule);
         }
         // Paths that meet here and disagree take the first declared.
@@ -938,6 +999,25 @@ pub fn bun_selector(key: &str) -> Option<(Option<Segment>, Segment)> {
         _ => return None,
     };
     Some((parent, target.read_as_bun(false)?))
+}
+
+/// `key` as pnpm writes it, which takes one parent at most and stops on a key with a
+/// second `>` or a `/`. Says too whether it means less there: pnpm has no form for the
+/// packages further below a parent. `None` for a key it can't write at all.
+pub fn pnpm_selector(key: &str) -> Option<(String, bool)> {
+    // The `/` in the address of a `file:` isn't Yarn's. No key of Yarn's has one.
+    if key.replace("npm:", "").contains(':') {
+        return Some((key.to_string(), false));
+    }
+    let (block, parents, target) = parse_key(key)?;
+    let holders = (block.into_iter()).flat_map(|holder| [holder, Segment::wildcard()]);
+    let above = holders.chain(parents).skip_while(Segment::is_wildcard);
+    let (further, named): (Vec<_>, Vec<_>) = above.partition(Segment::is_wildcard);
+    match &named[..] {
+        [] => Some((target.to_string(), false)),
+        [parent] => Some((format!("{parent}>{target}"), !further.is_empty())),
+        _ => None,
+    }
 }
 
 /// The package an override key targets, ancestor chains included
@@ -1447,6 +1527,30 @@ mod tests {
         let older = OverrideSelection::of_pnpm((11, 28, 6))[0];
         assert!(older.records("workspace:./ui", "workspace:./ui", "app"));
         assert!(!older.records("workspace:../ui", "workspace:./ui", "app"));
+    }
+
+    #[test]
+    fn pnpm_writes_a_target_and_at_most_one_parent() {
+        for (key, plain) in [
+            ("a", "a"),
+            ("@s/a@^1", "@s/a@^1"),
+            ("**/a", "a"),
+            ("**/@s/a", "@s/a"),
+            ("a/b", "a>b"),
+            ("@s/a@1.0.0/@s/b@^2", "@s/a@1.0.0>@s/b@^2"),
+            ("**/a/b", "a>b"),
+            ("a>b@>=1 <2", "a>b@>=1 <2"),
+            ("a@npm:c@^1", "a@npm:c@^1"),
+            ("a@file:./b/c", "a@file:./b/c"),
+        ] {
+            assert_eq!(pnpm_selector(key), Some((plain.into(), false)), "{key}");
+        }
+        for key in ["a/**/b", "**/a/**/b", "a>**>b"] {
+            assert_eq!(pnpm_selector(key), Some(("a>b".into(), true)), "{key}");
+        }
+        for key in ["a/b/c", "a>b>c", "a>**>b>**>c", "a>**>b/c", "//", ""] {
+            assert_eq!(pnpm_selector(key), None, "{key}");
+        }
     }
 
     #[test]

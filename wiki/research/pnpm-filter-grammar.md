@@ -150,7 +150,8 @@ The workspace's inter-package dependency graph is built from `package.json` mani
 
 Nub builds one graph (`aube_workspace::graph::ProjectGraph`) for `--filter`'s `...` walks, `nub run -r`, recursive publishes and the order members' install scripts run in. It resolves each spec as step 3 does, reading a `catalog:` entry first.
 
-- A plain range on a sibling is an edge when the sibling's version meets it and an install links it. `linkWorkspacePackages` decides that. Where it is absent, a pnpm project takes the registry's copy, as pnpm 9 and later do, and every other project links the sibling, as npm, Yarn 1, Bun and pnpm 8 do. In a pnpm project the edge stays where an install takes a newer version from the registry instead: the graph is built without asking it, in pnpm too.
+- A plain range on a sibling is an edge when the sibling's version meets it and an install links it. `linkWorkspacePackages` decides that. Where it is absent, a pnpm project takes the registry's copy, as pnpm 9 and later do, and every other project links the sibling, as npm, Yarn 1, Bun and pnpm 8 do. Bun has the setting too, in `bunfig.toml` and `.npmrc`. Its `true` is the default and leaves the workspace root out, where pnpm's links the root. In a pnpm project the edge stays where an install takes a newer version from the registry instead: the graph is built without asking it, in pnpm too.
+- In a Bun workspace a peer on the name of a project is an edge to it, whatever its version, because [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Projects npm, Bun and Yarn manage#A peer on the name of a workspace's project|an install links it]]. Bun itself doesn't order projects by their peers.
 - An override stands in for the spec: `ui: workspace:*` makes every project that asks for `ui` depend on the sibling, whatever it asks for, because that is what the install links. pnpm 11.29 and 12 read the graph the same way; pnpm 10 takes the specs as declared. A `workspace:` path in an override starts at the workspace root, as a `link:` path does; pnpm before 11.28.7, and 12 before 12.15.0, started it at each project, and Nub does so where the project pins one of those.
 - An unselected project still orders the selected ones around it, as in pnpm 11.28 and later: with `a → b → c` and only `a` and `c` selected, `c` runs first.
 - Projects in a dependency cycle share one batch, what the cycle needs runs before it, and what needs the cycle runs after. pnpm 11.28 and later refuse a cycle unless `ignoreWorkspaceCycles` is set.
@@ -278,7 +279,7 @@ Whether a selection keeps the workspace root depends on the command, and `--incl
 
 The root package (the `package.json` at `workspaceDir`) is a candidate like any other project, so a selector can name it. Whether a selection that names no project keeps it depends on the command. For `run`, `exec`, `add` and `test`, pnpm appends an exclusion selector for the root (`!{<workspaceDir>}`) when no inclusion selector is present, so `-r` and `--filter '!a'` leave it out; `install`, `remove`, `update`, `list` and the other commands keep it. The exclusion is skipped when `--include-workspace-root` is set, or when the workspace patterns are absent or are exactly `["."]`.
 
-`--include-workspace-root` only suppresses that exclusion. It adds nothing to a selection an inclusion selector already decided, so `--filter a --include-workspace-root` selects `a` alone. `-w` (`--workspace-root`) appends `{<workspaceDir>}` as a selector.
+`--include-workspace-root` only suppresses that exclusion. It adds nothing to a selection an inclusion selector already decided, so `--filter a --include-workspace-root` selects `a` alone. With neither `-r` nor a selector it has no effect: `run` and `exec` stay in the current package. `-w` (`--workspace-root`) appends `{<workspaceDir>}` as a selector.
 
 ---
 
@@ -349,3 +350,6 @@ Revision history, naming the pnpm source revision each pass was read against.
 - 2026-12-22 — Nub's project graph applies overrides, as pnpm 11.29's and 12's do. Read against `workspace-projects-graph` in pnpm 12.30.1 and measured on both.
 - 2026-12-22 — A `workspace:` path in an override starts where the project's pnpm starts it. Measured on pnpm 10.34.10, 11.28.6, 11.28.7, 11.29.1, 12.14.0, 12.15.0 and 12.30.1.
 - 2026-12-22 — An edge to a sibling doesn't depend on what the registry has, though an install in a pnpm project now does.
+- 2026-12-23 — Section 10: `--include-workspace-root` alone starts no recursive run, measured with pnpm 10.34.4, 11.29.1, and 12.30.1.
+- 2026-12-24 — A peer in a Bun workspace is an edge to the project of its name.
+- 2026-12-24 — Bun's `linkWorkspacePackages`, and what its `true` leaves out.

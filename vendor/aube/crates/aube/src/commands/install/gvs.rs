@@ -144,6 +144,97 @@ impl Materialization {
     }
 }
 
+/// `ctx` with what somebody chose alone: a host's own defaults are nobody's choice.
+fn chosen<'a>(ctx: &aube_settings::ResolveCtx<'a>) -> aube_settings::ResolveCtx<'a> {
+    aube_settings::ResolveCtx {
+        embedder_defaults: &[],
+        ..*ctx
+    }
+}
+
+/// Whether somebody chose the isolated layout, for which no other one stands in.
+pub(super) fn chose_isolated(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    use aube_settings::resolved::{NodeLinker, node_linker_explicit};
+    matches!(
+        node_linker_explicit(&chosen(ctx)),
+        Some(NodeLinker::Isolated)
+    )
+}
+
+/// The layout an install makes.
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub(super) node_linker: aube_linker::NodeLinker,
+    /// Whether its packages are links into the shared store.
+    pub(super) shared_store: bool,
+}
+
+impl Layout {
+    /// The layout that the project's drive can hold. The isolated one is made of
+    /// links. Where they don't work it gives way, unless somebody chose it: to
+    /// packages in the project if only the shared store is out of reach, else to
+    /// the flat layout.
+    pub(super) fn fit_to_drive(
+        self,
+        modules_dir: &Path,
+        virtual_store: &Path,
+        shared_virtual_store: &Path,
+        ctx: &aube_settings::ResolveCtx<'_>,
+    ) -> miette::Result<Self> {
+        use aube_codes::{errors, warnings};
+        use aube_linker::{NodeLinker, sys::dir_links_work};
+
+        if self.node_linker == NodeLinker::Hoisted {
+            return Ok(self);
+        }
+        let project_links_work = || dir_links_work(modules_dir, virtual_store);
+        let links_work = if self.shared_store {
+            dir_links_work(modules_dir, shared_virtual_store)
+        } else {
+            project_links_work()
+        };
+        if links_work {
+            return Ok(self);
+        }
+
+        let chose_shared =
+            aube_settings::resolved::enable_global_virtual_store(&chosen(ctx)) == Some(true);
+        if self.shared_store && project_links_work() {
+            let store = shared_virtual_store.display();
+            if chose_shared {
+                return Err(miette!(
+                    code = errors::ERR_AUBE_FOLDER_LINKS_UNSUPPORTED,
+                    help = "Set `enable-global-virtual-store=false` to keep the packages in the project.",
+                    "links from this folder to the shared store at {store} don't work"
+                ));
+            }
+            tracing::warn!(
+                code = warnings::WARN_AUBE_FOLDER_LINKS_UNSUPPORTED,
+                "Links from this folder to the shared store at {store} don't work, so the packages are in the project."
+            );
+            return Ok(Self {
+                shared_store: false,
+                ..self
+            });
+        }
+        if chose_shared || chose_isolated(ctx) {
+            return Err(miette!(
+                code = errors::ERR_AUBE_FOLDER_LINKS_UNSUPPORTED,
+                help = "Install with `--node-linker hoisted`, which needs no links.",
+                "the chosen `node_modules` layout is made of links, and links don't work in this folder"
+            ));
+        }
+        tracing::warn!(
+            code = warnings::WARN_AUBE_FOLDER_LINKS_UNSUPPORTED,
+            "Links don't work in this folder, so `node_modules` is flat, as with `node-linker=hoisted`."
+        );
+        Ok(Self {
+            node_linker: NodeLinker::Hoisted,
+            shared_store: false,
+        })
+    }
+}
+
 /// Reject the contradictory explicit request `enableGlobalVirtualStore=true`
 /// together with a layout that structurally excludes the shared store — an
 /// explicit `hoist=true` (which needs the project-local hidden tree) or

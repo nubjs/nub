@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "nub-core"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "anyhow",
  "aube-npmrc",
@@ -1045,6 +1045,7 @@ dependencies = [
  "libc",
  "liblzma",
  "nub-given-files",
+ "nub-home",
  "nub-host-guard",
  "nub-package-json",
  "num_cpus",
@@ -1073,6 +1074,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nub-home"
+version = "0.1.0"
+dependencies = [
+ "dirs-next",
+]
+
+[[package]]
 name = "nub-host-guard"
 version = "0.1.0"
 
@@ -1082,7 +1090,6 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blake3",
- "dirs-next",
  "libc",
  "libsui",
  "nub-core",

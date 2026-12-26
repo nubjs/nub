@@ -1,5 +1,6 @@
 use super::{AddArgs, run};
-use miette::{Context, IntoDiagnostic};
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -212,6 +213,8 @@ async fn run_global_inner(
         save_dev: false,
         save_exact: true,
         no_save_exact: false,
+        save_prefix: None,
+        tilde: false,
         global: false,
         save_optional: false,
         save_prod: false,

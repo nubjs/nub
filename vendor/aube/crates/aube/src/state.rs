@@ -1,7 +1,8 @@
+use crate::commands::inject::is_current;
 use crate::commands::install::DepSelection;
 use crate::commands::pack;
 use aube_registry::RegistryPackage;
-use aube_util::NamedRegistries;
+use aube_util::{LockfilePlace, NamedRegistries};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +56,64 @@ fn resolve_paths_with(
 
 fn state_dir(project_dir: &Path) -> PathBuf {
     resolve_paths(project_dir).1
+}
+
+/// Where the lockfile of the project is, if not in its folder. An embedder hands it to the
+/// lockfile's readers and writers as
+/// [`EngineContext::lockfile_place`](aube_util::EngineContext::lockfile_place).
+pub fn lockfile_place(project_dir: &Path) -> Option<LockfilePlace> {
+    crate::commands::with_settings_ctx(project_dir, |ctx| {
+        if !aube_settings::resolved::lockfile(ctx) {
+            return Some(LockfilePlace::Kept(kept_lockfile_dir_with(
+                project_dir,
+                ctx,
+            )));
+        }
+        let project_dir = std::path::absolute(project_dir).ok()?;
+        let dir = crate::commands::install::configured_lockfile_dir(&project_dir, ctx)?;
+        // The one there is the workspace's, and no member has one.
+        let root = crate::dirs::find_workspace_root(&project_dir);
+        let is_root = root.is_none_or(|root| root == project_dir);
+        let members = aube_workspace::find_workspace_packages(&project_dir);
+        let alone = members.is_ok_and(|members| members.is_empty());
+        (is_root && dir != project_dir).then_some(LockfilePlace::Moved { dir, alone })
+    })
+}
+
+/// Beside the install state and not in it: `--force` and a change of the virtual store
+/// drop the state, and the versions stay.
+fn kept_lockfile_dir_with(project_dir: &Path, ctx: &aube_settings::ResolveCtx<'_>) -> PathBuf {
+    let name = format!(".{}-lockfile", aube_util::embedder().name);
+    resolve_paths_with(project_dir, ctx).1.with_file_name(name)
+}
+
+/// Give a project that took `lockfile=false` out again the lockfile that was kept for it,
+/// so its versions stay. One that has a lockfile goes by that.
+pub(crate) fn restore_kept_lockfile(
+    project_dir: &Path,
+    kind: aube_lockfile::LockfileKind,
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> std::io::Result<()> {
+    if !aube_lockfile::existing_lockfiles(project_dir).is_empty() {
+        return Ok(());
+    }
+    let name = aube_lockfile::lockfile_name(project_dir, kind);
+    let kept = kept_lockfile_dir_with(project_dir, ctx).join(&name);
+    let own = project_dir.join(&name);
+    // The paths in the kept one start at the project.
+    if aube_lockfile::on_disk(&own) != own {
+        return Ok(());
+    }
+    match std::fs::copy(kept, own) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+/// Drop the lockfile kept for a project that has its own again. It would hold what is
+/// installed now only until the next change.
+pub(crate) fn remove_kept_lockfile(project_dir: &Path, ctx: &aube_settings::ResolveCtx<'_>) {
+    let _ = std::fs::remove_dir_all(kept_lockfile_dir_with(project_dir, ctx));
 }
 
 fn relative_path_or_original(path: &Path, base: &Path) -> String {
@@ -215,8 +274,9 @@ pub struct InstallState {
     pub workspace_selection_recorded: bool,
     /// The install took a `--frozen-lockfile` that a plain install would update, say
     /// for a range or a local package that changed, a field that earlier versions
-    /// didn't write, or an [unlinked member](aube_lockfile::UnlinkedMember). The next
-    /// one must not warm-skip, so that it does.
+    /// didn't write, an [unlinked member](aube_lockfile::UnlinkedMember), or a
+    /// [nested peer](aube_lockfile::LockfileGraph::nested_peers). The next one must not
+    /// warm-skip, so that it does.
     #[serde(
         default,
         alias = "local_drift_accepted",
@@ -228,8 +288,8 @@ pub struct InstallState {
     /// an install that has to check them doesn't stop at an unchanged tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked_versions_checked: bool,
-    /// The copies of injected projects. What a project builds reaches its copies only
-    /// through an install, so the next one compares them.
+    /// The copies that projects have of one another. What a project builds reaches its
+    /// copies only through an install, so the next one compares them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub injected_copies: crate::commands::inject::Copies,
     /// Each `engines.node` range an optional dependency asked for, and whether
@@ -314,6 +374,9 @@ struct FreshnessState {
     /// See [`InstallState::locked_versions_checked`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     locked_versions_checked: bool,
+    /// See [`InstallState::injected_copies`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    injected_copies: crate::commands::inject::Copies,
     /// See [`InstallState::optional_engines`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     optional_engines: Option<BTreeMap<String, bool>>,
@@ -368,6 +431,7 @@ pub struct FileMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalDirectoryFingerprint {
+    /// Empty for the directory that a project is published from while it isn't there.
     pub content_hash: String,
     pub metadata_hash: String,
 }
@@ -469,6 +533,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection_recorded: state.workspace_selection_recorded,
             lockfile_behind: state.lockfile_behind,
             locked_versions_checked: state.locked_versions_checked,
+            injected_copies: state.injected_copies.clone(),
             optional_engines: state.optional_engines.clone(),
             local_archive_integrity: state.local_archive_integrity.clone(),
             git_prepare_forced: state.git_prepare_forced,
@@ -506,6 +571,9 @@ pub struct InstallLayoutState {
     /// be missing. The next install links them once a build has made one.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unbuilt_links: BTreeSet<PathBuf>,
+    /// npm's `legacy-peer-deps` was on, so that the lockfile may lack peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_peer_deps: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -588,7 +656,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`links_outdated`] then says which trees it changed, and they
 /// are linked again.
-const LINKS_REVISION: u32 = 8;
+const LINKS_REVISION: u32 = 9;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles, and `asks_a_registry`
@@ -601,16 +669,22 @@ fn links_outdated(
     member_lockfiles: &BTreeMap<String, String>,
 ) -> bool {
     let revision = layout.links_revision;
-    // 1: every format that leaves out peer contexts goes through one peer
-    // pass, which links peers named only in `peerDependenciesMeta`, and
-    // yarn's transitive optional dependencies and aliases.
-    if revision < 1 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
+    // 1, 3, and 9: every format that leaves out peer contexts. One peer pass
+    // links peers named only in `peerDependenciesMeta`, and yarn's transitive
+    // optional dependencies and aliases. A workspace's bun.lock was written with
+    // one version of each package for all its projects. A package gets the
+    // dependencies and peers a compatibility repair adds. And the hoisted linker
+    // installs the tree an npm lockfile records.
+    if revision < 9 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
         return true;
     }
-    // 3: a workspace's bun.lock was written with one version of each package
-    // for all its projects, and the next install writes it again.
-    if revision < 3 && kind == Some(aube_lockfile::LockfileKind::Bun) {
-        return true;
+    // 9: the lockfile of a workspace of Nub's own could have a registry's package for a
+    // member, which the next install corrects.
+    if revision < 9 && kind == Some(aube_lockfile::LockfileKind::Aube) {
+        let members = aube_workspace::find_workspace_packages(project_dir);
+        if members.is_ok_and(|members| !members.is_empty()) {
+            return true;
+        }
     }
     // 5: a package that the project asks a named registry for could be the
     // configured registry's, and a member of an npm workspace a package.
@@ -633,19 +707,35 @@ fn links_outdated(
     // 7: a git dependency in a directory of its repository was read from some
     // lockfiles as the repository's root, and one asked for by its workspace name
     // always was the root. A package at an absolute path was recorded there, which
-    // the next install corrects in the lockfile. And where a lockfile leaves out peer
-    // contexts, nothing says under which key a git package was linked.
-    let peerless = kind.is_some_and(|kind| !kind.records_peer_contexts());
+    // the next install corrects in the lockfile.
     let is_misread = |text: &str| {
-        aube_lockfile::names_git_subpath(text)
-            || aube_lockfile::names_absolute_path(text)
-            || peerless && aube_lockfile::names_git_commit(text)
+        aube_lockfile::names_git_subpath(text) || aube_lockfile::names_absolute_path(text)
     };
     if revision < 7 && some_lockfile(project_dir, member_lockfiles, is_misread) {
         return true;
     }
     // 8: the folder of a package from a named registry has the registry in its name.
-    revision < 8 && asks_a_registry()
+    if revision < 8 && asks_a_registry() {
+        return true;
+    }
+    // 9: the copy that a project had of another one was made beside the lockfile, and
+    // had that one's peers. And a package whose build this project allows has a new path,
+    // and a new build, since its scripts could run on another Node than the one it was
+    // filed under. And a package that depends on another version of itself was not
+    // linked to it.
+    let is_unlinked = aube_lockfile::pnpm::has_dependent_on_itself;
+    revision < 9
+        && (has_copies_beside_the_lockfile(project_dir)
+            || read_build_keys(project_dir).is_none_or(|keys| keys.names_any())
+            || some_lockfile(project_dir, member_lockfiles, is_unlinked))
+}
+
+/// Whether the virtual store has a copy of a workspace project from before the lockfile
+/// recorded them.
+fn has_copies_beside_the_lockfile(project_dir: &Path) -> bool {
+    let store = crate::commands::resolve_virtual_store_dir_for_cwd(project_dir);
+    let mut entries = std::fs::read_dir(store).into_iter().flatten().flatten();
+    entries.any(|entry| entry.file_name().to_string_lossy().contains("+inject_"))
 }
 
 /// Whether the project's lockfile [`names_a_registry`]. Taken for granted where
@@ -654,7 +744,7 @@ fn asks_a_named_registry(lockfile: Option<&Path>) -> bool {
     let registries = &aube_util::engine_context().named_registries;
     !registries.is_empty()
         && lockfile.is_none_or(|path| {
-            std::fs::read_to_string(path).is_ok_and(|text| names_a_registry(&text, registries))
+            aube_lockfile::read_lockfile(path).is_ok_and(|text| names_a_registry(&text, registries))
         })
 }
 
@@ -678,7 +768,7 @@ fn some_lockfile(
     std::iter::once(project_dir.to_path_buf())
         .chain(member_lockfiles.keys().map(|dir| project_dir.join(dir)))
         .filter_map(|dir| aube_lockfile::lockfile_to_read(&dir))
-        .any(|(path, _)| std::fs::read_to_string(path).is_ok_and(|text| holds(&text)))
+        .any(|(path, _)| aube_lockfile::read_lockfile(&path).is_ok_and(|text| holds(&text)))
 }
 
 /// The members of an npm workspace for which a tree linked before revision 5
@@ -717,9 +807,8 @@ pub(crate) fn members_installed_as_packages(
 
 /// The project's lockfile when it is npm's.
 fn npm_lockfile(project_dir: &Path) -> Option<PathBuf> {
-    use aube_lockfile::LockfileKind;
     let (path, kind) = aube_lockfile::lockfile_to_read(project_dir)?;
-    matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap).then_some(path)
+    kind.is_npm().then_some(path)
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -1093,6 +1182,15 @@ fn check_needs_install_compute(
     let mut refreshed_metadata = false;
     for (rel, stored) in local_directory_hashes {
         let path = project_dir.join(rel);
+        let copies = state.injected_copies.iter();
+        let mut copies = copies.filter(|(_, source)| source.as_path() == Path::new(rel));
+        let is_project = copies.clone().next().is_some();
+        let is_missing = stored.content_hash.is_empty() && !path.is_dir();
+        // Work on a project reaches its copies with the next install, and `aube patch`
+        // doesn't ask for one.
+        if is_missing || is_project && cli_flags.is_none() {
+            continue;
+        }
         let Ok(bundled) = local_bundled_files(&path) else {
             return Some(format!("local dependency {rel} is unreadable"));
         };
@@ -1110,6 +1208,14 @@ fn check_needs_install_compute(
         };
         match aube_store::directory_content_fingerprint(&path, &bundled) {
             Ok(current_hash) if current_hash == stored.content_hash => {
+                stored.metadata_hash = current_metadata;
+                refreshed_metadata = true;
+            }
+            Ok(current_hash)
+                if is_project
+                    && copies.all(|(copy, _)| is_current(&project_dir.join(copy), &path)) =>
+            {
+                stored.content_hash = current_hash;
                 stored.metadata_hash = current_metadata;
                 refreshed_metadata = true;
             }
@@ -1259,7 +1365,7 @@ fn collect_member_lockfile_state(
     let mut hashes = BTreeMap::new();
     let mut metas = BTreeMap::new();
     let shared = crate::commands::with_settings_ctx(project_dir, |ctx| {
-        aube_settings::resolved::shared_workspace_lockfile(ctx)
+        crate::commands::install::shares_lockfile(ctx)
     });
     if shared {
         return (hashes, metas);
@@ -1476,9 +1582,13 @@ fn collect_gvs_nested_links(
             let node_modules_dir =
                 crate::commands::install::dep_modules_dir_for(&package_dir, &pkg.name);
             let mut links = Vec::with_capacity(pkg.dependencies.len());
-            for dep_name in pkg.dependencies.keys().filter(|name| *name != &pkg.name) {
-                let link_path = node_modules_dir.join(dep_name);
+            for dep_name in pkg.dependencies.keys() {
+                let link_path = aube_linker::dep_link_path(&node_modules_dir, &pkg.name, dep_name);
                 let Ok(target) = std::fs::read_link(&link_path) else {
+                    // There is none back to the package itself.
+                    if dep_name == &pkg.name {
+                        continue;
+                    }
                     tracing::debug!(
                         path = %link_path.display(),
                         "global virtual store link topology is not recordable"
@@ -1695,8 +1805,8 @@ fn collect_package_license_state(
                 layout.placements,
             ),
         };
-        if let Some(license) =
-            crate::commands::licenses::read_license(&package_dir).or_else(|| pkg.license.clone())
+        if let Some(license) = crate::commands::licenses::read_license(&package_dir)
+            .or_else(|| pkg.license.summary().map(str::to_owned))
         {
             licenses.insert(dep_path.clone(), license);
         }
@@ -1731,9 +1841,13 @@ fn collect_local_directory_hashes(
             continue;
         }
         let path = project_dir.join(rel);
-        let bundled = local_bundled_files(&path).map_err(std::io::Error::other)?;
-        let (content_hash, metadata_hash) =
-            aube_store::directory_fingerprints(&path, &bundled).map_err(std::io::Error::other)?;
+        let is_project = graph.project_at(&key).is_some();
+        let (content_hash, metadata_hash) = if is_project && !path.is_dir() {
+            Default::default()
+        } else {
+            let bundled = local_bundled_files(&path).map_err(std::io::Error::other)?;
+            aube_store::directory_fingerprints(&path, &bundled).map_err(std::io::Error::other)?
+        };
         hashes.insert(
             key,
             LocalDirectoryFingerprint {
@@ -1832,8 +1946,6 @@ pub struct StartupStateSnapshot {
     pub advisory_vetting_owed: bool,
     /// See [`InstallState::locked_versions_checked`].
     pub locked_versions_checked: bool,
-    /// See [`InstallState::injected_copies`].
-    pub injected_copies: crate::commands::inject::Copies,
 }
 
 pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSnapshot> {
@@ -1844,7 +1956,6 @@ pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSna
             .then_some(state.package_content_hashes.len()),
         advisory_vetting_owed: state.advisory_vetting_owed,
         locked_versions_checked: state.locked_versions_checked,
-        injected_copies: state.injected_copies,
     })
 }
 
@@ -2206,6 +2317,14 @@ pub fn read_state_advisory_vetting_owed(project_dir: &Path) -> bool {
         .is_some_and(|state| state.advisory_vetting_owed)
 }
 
+/// See [`InstallLayoutState::legacy_peer_deps`]. False with no state: a clone's lockfile
+/// doesn't say which setting it was made with.
+pub fn read_state_legacy_peer_deps(project_dir: &Path) -> bool {
+    read_or_migrate_fresh_state(&state_dir(project_dir))
+        .and_then(|state| state.layout)
+        .is_some_and(|layout| layout.legacy_peer_deps)
+}
+
 /// Remove the install state directory. Missing state is not an error.
 ///
 /// What says the tree is current goes first: a removal cut short may not leave
@@ -2318,7 +2437,7 @@ pub fn write_linked_graph(
     }
     let linked = LinkedGraph {
         lockfile: lockfile_name(&lockfile_path),
-        lockfile_hash: hash_file(&lockfile_path),
+        lockfile_hash: hash_file(&aube_lockfile::on_disk(&lockfile_path)),
         importers: graph
             .importers
             .iter()
@@ -2389,7 +2508,7 @@ pub fn linked_graph(
     let linked: LinkedGraph = serde_json::from_slice(&json).ok()?;
     let (lockfile_path, _) = aube_lockfile::lockfile_to_read(project_dir)?;
     if lockfile_name(&lockfile_path) != linked.lockfile
-        || hash_file(&lockfile_path) != linked.lockfile_hash
+        || hash_file(&aube_lockfile::on_disk(&lockfile_path)) != linked.lockfile_hash
     {
         return None;
     }
@@ -2452,77 +2571,16 @@ pub fn linked_graph(
     Some(graph)
 }
 
-/// Pick the lockfile path that an install in `project_dir` will actually
-/// read or write through, mirroring `aube_lockfile::lockfile_candidates`.
-///
-/// Order:
-///   1. `aube-lock.<branch>.yaml` (only if `gitBranchLockfile` is on
-///      and we resolve a branch — the preferred value).
-///   2. `aube-lock.yaml` — the default base file. Critical for the
-///      freshly-enabled-branch case: the branch file hasn't been
-///      written yet, but the base file exists, and without this step
-///      `check_needs_install` would fall through to pnpm lockfiles
-///      (or to `None` on aube-lock projects) and loop on
-///      every `aube run` / `aube exec`.
-///   3. `pnpm-lock.<branch>.yaml` / `pnpm-lock.yaml`.
-///
-/// Returns the display name (for messages) plus the resolved path, if
-/// any exists.
+/// The lockfile that an install in `project_dir` reads: its name, for messages, and where
+/// it is on disk, if there is one.
 fn active_lockfile(project_dir: &Path) -> (String, Option<PathBuf>) {
-    let basename = aube_util::embedder().lockfile_basename;
-    let preferred = aube_lockfile::aube_lock_filename(project_dir);
-    let preferred_path = project_dir.join(&preferred);
-    if preferred_path.exists() {
-        return (preferred, Some(preferred_path));
+    match aube_lockfile::lockfile_to_read(project_dir) {
+        Some((path, _)) => (
+            lockfile_name(&path),
+            Some(aube_lockfile::on_disk(&path).into_owned()),
+        ),
+        None => (aube_lockfile::aube_lock_filename(project_dir), None),
     }
-    // Freshly-enabled `gitBranchLockfile`: base file exists, branch
-    // file does not. Pick up the base so we don't loop on every run.
-    if preferred != basename {
-        let base = project_dir.join(basename);
-        if base.exists() {
-            return (basename.to_string(), Some(base));
-        }
-    }
-    // A legacy canonical name still honored on read during a rename
-    // transition (e.g. nub's `lock.yaml` superseded by `package.lock`): an
-    // unmigrated project must still recognize its lockfile so the freshness
-    // check doesn't loop on "no lockfile found".
-    for legacy in aube_util::embedder().lockfile_legacy_basenames {
-        let legacy_path = project_dir.join(legacy);
-        if legacy_path.exists() {
-            return ((*legacy).to_string(), Some(legacy_path));
-        }
-    }
-    // Preserve pnpm-lock.yaml (and its branch variant) as an active
-    // lockfile when the project already uses it. Derived from the shared
-    // branch resolver (`pnpm_lock_filename`), NOT by string-rewriting the
-    // canonical name — the canonical extension may not be `.yaml`.
-    let pnpm_preferred = aube_lockfile::pnpm_lock_filename(project_dir);
-    if pnpm_preferred != "pnpm-lock.yaml" {
-        let pnpm_branch = project_dir.join(&pnpm_preferred);
-        if pnpm_branch.exists() {
-            return (pnpm_preferred, Some(pnpm_branch));
-        }
-    }
-    let pnpm_base = project_dir.join("pnpm-lock.yaml");
-    if pnpm_base.exists() {
-        return ("pnpm-lock.yaml".to_string(), Some(pnpm_base));
-    }
-    // Also track npm/yarn/bun lockfiles written by the format-preserving
-    // install path, so `check_needs_install` doesn't loop on "no lockfile
-    // found" for projects that use these formats.
-    for name in [
-        "bun.lock",
-        "yarn.lock",
-        "npm-shrinkwrap.json",
-        "package-lock.json",
-    ] {
-        let path = project_dir.join(name);
-        if path.exists() {
-            return (name.to_string(), Some(path));
-        }
-    }
-    (preferred, None)
 }
 
 fn read_state(state_path: &Path) -> Option<InstallState> {
@@ -2807,7 +2865,7 @@ impl InstallLayoutState {
             };
             let entries = deps
                 .iter()
-                .map(|dep| {
+                .filter_map(|dep| {
                     let importer_entry = importer_dir.join(layout.modules_dir_name).join(&dep.name);
                     // A workspace-wide hoist may satisfy this direct edge from
                     // an ancestor node_modules. Record the first placement Node
@@ -2825,7 +2883,12 @@ impl InstallLayoutState {
                             })
                         })
                         .unwrap_or(importer_entry);
-                    relative_path_or_original(&entry, project_dir)
+                    // The linker leaves this one out where links don't work.
+                    let optional = layout.graph.links_undeclared_project(dep);
+                    if optional && entry.symlink_metadata().is_err() {
+                        return None;
+                    }
+                    Some(relative_path_or_original(&entry, project_dir))
                 })
                 .collect();
             direct_entries.insert(importer.clone(), entries);
@@ -2888,6 +2951,7 @@ impl InstallLayoutState {
             packages,
             gvs_nested_links,
             unbuilt_links: crate::commands::install::unbuilt_links(project_dir, layout.graph),
+            legacy_peer_deps: aube_util::engine_context().legacy_peer_deps,
         })
     }
 }
@@ -3086,6 +3150,11 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     if aube_settings::resolved::deploy_all_files(&ctx) {
         hasher.update(b"deploy_all_files=true\0");
     }
+    // The same goes for npm's `legacy-peer-deps`, which also comes from the environment
+    // and from npm's global file.
+    if aube_util::engine_context().legacy_peer_deps {
+        hasher.update(b"legacy_peer_deps=true\0");
+    }
     // enable_global_virtual_store is Option<bool>. Debug format keeps
     // None/Some(true)/Some(false) distinct which matters because Some(false)
     // is user opt out while None is "follow default".
@@ -3110,6 +3179,12 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // policy; accepting the old warm tree would skip the policy-aware install
     // path entirely.
     hash_release_age_settings(&mut hasher, &ctx);
+    // An optional dependency that these leave out is installed once they allow it, and the
+    // environment or a newer npm can say so too.
+    let sources = crate::commands::install::allowed_sources(&ctx).unwrap_or_default();
+    if sources != aube_util::AllowedSources::default() {
+        hasher.update(format!("allowed_sources={sources:?}\0").as_bytes());
+    }
     // Catalog pruning runs after resolution, so a false→true environment
     // change must invalidate the warm path even though it does not alter the
     // installed dependency tree itself.
@@ -3298,7 +3373,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         // (see `aube_registry::config::load_npmrc_entries`). Hash it so
         // a token swap or registry change invalidates the fast-path
         // verdict the same way a project-level edit does.
-        if let Some(home) = aube_util::env::home_dir() {
+        if let Some(home) = aube_registry::config::npmrc_home() {
             paths.push(home.join(".npmrc"));
         }
         for path in &paths {
@@ -3346,7 +3421,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // up-to-date check. A named pnpmfile that is missing hashes apart from
     // every real one, so the warm path misses and the install reports it.
     hasher.update(b"pnpmfile=");
-    match crate::pnpmfile::Pnpmfiles::resolve(project_dir, None, None, None) {
+    match crate::pnpmfile::PnpmfileFlags::default().resolve(project_dir, cli_flags) {
         Ok(pnpmfiles) => {
             for path in pnpmfiles.ordered() {
                 hasher.update(hashed_path(&path).as_os_str().as_encoded_bytes());
@@ -3408,21 +3483,22 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         hasher.update(b"\x1e");
     }
     hasher.update(b"\0");
-    // Patches dir. patch-commit and patch-remove touch patches in
-    // `<project>/patches/` and `.aube-patches.json`. Old fast path
-    // did not hash either. User edits a patch file, next install
-    // says up-to-date, node_modules still has old patched content.
+    // The files of the declared patches, wherever they are. The declarations themselves are
+    // in files hashed above.
     hasher.update(b"patches=");
-    let patches_sidecar_name = format!(".{}-patches.json", aube_util::embedder().name);
-    let patches_sidecar = project_dir.join(&patches_sidecar_name);
-    if let Ok(bytes) = std::fs::read(&patches_sidecar) {
-        hasher.update(patches_sidecar_name.as_bytes());
+    let declared = crate::patches::load_declared_patch_paths(project_dir).unwrap_or_default();
+    for file in declared.values() {
+        hasher.update(file.as_bytes());
         hasher.update(b"\x1f");
-        hasher.update(&bytes);
+        hasher.update(&std::fs::read(project_dir.join(file)).unwrap_or_default());
         hasher.update(b"\x1e");
     }
-    let patches_dir = project_dir.join("patches");
-    if let Ok(entries) = std::fs::read_dir(&patches_dir) {
+    // Those of patch-package, which the project's own `postinstall` applies, and of Yarn,
+    // whose `patch:` ranges name them.
+    for dir in ["patches", ".yarn/patches"] {
+        let Ok(entries) = std::fs::read_dir(project_dir.join(dir)) else {
+            continue;
+        };
         let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         // Sort so hash is deterministic across filesystems that
         // return dir entries in different order (ext4 vs tmpfs vs
@@ -3480,6 +3556,10 @@ fn hash_release_age_settings(hasher: &mut blake3::Hasher, ctx: &aube_settings::R
     let minimum_release_age_strict = aube_settings::resolved::minimum_release_age_strict(ctx)
         || aube_settings::resolved::paranoid(ctx);
     hasher.update(format!("minimum_release_age_strict={minimum_release_age_strict}\0").as_bytes());
+    // Only what isn't the default, so that the trees of earlier versions stay as they are.
+    if !aube_settings::resolved::minimum_release_age_ignore_missing_time(ctx) {
+        hasher.update(b"minimum_release_age_ignore_missing_time=false\0");
+    }
 }
 
 /// A path as the filesystem names it, so that two spellings of one place hash
@@ -3541,7 +3621,7 @@ mod tests {
         package_json_reads, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
         read_state, read_state_startup_snapshot, relative_path_or_original,
         release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
-        write_hoisted_placements, write_linked_graph, write_state,
+        write_build_keys, write_hoisted_placements, write_linked_graph, write_state,
     };
     use aube_registry::RegistryPackage;
     use aube_util::NamedRegistries;
@@ -3784,6 +3864,7 @@ mod tests {
                 )]),
                 gvs_nested_links: None,
                 unbuilt_links: BTreeSet::new(),
+                legacy_peer_deps: false,
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
@@ -3846,22 +3927,29 @@ mod tests {
             )]),
             gvs_nested_links: None,
             unbuilt_links: BTreeSet::new(),
+            legacy_peer_deps: false,
         };
 
         assert_eq!(verify_install_layout(&project_dir, Some(&state)), None);
     }
 
-    /// A tree linked before the peer pass from a format without peer contexts
-    /// must be linked again, one in the shared store before the optional
-    /// peer fallback, with or without a root lockfile, one from a bun.lock
-    /// that had no version of a project's own, one of projects that each have a
-    /// lockfile, and one whose lockfile names a package inside a git repository; any
-    /// other project-local tree from a format that records peer contexts must not be.
+    /// A tree linked before the compatibility repairs from a format without peer
+    /// contexts must be linked again, one in the shared store before the optional
+    /// peer fallback, with or without a root lockfile, one of projects that each
+    /// have a lockfile, one whose lockfile names a package inside a git repository, and
+    /// one with a package whose build it allows; any other project-local tree from a
+    /// format that records peer contexts must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
         use aube_lockfile::LockfileKind;
         let project_dir = temp_project_dir("links-revision");
+        let builds = |project_dir: &Path, packages: &str| {
+            let keys = format!(r#"{{"engine":"","packages":{packages},"source_scripts":true}}"#);
+            let keys = serde_json::from_str(&keys).expect("keys should parse");
+            write_build_keys(project_dir, &keys).expect("keys should write");
+        };
+        builds(&project_dir, "[]");
         let mut layout: InstallLayoutState =
             serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
                 .expect("a state from before the field");
@@ -3875,7 +3963,11 @@ mod tests {
             LockfileKind::Npm,
             LockfileKind::Bun,
         ] {
-            assert!(outdated(Some(kind), &layout), "{kind:?}");
+            for before in [0, 8] {
+                layout.links_revision = before;
+                assert!(outdated(Some(kind), &layout), "{kind:?} from {before}");
+            }
+            layout.links_revision = 0;
         }
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
@@ -3907,25 +3999,6 @@ mod tests {
             }
             std::fs::remove_file(project_dir.join(path)).expect("lockfile should remove");
         }
-        // And the key of a git package that such a lockfile doesn't give away.
-        for specifier in [
-            "dep@github:acme/dep#0123456",
-            "git+ssh://git@github.com/acme/dep.git#0123456789012345678901234567890123456789",
-            "dep@https://github.com/acme/dep.git#commit=0123456789012345678901234567890123456789",
-        ] {
-            lock("bun.lock", specifier);
-            assert!(outdated(Some(LockfileKind::Bun), &layout), "{specifier}");
-            assert!(!outdated(Some(LockfileKind::Pnpm), &layout), "{specifier}");
-        }
-        lock("bun.lock", "1.0.0");
-        assert!(!outdated(Some(LockfileKind::Bun), &layout));
-        std::fs::remove_file(project_dir.join("bun.lock")).expect("lockfile should remove");
-
-        // Revision 3 changed only what is installed from a bun.lock.
-        layout.links_revision = 2;
-        assert!(outdated(Some(LockfileKind::Bun), &layout));
-        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
-
         // Revision 4 changed only trees in the shared store, which the virtual
         // store's entries say.
         layout.links_revision = 3;
@@ -3934,20 +4007,18 @@ mod tests {
         std::fs::create_dir_all(&entry).expect("entry should write");
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
-        assert!(!outdated(Some(LockfileKind::Bun), &layout));
 
         let shared = temp_project_dir("links-revision-store");
         std::fs::remove_dir(&entry).expect("entry should remove");
         std::os::unix::fs::symlink(&shared, &entry).expect("entry should link");
         assert!(outdated(Some(LockfileKind::Pnpm), &layout));
-        assert!(outdated(Some(LockfileKind::Bun), &layout));
         assert!(outdated(None, &layout));
         assert_eq!(
             outdated_links_lockfile(&project_dir, Some(&layout), &member_lockfiles).as_deref(),
             Some("the members' lockfiles")
         );
 
-        // Revisions 5 and 8 concern only a project that asks a named registry.
+        // In a pnpm project, revisions 5 and 8 concern only one that asks a named registry.
         let kind = Some(LockfileKind::Pnpm);
         let asks = |layout: &InstallLayoutState| {
             links_outdated(&project_dir, kind, layout, || true, &member_lockfiles)
@@ -3957,10 +4028,28 @@ mod tests {
             assert!(!outdated(kind, &layout));
             assert!(asks(&layout));
         }
+        // Revision 9 also changed what a package gets that depends on another version of
+        // itself.
+        layout.links_revision = 8;
+        let lockfile = project_dir.join("pnpm-lock.yaml");
+        for (package, dependency, is_outdated) in [
+            ("lib@1.0.0", "lib", true),
+            ("'@acme/lib@1.0.0(react@19.0.0)'", "'@acme/lib'", true),
+            ("/lib/1.0.0", "lib", true),
+            ("lib@1.0.0", "lib-core", false),
+            ("lib-core@1.0.0", "lib", false),
+        ] {
+            let text = format!("  {package}:\n    dependencies:\n      {dependency}: 1.1.0\n");
+            std::fs::write(&lockfile, text).expect("lockfile should write");
+            assert_eq!(outdated(kind, &layout), is_outdated, "{package}");
+        }
+        std::fs::remove_file(lockfile).expect("lockfile should remove");
+
         // Revision 6 changed only trees of projects that each have a lockfile.
         layout.links_revision = 5;
         assert!(!outdated(kind, &layout));
         let projects = temp_project_dir("links-revision-projects");
+        builds(&projects, "[]");
         let settings = "packages: [packages/*]\nsharedWorkspaceLockfile: false\n";
         std::fs::write(projects.join("pnpm-workspace.yaml"), settings)
             .expect("settings should write");
@@ -3969,6 +4058,20 @@ mod tests {
         };
         assert!(each_locked(kind, &layout));
         assert!(each_locked(None, &layout));
+
+        // Revision 9 changed only packages whose build the project allows.
+        layout.links_revision = 8;
+        assert!(!outdated(kind, &layout));
+        builds(&project_dir, r#"["a@1.0.0"]"#);
+        assert!(outdated(kind, &layout));
+        let recorded_none = temp_project_dir("links-revision-no-keys");
+        assert!(links_outdated(
+            &recorded_none,
+            kind,
+            &layout,
+            || false,
+            &member_lockfiles
+        ));
 
         layout.links_revision = LINKS_REVISION;
         assert!(!asks(&layout));
@@ -4013,6 +4116,7 @@ mod tests {
             packages: BTreeMap::new(),
             gvs_nested_links: None,
             unbuilt_links: BTreeSet::new(),
+            legacy_peer_deps: false,
         };
 
         assert_eq!(
@@ -4043,6 +4147,7 @@ mod tests {
                 "../../child@1.0.0/node_modules/child".to_string(),
             )])),
             unbuilt_links: BTreeSet::new(),
+            legacy_peer_deps: false,
         };
         assert!(gvs_nested_links_are_current(&project_dir, &state));
 
@@ -4384,7 +4489,7 @@ mod tests {
         value
             .as_object_mut()
             .unwrap()
-            .remove("package_content_hashes");
+            .shift_remove("package_content_hashes");
         std::fs::write(&path, value.to_string()).unwrap();
         assert_eq!(
             read_state_startup_snapshot(&project_dir)
@@ -4400,7 +4505,7 @@ mod tests {
                 .package_count,
             None
         );
-        value.as_object_mut().unwrap().remove("layout");
+        value.as_object_mut().unwrap().shift_remove("layout");
         std::fs::write(&path, value.to_string()).unwrap();
         assert!(read_state_startup_snapshot(&project_dir).is_none());
         std::fs::write(&path, "{").unwrap();
@@ -4449,6 +4554,7 @@ mod tests {
                 packages: BTreeMap::new(),
                 gvs_nested_links: None,
                 unbuilt_links: BTreeSet::new(),
+                legacy_peer_deps: false,
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
@@ -4973,6 +5079,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -5060,6 +5167,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -5126,6 +5234,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -5142,7 +5251,7 @@ mod tests {
         // freshness verdict — otherwise the hook silently never re-applies
         // and the lockfile + node_modules go stale on the warm path.
         //
-        // `hash_settings` reaches the cwd-default arm of `Pnpmfiles::resolve`, so
+        // `hash_settings` reaches the default arm of `PnpmfileFlags::resolve`, so
         // this shares the process-global gate seam with pnpmfile's own tests
         // even though it lives in another module of the same test binary.
         let _lock = crate::pnpmfile::default_gate_lock();
@@ -5453,6 +5562,7 @@ mod tests {
                 workspace_selection_recorded: true,
                 lockfile_behind: false,
                 locked_versions_checked: false,
+                injected_copies: BTreeMap::new(),
                 optional_engines: Some(BTreeMap::new()),
                 local_archive_integrity: Some(BTreeMap::new()),
                 git_prepare_forced: None,

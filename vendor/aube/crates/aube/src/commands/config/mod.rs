@@ -106,15 +106,56 @@ pub(crate) use aube_config::{
 pub use get_cmd::GetArgs;
 pub use list::ListArgs;
 pub use set_cmd::SetArgs;
-pub use set_cmd::set_project_scalar_to_workspace_yaml;
+pub use set_cmd::{set_in_npmrc, set_in_workspace_yaml};
 
 impl Location {
     pub(super) fn path(self) -> miette::Result<PathBuf> {
+        self.npmrc(&project_dir(&crate::dirs::cwd()?))
+    }
+
+    fn npmrc(self, project: &Path) -> miette::Result<PathBuf> {
         match self {
             Location::User => user_npmrc_path(),
-            Location::Project => Ok(crate::dirs::project_root_or_cwd()?.join(".npmrc")),
+            Location::Project => Ok(project.join(".npmrc")),
         }
     }
+}
+
+/// The directory whose `.npmrc` is the project's for a command run in `dir`: the nearest
+/// project, the root of a workspace that needs no `package.json`, or `dir` outside of both.
+pub fn project_dir(dir: &Path) -> PathBuf {
+    crate::dirs::nearest_root(dir).unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// The directory whose workspace yaml an install run from `dir` reads, or would if it
+/// had one.
+fn workspace_yaml_dir(dir: &Path) -> PathBuf {
+    crate::dirs::find_workspace_yaml_root(dir)
+        .or_else(|| crate::dirs::find_install_root(dir))
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// What a command run in `dir` takes the setting `key` to be, from every source. `None`
+/// if none has it.
+pub fn effective_value(dir: &Path, key: &str) -> miette::Result<Option<String>> {
+    get_cmd::value(dir, key, ListLocation::Merged)
+}
+
+/// Whether the workspace yaml gives the project around `dir` the setting `key`. It
+/// outranks each `.npmrc`.
+pub fn workspace_yaml_sets(dir: &Path, key: &str) -> bool {
+    let entries = read_workspace_yaml(&project_dir(dir));
+    get_cmd::find_value(&entries, &resolve_aliases(key)).is_some()
+}
+
+/// Take `key` out of the user's files, or out of those of the project around `dir`.
+pub fn delete(dir: &Path, key: &str, global: bool) -> miette::Result<()> {
+    let location = if global {
+        Location::User
+    } else {
+        Location::Project
+    };
+    delete::delete(dir, key, location)
 }
 
 /// Settings that a host keeps in files of its own, for `list` to print too.
@@ -543,6 +584,7 @@ fn read_yaml_flat(
     // by NAME as well as by setting, since the trailing scalar pass would
     // otherwise re-admit it as an unrecognized pass-through key.
     let mut suppressed: Vec<&str> = Vec::new();
+    let mut read: Vec<&str> = Vec::new();
     let mut out: Vec<(String, String)> = Vec::new();
     for meta in settings_meta::all() {
         if aube_settings::workspace_yaml_suppressed(meta) {
@@ -553,14 +595,17 @@ fn read_yaml_flat(
             let Some(raw) = yaml_setting_string(meta, map, key) else {
                 continue;
             };
-            if !out.iter().any(|(existing, _)| existing == key) {
-                out.push((key.to_string(), raw));
+            read.push(key);
+            // By the name `get` and `list` look for: `maxSockets` is `maxsockets` in `.npmrc`.
+            let name = primary_entry_key(meta);
+            if !out.iter().any(|(existing, _)| *existing == name) {
+                out.push((name, raw));
             }
         }
     }
     let scalar_entries: Vec<_> = map
         .iter()
-        .filter(|(k, _)| !suppressed.contains(&k.as_str()))
+        .filter(|(k, _)| !suppressed.contains(&k.as_str()) && !read.contains(&k.as_str()))
         .filter_map(|(k, v)| yaml_scalar_string(v).map(|raw| (k.clone(), raw)))
         .collect();
     for (key, raw) in scalar_entries {

@@ -1,9 +1,10 @@
 use super::install::{FrozenMode, InstallOptions};
 use crate::commands::add::build_flags::parse_allow_build_value;
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::AllowBuildRaw;
 use aube_registry::config::inherited_npmrc_value;
 use aube_settings::Heir;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

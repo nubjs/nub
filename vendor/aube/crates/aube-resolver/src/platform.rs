@@ -22,7 +22,10 @@
 //! [`OptionalFilter`], which trims a finished graph to what this host installs.
 
 use crate::FxHashSet;
+use crate::allowed_sources::{SourceNotAllowedDetails, is_direct};
 use aube_lockfile::{DepType, LockedPackage, LockfileGraph, RequiredElsewhere, resolve_dep_edge};
+use aube_util::AllowedSources;
+use aube_util::name_match::NamePatternSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// User-declared override for the host triple used when filtering
@@ -249,6 +252,8 @@ pub struct OptionalFilter {
     pub ignored: BTreeSet<String>,
     /// The Node a package's `engines.node` has to admit, or `None` not to ask.
     pub node_version: Option<String>,
+    /// What npm's `allow-git` and its siblings take from outside a registry.
+    pub sources: AllowedSources,
 }
 
 impl OptionalFilter {
@@ -258,7 +263,7 @@ impl OptionalFilter {
         os: &[String],
         cpu: &[String],
         libc: &[String],
-        engines: &BTreeMap<String, String>,
+        engines: &aube_manifest::Engines,
     ) -> bool {
         is_supported(os, cpu, libc, &self.supported)
             && self.node_answer(engines).is_none_or(|(_, met)| met)
@@ -280,7 +285,7 @@ impl OptionalFilter {
     }
 
     /// The Node range a package asks for, and whether the Node here meets it.
-    fn node_answer<'a>(&self, engines: &'a BTreeMap<String, String>) -> Option<(&'a str, bool)> {
+    fn node_answer<'a>(&self, engines: &'a aube_manifest::Engines) -> Option<(&'a str, bool)> {
         let range = engines.get("node")?;
         let node = self.node_version.as_deref()?;
         Some((range, aube_semver::meets_engine(node, range)))
@@ -298,25 +303,27 @@ impl OptionalFilter {
 /// against, and whether the Node met it. A Node that answers one of them
 /// differently installs another tree.
 pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTreeMap<String, bool> {
-    // A bundled dependency ships inside its parent's tarball with its whole
-    // closure, so it is never fetched or linked on its own. npm's lockfile
+    // What a tarball ships for its package is there with its whole closure,
+    // so it is never fetched or linked on its own. npm's lockfile
     // lists that closure with live edges all the same, and following them
     // would install a second copy, or fail offline for want of one. Cutting
     // the edge at the parent that bundles it leaves another package's own
     // dependency on the same name alone. (A v1 lockfile has no
     // `bundleDependencies`; the npm reader rebuilds it from the nested
-    // `bundled: true` entries.)
+    // `bundled: true` entries.) A listed name that the tarball lacks keeps its
+    // edge, as in npm: the package loads the copy that is installed for others.
     for pkg in graph.packages.values_mut() {
-        for name in &pkg.bundled_dependencies {
-            pkg.dependencies.remove(name);
-            pkg.optional_dependencies.remove(name);
+        let shipped: Vec<String> = pkg.shipped().cloned().collect();
+        for name in shipped {
+            pkg.dependencies.remove(&name);
+            pkg.optional_dependencies.remove(&name);
         }
     }
 
     let installed = installed_packages(graph, filter);
     let mut answers = BTreeMap::new();
     let mut leaves_out = |name: &str, key: &str, optional: bool| {
-        if optional && filter.ignored.contains(name) {
+        if optional && filter.ignored.matches_name(name) {
             return true;
         }
         let Some(pkg) = graph.packages.get(key) else {
@@ -359,7 +366,7 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
 }
 
 /// What a package depends on, and whether each is optional.
-fn edges(pkg: &LockedPackage) -> impl Iterator<Item = (&String, &String, bool)> {
+pub(crate) fn edges(pkg: &LockedPackage) -> impl Iterator<Item = (&String, &String, bool)> {
     let required = pkg
         .dependencies
         .iter()
@@ -369,25 +376,62 @@ fn edges(pkg: &LockedPackage) -> impl Iterator<Item = (&String, &String, bool)> 
     required.chain(optional.map(|(name, tail)| (name, tail, true)))
 }
 
+/// The packages whose source `allowed` refuses, and those that need one of them: npm
+/// leaves out an optional dependency on either.
+fn refused_packages(graph: &LockfileGraph, allowed: &AllowedSources) -> FxHashSet<String> {
+    let is_refused = |key: &String, pkg: &LockedPackage| {
+        let source = pkg.local_source.as_ref();
+        let refused = source.and_then(|source| {
+            SourceNotAllowedDetails::of_locked(allowed, source, || is_direct(&graph.importers, key))
+        });
+        refused.is_some()
+    };
+    let mut refused = FxHashSet::default();
+    let mut found: Vec<String> = graph
+        .packages
+        .iter()
+        .filter(|(key, pkg)| is_refused(key, pkg))
+        .map(|(key, _)| key.clone())
+        .collect();
+    while !found.is_empty() {
+        refused.extend(found);
+        let needs_one = |pkg: &LockedPackage| {
+            edges(pkg).any(|(name, tail, optional)| {
+                let child = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k));
+                !optional && child.is_some_and(|child| refused.contains(&child))
+            })
+        };
+        found = graph
+            .packages
+            .iter()
+            .filter(|(key, pkg)| !refused.contains(*key) && needs_one(pkg))
+            .map(|(key, _)| key.clone())
+            .collect();
+    }
+    refused
+}
+
 /// Every package reached from an importer over the edges that `filter` follows.
 fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashSet<String> {
+    let refused = refused_packages(graph, &filter.sources);
     let mut installed = FxHashSet::default();
     let mut reached: Vec<(String, bool)> = graph
         .importers
         .values()
         .flatten()
-        .filter(|dep| dep.dep_type != DepType::Optional || !filter.ignored.contains(&dep.name))
+        .filter(|dep| dep.dep_type != DepType::Optional || !filter.ignored.matches_name(&dep.name))
         .map(|dep| (dep.dep_path.clone(), dep.dep_type == DepType::Optional))
         .collect();
     while let Some((key, optional)) = reached.pop() {
         let Some(pkg) = graph.packages.get(&key) else {
             continue;
         };
-        if installed.contains(&key) || !filter.installs(pkg, optional) {
+        let left_out = optional && refused.contains(&key) || !filter.installs(pkg, optional);
+        if installed.contains(&key) || left_out {
             continue;
         }
         for (name, tail, optional) in edges(pkg) {
-            if optional && filter.ignored.contains(name) {
+            if optional && filter.ignored.matches_name(name) {
                 continue;
             }
             if let Some(child) = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k)) {
@@ -1219,7 +1263,7 @@ snapshots:
             ]);
             for (name, range) in [("old", "<10"), ("garbage", "not a range")] {
                 let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
-                pkg.engines.insert("node".to_string(), range.to_string());
+                pkg.engines.insert("node", range);
             }
             graph.packages.get_mut("foreign@1.0.0").unwrap().os = s(&["none"]).into();
             graph.retain_reached();
@@ -1309,7 +1353,7 @@ snapshots:
             let folder = graph.packages.get_mut("folder@1.0.0").unwrap();
             folder.local_source = Some(aube_lockfile::LocalSource::Directory("folder".into()));
             let newer = graph.packages.get_mut("newer@1.0.0").unwrap();
-            newer.engines.insert("node".into(), ">=99".into());
+            newer.engines.insert("node", ">=99");
 
             let supported = SupportedArchitectures {
                 os: s(&["linux"]),

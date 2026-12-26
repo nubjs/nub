@@ -79,6 +79,12 @@ pub(super) fn parse_classic_str(
             .map(|spec| classic_local_source(spec, &name, resolved))
             .find(|source| *source != ClassicSource::Registry)
             .unwrap_or(ClassicSource::Registry);
+        // Yarn fetches what `resolved` names, whatever the range is.
+        if classic_src == ClassicSource::Registry
+            && let Some(archive) = resolved.and_then(|it| it.strip_prefix("file:"))
+        {
+            classic_src = ClassicSource::Local(file_protocol_source(archive));
+        }
         // A dependency that a `resolutions` entry sends to a local folder can be
         // recorded under its own pattern alone, with no `resolved`: the folder is in
         // the resolution. A link always is, with an empty `uid`, whatever the
@@ -253,7 +259,8 @@ pub(super) fn parse_classic_str(
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     let workspaces = manifest.workspaces.as_ref();
     let patterns = workspaces.map(|it| aube_workspace::yarn_1_patterns(it.patterns()));
-    for member_dir in super::discover_workspace_members(project_dir, patterns) {
+    let matching = aube_workspace::packages_matching;
+    for member_dir in super::discover_workspace_members(project_dir, patterns, matching) {
         let member_pj_path = project_dir.join(&member_dir).join("package.json");
         let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
             continue;
@@ -269,16 +276,15 @@ pub(super) fn parse_classic_str(
     }
 
     // A dep on a workspace SIBLING links to the local member rather than
-    // a registry tarball. Mirror the resolver's `names_a_member`
+    // a registry tarball. Mirror the resolver's `named_member`
     // (aube-resolver `driver.rs`): a `workspace:`/`link:`/`portal:` spec
     // binds unconditionally for the `*`/`^`/`~`/empty sigils, and a bare
     // semver range binds when the member's version satisfies it. We emit
     // a DirectDep whose `dep_path` (`name@version`) has NO entry in
     // `packages` — the convention the linker keys on to symlink the
     // sibling dir (`aube-linker` link.rs: `workspace_dirs.contains_key`
-    // && `!graph.packages.contains_key(dep_path)`). The real yarn.lock
-    // entry, when one exists (a member that is ALSO published), still
-    // wins via the `spec_to_dep_path` path checked first by the callers.
+    // && `!graph.packages.contains_key(dep_path)`). The callers ask for it
+    // only where yarn.lock has no entry for the range.
     let workspace_link = |name: &str, range: &str| -> Option<String> {
         let version = member_versions.get(name)?;
         let matches = match range
@@ -295,6 +301,24 @@ pub(super) fn parse_classic_str(
             None => super::version_satisfies(version, range),
         };
         matches.then(|| format!("{name}@{version}"))
+    };
+
+    // Yarn looks for a workspace before it asks the lockfile, and leaves a frozen one with
+    // an entry for a range that a workspace fits since. That one has a package of its own
+    // here, because the entry's can be at the same version. `resolutions` come first of all.
+    let rules = resolutions(manifest);
+    let member_before_entry = |name: &str, range: &str| -> Option<LockedPackage> {
+        let dir = member_dirs.get(name)?;
+        let (_, member) = member_manifests.iter().find(|(it, _)| it == dir)?;
+        let version = member.version.as_deref()?;
+        let mut rules = rules.iter().filter(|rule| rule.name == name);
+        let range = match (rules.next(), rules.next()) {
+            (None, _) => range,
+            (Some(rule), None) if rule.is_for_every_dependency() => rule.target,
+            _ => return None,
+        };
+        super::version_satisfies(version, range)
+            .then(|| super::workspace_link_package(name, Path::new(dir)))
     };
 
     // Second pass: resolve transitive dep references to dep_paths. An
@@ -316,19 +340,24 @@ pub(super) fn parse_classic_str(
             .chain(pkg.optional_dependencies.iter().map(|(n, s)| (n, s, true)))
         {
             let range = &raw_spec[name.len() + 1..];
-            let tail = if let Some(resolved_path) =
-                crate::resolve_dep_spec(raw_spec, optional, &spec_to_dep_path, &unsupported, path)?
-            {
-                crate::npm::dep_path_tail(name, &resolved_path).to_string()
-            } else if workspace_link(name, range).is_some()
+            // Yarn binds a published package's dependency to a workspace
+            // that satisfies it, and locks no entry for that.
+            let mut link = member_before_entry(name, range);
+            let locked =
+                crate::resolve_dep_spec(raw_spec, optional, &spec_to_dep_path, &unsupported, path)?;
+            if locked.is_none()
+                && link.is_none()
+                && workspace_link(name, range).is_some()
                 && let Some(dir) = member_dirs.get(name)
             {
-                // Yarn binds a published package's dependency to a workspace
-                // that satisfies it, and locks no entry for that.
-                let link = super::workspace_link_package(name, Path::new(dir));
+                link = Some(super::workspace_link_package(name, Path::new(dir)));
+            }
+            let tail = if let Some(link) = link {
                 let tail = crate::npm::dep_path_tail(name, &link.dep_path).to_string();
                 links.insert(link.dep_path.clone(), link);
                 tail
+            } else if let Some(resolved_path) = locked {
+                crate::npm::dep_path_tail(name, &resolved_path).to_string()
             } else {
                 // Keep the edge, pointing at nothing, as every reader does, so
                 // `check_required_entries` reports it. An optional one stays too:
@@ -350,17 +379,16 @@ pub(super) fn parse_classic_str(
             pkg.optional_dependencies = resolved_opts.remove(&dep_path).unwrap_or_default();
         }
     }
-    packages.extend(links);
 
     // Build direct deps from the manifest, cross-referencing against
     // spec_to_dep_path; falling back to a workspace-sibling link.
     let mut direct: Vec<DirectDep> = Vec::new();
-    let push_dep = |name: &str,
-                    range: &str,
-                    dep_type: DepType,
-                    importer: &str,
-                    into: &mut Vec<DirectDep>,
-                    skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
+    let mut push_dep = |name: &str,
+                        range: &str,
+                        dep_type: DepType,
+                        importer: &str,
+                        into: &mut Vec<DirectDep>,
+                        skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
      -> Result<(), Error> {
         let locked_range = super::classic_range(range, importer, project_dir);
         let mut spec = format!("{name}@{locked_range}");
@@ -376,9 +404,13 @@ pub(super) fn parse_classic_str(
         // `resolve_dep_spec`: `Some` when the spec resolves; `Err` for a
         // non-optional unsupported source (the eager fatal); `None` for a
         // genuine miss OR an optional unsupported source (warned inside).
-        if let Some(dep_path) =
+        if let Some(mut dep_path) =
             crate::resolve_dep_spec(&spec, optional, &spec_to_dep_path, &unsupported, path)?
         {
+            if let Some(link) = member_before_entry(name, range) {
+                dep_path.clone_from(&link.dep_path);
+                links.insert(link.dep_path.clone(), link);
+            }
             into.push(DirectDep {
                 name: name.to_string(),
                 dep_path,
@@ -410,13 +442,11 @@ pub(super) fn parse_classic_str(
     // A yarn.lock records a name declared in several sections once.
     let no_ignored = std::collections::BTreeSet::new();
     let yarn1 = crate::SectionPrecedence::Yarn1;
-    for (name, range, dep_type) in
-        crate::declared_dependencies(manifest, &no_ignored, yarn1, |_| false)
-    {
+    for dep in crate::declared_dependencies(manifest, &no_ignored, yarn1, |_| false) {
         push_dep(
-            name,
-            range,
-            dep_type,
+            dep.name,
+            dep.range,
+            dep.dep_type,
             ".",
             &mut direct,
             &mut skipped_optional,
@@ -439,13 +469,11 @@ pub(super) fn parse_classic_str(
     // same way the root importer is built.
     for (member_dir, member_pj) in &member_manifests {
         let mut member_direct: Vec<DirectDep> = Vec::new();
-        for (name, range, dep_type) in
-            crate::declared_dependencies(member_pj, &no_ignored, yarn1, |_| false)
-        {
+        for dep in crate::declared_dependencies(member_pj, &no_ignored, yarn1, |_| false) {
             push_dep(
-                name,
-                range,
-                dep_type,
+                dep.name,
+                dep.range,
+                dep.dep_type,
                 member_dir,
                 &mut member_direct,
                 &mut skipped_optional,
@@ -453,6 +481,7 @@ pub(super) fn parse_classic_str(
         }
         importers.insert(member_dir.clone(), member_direct);
     }
+    packages.extend(links);
     // Peers last: a candidate has to be something the declared graph installs.
     let reached = super::reached(importers.values().flatten(), &packages);
     let peers: Vec<(String, Vec<DirectDep>)> = std::iter::once((".".to_string(), manifest))
@@ -737,6 +766,10 @@ struct Resolution<'a> {
 }
 
 impl Resolution<'_> {
+    fn is_for_every_dependency(&self) -> bool {
+        self.path.join("/") == format!("**/{}", self.name)
+    }
+
     /// Where in the path the package `name` leads from any place in `at`, and past its
     /// end where the path names that package.
     fn enter(&self, at: &BTreeSet<usize>, name: &str) -> BTreeSet<usize> {
@@ -1043,13 +1076,17 @@ struct Request {
 /// `resolutions`: the target of each, whatever the dependents ask for. The root's
 /// `manifest` may hold an unsaved edit. For a member that can't be read the lockfile's
 /// specifier stands in, which can be an override's.
+///
+/// The second value has the target of a rule by the key of the package it names, for one
+/// that isn't the registry's.
 fn project_requests(
     graph: &LockfileGraph,
     canonical: &BTreeMap<String, &LockedPackage>,
     manifest: &aube_manifest::PackageJson,
     root: &Path,
-) -> VecDeque<Request> {
+) -> (VecDeque<Request>, BTreeMap<String, String>) {
     let mut requests = VecDeque::new();
+    let mut targets = BTreeMap::new();
     let mut direct = Vec::new();
     for (importer, deps) in &graph.importers {
         let member = (importer != ".")
@@ -1062,7 +1099,7 @@ fn project_requests(
         let ignored = BTreeSet::new();
         let declared: Option<BTreeMap<&str, &str>> = manifest.map(|manifest| {
             crate::declared_dependencies(manifest, &ignored, SectionPrecedence::Yarn1, |_| false)
-                .map(|(name, range, _)| (name.as_str(), range.as_str()))
+                .map(|dep| (dep.name.as_str(), dep.range.as_str()))
                 .collect()
         });
         let project = (importer != ".").then(|| {
@@ -1099,6 +1136,10 @@ fn project_requests(
         let pick = named.filter(answers).max_by_key(newest);
         let pick = pick.or_else(|| canonical.iter().filter(answers).max_by_key(newest));
         if let Some((key, _)) = pick {
+            if LocalSource::parse(rule.target, root).is_some() {
+                let target = targets.entry(key.clone());
+                target.or_insert_with(|| rule.target.to_string());
+            }
             requests.push_back(Request {
                 asker: None,
                 key: key.clone(),
@@ -1107,7 +1148,7 @@ fn project_requests(
             });
         }
     }
-    requests
+    (requests, targets)
 }
 
 /// The keys of the packages that the dependencies each of `rules` decides are locked to.
@@ -1290,7 +1331,7 @@ pub(crate) fn render_classic(
     // stands. Another package's entry then asks for the version it got, which yarn
     // follows. A project's manifest can't, so it gets the first one's, as in
     // `yarn import`, and what only its own needs is not looked up.
-    let mut requests = project_requests(graph, &canonical, manifest, root);
+    let (mut requests, targets) = project_requests(graph, &canonical, manifest, root);
     let mut answered: BTreeMap<String, String> = BTreeMap::new();
     let mut overruled: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut entries: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();
@@ -1329,7 +1370,9 @@ pub(crate) fn render_classic(
             }
             continue;
         }
-        let resolved = classic_resolved(path, pkg, &range)?;
+        // A range that a rule answers shares the entry of the rule's own pattern.
+        let target = (targets.get(&key)).filter(|_| LocalSource::parse(&range, root).is_none());
+        let resolved = classic_resolved(path, pkg, target.unwrap_or(&range))?;
         answered.insert(pattern.clone(), key.clone());
         if walked.insert(key.clone()) {
             let edges = classic_edges(pkg, &canonical, root).into_iter();

@@ -72,11 +72,11 @@
     return;
   }
 
-  // A SEA's argv is already [execPath, ...userArgs]: Node repeats argv[0] at
-  // position 1 in place of the missing entry path (`FixupArgsForSEA`), which puts
-  // the artifact exactly where a program expects its own path. The inline shape
-  // has to splice it in; here there is nothing to do, and `process.execArgv`
-  // holds the real flags because Node parsed them out of the blob.
+  // Node repeats the command as typed at position 1 in place of the missing entry
+  // path (`FixupArgsForSEA`), and leaves it that way: `./app`, or `app` found on
+  // `PATH`. A program expects its own path there. `process.execArgv` holds the real
+  // flags because Node parsed them out of the blob.
+  process.argv[1] = process.execPath;
 
   // The build could only ask whether this Node's `localStorage` throws WITHOUT a
   // storage file, because a blob is written once and the user's `NODE_OPTIONS`
@@ -274,6 +274,12 @@
       `${JSON.stringify(workerNames)}, ${JSON.stringify(scope)});\n`;
     const bootstrapFor = (name) =>
       installer() +
+      // Node publishes the CommonJS wrapper's names as globals for eval source, which
+      // this is and the worker's own file is not.
+      `for (const name of ["exports", "require", "module", "__filename", "__dirname"]) ` +
+      `delete globalThis[name];\n` +
+      // Node names eval source `[worker eval]`, and a worker's file by its path.
+      `process.argv[1] = ${JSON.stringify(rootPath + name)};\n` +
       // The entry failing to LOAD is reported the same way a throw inside it is:
       // rethrown out of the microtask queue, so it becomes this thread's uncaught
       // exception and the parent's `error` event. An unhandled rejection would

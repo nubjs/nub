@@ -104,7 +104,7 @@ pub fn compose_with_env_document(env: &str, main: &str) -> String {
 /// of its main document. A document Git left conflicted is not copied
 /// forward: the next package-manager sync re-resolves it instead.
 pub fn preserved_env_document(path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = crate::read_lockfile(path).ok()?;
     let env = split_env_document(&content).0?;
     let conflicted = env
         .lines()
@@ -264,7 +264,8 @@ pub fn render_package_manager_env(
         packages,
         snapshots,
     };
-    to_pnpm_yaml(&doc).map_err(|e| Error::parse(path, e.to_string()))
+    to_pnpm_yaml(&doc, aube_util::engine_context().pnpm_yaml_writer)
+        .map_err(|e| Error::parse(path, e.to_string()))
 }
 
 fn without_peers(key: &str) -> &str {

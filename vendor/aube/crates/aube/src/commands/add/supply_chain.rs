@@ -18,7 +18,6 @@ pub(super) async fn run_cli_name_gates(
         low_download_threshold,
         minimum_package_age_minutes,
         mut allowed_unpopular,
-        lockfile_dir,
         cache_dir,
     ) = crate::commands::with_settings_ctx_and_cli(&project_dir, setting_overrides, |ctx| {
         let policy = if aube_settings::resolved::paranoid(ctx) {
@@ -26,16 +25,15 @@ pub(super) async fn run_cli_name_gates(
         } else {
             aube_settings::resolved::advisory_check(ctx)
         };
-        Ok::<_, miette::Report>((
+        (
             policy,
             aube_settings::resolved::low_download_threshold(ctx),
             aube_settings::resolved::minimum_package_age(ctx),
             aube_settings::resolved::allowed_unpopular_packages(ctx).unwrap_or_default(),
-            crate::commands::install::resolve_active_lockfile_dir(&project_dir, &manifest, ctx)?,
             crate::commands::resolved_cache_dir_with_ctx(&project_dir, ctx),
-        ))
-    })?;
-    let locked_registry_names = locked_registry_names(&lockfile_dir, &manifest);
+        )
+    });
+    let locked_registry_names = locked_registry_names(&project_dir, &manifest);
     allowed_unpopular.extend(
         locked_registry_names
             .iter()
@@ -67,10 +65,10 @@ fn supply_chain_project_dir(cwd: &Path) -> std::path::PathBuf {
 }
 
 fn locked_registry_names(
-    lockfile_dir: &Path,
+    project_dir: &Path,
     manifest: &aube_manifest::PackageJson,
 ) -> BTreeSet<String> {
-    match aube_lockfile::parse_lockfile_with_kind(lockfile_dir, manifest) {
+    match aube_lockfile::parse_lockfile_with_kind(project_dir, manifest) {
         Ok((graph, _)) => graph
             .packages
             .values()
@@ -371,36 +369,6 @@ mod tests {
         assert_eq!(project_dir, tmp.path());
         assert_eq!(
             locked_registry_names(&project_dir, &manifest),
-            BTreeSet::from(["tiny-package".to_string()])
-        );
-    }
-
-    #[test]
-    fn configured_lockfile_dir_is_used_for_trusted_packages() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let lockfile_dir = tmp.path().join("locks");
-        std::fs::create_dir_all(&lockfile_dir).expect("create lockfile dir");
-        std::fs::write(tmp.path().join("package.json"), "{}\n").expect("write package.json");
-        std::fs::write(tmp.path().join(".npmrc"), "lockfile-dir=locks\n").expect("write .npmrc");
-        let manifest = aube_manifest::PackageJson::default();
-        let mut graph = aube_lockfile::LockfileGraph::default();
-        graph.packages.insert(
-            "tiny-package@1.0.0".to_string(),
-            aube_lockfile::LockedPackage {
-                name: "tiny-package".to_string(),
-                version: "1.0.0".to_string(),
-                ..Default::default()
-            },
-        );
-        aube_lockfile::write_lockfile(&lockfile_dir, &graph, &manifest).expect("write lockfile");
-
-        let active_dir = crate::commands::with_settings_ctx(tmp.path(), |ctx| {
-            crate::commands::install::resolve_active_lockfile_dir(tmp.path(), &manifest, ctx)
-        })
-        .expect("resolve active lockfile dir");
-        assert_eq!(active_dir, lockfile_dir.canonicalize().unwrap());
-        assert_eq!(
-            locked_registry_names(&active_dir, &manifest),
             BTreeSet::from(["tiny-package".to_string()])
         );
     }

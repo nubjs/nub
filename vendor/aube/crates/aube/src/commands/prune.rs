@@ -16,9 +16,10 @@
 //! `LockfileGraph` given a predicate. We then walk `node_modules/` and delete
 //! anything outside that set.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::LockedPackage;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -119,29 +120,9 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     // links direct deps alone, plus what it hoists into the root, so a package
     // that is both a direct devDep and a prod transitive loses its link on
     // `prune --prod`, as in pnpm.
-    //
-    // The install records the node-linker it actually used in the layout
-    // state; prefer it, because it reflects a `--node-linker=hoisted` CLI
-    // override that was never written to `.npmrc` (re-resolving settings
-    // here would miss it). Fall back to the settings when there is no state
-    // (a tree installed by another tool).
-    //
-    // A filtered install (`--prod`) writes no state, but it does record where a
-    // hoisted link put each package, which an isolated one doesn't.
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(cwd);
     let placements = crate::state::read_hoisted_placements(cwd, &modules_dir_name);
-    let hoisted = match crate::state::read_state_layout_linker(cwd) {
-        Some(linker) => matches!(linker, crate::state::InstallLayoutMode::Hoisted),
-        None => {
-            placements.is_some()
-                || super::with_settings_ctx(cwd, |ctx| {
-                    matches!(
-                        aube_settings::resolved::node_linker(ctx),
-                        aube_settings::resolved::NodeLinker::Hoisted
-                    )
-                })
-        }
-    };
+    let hoisted = super::tree_is_hoisted(cwd, placements.as_ref());
 
     // Per-importer set of top-level package names that should stay in
     // `<importer>/node_modules/`. Under the hoisted layout, union the full
@@ -310,7 +291,7 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
             .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
         let mut manifests = vec![(".".to_string(), manifest)];
-        manifests.extend(super::member_manifests(cwd, &members)?.0);
+        manifests.extend(super::member_manifests(cwd, &members)?);
         let declared = super::load_workspace_catalogs(cwd)?;
         super::with_settings_ctx(cwd, |ctx| {
             super::install::maybe_cleanup_unused_catalogs(

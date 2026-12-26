@@ -40,6 +40,23 @@ The project is `group/m/app`. The workspace in `group/m` doesn't list it.
 | lists `group/m/app` | outer workspace | `group/m/app` | `group/m/app` | outer workspace | `group/m/app` | `group/m` |
 | doesn't list it | `group/m/app` | `group/m/app` | `group/m/app` | refuses | `group/m/app` | `group/m` |
 
+## Workspaces that a project lists
+
+Yarn 4 also reads `workspaces` in the `package.json` of each project it finds, and takes what that lists into the same workspace, to any depth.
+
+```
+package.json                      # the workspace: lists packages/*
+packages/a/package.json           # lists inner/*
+packages/a/inner/x/package.json   # is-even 1.0.0
+packages/b/package.json           # depends on is-even 1.0.0
+```
+
+Yarn 4 links `packages/b` to `packages/a/inner/x`. npm, Bun, Yarn 1, and pnpm read the field in the root alone, so there the workspace has two projects and `is-even` comes from the registry. pnpm doesn't read a `pnpm-workspace.yaml` in `packages/a` for this either.
+
+A `yarn.lock` in `packages/a`, even an empty one, makes that folder a project of its own when Yarn 4 runs there. A run from the root still includes it. Measured with Yarn 4.9.2, npm 12.2.0, Bun 1.5.0, Yarn 1.22.22, and pnpm 9.15.9, 11.29.1, and 12.30.1.
+
+A `yarn.lock` still names a workspace after its folder is deleted or taken off the list. `yarn install --immutable` then fails, since what depended on it has to be resolved again.
+
 ## Which settings reach it
 
 A project that installs by itself mostly loses the workspace's settings with it: the registry, its token, the release age, and the build approvals.
@@ -59,12 +76,14 @@ With nothing applied, the project's private dependencies are looked up on the us
 Nub installs the project that the declared package manager would, by its release where that matters.
 
 - From `tools/x/src`, Nub installs `tools/x` for pnpm 11.27.1 and later too. That is the `node_modules` the code there loads from.
-- The workspace's registries, credentials, release age, trust policy, script settings, and build approvals still apply to an unlisted project. Leaving the member list doesn't lift them, and a private name never goes to the public registry because of it.
+- The workspace's registries, credentials, release age, trust policy, script settings, and build approvals still apply to an unlisted project. Leaving the member list doesn't lift them, and a private name never goes to the public registry because of it. `linkWorkspacePackages` in the workspace's `bunfig.toml` doesn't apply, because it only says how the workspace's projects depend on each other.
 - A `pnpm-workspace.yaml` in the project doesn't lift them either, unless it lists projects of its own. pnpm saves build approvals and catalogs in that file. What it sets ranks above the workspace's settings.
 - A Yarn 4 project is refused, as Yarn does.
+- In a Yarn 4 project, an install covers the projects that a project lists. It starts from the outermost workspace, or from the nearest one with a `yarn.lock`. `nub pm use` refuses a switch to a package manager that would leave them out.
+- An entry in a Yarn 4 lockfile for a workspace that nothing lists counts for nothing, so a frozen install refuses the lockfile if something depends on it.
 - Only package-manager commands follow this rule. A script run in an unlisted project still gets the workspace's commands, `nub.jsonc`, and Node version. With a `pnpm-workspace.yaml` in the project, it finds only the project's own commands.
 
-The rule is `WorkspaceRule` in `vendor/aube/crates/aube-manifest/src/workspace.rs`. The settings an unlisted project keeps are listed in `vendor/aube/crates/aube-settings/src/inherit.rs`.
+The rule is `WorkspaceRule` in `vendor/aube/crates/aube-manifest/src/workspace.rs`, and `packages_matching_in_turn` in `vendor/aube/crates/aube-workspace/src/lib.rs` finds what the projects list. The settings an unlisted project keeps are listed in `vendor/aube/crates/aube-settings/src/inherit.rs`.
 
 ## Changelog
 
@@ -72,3 +91,4 @@ Every revision to this document, with the date and what changed.
 
 - 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a `pnpm-workspace.yaml` in the unlisted project does to the workspace's settings.
+- 2026-12-24 — Added the workspaces that a project lists itself.

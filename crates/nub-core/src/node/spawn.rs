@@ -138,7 +138,7 @@ pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::proces
     const MAX_RETRIES: u32 = 5;
     let mut attempt = 0u32;
     loop {
-        match cmd.spawn() {
+        match nub_given_files::start(|| cmd.spawn()) {
             Ok(child) => return Ok(child),
             Err(e) => {
                 // std decodes EAGAIN as `WouldBlock` and ENOMEM as `OutOfMemory`.
@@ -351,6 +351,7 @@ pub fn cmd_shim_for(program: &Path) -> &'static [&'static str] {
 /// In compat mode, spawns Node with only the user's args — no flag
 /// injection, no preloads, no PATH shim.
 pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
+    super::headers::before_launch(config.node, config.user_args);
     // With an external env owner, the loader goes in FRONT of Node rather than
     // inside it: `<loader> run --path <dir> -- <node> …`. That is its full-capability
     // mode — it owns resolution and pipes the child's streams through its own

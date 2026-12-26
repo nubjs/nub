@@ -515,6 +515,8 @@ pub struct NativeAddons {
     /// Every external this bundle kept: the specifier, who named it, and the install
     /// that importer resolves.
     external_edges: Mutex<BTreeSet<(String, String, PathBuf)>>,
+    /// The subpaths this bundle names of each package it left out, by real directory.
+    reached_subpaths: Mutex<BTreeMap<PathBuf, BTreeSet<String>>>,
 }
 
 impl NativeAddons {
@@ -542,6 +544,7 @@ impl NativeAddons {
             stranded: Mutex::new(own_installs.keys().cloned().collect()),
             own_installs,
             external_edges: Mutex::new(BTreeSet::new()),
+            reached_subpaths: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -594,7 +597,18 @@ impl NativeAddons {
         // A bundled package is placed as if its code had moved, so a closure that
         // ships as files after all needs walking again: each member now looks up its
         // dependencies from its own directory.
-        if !plan_closure(&walk.members, closure, payload)? {
+        let reached = self
+            .reached_subpaths
+            .lock()
+            .map(|reached| reached.clone())
+            .unwrap_or_default();
+        if !plan_closure(
+            &walk.members,
+            &self.forced_bundled,
+            &reached,
+            closure,
+            payload,
+        )? {
             walk = self.walk_closure(root, anchor, &seed_at, caller, true)?;
         }
         let Walk {
@@ -932,9 +946,7 @@ impl NativeAddons {
     }
 
     fn is_external(&self, specifier: &str) -> bool {
-        self.external
-            .iter()
-            .any(|package| super::bundle::is_package_specifier(specifier, package))
+        super::bundle::flagged(&self.external, specifier).is_some()
     }
 
     /// `--unbundled` names nothing in the build reached, resolved from the entry
@@ -1008,7 +1020,9 @@ impl NativeAddons {
             .unwrap_or_default();
         for (importer, target) in bundled {
             let name = super::closure::package_of(&target);
-            if self.forced_bundled.iter().any(|n| n == name) || self.is_external(name) {
+            if super::bundle::flagged(&self.forced_bundled, name).is_some()
+                || self.is_external(name)
+            {
                 continue;
             }
             if let Some(root) = resolve_package_root(Path::new(&importer), name) {
@@ -1065,8 +1079,7 @@ impl NativeAddons {
         selected: &Selected,
         entry: &Path,
         external: Option<&SharedPluginable>,
-        minify: bool,
-        keep_names: bool,
+        shape: super::closure::Shape,
     ) -> Result<(Payload, super::closure::Bundled)> {
         if let Ok(mut unbundled) = self.unbundled.lock() {
             unbundled.clone_from(&selected.roots);
@@ -1119,7 +1132,7 @@ impl NativeAddons {
             }
             self.materialise_root(&root, Some(at), &caller, &mut payload, &mut closure)?;
         }
-        let bundled = super::closure::bundle(&closure, external, minify, keep_names)?;
+        let bundled = super::closure::bundle(&closure, external, shape)?;
         Ok((payload, bundled))
     }
 
@@ -1131,8 +1144,7 @@ impl NativeAddons {
         chunks: &mut [super::bundle::BundledFile],
         entry: &Path,
         external: Option<&SharedPluginable>,
-        minify: bool,
-        keep_names: bool,
+        shape: super::closure::Shape,
     ) -> Result<PlannedNative> {
         let seeds = self
             .seeds
@@ -1156,8 +1168,7 @@ impl NativeAddons {
         // files, since that moves whatever it depends on. Each round adds a package,
         // and a closure with none left to add has no chunks to get wrong.
         let (mut payload, closure_files) = loop {
-            let (payload, bundled) =
-                self.plan_closures(&selected, entry, external, minify, keep_names)?;
+            let (payload, bundled) = self.plan_closures(&selected, entry, external, shape)?;
             let stranded = payload.stranded_by(&bundled.imports);
             let mut known = self
                 .stranded
@@ -1177,6 +1188,7 @@ impl NativeAddons {
             }
         };
 
+        let mut dropped = Vec::new();
         for seed in seeds.values() {
             let token = seed.token.as_bytes();
             if !chunks
@@ -1193,7 +1205,7 @@ impl NativeAddons {
             debug_assert_eq!(planned.token.len(), planned.digest.len());
             // Only for a survivor: an island whose wrapper was shaken out ships
             // nothing, so its missing companions cannot fail anything.
-            warn_dropped_edges(&seed.source, &planned.dropped);
+            dropped.push((seed.source.clone(), planned.dropped));
             for chunk in chunks.iter_mut() {
                 replace_bytes(
                     &mut chunk.bytes,
@@ -1224,6 +1236,7 @@ impl NativeAddons {
             .collect();
         Ok(PlannedNative {
             placed,
+            dropped,
             files: payload
                 .files
                 .into_iter()
@@ -1253,7 +1266,8 @@ impl NativeAddons {
         // bundle, so a subpath of it has nothing to be inlined from. `--bundled` still
         // wins, and leaves two installs to claim one directory.
         let package = super::closure::package_of(specifier);
-        if !self.own_installs.is_empty() && !self.forced_bundled.iter().any(|n| n == package) {
+        let forced_bundled = super::bundle::flagged(&self.forced_bundled, specifier).is_some();
+        if !self.own_installs.is_empty() && !forced_bundled {
             let moved = resolve_package_root(Path::new(importer), package).and_then(|root| {
                 let real = std::fs::canonicalize(&root).ok()?;
                 let dependency = self.own_installs.get(&real)?;
@@ -1261,11 +1275,16 @@ impl NativeAddons {
             });
             if let Some((root, dependency)) = moved {
                 let reason = crate::compile::unbundlable::Reason::OwnInstall(dependency.clone());
-                self.record_external(package, importer, root, &reason);
+                self.record_external(package, specifier, importer, root, &reason);
                 return true;
             }
         }
-        let Some(root) = resolve_package_root(Path::new(importer), specifier) else {
+        // The flag names a package, so it covers every subpath of it that Node runs as
+        // code. A data file is inlined, since it loads nothing from where it sits.
+        let forced = super::bundle::flagged(&self.forced_unbundled, specifier)
+            .filter(|_| super::closure::is_code(specifier));
+        let named = if forced.is_some() { package } else { specifier };
+        let Some(root) = resolve_package_root(Path::new(importer), named) else {
             return false;
         };
         let Some(manifest) = read_package_json(&root) else {
@@ -1275,12 +1294,12 @@ impl NativeAddons {
         // INTO the bundle is checked first: a false positive costs that package
         // its tree-shaking for no reason, and the alternative to a flag is waiting
         // on a nub release.
-        if self.forced_bundled.iter().any(|n| n == specifier) {
+        if forced_bundled {
             return false;
         }
-        let reason = if self.forced_unbundled.iter().any(|n| n == specifier) {
+        let reason = if let Some(flag) = forced {
             if let Ok(mut seen) = self.forced_seen.lock() {
-                seen.insert(specifier.to_string());
+                seen.insert(flag.clone());
             }
             crate::compile::unbundlable::Reason::Forced
         } else {
@@ -1289,19 +1308,27 @@ impl NativeAddons {
                 None => return false,
             }
         };
-        self.record_external(specifier, importer, root, &reason);
+        self.record_external(named, specifier, importer, root, &reason);
         true
     }
 
     fn record_external(
         &self,
         package: &str,
+        specifier: &str,
         importer: &str,
         root: PathBuf,
         reason: &crate::compile::unbundlable::Reason,
     ) {
         if let Ok(mut edges) = self.external_edges.lock() {
             edges.insert((package.to_string(), importer.to_string(), root.clone()));
+        }
+        if let (Some(subpath), Ok(mut reached)) = (
+            specifier[package.len()..].strip_prefix('/'),
+            self.reached_subpaths.lock(),
+        ) {
+            let real = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            reached.entry(real).or_default().insert(subpath.to_string());
         }
         if let Ok(mut roots) = self.unbundled.lock() {
             roots.insert(root, format!("{package} — {}", reason.describe()));
@@ -1378,13 +1405,13 @@ impl NativeAddons {
         // Recorded as REACHED, or `unreached_forced_unbundled` would report a name
         // that did its job: a closure member is never resolved by the bundler, so
         // it can only ever be seen here.
-        if self.forced_unbundled.iter().any(|n| n == name) {
+        if let Some(flag) = super::bundle::flagged(&self.forced_unbundled, name) {
             if let Ok(mut seen) = self.forced_seen.lock() {
-                seen.insert(name.to_string());
+                seen.insert(flag.clone());
             }
             return true;
         }
-        if self.forced_bundled.iter().any(|n| n == name) {
+        if super::bundle::flagged(&self.forced_bundled, name).is_some() {
             return false;
         }
         if self.stranded.lock().is_ok_and(|stranded| {
@@ -1442,6 +1469,26 @@ pub struct PlannedNative {
     pub summaries: Vec<String>,
     /// Each package directory in the payload, and the installed one it came from.
     pub placed: Vec<(String, PathBuf)>,
+    /// What each addon left out, for [`Self::warn_dropped`].
+    dropped: Vec<(PathBuf, Vec<DroppedEdge>)>,
+}
+
+impl PlannedNative {
+    pub fn none() -> Self {
+        Self {
+            files: Vec::new(),
+            summaries: Vec::new(),
+            placed: Vec::new(),
+            dropped: Vec::new(),
+        }
+    }
+
+    /// Kept apart from planning, which a build can do more than once.
+    pub fn warn_dropped(&self) {
+        for (addon, dropped) in &self.dropped {
+            warn_dropped_edges(addon, dropped);
+        }
+    }
 }
 
 /// Whether the package reaches the filesystem by a path it builds at run time, in
@@ -1770,20 +1817,25 @@ fn collision(at: &str, held: &Holder, other: &Holder) -> anyhow::Error {
 /// Turn one walked closure into a bundling plan, writing the stub manifests that
 /// let Node resolve what the plan replaces.
 ///
-/// Returns false, having written nothing, on either refusal — a package whose
+/// Returns false, having written nothing, on any refusal — a package whose
 /// specifiers cannot be enumerated, or one named through a subpath no `.js` file
-/// can answer. The whole closure then ships as files. Partial is not an option: a
+/// can answer, or through one whose file reads its own package. The whole closure then
+/// ships as files. Partial is not an option: a
 /// stub set missing one entry produces a binary that builds clean and dies on the
 /// machine it ships to, which is the one failure this pipeline exists to avoid.
 fn plan_closure(
     members: &[Member],
+    forced_bundled: &[String],
+    reached: &BTreeMap<PathBuf, BTreeSet<String>>,
     closure: &mut super::closure::Plan,
     payload: &mut Payload,
 ) -> Result<bool> {
     let mut named: Vec<(usize, String, super::closure::Uses)> = Vec::new();
     let mut refuse = false;
+    let none = BTreeSet::new();
     for (index, member) in members.iter().enumerate().filter(|(_, m)| m.verbatim) {
-        match super::closure::boundary_specifiers(&member.dir) {
+        let reached = reached.get(&member.real).unwrap_or(&none);
+        match super::closure::boundary_specifiers(&member.dir, reached) {
             Some(found) => named.extend(found.into_iter().map(|(s, u)| (index, s, u))),
             None => refuse = true,
         }
@@ -1821,7 +1873,11 @@ fn plan_closure(
         if member.verbatim {
             continue;
         }
-        if !super::closure::answerable(&specifier, uses) {
+        let subpath = specifier[package.len()..].trim_start_matches('/');
+        let reads_an_asset = !subpath.is_empty()
+            && super::bundle::flagged(forced_bundled, &specifier).is_none()
+            && super::unbundlable::subpath_reads_an_asset(&member.dir, subpath);
+        if reads_an_asset || !super::closure::answerable(&specifier, uses) {
             refuse = true;
             break;
         }

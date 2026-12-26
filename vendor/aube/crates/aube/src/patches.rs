@@ -5,10 +5,12 @@
 //! tracked as `{ "name@version": "patches/name@version.patch" }`.
 //! Sources are Bun's top-level `patchedDependencies`, the
 //! `pnpm.patchedDependencies` / `aube.patchedDependencies` of `package.json`,
-//! and the workspace file's. Of the last two, `aube_util::PnpmSettings`
-//! says which one a pnpm project's major reads.
+//! and the workspace file's. Which of the last two counts in a pnpm project is
+//! settled where they are parsed: see `aube_manifest::workspace::yaml_setting_counts`.
 
-use miette::{Context, IntoDiagnostic, Result, miette};
+use crate::diagnostic::IntoDiagnostic;
+use aube_lockfile::patch_groups::{PatchNames, resolve_patched_by_version};
+use miette::{Context, Result, miette};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,8 @@ pub struct ResolvedPatch {
     /// lockfile's `patchedDependencies:` block records.
     pub rel: String,
     pub content: String,
+    /// sha512 of the file as it is, which is what npm records.
+    pub integrity: String,
 }
 
 impl ResolvedPatch {
@@ -79,8 +83,8 @@ pub(crate) fn is_safe_patch_rel(rel: &str) -> bool {
 }
 
 /// Validate a `patchedDependencies` key's shape, rejecting only a
-/// non-`*` selector that is neither a valid semver range nor a
-/// `<protocol>:` source identity (pnpm's `PATCH_NON_SEMVER_RANGE`).
+/// non-`*` selector that is neither a valid semver range nor an
+/// address (pnpm's `PATCH_NON_SEMVER_RANGE`).
 /// Every other shape — exact, range, `*`, bare name, and a bun-style
 /// `name@github:owner/repo#sha` — is accepted; mapping the key to
 /// concrete resolved versions is [`aube_lockfile::patch_groups`]'s job.
@@ -138,6 +142,26 @@ pub fn load_patches_for_linker(
     graph: &aube_lockfile::LockfileGraph,
 ) -> Result<(aube_linker::Patches, BTreeMap<String, String>)> {
     let resolved = load_resolved_patches_cached(cwd, &graph.patched_dependencies)?;
+    if graph.stacked_patches.is_empty() {
+        return resolve_patches_against_graph(&resolved, graph);
+    }
+    let mut resolved = BTreeMap::clone(&resolved);
+    for (key, files) in &graph.stacked_patches {
+        let first = graph.patched_dependencies.get(key);
+        // What the project declares itself counts instead of Yarn's.
+        let Some(patch) = resolved.get_mut(key).filter(|it| Some(&it.rel) == first) else {
+            continue;
+        };
+        for file in files {
+            let next = resolve_patch_entries(cwd, [(key.clone(), file.clone())].into())?;
+            for next in next.values() {
+                if !patch.content.ends_with('\n') {
+                    patch.content.push('\n');
+                }
+                patch.content.push_str(&next.content);
+            }
+        }
+    }
     resolve_patches_against_graph(&resolved, graph)
 }
 
@@ -192,9 +216,8 @@ fn resolve_patches_against_graph(
     resolved: &BTreeMap<String, ResolvedPatch>,
     graph: &aube_lockfile::LockfileGraph,
 ) -> Result<(aube_linker::Patches, BTreeMap<String, String>)> {
-    let by_version =
-        aube_lockfile::patch_groups::resolve_patched_by_version(resolved, &graph.packages)
-            .map_err(map_patch_resolve_err)?;
+    let by_version = resolve_patched_by_version(resolved, &graph.packages, patch_names())
+        .map_err(map_patch_resolve_err)?;
     let mut patches = aube_linker::Patches::new();
     let mut hashes = BTreeMap::new();
     for (spec, patch) in by_version {
@@ -313,6 +336,7 @@ fn resolve_patch_entries(
                 path,
                 rel,
                 content,
+                integrity: aube_store::sha512_integrity(&raw),
             },
         );
     }
@@ -394,20 +418,120 @@ pub fn effective_patch_config(
     cwd: &Path,
 ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
     let resolved = load_patches_with_lockfile_entries(cwd, &BTreeMap::new())?;
+    Ok(paths_and_hashes(&resolved))
+}
+
+fn paths_and_hashes(
+    resolved: &BTreeMap<String, ResolvedPatch>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut paths = BTreeMap::new();
     let mut hashes = BTreeMap::new();
     for patch in resolved.values() {
         paths.insert(patch.key.clone(), patch.rel.clone());
         hashes.insert(patch.key.clone(), patch.content_hash());
     }
-    Ok((paths, hashes))
+    (paths, hashes)
+}
+
+/// In a project whose npm patches packages itself, as 12 and later do, whether it pins
+/// such a one. npm began that along with `packageExtensions`, so what says which npm it is
+/// for these ([`aube_util::EngineContext::manifest_extensions`]) says it here.
+fn npm_with_patches() -> Option<bool> {
+    let context = aube_util::engine_context();
+    let npm = context.manifest_extensions.as_ref()?;
+    (npm.dialect == aube_util::ExtensionDialect::Npm).then_some(npm.is_pinned)
+}
+
+/// The name by which the project's patches find a package that has an alias.
+pub(crate) fn patch_names() -> PatchNames {
+    if npm_with_patches().is_some() {
+        PatchNames::Folder
+    } else {
+        PatchNames::Registry
+    }
+}
+
+/// What npm 12 records of the patch of each package, by dep path. It patches only what a
+/// registry gives it.
+fn npm_patches(
+    resolved: &BTreeMap<String, ResolvedPatch>,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Result<BTreeMap<String, aube_lockfile::NpmPatch>> {
+    let record = |patch: &ResolvedPatch| aube_lockfile::NpmPatch {
+        path: patch.rel.clone(),
+        integrity: patch.integrity.clone(),
+    };
+    let records = resolved.iter().map(|(key, it)| (key.clone(), record(it)));
+    let by_version =
+        resolve_patched_by_version(&records.collect(), &graph.packages, PatchNames::Folder)
+            .map_err(map_patch_resolve_err)?;
+    let packages = graph.packages.iter();
+    Ok(packages
+        .filter(|(_, pkg)| pkg.local_source.is_none())
+        .filter_map(|(path, pkg)| Some((path.clone(), pkg.lookup_patch(&by_version)?.1.clone())))
+        .collect())
+}
+
+/// Whether the patches recorded in `graph`, read from the project's `kind` lockfile, are
+/// those of the project. For `frozen` see [`npm_patch_drift`].
+pub(crate) fn patch_drift(
+    cwd: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+    kind: aube_lockfile::LockfileKind,
+    frozen: bool,
+) -> Result<aube_lockfile::DriftStatus> {
+    let resolved = load_patches_with_lockfile_entries(cwd, &BTreeMap::new())?;
+    if kind.is_npm() {
+        return npm_patch_drift(&resolved, graph, frozen);
+    }
+    let (paths, hashes) = paths_and_hashes(&resolved);
+    Ok(graph.check_patched_dependencies_drift(kind, &paths, &hashes))
+}
+
+/// `npm ci` compares the patch of each package, its path too.
+///
+/// An npm before 12 drops the record, and earlier versions of this tool wrote none. So
+/// where the project doesn't rule these out, a `frozen` install takes a lockfile without a
+/// single one, and the next plain install writes them.
+fn npm_patch_drift(
+    resolved: &BTreeMap<String, ResolvedPatch>,
+    graph: &aube_lockfile::LockfileGraph,
+    frozen: bool,
+) -> Result<aube_lockfile::DriftStatus> {
+    let Some(is_pinned) = npm_with_patches() else {
+        return Ok(aube_lockfile::DriftStatus::Fresh);
+    };
+    let mut packages = graph.packages.values();
+    if frozen && !is_pinned && packages.all(|pkg| pkg.npm_patch.is_none()) {
+        return Ok(aube_lockfile::DriftStatus::Fresh);
+    }
+    npm_records_drift(resolved, graph)
+}
+
+fn npm_records_drift(
+    resolved: &BTreeMap<String, ResolvedPatch>,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Result<aube_lockfile::DriftStatus> {
+    let wanted = npm_patches(resolved, graph)?;
+    for (dep_path, pkg) in &graph.packages {
+        let (name, recorded) = (pkg.spec_key(), pkg.npm_patch.as_deref());
+        let reason = match (recorded, wanted.get(dep_path)) {
+            (recorded, wanted) if recorded == wanted => continue,
+            (None, _) => format!("the lockfile doesn't record the patch of {name}"),
+            (_, None) => format!("package.json no longer has the patch of {name}"),
+            _ => format!("the patch of {name} changed since the lockfile was written"),
+        };
+        return Ok(aube_lockfile::DriftStatus::Stale { reason });
+    }
+    Ok(aube_lockfile::DriftStatus::Fresh)
 }
 
 /// Record the project's patch configuration on a freshly resolved
 /// graph so the lockfile writers emit it the way the owning package
 /// manager does: pnpm 10's `patchedDependencies: { hash, path }` block
 /// plus `(patch_hash=…)` dep-path suffixes, bun's path-form
-/// `patchedDependencies` block. The config — Bun's top-level
+/// `patchedDependencies` block, npm 12's record in each patched package's
+/// entry. The config — Bun's top-level
 /// `patchedDependencies`, `pnpm.patchedDependencies` /
 /// `aube.patchedDependencies`, then workspace yaml — *replaces*
 /// whatever the graph carried: it is the user's intent, and keeping
@@ -420,14 +544,15 @@ pub fn record_patches_on_graph(
     graph: &mut aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
 ) -> Result<()> {
-    let (mut paths, mut hashes) = effective_patch_config(cwd)?;
+    let resolved = load_patches_with_lockfile_entries(cwd, &BTreeMap::new())?;
+    let (mut paths, mut hashes) = paths_and_hashes(&resolved);
     // Surface a range CONFLICT (two ranges matching one resolved
     // version) here at resolve time — the earliest, most uniform gate,
     // matching pnpm's "raise during config grouping". Without it the
     // conflict would only surface later at link / write, and a
     // `--lockfile-only` no-op write could suppress it entirely. An
-    // invalid range already errored inside `effective_patch_config`.
-    aube_lockfile::patch_groups::resolve_patched_by_version(&paths, &graph.packages)
+    // invalid range already errored when the patches were read.
+    resolve_patched_by_version(&paths, &graph.packages, patch_names())
         .map_err(map_patch_resolve_err)?;
     let unused = verify_patches_used(cwd, &paths, graph, kind)?;
     // Bun records only the patches that match an installed package.
@@ -439,7 +564,99 @@ pub fn record_patches_on_graph(
     }
     graph.patched_dependencies = paths;
     graph.patched_dependency_hashes = hashes;
+    record_npm_patches(&resolved, graph, kind)
+}
+
+/// Give each package in `graph` what npm 12 records of its patch, if a lockfile of this
+/// `kind` has that in the project.
+fn record_npm_patches(
+    resolved: &BTreeMap<String, ResolvedPatch>,
+    graph: &mut aube_lockfile::LockfileGraph,
+    kind: aube_lockfile::LockfileKind,
+) -> Result<()> {
+    let mut records = if kind.is_npm() && npm_with_patches().is_some() {
+        npm_patches(resolved, graph)?
+    } else {
+        BTreeMap::new()
+    };
+    for (dep_path, pkg) in &mut graph.packages {
+        pkg.npm_patch = records.remove(dep_path).map(Box::new);
+    }
     Ok(())
+}
+
+/// Complete the patches in `graph`, a lockfile read for a `target` one, that the project at
+/// `cwd` declares as well. A `bun.lock` has the path of each, the newer pnpm's lockfile its
+/// hash, the older one's both, and npm's has them with the packages. One that only the
+/// lockfile or the project has stays as it is, and so does another path, so a frozen install
+/// refuses them.
+pub(crate) fn complete_recorded_patches(
+    cwd: &Path,
+    graph: &mut aube_lockfile::LockfileGraph,
+    target: aube_lockfile::LockfileKind,
+) {
+    // A patch that can't be read is the next install's error.
+    let Ok(mut resolved) = load_patches_with_lockfile_entries(cwd, &BTreeMap::new()) else {
+        return;
+    };
+    let (paths, hashes) = paths_and_hashes(&resolved);
+    let is_from_npm_12 = graph.packages.values().any(|pkg| pkg.npm_patch.is_some());
+    let npms = is_from_npm_12.then(|| npm_records_drift(&resolved, graph));
+    if let Some(Ok(aube_lockfile::DriftStatus::Fresh)) = npms {
+        graph.patched_dependencies = paths;
+        graph.patched_dependency_hashes = hashes;
+        return;
+    }
+    let recorded = graph.patched_dependencies.keys();
+    let recorded: Vec<String> = recorded
+        .chain(graph.patched_dependency_hashes.keys())
+        .cloned()
+        .collect();
+    for key in recorded {
+        let (Some(path), Some(hash)) = (paths.get(&key), hashes.get(&key)) else {
+            continue;
+        };
+        let known = graph.patched_dependencies.entry(key.clone());
+        if known.or_insert_with(|| path.clone()) == path {
+            let known = graph.patched_dependency_hashes.entry(key);
+            known.or_insert_with(|| hash.clone());
+        }
+    }
+    let recorded = (
+        &graph.patched_dependencies,
+        &graph.patched_dependency_hashes,
+    );
+    resolved.retain(|key, _| {
+        recorded.0.get(key) == paths.get(key) && recorded.1.get(key) == hashes.get(key)
+    });
+    if let Err(error) = record_npm_patches(&resolved, graph, target) {
+        tracing::debug!("npm's records of the patches left out: {error}");
+    }
+}
+
+/// Reject a `yarn.lock` with patches of the project that its config doesn't declare for the
+/// other package managers. `package.json` has these in Yarn's `patch:` ranges, which none of
+/// them reads, and an import leaves it as it is.
+pub fn refuse_yarn_patches(cwd: &Path, graph: &aube_lockfile::LockfileGraph) -> Result<()> {
+    graph
+        .check_for_stacked_patches()
+        .map_err(|why| miette!("{why}"))?;
+    let (declared, _) = effective_patch_config(cwd)?;
+    let patches = graph.patched_dependencies.iter();
+    let undeclared: Vec<_> = patches
+        .filter(|(key, file)| declared.get(*key) != Some(file))
+        .map(|(key, file)| format!("{key} ({file})"))
+        .collect();
+    if undeclared.is_empty() {
+        return Ok(());
+    }
+    Err(miette!(
+        "package.json has these patches as Yarn's `patch:` ranges, which pnpm can't read, and \
+         an import doesn't change it:\n  {}\nRun `{}` instead. It moves them to \
+         patchedDependencies and converts the lockfile.",
+        undeclared.join("\n  "),
+        aube_util::cmd("pm use pnpm")
+    ))
 }
 
 /// pnpm's `verifyPatches`: a declared `patchedDependencies` key that
@@ -459,12 +676,21 @@ fn verify_patches_used(
     graph: &aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
 ) -> Result<Vec<String>> {
+    // `bun.lock` has an address for the version of an archive or a git package, and Bun's key
+    // for its patch has the same.
+    let as_locked = if kind == aube_lockfile::LockfileKind::Bun && !paths.is_empty() {
+        let manifest = aube_manifest::PackageJson::from_path(&cwd.join("package.json")).ok();
+        manifest.and_then(|it| aube_lockfile::as_locked(cwd, graph, &it, kind).ok())
+    } else {
+        None
+    };
     let unused = aube_lockfile::patch_groups::unused_patch_keys(
         paths.keys().map(String::as_str),
-        &graph.packages,
+        &as_locked.as_ref().unwrap_or(graph).packages,
+        patch_names(),
     )
-    // An invalid range is `effective_patch_config`'s error to raise, and
-    // it already did; nothing here can add to it.
+    // An invalid range is an error where the patches are read; nothing here
+    // can add to it.
     .unwrap_or_default();
     let keys: Vec<String> = unused.iter().map(|u| u.source_key.to_string()).collect();
     if keys.is_empty() {
@@ -570,7 +796,7 @@ fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
         .get_mut("patchedDependencies")
         .and_then(serde_json::Value::as_object_mut)
     {
-        let removed = patched.remove(key).is_some();
+        let removed = patched.shift_remove(key).is_some();
         if removed {
             remove_empty_map = patched.is_empty();
         }
@@ -579,7 +805,7 @@ fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
         false
     };
     if remove_empty_map {
-        obj.remove("patchedDependencies");
+        obj.shift_remove("patchedDependencies");
     }
     if *obj == before {
         return Ok(removed);
@@ -688,6 +914,7 @@ mod tests {
             path: PathBuf::from("patches/ms@2.1.3.patch"),
             rel: "patches/ms@2.1.3.patch".into(),
             content: content.into(),
+            integrity: String::new(),
         }
     }
 
@@ -767,11 +994,22 @@ mod tests {
             std::fs::write(dir.path().join("package.json"), json).unwrap();
         };
         let mut graph = aube_lockfile::LockfileGraph {
+            importers: [(
+                ".".to_string(),
+                vec![aube_lockfile::DirectDep {
+                    name: "is-number".into(),
+                    dep_path: "is-number@6.0.0".into(),
+                    dep_type: aube_lockfile::DepType::Production,
+                    specifier: Some("6.0.0".into()),
+                }],
+            )]
+            .into(),
             packages: [(
                 "is-number@6.0.0".to_string(),
                 aube_lockfile::LockedPackage {
                     name: "is-number".into(),
                     version: "6.0.0".into(),
+                    dep_path: "is-number@6.0.0".into(),
                     ..Default::default()
                 },
             )]

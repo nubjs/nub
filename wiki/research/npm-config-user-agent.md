@@ -99,6 +99,8 @@ Nub sets a role-aware `npm_config_user_agent` on `nub run`, on install lifecycle
 
 In a nub-identity project the leading token is Nub's own — `nub/<version> npm/? node/<v> <platform>`, the shape yarn-berry uses for its `npm/?` placeholder — so scaffolders that match the token against a whitelist (create-next-app, the `package-manager-detector` family) fall back to npm's next-step commands until they recognize `nub`, while name-generic detectors (create-vite) print `nub` commands. In a compat project the incumbent's token leads, so every detector prints the incumbent's commands, which Nub's pnpm-compatible grammar runs as written. The honest lead is the deliberate choice: an incumbent-shaped token in a nub-identity project would advertise a package manager that is not there.
 
+A project with no declared package manager and no lockfile is pnpm's if it has a file that only pnpm reads, such as `pnpm-workspace.yaml`, and Nub's otherwise. The first install picks its lockfile the same way ([[crates/nub-cli/src/pm_engine/mod.rs#is_truly_fresh_project]]), so scripts see the same agent before it, during it, and after it.
+
 ## Changelog
 
 Two revisions, both 2026-06-30: the initial audit, then the exec-surface correction that found three bin-exec routes rather than one.
@@ -106,3 +108,4 @@ Two revisions, both 2026-06-30: the initial audit, then the exec-surface correct
 - 2026-06-30 — **Exec-surface correction (#260).** Empirical build showed the bin-exec surface is THREE routes, not the single `apply_exec_augmentation` the initial write-up named: `nub exec`/`nubx` split into a node-bin branch (`run_file_in_dir`) and a non-node branch (`apply_exec_augmentation`) under `launch_bin`, and `nub x`/`nub dlx`/`nub create` route through the aube engine's `exec_bin` — all three left `npm_config_user_agent` unset. PR #260 fixes the `nub exec`/`nubx` routes (both branches, reusing `run_lifecycle_ua_product` + a shared `scripts::user_agent_string`); the engine dlx path stays open as an aube-side follow-up. Gap 2 (nub/-lead misdetection) unchanged.
 - 2026-06-30 — Initial write-up. Audited nub's `npm_config_user_agent` across run/lifecycle/exec vs npm 11.13.0 / pnpm 10.15.1 / yarn 1.13.0 / bun 1.3.14, and consumer behavior in package-manager-detector 1.6.0 / create-next-app / create-vite. Found (1) exec-path (`nub x`/`dlx`/`nubx`) sets nothing — parity gap; (2) nub-identity UA leads with unrecognized `nub/` → misdetected as npm by the whitelist-detector family (create-vite is the raw-passthrough exception).
 - 2026-08-28 — Trimmed to the measured findings and current behavior.
+- 2026-12-24 — Added what a project without a lockfile gets.

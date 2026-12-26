@@ -30,7 +30,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// `sha256-<base64>` of `bytes`, matching pnpm's `createHash(...).
@@ -47,7 +46,7 @@ fn sha256_base64_prefixed(bytes: &[u8]) -> String {
 /// yields `undefined` for an empty/absent object and the lockfile field
 /// is omitted. Otherwise serializes the object exactly as `object-hash`
 /// does under pnpm's options and hashes the result.
-pub fn package_extensions_checksum(extensions: &BTreeMap<String, Value>) -> Option<String> {
+pub fn package_extensions_checksum(extensions: &serde_json::Map<String, Value>) -> Option<String> {
     if extensions.is_empty() {
         return None;
     }
@@ -273,7 +272,7 @@ mod tests {
     use super::*;
 
     /// Build a `packageExtensions`-shaped map from a JSON object string.
-    fn pe(json: &str) -> BTreeMap<String, Value> {
+    fn pe(json: &str) -> serde_json::Map<String, Value> {
         match serde_json::from_str::<Value>(json).expect("valid JSON") {
             Value::Object(m) => m.into_iter().collect(),
             other => panic!("expected JSON object, got {other:?}"),
@@ -282,7 +281,7 @@ mod tests {
 
     #[test]
     fn package_extensions_empty_is_none() {
-        assert_eq!(package_extensions_checksum(&BTreeMap::new()), None);
+        assert_eq!(package_extensions_checksum(&serde_json::Map::new()), None);
     }
 
     // Each vector below was produced by the real `object-hash` npm

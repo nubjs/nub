@@ -36,6 +36,7 @@ pub const ERR_AUBE_REGISTRY_ERROR: &str = "ERR_AUBE_REGISTRY_ERROR";
 pub const ERR_AUBE_UNKNOWN_CATALOG: &str = "ERR_AUBE_UNKNOWN_CATALOG";
 pub const ERR_AUBE_UNKNOWN_CATALOG_ENTRY: &str = "ERR_AUBE_UNKNOWN_CATALOG_ENTRY";
 pub const ERR_AUBE_BLOCKED_EXOTIC_SUBDEP: &str = "ERR_AUBE_BLOCKED_EXOTIC_SUBDEP";
+pub const ERR_AUBE_SOURCE_NOT_ALLOWED: &str = "ERR_AUBE_SOURCE_NOT_ALLOWED";
 pub const ERR_AUBE_TRUST_DOWNGRADE: &str = "ERR_AUBE_TRUST_DOWNGRADE";
 pub const ERR_AUBE_TRUST_MISSING_TIME: &str = "ERR_AUBE_TRUST_MISSING_TIME";
 // `#[rustfmt::skip]` keeps the long names on a single visual line so the
@@ -80,6 +81,7 @@ pub const ERR_AUBE_STORE_PRUNE_FAILED: &str = "ERR_AUBE_STORE_PRUNE_FAILED";
 
 // ── linker ──────────────────────────────────────────────────────────
 pub const ERR_AUBE_LINK_FAILED: &str = "ERR_AUBE_LINK_FAILED";
+pub const ERR_AUBE_FOLDER_LINKS_UNSUPPORTED: &str = "ERR_AUBE_FOLDER_LINKS_UNSUPPORTED";
 pub const ERR_AUBE_PATCH_FAILED: &str = "ERR_AUBE_PATCH_FAILED";
 #[rustfmt::skip] pub const ERR_AUBE_PATCH_KEY_CONFLICT: &str = "ERR_AUBE_PATCH_KEY_CONFLICT";
 #[rustfmt::skip] pub const ERR_AUBE_PATCH_NON_SEMVER_RANGE: &str = "ERR_AUBE_PATCH_NON_SEMVER_RANGE";
@@ -297,6 +299,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::RESOLVER,
         description: "Transitive dep used a `git:` / `file:` / `tarball` specifier and `blockExoticSubdeps=true`.",
         exit_code: Some(22),
+    },
+    CodeMeta {
+        name: ERR_AUBE_SOURCE_NOT_ALLOWED,
+        category: category::RESOLVER,
+        description: "In an npm project, `allow-git`, `allow-remote`, `allow-file`, or `allow-directory` keeps a dependency out. npm 12 sets the first two to `none`.",
+        exit_code: None,
     },
     CodeMeta {
         name: ERR_AUBE_TRUST_DOWNGRADE,
@@ -607,6 +615,12 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: Some(61),
     },
     CodeMeta {
+        name: ERR_AUBE_FOLDER_LINKS_UNSUPPORTED,
+        category: category::LINKER,
+        description: "The install needs links between folders, and they don't work on this drive. That's so on exFAT, FAT32, and most network drives. `--node-linker hoisted` needs none, except for a workspace project or a `link:` dependency.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: ERR_AUBE_MISSING_PACKAGE_INDEX,
         category: category::LINKER,
         description: "A package could not be linked because its store index was unavailable and the package was not already materialized. Re-run the install; if it persists, report it at https://github.com/aubepkg/aube/discussions.",
@@ -652,7 +666,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: ERR_AUBE_INVALID_PACKAGE_EXTENSION,
         category: category::MANIFEST_WORKSPACE,
-        description: "A `packageExtensions` entry had an invalid object shape or non-string dependency range.",
+        description: "A `packageExtensions` entry had an invalid object shape or non-string dependency range, or npm can't apply it.",
         exit_code: None,
     },
     CodeMeta {

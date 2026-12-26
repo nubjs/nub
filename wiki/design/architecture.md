@@ -131,11 +131,15 @@ A script that starts something with `&` ends right away, while Nub still reads t
 
 If Ctrl+C killed the program, Nub dies of SIGINT too instead of exiting with 130. A shell ends its loop or script only when the command died of the signal.
 
-### The files a program gets on macOS
+### The files a program gets
 
-A program gets the files Nub was started with and none of Nub's own. macOS opens a pipe first and marks it as not inherited second, so a program that another thread starts in between would keep it.
+A program gets the files Nub was started with and none of Nub's own.
+
+macOS opens a pipe first and marks it as not inherited second, so a program that another thread starts in between would keep it.
 
 Whatever reads that pipe would then wait until the program ends, and a daemon that a lifecycle script leaves running may never end. [[crates/nub-given-files/src/lib.rs#only]] marks everything else in the new process, just before it becomes the program. `nub run` and the package manager both start programs through it. Linux and Windows have no such gap.
+
+On every Unix a new process has all of Nub's open files until it runs its program. Linux runs no file that some process has open for writing and says "Text file busy". A script that is just starting can hold a package's file that way after Nub has written and closed it. So [[crates/nub-given-files/src/lib.rs#start]] lets a program start only once the one before it runs. Linux says that a program runs a moment before it closes the files that came with it, so a file that is still busy gets another try, for up to half a second. Scripts, Git, and the probes of Node all start through it.
 
 ## The shell for scripts on Windows
 

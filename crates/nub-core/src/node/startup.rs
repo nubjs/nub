@@ -12,7 +12,7 @@
 //!   it covers any library, C library version and distribution.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use super::version::NodeVersion;
 
@@ -28,10 +28,37 @@ const LINE_WITHOUT_LIBATOMIC: &str = "24";
 /// [`start_failure`].
 const STARTED_MARKER: &str = ".nub-started";
 
+/// Give this an upper bound once a release carries the library itself
+/// (nodejs/node#63270).
+fn links_libatomic(version: &NodeVersion) -> bool {
+    *version >= LINKS_LIBATOMIC_SINCE
+}
+
 /// The system library that nodejs.org's build of `version` needs and this machine
 /// doesn't have.
 pub(crate) fn lacked_library(version: &NodeVersion) -> Option<&'static str> {
-    (*version >= LINKS_LIBATOMIC_SINCE && !system_has_libatomic()).then_some(LIBATOMIC)
+    (links_libatomic(version) && !system_has_libatomic()).then_some(LIBATOMIC)
+}
+
+/// What a glibc machine needs before nodejs.org's build of a release starts on it.
+pub struct Requirement {
+    pub library: &'static str,
+    /// The distributions that share a command, and the command.
+    pub commands: Vec<(&'static str, String)>,
+    /// The Node line that needs nothing installed.
+    pub other_line: &'static str,
+}
+
+/// For a program built here to run on another machine, where nothing can be asked.
+pub fn requirement(version: &NodeVersion) -> Option<Requirement> {
+    links_libatomic(version).then(|| Requirement {
+        library: LIBATOMIC,
+        commands: [Family::Debian, Family::Fedora]
+            .into_iter()
+            .filter_map(|family| Some((family.name(), family.command(&[LIBATOMIC])?)))
+            .collect(),
+        other_line: LINE_WITHOUT_LIBATOMIC,
+    })
 }
 
 /// What to install where nothing is pinned: `latest`, unless this machine can't start it.
@@ -85,12 +112,9 @@ pub(crate) fn start_failure(
         return None;
     }
     // A `NODE_OPTIONS` this Node refuses would fail the start for a reason of its own.
-    let started = Command::new(node)
-        .arg("--version")
-        .env_remove("NODE_OPTIONS")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut version = Command::new(node);
+    version.arg("--version").env_remove("NODE_OPTIONS");
+    let started = nub_given_files::output(&mut version).ok()?;
     if started.status.success() {
         if let Some(marker) = marker {
             let _ = std::fs::write(marker, "");
@@ -165,14 +189,7 @@ impl StartFailure {
         if self.libraries.is_empty() {
             return None;
         }
-        let command = Family::of(os_release).and_then(|family| {
-            let packages: Option<Vec<_>> = self
-                .libraries
-                .iter()
-                .map(|lib| family.package(lib))
-                .collect();
-            Some(format!("{} {}", family.install(), packages?.join(" ")))
-        });
+        let command = Family::of(os_release).and_then(|family| family.command(&self.libraries));
         Some(match command {
             Some(command) => format!("Install it: {command}"),
             None => format!(
@@ -216,6 +233,23 @@ impl Family {
                 "alpine" => Some(Self::Alpine),
                 _ => None,
             })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Debian => "Debian, Ubuntu",
+            Self::Fedora => "Fedora, RHEL, Amazon Linux",
+            Self::Alpine => "Alpine",
+        }
+    }
+
+    /// `None` when a library's package isn't known.
+    fn command(self, libraries: &[impl AsRef<str>]) -> Option<String> {
+        let packages: Option<Vec<_>> = libraries
+            .iter()
+            .map(|library| self.package(library.as_ref()))
+            .collect();
+        Some(format!("{} {}", self.install(), packages?.join(" ")))
     }
 
     fn install(self) -> &'static str {
@@ -302,6 +336,27 @@ mod tests {
         becomes(refused);
         assert_eq!(failure(), None, "a start that worked is not paid for again");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_release_that_links_libatomic_says_so_for_another_machine() {
+        assert!(requirement(&NodeVersion::new(24, 24, 0)).is_none());
+        let needed = requirement(&NodeVersion::new(25, 0, 0)).unwrap();
+        assert_eq!(
+            needed.commands,
+            [
+                (
+                    "Debian, Ubuntu",
+                    "apt-get update && apt-get install -y libatomic1".to_string()
+                ),
+                (
+                    "Fedora, RHEL, Amazon Linux",
+                    "dnf install -y libatomic".to_string()
+                ),
+            ]
+        );
+        let other: u32 = needed.other_line.parse().unwrap();
+        assert!(requirement(&NodeVersion::new(other, 0, 0)).is_none());
     }
 
     #[test]
