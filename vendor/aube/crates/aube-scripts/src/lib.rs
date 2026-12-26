@@ -15,6 +15,7 @@
 pub mod content_sniff;
 pub mod default_trust;
 pub mod direct;
+mod jail_env;
 pub mod policy;
 
 #[cfg(target_os = "linux")]
@@ -148,6 +149,8 @@ pub struct ScriptJail {
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
     pub network: bool,
+    /// Variables from the embedder (`EngineContext::jail_env`).
+    pub embedder_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl ScriptJail {
@@ -158,6 +161,7 @@ impl ScriptJail {
             read_paths: Vec::new(),
             write_paths: Vec::new(),
             network: false,
+            embedder_env: Vec::new(),
         }
     }
 
@@ -180,7 +184,15 @@ impl ScriptJail {
         self.network = network;
         self
     }
+
+    fn reaches_network(&self) -> bool {
+        self.network || !JAIL_LIMITS_ACCESS
+    }
 }
+
+/// Whether [`jailed_shell_command`] closes files and the network here. Elsewhere a
+/// jailed script only gets other variables.
+pub const JAIL_LIMITS_ACCESS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 pub struct ScriptJailHomeCleanup {
     path: PathBuf,
@@ -1202,8 +1214,9 @@ fn apply_script_settings_env(cmd: &mut tokio::process::Command, settings: &Scrip
     // but Node's built-in `fetch`/`http`/`https` only read the standard
     // `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` vars, and only when
     // `NODE_USE_ENV_PROXY=1` is set (Node 24+). Stamp all four so a
-    // dependency's install script hits the same proxy aube does. A proxy
-    // URL is not a secret, so this is safe to leak past the jail. Skip
+    // dependency's install script hits the same proxy aube does. The
+    // address can hold a login, so a jailed script without the network
+    // loses them again (`jail_env::fit_to_jail`). Skip
     // the whole block when no proxy is configured — no reason to flip
     // Node's experimental env-proxy flag (which warns on Node 24) for a
     // direct connection. Use the plain env var, never
@@ -1301,53 +1314,22 @@ fn inherited_package_env<'a>(
     inherited: impl IntoIterator<Item = std::ffi::OsString> + 'a,
     stamped: &'a [&'a str],
 ) -> impl Iterator<Item = String> + 'a {
-    let same = |a: &str, b: &str| {
-        if cfg!(windows) {
-            a.eq_ignore_ascii_case(b)
-        } else {
-            a == b
-        }
-    };
     inherited.into_iter().filter_map(move |key| {
         let key = key.to_str()?.to_string();
-        let prefixed = key.get(..12).is_some_and(|head| same(head, "npm_package_"));
-        (prefixed && !stamped.iter().any(|stamp| same(stamp, &key))).then_some(key)
+        let prefixed = key
+            .get(..12)
+            .is_some_and(|head| same_name(head, "npm_package_"));
+        (prefixed && !stamped.iter().any(|stamp| same_name(stamp, &key))).then_some(key)
     })
 }
 
-fn safe_jail_env_key(key: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "PATH",
-        "HOME",
-        "TERM",
-        "LANG",
-        "LC_ALL",
-        "INIT_CWD",
-        "npm_lifecycle_event",
-        "npm_package_name",
-        "npm_package_version",
-    ];
-    if EXACT.contains(&key) {
-        return true;
+/// Whether two spellings name one variable: on Windows in any case.
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
-    let lower = key.to_ascii_lowercase();
-    if lower.contains("token")
-        || lower.contains("auth")
-        || lower.contains("password")
-        || lower.contains("credential")
-        || lower.contains("secret")
-    {
-        return false;
-    }
-    key.starts_with("npm_config_")
-}
-
-fn inherit_jail_env_key(key: &str, extra_env: &[String]) -> bool {
-    (safe_jail_env_key(key) || extra_env.iter().any(|env| env == key))
-        && !matches!(
-            key,
-            "PATH" | "HOME" | "npm_lifecycle_event" | "npm_package_name" | "npm_package_version"
-        )
 }
 
 fn jail_home(package_dir: &Path) -> PathBuf {
@@ -1410,8 +1392,8 @@ fn apply_jail_env(
         let Some(key_str) = key.to_str() else {
             continue;
         };
-        if inherit_jail_env_key(key_str, extra_env) {
-            cmd.env(key, val);
+        if let Some(name) = jail_env::inherited_name(key_str, &val, extra_env) {
+            cmd.env(name, val);
         }
     }
 }
@@ -1886,6 +1868,8 @@ pub async fn run_script(
             &jail.env,
         );
         apply_script_settings_env(&mut cmd, settings);
+        cmd.envs(jail.embedder_env.iter().map(|(name, value)| (name, value)));
+        jail_env::fit_to_jail(cmd.as_std_mut(), jail);
     } else {
         // The lazy node-gyp shim needs the outer project for registry/auth
         // settings and bootstrap locking. The jailed branch restores this in
@@ -2728,26 +2712,6 @@ mod jail_tests {
         }
 
         assert!(!home.exists());
-    }
-
-    #[test]
-    fn parent_env_cannot_override_explicit_jail_metadata() {
-        for key in [
-            "PATH",
-            "HOME",
-            "npm_lifecycle_event",
-            "npm_package_name",
-            "npm_package_version",
-        ] {
-            assert!(!inherit_jail_env_key(key, &[]));
-        }
-        assert!(inherit_jail_env_key("INIT_CWD", &[]));
-        assert!(inherit_jail_env_key("npm_config_arch", &[]));
-        assert!(!inherit_jail_env_key("npm_config__authToken", &[]));
-        assert!(inherit_jail_env_key(
-            "SHARP_DIST_BASE_URL",
-            &["SHARP_DIST_BASE_URL".to_string()]
-        ));
     }
 
     #[test]

@@ -2722,12 +2722,18 @@ Run approved dependency lifecycle scripts in a restricted build jail.
 - Managed policy: `trueWins`
 
 When enabled, dependency lifecycle scripts that pass the active
-`allowBuilds` / `onlyBuiltDependencies` policy run with a scrubbed
-environment and temporary HOME. On macOS, aube wraps the script with a
-native Seatbelt profile. On Linux, aube applies Landlock and seccomp in
-the child before exec. Both deny network access and limit filesystem
-writes to the package directory and temporary directories.
-Root lifecycle scripts are not jailed.
+`allowBuilds` / `onlyBuiltDependencies` policy run with a temporary HOME
+and a part of the environment: what programs need from the system,
+certificates, compilers, `npm_config_*` and the like for packages that
+download something, and variables that only switch something on or off.
+Any other variable stays out unless `jailBuildPermissions` grants it. On
+macOS, aube wraps the script with a native Seatbelt profile. On Linux,
+aube applies Landlock and seccomp in the child before exec. Both deny
+network access, leave out the proxy settings with it, and limit
+filesystem writes to the package directory and temporary directories.
+On Windows, the jail limits neither files nor the network, and an
+install that runs such a script warns about it. Root lifecycle scripts
+are not jailed.
 
 This defaults to `false` today and is planned to default to `true` in
 the next major version.

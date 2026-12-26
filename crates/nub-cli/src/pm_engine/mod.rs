@@ -2445,6 +2445,18 @@ fn pending_node(pin: &str) -> aube_util::PendingNode {
     aube_util::PendingNode { version, engine }
 }
 
+/// The Node for scripts in the build jail ([`aube_util::EngineContext::jail_env`]). From
+/// their temporary `HOME` Nub's `node` finds none that Nub or nvm installed, and without
+/// the network it can't download one. Nothing when this fails too: a script that runs
+/// `node` then says why.
+fn jail_env(project: &Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let node =
+        nub_core::node::discovery::discover_or_provision_node(&lifecycle_node_anchor(project));
+    node.into_iter()
+        .map(|node| ("NODE_EXECUTABLE".into(), node.path.into_string().into()))
+        .collect()
+}
+
 /// Install nub's runtime augmentation onto the engine's lifecycle-script spawn
 /// env (via aube's generic [`aube::set_script_settings`] overlay), so dependency
 /// build scripts run under the project's provisioned + augmented Node — the same
@@ -2460,6 +2472,7 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     if RoutedLifecycle::current().node_from_path {
         return apply_lifecycle_path_node(&anchor);
     }
+    aube_util::update_engine_context(|c| c.jail_env = Some(jail_env));
     // The project's Node — pin-aware (`.nvmrc`/`.node-version`/`engines`), NOT
     // the ambient PATH node. This resolved version drives flag injection and its
     // path pins npm_node_execpath. Mirrors build_script_command's discovery.
@@ -2576,6 +2589,7 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
 fn apply_lifecycle_path_node(anchor: &Path) -> Result<()> {
     use nub_core::node::discovery;
     let node = if discovery::shell_node_is_nub_shim() {
+        aube_util::update_engine_context(|c| c.jail_env = Some(jail_env));
         discovery::discover_node(anchor)
     } else {
         discovery::discover_shell_node()

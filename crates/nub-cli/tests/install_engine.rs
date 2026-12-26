@@ -1845,15 +1845,6 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
             || stderr.contains("WARN_NUB_NODE_GYP_BOOTSTRAP_FAILED"),
         "the failed up-front resolve must warn rather than abort the install: {stderr}"
     );
-
-    // Windows aborts node at startup under the build jail (`ncrypto::CSPRNG`
-    // assertion), so the build script cannot run there at all and the install
-    // fails for a reason this test does not own. Asserting success anyway would
-    // pin an unrelated platform defect. Where the jail can run node, the full
-    // contract holds.
-    if stderr.contains("ncrypto::CSPRNG") {
-        return;
-    }
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1863,6 +1854,116 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
         dir.join("node_modules/plainbuild/built-ok").exists(),
         "the approved build script must still have run: {stderr}"
     );
+}
+
+/// A script in the build jail runs Node and an installed tool, for which it needs the
+/// system's variables on Windows, and gets the user's certificates and switches. What can
+/// hold a secret stays out, and so do proxies where the jail closes the network. On
+/// Windows it closes nothing, and the install says so.
+#[test]
+fn a_jailed_build_gets_the_variables_that_programs_need() {
+    let dir = pm_tmpdir("jail-variables");
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"packageManager":"pnpm@10.20.0","dependencies":{"closed":"file:./closed","open":"file:./open"}}"#,
+    );
+    write(
+        "pnpm-workspace.yaml",
+        "packages: []\ndangerouslyAllowAllBuilds: true\njailBuilds: true\njailBuildPermissions:\n  open:\n    network: true\n",
+    );
+    write(".npmrc", "registry=http://127.0.0.1:1/\nfetch-retries=0\n");
+    write(
+        "tool/package.json",
+        r#"{"name":"tool","version":"1.0.0","bin":"tool.js"}"#,
+    );
+    write(
+        "tool/tool.js",
+        "#!/usr/bin/env node\nconsole.log('the tool ran');\n",
+    );
+    for name in ["closed", "open"] {
+        write(
+            &format!("{name}/package.json"),
+            &format!(
+                r#"{{"name":"{name}","version":"1.0.0","dependencies":{{"tool":"file:../tool"}},"scripts":{{"postinstall":"node record.js"}}}}"#
+            ),
+        );
+        write(
+            &format!("{name}/record.js"),
+            "const tool = require('child_process').execSync('tool', { encoding: 'utf8' }).trim();\n\
+             require('fs').writeFileSync('record.json', JSON.stringify({ tool, env: process.env }));\n",
+        );
+    }
+
+    let warning = "WARN_NUB_JAIL_LIMITS_ONLY_VARIABLES";
+    let out = scratch::nub()
+        .arg("install")
+        .current_dir(&dir)
+        .env("SSL_CERT_FILE", "/acme/ca.pem")
+        .env("ACME_SKIP_DOWNLOAD", "1")
+        .env("ACME_LICENSE", "hunter2")
+        .env("HTTPS_PROXY", "http://127.0.0.1:2")
+        .output()
+        .expect("failed to spawn nub");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    for (name, reaches_network) in [("closed", cfg!(windows)), ("open", true)] {
+        let record = std::fs::read(dir.join("node_modules").join(name).join("record.json"))
+            .unwrap_or_else(|error| panic!("{name}'s script left no record: {error}\n{stderr}"));
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["tool"], "the tool ran");
+        let env = |variable: &str| record["env"][variable].as_str();
+        assert_eq!(env("SSL_CERT_FILE"), Some("/acme/ca.pem"), "{name}");
+        assert_eq!(env("ACME_SKIP_DOWNLOAD"), Some("1"), "{name}");
+        assert_eq!(env("ACME_LICENSE"), None, "{name}");
+        let proxy = reaches_network.then_some("http://127.0.0.1:2");
+        assert_eq!(env("HTTPS_PROXY"), proxy, "{name}");
+    }
+    let once = if cfg!(windows) { 1 } else { 0 };
+    assert_eq!(stderr.matches(warning).count(), once, "{stderr}");
+}
+
+/// Nub keeps the Node that a project pins in the user's cache, which a script in the build
+/// jail can't find from its temporary home.
+#[cfg(unix)]
+#[test]
+fn a_jailed_build_runs_the_node_that_the_project_pins() {
+    let dir = pm_tmpdir("jail-pinned-node");
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(".node-version", "24.0.0\n");
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"packageManager":"pnpm@10.20.0","dependencies":{"dep":"file:./dep"}}"#,
+    );
+    write(
+        "pnpm-workspace.yaml",
+        "packages: []\ndangerouslyAllowAllBuilds: true\njailBuilds: true\n",
+    );
+    write(".npmrc", "registry=http://127.0.0.1:1/\nfetch-retries=0\n");
+    write(
+        "dep/package.json",
+        r#"{"name":"dep","version":"1.0.0","scripts":{"postinstall":"node build.js"}}"#,
+    );
+    let bin = scratch::home().join(".cache/nub/node/24.0.0/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    nub_core::test_support::write_executable(
+        &bin.join("node"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo v24.0.0 || echo \"$@\" > ran\n",
+    );
+
+    let (_, stderr, code) = run_install(&dir, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    let ran = std::fs::read_to_string(dir.join("node_modules/dep/ran")).unwrap_or_default();
+    assert!(ran.contains("build.js"), "{ran:?}: {stderr}");
 }
 
 /// A cold CI install must link only the optional platform variants it actually
