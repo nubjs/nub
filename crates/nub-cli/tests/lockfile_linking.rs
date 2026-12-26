@@ -28257,6 +28257,47 @@ fn an_update_goes_to_a_version_that_the_peers_of_an_npm_projects_packages_take()
     }
 }
 
+/// A tag in the command stands for one version, as in an `add`. One in `package.json` takes any.
+/// npm itself refuses to update to a tag.
+#[test]
+fn an_update_takes_what_a_tag_in_the_command_stands_for_in_an_npm_project() {
+    let registry = packages_of_npm_projects();
+    // `h` takes `t` 1 as its peer, and the newest is 2.
+    for (declared, command, saved, version) in [
+        ("^1.0.0", &["t@latest"][..], "^2.0.0", "2.0.0"),
+        ("^1.0.0", &["--latest", "t"], "^2.0.0", "2.0.0"),
+        ("latest", &["t@latest"], "^2.0.0", "2.0.0"),
+        ("latest", &[], "latest", "1.1.0"),
+    ] {
+        let case = format!("{declared}, update {command:?}");
+        let root = json!({ "dependencies": { "h": "1.0.0", "t": declared } });
+        let project = registry.npm_project(&root, &[], "h@1.0.0 t@1.0.0 td@1.0.0");
+        let said = project.nub_outside_ci(&[&["update"], command].concat());
+        let moved = format!("t: 1.0.0 -> {version}");
+        assert!(said.contains(&moved), "{case}: {said}");
+        let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(manifest["dependencies"]["t"], saved, "{case}");
+        project.nub(&["ci"]);
+        assert_eq!(project.load("h"), version, "{case}");
+    }
+
+    // `ht` depends on `h` and on any `t`, so there's room for one that `h` takes.
+    let (both, one) = ("ht/t@2.0.0 t@1.1.0", "t@1.1.0");
+    for (command, locked) in [
+        ("t@latest", both),
+        ("t@2.0.0", both),
+        ("t@>=1.0.0", one),
+        ("t", one),
+    ] {
+        let root = json!({ "dependencies": { "ht": "1.0.0" } });
+        let project = registry.npm_project(&root, &[], "h@1.0.0 ht@1.0.0 t@1.0.0 td@1.0.0");
+        project.nub_outside_ci(&["update", command]);
+        let locked = format!("h@1.0.0 ht@1.0.0 {locked} td@2.0.0");
+        assert_eq!(project.npm_locked().join(" "), locked, "{command}");
+        project.nub(&["ci"]);
+    }
+}
+
 /// Bun goes through a project's dev dependencies first, and lets a peer share a version out of
 /// its range that the project has itself. Bun 1.3 leaves a peer with any other version, 1.5
 /// gives it a copy. All of these are Bun's own, and an entry keeps its text.
