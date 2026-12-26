@@ -146,7 +146,11 @@ impl<'a> Projects<'a> {
                 scope(member.name, member.path, holds)
             })
             .collect();
-        let mut declared: Vec<&DirectDep> = declared.iter().collect();
+        // After a switch from npm its link of the root is still there. bun makes none.
+        let declared = declared
+            .iter()
+            .filter(|dep| !graph.is_link_npm_adds_to_root(dep));
+        let mut declared: Vec<&DirectDep> = declared.collect();
         declared.sort_by_key(|dep| {
             let group = match dep.dep_type {
                 _ if is_only_a_peer(root_manifest, &dep.name) => 3,

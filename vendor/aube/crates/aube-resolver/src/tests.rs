@@ -12055,6 +12055,66 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
     }
 }
 
+/// A root that `workspaces` lists as `.` is one of those members, unless another project has
+/// its name.
+#[tokio::test]
+async fn an_npm_root_that_its_workspace_lists_links_itself() {
+    let row = |name, specifier, target: &str| {
+        let target = aube_lockfile::LocalSource::Link(target.into());
+        (name, specifier, target)
+    };
+    for (root, member, rows) in [
+        (
+            r#"{"name":"app","workspaces":["."]}"#,
+            "one",
+            vec![row("app", None, "."), row("one", None, "packages/one")],
+        ),
+        (
+            r#"{"name":"app","workspaces":["."],"devDependencies":{"app":"^9.0.0"}}"#,
+            "one",
+            vec![
+                row("app", Some("^9.0.0"), "."),
+                row("one", None, "packages/one"),
+            ],
+        ),
+        (
+            r#"{"name":"app","workspaces":["./"]}"#,
+            "one",
+            vec![row("one", None, "packages/one")],
+        ),
+        (
+            r#"{"name":"app","workspaces":["."]}"#,
+            "app",
+            vec![row("app", None, "packages/one")],
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let member = format!(r#"{{"name":"{member}","version":"1.0.0"}}"#);
+        std::fs::create_dir_all(project.path().join("packages/one")).unwrap();
+        std::fs::write(project.path().join("package.json"), root).unwrap();
+        std::fs::write(project.path().join("packages/one/package.json"), &member).unwrap();
+        let manifests = [(".", root), ("packages/one", &*member)]
+            .map(|(path, json)| (path.to_string(), serde_json::from_str(json).unwrap()));
+        let client = aube_registry::client::RegistryClient::new("http://127.0.0.1:0");
+        let graph = Resolver::new(Arc::new(client))
+            .with_project_root(project.path().to_path_buf())
+            .with_npm_links(true)
+            .with_section_precedence(aube_lockfile::SectionPrecedence::Npm)
+            .resolve_workspace(&manifests, None, &Default::default())
+            .await
+            .unwrap_or_else(|err| panic!("{root}: {err}"));
+        let mut found: Vec<_> = graph.importers["."]
+            .iter()
+            .map(|dep| {
+                let source = graph.packages[&dep.dep_path].local_source.clone();
+                (dep.name.as_str(), dep.specifier.as_deref(), source.unwrap())
+            })
+            .collect();
+        found.sort_by_key(|row| row.0);
+        assert_eq!(found, rows, "{root} beside {member}");
+    }
+}
+
 #[test]
 fn a_peers_range_is_what_follows_its_scheme() {
     for (declared, range) in [
