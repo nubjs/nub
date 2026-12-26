@@ -11626,8 +11626,10 @@ fn a_build_that_pnpm_denies_stays_denied_after_a_switch() {
         runs: true,
         ..Default::default()
     };
-    let (ten, eleven) = ("pnpm@10.34.10", "pnpm@11.29.1");
+    let (nine, ten, eleven) = ("pnpm@9.15.9", "pnpm@10.34.10", "pnpm@11.29.1");
     let never = json!({ "neverBuiltDependencies": ["esbuild"] });
+    // As a switch from a later pnpm to pnpm 9 writes it.
+    let ignored = json!({ "onlyBuiltDependencies": [], "ignoredBuiltDependencies": ["esbuild"] });
     let none = json!({});
     for target in ["npm@11.21.3", "yarn@1.22.22", "bun@1.5.0"] {
         // Its projects share a store, where a package that was built stays built.
@@ -11637,6 +11639,7 @@ fn a_build_that_pnpm_denies_stays_denied_after_a_switch() {
                 postinstall: "require('fs').appendFileSync(process.env.BUILDS, 'esbuild ')",
                 ..Default::default()
             },
+            manager(nine),
             manager(ten),
             manager(eleven),
             manager(target),
@@ -11653,6 +11656,7 @@ fn a_build_that_pnpm_denies_stays_denied_after_a_switch() {
                 json!({ "ignoredBuiltDependencies": ["esbuild"] }),
             ),
             (ten, &never, json!({})),
+            (nine, &ignored, json!({})),
             (eleven, &none, json!({})),
         ] {
             let denies = own != &none || yaml != none;
@@ -11689,9 +11693,9 @@ fn a_build_that_pnpm_denies_stays_denied_after_a_switch() {
             project.nub(&["pm", "use", pnpm]);
             assert_eq!(read().get("allowScripts"), None, "{case}");
             assert_eq!(built(), "", "{case}, and back");
-            // pnpm 10 stops if it finds `allowBuilds` beside this one.
-            if own == &never {
-                assert_eq!(read()["pnpm"], never, "{case}");
+            // pnpm 10 stops if it finds `allowBuilds` beside `neverBuiltDependencies`.
+            if own != &none {
+                assert_eq!(&read()["pnpm"], own, "{case}");
                 assert!(!project.dir.join("pnpm-workspace.yaml").exists(), "{case}");
             }
         }

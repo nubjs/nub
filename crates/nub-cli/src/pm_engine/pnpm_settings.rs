@@ -33,13 +33,17 @@ const BUILD_LISTS: &[&str] = &[
 ];
 
 /// The settings about builds, except the one for all of them, that the pnpm of the project
-/// at `root` has.
+/// at `root` has. The list of denials counts before pnpm has it too: [`SettingsMove`] leaves
+/// it there for Nub.
 pub(super) fn build_settings_of(root: &Path) -> impl Iterator<Item = &'static str> {
     let pnpm = nub_core::pm::resolve::declared_pm_version(root, "pnpm");
     let pnpm = pnpm.map(|version| Pnpm::of(&version));
     let settings = ["allowBuilds", "onlyBuiltDependenciesFile"];
     let settings = BUILD_LISTS.iter().copied().chain(settings);
-    settings.filter(move |name| pnpm.is_none_or(|pnpm| pnpm.has(name)))
+    settings.filter(move |name| {
+        let is_early = |pnpm: Pnpm| *name == "ignoredBuiltDependencies" && pnpm.0 < (10, 1, 0);
+        pnpm.is_none_or(|pnpm| pnpm.has(name) || is_early(pnpm))
+    })
 }
 
 /// The rest of what pnpm 10 reads from `pnpm-workspace.yaml` and not from `.npmrc`.
@@ -941,11 +945,14 @@ impl SettingsMove {
             names.map(|(name, _)| json!(name)).collect::<Vec<_>>()
         };
         let (approved, denied) = (list(true), list(false));
-        let denials = match self.pnpm.has("ignoredBuiltDependencies") {
-            _ if all_but.is_some() => Some(ALL_BUT),
-            true => Some("ignoredBuiltDependencies"),
-            // Beside a list of approvals, which leaves out everything else, pnpm 9 refuses it.
-            false => approved.is_empty().then_some(ALL_BUT),
+        let unanswered: Vec<_> = (names.iter()).filter(|(_, it)| !it.is_boolean()).collect();
+        // pnpm 9 builds everything without a list of approvals, so one is written even if
+        // nothing goes on it. It doesn't know the list of denials and needs none beside the
+        // other, but an install by Nub reads it, and so does a later switch.
+        let approvals = all_but.is_none().then_some("onlyBuiltDependencies");
+        let denials = match all_but {
+            Some(_) => Some(ALL_BUT),
+            None => (!denied.is_empty()).then_some("ignoredBuiltDependencies"),
         };
         // Both are among the settings of `package.json`, where pnpm 10.5 began to read the yaml.
         let home = match self.pnpm.home("onlyBuiltDependencies", &Value::Null) {
@@ -953,33 +960,45 @@ impl SettingsMove {
             _ => Home::Manifest,
         };
         let home = all_but.as_ref().map_or(home, |(home, _)| *home);
-        let mut written = Vec::new();
-        for (name, packages) in [(Some("onlyBuiltDependencies"), approved), (denials, denied)] {
-            let is_all_but = all_but.is_some() && name == Some(ALL_BUT);
-            let Some(name) = name.filter(|_| is_all_but || !packages.is_empty()) else {
-                continue;
-            };
+        let (mut written, mut is_empty) = (Vec::new(), false);
+        for (name, packages) in [(approvals, approved), (denials, denied)] {
+            let Some(name) = name else { continue };
             let settings = match home {
                 Home::Yaml => &mut self.yaml,
                 _ => &mut self.manifest,
             };
-            if is_all_but {
+            if all_but.is_some() {
                 // An approval took its package off the list.
                 settings.insert(name.into(), json!([]));
             }
             add_to_list(settings, name, Value::Array(packages));
+            is_empty |= approvals == Some(name) && settings[name] == json!([]);
             written.push(name);
         }
         let (file, written) = (home.file(), written.join(" and "));
         self.lines
             .push(format!("{file}: allowBuilds written as {written}"));
-        if !versions.is_empty() {
-            let packages: Vec<_> = versions.iter().map(|(it, _)| format!("`{it}`")).collect();
-            let packages = packages.join(", ");
-            self.lines.push(format!(
-                "allowBuilds: left out {packages}, as {} takes no version there",
+        if is_empty {
+            let line = format!(
+                "onlyBuiltDependencies is empty, so {} builds nothing",
                 self.target
-            ));
+            );
+            self.lines.push(format!("{file}: {line}"));
+        }
+        let quoted = |entries: Vec<&String>| {
+            let entries = entries.into_iter().map(|it| format!("`{it}`"));
+            entries.collect::<Vec<_>>().join(", ")
+        };
+        let versions = quoted(versions.iter().map(|(it, _)| it).collect());
+        let unanswered = quoted(unanswered.iter().map(|(it, _)| it).collect());
+        for (packages, why) in [
+            (versions, format!("{} takes no version there", self.target)),
+            (unanswered, "it's neither true nor false".into()),
+        ] {
+            if !packages.is_empty() {
+                let line = format!("allowBuilds: left out {packages}, as {why}");
+                self.lines.push(line);
+            }
         }
     }
 
@@ -1430,6 +1449,7 @@ mod tests {
                 "packageExtensions": { "a@1": { "dependencies": { "b": "1" } } },
                 "overrides": { "ms": "2.1.2" },
                 "onlyBuiltDependencies": ["esbuild"],
+                "ignoredBuiltDependencies": ["core-js"],
             }),
             "{lines:?}"
         );
@@ -1442,9 +1462,93 @@ mod tests {
         );
         for line in [
             "allowBuilds: left out `sharp@0.33.0`, as pnpm@9.15.9 takes no version there",
+            "package.json#pnpm: kept, though pnpm@9.15.9 doesn't read ignoredBuiltDependencies",
             ".npmrc: kept, though pnpm@9.15.9 doesn't read strict-dep-builds",
         ] {
             assert!(lines.iter().any(|it| it == line), "{line}: {lines:?}");
+        }
+    }
+
+    /// pnpm 9 builds everything without `onlyBuiltDependencies`, and refuses it beside
+    /// `neverBuiltDependencies`.
+    #[test]
+    fn an_older_pnpm_builds_no_more_than_was_approved() {
+        let _context = context(false);
+        let (none, version) = (json!([]), "takes no version there");
+        for (pnpm, builds, now, left_out) in [
+            (
+                "9.15.9",
+                json!({ "sharp@0.33.0": true }),
+                json!({ "onlyBuiltDependencies": none }),
+                Some(("`sharp@0.33.0`", version)),
+            ),
+            (
+                "9.15.9",
+                json!({ "sharp@0.33.0": true, "core-js": false }),
+                json!({
+                    "onlyBuiltDependencies": none, "ignoredBuiltDependencies": ["core-js"],
+                }),
+                Some(("`sharp@0.33.0`", version)),
+            ),
+            (
+                "9.15.9",
+                json!({ "core-js@3.0.0": false }),
+                json!({ "onlyBuiltDependencies": none }),
+                Some(("`core-js@3.0.0`", version)),
+            ),
+            (
+                "9.15.9",
+                json!({ "esbuild": "set this to true or false" }),
+                json!({ "onlyBuiltDependencies": none }),
+                Some(("`esbuild`", "neither true nor false")),
+            ),
+            (
+                "9.15.9",
+                json!({ "core-js": false }),
+                json!({
+                    "onlyBuiltDependencies": none, "ignoredBuiltDependencies": ["core-js"],
+                }),
+                None,
+            ),
+            (
+                "10.4.1",
+                json!({ "sharp@0.33.0": true }),
+                json!({ "onlyBuiltDependencies": none }),
+                Some(("`sharp@0.33.0`", version)),
+            ),
+            (
+                "10.4.1",
+                json!({ "sharp@0.33.0": true, "core-js": false }),
+                json!({
+                    "onlyBuiltDependencies": none, "ignoredBuiltDependencies": ["core-js"],
+                }),
+                Some(("`sharp@0.33.0`", version)),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = [
+                ("package.json", "{}"),
+                (
+                    "pnpm-workspace.yaml",
+                    &*json!({ "allowBuilds": builds }).to_string(),
+                ),
+            ];
+            let lines = switch(dir.path(), &files, (false, true), pnpm);
+
+            let case = format!("{pnpm}, {builds}: {lines:?}");
+            let manifest: Value = serde_json::from_str(&read(dir.path(), "package.json")).unwrap();
+            assert_eq!(manifest, json!({ "pnpm": now }), "{case}");
+            let says = |text: &str| lines.iter().any(|it| it.contains(text));
+            let empty = format!("onlyBuiltDependencies is empty, so pnpm@{pnpm} builds nothing");
+            assert!(says(&empty), "{case}");
+            assert_eq!(says("left out"), left_out.is_some(), "{case}");
+            if let Some((entry, why)) = left_out {
+                assert!(
+                    says(&format!("allowBuilds: left out {entry}, as ")),
+                    "{case}"
+                );
+                assert!(says(why), "{case}");
+            }
         }
     }
 
