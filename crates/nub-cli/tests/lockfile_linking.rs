@@ -7579,6 +7579,19 @@ impl Project {
         files
     }
 
+    /// Take what is kept of the packages for something from before the start of the machine.
+    fn start_the_machine(&self) {
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(365 * 86_400);
+        for file in self.installed_files() {
+            let mut dirs = file.ancestors();
+            let index = file.iter().any(|part| part == "index").then_some(&*file);
+            let copy = dirs.find(|dir| dir.ends_with("node_modules"));
+            for kept in index.into_iter().chain(copy.and_then(Path::parent)) {
+                aube_util::fs::set_date(kept, long_ago).unwrap();
+            }
+        }
+    }
+
     fn lose_node_modules(&self) {
         std::fs::remove_dir_all(self.dir.join("node_modules")).unwrap();
     }
@@ -7696,7 +7709,6 @@ fn a_forced_install_replaces_what_differs_from_the_published_package() {
 /// kept of the package gets a date from before the start here, which is all that tells of it.
 #[test]
 fn an_install_after_a_start_replaces_what_a_power_cut_emptied() {
-    let long_ago = std::time::SystemTime::now() - Duration::from_secs(365 * 86_400);
     let mut packages = installed_packages();
     packages[0] = Package {
         source: "module.exports = require('./more'); /* tool */\n",
@@ -7712,13 +7724,8 @@ fn an_install_after_a_start_replaces_what_a_power_cut_emptied() {
                 if std::fs::read(&file).unwrap().ends_with(emptied.as_bytes()) {
                     std::fs::write(&file, "").unwrap();
                 }
-                let mut dirs = file.ancestors();
-                let index = file.iter().any(|part| part == "index").then_some(&*file);
-                let copy = dirs.find(|dir| dir.ends_with("node_modules"));
-                for kept in index.into_iter().chain(copy.and_then(Path::parent)) {
-                    aube_util::fs::set_date(kept, long_ago).unwrap();
-                }
             }
+            project.start_the_machine();
 
             for project in [project, other] {
                 project.lose_node_modules();
@@ -7726,6 +7733,60 @@ fn an_install_after_a_start_replaces_what_a_power_cut_emptied() {
                 project.assert_published(&when);
             }
         }
+    }
+}
+
+/// A power cut also empties the record that an install writes last. The links in `node_modules`
+/// lead to the right copies then, but these may be damaged where the store isn't: they have
+/// files of their own, or the store's file was replaced for another package that has it too.
+#[test]
+fn an_install_after_a_start_looks_at_what_node_modules_links_to() {
+    let install_again = |project: &Project| {
+        for record in ["fresh.json", "state.json"] {
+            let record = Path::new("node_modules/.store/.nub-state").join(record);
+            std::fs::write(project.dir.join(record), "").unwrap();
+        }
+        project.nub_with_ci("false", &["install"]);
+    };
+
+    let registry = Registry::start(&installed_packages());
+    let copies = ("", "false", "package-import-method=copy\n");
+    let [project] = registry.installed_in([copies]);
+    for file in project.installed_files() {
+        let content = std::fs::read(&file).unwrap();
+        let is_damaged = content.ends_with(b"/* tool */\n") || content.ends_with(b"/* source */\n");
+        if is_damaged && file.iter().any(|part| part == "node_modules") {
+            std::fs::write(&file, "").unwrap();
+        }
+    }
+    project.start_the_machine();
+    install_again(&project);
+    project.assert_published("(copies)");
+
+    let source = PUBLISHED;
+    let packages = ["first@1.0.0", "second@1.0.0"].map(|spec| Package {
+        spec,
+        source,
+        ..Default::default()
+    });
+    let registry = Registry::start(&packages);
+    let projects = ["first", "second"].map(|name| {
+        let project = registry.project();
+        let manifest =
+            json!({ "name": "app", "version": "1.0.0", "dependencies": { name: "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project.nub_with_ci("false", &["install"]);
+        (name, project)
+    });
+    for file in projects[0].1.installed_files() {
+        if std::fs::read(&file).unwrap() == source.as_bytes() {
+            std::fs::write(&file, "").unwrap();
+        }
+    }
+    projects[0].1.start_the_machine();
+    for (name, project) in projects {
+        install_again(&project);
+        assert_eq!(project.load(name), "published", "{name}");
     }
 }
 

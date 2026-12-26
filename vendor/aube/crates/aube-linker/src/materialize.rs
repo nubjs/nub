@@ -764,18 +764,10 @@ impl Linker {
         }
         let global_entry = self.virtual_store.join(self.virtual_store_subdir(dep_path));
         let state = classify_entry_state(&local_aube_entry, &global_entry);
+        self.ensure_in_virtual_store(dep_path, graph, pkg, index, stats, nested_link_targets)?;
         if matches!(state, EntryState::Fresh) {
-            self.reconcile_virtual_store_entry(dep_path, graph, pkg, nested_link_targets)?;
-            stats.packages_cached += 1;
-            // The local entry already points at a fresh global one, so
-            // nothing is materialized — but the index is a parameter
-            // here, unlike the `link.rs` short-circuits, so the strip is
-            // free. The package lives in the global entry the symlink
-            // resolves to.
-            crate::quarantine::strip_cached_entry(&global_entry, &pkg.name, index);
             return Ok(());
         }
-        self.ensure_in_virtual_store(dep_path, graph, pkg, index, stats, nested_link_targets)?;
         if matches!(state, EntryState::Stale) {
             // A prior install — or an older aube that always
             // materialized git/remote sources per-project — may have
