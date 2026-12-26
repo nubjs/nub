@@ -5598,11 +5598,7 @@ fn run_workspace_target(
 
     // Execute chunks.
     let mut total_failed = 0;
-    // Packages that actually ran the script (had it declared). Drives the
-    // pnpm "none of the selected packages has a <script> script" error below:
-    // a recursive run where every selected package skipped the script is the
-    // only missing-script failure, and `--if-present` (or `test`) waives even
-    // that.
+    // Packages that have the script. A run where none does is an error below.
     let mut ran_count = 0usize;
     let bail = ws.bail;
 
@@ -5748,17 +5744,21 @@ fn run_workspace_target(
         }
     }
 
-    // A recursive run where no selected package declared the script is a
-    // clean exit-0 no-op with an informational notice on stdout, matching
-    // pnpm 10.x's observed behavior — it prints "None of the selected
-    // packages has a \"<script>\" script" and exits 0 rather than failing.
-    // `--if-present` and `test` (npm/pnpm treat a missing `test` as success)
-    // suppress even the notice. Only `Script` targets reach this; a `Bin` run
-    // already errors per-member on a missing bin.
-    if let WorkspaceTarget::Script(script, _) = target {
-        if ran_count == 0 && total_failed == 0 && !ws.if_present && script != "test" {
-            println!("None of the selected packages has a \"{script}\" script");
+    // Up to 10.28.0, pnpm only says so where projects are left out. A missing `test` is
+    // never an error.
+    if let WorkspaceTarget::Script(script, _) = target
+        && ran_count == 0
+        && total_failed == 0
+        && !ws.if_present
+        && script != "test"
+    {
+        let all = selected == total_projects;
+        let projects = if all { "packages" } else { "selected packages" };
+        let missing = format!("None of the {projects} has a \"{script}\" script");
+        if all || aube_util::engine_context().pnpm_reaches((10, 28, 1)) {
+            bail!("{missing}");
         }
+        println!("{missing}");
     }
 
     if reporter_is_ndjson() {
