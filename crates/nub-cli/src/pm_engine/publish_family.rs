@@ -37,7 +37,7 @@
 //!   selector flags (`--filter`/`-F`, `-r`/`--recursive`, `--filter-prod`,
 //!   `--fail-if-no-match`, `--include-workspace-root`) at the verb level,
 //!   mirroring aube's global flags + its `compute_effective_filter`.
-//! - `login`/`logout` mutate the user's `~/.npmrc` (auth tokens / scoped
+//! - `login`/`logout` mutate the user's `.npmrc` (auth tokens / scoped
 //!   registries); registries and tokens always come from `.npmrc`, never
 //!   hardcoded. Upstream's `$AUBE_AUTH_TOKEN` escape hatch reads through
 //!   the env-families seam, so it is invisible under nub (brand boundary:
@@ -390,11 +390,11 @@ plain_verb_cli! {
     UnpublishCli, "nub unpublish", aube::commands::unpublish::UnpublishArgs
 }
 plain_verb_cli! {
-    /// Save a registry access token to your `~/.npmrc`.
+    /// Save a registry access token to your user `.npmrc`.
     LoginCli, "nub login", aube::commands::login::LoginArgs
 }
 plain_verb_cli! {
-    /// Remove a registry access token from your `~/.npmrc`.
+    /// Remove a registry access token from your user `.npmrc`.
     LogoutCli, "nub logout", aube::commands::logout::LogoutArgs
 }
 plain_verb_cli! {

@@ -33,10 +33,10 @@
 //!       setting it already gives, since it outranks `.npmrc`.
 //!     - A setting with neither is refused, and so is a workspace map (`allowBuilds`),
 //!       which takes more than one value.
-//! - `--global` writes `~/.npmrc`, never a file of pnpm's (`config.yaml`, `auth.ini`), and
+//! - `--global` writes the user's `.npmrc`, never a file of pnpm's (`config.yaml`, `auth.ini`), and
 //!   never a `config.toml`. Where the project around it doesn't read the setting from
 //!   there, a second line says so and names what works. Without a scope flag, credentials
-//!   go to `~/.npmrc` too, so a token doesn't land in a file that is commonly committed.
+//!   go to that file too, so a token doesn't land in a file that is commonly committed.
 //! - Reads take pnpm's global `config.yaml` and `auth.ini` in too, only under a declared
 //!   pnpm 11 or later (`read_pnpm_global_config`).
 //! - `config list` is the engine's, which is handed the fields of `nub.jsonc` to
@@ -808,9 +808,8 @@ mod config_set {
                 Home::WorkspaceYaml => {
                     config::set_in_workspace_yaml(dir, key, value).map_err(failed)?
                 }
-                // npm reads these too, credentials among them, and the engine's writer
-                // closes the file to other users.
-                Home::Npmrc(path) if is_npm_shared_key(key) => {
+                // The engine's writer closes the file to other users, which a login needs.
+                Home::Npmrc(path) if is_npm_shared_key(key) || config::is_protected_key(key) => {
                     config::set_in_npmrc(path, key, value).map_err(failed)?;
                     path.clone()
                 }

@@ -45,12 +45,19 @@ pnpm 11.28 and 12.7 are the first that replace `${VAR}` in the token. A value in
 
 `pnpm publish` goes by the same registries, unless the package's `publishConfig` names one.
 
+## Which file `login` writes
+
+npm saves a token in the user's `.npmrc`, and `NPM_CONFIG_USERCONFIG` can name another file for that one. npm creates it, and the folder it is in. `npm logout` edits the same file, so an older login in `~/.npmrc` stays.
+
+`pnpm login` and `pnpm logout` use `auth.ini`, whatever the variable names.
+
 ## How Nub does it
 
 Nub reads what the project's package manager reads.
 
 - **Logins in `_auth`** count in a project on pnpm 11.10 or later, for an install and for `nub publish`. [[vendor/aube/crates/aube-registry/src/config/saved_logins.rs#SavedLogins]] reads them. A value that pnpm refuses stops the command, and the error names the entry by its host and doesn't show the value.
 - **`npm_config_registry`** comes before a login in `config.yaml`. Nub reads that variable in every project.
+- **`nub login`, `nub logout`, and `nub config set --global`** edit the `.npmrc` that an install reads as the user's. [[vendor/aube/crates/aube/src/commands/npmrc.rs#user_npmrc_path]] names it. In a pnpm project `PNPM_CONFIG_USERCONFIG` counts too. pnpm's files are never edited, and `nub logout` names them if they have a login for the same registry.
 
 ## Changelog
 
