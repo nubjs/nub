@@ -337,6 +337,15 @@ pub(crate) struct Alignment {
     registries: NamedRegistries,
     /// The project leaves npm and its `legacy-peer-deps`.
     left_out_peers: bool,
+    /// npm's `package-lock=false` keeps the project without a lockfile.
+    package_lock_is_off: bool,
+}
+
+/// Whether the package manager that the project at `root` has now takes its lockfile away
+/// for npm's `package-lock=false`.
+fn package_lock_is_off(root: &Path) -> bool {
+    let detected = super::resolve_project_identity(root, super::IdentityStrictness::Lenient);
+    super::package_lock_is_off(detected.unwrap_or(None).as_ref(), root)
 }
 
 impl Alignment {
@@ -377,6 +386,7 @@ impl Alignment {
             source: None,
             registries: context.named_registries.clone(),
             left_out_peers: context.legacy_peer_deps && target != "npm",
+            package_lock_is_off: package_lock_is_off(root),
         };
         // `target` has peers, so each package keeps the copies that npm's tree gives it.
         aube_util::update_engine_context(|c| c.legacy_peer_deps = false);
@@ -500,6 +510,14 @@ impl Alignment {
                 _ => ", which installs missing peers",
             };
             println!("  note: npm's legacy-peer-deps has no effect with {target}{instead}");
+        }
+        if self.package_lock_is_off && !package_lock_is_off(root) {
+            let instead = match target {
+                "pnpm" => "; `lockfile: false` in pnpm-workspace.yaml keeps the lockfile out",
+                "nub" => "; `lockfile=false` keeps the lockfile out",
+                _ => "",
+            };
+            println!("  note: npm's package-lock=false has no effect with {target}{instead}");
         }
         Ok(())
     }

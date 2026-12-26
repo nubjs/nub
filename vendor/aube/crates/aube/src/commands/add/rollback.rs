@@ -79,7 +79,7 @@ impl Snapshot {
             .chain(fixed)
             .chain(legacy.iter().copied())
         {
-            self.capture(dir.join(name))?;
+            self.capture(aube_lockfile::on_disk(&dir.join(name)).into_owned())?;
         }
         Ok(())
     }

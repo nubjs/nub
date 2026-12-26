@@ -44,9 +44,8 @@ pub fn marks_peers(path: &Path) -> bool {
         #[serde(default)]
         peer: bool,
     }
-    let marks = std::fs::read(path)
-        .ok()
-        .and_then(|content| serde_json::from_slice::<Marks>(&content).ok());
+    let marks = crate::read_lockfile(path).ok();
+    let marks = marks.and_then(|content| serde_json::from_str::<Marks>(&content).ok());
     marks.is_some_and(|marks| marks.packages.values().any(|entry| entry.peer))
 }
 

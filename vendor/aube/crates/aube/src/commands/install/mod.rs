@@ -1012,6 +1012,7 @@ async fn run_inner(
         modules_dir_name,
         aube_dir,
         lockfile_enabled,
+        lockfile_kept,
         shared_workspace_lockfile,
         lockfile_only_effective,
         lockfile_include_tarball_url,
@@ -1022,13 +1023,18 @@ async fn run_inner(
         opts.lockfile_only,
         opts.strict_no_lockfile,
     )?;
+    // CI freezes a lockfile somebody committed. The kept one follows `package.json`.
+    let mode = match mode {
+        FrozenMode::Frozen if lockfile_kept => FrozenMode::Prefer,
+        mode => mode,
+    };
 
     if !opts.dry_run {
         merge_branch_lockfiles_if_needed(
             &cwd,
             &manifest,
             &settings_ctx,
-            lockfile_enabled,
+            lockfile_enabled && !lockfile_kept,
             opts.merge_git_branch_lockfiles,
         )?;
     }
@@ -1208,9 +1214,8 @@ async fn run_inner(
     // with no declaration — fails the install here with a structured
     // error before anything is resolved or written. Must happen before
     // the `--lockfile-only` block so that path doesn't bypass the
-    // format-preserving write logic. Skipped when `lockfile=false` —
-    // no lockfile is read and no format is preserved, so the install
-    // always writes nothing (see below).
+    // format-preserving write logic. Skipped without any lockfile, since
+    // nothing is written then (see below).
     let source_kind_before = if lockfile_enabled {
         crate::commands::resolve_lockfile_kind_for_write(&lockfile_dir)?
     } else {
@@ -1218,16 +1223,35 @@ async fn run_inner(
     };
     let write_kind =
         source_kind_before.unwrap_or_else(|| super::default_lockfile_kind(&settings_ctx));
+    let member_lockfiles = !shared_workspace_lockfile && has_workspace;
+    let lockfile_projects = if member_lockfiles {
+        let projects = manifests.iter();
+        projects
+            .map(|(importer, _)| importer_project_dir(&cwd, importer))
+            .collect()
+    } else {
+        vec![cwd.clone()]
+    };
+    if !lockfile_kept && !opts.dry_run && mode != FrozenMode::Frozen && lockfile_dir == cwd {
+        for project in &lockfile_projects {
+            crate::state::restore_kept_lockfile(project, write_kind, &settings_ctx)
+                .into_diagnostic()
+                .wrap_err("failed to write lockfile")?;
+        }
+    }
     // Once `legacy-peer-deps` is switched, npm's next install takes the peers out of its
     // lockfile or adds them. A frozen one leaves the file as it is.
     let without_peers = aube_util::engine_context().legacy_peer_deps;
-    let peers_switched = source_kind_before.is_some_and(|kind| {
-        kind.is_npm()
-            && match without_peers {
-                true => aube_lockfile::npm::marks_peers(&lockfile_dir.join(kind.filename())),
-                false => crate::state::read_state_legacy_peer_deps(&cwd),
+    let lockfile_before = lockfile_dir.join(write_kind.filename());
+    let peers_switched = lockfile_enabled
+        && write_kind.is_npm()
+        && match without_peers {
+            true => aube_lockfile::npm::marks_peers(&lockfile_before),
+            false => {
+                aube_lockfile::on_disk(&lockfile_before).exists()
+                    && crate::state::read_state_legacy_peer_deps(&cwd)
             }
-    });
+        };
     let peers_unlocked = peers_switched && !without_peers;
     let rewrite_lockfile = opts.rewrite_lockfile || peers_switched;
     let mode = match mode {
@@ -1281,7 +1305,6 @@ async fn run_inner(
     // check and the resolver hint read it: a root-only graph is stale against
     // every member manifest, so each install re-resolved the members from
     // scratch and dropped their locked versions.
-    let member_lockfiles = !shared_workspace_lockfile && has_workspace;
     let mut lockfile_pre_parse = if member_lockfiles && reads_lockfile {
         // A member left out for a config mismatch keeps the graph stale.
         let options = lockfile_parse_options;
@@ -1331,8 +1354,8 @@ async fn run_inner(
     // is deliberately `None` under `--frozen-lockfile`, which resolves
     // nothing, but `wantedLockfile` is the file, not the subset the resolver
     // is willing to reuse, so parse for the hook when one is declared and
-    // nothing has been parsed yet. Under `lockfile=false` there is
-    // deliberately no lockfile to show, and pnpm passes an empty one there too.
+    // nothing has been parsed yet. Under `lockfile=false` that is the kept one,
+    // as pnpm falls back to its own record in `node_modules`.
     {
         let hook_lockfile =
             if pre_resolution_hook_declared && lockfile_enabled && lockfile_pre_parse.is_none() {
@@ -3309,7 +3332,6 @@ async fn run_inner(
 
             // Write the lockfile in whatever format the project was already
             // using, or the configured creation default when none existed.
-            // Skipped entirely when `lockfile=false`.
             //
             // pnpm persists a top-level `time:` block only under
             // `resolution-mode=time-based`; every other mode writes a
@@ -3431,7 +3453,7 @@ async fn run_inner(
                     )?;
                 }
             } else {
-                tracing::debug!("lockfile=false: skipping lockfile write");
+                tracing::debug!("no lockfile: skipping lockfile write");
             }
             let mut lockfile_graph_for_integrity_rewrite = lockfile_enabled.then(|| graph.clone());
             apply_computed_integrities(&mut graph, &computed_integrities, |_| true);
@@ -3777,12 +3799,20 @@ async fn run_inner(
     // Every pre-link gate has passed: only now is it safe to drop a tree
     // linked under the other virtual-store mode (#841).
     if let Some(reset) = pending_mode_reset {
-        reset.reset(&[store.store_v1_dir(), store.virtual_store_dir()])?;
+        let mut keep = vec![store.store_v1_dir(), store.virtual_store_dir()];
+        let projects = lockfile_projects.iter();
+        keep.extend(projects.filter_map(|dir| aube_lockfile::kept_lockfile_dir(dir)));
+        reset.reset(&keep)?;
     }
     let tree_change = crate::state::TreeChange::begin(&cwd)
         .into_diagnostic()
         .wrap_err("failed to mark the install as unfinished")?;
     crate::state::remove_linked_graph(&cwd);
+    if !lockfile_kept {
+        for project in &lockfile_projects {
+            crate::state::remove_kept_lockfile(project, &settings_ctx);
+        }
+    }
     let link::LinkPhaseOutput {
         stats,
         node_linker,

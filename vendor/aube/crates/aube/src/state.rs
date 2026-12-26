@@ -58,6 +58,47 @@ fn state_dir(project_dir: &Path) -> PathBuf {
     resolve_paths(project_dir).1
 }
 
+/// Where the lockfile of a project that has `lockfile=false` is kept, and `None` for one
+/// that has its own. An embedder hands it to the lockfile's readers and writers as
+/// [`EngineContext::kept_lockfile_dir`](aube_util::EngineContext::kept_lockfile_dir).
+pub fn kept_lockfile_dir(project_dir: &Path) -> Option<PathBuf> {
+    crate::commands::with_settings_ctx(project_dir, |ctx| {
+        let kept = !aube_settings::resolved::lockfile(ctx);
+        kept.then(|| kept_lockfile_dir_with(project_dir, ctx))
+    })
+}
+
+/// Beside the install state and not in it: `--force` and a change of the virtual store
+/// drop the state, and the versions stay.
+fn kept_lockfile_dir_with(project_dir: &Path, ctx: &aube_settings::ResolveCtx<'_>) -> PathBuf {
+    let name = format!(".{}-lockfile", aube_util::embedder().name);
+    resolve_paths_with(project_dir, ctx).1.with_file_name(name)
+}
+
+/// Give a project that took `lockfile=false` out again the lockfile that was kept for it,
+/// so its versions stay. One that has a lockfile goes by that.
+pub(crate) fn restore_kept_lockfile(
+    project_dir: &Path,
+    kind: aube_lockfile::LockfileKind,
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> std::io::Result<()> {
+    if !aube_lockfile::existing_lockfiles(project_dir).is_empty() {
+        return Ok(());
+    }
+    let name = aube_lockfile::lockfile_name(project_dir, kind);
+    let kept = kept_lockfile_dir_with(project_dir, ctx).join(&name);
+    match std::fs::copy(kept, project_dir.join(&name)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+/// Drop the lockfile kept for a project that has its own again. It would hold what is
+/// installed now only until the next change.
+pub(crate) fn remove_kept_lockfile(project_dir: &Path, ctx: &aube_settings::ResolveCtx<'_>) {
+    let _ = std::fs::remove_dir_all(kept_lockfile_dir_with(project_dir, ctx));
+}
+
 fn relative_path_or_original(path: &Path, base: &Path) -> String {
     pathdiff::diff_paths(path, base)
         .unwrap_or_else(|| path.to_path_buf())
@@ -686,7 +727,7 @@ fn asks_a_named_registry(lockfile: Option<&Path>) -> bool {
     let registries = &aube_util::engine_context().named_registries;
     !registries.is_empty()
         && lockfile.is_none_or(|path| {
-            std::fs::read_to_string(path).is_ok_and(|text| names_a_registry(&text, registries))
+            aube_lockfile::read_lockfile(path).is_ok_and(|text| names_a_registry(&text, registries))
         })
 }
 
@@ -710,7 +751,7 @@ fn some_lockfile(
     std::iter::once(project_dir.to_path_buf())
         .chain(member_lockfiles.keys().map(|dir| project_dir.join(dir)))
         .filter_map(|dir| aube_lockfile::lockfile_to_read(&dir))
-        .any(|(path, _)| std::fs::read_to_string(path).is_ok_and(|text| holds(&text)))
+        .any(|(path, _)| aube_lockfile::read_lockfile(&path).is_ok_and(|text| holds(&text)))
 }
 
 /// The members of an npm workspace for which a tree linked before revision 5
@@ -2379,7 +2420,7 @@ pub fn write_linked_graph(
     }
     let linked = LinkedGraph {
         lockfile: lockfile_name(&lockfile_path),
-        lockfile_hash: hash_file(&lockfile_path),
+        lockfile_hash: hash_file(&aube_lockfile::on_disk(&lockfile_path)),
         importers: graph
             .importers
             .iter()
@@ -2450,7 +2491,7 @@ pub fn linked_graph(
     let linked: LinkedGraph = serde_json::from_slice(&json).ok()?;
     let (lockfile_path, _) = aube_lockfile::lockfile_to_read(project_dir)?;
     if lockfile_name(&lockfile_path) != linked.lockfile
-        || hash_file(&lockfile_path) != linked.lockfile_hash
+        || hash_file(&aube_lockfile::on_disk(&lockfile_path)) != linked.lockfile_hash
     {
         return None;
     }
@@ -2513,77 +2554,16 @@ pub fn linked_graph(
     Some(graph)
 }
 
-/// Pick the lockfile path that an install in `project_dir` will actually
-/// read or write through, mirroring `aube_lockfile::lockfile_candidates`.
-///
-/// Order:
-///   1. `aube-lock.<branch>.yaml` (only if `gitBranchLockfile` is on
-///      and we resolve a branch — the preferred value).
-///   2. `aube-lock.yaml` — the default base file. Critical for the
-///      freshly-enabled-branch case: the branch file hasn't been
-///      written yet, but the base file exists, and without this step
-///      `check_needs_install` would fall through to pnpm lockfiles
-///      (or to `None` on aube-lock projects) and loop on
-///      every `aube run` / `aube exec`.
-///   3. `pnpm-lock.<branch>.yaml` / `pnpm-lock.yaml`.
-///
-/// Returns the display name (for messages) plus the resolved path, if
-/// any exists.
+/// The lockfile that an install in `project_dir` reads: its name, for messages, and where
+/// it is on disk, if there is one.
 fn active_lockfile(project_dir: &Path) -> (String, Option<PathBuf>) {
-    let basename = aube_util::embedder().lockfile_basename;
-    let preferred = aube_lockfile::aube_lock_filename(project_dir);
-    let preferred_path = project_dir.join(&preferred);
-    if preferred_path.exists() {
-        return (preferred, Some(preferred_path));
+    match aube_lockfile::lockfile_to_read(project_dir) {
+        Some((path, _)) => (
+            lockfile_name(&path),
+            Some(aube_lockfile::on_disk(&path).into_owned()),
+        ),
+        None => (aube_lockfile::aube_lock_filename(project_dir), None),
     }
-    // Freshly-enabled `gitBranchLockfile`: base file exists, branch
-    // file does not. Pick up the base so we don't loop on every run.
-    if preferred != basename {
-        let base = project_dir.join(basename);
-        if base.exists() {
-            return (basename.to_string(), Some(base));
-        }
-    }
-    // A legacy canonical name still honored on read during a rename
-    // transition (e.g. nub's `lock.yaml` superseded by `package.lock`): an
-    // unmigrated project must still recognize its lockfile so the freshness
-    // check doesn't loop on "no lockfile found".
-    for legacy in aube_util::embedder().lockfile_legacy_basenames {
-        let legacy_path = project_dir.join(legacy);
-        if legacy_path.exists() {
-            return ((*legacy).to_string(), Some(legacy_path));
-        }
-    }
-    // Preserve pnpm-lock.yaml (and its branch variant) as an active
-    // lockfile when the project already uses it. Derived from the shared
-    // branch resolver (`pnpm_lock_filename`), NOT by string-rewriting the
-    // canonical name — the canonical extension may not be `.yaml`.
-    let pnpm_preferred = aube_lockfile::pnpm_lock_filename(project_dir);
-    if pnpm_preferred != "pnpm-lock.yaml" {
-        let pnpm_branch = project_dir.join(&pnpm_preferred);
-        if pnpm_branch.exists() {
-            return (pnpm_preferred, Some(pnpm_branch));
-        }
-    }
-    let pnpm_base = project_dir.join("pnpm-lock.yaml");
-    if pnpm_base.exists() {
-        return ("pnpm-lock.yaml".to_string(), Some(pnpm_base));
-    }
-    // Also track npm/yarn/bun lockfiles written by the format-preserving
-    // install path, so `check_needs_install` doesn't loop on "no lockfile
-    // found" for projects that use these formats.
-    for name in [
-        "bun.lock",
-        "yarn.lock",
-        "npm-shrinkwrap.json",
-        "package-lock.json",
-    ] {
-        let path = project_dir.join(name);
-        if path.exists() {
-            return (name.to_string(), Some(path));
-        }
-    }
-    (preferred, None)
 }
 
 fn read_state(state_path: &Path) -> Option<InstallState> {

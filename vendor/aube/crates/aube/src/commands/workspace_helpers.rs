@@ -275,13 +275,16 @@ pub(crate) fn write_and_log_lockfile(
     let written_path = aube_lockfile::write_lockfile_as(cwd, graph, manifest, kind)
         .map_err(miette::Report::new)
         .wrap_err("failed to write lockfile")?;
-    eprintln!(
-        "Wrote {}",
-        written_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| written_path.display().to_string())
-    );
+    // With `lockfile=false` it is a record in `node_modules`, and no news.
+    if aube_lockfile::kept_lockfile_dir(cwd).is_none() {
+        eprintln!(
+            "Wrote {}",
+            written_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| written_path.display().to_string())
+        );
+    }
     Ok(written_path)
 }
 

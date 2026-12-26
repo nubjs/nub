@@ -6650,6 +6650,266 @@ fn an_install_that_always_resolves_applies_a_new_override() {
     }
 }
 
+/// Where the lockfile is that a project turned off.
+const KEPT: &str = "node_modules/.store/.nub-lockfile";
+
+/// [`FORMATS`], each with a line that turns the lockfile off.
+const TURNED_OFF: [(&str, &str, &str); 4] = [
+    ("nub.lock", "", "lockfile=false"),
+    ("pnpm-lock.yaml", "pnpm@10.34.9", "package-lock=false"),
+    ("package-lock.json", "npm@11.0.0", "package-lock=false"),
+    ("bun.lock", "bun@1.3.0", "lockfile=false"),
+];
+
+impl Project {
+    /// Add `line` to its `.npmrc`.
+    fn configure(&self, line: &str) {
+        let npmrc = self.read(".npmrc");
+        self.write(".npmrc", &format!("{npmrc}{line}\n"));
+    }
+
+    /// The lockfiles in its folder.
+    fn lockfiles(&self) -> Vec<&'static str> {
+        let names = FORMATS.map(|(file, _)| file);
+        let present = names.into_iter().filter(|it| self.dir.join(it).exists());
+        present.collect()
+    }
+}
+
+/// npm and pnpm go by the record of the last install in `node_modules`.
+#[test]
+fn an_install_without_a_lockfile_keeps_the_versions_it_has() {
+    let registry = two_releases_of_each();
+    for (file, manager, line) in TURNED_OFF {
+        let project = registry.project();
+        project.depend(manager, &["direct"]);
+        project.configure(line);
+        registry.lock_behind(&project, &format!("{KEPT}/{file}"));
+        for args in [
+            &["install"][..],
+            &["add", "left"],
+            &["remove", "left"],
+            &["install", "--force"],
+            &["dedupe"],
+        ] {
+            project.nub_outside_ci(args);
+            assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file} {args:?}");
+            assert_eq!(project.lockfiles(), [""; 0], "{file} {args:?}");
+        }
+        let again = project.nub_outside_ci(&["install"]);
+        assert!(again.contains("Already up to date"), "{file}: {again}");
+        project.nub(&["install"]);
+        assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file} in CI");
+
+        project.nub_outside_ci(&["update"]);
+        assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{file} updated");
+        assert_eq!(project.lockfiles(), [""; 0], "{file} updated");
+    }
+}
+
+/// npm and pnpm don't read, change or delete one. The versions move once, when it is
+/// turned off.
+#[test]
+fn a_lockfile_that_is_turned_off_stays_as_it_is() {
+    let registry = two_releases_of_each();
+    for (file, manager, line) in TURNED_OFF {
+        let (project, lockfile) = registry.locked_behind(file, manager, &["direct", "left"]);
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file}");
+        project.configure(line);
+        for args in [
+            &["remove", "left"][..],
+            &["install"],
+            &["add", "right"],
+            &["update"],
+            &["dedupe"],
+        ] {
+            project.nub_outside_ci(args);
+            assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{file} {args:?}");
+            assert_eq!(project.read(file), lockfile, "{file} {args:?}");
+            assert_eq!(project.lockfiles(), [file], "{file} {args:?}");
+        }
+        assert!(!project.dir.join("node_modules/left").exists(), "{file}");
+    }
+}
+
+/// A project that has a lockfile goes by that instead.
+#[test]
+fn a_lockfile_that_is_turned_on_again_has_the_installed_versions() {
+    let registry = two_releases_of_each();
+    for (file, manager, line) in TURNED_OFF {
+        let project = registry.project();
+        project.depend(manager, &["direct"]);
+        let npmrc = project.read(".npmrc");
+        project.configure(line);
+        registry.lock_behind(&project, &format!("{KEPT}/{file}"));
+        project.nub_outside_ci(&["install"]);
+
+        project.write(".npmrc", &npmrc);
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file}");
+        let lockfile = project.read(file);
+        assert!(!lockfile.contains("1.1.0"), "{file}:\n{lockfile}");
+        assert!(!project.dir.join(KEPT).exists(), "{file}");
+
+        project.configure(line);
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{file}");
+        project.write(".npmrc", &npmrc);
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file}");
+        assert_eq!(project.read(file), lockfile, "{file}");
+    }
+}
+
+/// `npm ci` and `--package-lock-only` go by it whatever `package-lock` says. pnpm refuses
+/// both of its flags.
+#[test]
+fn a_command_that_names_the_lockfile_goes_by_it_in_an_npm_project() {
+    let registry = two_releases_of_each();
+    let (file, manager) = ("package-lock.json", "npm@11.0.0");
+    let (project, lockfile) = registry.locked_behind(file, manager, &["direct"]);
+    project.configure("package-lock=false");
+    for args in [&["ci"][..], &["install", "--frozen-lockfile"]] {
+        let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+        project.nub(args);
+        assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{args:?}");
+        assert_eq!(project.read(file), lockfile, "{args:?}");
+    }
+    project.nub(&["add", "left", "--lockfile-only"]);
+    let added = project.read(file);
+    assert!(added.contains("node_modules/left"), "{added}");
+    std::fs::remove_file(project.dir.join(file)).unwrap();
+    project.nub_fails(&["ci"]);
+    project.nub(&["install", "--lockfile-only"]);
+    assert_eq!(project.lockfiles(), [file]);
+
+    let (file, manager) = ("pnpm-lock.yaml", "pnpm@10.34.9");
+    let (project, _) = registry.locked_behind(file, manager, &["direct"]);
+    project.configure("package-lock=false");
+    for args in [
+        &["ci"][..],
+        &["install", "--frozen-lockfile"],
+        &["install", "--lockfile-only"],
+    ] {
+        let refused = project.nub_fails(args);
+        assert!(refused.contains("lockfile=false"), "{args:?}: {refused}");
+    }
+}
+
+/// npm does, and pnpm up to 10. Both take the environment first. `lockfile` wins over it.
+#[test]
+fn package_lock_counts_where_the_package_manager_reads_it() {
+    let registry = two_releases_of_each();
+    let (npm, pnpm_10) = ("npm@11.0.0", "pnpm@10.34.9");
+    let (npm_file, pnpm_file) = ("package-lock.json", "pnpm-lock.yaml");
+    let env = "npm_config_package_lock";
+    for (manager, lines, variable, written) in [
+        (npm, "package-lock=false", None, None),
+        (npm, "", Some((env, "false")), None),
+        (
+            npm,
+            "package-lock=false",
+            Some((env, "true")),
+            Some(npm_file),
+        ),
+        (
+            npm,
+            "package-lock=false\nlockfile=true",
+            None,
+            Some(npm_file),
+        ),
+        // Any text but `false`, `null` and `undefined` is on.
+        (npm, "package-lock=0", None, Some(npm_file)),
+        (pnpm_10, "package-lock=0", None, None),
+        (
+            pnpm_10,
+            "package-lock=false\nlockfile=true",
+            None,
+            Some(pnpm_file),
+        ),
+        ("pnpm@11.29.1", "package-lock=false", None, Some(pnpm_file)),
+        ("bun@1.3.0", "package-lock=false", None, Some("bun.lock")),
+        ("", "package-lock=false", None, Some("nub.lock")),
+    ] {
+        let project = registry.project();
+        project.depend(manager, &["left"]);
+        project.configure(lines);
+        let mut install = project.command(&["install"]);
+        let out = install.env("CI", "false").envs(variable).output().unwrap();
+        let case = format!("{manager} {lines:?} {variable:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{case}: {stderr}");
+        assert_eq!(project.lockfiles(), Vec::from_iter(written), "{case}");
+    }
+    // The lockfile somebody committed says that the project's pnpm goes by it.
+    let (project, lockfile) = registry.locked_behind(pnpm_file, pnpm_10, &["direct"]);
+    project.depend("", &["direct"]);
+    project.configure("package-lock=false");
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.load("direct"), "1.0.0,1.0.0");
+    assert_eq!(project.read(pnpm_file), lockfile);
+}
+
+/// A lockfile per project is kept in the `node_modules` of each.
+#[test]
+fn a_workspace_without_lockfiles_keeps_the_versions_of_every_project() {
+    let registry = two_releases_of_each();
+    let member = json!({ "dependencies": { "direct": "^1.0.0" } });
+    for shared in [true, false] {
+        let root = json!({ "dependencies": { "left": "^1.0.0" } });
+        let project = registry.workspace("pnpm@10.34.9", &root, &[("a", member.clone())]);
+        let yaml = format!("packages: ['packages/*']\nsharedWorkspaceLockfile: {shared}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.configure("package-lock=false");
+        let a = project.member("a");
+        let own = if shared { "" } else { "packages/a/" };
+        registry.lock_behind(&project, &format!("{own}{KEPT}/pnpm-lock.yaml"));
+        for args in [&["install"][..], &["add", "right", "-w"], &["install"]] {
+            project.nub_outside_ci(args);
+            assert_eq!(a.load("direct"), "1.0.0,1.0.0", "{shared} {args:?}");
+            for project in [&project, &a] {
+                assert_eq!(project.lockfiles(), [""; 0], "{shared} {args:?}");
+            }
+        }
+        let again = project.nub_outside_ci(&["install"]);
+        assert!(again.contains("Already up to date"), "{shared}: {again}");
+    }
+}
+
+/// The new package manager may not read npm's line.
+#[test]
+fn a_switch_says_what_turns_the_lockfile_off_now() {
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        manager("pnpm@10.34.4"),
+        manager("pnpm@11.29.1"),
+        manager("bun@1.5.0"),
+    ]);
+    for (to, note) in [
+        ("nub", "with nub; `lockfile=false` keeps the lockfile out\n"),
+        (
+            "pnpm@11.29.1",
+            "with pnpm; `lockfile: false` in pnpm-workspace.yaml keeps the lockfile out\n",
+        ),
+        ("bun@1.5.0", "with bun\n"),
+        ("pnpm@10.34.4", ""),
+    ] {
+        let project = registry.project();
+        project.depend("npm@11.0.0", &[]);
+        project.configure("package-lock=false");
+        let said = project.nub(&["pm", "use", to]);
+        let named = said.contains("npm's package-lock=false has no effect");
+        assert_eq!(named, !note.is_empty(), "{to}: {said}");
+        assert!(said.contains(note), "{to}: {said}");
+    }
+}
+
 /// A lockfile that can't be read stops an install, and is replaced by one that
 /// was asked to resolve again. pnpm starts over from it either way.
 #[test]

@@ -69,7 +69,12 @@ fn is_managed_modules_entry(name: &std::ffi::OsStr) -> bool {
         || hidden_name == "pnpm-workspace-state-v1.json"
         || hidden_name
             .strip_prefix(embedder_name)
-            .is_some_and(|suffix| matches!(suffix, "" | "-state" | "-applied-patches.json"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "" | "-state" | "-lockfile" | "-applied-patches.json"
+                )
+            })
 }
 
 pub async fn run(args: CleanArgs) -> miette::Result<Option<i32>> {

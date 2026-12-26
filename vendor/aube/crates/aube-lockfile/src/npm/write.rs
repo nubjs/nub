@@ -1489,7 +1489,7 @@ impl LinkEntries {
             dirs,
             manifests,
             aliases,
-            fresh: !lockfile.exists(),
+            fresh: !crate::on_disk(lockfile).exists(),
         }
     }
 

@@ -1737,17 +1737,13 @@ Read and generate `aube-lock.yaml`.
 - .npmrc keys: `lockfile`
 - Workspace YAML keys: `lockfile`
 
-Controls whether aube reads and writes a lockfile during install. When
-false (npm's `--no-package-lock` equivalent), every `aube install` runs
-a fresh resolve, drift checks against an on-disk lockfile are skipped,
-and the writer is a no-op — useful in lockfile-free workflows and
-one-off `aube install` invocations inside isolated throwaway
-environments.
+With `lockfile=false`, aube neither reads nor writes the project's
+lockfile. It keeps the lockfile inside `node_modules` instead, so the
+installed versions stay until `aube update`, or until `node_modules` is
+removed.
 
-Setting `lockfile=false` overrides the frozen-lockfile modes: the
-install never errors on missing lockfiles and never preserves a
-format-compatible file alongside `aube-lock.yaml`. `--lockfile-only`
-combined with `lockfile=false` is rejected as a contradiction.
+`--frozen-lockfile` and `--lockfile-only` ask for the project's
+lockfile, so they are refused with this setting.
 
 Examples:
 

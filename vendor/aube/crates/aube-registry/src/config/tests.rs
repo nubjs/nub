@@ -129,30 +129,33 @@ fn an_empty_registry_is_kept_and_one_of_a_scope_is_none() {
 
 /// Measured on npm 11.21 and 12.2.
 #[test]
-fn legacy_peer_deps_is_on_for_what_npm_takes_as_on() {
+fn npm_takes_a_setting_from_the_environment_or_the_last_line_that_names_it() {
     let dir = tempfile::tempdir().unwrap();
-    let on = |env: &[(&str, &str)], npmrc: &str| {
+    let is_off = |env: &[(&str, &str)], npmrc: &str| {
         let path = dir.path().join(".npmrc");
         std::fs::write(&path, npmrc).unwrap();
         let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
         let env: Vec<_> = env.collect();
-        super::load::legacy_peer_deps_in(&env, &parse_npmrc(&path).unwrap())
+        let files = parse_npmrc(&path).unwrap();
+        super::load::npm_setting_in(&env, &files, "package-lock")
+            .map(|value| npm_reads_as_off(&value))
     };
-    for (npmrc, expected) in [
-        ("", false),
-        ("legacy-peer-deps", true),
-        ("legacy-peer-deps = \"true\"", true),
-        ("legacy-peer-deps=0", true),
-        ("legacy-peer-deps=null", false),
-        ("legacy-peer-deps=true\nlegacy-peer-deps=false", false),
-        ("legacyPeerDeps=true", false),
+    let (on, off) = ("package-lock=true", "package-lock = \"false\"");
+    for (env, npmrc, expected) in [
+        (&[][..], "", None),
+        (&[], on, Some(false)),
+        (&[], off, Some(true)),
+        (&[], "package-lock", Some(false)),
+        (&[], "package-lock=0", Some(false)),
+        (&[], "package-lock=null", Some(true)),
+        (&[], "package-lock=true\npackage-lock=false", Some(true)),
+        (&[], "packageLock=false\npackage_lock=false", None),
+        (&[("npm_config_package_lock", "false")], on, Some(true)),
+        (&[("NPM_CONFIG_PACKAGE_LOCK", "true")], off, Some(false)),
+        (&[("npm_config_package_lock", "")], off, Some(true)),
     ] {
-        assert_eq!(on(&[], npmrc), expected, "{npmrc}");
+        assert_eq!(is_off(env, npmrc), expected, "{env:?} {npmrc}");
     }
-    let (yes, no) = ("legacy-peer-deps=true", "legacy-peer-deps=false");
-    assert!(on(&[("NPM_CONFIG_LEGACY_PEER_DEPS", "true")], no));
-    assert!(!on(&[("npm_config_legacy_peer_deps", "false")], yes));
-    assert!(on(&[("npm_config_legacy_peer_deps", "")], yes));
 }
 
 #[test]

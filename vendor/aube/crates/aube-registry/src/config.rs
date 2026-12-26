@@ -19,7 +19,7 @@ pub use load::{
     SplitNpmrcEntries, beneath_own_npmrc, env_config_entries, is_pnpm11_npmrc_readable_key,
     is_read_from_pnpm11_npmrc, load_global_config_yaml, load_npmrc_entries,
     load_npmrc_entries_split, load_project_npmrc_entries, load_user_npmrc_entries,
-    load_user_npmrc_settings, npm_legacy_peer_deps, npmrc_home, npmrc_setting_counts,
+    load_user_npmrc_settings, npm_reads_as_off, npm_setting, npmrc_home, npmrc_setting_counts,
     user_npmrc_path, workspace_yaml_entries, workspace_yaml_registries, yaml_registries,
 };
 pub use replace_host::ReplaceRegistryHost;

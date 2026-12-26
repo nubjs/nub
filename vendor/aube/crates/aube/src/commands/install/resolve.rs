@@ -1763,7 +1763,7 @@ pub(super) async fn select_lockfile_result(
         frozen: mode == FrozenMode::Frozen,
     };
     if !lockfile_enabled {
-        tracing::debug!("lockfile=false: skipping lockfile parse, re-resolving");
+        tracing::debug!("no lockfile: skipping lockfile parse, re-resolving");
         return Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())));
     }
     match mode {
