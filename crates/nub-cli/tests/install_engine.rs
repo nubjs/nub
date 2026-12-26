@@ -253,7 +253,7 @@ fn install_names_nub_as_the_modules_yaml_package_manager() {
     let mut metadata = read_metadata();
     assert_eq!(metadata["packageManager"], expected, "{metadata:?}");
 
-    metadata.remove("packageManager");
+    metadata.shift_remove("packageManager");
     std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     install();
     assert_eq!(read_metadata()["packageManager"], expected);
@@ -756,7 +756,7 @@ fn fix_lockfile_rewrites_an_up_to_date_lockfile_and_keeps_its_pins() {
     let entry = lock["packages"]["node_modules/is-odd"]
         .as_object_mut()
         .expect("is-odd is in the lockfile");
-    entry.remove("dev");
+    entry.shift_remove("dev");
     entry.insert("devOptional".to_string(), true.into());
     let stale = serde_json::to_string_pretty(&lock).unwrap();
     std::fs::write(dir.join("package.json"), manifest(">=0.1.2")).unwrap();
@@ -889,7 +889,7 @@ fn a_missing_required_entry_is_repaired_or_refused() {
     lock["packages"]
         .as_object_mut()
         .unwrap()
-        .remove("node_modules/is-number")
+        .shift_remove("node_modules/is-number")
         .expect("is-number is in the lockfile");
     let broken = serde_json::to_string_pretty(&lock).unwrap();
 
@@ -953,7 +953,7 @@ fn fix_lockfile_restores_a_missing_required_entry() {
     lock["packages"]
         .as_object_mut()
         .unwrap()
-        .remove("node_modules/is-number")
+        .shift_remove("node_modules/is-number")
         .expect("is-number is in the lockfile");
     let broken = serde_json::to_string_pretty(&lock).unwrap();
 
@@ -2822,7 +2822,9 @@ fn an_owed_dependency_build_stops_the_next_install_reporting_up_to_date() {
             match deferred {
                 Some(key) => doc["deferred_dep_builds"] = serde_json::json!([key]),
                 None => {
-                    doc.as_object_mut().unwrap().remove("deferred_dep_builds");
+                    doc.as_object_mut()
+                        .unwrap()
+                        .shift_remove("deferred_dep_builds");
                 }
             }
             std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
@@ -3294,7 +3296,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
         fn forget(json: &mut serde_json::Value) -> bool {
             match json {
                 serde_json::Value::Object(fields) => {
-                    let found = fields.remove("links_revision").is_some();
+                    let found = fields.shift_remove("links_revision").is_some();
                     fields
                         .values_mut()
                         .fold(found, |found, json| forget(json) || found)

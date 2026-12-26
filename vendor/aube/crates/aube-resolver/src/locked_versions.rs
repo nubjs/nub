@@ -548,7 +548,7 @@ mod tests {
             }
             if answers.unpublished {
                 let versions = packument["versions"].as_object_mut().unwrap();
-                versions.remove("1.0.0");
+                versions.shift_remove("1.0.0");
             }
             let fields = fields.as_object().unwrap().clone();
             packument.as_object_mut().unwrap().extend(fields);

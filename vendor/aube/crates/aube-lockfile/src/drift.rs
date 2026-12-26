@@ -3964,7 +3964,7 @@ mod drift_tests {
             "acceptDependencies": { "a": "2.0.0" },
         });
         let mut folder = full.clone();
-        folder.as_object_mut().unwrap().remove("bin");
+        folder.as_object_mut().unwrap().shift_remove("bin");
         folder["directories"] = json!({ "bin": "bin" });
         let bun = [
             "name",
@@ -4021,7 +4021,7 @@ mod drift_tests {
             assert_eq!(check(package), DriftStatus::Fresh, "{kind:?} {importer}");
             for field in package.as_object().unwrap().keys() {
                 let mut changed = package.clone();
-                changed.as_object_mut().unwrap().remove(field);
+                changed.as_object_mut().unwrap().shift_remove(field);
                 let stale = check(&changed) != DriftStatus::Fresh;
                 let expected = copied.contains(&field.as_str());
                 assert!(stale || !expected, "{kind:?} {importer}: {field}");

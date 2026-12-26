@@ -589,7 +589,7 @@ pub(crate) fn write_nub_identity_fields(
             obj.insert("packageManager".into(), Value::String(format!("nub@{v}")));
         }
         None => {
-            obj.remove("packageManager");
+            obj.shift_remove("packageManager");
         }
     }
     let dev = obj
@@ -661,7 +661,7 @@ pub(crate) fn apply_manifest_edits(
             }
         }
     }
-    obj.remove("pnpm");
+    obj.shift_remove("pnpm");
     notes
 }
 
@@ -715,7 +715,7 @@ fn set_workspaces(obj: &mut Map<String, Value>, m: &YamlMigration, notes: &mut V
     }
     // Membership alone keeps the plain array form.
     let value = if ws.keys().all(|key| key == "packages") {
-        ws.remove("packages")
+        ws.shift_remove("packages")
             .unwrap_or_else(|| Value::Array(vec![]))
     } else {
         Value::Object(ws)
@@ -923,8 +923,8 @@ pub(crate) fn remove_yarnrc_catalogs(root: &Path, home: &str) -> Result<()> {
     }
     let path = root.join(".yarnrc.yml");
     aube_manifest::workspace::edit_workspace_yaml(&path, |settings| {
-        settings.remove("catalog");
-        settings.remove("catalogs");
+        settings.shift_remove("catalog");
+        settings.shift_remove("catalogs");
         Ok(())
     })
     .map_err(present::carry)
@@ -1402,7 +1402,7 @@ pub(crate) fn nest_bun_catalogs(obj: &mut Map<String, Value>) -> bool {
     }
     let mut workspaces = take_workspaces(obj);
     for key in ["catalog", "catalogs"] {
-        if let Some(value) = obj.remove(key) {
+        if let Some(value) = obj.shift_remove(key) {
             workspaces.insert(key.into(), value);
         }
     }
@@ -1436,7 +1436,7 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
             let catalogs = yaml.get("catalogs");
             let named = catalogs.is_some_and(|it| it.get("default").is_some());
             join_default_catalog(&mut workspaces, named);
-            let mut take = |key: &str| workspaces.remove(key);
+            let mut take = |key: &str| workspaces.shift_remove(key);
             (take("packages"), take("catalog"), take("catalogs"))
         }
         _ => (None, None, None),
@@ -1538,14 +1538,14 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         let rest_is_empty = match obj.get_mut("workspaces") {
             Some(Value::Object(rest)) => {
                 for key in ["packages", "catalog", "catalogs"] {
-                    rest.remove(key);
+                    rest.shift_remove(key);
                 }
                 rest.is_empty()
             }
             _ => true,
         };
         if rest_is_empty {
-            obj.remove("workspaces");
+            obj.shift_remove("workspaces");
         }
         for key in [
             "overrides",
@@ -1557,7 +1557,7 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
             aube_manifest::LEGACY_ROOT_ALLOW_BUILDS_KEY,
             "auditConfig",
         ] {
-            obj.remove(key);
+            obj.shift_remove(key);
         }
     })?;
 

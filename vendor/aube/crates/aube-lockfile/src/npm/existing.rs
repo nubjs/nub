@@ -165,7 +165,7 @@ impl Existing {
         for flag in TREE_FLAGS {
             match entry.get(flag) {
                 Some(value) => retold.insert(flag.to_string(), value.clone()),
-                None => retold.remove(flag),
+                None => retold.shift_remove(flag),
             };
         }
         Some(retold)

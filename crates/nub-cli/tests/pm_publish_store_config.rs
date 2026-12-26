@@ -247,8 +247,8 @@ fn a_pnpm_project_is_packed_without_its_own_scripts_and_settings() {
     for manager in ["pnpm@10.34.4", "pnpm@11.29.1", "pnpm@12.30.1"] {
         let (mut expected, sent) = packed(manager, "");
         let fields = expected.as_object_mut().unwrap();
-        fields.remove("packageManager");
-        fields.remove("pnpm");
+        fields.shift_remove("packageManager");
+        fields.shift_remove("pnpm");
         fields["scripts"] = serde_json::json!({
             "prepublish": "node 1", "postinstall": "node -v", "build": "node 1",
         });
@@ -256,7 +256,7 @@ fn a_pnpm_project_is_packed_without_its_own_scripts_and_settings() {
     }
 
     let (mut expected, sent) = packed("pnpm@11.29.1", "skipManifestObfuscation: true\n");
-    expected.as_object_mut().unwrap().remove("pnpm");
+    expected.as_object_mut().unwrap().shift_remove("pnpm");
     assert_eq!(sent, expected, "with skipManifestObfuscation");
 
     let (expected, sent) = packed("npm@12.2.3", "");

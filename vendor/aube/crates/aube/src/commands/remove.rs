@@ -777,12 +777,12 @@ fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) 
         // Map-shape fields: key is package name.
         for map_key in ["allowBuilds", "overrides", "peerDependencyRules"] {
             if let Some(inner) = obj.get_mut(map_key).and_then(|v| v.as_object_mut()) {
-                inner.remove(name);
+                inner.shift_remove(name);
                 // peerDependencyRules has nested allowedVersions,
                 // ignoreMissing. Only clean the outer pkg-keyed
                 // entries, deeper structures are author-controlled.
                 if inner.is_empty() {
-                    obj.remove(map_key);
+                    obj.shift_remove(map_key);
                 }
             }
         }
@@ -803,7 +803,7 @@ fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) 
                     None => true,
                 });
                 if arr.is_empty() {
-                    obj.remove(arr_key);
+                    obj.shift_remove(arr_key);
                 }
             }
         }
@@ -820,7 +820,7 @@ fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) 
             .get_mut(top_key)
             .and_then(|v| v.as_object_mut())
         {
-            top.remove(name);
+            top.shift_remove(name);
             if top.is_empty() {
                 manifest.extra.remove(top_key);
             }

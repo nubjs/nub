@@ -7961,7 +7961,7 @@ fn test_rewrite_keeps_version_2_and_its_older_section() {
     let mut want = lock.clone();
     want["dependencies"]["b"]["requires"]["c"] = "1.x".into();
     want["dependencies"]["dd"]["requires"]["c"] = "*".into();
-    lock.as_object_mut().unwrap().remove("dependencies");
+    lock.as_object_mut().unwrap().shift_remove("dependencies");
     std::fs::write(&path, lock.to_string()).unwrap();
     write(&path, &graph, &manifest).unwrap();
     let written: serde_json::Value =
@@ -9986,7 +9986,7 @@ fn test_rewrite_leaves_a_peer_unmet_that_the_file_leaves_so() {
     let mut npm: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let entries = npm["packages"].as_object_mut().unwrap();
-    entries.remove("node_modules/s").unwrap();
+    entries.shift_remove("node_modules/s").unwrap();
     std::fs::write(&path, npm.to_string()).unwrap();
     write(&path, &graph, &manifest).unwrap();
     let written = std::fs::read_to_string(&path).unwrap();

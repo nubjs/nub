@@ -796,7 +796,7 @@ fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
         .get_mut("patchedDependencies")
         .and_then(serde_json::Value::as_object_mut)
     {
-        let removed = patched.remove(key).is_some();
+        let removed = patched.shift_remove(key).is_some();
         if removed {
             remove_empty_map = patched.is_empty();
         }
@@ -805,7 +805,7 @@ fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
         false
     };
     if remove_empty_map {
-        obj.remove("patchedDependencies");
+        obj.shift_remove("patchedDependencies");
     }
     if *obj == before {
         return Ok(removed);

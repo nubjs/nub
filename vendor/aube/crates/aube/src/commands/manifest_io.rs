@@ -87,7 +87,7 @@ fn sync_dep_section(
     deps: &std::collections::BTreeMap<String, String>,
 ) {
     if deps.is_empty() {
-        obj.remove(key);
+        obj.shift_remove(key);
         return;
     }
 

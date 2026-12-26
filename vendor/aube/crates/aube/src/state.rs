@@ -4472,7 +4472,7 @@ mod tests {
         value
             .as_object_mut()
             .unwrap()
-            .remove("package_content_hashes");
+            .shift_remove("package_content_hashes");
         std::fs::write(&path, value.to_string()).unwrap();
         assert_eq!(
             read_state_startup_snapshot(&project_dir)
@@ -4488,7 +4488,7 @@ mod tests {
                 .package_count,
             None
         );
-        value.as_object_mut().unwrap().remove("layout");
+        value.as_object_mut().unwrap().shift_remove("layout");
         std::fs::write(&path, value.to_string()).unwrap();
         assert!(read_state_startup_snapshot(&project_dir).is_none());
         std::fs::write(&path, "{").unwrap();

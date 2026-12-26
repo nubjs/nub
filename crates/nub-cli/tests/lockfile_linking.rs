@@ -1195,7 +1195,7 @@ fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
         fn forget(json: &mut Value, dir: &std::path::Path) {
             match json {
                 Value::Object(fields) => {
-                    fields.remove("links_revision");
+                    fields.shift_remove("links_revision");
                     if let Some(Value::Object(links)) = fields.get_mut("gvs_nested_links") {
                         links.retain(|path, _| !path.ends_with("/color"));
                         for (path, target) in links.iter_mut() {
@@ -4177,7 +4177,7 @@ fn a_fresh_package_lock_copies_the_same_manifest_fields_from_every_source() {
         .take();
         let entry = entry.as_object_mut().unwrap();
         for key in ["resolved", "integrity"] {
-            entry.remove(key);
+            entry.shift_remove(key);
         }
         (entry.clone(), locked)
     };
@@ -4213,7 +4213,7 @@ fn a_fresh_package_lock_copies_the_same_manifest_fields_from_every_source() {
         let (mut got, locked) = entry(name, spec);
         if name != "full" {
             assert_eq!(
-                got.remove("name"),
+                got.shift_remove("name"),
                 Some(json!("full")),
                 "{source} under another name:\n{locked}"
             );
@@ -4710,7 +4710,10 @@ fn a_lockfile_records_a_peer_only_a_repair_requires() {
                         .any(|target| key.ends_with(&format!("node_modules/{target}")))
                 });
                 let repaired = &mut packages[&format!("node_modules/{repaired}")];
-                repaired.as_object_mut().unwrap().remove("peerDependencies");
+                repaired
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("peerDependencies");
                 project.write(lockfile, &serde_json::to_string_pretty(&lock).unwrap());
             }
             manifest["dependencies"]["extra"] = json!("1.0.0");
@@ -6235,7 +6238,10 @@ fn an_absolute_path_is_recorded_from_the_project() {
             if by_the_older_version {
                 let text = std::fs::read_to_string(&state).unwrap();
                 let mut json: Value = serde_json::from_str(&text).unwrap();
-                let behind = json.as_object_mut().unwrap().remove("lockfile_behind");
+                let behind = json
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("lockfile_behind");
                 assert_eq!(behind, Some(true.into()), "{file}");
                 json["local_drift_accepted"] = false.into();
                 json["layout"]["links_revision"] = 5.into();
@@ -9810,44 +9816,56 @@ fn registry_with_a_peer_the_root_has_no_place_for() -> Registry {
 fn a_plain_install_corrects_a_required_peer_below_its_package() {
     let registry = registry_with_a_peer_the_root_has_no_place_for();
     let file = "package-lock.json";
-    let project = registry.project();
-    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
-        "dependencies": { "base": "^2.0.0", "tool": "1.0.0" } });
-    project.write("package.json", &manifest.to_string());
-    let right = registry.lock_behind(&project, file);
-    let mut older: Value = serde_json::from_str(&right).unwrap();
-    let packages = older["packages"].as_object_mut().unwrap();
-    let words = packages.remove("node_modules/tool/node_modules/words");
-    let base = packages["node_modules/tool/node_modules/base"].clone();
-    packages.insert("node_modules/words".into(), words.expect(&right));
-    packages.insert("node_modules/words/node_modules/base".into(), base);
-    let older = serde_json::to_string_pretty(&older).unwrap() + "\n";
-
-    for corrects in [&["install", "--offline"][..], &["dedupe"]] {
-        // The home that wrote it knows every release. This one has the packages alone.
-        let project = Project {
-            dir: project.dir.clone(),
-            home: registry.root.join(format!("home of {}", corrects[0])),
-        };
-        project.write(file, &older);
-        for leaves in [
-            &["install", "--frozen-lockfile"][..],
-            &["dedupe", "--check"],
-        ] {
-            project.nub(leaves);
-            assert_eq!(project.read(file), older, "{leaves:?}");
+    // With `legacy-peer-deps` nobody needs the peer, so npm drops it.
+    for (npmrc, loads) in [("", "1.0.0"), ("legacy-peer-deps=true\n", "2.0.0")] {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "npm@11.21.3",
+            "dependencies": { "base": "^2.0.0", "tool": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project.write(".npmrc", &(project.read(".npmrc") + npmrc));
+        let right = registry.lock_behind(&project, file);
+        let mut older: Value = serde_json::from_str(&right).unwrap();
+        let packages = older["packages"].as_object_mut().unwrap();
+        if let Some(words) = packages.shift_remove("node_modules/tool/node_modules/words") {
+            packages.insert("node_modules/words".into(), words);
         }
-        assert_eq!(project.load("tool"), "1.0.0", "{corrects:?}");
-        project.nub_outside_ci(corrects);
-        assert_eq!(project.read(file), right, "{corrects:?}");
-        assert_eq!(project.load("tool"), "1.0.0", "{corrects:?}");
+        let base = packages["node_modules/tool/node_modules/base"].clone();
+        packages.insert("node_modules/words/node_modules/base".into(), base);
+        let older = serde_json::to_string_pretty(&older).unwrap() + "\n";
 
-        // Then there's nothing left to resolve.
-        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
-        registry.asked.lock().unwrap().clear();
-        project.nub_outside_ci(&["install"]);
-        assert_eq!(registry.asked(), [""; 0], "{corrects:?}");
-        assert_eq!(project.read(file), right, "{corrects:?}");
+        for corrects in [&["install", "--offline"][..], &["dedupe"]] {
+            // The home that wrote it knows every release. This one has the packages alone.
+            let project = Project {
+                dir: project.dir.clone(),
+                home: registry
+                    .root
+                    .join(format!("home of {} {loads}", corrects[0])),
+            };
+            project.write(file, &older);
+            for leaves in [
+                &["install", "--frozen-lockfile"][..],
+                &["dedupe", "--check"],
+            ] {
+                project.nub(leaves);
+                assert_eq!(project.read(file), older, "{npmrc}{leaves:?}");
+            }
+            assert_eq!(project.load("tool"), loads, "{npmrc}{corrects:?}");
+            project.nub_outside_ci(corrects);
+            assert_eq!(project.read(file), right, "{npmrc}{corrects:?}");
+            assert_eq!(project.load("tool"), loads, "{npmrc}{corrects:?}");
+
+            // Then there's nothing left to resolve.
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            registry.asked.lock().unwrap().clear();
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(registry.asked(), [""; 0], "{npmrc}{corrects:?}");
+            let said = project.nub_outside_ci(&["install"]);
+            assert!(
+                said.contains("Already up to date"),
+                "{npmrc}{corrects:?}: {said}"
+            );
+            assert_eq!(project.read(file), right, "{npmrc}{corrects:?}");
+        }
     }
 }
 
@@ -13164,8 +13182,9 @@ fn project_with_patches_of_yarn(registry: &Registry) -> Project {
     let manifest = json!({
         "name": "app", "version": "1.0.0", "private": true, "packageManager": "yarn@4.19.0",
         "workspaces": ["packages/*"],
-        "dependencies": { "direct": direct, "parent": "1.0.0" },
         "resolutions": { "deep@npm:^1.0.0": deep, "direct@npm:1.0.0": direct },
+        "dependencies": { "direct": direct, "parent": "1.0.0" },
+        "license": "MIT",
     });
     project.write("package.json", &manifest.to_string());
     let alias = real.replacen("real@npm%3A", "renamed@npm%3Areal@", 1);
@@ -13301,6 +13320,11 @@ fn a_switch_from_yarn_takes_the_projects_patches_along() {
         );
         let ranges = json!({ "direct": "1.0.0", "parent": "1.0.0" });
         assert_eq!(manifest["dependencies"], ranges, "{to}");
+        let before: Value = serde_json::from_str(&of_yarn.read("package.json")).unwrap();
+        let fields: Vec<&String> = manifest.as_object().unwrap().keys().collect();
+        let mut kept: Vec<&String> = before.as_object().unwrap().keys().collect();
+        kept.retain(|field| fields.contains(field));
+        assert!(fields.starts_with(&kept), "{to}: {fields:?}");
         let ranges = json!({ "renamed": "npm:real@1.0.0" });
         assert_eq!(member["dependencies"], ranges, "{to}");
         let written = files_of(&project.dir);
@@ -14054,7 +14078,10 @@ fn an_import_records_the_overrides_pnpm_reads() {
         project.write("package.json", &manifest.to_string());
         project.nub(&["install", "--lockfile-only"]);
 
-        manifest.as_object_mut().unwrap().remove("packageManager");
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("packageManager");
         project.write("package.json", &manifest.to_string());
         if !yaml.is_null() {
             project.write("pnpm-workspace.yaml", &yaml.to_string());
@@ -18799,7 +18826,10 @@ fn an_optional_dependency_waits_for_a_node_it_runs_on() {
             let file = format!("{}/{file}", state.expect("an install state"));
             let text = std::fs::read_to_string(project.dir.join(&file)).unwrap();
             let mut state: Value = serde_json::from_str(&text).unwrap();
-            let recorded = state.as_object_mut().unwrap().remove("optional_engines");
+            let recorded = state
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("optional_engines");
             assert_eq!(recorded, Some(json!({ ">=30.2.0": true })), "{file}");
             project.write(&file, &state.to_string());
         }
@@ -21879,7 +21909,7 @@ impl Registry {
             let link = json!({ "resolved": dir, "link": true });
             packages.insert(format!("node_modules/{name}"), link);
             let mut entry = entry_of(&format!("{dir}/"));
-            entry.remove("name");
+            entry.shift_remove("name");
             packages.insert(dir, entry.into());
         }
         for (path, flag, spec) in npm_places(places) {
@@ -25747,7 +25777,7 @@ fn a_workspaces_safeguards_hold_in_a_project_it_does_not_list() {
         }
         let mut whole: Map<String, Value> =
             serde_json::from_slice(&std::fs::read(root.dir.join("package.json")).unwrap()).unwrap();
-        whole.remove("dependencies");
+        whole.shift_remove("dependencies");
         whole.extend(manifest.as_object().unwrap().clone());
         root.write("package.json", &Value::Object(whole).to_string());
 

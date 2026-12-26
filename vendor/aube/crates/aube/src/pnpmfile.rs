@@ -452,8 +452,8 @@ fn apply_hook_result(
     // and friends, none of which the graph can take from a hook.
     let ignored_fields = |value: &Value| {
         let mut map = value.as_object().cloned().unwrap_or_default();
-        map.remove("dependencies");
-        map.remove("peerDependencies");
+        map.shift_remove("dependencies");
+        map.shift_remove("peerDependencies");
         map
     };
 

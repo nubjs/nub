@@ -3338,7 +3338,7 @@ async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
     let corgi_body = serde_json::to_vec(&corgi).unwrap();
     let mut full = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
     let version = full["versions"]["1.0.0"].as_object_mut().unwrap();
-    version.remove("hasInstallScript");
+    version.shift_remove("hasInstallScript");
     let license = serde_json::json!([{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"]);
     version.insert("license".into(), license.clone());
     for key in aube_registry::NpmOnly::KEYS {
@@ -3717,7 +3717,7 @@ async fn an_entry_an_older_parse_wrote_answers_only_offline_and_last() {
         let path = entry(cache);
         let mut json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        json.as_object_mut().unwrap().remove("format");
+        json.as_object_mut().unwrap().shift_remove("format");
         std::fs::write(&path, json.to_string()).unwrap();
     };
 
