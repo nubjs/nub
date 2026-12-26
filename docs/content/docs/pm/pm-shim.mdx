@@ -1,15 +1,15 @@
 ---
 title: Corepack-style shims
-description: Optional shims for bare package-manager commands. Install them and a bare pnpm, npm, or yarn command routes through Nub to the package manager your project pins, with no extra Node process in front.
+description: Optional shims for bare package-manager commands. With them, a bare pnpm, npm, or yarn command goes through Nub to the package manager your project pins, with no extra Node process in front.
 ---
 
-Default Nub usage needs no shims: `nub install`, `nub add`, and `nub run` work on Nub's own engine, and the pin tells them which package manager's lockfile and config to follow. The shims run the exact pinned release for a bare `pnpm`, `npm`, or `yarn` command, whether you type it or a tool you don't control invokes it.
+You don't need shims to use Nub. The `nub install`, `nub add`, and `nub run` commands work on Nub's own engine, and follow the pinned manager's lockfile and config. Install the shims to run the exact pinned release for a bare `pnpm`, `npm`, or `yarn` command, whether you type it or a tool you don't control runs it:
 
 <ShimDemo />
 
-Each shim is a hardlink to the Nub binary, so no Node process starts in front of the package manager. On a cold cache the first command provisions the pinned version, then starts its launcher under the project's Node. The dim `(via nub shim)` line names the manager and version, and goes to stderr so piped stdout stays clean.
+Each shim is a hardlink to the Nub binary, so no Node process starts in front of the package manager. The first command downloads the pinned version if it isn't cached, then starts its launcher under the project's Node. The dim `(via nub shim)` line names the manager and version. It goes to stderr, so piped stdout stays clean.
 
-pnpm 12 ships as a native binary, and the shim runs it the way Corepack does: pnpm's own launcher downloads the binary on first use and keeps it beside the cached package, so later runs need no network. From pnpm 12.11.0 that download follows the registry and credentials in `.npmrc`. Earlier 12.x releases ignore `.npmrc`, so point them at a private mirror with `COREPACK_NPM_REGISTRY`, and `COREPACK_NPM_TOKEN` if it needs auth.
+For pnpm 12, a native binary, the shim works as Corepack does. On first use, pnpm's own launcher downloads the binary and keeps it beside the cached package. Later runs need no network. From pnpm 12.11.0, that download follows the registry and credentials in `.npmrc`. Earlier 12.x releases ignore `.npmrc`. To use a private mirror there, set `COREPACK_NPM_REGISTRY`, and `COREPACK_NPM_TOKEN` if it needs auth.
 
 The shims live in the first of these directories:
 
@@ -17,9 +17,9 @@ The shims live in the first of these directories:
 - `%LOCALAPPDATA%\nub\shims` — Windows
 - `~/.local/share/nub/shims`
 
-The shims do not choose the manager; the `packageManager` pin in `package.json` does. Set it with [`nub pm use`](/docs/pm#nub-pm-use), which never touches your PATH.
+The shims don't choose the manager. The `packageManager` pin in `package.json` does. Set it with [`nub pm use`](/docs/pm#nub-pm-use), which never touches your PATH.
 
-Installing the shims also writes a line into your shell config file, such as `~/.zshrc`, that adds their directory to PATH. Pass `--no-modify-path` to skip that edit and print the line instead:
+Installing the shims also adds their directory to PATH in your shell config file, such as `~/.zshrc`. On Windows, Nub prints the directory to add. To skip the edit and print the PATH line instead, pass `--no-modify-path`:
 
 ```sh
 nub pm shim --no-modify-path   # remembered for later re-runs
@@ -44,37 +44,37 @@ and node_modules.
                 or remove the shims: nub pm unshim
 ```
 
-Some commands fall through to the system tool whatever the pin, so `npm create vite` works in a pnpm project:
+Some commands go to the system tool even if the project pins another manager, so `npm create vite` works in a pnpm project:
 
 - The `npx` and `pnpx` commands, and the `init`, `create`, `dlx`, and `exec` verbs of every manager
 - Commands that never touch the project: global installs (`npm install -g`) and registry and account commands such as `npm login`, `npm whoami`, and `npm view`
 - A package manager that a lifecycle script spawns during an install
 
-`npm publish` still refuses, because it packs the project.
+The shim still refuses `npm publish`, because that command packs the project.
 
 ## Missing system manager
 
-An unpinned command falls through to the system manager. When there is none, as on a fresh machine or in a minimal container, the shim runs a default instead: the version family the committed lockfile implies, or the registry `latest` without one. It names the choice on stderr and writes no pin.
+With no pin, a command goes to the system manager. If there's none, as on a fresh machine or in a minimal container, the shim runs the version family that manager's lockfile implies, or the registry's `latest` if it has none. It names the choice on stderr and writes no pin.
 
-A resolved `latest` is remembered for 24 hours, and the last resolved version is reused when the registry is unreachable.
+Nub remembers a resolved `latest` for 24 hours, or longer if the registry is unreachable.
 
 ## Running npm installs on Nub's engine
 
-One opt-in routes npm's two install verbs to Nub's engine instead of the pinned npm:
+To run npm's two install commands on Nub's engine instead of the pinned npm, turn on routing:
 
 ```sh
 nub pm shim --route-installs      # turn routing on
 nub pm shim --no-route-installs   # turn it off, keep the shims
 ```
 
-With routing on, a bare `npm ci` in a project with a `package-lock.json` runs `nub ci`, and a bare `npm install` runs `nub install`, from the same lockfile:
+In a project with a `package-lock.json`, a bare `npm ci` then runs `nub ci`, and a bare `npm install` runs `nub install`, from the same lockfile:
 
 ```console
 $ npm ci
 npm ci → nub ci (via nub shim)
 ```
 
-Every other npm command runs the real npm with the argv as typed. For the two install verbs, the input decides:
+Every other npm command runs the real npm, with the arguments as typed. For the two install commands, the input decides:
 
 | npm input | Routed install |
 | --- | --- |
@@ -87,11 +87,15 @@ Every other npm command runs the real npm with the argv as typed. For the two in
 | A named package, a global install | Not routed; runs the real npm |
 | An `npm install` spawned by a lifecycle script during an install | Not routed; runs the real npm |
 
-A routed install runs every lifecycle script, as npm does, under the `node` on PATH. It consults no Node pin and provisions nothing, and it hands the scripts `NODE_ENV=production` exactly when dev dependencies are omitted. An `ignore-scripts=true` in the project or user `.npmrc`, or `npm_config_ignore_scripts` in the environment, is honored, and `--ignore-scripts=false` on the command line outranks it.
+On a routed install:
+
+- **Lifecycle scripts:** all of them run, as with npm, under the `node` on PATH. Unless that's Nub's own `node` shim, no Node pin applies, and Nub provisions nothing.
+- **`NODE_ENV`:** scripts get `NODE_ENV=production` exactly when dev dependencies are omitted.
+- **Turning scripts off:** set `ignore-scripts=true` in the project or user `.npmrc`, or `npm_config_ignore_scripts` in the environment. A `--ignore-scripts=false` on the command line wins over both.
 
 ## Removing the shims
 
-The `nub pm unshim` command deletes the shim directory and the PATH block, restoring the previous `pnpm`. It also removes install routing.
+The `nub pm unshim` command turns off install routing. It also deletes the shim directory and the PATH block, so the previous `pnpm` is back:
 
 ```console
 $ nub pm unshim

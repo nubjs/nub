@@ -1,9 +1,9 @@
 ---
 title: Store and layout
-description: How Nub arranges node_modules and where it keeps packages on disk — the shared virtual store, the flat and project-local layouts, store and cache locations, and pruning.
+description: How Nub arranges node_modules and where it keeps packages on disk. Covers the shared virtual store, the flat and project-local layouts, store and cache locations, and pruning.
 ---
 
-By default, Nub links each package version once per machine, into a shared virtual store, and each project's `node_modules` symlinks into it. Direct dependencies sit at the top level, and an undeclared (phantom) import fails instead of resolving by accident.
+By default, Nub links each package version once per machine, into a shared virtual store. An undeclared (phantom) import fails instead of resolving by accident. Each project's `node_modules` holds symlinks into the store, with direct dependencies at the top level:
 
 ```text
 my-app/
@@ -14,7 +14,7 @@ my-app/
 
 ## Layouts
 
-The default is isolated under every incumbent. Two `.npmrc` settings change it:
+The layout is isolated by default, whichever package manager the project uses. Two `.npmrc` settings change it:
 
 ```ini title=".npmrc"
 # keep the isolated layout, but put the store inside the project
@@ -24,7 +24,7 @@ enableGlobalVirtualStore=false
 node-linker=hoisted
 ```
 
-The same choice is the [`linker`](/docs/config#installlinker) field in `nub.jsonc`: `global-virtual-store` for the shared store (the default), `isolated` for a project-local one, or `hoisted` for a flat tree.
+In `nub.jsonc`, set the [`linker`](/docs/config#installlinker) field. It takes `global-virtual-store` for the shared store (the default), `isolated` for a project-local one, or `hoisted` for a flat tree. For a project-local store:
 
 ```jsonc title="nub.jsonc"
 {
@@ -37,21 +37,21 @@ The same choice is the [`linker`](/docs/config#installlinker) field in `nub.json
 
 ### Flat layout
 
-A flat `node_modules`, with no virtual store, is npm's layout. It suits a project that relies on phantom dependencies. Set `node-linker=hoisted` in `.npmrc`, or pass the flag for one command:
+This is npm's layout: a flat `node_modules`, with no virtual store. Use it for a project that relies on phantom dependencies. Set `node-linker=hoisted` in `.npmrc`, or pass the flag for one command:
 
 ```bash
 nub install --node-linker hoisted
 ```
 
-Nub reads `node-linker` from `.npmrc` under every incumbent. Files still come from the global content store by reflink or hardlink, so a flat tree costs little extra disk.
+Nub reads `node-linker` from `.npmrc` whichever package manager the project uses. Files still come from the global content store by reflink or hardlink, so a flat tree costs little extra disk.
 
 <Callout title="Layout versus hoist patterns">
-The `node-linker` setting picks the layout. The `hoist`, `shamefully-hoist`, and `public-hoist-pattern` settings are separate: they lift packages to the top level within the isolated layout and keep the virtual store.
+The `node-linker` setting picks the layout. The `hoist`, `shamefully-hoist`, and `public-hoist-pattern` settings are separate. They work within the isolated layout and keep the virtual store.
 </Callout>
 
 ### Shared vs per-project store
 
-Outside CI, the virtual store is shared across projects: a package version materializes once per machine and every project links to it. The links point outside the project, so a `node_modules` copied to another machine does not resolve.
+Outside CI, every project links into one shared virtual store. The links point outside the project, so a `node_modules` copied to another machine doesn't resolve.
 
 In CI, and under `nub ci`, each project gets its own virtual store at `node_modules/.store/`, with real directories and relative links. That tree survives a Docker `COPY --from` into a fresh image. Force it for any install:
 
@@ -59,7 +59,7 @@ In CI, and under `nub ci`, each project gets its own virtual store at `node_modu
 enableGlobalVirtualStore=false
 ```
 
-The project-local store has the same shape as pnpm's `node_modules/.pnpm/`, but the two are not shared, so alternating between the tools relinks the tree.
+The project-local store has the same shape as pnpm's `node_modules/.pnpm/`, but the two tools don't share one. Switching between them relinks the tree.
 
 <Callout>
 Read the [full docs](https://pnpm.io/settings/node-modules#enableglobalvirtualstore) on pnpm.io.
@@ -67,7 +67,7 @@ Read the [full docs](https://pnpm.io/settings/node-modules#enableglobalvirtualst
 
 ### Ejection
 
-Some packages and tools break when a dependency's real path is outside the project. Nub detects them and moves only those into the project, so the rest of the tree keeps sharing:
+Some packages and tools break when a dependency's real path is outside the project. Nub detects them and moves only those into the project. The rest of the tree stays shared:
 
 | What breaks | Example | What Nub does |
 |---|---|---|
@@ -115,7 +115,7 @@ virtual-store-dir=.store
 Read the [full docs](https://pnpm.io/settings/node-modules) on pnpm.io.
 </Callout>
 
-In `nub.jsonc`, [`publicHoist`](/docs/config#installpublichoist) lifts packages to the project's top-level `node_modules`, for tools like TypeScript that look for `@types/*` there. Under the `isolated` strategy, the `hoist` option fills the hidden fallback tree at `node_modules/.store/node_modules/`, which dependencies reach when they import something they never declared:
+In `nub.jsonc`, [`publicHoist`](/docs/config#installpublichoist) lifts packages to the project's top-level `node_modules`, for tools such as TypeScript that look for `@types/*` there. Under `isolated`, the `hoist` option fills the hidden fallback tree at `node_modules/.store/node_modules/`. Dependencies reach it when they import something they never declared:
 
 ```jsonc title="nub.jsonc"
 {
@@ -138,7 +138,7 @@ Nub keeps package files and download caches outside the project, in these direct
 
 ### Content store
 
-Package files are deduplicated by content hash in a global store at `$XDG_DATA_HOME/nub/store/v1/` (default `~/.local/share/nub/store/v1/`). A given package version is on disk once, shared across projects.
+Nub keeps package files in a global store at `$XDG_DATA_HOME/nub/store/v1/` (`~/.local/share/nub/store/v1/` by default), deduplicated by content hash. Each package version is on disk once, shared across projects. To print the location:
 
 ```console
 $ nub store path
@@ -149,7 +149,7 @@ Files reach `node_modules` by reflink on APFS and btrfs, hardlink on ext4, or co
 
 ### Relocating the store
 
-The store location is the `store-dir` setting. Set it persistently with `nub config set`, which writes the project's config:
+To move the store, set `store-dir`. The `nub config set` command saves it in the project's config:
 
 ```console
 $ nub config set store-dir /srv/nub-store
@@ -176,7 +176,7 @@ Nub appends the `v1/` suffix to the configured directory. A relative path resolv
 
 ### Cache directory
 
-Registry metadata and the shared virtual store live in a cache at `$XDG_CACHE_HOME/nub/pm/` (default `~/.cache/nub/pm/`). Move it, for example to a faster volume or a CI cache mount, with `cache-dir`:
+Registry metadata and the shared virtual store live in a cache at `$XDG_CACHE_HOME/nub/pm/` (`~/.cache/nub/pm/` by default). To move it, for example to a faster volume or a CI cache mount, set `cache-dir`:
 
 ```ini title=".npmrc"
 cache-dir=/mnt/fast/nub-cache
@@ -198,13 +198,13 @@ $ npm_config_cache_dir=/mnt/fast/nub-cache nub config get cache-dir
 /mnt/fast/nub-cache
 ```
 
-Keep `cache-dir` on the same volume as `store-dir`. The shared virtual store hardlinks out of the content store, and a hardlink cannot cross filesystems, so a split falls back to a per-file copy and Nub warns.
+Keep `cache-dir` on the same volume as `store-dir`. The shared virtual store hardlinks files from the content store, and a hardlink can't cross filesystems. On separate volumes, Nub copies each file instead, and warns.
 
-A few caches stay at the platform default regardless: the advisory database, the bootstrapped `node-gyp`, git clones, and the registry behind `nub link -g`.
+A few caches ignore `cache-dir`: the advisory database, the bootstrapped `node-gyp`, git clones, and the registry behind `nub link -g`.
 
 ### Offline installs
 
-When the store already holds every package, an install relinks from it with no network access:
+If the store already holds every package, an install relinks from it and needs no network:
 
 ```bash
 nub install                   # offline when the store has every package
@@ -214,11 +214,11 @@ nub install --prefer-offline  # try the cache first
 
 Both flags also work on `nub add`, `nub update`, `nub remove`, and `nub dedupe`.
 
-When Nub provisioned the project's Node, a native addon build also works offline: Nub fills the `node-gyp` header cache from that Node. On Windows, `node-gyp` still downloads the headers, because the official Node zip carries none.
+If Nub provisioned the project's Node, a native addon build works offline too. Nub fills the `node-gyp` header cache from that Node. On Windows, `node-gyp` still downloads the headers, because the official Node zip has none.
 
 ## Reclaiming disk space
 
-A store entry is keyed by its whole resolved dependency graph, so one bump leaves several old entries behind. Remove them with a prune:
+Each store entry is keyed by its whole resolved dependency graph, so one version bump leaves several old entries behind. To remove them, prune the store:
 
 ```bash
 nub store prune
@@ -230,9 +230,9 @@ Pruned 1 stale project record from the global virtual store registry
 Pruned 4 files (0.0 MB) from the store
 ```
 
-A prune keeps every entry a registered project still links to, directly or through another entry, and removes the rest. Every install registers its project, including one that reports no work to do. A registered project whose directory is gone stops counting, and the prune drops its record. Pass `--dry-run` to print the plan without removing anything, or `--dry-run --json` for JSON.
+A prune keeps every entry that a registered project still links to, directly or through another entry, and removes the rest. Every install registers its project, even when there's no work to do. A project whose directory is gone no longer counts, and the prune drops its record. To print the plan without removing anything, pass `--dry-run`, or `--dry-run --json` for JSON.
 
-The extracted-tree cache, the copy of each package that the linker clones into projects, is held for 30 days. The first prune to find an entry unreferenced reports it, and only a prune 30 days later removes it. An install that needs the entry clears the hold.
+The extracted-tree cache holds the copy of each package that the linker clones into projects. The first prune to find an entry unused starts a 30-day hold. An install that needs the entry clears the hold. The first prune after the 30 days removes it. Until then, a prune reports it:
 
 ```text
 Holding 30029 entries of the extracted-tree cache unreferenced for 30 days
@@ -247,7 +247,7 @@ No projects are registered against the store; skipping the extracted-tree
 cache. Run an install in each project you want kept, then prune again.
 ```
 
-The side-effects cache (`side-effects-cache`, on by default) stores each built package per Node major so later installs skip the build. A prune removes entries not saved or restored for 30 days and reports how many it keeps. Existing projects keep their copies, and a future install rebuilds if needed; freed space is an upper bound because projects can share bytes on disk:
+The side-effects cache (`side-effects-cache`, on by default) stores each built package per Node major, so later installs skip the build. A prune removes entries not saved or restored for 30 days, and reports how many it keeps. Projects keep their copies, and a later install rebuilds if needed. The freed space is an upper bound, because projects can share bytes on disk:
 
 ```text
 Pruned 1 entry (up to 9.9 MB) from the side-effects cache
@@ -267,7 +267,7 @@ Some packages that compile native code with node-gyp fail to build under the iso
 }
 ```
 
-GYP resolves such a reference one level short of its target when it points outside the package directory, as it does in any non-flat `node_modules`. The build either fails with a Python `FileNotFoundError` naming a `.target.mk` path, or writes a duplicate tree next to the intended one. Install that project flat:
+When the reference points outside the package directory, as it does in any non-flat `node_modules`, GYP resolves it one level short of its target. The build then either fails with a Python `FileNotFoundError` that names a `.target.mk` path, or writes a duplicate tree next to the intended one. Install that project flat:
 
 ```bash
 nub install --node-linker hoisted
@@ -279,18 +279,18 @@ The shared layout rests on two mechanisms: store entries that link to each other
 
 ### One symlink per package
 
-Each store entry holds a package version's real files plus symlinks to its declared dependencies, and the project's `node_modules` symlinks each package straight into the store. Two properties follow:
+Each store entry holds a package version's real files, plus symlinks to its declared dependencies. The project's `node_modules` links each package straight into the store. Two things follow:
 
 - **Warm installs scale with package count, not file count.** Linking a project takes one symlink per package instead of one hardlink or copy per file.
 - **The store is sealed.** Node resolves a symlink to its real path before loading, so code in the store resolves imports from inside its own entry: its declared dependencies and nothing else.
 
-Widely used packages import phantom dependencies, packages they never declare, and a sealed store breaks them. The blog post [how we built a 5x faster package manager](/blog/unblocking-the-global-virtual-store) covers the history.
+Widely used packages import packages they never declare (phantom dependencies), and a sealed store breaks them. The blog post [how we built a 5x faster package manager](/blog/unblocking-the-global-virtual-store) covers the history.
 
 ### Phantom detection
 
-As each tarball enters the store, Nub parses the version's published code with [Oxc](https://oxc.rs). It walks the module graph from the package's `exports`, `main`, and `bin` entry points and checks every static, unguarded import against the declared dependencies. Each verdict is cached machine-wide per content fingerprint.
+When a tarball enters the store, Nub parses its published code with [Oxc](https://oxc.rs). It walks the module graph from the package's `exports`, `main`, and `bin` entry points, and checks every static, unguarded import against the declared dependencies. Each result is cached for the whole machine, by content fingerprint.
 
-At link time, a flagged package is ejected: hardlinked into the project as real files, so its resolution walk passes through the project, where Nub links the undeclared target. Everything that transitively imports the flagged package is ejected with it, so the package loads from one path. The rest of the tree stays symlinked. The toolchains that need a whole project-local store are listed under [ejection](#ejection).
+At link time, Nub ejects a flagged package: it hardlinks the real files into the project. Module resolution from there passes through the project, where Nub links the undeclared package. Everything that imports the flagged package, directly or not, is ejected with it, so the package loads from one path. The rest of the tree stays symlinked. For the toolchains that need a whole project-local store, see [ejection](#ejection).
 
 ## Performance
 

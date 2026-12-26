@@ -1,11 +1,11 @@
 ---
 title: Package meta-manager
-description: Provision and run the package manager your project pins, as corepack does, in native Rust. The exact pnpm, npm, or yarn release is fetched, verified, cached, and run on the project's Node.
+description: Provision and run the package manager your project pins, as Corepack does, in native Rust. Nub fetches the exact pnpm, npm, or Yarn release, verifies and caches it, and runs it on the project's Node.
 ---
 
 Nub reads your project's package-manager pin and runs that exact version under the project's Node. The first run fetches it from the npm registry, verifies its integrity, and caches it under `~/.cache/nub/pm`.
 
-`nub install` is separate: it always runs Nub's own engine, and the pin (or, without one, the lockfile) decides which manager's lockfile format, config files, and behavior it follows. Running the pinned manager itself, as a bare `pnpm` or `yarn` command, is what the [shims](/docs/pm/pm-shim) are for.
+This is separate from `nub install`, which always runs Nub's own engine. There, the pin decides whose lockfile format, config, and behavior Nub follows. Without a pin, the lockfile decides. To run the pinned manager itself as a bare `pnpm` or `yarn`, use the [shims](/docs/pm/pm-shim).
 
 ```console
 $ nub pm which
@@ -13,17 +13,22 @@ $ nub pm which
 » resolved from packageManager (pnpm@9.15.4)
 ```
 
-There is no corepack `enable` step and no built-in version table, so an older Nub binary still provisions today's pnpm.
+There's no `corepack enable` step and no built-in version table, so an older Nub still provisions today's pnpm.
 
 ## Pin resolution
 
 Nub reads the pin at the workspace root, in this order:
 
 1. **`.yarnrc.yml` `yarnPath`** — a committed Yarn Berry release
-2. **`package.json#/packageManager`** — the corepack field, an exact version (`pnpm@9.15.4`, optionally `+sha512.<hash>`)
+2. **`package.json#/packageManager`** — the Corepack field, an exact version (`pnpm@9.15.4`, optionally `+sha512.<hash>`)
 3. **`package.json#/devEngines/packageManager`** — `{ name, version }`, where the version may be a range
 
-Ranges belong in `devEngines`. For pnpm 11.1.3 and later, a range runs the version `pnpm-lock.yaml` records in `packageManagerDependencies` while the range allows it, as pnpm does. A range in `packageManager` still resolves to the newest matching release, with a warning for pnpm 10 and later, which ignore one there. A lockfile never implies a pin. With no pin, `nub pm which` errors and points at [`nub pm use`](#nub-pm-use).
+Ranges belong in `devEngines`. Which version a range runs depends on the field:
+
+- **`devEngines`:** the newest release in the range. With pnpm 11.1.3 and later, it's the version `pnpm-lock.yaml` records in `packageManagerDependencies` while the range allows it, as in pnpm.
+- **`packageManager`:** also the newest release in the range. Nub warns for pnpm 10 and later, which ignore a range there.
+
+A lockfile never implies a pin. With no pin, `nub pm which` errors and points at [`nub pm use`](#nub-pm-use).
 
 ## CLI
 
@@ -31,7 +36,7 @@ The `nub pm` commands resolve, pin, and cache the package manager a project uses
 
 ### `nub pm which`
 
-Print the resolved package manager, provisioning it if it isn't cached yet. The path goes to stdout and the provenance to stderr:
+Print the resolved package manager. If it isn't cached yet, Nub provisions it first. The path goes to stdout, and the source to stderr:
 
 ```bash
 PM=$(nub pm which)   # the path only
@@ -64,34 +69,34 @@ using pnpm@11.5.3
   pnpm-lock.yaml: packageManagerDependencies = pnpm@11.5.3 (+integrity)
 ```
 
-It writes these, and rerunning it is a no-op:
+Running it again with the same exact version changes nothing. The first run writes:
 
-- **`package.json#/packageManager`** — the exact version plus a `+sha512` hash from the verified tarball, the field corepack, pnpm, and turbo read
-- **`package.json#/devEngines/packageManager`** — `{ name, version: "^<exact>", onFail: "warn" }`, the range-and-policy form npm and pnpm enforce
-- **The lockfile, in the new manager's format** — a lockfile in another format is converted with its resolution state and the old file removed; one already in the target format is left alone. For pnpm 11 and later, the pinned pnpm is also recorded in the lockfile's `packageManagerDependencies`, which pnpm's frozen install requires
+- **`package.json#/packageManager`** — the exact version plus a `+sha512` hash from the verified tarball. Corepack, pnpm, and Turborepo read this field.
+- **`package.json#/devEngines/packageManager`** — `{ name, version: "^<exact>", onFail: "warn" }`, the range and policy that npm and pnpm enforce.
+- **The lockfile, in the new manager's format** — converted from another format, with its resolved versions kept and the old file removed. A lockfile already in the new format is left alone. For pnpm 11 and later, Nub also records the pinned pnpm in the lockfile's `packageManagerDependencies`, which pnpm's frozen install requires.
 
-For pnpm 11 and later, both fields hold the same exact version with no hash, because pnpm 11 warns when they disagree. The integrity goes in `pnpm-lock.yaml` instead, and a fresh download is checked against it. Until the lockfile records it, the hash stays in `package.json`, on `packageManager` alone before pnpm 11.8 and on both fields from 11.8. The converted lockfile passes the new manager's frozen install, such as `pnpm install --frozen-lockfile`.
+For pnpm 11 and later, both fields hold the same exact version with no hash, because pnpm 11 warns when they disagree. The hash goes in `pnpm-lock.yaml`, and Nub checks a fresh download against it. Until the lockfile records it, the hash stays in `package.json`. The converted lockfile passes the new manager's frozen install, such as `pnpm install --frozen-lockfile`.
 
 <Callout title="Most config is not migrated">
-Switching managers converts the lockfile and moves a workspace's project list to where the new manager reads it. Catalogs move too, on the way to Bun or pnpm. The `.npmrc`, any `pnpm.*` fields, other `pnpm-workspace.yaml` settings, and other manager-specific config stay as they are.
+Switching managers converts the lockfile, and moves a workspace's project list to where the new manager reads it. Catalogs move too, if the new manager is Bun or pnpm. Most other settings in `.npmrc`, `pnpm.*` fields, and `pnpm-workspace.yaml` stay as they are.
 </Callout>
 
-Eight cases stop the command before anything is written:
+These cases stop the command before it writes anything:
 
 - **Multiple foreign-format lockfiles** — remove the stale ones first.
 - **A binary `bun.lockb` source** — regenerate it as text first with `bun install --save-text-lockfile`.
 - **Pinning Yarn 1 over a Berry `yarn.lock`** — classic would downgrade the format.
-- **Pinning Berry over another manager's lockfile** — Nub doesn't convert to Berry's format; delete the old lockfile and Yarn writes `yarn.lock` on its first install.
-- **Pinning npm or Yarn 1 in a project with `workspace:` or `catalog:` ranges** — neither can read them; replace them with version ranges first.
+- **Pinning Berry over another manager's lockfile** — Nub doesn't convert to Berry's format. Delete the old lockfile, and Yarn writes `yarn.lock` on its first install.
+- **Pinning npm or Yarn 1 in a project with `workspace:` or `catalog:` ranges** — neither can read them. Replace them with version ranges first.
 - **Pinning Yarn 1 in a workspace that isn't `private` or excludes a folder** — Yarn 1 refuses the first and ignores the second.
 - **Pinning npm, Yarn 1, or Bun with a dependency on a folder of a git repository** — npm and Yarn 1 would install the whole repository from the lockfile, and Bun fails.
-- **Pinning npm, Yarn, or Bun with a dependency on a named registry** — only pnpm knows a range such as `work:^1.0.0`; use a scope that `.npmrc` sends to that registry.
+- **Pinning npm, Yarn, or Bun with a dependency on a named registry** — only pnpm knows a range such as `work:^1.0.0`. Use a scope that `.npmrc` sends to that registry.
 
-Running `use bun` writes the pin and lockfile but doesn't provision Bun.
+Running `nub pm use bun` writes the pin and the lockfile, but doesn't provision Bun.
 
 ### `nub pm pin`
 
-Pin the project to an exact Nub version, the running one by default. See [pinning Nub itself](#pinning-nub-itself) for what the pin does.
+Pin the project to an exact Nub version, the running one by default (see [pinning Nub itself](#pinning-nub-itself)):
 
 ```bash
 nub pm pin           # pin the running Nub
@@ -106,11 +111,11 @@ pinned nub@0.2.10
     { name: "nub", version: "^0.2.10", onFail: "ignore" }
 ```
 
-It writes only the two pin fields, with no lockfile conversion or config migration; [`nub pm use nub`](#nub-pm-use) is the full switch onto Nub. The version must be exact.
+The version must be exact. The command writes only the two pin fields. To convert the lockfile and migrate config too, run [`nub pm use nub`](#nub-pm-use).
 
 ### `nub pm update`
 
-Bump the pin to the newest version satisfying the `devEngines` range, or the registry `latest` without one. A `devEngines` version that repeats the pin, as Nub writes for pnpm 11, moves with it within its major. The command provisions the new version and rewrites the pin, and for pnpm 11 and later its record in `pnpm-lock.yaml`. Under a range you wrote yourself, pnpm 11.1.3 and later keep the new version in `pnpm-lock.yaml` alone, and the command removes `packageManager`, which pnpm warns about when it differs from the range. Alias: `nub pm up`.
+Move the pin to the newest version in the `devEngines` range, or to the registry's `latest` without one. The command, also spelled `nub pm up`, provisions the new version and rewrites the pin:
 
 ```console
 $ nub pm update
@@ -118,9 +123,14 @@ Fetching pnpm 9.15.9 (4 MB)...
 updated pnpm 9.15.4 → 9.15.9
 ```
 
+With pnpm 11 and later, Nub also updates the record in `pnpm-lock.yaml`. The rest depends on `devEngines`:
+
+- **It repeats the exact pinned version,** as Nub writes it: both fields move, within the pin's major.
+- **It holds a range you wrote,** with pnpm 11.1.3 or later: the new version goes in `pnpm-lock.yaml` alone. Nub removes `packageManager`, because pnpm warns when it differs from the range.
+
 ### `nub pm cache`
 
-List or clear the cached package managers, stored at `~/.cache/nub/pm/<pm>/<version>`.
+List or clear the cached package managers, stored at `~/.cache/nub/pm/<pm>/<version>`:
 
 ```console
 $ nub pm cache
@@ -133,11 +143,11 @@ A cached exact pin runs offline. Nub contacts the registry only to resolve a ran
 
 ### `nub pm shim`
 
-Route bare `pnpm`, `npm`, and `yarn` commands through Nub to the pinned manager; `nub pm unshim` removes the shims. The shims are opt-in, since `nub install` and `nub run` work on Nub's own engine. See [Corepack-style shims](/docs/pm/pm-shim).
+Route bare `pnpm`, `npm`, and `yarn` commands through Nub to the pinned manager. The shims are opt-in, because `nub install` and `nub run` work on Nub's own engine. To remove them, run `nub pm unshim`. See [Corepack-style shims](/docs/pm/pm-shim).
 
 ## Pinning Nub itself
 
-The `packageManager` field can also pin Nub. When the running Nub is a different version, it fetches that exact release, verifies its checksum, and hands off, so every contributor installs with the same Nub.
+The `packageManager` field can pin Nub too, so every contributor installs with the same release. If the running Nub is a different version, it fetches the pinned one, verifies its checksum, and hands off.
 
 ```json title="package.json"
 {
@@ -153,9 +163,9 @@ nub: provisioning pinned nub@0.2.9 (darwin-arm64)...
 nub: provisioned nub@0.2.9
 ```
 
-The file runner, `nub run`, [`nubx`](/docs/nubx), version management, and self-update never read the pin. A corrupt, missing, or wrong-version release is a hard error. Provisioned releases are stored at `~/.cache/nub/self/<version>` and run offline afterwards. A non-exact pin runs the installed Nub with a notice, since the `packageManager` field is exact-only.
+The file runner, `nub run`, [`nubx`](/docs/nubx), version management, and self-update never read the pin. A missing, corrupt, or wrong-version download fails the command. Provisioned releases stay in `~/.cache/nub/self/<version>` and run offline afterwards. A Nub pin must be an exact version. With a range or tag, the installed Nub runs, with a notice.
 
-Turning off [lifecycle scripts](/docs/install#lifecycle-scripts) also covers a pinned older Nub. The few commands it can't keep them off for, such as `nub add` before 0.9.0, stop with an error.
+If you turn off [lifecycle scripts](/docs/install#lifecycle-scripts), they stay off in a pinned older Nub too. The few commands that can't keep them off, such as `nub add` before 0.9.0, stop with an error.
 
 To run your installed Nub regardless of the pin, set `NUB_SELF_SHIM=0`. It disables the handoff for the whole process tree:
 
@@ -165,16 +175,20 @@ NUB_SELF_SHIM=0 nub install
 
 ## `.npmrc`
 
-The package-manager download goes through your `.npmrc`: `registry=` picks the mirror, and `//host/:_authToken=` authenticates. Setting `NPM_CONFIG_USERCONFIG` moves the user file, and `npm_config_registry` or `NPM_CONFIG_REGISTRY` overrides `registry=`.
+Package-manager downloads follow your `.npmrc`. The `registry=` line picks the mirror, and `//host/:_authToken=` authenticates:
 
 ```ini title="~/.npmrc"
 registry=https://npm.corp.example/artifactory/api/npm/npm/
 //npm.corp.example/artifactory/api/npm/npm/:_authToken=${CORP_NPM_TOKEN}
 ```
 
-Environment placeholders (`${VAR}`) expand in your user `~/.npmrc` and in `npm_config_*` variables. A project `.npmrc` committed to the repo is read literally, so a cloned repository cannot send one of your secrets to a host it chooses. On trusted CI, set `PNPM_CONFIG_NPMRC_AUTH_FILE=.npmrc` to expand the project file too.
+Environment placeholders such as `${VAR}` expand in your user `~/.npmrc` and in `npm_config_*` variables. A project `.npmrc` is read literally, so a cloned repository can't send one of your secrets to a host it chooses. On trusted CI, set `PNPM_CONFIG_NPMRC_AUTH_FILE=.npmrc` to expand the project file too.
 
-To fetch package managers from a different registry than your dependencies, set `COREPACK_NPM_REGISTRY`, with `COREPACK_NPM_TOKEN` for auth.
+Environment variables change where Nub looks:
+
+- **Registry:** `npm_config_registry` or `NPM_CONFIG_REGISTRY` overrides `registry=`.
+- **User file:** `NPM_CONFIG_USERCONFIG` moves it.
+- **Package managers only:** `COREPACK_NPM_REGISTRY` fetches them from a different registry than your dependencies. For auth, set `COREPACK_NPM_TOKEN`.
 
 <Callout>
 Read the [full docs](https://docs.npmjs.com/cli/v11/configuring-npm/npmrc) for the npmrc file on docs.npmjs.com.
