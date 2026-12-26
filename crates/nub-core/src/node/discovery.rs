@@ -2621,17 +2621,9 @@ fn scan_nvm(pin: &VersionPin, keep: impl Fn(&Candidate) -> bool) -> Option<Resol
     newest_installed(&versions_dir, pin, keep)
 }
 
-/// The `node` binary inside one of nub's stock-dist version directories:
-/// `bin/node` on unix, `node.exe` at the dir root on Windows (the layout
-/// `nodejs.org/dist` tarballs extract to).
+/// The `node` binary inside one of nub's stock-dist version directories.
 fn store_node_binary(version_dir: &Path) -> Option<Utf8PathBuf> {
-    [
-        version_dir.join("bin").join("node"),
-        version_dir.join("node.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .and_then(|p| Utf8PathBuf::try_from(p).ok())
+    Utf8PathBuf::try_from(crate::kept::node_in(version_dir)?).ok()
 }
 
 /// An alias pin (`lts/*`, `lts/<codename>`, `node`, `latest`) names no concrete
@@ -2776,7 +2768,7 @@ mod tests {
         // so a refreshed index never invalidates the version on disk.
         let store = root.join("node");
         fs::create_dir_all(store.join("22.12.0").join("bin")).unwrap();
-        fs::write(store.join("22.12.0").join("bin").join("node"), b"").unwrap();
+        fs::write(store.join("22.12.0").join("bin").join("node"), b"node").unwrap();
         let lts = concretize_alias_in(alias("lts/*"), "lts/*", &root, mirror);
         assert_eq!(
             nub_store_node_in(&store, &lts, |_| true).map(|n| n.version),
@@ -3932,14 +3924,17 @@ mod tests {
         for v in ["20.11.0", "22.13.0", "22.15.0"] {
             let bin = store.join(v).join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            std::fs::write(bin.join("node"), "").unwrap();
+            std::fs::write(bin.join("node"), "node").unwrap();
         }
         // Exact pin → that exact cached version.
         let exact = nub_store_node_in(&store, &"22.13.0".parse::<VersionPin>().unwrap(), |_| true)
             .expect("cached 22.13.0");
         assert_eq!(exact.version, NodeVersion::new(22, 13, 0));
         assert!(exact.path.as_str().contains("22.13.0"));
-        // Range pin (major 22) → highest matching cached version.
+        // Range pin (major 22) → highest matching cached version. A power cut left the
+        // `node` of a newer one empty.
+        std::fs::create_dir_all(store.join("22.16.0/bin")).unwrap();
+        std::fs::write(store.join("22.16.0/bin/node"), "").unwrap();
         let major = nub_store_node_in(&store, &"22".parse::<VersionPin>().unwrap(), |_| true)
             .expect("a cached 22.x");
         assert_eq!(
