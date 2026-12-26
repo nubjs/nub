@@ -1044,12 +1044,14 @@ impl LocalPackages {
             projects.insert(importer.clone(), importer.as_str());
         }
         let cwd = project.cwd;
-        let manifests = match compares_local_manifests(kind) {
-            true => aube_resolver::LocalManifests::read(graph, cwd, &projects, policy, hook)
-                .await
-                .map_err(miette::Report::new)?,
-            false => Default::default(),
+        let packages = match kind {
+            _ if !compares_local_manifests(kind) => Vec::new(),
+            LockfileKind::Bun => folders_of_projects(graph).collect(),
+            _ => graph.packages.values().collect(),
         };
+        let manifests = aube_resolver::LocalManifests::read(packages, cwd, &projects, policy, hook)
+            .await
+            .map_err(miette::Report::new)?;
         Ok(Self {
             archives: aube_resolver::LocalArchives::read(graph, cwd),
             manifests,
@@ -1058,8 +1060,21 @@ impl LocalPackages {
 }
 
 fn compares_local_manifests(kind: LockfileKind) -> bool {
-    use LockfileKind::{Bun, Yarn, YarnBerry};
-    !matches!(kind, Bun | Yarn | YarnBerry)
+    match kind {
+        LockfileKind::Yarn | LockfileKind::YarnBerry => false,
+        LockfileKind::Bun => aube_util::engine_context().bun_compares_folders,
+        _ => true,
+    }
+}
+
+/// The `file:` folders that a project depends on. Bun reads these again on a plain install,
+/// but not a folder that only another package depends on.
+fn folders_of_projects(
+    graph: &LockfileGraph,
+) -> impl Iterator<Item = &aube_lockfile::LockedPackage> {
+    let of_projects = graph.importers.values().flatten();
+    let locked = of_projects.filter_map(|dep| graph.packages.get(&dep.dep_path));
+    locked.filter(|pkg| matches!(pkg.local_source, Some(LocalSource::Directory(_))))
 }
 
 /// Drift between a local package on disk and its locked entry. The importer
@@ -1075,13 +1090,13 @@ fn compares_local_manifests(kind: LockfileKind) -> bool {
 /// sections under its path, so each directory inside the project is compared
 /// as an importer of its own, and an install that may rewrite it compares every
 /// declaration the projects make. A rebuilt tarball is caught for these and for
-/// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
-/// when only a manifest changes. The exception is the peers of the workspace's
-/// own projects, which bun records anew in a plain install and takes from their
-/// manifests in a frozen one. nub does not write `yarn.lock`, so only a frozen
-/// install asks there. `frozen` is the part of the graph a
-/// `--frozen-lockfile` install links, or `None` for one that may rewrite the
-/// lockfile.
+/// `bun.lock`, whose checksum bun itself enforces. Of the manifests, bun compares
+/// those of the `file:` folders that a project depends on, from 1.4.4 on and only in
+/// a plain install. The peers of the workspace's own projects are recorded anew in a
+/// plain install too, and taken from their manifests in a frozen one. nub does not
+/// write `yarn.lock`, so only a frozen install asks there. `frozen` is the part of
+/// the graph a `--frozen-lockfile` install links, or `None` for one that may
+/// rewrite the lockfile.
 fn local_package_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
@@ -1282,9 +1297,13 @@ fn link_checks(
 }
 
 /// Whether `--frozen-lockfile` installs a lockfile whose local packages'
-/// manifests have drifted, as pnpm does before 11.28.7.
+/// manifests have drifted, as Bun does, and pnpm before 11.28.7.
 fn frozen_accepts_local_drift(kind: LockfileKind) -> bool {
-    kind == LockfileKind::Pnpm && aube_util::engine_context().frozen_accepts_local_drift
+    match kind {
+        LockfileKind::Bun => true,
+        LockfileKind::Pnpm => aube_util::engine_context().frozen_accepts_local_drift,
+        _ => false,
+    }
 }
 
 /// The existing-graph hint handed to the resolver, or `None` to withhold it.

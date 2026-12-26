@@ -26,7 +26,7 @@ use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::drop_unresolved;
 use crate::local_source::{
     LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source, git_source,
-    is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest,
+    is_non_registry_specifier, is_same_source, probe_remote_tarball_manifest, read_local_manifest,
     resolve_exec_manifest, resolve_git_source, resolve_remote_tarball, should_block_exotic_subdep,
     source_matches_declaration,
 };
@@ -5378,8 +5378,8 @@ impl<'a> ResolveDriver<'a> {
         Ok(Some(meta))
     }
 
-    /// The package the existing lockfile binds this dependency of a project, or of a
-    /// folder in it, to, when it still satisfies the range. An edit elsewhere in
+    /// The package the existing lockfile binds this dependency of a project, or of a package
+    /// with a source of its own, to, when it still satisfies the range. An edit elsewhere in
     /// the manifest leaves that binding where it was, as pnpm and Bun do;
     /// without it a direct dependency would take whichever locked version of
     /// its name a lookup by range finds, which can be a copy another importer
@@ -5443,38 +5443,43 @@ impl<'a> ResolveDriver<'a> {
             && is_from(&self.resolver.client, locked, task.registry.as_deref())
     }
 
-    /// What `graph` has for a dependency that a project declares, or a `file:` folder in
-    /// one: the package's key, and what a project's row says was asked for. npm links such a
-    /// folder and lists what it depends on as a project's, and the others copy it as a
-    /// package, so a switch finds the one where it looks for the other.
+    /// What `graph` has for a dependency that a project declares, or a package with a source
+    /// of its own: the package's key, and what a project's row says was asked for. npm links
+    /// a `file:` folder and lists what it depends on as a project's, and the others copy it
+    /// as a package, so a switch finds the one where it looks for the other.
     fn locked_row<'g>(
         &self,
         graph: &'g LockfileGraph,
         task: &ResolveTask,
     ) -> Option<(String, Option<&'g str>)> {
-        let copied = match &task.parent {
-            None => None,
-            Some(parent) => match &self.resolved.get(parent)?.local_source {
-                Some(folder @ LocalSource::Directory(_)) => Some(folder.pnpm_path()),
-                _ => return None,
-            },
+        let (source, path) = match &task.parent {
+            None => (
+                LocalSource::Directory((&task.importer).into()),
+                task.importer.clone(),
+            ),
+            Some(parent) => {
+                let source = self.resolved.get(parent)?.local_source.clone()?;
+                let path = source.pnpm_path();
+                (source, path)
+            }
         };
-        let path = copied.as_ref().unwrap_or(&task.importer);
         let as_project = || {
-            let mut rows = graph.importers.get(path)?.iter();
+            let mut rows = graph.importers.get(&path)?.iter();
             let row = rows.find(|row| row.name == task.name)?;
             Some((row.dep_path.clone(), row.specifier.as_deref()))
         };
         let as_package = || {
-            let is_folder = |source: &LocalSource| {
-                matches!(source, LocalSource::Directory(_)) && source.pnpm_path() == *path
+            let from_there = |at_any_commit| {
+                let is_it = |held: &LocalSource| is_same_source(held, &source, at_any_commit);
+                let mut packages = graph.packages.values();
+                packages.find(|pkg| pkg.local_source.as_ref().is_some_and(is_it))
             };
-            let mut packages = graph.packages.values();
-            let folder = packages.find(|pkg| pkg.local_source.as_ref().is_some_and(is_folder))?;
-            let key = graph.edge_target(&task.name, folder.dependencies.get(&task.name)?)?;
+            // npm leaves what a git package brings alone when the package moves.
+            let pkg = from_there(false).or_else(|| from_there(self.resolver.npm_links))?;
+            let key = graph.edge_target(&task.name, pkg.dependencies.get(&task.name)?)?;
             Some((key, None))
         };
-        if copied.is_some() {
+        if task.parent.is_some() {
             as_package().or_else(as_project)
         } else {
             as_project().or_else(as_package)

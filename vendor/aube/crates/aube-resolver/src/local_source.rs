@@ -354,6 +354,29 @@ pub(crate) fn same_repository(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether the package a lockfile has from `held` is the one that comes from `now`, a git
+/// one perhaps `at_any_commit`. A git package counts by its repository and directory: npm's
+/// and Bun's lockfiles give it another source, and so another key, than a resolve does.
+pub(crate) fn is_same_source(held: &LocalSource, now: &LocalSource, at_any_commit: bool) -> bool {
+    // The key has each path in one spelling, and a URL without the archive's checksum.
+    let same_key = || held.dep_path("") == now.dep_path("");
+    same_git_package(held, now, at_any_commit).unwrap_or_else(same_key)
+}
+
+/// Whether two git sources are one package, or `None` unless they are git sources.
+pub(crate) fn same_git_package(
+    a: &LocalSource,
+    b: &LocalSource,
+    at_any_commit: bool,
+) -> Option<bool> {
+    let (a, b) = (git_source(a)?, git_source(b)?);
+    Some(
+        same_repository(&a.url, &b.url)
+            && a.subpath == b.subpath
+            && (at_any_commit || git_commits_match(&a.resolved, &b.resolved)),
+    )
+}
+
 /// Whether a lockfile edge holds a source rather than a registry version: a
 /// specifier, or the hashed tail of a local package's key (`file+<16 hex>`).
 pub(crate) fn edge_names_a_source(edge: &str) -> bool {

@@ -241,6 +241,18 @@ npm names the project after its folder. Bun leaves it out of the install. pnpm i
 
 Nub does the same in an npm project, and follows Bun 1.5 in a Bun project ([[vendor/aube/crates/aube-util/src/engine_context.rs#NamelessMembers]]).
 
+### A `file:` folder in a Bun project
+
+`"tool": "file:./tool"` reads the same after the folder's own `package.json` changes. Bun has compared that with `bun.lock` since 1.4.4, in a plain install only.
+
+Measured with Bun 1.3.14, 1.4.3, 1.4.4, and 1.5.0, by changing the folder of a locked project:
+
+- **Up to 1.4.3,** a folder's row stays as it was first recorded, in every install.
+- **From 1.4.4 on,** a plain install updates the row, also where the locked version satisfies the new range. A frozen install warns and installs what is locked, on purpose.
+- **Only a folder that the root or a workspace project depends on** is read again. One that only another folder depends on isn't, in any release.
+
+Nub goes by the project's Bun ([[vendor/aube/crates/aube-util/src/engine_context.rs#EngineContext]], `bun_compares_folders`). It compares `dependencies`, `optionalDependencies`, and `peerDependencies`. A changed name or version leaves the row alone in Bun, too.
+
 ### Overrides in an npm project
 
 `package-lock.json` doesn't record overrides. So a new one shows only in a locked package that isn't what is asked for now.
@@ -356,6 +368,7 @@ Revision history.
 - 2026-12-24 — A project of Nub's own no longer keeps a registry package where the range takes a project.
 - 2026-12-24 — Added the required peers that `package-lock.json` has below the package that needs them.
 - 2026-12-24 — Added npm's link to a root that the workspace lists.
+- 2026-12-24 — Added the `file:` folders of a Bun project.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added how a path in an npm project's override is compared.

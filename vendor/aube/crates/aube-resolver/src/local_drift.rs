@@ -64,18 +64,21 @@ struct ReadManifest {
 }
 
 impl LocalManifests {
+    /// The manifests of those among `packages` that are local, which are the ones
+    /// [`local_dependency_drift`] compares.
+    ///
     /// `projects` has the importer path of each workspace project by the directory a copy of
     /// it is made from. A copy depends on what the project's own `package.json` says, wherever
     /// it is published from.
-    pub async fn read(
-        graph: &LockfileGraph,
+    pub async fn read<'a>(
+        packages: impl IntoIterator<Item = &'a LockedPackage>,
         project_root: &Path,
         projects: &BTreeMap<String, &str>,
         policy: &DependencyPolicy,
         mut hook: Option<&mut Box<dyn ReadPackageHook>>,
     ) -> Result<Self, Error> {
         let mut manifests = BTreeMap::new();
-        for pkg in graph.packages.values() {
+        for pkg in packages {
             let Some((local, path)) = compared_source(pkg) else {
                 continue;
             };
@@ -320,11 +323,18 @@ fn package_drift(
                 let child = graph
                     .edge_target(name, locked)
                     .and_then(|key| graph.packages[&key].local_source.as_ref());
-                if (!may_be_member && !locks_spec(spec, locked, child))
+                // `bun.lock` has the range as well, and Bun compares that.
+                let recorded = pkg.declared_dependencies.get(name);
+                let is_reworded = directory.is_some()
+                    && is_semver_range(spec)
+                    && recorded.is_some_and(|recorded| recorded != spec);
+                if is_reworded
+                    || (!may_be_member && !locks_spec(spec, locked, child))
                     || directory.as_deref().is_some_and(|directory| {
                         path_moved(spec, child, directory, context.project_root)
                     })
                 {
+                    let locked = recorded.filter(|_| is_reworded).unwrap_or(locked);
                     return Some(format!(
                         "{name}: manifest says {spec}, lockfile says {locked}"
                     ));
@@ -544,7 +554,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(LocalManifests::read(
-                &graph,
+                graph.packages.values(),
                 &root,
                 &BTreeMap::new(),
                 policy,

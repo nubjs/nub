@@ -6,10 +6,10 @@
 //! lets it go or it asks for something else.
 
 use crate::local_source::{
-    git_source, same_git_request, same_repository, source_matches_declaration,
+    git_source, is_same_source, same_git_package, same_git_request, source_matches_declaration,
 };
 use crate::override_rule::{self, Above, OverrideRule};
-use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, git_commits_match, without_peers};
+use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, without_peers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -32,24 +32,13 @@ struct Dependent {
 }
 
 impl Dependent {
-    /// Whether this is `pkg`, a git one perhaps `at_any_commit`. A git package counts by
-    /// its repository and directory: npm's and Bun's lockfiles give it another source,
-    /// and so another key, than a resolve does.
+    /// Whether this is `pkg`, a git one perhaps `at_any_commit`.
     fn is(&self, pkg: &LockedPackage, at_any_commit: bool) -> bool {
-        let sources = self.source.as_ref().zip(pkg.local_source.as_ref());
-        let same = sources.and_then(|(held, now)| same_git_package(held, now, at_any_commit));
-        same.unwrap_or_else(|| self.key == without_peers(&pkg.dep_path))
+        match (&self.source, &pkg.local_source) {
+            (Some(held), Some(now)) => is_same_source(held, now, at_any_commit),
+            _ => self.key == without_peers(&pkg.dep_path),
+        }
     }
-}
-
-/// Whether two git sources are one package, or `None` unless they are git sources.
-fn same_git_package(a: &LocalSource, b: &LocalSource, at_any_commit: bool) -> Option<bool> {
-    let (a, b) = (git_source(a)?, git_source(b)?);
-    Some(
-        same_repository(&a.url, &b.url)
-            && a.subpath == b.subpath
-            && (at_any_commit || git_commits_match(&a.resolved, &b.resolved)),
-    )
 }
 
 /// Whether two sources are the same files: one commit, or one archive. The address stands for

@@ -8117,6 +8117,227 @@ fn a_folder_keeps_its_own_locked_versions() {
     }
 }
 
+/// `file:./folder` reads the same after the folder's own `package.json` changes. Bun compares
+/// it with `bun.lock` from 1.4.4 on, in a plain install and for the folders that a project
+/// depends on. A frozen one installs what is locked.
+#[test]
+fn a_changed_folder_reaches_the_lockfile_as_in_the_projects_bun() {
+    let version = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[version("leaf@1.0.0"), version("leaf@2.0.0")]);
+    for (bun, compares) in [("bun@1.4.3", false), ("bun@1.4.4", true)] {
+        let app = registry.project();
+        app.depend_on(
+            bun,
+            json!({ "folder": "file:./folder", "outer": "file:./outer" }),
+        );
+        app.write("folder/index.js", "module.exports = require('leaf')");
+        let folder = |path: &str, asks: Value| {
+            let name = path.split('/').next_back().unwrap();
+            let manifest = json!({ "name": name, "version": "1.0.0", "dependencies": asks });
+            app.write(&format!("{path}/package.json"), &manifest.to_string());
+        };
+        folder("folder", json!({ "leaf": "1.0.0" }));
+        folder("outer", json!({ "inner": "file:../inner" }));
+        folder("inner", json!({}));
+        app.nub_outside_ci(&["install"]);
+        let mut had = "1.0.0";
+        for (range, has) in [("^1.0.0", "1.0.0"), ("^2.0.0", "2.0.0")] {
+            let locked = app.read("bun.lock");
+            folder("folder", json!({ "leaf": range }));
+            let _ = std::fs::remove_dir_all(app.dir.join("node_modules"));
+            app.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(app.load("folder"), had, "{bun}, {range}, frozen");
+            app.nub_outside_ci(&["install"]);
+            let now = app.read("bun.lock");
+            if compares {
+                assert_eq!(app.load("folder"), has, "{bun}, {range}");
+                assert!(now.contains(&format!(r#""leaf": "{range}""#)), "{now}");
+                had = has;
+            } else {
+                assert_eq!(app.load("folder"), had, "{bun}, {range}");
+                assert_eq!(now, locked, "{bun}, {range}");
+            }
+            // The file says what the folder says, so nothing is looked up again.
+            registry.asked();
+            app.nub_outside_ci(&["install"]);
+            let _ = std::fs::remove_dir_all(app.dir.join("node_modules"));
+            app.nub_outside_ci(&["install"]);
+            assert_eq!(registry.asked(), [""; 0], "{bun}, {range}");
+            assert_eq!(app.read("bun.lock"), now, "{bun}, {range}");
+        }
+        let locked = app.read("bun.lock");
+        folder("inner", json!({ "leaf": "1.0.0" }));
+        let _ = std::fs::remove_dir_all(app.dir.join("node_modules"));
+        app.nub_outside_ci(&["install"]);
+        assert_eq!(app.read("bun.lock"), locked, "{bun}");
+    }
+}
+
+/// So has every package that comes from elsewhere than the registry: an archive, a URL or a
+/// repository as well as a folder. An archive with new content moves what it asks for in
+/// another version, and nothing beside it.
+#[test]
+fn a_package_from_elsewhere_keeps_its_own_locked_versions() {
+    let version = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let asks_for = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        source: "module.exports = [require('leaf'), require('two')].join()",
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        version("leaf@1.0.0"),
+        version("leaf@1.1.0"),
+        version("two@1.0.0"),
+        version("two@1.1.0"),
+        version("other@1.0.0"),
+        asks_for("older@1.0.0", &["leaf@1.0.0"]),
+        asks_for("newer@1.0.0", &["leaf@^1.1.0"]),
+        asks_for("archived@1.0.0", &["leaf@^1.0.0", "two@1.0.0"]),
+        asks_for("archived@1.0.1", &["leaf@^1.0.0", "two@1.1.0"]),
+        asks_for("downloaded@1.0.0", &["leaf@^1.0.0", "two@1.0.0"]),
+        manager("npm@11.21.3"),
+        manager("pnpm@11.29.1"),
+        manager("bun@1.5.0"),
+    ]);
+    let cloned = json!({
+        "name": "cloned", "version": "1.0.0",
+        "dependencies": { "leaf": "^1.0.0", "two": "1.0.0" },
+    });
+    let files = [
+        ("package.json", &*cloned.to_string()),
+        (
+            "index.js",
+            "module.exports = [require('leaf'), require('two')].join()",
+        ),
+    ];
+    let elsewhere = json!({
+        "archived": "file:./archived.tgz",
+        "cloned": registry.repository("cloned", &files),
+        "downloaded": format!("{}{}", registry.url, archive_path("downloaded", "1.0.0")),
+    });
+    let managers = ["npm@11.21.3", "pnpm@11.29.1", "bun@1.5.0", "nub"];
+    // Another package has the other version, once the lower and once the higher one.
+    for (own, beside) in [
+        ("1.1.0", json!({ "older": "1.0.0" })),
+        ("1.0.0", json!({ "leaf": "1.0.0", "newer": "1.0.0" })),
+    ] {
+        for from in managers {
+            let app = registry.project();
+            let archive = |version: &str| {
+                let built = format!("src/archived@{version}/package.tgz");
+                std::fs::copy(registry.root.join(built), app.dir.join("archived.tgz")).unwrap();
+            };
+            archive("1.0.0");
+            let mut asks = beside.clone();
+            asks.as_object_mut()
+                .unwrap()
+                .extend(elsewhere.as_object().unwrap().clone());
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "private": true, "dependencies": asks,
+            });
+            app.write("package.json", &manifest.to_string());
+            app.nub(&["pm", "use", from]);
+            app.nub(&["install"]);
+            let keeps = |step: &str, two_of_archived: &str| {
+                let _ = std::fs::remove_dir_all(app.dir.join("node_modules"));
+                app.nub(&["install", "--frozen-lockfile"]);
+                for (name, two) in [
+                    ("archived", two_of_archived),
+                    ("cloned", "1.0.0"),
+                    ("downloaded", "1.0.0"),
+                ] {
+                    assert_eq!(
+                        app.load(name),
+                        format!("{own},{two}"),
+                        "{name}: {from}, {step}"
+                    );
+                }
+            };
+            keeps("a new install", "1.0.0");
+            app.nub(&["add", "other"]);
+            keeps("an unrelated add", "1.0.0");
+            for to in managers.iter().filter(|to| **to != from) {
+                app.nub(&["pm", "use", to]);
+                keeps(to, "1.0.0");
+                app.nub(&["pm", "use", from]);
+                keeps("back", "1.0.0");
+            }
+            archive("1.0.1");
+            app.nub_outside_ci(&["install"]);
+            keeps("a new archive", "1.1.0");
+        }
+    }
+}
+
+/// A project can have one repository at two commits, and each has its own versions. npm
+/// also keeps them for a commit that takes the place of another.
+#[test]
+fn each_commit_of_a_repository_keeps_its_own_locked_versions() {
+    let version = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        version("leaf@1.0.0", &[]),
+        version("leaf@1.1.0", &[]),
+        version("other@1.0.0", &[]),
+        version("older@1.0.0", &["leaf@1.0.0"]),
+    ]);
+    let commit = |content: &str, leaf: &str| {
+        let manifest = json!({
+            "name": "cloned", "version": "1.0.0", "dependencies": { "leaf": leaf },
+        });
+        let files = [
+            ("package.json", &*manifest.to_string()),
+            (
+                "index.js",
+                &*format!("module.exports = '{content}: ' + require('leaf')"),
+            ),
+        ];
+        registry.repository("cloned", &files)
+    };
+    let url = commit("first", "1.0.0");
+    let repo = registry.root.join("cloned");
+    let first = git(&repo, &registry.root.join("gitconfig"), "rev-parse HEAD");
+    commit("second", "^1.0.0");
+
+    let app = registry.project();
+    let install = |dependencies: Value| {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "npm@11.21.3", "dependencies": dependencies,
+        });
+        app.write("package.json", &manifest.to_string());
+        app.nub_outside_ci(&["install"]);
+    };
+    install(json!({ "cloned": url }));
+    install(json!({ "before": format!("{url}#{first}"), "cloned": url }));
+    app.nub(&["add", "other"]);
+    assert_eq!(app.load("before"), "first: 1.0.0");
+    assert_eq!(app.load("cloned"), "second: 1.1.0");
+
+    install(json!({ "cloned": url, "older": "1.0.0" }));
+    commit("third", "^1.0.0");
+    app.nub(&["update", "cloned"]);
+    assert_eq!(app.load("cloned"), "third: 1.1.0");
+}
+
 /// bun.lock has a path where package-lock.json has the version of a workspace's project,
 /// and no peers of it.
 #[test]
