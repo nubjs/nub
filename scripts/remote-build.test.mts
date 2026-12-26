@@ -164,6 +164,8 @@ void test("jobScript(test) runs every `cargo test` of CI's test job", () => {
   const elsewhere = new Map([
     ["cargo test --locked", "macOS and Windows only; the clippy job runs it on Linux, as CI's does"],
     ["cargo test --locked -p libsui --lib", "macOS and Windows only"],
+    ["cargo test --no-fail-fast --workspace --test", "Windows only: the slowest program of `cargo test --no-fail-fast`"],
+    ["cargo test --no-fail-fast --workspace --lib --bins $others", "Windows only: the rest of `cargo test --no-fail-fast`"],
   ]);
   const cargoTests = (script: string) =>
     script
