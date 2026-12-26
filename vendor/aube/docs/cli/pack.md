@@ -10,6 +10,7 @@ Create a publishable `.tgz` tarball from the current project
 - **`--dry-run`** — Don't write the tarball; print what would be packed
 - **`--ignore-scripts`** — Skip `prepack` / `prepare` / `postpack` lifecycle scripts.
 - **`--json`** — Print the result as a JSON object
+- **`--out <PATH>`** — Path to write the tarball to, with `%s` for the package's name and `%v` for its version
 - **`--pack-destination <DIR>`** — Directory to write the tarball into (default: current directory)
 - **`-h --help`** — Print help
 

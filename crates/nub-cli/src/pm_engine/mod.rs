@@ -97,7 +97,7 @@ use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{
     AddConvention, Allow, AllowedSources, CheckoutSettings, LockfilePlace, NamelessMembers,
-    PeerHoisting, TagStandIn, WorkspaceMembership,
+    PackJson, PeerHoisting, TagStandIn, WorkspaceMembership,
 };
 
 /// Serializes tests that touch the process-global engine state — the
@@ -1743,6 +1743,12 @@ fn apply_config_scope_as(
         c.database_extends_first = matches!(role, Role::Pnpm | Role::Yarn);
         c.manifest_extensions = extensions;
         c.npm_ci_adds_optionals = role == Role::Npm && pins_npm_since(root, NPM_11_6_2);
+        c.pack_json = match role {
+            Role::Pnpm | Role::Nub => PackJson::OneOrList,
+            Role::Npm if pins_npm_since(root, NPM_12) => PackJson::ByName,
+            // Yarn prints events and Bun has no `--json`, so a script there expects npm's.
+            Role::Npm | Role::Yarn | Role::Bun => PackJson::List,
+        };
         c.root_path_peers = match role {
             Role::Pnpm => c.pnpm_root_path_peers(),
             _ => Default::default(),

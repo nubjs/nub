@@ -37,6 +37,7 @@ use super::LifecycleScripts;
 use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::catalog_range;
+use aube_util::PackJson;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use miette::{Context, miette};
@@ -56,6 +57,9 @@ pub struct PackArgs {
     /// Print JSON.
     #[usage(long)]
     pub json: bool,
+    /// Path to write the tarball to, with `%s` for the package's name and `%v` for its version.
+    #[usage(long, value_name = "PATH", conflicts = "--pack-destination")]
+    pub out: Option<String>,
     /// Directory to write the tarball to. Defaults to the current one.
     #[usage(long, value_name = "DIR")]
     pub pack_destination: Option<PathBuf>,
@@ -76,28 +80,60 @@ struct FileEntry {
     path: String,
 }
 
-pub async fn run(args: PackArgs) -> miette::Result<()> {
+pub async fn run(
+    args: PackArgs,
+    filter: aube_workspace::selector::EffectiveFilter,
+) -> miette::Result<()> {
     args.network.install_overrides();
-    let invocation_cwd = crate::dirs::cwd()?;
-    let project_root = crate::dirs::project_root()?;
+    let cwd = crate::dirs::cwd()?;
+    if filter.is_empty() {
+        let packed = pack_project(&args, &crate::dirs::project_root()?, &cwd, false).await?;
+        return report(&args, &[packed]);
+    }
 
-    let scripts = LifecycleScripts::for_cwd(&project_root, args.ignore_scripts);
-    run_pack_lifecycle_pre(scripts, &project_root).await?;
-    let packed_dir = packed_dir(&project_root)?;
+    let root =
+        crate::dirs::find_install_root(&cwd).ok_or_else(|| crate::dirs::no_root_error(&cwd))?;
+    let projects = aube_workspace::find_workspace_packages(&root)
+        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
+    let selection = super::select_workspace(&root, &projects, &filter, "pack")?;
+    if selection.selected().is_empty() {
+        return super::no_projects_matched(&root, &filter, super::NoMatchReport::Notice);
+    }
+    let mut packed = Vec::new();
+    for project in selection.into_ordered() {
+        if project.name.is_some() && project.version.is_some() {
+            packed.push(pack_project(&args, &project.dir, &cwd, true).await?);
+        }
+    }
+    if packed.is_empty() {
+        eprintln!("There are no packages that should be packed");
+        return Ok(());
+    }
+    report(&args, &packed)
+}
+
+/// Pack the project at `project_dir`. The tarball of one that a workspace filter `selected`
+/// goes to `cwd` like any other.
+async fn pack_project(
+    args: &PackArgs,
+    project_dir: &Path,
+    cwd: &Path,
+    selected: bool,
+) -> miette::Result<PackResult> {
+    let scripts = LifecycleScripts::for_cwd(project_dir, args.ignore_scripts);
+    run_pack_lifecycle_pre(scripts, project_dir).await?;
+    let packed_dir = packed_dir(project_dir)?;
     let archive = build_pack_archive(&packed_dir)?;
-    run_pack_lifecycle_post(scripts, &project_root).await?;
+    run_pack_lifecycle_post(scripts, project_dir).await?;
 
     // pnpm puts the tarball of a published directory into that directory.
-    let base = if packed_dir == project_root {
-        &invocation_cwd
+    let base = if selected || packed_dir == project_dir {
+        cwd
     } else {
         &packed_dir
     };
-    let dest_dir = match &args.pack_destination {
-        Some(destination) => base.join(destination),
-        None => base.clone(),
-    };
-    let dest_path = dest_dir.join(&archive.filename);
+    let (dest_dir, filename) = destination(args, base, &archive)?;
+    let dest_path = dest_dir.join(&filename);
 
     if !args.dry_run {
         std::fs::create_dir_all(&dest_dir)
@@ -108,39 +144,76 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
             .wrap_err_with(|| format!("failed to write {}", dest_path.display()))?;
     }
 
-    let relative_filename = if dest_dir == invocation_cwd {
-        archive.filename.clone()
-    } else {
-        dest_path.display().to_string()
-    };
+    let at_hand = if selected { project_dir } else { cwd };
+    let files = archive.files.into_iter();
+    Ok(PackResult {
+        name: archive.name,
+        version: archive.version,
+        filename: if dest_dir == at_hand {
+            filename
+        } else {
+            dest_path.display().to_string()
+        },
+        files: files.map(|path| FileEntry { path }).collect(),
+    })
+}
 
-    let result = PackResult {
-        name: archive.name.clone(),
-        version: archive.version.clone(),
-        filename: relative_filename,
-        files: archive
-            .files
-            .iter()
-            .map(|rel| FileEntry { path: rel.clone() })
-            .collect(),
+/// The directory and the name of the tarball that `archive` is written to. A relative one
+/// starts at `base`.
+fn destination(
+    args: &PackArgs,
+    base: &Path,
+    archive: &BuiltArchive,
+) -> miette::Result<(PathBuf, String)> {
+    let (dir, filename) = match &args.out {
+        None => (args.pack_destination.clone(), archive.filename.clone()),
+        Some(out) => {
+            let path = out
+                .replace("%s", &sanitized_name(&archive.name))
+                .replace("%v", &archive.version);
+            let path = Path::new(&path);
+            let Some(name) = path.file_name() else {
+                return Err(miette!("`--out {out}` names no file"));
+            };
+            let name = name.to_string_lossy().into_owned();
+            (path.parent().map(Path::to_path_buf), name)
+        }
     };
+    let dir = dir.map_or_else(|| base.to_path_buf(), |dir| base.join(dir));
+    // Without the `.` in `./dist`.
+    Ok((dir.components().collect(), filename))
+}
 
+fn report(args: &PackArgs, packed: &[PackResult]) -> miette::Result<()> {
     if args.json {
-        // pnpm/npm return an array even for a single package; match that
-        // so `jq '.[0].filename'`-style consumers keep working.
-        let out = serde_json::to_string_pretty(&[&result]).into_diagnostic()?;
-        println!("{out}");
-    } else {
-        println!("package: {}@{}", result.name, result.version);
+        let json = as_json(aube_util::engine_context().pack_json, packed).into_diagnostic()?;
+        println!("{json}");
+        return Ok(());
+    }
+    for (index, package) in packed.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        println!("package: {}@{}", package.name, package.version);
         println!("Tarball Contents");
-        for f in &result.files {
-            println!("  {}", f.path);
+        for file in &package.files {
+            println!("  {}", file.path);
         }
         println!("Tarball Details");
-        println!("  {}", result.filename);
+        println!("  {}", package.filename);
     }
-
     Ok(())
+}
+
+fn as_json(shape: PackJson, packed: &[PackResult]) -> serde_json::Result<String> {
+    match (shape, packed) {
+        (PackJson::OneOrList, [package]) => serde_json::to_string_pretty(package),
+        (PackJson::OneOrList | PackJson::List, _) => serde_json::to_string_pretty(packed),
+        (PackJson::ByName, _) => {
+            let by_name = packed.iter().map(|package| (&package.name, package));
+            serde_json::to_string_pretty(&by_name.collect::<BTreeMap<_, _>>())
+        }
+    }
 }
 
 /// Run `prepack` then `prepare` against the root manifest, in npm's
@@ -266,8 +339,11 @@ pub(crate) async fn run_root_lifecycle_script(
 /// Sanitize a package name into the tarball filename stem.
 /// `@scope/foo` -> `scope-foo`, `foo` -> `foo`.
 pub(crate) fn tarball_filename(name: &str, version: &str) -> String {
-    let sanitized = name.replace('@', "").replace('/', "-");
-    format!("{sanitized}-{version}.tgz")
+    format!("{}-{version}.tgz", sanitized_name(name))
+}
+
+fn sanitized_name(name: &str) -> String {
+    name.replace('@', "").replace('/', "-")
 }
 
 /// What a package's files are chosen for.
